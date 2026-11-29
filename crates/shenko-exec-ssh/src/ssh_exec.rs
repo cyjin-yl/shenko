@@ -245,8 +245,60 @@ fn classify_pane_foreground(
     }
 }
 
+/// Explicit tmux server socket selector.
+///
+/// Using [`TmuxSocket::Name`] (`tmux -L <name>`) or [`TmuxSocket::Path`]
+/// (`tmux -S <path>`) pins every tmux command to one exact server without
+/// mutating process-global `TMUX`/`TMUX_TMPDIR` environment variables.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TmuxSocket {
+    /// Inherit the ambient tmux server selection (default socket / `$TMUX`).
+    #[default]
+    Default,
+    /// Named socket passed as `tmux -L <name>`.
+    Name { name: String },
+    /// Explicit Unix socket path passed as `tmux -S <path>`.
+    Path { path: String },
+}
+
+impl TmuxSocket {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Default => Ok(()),
+            Self::Name { name } => {
+                anyhow::ensure!(
+                    !name.is_empty()
+                        && name.len() <= 255
+                        && !name.contains('/')
+                        && !name.chars().any(char::is_control),
+                    "invalid tmux socket name"
+                );
+                Ok(())
+            }
+            Self::Path { path } => {
+                anyhow::ensure!(
+                    !path.is_empty()
+                        && path.len() <= 4096
+                        && !path.chars().any(char::is_control),
+                    "invalid tmux socket path"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn tmux_prefix(&self) -> String {
+        match self {
+            Self::Default => "tmux".to_string(),
+            Self::Name { name } => format!("tmux -L {}", shell_quote(name)),
+            Self::Path { path } => format!("tmux -S {}", shell_quote(path)),
+        }
+    }
+}
+
 /// shell / 终端复用器本身不算 seat 前台程序。
-fn is_shell_or_wrapper(argv: &str) -> bool {
+pub(crate) fn is_shell_or_wrapper(argv: &str) -> bool {
     const WRAPPERS: &[&str] = &[
         "sh", "bash", "zsh", "fish", "dash", "ksh", "login", "tmux", "screen", "sudo", "env",
         "xargs", "watch", "sshd",
@@ -265,25 +317,31 @@ fn is_shell_or_wrapper(argv: &str) -> bool {
 /// 取（前台进程组）argv 列表中第一个非 shell/wrapper 的程序名并归类已知 adapter。
 fn classify_seat(processes: &[String]) -> Option<SeatKind> {
     let argv = processes.iter().find(|a| !is_shell_or_wrapper(a))?;
-    let comm = argv
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .to_string();
+    let argv0 = argv.split_whitespace().next().unwrap_or("");
+    let comm = argv0.rsplit('/').next().unwrap_or("").to_string();
     Some(match comm.as_str() {
         "claude" | "claude.exe" => SeatKind::ClaudeCode,
         "omp" | "omp.exe" => SeatKind::Omp,
         "codex" | "codex.exe" => SeatKind::Codex,
+        _ if argv0.contains("/claude/versions/") => SeatKind::ClaudeCode,
         _ => SeatKind::Other(comm),
     })
 }
 
 /// 单条远端命令：校验 pane 仍存在、未 dead、前台程序与期望一致后才 send-keys。
 /// 退出码区分拒绝原因；keys 为已 shell-quote 的 send-keys 参数串。
+#[cfg(test)]
 fn guarded_send_command(
+    pane_id: &str,
+    expected_command: &str,
+    expected_pid: Option<u32>,
+    send_args: &str,
+) -> String {
+    guarded_send_command_with_prefix("tmux", pane_id, expected_command, expected_pid, send_args)
+}
+
+fn guarded_send_command_with_prefix(
+    tmux_prefix: &str,
     pane_id: &str,
     expected_command: &str,
     expected_pid: Option<u32>,
@@ -293,7 +351,9 @@ fn guarded_send_command(
     // Identity and numeric columns cannot contain |. Keep the raw command
     // last so cut preserves every | inside its complete value. Compare it as
     // shell-quoted data, without depending on a tmux version's q: escape set.
-    let info = "tmux -u list-panes -a -F '#{pane_id}|#{pane_dead}|#{pane_pid}|#{pane_current_command}'";
+    let info = format!(
+        "{tmux_prefix} -u list-panes -a -F '#{{pane_id}}|#{{pane_dead}}|#{{pane_pid}}|#{{pane_current_command}}'"
+    );
     let match_line = format!("$({info} | awk -F '|' -v id={pane} '$1 == id {{print; exit}}')");
     // The pane's root process is the target-side incarnation fence: a pane
     // that was reused by another program after the observation is refused
@@ -311,7 +371,7 @@ fn guarded_send_command(
          [ \"$(printf '%s' \"$line\" | cut -d '|' -f2)\" = \"0\" ] || {{ echo seat:dead >&2; exit {EXIT_PANE_DEAD}; }}; \
          [ \"$(printf '%s' \"$line\" | cut -d '|' -f4-)\" = {expected} ] || {{ echo seat:changed >&2; exit {EXIT_PROGRAM_CHANGED}; }}; \
          {pid_guard}\
-         tmux send-keys -t {pane} {send_args}",
+         {tmux_prefix} send-keys -t {pane} {send_args}",
         expected = shell_quote(expected_command),
     )
 }
@@ -368,7 +428,23 @@ pub struct SeatObservation {
     /// Callers compare before answering so a stale question revision is detected.
     #[serde(default)]
     pub screen_hash: u64,
+    /// True when tmux reports the pane is displaying its alternate screen buffer.
+    #[serde(default)]
+    pub alternate_on: bool,
+    /// Cursor column reported by tmux `#{cursor_x}`.
+    #[serde(default)]
+    pub cursor_x: u16,
+    /// Cursor row reported by tmux `#{cursor_y}`.
+    #[serde(default)]
+    pub cursor_y: u16,
+    /// Cursor visibility reported by tmux `#{cursor_flag}` (defaults true).
+    #[serde(default = "default_cursor_visible")]
+    pub cursor_visible: bool,
     pub captured_at: chrono::DateTime<chrono::Utc>,
+}
+
+fn default_cursor_visible() -> bool {
+    true
 }
 
 /// Strip ANSI/VT100 escape sequences from raw terminal output.
@@ -589,6 +665,7 @@ fn read_local_process_identity(
 pub struct TmuxSeat {
     executor: SshExecutor,
     local: bool,
+    socket: TmuxSocket,
     observation_seq: std::sync::atomic::AtomicU64,
 }
 
@@ -597,16 +674,121 @@ impl TmuxSeat {
         Self {
             executor: SshExecutor::new(SshTarget::default()),
             local: true,
+            socket: TmuxSocket::Default,
             observation_seq: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    pub fn local_socket(socket: TmuxSocket) -> Result<Self> {
+        socket.validate()?;
+        Ok(Self {
+            executor: SshExecutor::new(SshTarget::default()),
+            local: true,
+            socket,
+            observation_seq: std::sync::atomic::AtomicU64::new(0),
+        })
     }
 
     pub fn remote(target: SshTarget) -> Self {
         Self {
             executor: SshExecutor::over_ssh(target),
             local: false,
+            socket: TmuxSocket::Default,
             observation_seq: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    pub fn remote_socket(target: SshTarget, socket: TmuxSocket) -> Result<Self> {
+        socket.validate()?;
+        Ok(Self {
+            executor: SshExecutor::over_ssh(target),
+            local: false,
+            socket,
+            observation_seq: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    pub fn socket(&self) -> &TmuxSocket {
+        &self.socket
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.local
+    }
+
+    /// Stable, credential-free host label for durable locators and handles.
+    pub fn host_label(&self) -> String {
+        if self.local {
+            "local".into()
+        } else {
+            format!(
+                "{}@{}:{}",
+                self.executor.target.user, self.executor.target.host, self.executor.target.port
+            )
+        }
+    }
+
+    fn tmux_prefix(&self) -> String {
+        self.socket.tmux_prefix()
+    }
+
+    /// Resolve a user-supplied tmux target (`%pane_id` or `session:window.pane`)
+    /// to its exact live `TmuxPane`. Refuses missing/ambiguous targets instead
+    /// of silently falling back to another pane.
+    pub async fn resolve_pane(&self, target: &str) -> Result<TmuxPane> {
+        anyhow::ensure!(
+            !target.is_empty() && target.len() <= 256 && !target.chars().any(char::is_control),
+            "invalid tmux pane target"
+        );
+        let tmux = self.tmux_prefix();
+        let command = format!(
+            "{tmux} -u display-message -p -t {} '{PANE_FORMAT}'",
+            shell_quote(target),
+        );
+        let out = self.executor.run_command(&command).await?;
+        if !out.success() {
+            if matches!(out.outcome, None | Some(ExecOutcome::Exited)) && !out.timed_out && out.diagnostic.is_none() {
+                return Err(SeatRefusal::PaneMissing.into());
+            }
+            out.require_success()?;
+        }
+        let line = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
+        anyhow::ensure!(!line.contains('\n'), "ambiguous tmux pane target");
+        let pane = parse_pane_line(line)
+            .ok_or_else(|| anyhow::anyhow!(SeatRefusal::PaneMissing))?;
+        anyhow::ensure!(
+            pane.pane_id.strip_prefix('%').is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())),
+            "resolved tmux target has invalid pane_id"
+        );
+        if target.starts_with('%') {
+            anyhow::ensure!(
+                pane.pane_id == target,
+                SeatRefusal::PaneMissing
+            );
+        }
+        Ok(pane)
+    }
+
+    /// Observe the foreground process group for one pane. Returns the pane's
+    /// process subtree argv and its classified [`SeatKind`] (`None` when the
+    /// foreground process is a bare shell or wrapper).
+    pub async fn inspect_pane_foreground(
+        &self,
+        pane: &TmuxPane,
+    ) -> Result<(Vec<String>, Option<SeatKind>)> {
+        let ps_out = self
+            .executor
+            .run_command("ps -axo pid=,ppid=,pgid=,tpgid=,args= 2>/dev/null || echo ''")
+            .await?;
+        ps_out.require_success()?;
+        let table = parse_ps_table(&ps_out.stdout);
+        let subtree = process_subtree(pane.pane_pid, &table);
+        let kind = classify_pane_foreground(&table, &subtree, &pane.current_command);
+        let processes = subtree
+            .iter()
+            .filter_map(|pid| table.get(pid).map(|row| row.argv.clone()))
+            .collect();
+        Ok((processes, kind))
     }
 
     /// Observe local pane/server identity without changing tmux state. Two
@@ -621,8 +803,9 @@ impl TmuxSeat {
         anyhow::ensure!(pane_id.strip_prefix('%').is_some_and(|id|
             !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())),
             "invalid exact tmux pane id");
+        let tmux = self.tmux_prefix();
         let command = format!(
-            "tmux -u display-message -p -t {} '{}|#{{pid}}|#{{q:socket_path}}'",
+            "{tmux} -u display-message -p -t {} '{}|#{{pid}}|#{{q:socket_path}}'",
             shell_quote(pane_id), PANE_FORMAT,
         );
         let first = self.executor.run_command(&command).await?;
@@ -645,10 +828,11 @@ impl TmuxSeat {
 
     /// List all tmux panes. Returns empty Vec if tmux not running.
     pub async fn list_panes(&self) -> Result<Vec<TmuxPane>> {
+        let tmux = self.tmux_prefix();
         let out = self
             .executor
             .run_command(&format!(
-                "tmux -u list-panes -a -F '{PANE_FORMAT}' 2>/dev/null || echo ''"
+                "{tmux} -u list-panes -a -F '{PANE_FORMAT}' 2>/dev/null || echo ''"
             ))
             .await?;
 
@@ -672,13 +856,17 @@ impl TmuxSeat {
     /// `processes` evidence list — callers should treat that seat as
     /// unverified.
     pub async fn discover_agent_seats(&self) -> Result<Vec<AgentSeat>> {
-        let panes = self.list_panes().await?;
+        // Run `ps` before `list_panes()` so the slower process-table scan does
+        // not age the pane snapshot (preventing a newly forked pane's stale
+        // pre-exec `pane_current_command` from colliding with post-exec `ps`
+        // evidence and subsequent `local_pane_identity` verification).
         let ps_out = self
             .executor
             .run_command("ps -axo pid=,ppid=,pgid=,tpgid=,args= 2>/dev/null || echo ''")
             .await?;
         ps_out.require_success()?;
         let table = parse_ps_table(&ps_out.stdout);
+        let panes = self.list_panes().await?;
 
         Ok(panes
             .into_iter()
@@ -695,15 +883,16 @@ impl TmuxSeat {
             .collect())
     }
 
-    /// Capture a pane preserving ANSI/attributes (capture-pane -e).
-    /// Returns a SeatObservation with raw ANSI output, plain-stripped text,
-    /// and any detected question/prompt lines.
+    /// Capture a pane preserving ANSI/attributes (`tmux -u capture-pane -p -e`)
+    /// along with exact target pane dimensions, cursor and alternate-screen
+    /// metadata. Refuses missing panes instead of fabricating placeholder
+    /// dimensions.
     pub async fn capture_pane(&self, pane_id: &str) -> Result<SeatObservation> {
+        let tmux = self.tmux_prefix();
         let pane_target = shell_quote(pane_id);
-        // -e: preserve escape sequences (color, attribute); second call gives tmux-stripped plain
-        let raw_cmd = format!("tmux capture-pane -p -e -t {pane_target} 2>/dev/null || echo ''");
+        let raw_cmd = format!("{tmux} -u capture-pane -p -e -t {pane_target}");
         let pane_info_cmd = format!(
-            "tmux -u list-panes -t {pane_target} -F '{PANE_FORMAT}' 2>/dev/null || echo ''"
+            "{tmux} -u display-message -p -t {pane_target} '{PANE_FORMAT}|#{{alternate_on}}|#{{cursor_x}}|#{{cursor_y}}|#{{cursor_flag}}'"
         );
 
         let (raw_out, info_out) = tokio::try_join!(
@@ -711,25 +900,37 @@ impl TmuxSeat {
             self.executor.run_command(&pane_info_cmd),
         )?;
 
-        raw_out.require_success()?;
-        info_out.require_success()?;
-        let pane = info_out
-            .stdout
-            .lines()
-            .find_map(parse_pane_line)
-            .unwrap_or_else(|| TmuxPane {
-                session: String::new(),
-                window: 0,
-                pane: 0,
-                pane_id: pane_id.to_string(),
-                current_command: String::new(),
-                cwd: String::new(),
-                active: false,
-                width: 80,
-                height: 24,
-                pane_pid: 0,
-                dead: false,
-            });
+        if !info_out.success() {
+            if matches!(info_out.outcome, None | Some(ExecOutcome::Exited))
+                && !info_out.timed_out
+                && info_out.diagnostic.is_none()
+            {
+                return Err(SeatRefusal::PaneMissing.into());
+            }
+            info_out.require_success()?;
+        }
+        if !raw_out.success() {
+            if matches!(raw_out.outcome, None | Some(ExecOutcome::Exited))
+                && !raw_out.timed_out
+                && raw_out.diagnostic.is_none()
+            {
+                return Err(SeatRefusal::PaneMissing.into());
+            }
+            raw_out.require_success()?;
+        }
+
+        let info_line = info_out.stdout.strip_suffix('\n').unwrap_or(&info_out.stdout);
+        let mut fields = parse_tmux_fields(info_line)
+            .ok_or_else(|| anyhow::anyhow!(SeatRefusal::PaneMissing))?;
+        let pane = parse_pane_fields(&mut fields)
+            .ok_or_else(|| anyhow::anyhow!(SeatRefusal::PaneMissing))?;
+        if pane_id.starts_with('%') && pane.pane_id != pane_id {
+            return Err(SeatRefusal::PaneMissing.into());
+        }
+        let alternate_on = fields.get(11).is_some_and(|s| s.as_ref() == "1");
+        let cursor_x = fields.get(12).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let cursor_y = fields.get(13).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let cursor_visible = fields.get(14).is_none_or(|s| s.as_ref() != "0");
 
         let revision = self
             .observation_seq
@@ -750,6 +951,10 @@ impl TmuxSeat {
             pending_questions,
             revision,
             screen_hash,
+            alternate_on,
+            cursor_x,
+            cursor_y,
+            cursor_visible,
             captured_at: chrono::Utc::now(),
         })
     }
@@ -760,17 +965,25 @@ impl TmuxSeat {
     /// Prefer `send_keys_verified`/`send_input_verified`, which re-check pane
     /// identity and foreground program inside the same remote command.
     pub async fn send_keys(&self, pane_id: &str, keys: &str) -> Result<ExecResult> {
+        let tmux = self.tmux_prefix();
         let pane_target = shell_quote(pane_id);
         let escaped = keys.replace('\'', "'\\''");
-        let cmd = format!("tmux send-keys -t {pane_target} '{escaped}'");
+        let cmd = format!("{tmux} send-keys -t {pane_target} '{escaped}'");
         self.executor.run_command(&cmd).await
     }
 
     /// Send keys with Enter
     pub async fn send_input(&self, pane_id: &str, text: &str) -> Result<ExecResult> {
+        let tmux = self.tmux_prefix();
         let pane_target = shell_quote(pane_id);
-        let escaped = text.replace('\'', "'\\''");
-        let cmd = format!("tmux send-keys -t {pane_target} '{escaped}' Enter");
+        let cmd = if text.is_empty() {
+            format!("{tmux} send-keys -t {pane_target} Enter")
+        } else {
+            format!(
+                "{tmux} send-keys -t {pane_target} -l -- {} && {tmux} send-keys -t {pane_target} Enter",
+                shell_quote(text)
+            )
+        };
         self.executor.run_command(&cmd).await
     }
 
@@ -791,13 +1004,21 @@ impl TmuxSeat {
         expected_command: &str,
         expected_pid: Option<u32>,
     ) -> Result<ExecResult> {
-        let cmd = guarded_send_command(pane_id, expected_command, expected_pid, &shell_quote(keys));
+        let tmux = self.tmux_prefix();
+        let cmd = guarded_send_command_with_prefix(
+            &tmux,
+            pane_id,
+            expected_command,
+            expected_pid,
+            &shell_quote(keys),
+        );
         let result = self.executor.run_command(&cmd).await?;
         refusal_or_success(&result)?;
         Ok(result)
     }
 
-    /// Verified send-input: same guard as send_keys_verified, then text + Enter.
+    /// Verified send-input: same guard as send_keys_verified, then literal text + Enter
+    /// (or bare Enter when `text` is empty, e.g. confirming an already-highlighted option).
     pub async fn send_input_verified(
         &self,
         pane_id: &str,
@@ -805,8 +1026,23 @@ impl TmuxSeat {
         expected_command: &str,
         expected_pid: Option<u32>,
     ) -> Result<ExecResult> {
-        let send_args = format!("{} Enter", shell_quote(text));
-        let cmd = guarded_send_command(pane_id, expected_command, expected_pid, &send_args);
+        let tmux = self.tmux_prefix();
+        let send_args = if text.is_empty() {
+            "Enter".to_string()
+        } else {
+            format!(
+                "-l -- {} && {tmux} send-keys -t {} Enter",
+                shell_quote(text),
+                shell_quote(pane_id),
+            )
+        };
+        let cmd = guarded_send_command_with_prefix(
+            &tmux,
+            pane_id,
+            expected_command,
+            expected_pid,
+            &send_args,
+        );
         let result = self.executor.run_command(&cmd).await?;
         refusal_or_success(&result)?;
         Ok(result)
@@ -819,12 +1055,13 @@ impl TmuxSeat {
         name: &str,
         start_cmd: Option<&str>,
     ) -> Result<String> {
+        let tmux = self.tmux_prefix();
         let session = shell_quote(session);
         let name = shell_quote(name);
         let cmd_part = start_cmd
             .map(|c| format!(" '{}'", c.replace('\'', "'\\''")))
             .unwrap_or_default();
-        let cmd = format!("tmux new-window -t {session} -n {name} -P -F '#{{pane_id}}'{cmd_part}");
+        let cmd = format!("{tmux} new-window -t {session} -n {name} -P -F '#{{pane_id}}'{cmd_part}");
         let out = self.executor.run_command(&cmd).await?;
         out.require_success()?;
         Ok(out.stdout.trim().to_string())

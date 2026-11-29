@@ -322,6 +322,12 @@ impl WasiExecHandler {
                     .into(),
             ));
         }
+        // Durable plugin-root lifecycle admission: if this tool version is
+        // governed by a durable PluginRootRecord, only an Attached installation
+        // in the current runtime generation may admit new calls. Retired or
+        // unattached plugins are refused loudly while keeping historical
+        // receipts readable.
+        self.enforce_plugin_root_lifecycle(&record, &invocation.task_invocation.software_generation)?;
         // The frozen mount closure this run will actually hand the guest.
         let mounts = input.mount_profile.resolve(&self.mounts);
         // A package's declared requirements are admitted against that real
@@ -402,9 +408,14 @@ impl WasiExecHandler {
 
     /// The subject-derived identity this installation's node must carry — the
     /// exact derivation `node_sync::open_node` uses for Initialize/Join.
+    ///
+    /// Resolves `<data_dir>/current-slot` when present so post-A/B-update
+    /// installations inspect the live version slot's `shenko.db` rather than a
+    /// retired root-level database.
     fn expected_node_identity(&self) -> Result<Option<shenko_node::Identity>> {
         let live = self.store.installation_binding()?;
-        let current = Store::inspect_installation_binding(&self.data_dir.join("shenko.db"))?;
+        let active_db = resolve_live_slot_db(&self.data_dir)?;
+        let current = Store::inspect_installation_binding(&active_db)?;
         ensure!(live == current,
             "INSTALLATION_IDENTITY_MISMATCH: managed home database no longer matches the live Store");
         Ok(live.subject.map(|subject| shenko_node::Identity {
@@ -412,6 +423,57 @@ impl WasiExecHandler {
             branch_id: subject.branch_id,
             origin_proof: subject.origin_proof,
         }))
+    }
+
+    fn enforce_plugin_root_lifecycle(
+        &self,
+        record: &shenko_wasm::ToolRecord,
+        runtime_generation: &RuntimeGeneration,
+    ) -> std::result::Result<(), PrepareError> {
+        let records = self
+            .store
+            .plugin_root_records(None, 256)
+            .map_err(|error| PrepareError::Fault(anyhow::anyhow!("{error}")))?;
+        let matching: Vec<_> = records
+            .into_iter()
+            .filter(|entry| {
+                entry.identity.unit_id == record.unit_id
+                    && entry.identity.unit_revision == record.version
+                    && entry.identity.implementation.artifact.digest == record.digest
+            })
+            .collect();
+        if matching.is_empty() {
+            return Ok(());
+        }
+        if matching
+            .iter()
+            .any(|entry| entry.admits_new_calls(runtime_generation))
+        {
+            return Ok(());
+        }
+        let latest = &matching[0];
+        let refusal = match latest.phase {
+            shenko_types::plugin_runtime::PluginRootPhase::Retired => format!(
+                "TOOL_RETIRED:{}@{}: plugin installation {} is retired and admits no new calls",
+                record.name, record.version, latest.installation_id
+            ),
+            shenko_types::plugin_runtime::PluginRootPhase::Attached => format!(
+                "TOOL_GENERATION_MISMATCH:{}@{}: plugin installation {} is attached to {:?}, not runtime generation {}",
+                record.name,
+                record.version,
+                latest.installation_id,
+                latest.attached_runtime_generation,
+                runtime_generation.0
+            ),
+            phase => format!(
+                "TOOL_NOT_ATTACHED:{}@{}: plugin installation {} is in phase {} (expected attached)",
+                record.name,
+                record.version,
+                latest.installation_id,
+                phase.name()
+            ),
+        };
+        Err(PrepareError::Refusal(refusal))
     }
 
     /// Retain every byte in CAS by streaming, plus a bounded text preview.
@@ -1091,6 +1153,46 @@ impl NativeTaskHandler for WasiExecHandler {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SlotPointer {
+    schema_version: u32,
+    slot_dir: PathBuf,
+}
+
+/// Resolve the active slot's SQLite database path from `<data_dir>/current-slot`
+/// using the same containment rules as `shenko_update::slots::resolve_live_slot`,
+/// falling back to `<data_dir>/shenko.db` only when no slot pointer exists.
+fn resolve_live_slot_db(data_dir: &std::path::Path) -> Result<PathBuf> {
+    let pointer_path = data_dir.join("current-slot");
+    let bytes = match fs::read(&pointer_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(data_dir.join("shenko.db"));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let pointer: SlotPointer = serde_json::from_slice(&bytes)?;
+    ensure!(
+        pointer.schema_version == 1,
+        "unsupported current-slot pointer schema {}",
+        pointer.schema_version
+    );
+    let root = data_dir.canonicalize()?;
+    let slot = pointer.slot_dir.canonicalize()?;
+    ensure!(
+        slot == root || slot.parent() == Some(root.join("versions").as_path()),
+        "selected slot is outside this installation's declared slot roots"
+    );
+    let db_path = slot.join("shenko.db");
+    ensure!(
+        db_path.is_file(),
+        "selected slot database {} is missing",
+        db_path.display()
+    );
+    Ok(db_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1215,5 +1317,222 @@ mod tests {
         }
         fs::remove_dir_all(&dir).ok();
         Ok(())
+    }
+
+    fn encode_leb_u32(mut value: u32, out: &mut Vec<u8>) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    fn encode_wasm_section(id: u8, body: &[u8], out: &mut Vec<u8>) {
+        out.push(id);
+        encode_leb_u32(body.len() as u32, out);
+        out.extend_from_slice(body);
+    }
+
+    fn encode_wasm_str(text: &str, out: &mut Vec<u8>) {
+        encode_leb_u32(text.len() as u32, out);
+        out.extend_from_slice(text.as_bytes());
+    }
+
+    /// Encode a minimal valid WASI preview1 command module that writes
+    /// `payload` to stdout via `wasi_snapshot_preview1.fd_write`.
+    fn test_wasi_stdout_module(payload: &[u8]) -> Vec<u8> {
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let mut types = vec![2, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 0, 0];
+        encode_wasm_section(1, &types, &mut wasm);
+        types.clear();
+
+        let mut imports = vec![1];
+        encode_wasm_str("wasi_snapshot_preview1", &mut imports);
+        encode_wasm_str("fd_write", &mut imports);
+        imports.extend_from_slice(&[0x00, 0x00]);
+        encode_wasm_section(2, &imports, &mut wasm);
+
+        encode_wasm_section(3, &[1, 1], &mut wasm);
+        encode_wasm_section(5, &[1, 0x00, 1], &mut wasm);
+
+        let mut exports = vec![2];
+        encode_wasm_str("memory", &mut exports);
+        exports.extend_from_slice(&[0x02, 0]);
+        encode_wasm_str("_start", &mut exports);
+        exports.extend_from_slice(&[0x00, 1]);
+        encode_wasm_section(7, &exports, &mut wasm);
+
+        let func_body = vec![0, 0x41, 1, 0x41, 0, 0x41, 1, 0x41, 8, 0x10, 0, 0x1a, 0x0b];
+        let mut code = vec![1];
+        encode_leb_u32(func_body.len() as u32, &mut code);
+        code.extend_from_slice(&func_body);
+        encode_wasm_section(10, &code, &mut wasm);
+
+        let mut data_bytes = Vec::with_capacity(16 + payload.len());
+        data_bytes.extend_from_slice(&16u32.to_le_bytes());
+        data_bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        data_bytes.extend_from_slice(&[0u8; 8]);
+        data_bytes.extend_from_slice(payload);
+        let mut data = vec![1, 0x00, 0x41, 0, 0x0b];
+        encode_leb_u32(data_bytes.len() as u32, &mut data);
+        data.extend_from_slice(&data_bytes);
+        encode_wasm_section(11, &data, &mut wasm);
+        wasm
+    }
+
+    #[test]
+    fn wasi_exec_resolves_live_slot_after_ab_update_and_enforces_plugin_root_lifecycle() -> Result<()> {
+        let dir = temp_dir("ab-slot-lifecycle");
+        fs::create_dir_all(&dir)?;
+        let result = (|| -> Result<()> {
+            // Simulate post-A/B-update layout: stale retired slot A DB at
+            // `<data_dir>/shenko.db`, active slot B at `<data_dir>/versions/gen-b/shenko.db`,
+            // and `<data_dir>/current-slot` pointing to `versions/gen-b`.
+            let _stale_store_a = Store::open(dir.join("shenko.db"), dir.join("cas"))?;
+            let slot_b = dir.join("versions").join("gen-b");
+            fs::create_dir_all(&slot_b)?;
+            let store_b = Arc::new(Store::open(slot_b.join("shenko.db"), dir.join("cas"))?);
+            shenko_update::slots::publish_current_slot(&dir, &slot_b)?;
+
+            let mut node = Node::open(&dir.join("node"))?;
+            let wasm_bytes = test_wasi_stdout_module(b"post-ab-ok\n");
+            let wasm_path = dir.join("probe.wasm");
+            fs::write(&wasm_path, &wasm_bytes)?;
+            let installed = shenko_wasm::install_wasi_plugin(
+                &mut node,
+                &store_b,
+                &dir.join("tools"),
+                &shenko_wasm::WasiPluginInstallRequest {
+                    name: "slot-probe".into(),
+                    version: "0.1.0".into(),
+                    entrypoint: "/tools/slot-probe".into(),
+                    source: shenko_wasm::ToolSource {
+                        uri: "local://test".into(),
+                        release: "0.1.0".into(),
+                        provenance: "source_build:test".into(),
+                    },
+                    license: Some("MIT".into()),
+                    expected_digest: None,
+                    expected_sha256: None,
+                    artifact_path: wasm_path,
+                    capabilities: shenko_node::PackageDeclaration::unrecorded(),
+                    sync_environment: true,
+                },
+            )?;
+            drop(node);
+
+            let gen_b = RuntimeGeneration::new("gen-b");
+            let plugin_id = EntityId::new();
+            let identity = shenko_types::plugin_runtime::PluginRootIdentity {
+                unit_id: installed.unit_id.clone(),
+                unit_revision: installed.version.clone(),
+                unit_artifact_digest: installed.digest.clone(),
+                plugin_id,
+                implementation: VersionedRef {
+                    artifact: ArtifactRef {
+                        digest: installed.digest.clone(),
+                        locator: installed.cas_object.locator.clone(),
+                    },
+                    symbol: "_start".into(),
+                    schema: SchemaRef {
+                        name: "wasi.preview1.command".into(),
+                        major: 1,
+                        digest: Digest::blake3(b"wasi.preview1.command/1"),
+                    },
+                },
+                provider_ids: vec!["wasi.tool.slot-probe".into()],
+                capability_ids: vec!["wasi.tool.slot-probe".into()],
+            };
+            let installation_id = identity.installation_id();
+
+            store_b.prepare_plugin_root(
+                &identity,
+                &shenko_types::plugin_runtime::PluginPrepareRequest {
+                    runtime_generation: gen_b.clone(),
+                    artifact: shenko_types::plugin_runtime::PluginArtifactBinding::StoreCas {
+                        object: installed.cas_object.clone(),
+                    },
+                    reason: "prepared".into(),
+                    evidence: vec![],
+                },
+            )?;
+
+            let handler = WasiExecHandler::new(Arc::clone(&store_b), vec![], dir.clone());
+            let mut inv = invocation(serde_json::json!({ "tool": "slot-probe@0.1.0" }))?;
+            inv.task_invocation.software_generation = gen_b.clone();
+
+            // Prepared (not attached) -> refused loudly with TOOL_NOT_ATTACHED.
+            match handler.prepare(&inv) {
+                Err(PrepareError::Refusal(detail)) => {
+                    ensure!(detail.contains("TOOL_NOT_ATTACHED"), "{detail}");
+                }
+                other => anyhow::bail!("expected TOOL_NOT_ATTACHED, got {other:?}"),
+            }
+
+            store_b.publish_plugin_root(
+                installation_id,
+                &shenko_types::plugin_runtime::PluginPublishRequest {
+                    runtime_generation: gen_b.clone(),
+                    observed_registry_revision: 1,
+                    observed_capability_revision: 1,
+                    observed_hook_graph_digest: None,
+                    reason: "published".into(),
+                    evidence: vec![],
+                },
+            )?;
+            store_b.attach_plugin_root(
+                installation_id,
+                &shenko_types::plugin_runtime::PluginAttachRequest {
+                    runtime_generation: gen_b.clone(),
+                    observed_registry_revision: 2,
+                    observed_capability_revision: 2,
+                    reason: "attached".into(),
+                    evidence: vec![],
+                },
+            )?;
+
+            // Attached to gen-b -> prepare resolves current-slot (versions/gen-b) and admits!
+            let (frozen, loaded_bytes, _) = handler
+                .prepare(&inv)
+                .map_err(|err| anyhow::anyhow!("attached plugin should prepare: {err:?}"))?;
+            ensure!(frozen.resolved_tool.digest == installed.digest);
+            ensure!(loaded_bytes == wasm_bytes);
+
+            // Wrong runtime generation -> refused with TOOL_GENERATION_MISMATCH.
+            let mut wrong_gen = invocation(serde_json::json!({ "tool": "slot-probe@0.1.0" }))?;
+            wrong_gen.task_invocation.software_generation = RuntimeGeneration::new("gen-a");
+            match handler.prepare(&wrong_gen) {
+                Err(PrepareError::Refusal(detail)) => {
+                    ensure!(detail.contains("TOOL_GENERATION_MISMATCH"), "{detail}");
+                }
+                other => anyhow::bail!("expected TOOL_GENERATION_MISMATCH, got {other:?}"),
+            }
+
+            // Retired -> refused with TOOL_RETIRED even with explicit name@version.
+            store_b.retire_plugin_root(
+                installation_id,
+                &shenko_types::plugin_runtime::PluginRetireRequest {
+                    runtime_generation: gen_b,
+                    reason: "fault observed".into(),
+                    artifact_retained: true,
+                    evidence: vec![],
+                },
+            )?;
+            match handler.prepare(&inv) {
+                Err(PrepareError::Refusal(detail)) => {
+                    ensure!(detail.contains("TOOL_RETIRED"), "{detail}");
+                }
+                other => anyhow::bail!("expected TOOL_RETIRED, got {other:?}"),
+            }
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        result
     }
 }

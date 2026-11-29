@@ -721,3 +721,17 @@ Provider 可自动依赖以下分别可安装、可查阅的单元，命名为�
 真实测试采用当前账户支持的 model、API、SDK 与 endpoint，记录精确绑定和被测候选。官方文档支持的行为不等于本产品已经通过；本次只增加规格与研究资料。
 
 <!-- /migrated-contract: SPEC:47.7 -->
+
+<a id="provider-compat-smoothing-20261129"></a>
+## Provider compat smoothing 与能力声明边界（2026-11-29）
+
+本节对齐 [§13.6](#spec-13-6)、[§13.7](#spec-13-7)、[§41.9](#spec-41-9)、[§41.10](#spec-41-10)、[§47.3](#spec-47-3)–[§47.4](#spec-47-4) 与基于 `pi-ai`（见 [research-sources.md](../requirements/research-sources.md#pi-ai-compat-reference-20261129)）的异构模型线协议平滑层，完整裁决见 [Decision 0011 §1](../decisions/0011-s2-spec-reconciliation-2026-11-29.md#reconcile-compat-smoothing)。
+
+- **方言平滑与能力事实分离**：`ProviderCompatProfile` 仅描述线协议方言投影（例如 `max_tokens` vs `max_completion_tokens`、`developer` vs `system` 角色、`stream_options.include_usage`、`store`、`thinkingFormat`、`reasoning`/`reasoning_content` 提取及工具/思考回放整形），不替代也不修改 `BackendCapabilitySnapshot`。
+- **三值来源（provenance）**：生效的 `ProviderCompatProfile` 及其字段必须显式标注来源 `declared | probed | profile_default`。其中：
+  - `declared`（绑定或配置显式指定）始终优先于 `profile_default`；
+  - `probed` 来自真实部署探测或实测响应事实；
+  - `profile_default`（含参考 `pi-ai` `compat-schema.ts` / `detectCompat` 的 URL 或协议族默认方言）只是线协议序列化假设，**绝不**把未探测绑定的任何能力从 `Unknown` 提升为 `Available`，**绝不**由 URL 或模型名推导物理 `ResourceDomainIdentity` 或合并容量预算，也**绝不**生成产品级模型 allowlist。
+- **封口与修订**：解析后的 `ProviderCompatProfile`、字段来源与映射摘要在派发前冻结进 `ProviderProfile` 与 `RequestSeal.provider_wire_profile`；调整 compat 配置必须生成新的 binding revision 与 `request_id`（`supersedes_request_id`），不得在重试或恢复时改写已封口请求的 wire 语义。
+- **原文保真与 `native.*` 优先**：显式 `native.{ninfer,strata,vllm,1cat}` 字段原样透传；若与 compat 投影冲突，在封口前显式报错而非静默丢弃。原始响应体、SSE 帧、reasoning 原文与错误体保持逐字节可查；缺失的 usage/cache-read 字段保持 `None`/`unknown`，不得填成 `0`。对 `§47.4` 禁止参数的显式调用方意图仍返回结构化 capability mismatch。
+- **计价 effort 边界**：`profile_default` 方言默认不得用于计价 `EffortLevel` 准入；计价 effort 映射继续受 [quota-resources.md#quota-compat-effort-boundary-20261129](quota-resources.md#quota-compat-effort-boundary-20261129) 约束。

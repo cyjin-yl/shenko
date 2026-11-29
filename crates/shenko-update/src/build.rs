@@ -17,8 +17,19 @@ use crate::smoke::{CleanupNotes, OwnedTree};
 
 const OUTPUT_TAIL_BYTES: usize = 8 * 1024;
 const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
-const PROBE_OUTPUT_BYTES: usize = 128 * 1024;
+pub const PROBE_OUTPUT_BYTES: usize = 128 * 1024;
+pub const METADATA_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+pub const DEFAULT_BUILD_TIMEOUT_MS: u64 = 30 * 60 * 1000;
+pub const DEFAULT_BUILD_STREAM_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_PROBE_TIMEOUT_MS: u64 = 15_000;
+pub const ENV_BUILD_TIMEOUT_MS: &str = "SHENKO_BUILD_TIMEOUT_MS";
+pub const ENV_BUILD_STREAM_BYTES: &str = "SHENKO_BUILD_STREAM_BYTES";
+pub const ENV_BUILD_PROBE_TIMEOUT_MS: &str = "SHENKO_BUILD_PROBE_TIMEOUT_MS";
+pub const ENV_BUILD_JOBS: &str = "SHENKO_BUILD_JOBS";
+pub const ENV_BUILD_TARGET_DIR: &str = "SHENKO_BUILD_TARGET_DIR";
 const RETIRE_JOIN: Duration = Duration::from_secs(10);
+
+fn default_probe_timeout_ms() -> u64 { DEFAULT_PROBE_TIMEOUT_MS }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,6 +46,19 @@ pub struct BuildRequest {
     pub target: Option<String>,
     pub extra_args: Vec<String>,
     pub binary_name: String,
+    /// Optional finite build timeout override (milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Optional finite source/version/metadata probe timeout override (milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_timeout_ms: Option<u64>,
+    /// Optional Cargo `--jobs` parallelism override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<u32>,
+    /// Optional target root parent preference; each build still creates an
+    /// exclusive `.shenko-builds/<build_id>` directory beneath its canonical root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_dir: Option<PathBuf>,
 }
 
 impl BuildRequest {
@@ -42,21 +66,164 @@ impl BuildRequest {
         Self {
             source_dir: source_dir.into(), generation, profile: BuildProfile::Release,
             target: None, extra_args: Vec::new(), binary_name: "shenko".into(),
+            timeout_ms: None, probe_timeout_ms: None, jobs: None, target_dir: None,
+        }
+    }
+}
+
+/// Where one effective build limit or root preference came from, recorded
+/// verbatim in the build receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildLimitOrigin {
+    Default,
+    ProviderConfig,
+    Environment,
+    Request,
+    ExtraArgs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildLimitsProvenance {
+    pub timeout_ms: BuildLimitOrigin,
+    pub stream_bytes: BuildLimitOrigin,
+    pub probe_timeout_ms: BuildLimitOrigin,
+    pub jobs: BuildLimitOrigin,
+    pub target_root: BuildLimitOrigin,
+}
+
+impl Default for BuildLimitsProvenance {
+    fn default() -> Self {
+        Self {
+            timeout_ms: BuildLimitOrigin::Default,
+            stream_bytes: BuildLimitOrigin::Default,
+            probe_timeout_ms: BuildLimitOrigin::Default,
+            jobs: BuildLimitOrigin::Default,
+            target_root: BuildLimitOrigin::Default,
         }
     }
 }
 
 /// Finite collection limits of this build provider, recorded in each attempt.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildLimits {
     pub timeout_ms: u64,
     pub stream_bytes: usize,
+    #[serde(default = "default_probe_timeout_ms")]
+    pub probe_timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<u32>,
 }
 
 impl Default for BuildLimits {
     fn default() -> Self {
-        Self { timeout_ms: 30 * 60 * 1000, stream_bytes: 16 * 1024 * 1024 }
+        Self {
+            timeout_ms: DEFAULT_BUILD_TIMEOUT_MS,
+            stream_bytes: DEFAULT_BUILD_STREAM_BYTES,
+            probe_timeout_ms: DEFAULT_PROBE_TIMEOUT_MS,
+            jobs: None,
+        }
     }
+}
+
+impl BuildLimits {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.timeout_ms == 0 || self.stream_bytes == 0 {
+            return Err("build collection limits must be positive".into());
+        }
+        if self.probe_timeout_ms == 0 {
+            return Err("build probe timeout must be positive".into());
+        }
+        if self.jobs == Some(0) {
+            return Err("build jobs must be positive".into());
+        }
+        Ok(())
+    }
+
+    pub fn probe(&self) -> Self {
+        Self {
+            timeout_ms: self.probe_timeout_ms,
+            stream_bytes: PROBE_OUTPUT_BYTES,
+            probe_timeout_ms: self.probe_timeout_ms,
+            jobs: None,
+        }
+    }
+
+    pub fn metadata_probe(&self) -> Self {
+        Self {
+            timeout_ms: self.probe_timeout_ms,
+            stream_bytes: METADATA_OUTPUT_BYTES,
+            probe_timeout_ms: self.probe_timeout_ms,
+            jobs: None,
+        }
+    }
+
+    pub fn from_env() -> Result<(Self, BuildLimitsProvenance), String> {
+        Self::from_env_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub fn from_env_lookup<F>(lookup: F) -> Result<(Self, BuildLimitsProvenance), String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut limits = Self::default();
+        let mut provenance = BuildLimitsProvenance::default();
+        if let Some(raw) = lookup(ENV_BUILD_TIMEOUT_MS) {
+            let parsed = parse_positive_u64(ENV_BUILD_TIMEOUT_MS, &raw)?;
+            limits.timeout_ms = parsed;
+            provenance.timeout_ms = BuildLimitOrigin::Environment;
+        }
+        if let Some(raw) = lookup(ENV_BUILD_STREAM_BYTES) {
+            let parsed = parse_positive_usize(ENV_BUILD_STREAM_BYTES, &raw)?;
+            limits.stream_bytes = parsed;
+            provenance.stream_bytes = BuildLimitOrigin::Environment;
+        }
+        if let Some(raw) = lookup(ENV_BUILD_PROBE_TIMEOUT_MS) {
+            let parsed = parse_positive_u64(ENV_BUILD_PROBE_TIMEOUT_MS, &raw)?;
+            limits.probe_timeout_ms = parsed;
+            provenance.probe_timeout_ms = BuildLimitOrigin::Environment;
+        }
+        if let Some(raw) = lookup(ENV_BUILD_JOBS) {
+            let parsed = parse_positive_u32(ENV_BUILD_JOBS, &raw)?;
+            limits.jobs = Some(parsed);
+            provenance.jobs = BuildLimitOrigin::Environment;
+        }
+        limits.validate()?;
+        Ok((limits, provenance))
+    }
+}
+
+fn parse_positive_u64(name: &str, raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    let value = trimmed
+        .parse::<u64>()
+        .map_err(|_| format!("{name} must be a positive integer, got {raw:?}"))?;
+    if value == 0 {
+        return Err(format!("{name} must be positive, got 0"));
+    }
+    Ok(value)
+}
+
+fn parse_positive_usize(name: &str, raw: &str) -> Result<usize, String> {
+    let trimmed = raw.trim();
+    let value = trimmed
+        .parse::<usize>()
+        .map_err(|_| format!("{name} must be a positive integer, got {raw:?}"))?;
+    if value == 0 {
+        return Err(format!("{name} must be positive, got 0"));
+    }
+    Ok(value)
+}
+
+fn parse_positive_u32(name: &str, raw: &str) -> Result<u32, String> {
+    let trimmed = raw.trim();
+    let value = trimmed
+        .parse::<u32>()
+        .map_err(|_| format!("{name} must be a positive integer, got {raw:?}"))?;
+    if value == 0 {
+        return Err(format!("{name} must be positive, got 0"));
+    }
+    Ok(value)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +367,10 @@ pub struct BuildOutcome {
     pub stdout_tail: String,
     pub stderr_tail: String,
     pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_limits: Option<BuildLimits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits_provenance: Option<BuildLimitsProvenance>,
     pub invocation: Option<CommandObservation>,
     pub cargo_version: Option<CommandObservation>,
     pub cargo_metadata: Option<CommandObservation>,
@@ -215,6 +386,7 @@ impl BuildOutcome {
         Self {
             build_id: EntityId::new(), request: Some(request), artifact: None, exit_code: -1,
             stdout_tail: String::new(), stderr_tail: String::new(), command,
+            effective_limits: None, limits_provenance: None,
             invocation: None, cargo_version: None, cargo_metadata: None, output_layout: None,
             source_before: None, source_after: None,
             compiler_artifact: None, refusal: None,
@@ -246,6 +418,8 @@ impl BuildOutcome {
         let body = serde_json::json!({
             "schema_version": 1, "build_id": self.build_id, "request": self.request,
             "artifact": self.artifact, "exit_code": self.exit_code, "command": self.command,
+            "effective_limits": self.effective_limits,
+            "limits_provenance": self.limits_provenance,
             "stdout_tail": self.stdout_tail, "stderr_tail": self.stderr_tail,
             "invocation": self.invocation.as_ref().map(|value| value.seal(cas)).transpose()?,
             "cargo_version": self.cargo_version.as_ref().map(|value| value.seal(cas)).transpose()?,
@@ -287,6 +461,8 @@ pub struct CargoBuildProvider {
     /// Root preference; each build uses its own newly created child directory.
     pub target_dir: Option<PathBuf>,
     pub limits: BuildLimits,
+    /// Provenance of provider-level limits (default, config, or environment).
+    pub limits_provenance: BuildLimitsProvenance,
 }
 
 impl Default for CargoBuildProvider {
@@ -295,7 +471,142 @@ impl Default for CargoBuildProvider {
 
 impl CargoBuildProvider {
     pub fn new(cargo: impl Into<PathBuf>) -> Self {
-        Self { cargo: cargo.into(), target_dir: None, limits: BuildLimits::default() }
+        Self {
+            cargo: cargo.into(),
+            target_dir: None,
+            limits: BuildLimits::default(),
+            limits_provenance: BuildLimitsProvenance::default(),
+        }
+    }
+
+    pub fn with_target_dir(mut self, target_dir: impl Into<PathBuf>) -> Self {
+        self.target_dir = Some(target_dir.into());
+        self.limits_provenance.target_root = BuildLimitOrigin::ProviderConfig;
+        self
+    }
+
+    pub fn with_limits(mut self, limits: BuildLimits) -> Self {
+        let default = BuildLimits::default();
+        if limits.timeout_ms != default.timeout_ms {
+            self.limits_provenance.timeout_ms = BuildLimitOrigin::ProviderConfig;
+        }
+        if limits.stream_bytes != default.stream_bytes {
+            self.limits_provenance.stream_bytes = BuildLimitOrigin::ProviderConfig;
+        }
+        if limits.probe_timeout_ms != default.probe_timeout_ms {
+            self.limits_provenance.probe_timeout_ms = BuildLimitOrigin::ProviderConfig;
+        }
+        if limits.jobs != default.jobs {
+            self.limits_provenance.jobs = BuildLimitOrigin::ProviderConfig;
+        }
+        self.limits = limits;
+        self
+    }
+
+    /// Construct a provider from explicit environment overrides (`CARGO`,
+    /// `SHENKO_BUILD_TIMEOUT_MS`, `SHENKO_BUILD_STREAM_BYTES`,
+    /// `SHENKO_BUILD_PROBE_TIMEOUT_MS`, `SHENKO_BUILD_JOBS`,
+    /// `SHENKO_BUILD_TARGET_DIR`). Malformed or zero values are refused
+    /// explicitly rather than silently falling back to defaults.
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_env_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub fn from_env_lookup<F>(lookup: F) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let cargo = match lookup("CARGO") {
+            Some(raw) if !raw.trim().is_empty() => PathBuf::from(raw),
+            Some(_) => return Err("CARGO environment variable cannot be empty".into()),
+            None => PathBuf::from("cargo"),
+        };
+        let (limits, mut provenance) = BuildLimits::from_env_lookup(&lookup)?;
+        let target_dir = match lookup(ENV_BUILD_TARGET_DIR) {
+            Some(raw) if !raw.trim().is_empty() => {
+                provenance.target_root = BuildLimitOrigin::Environment;
+                Some(PathBuf::from(raw))
+            }
+            Some(_) => return Err(format!("{ENV_BUILD_TARGET_DIR} cannot be empty")),
+            None => None,
+        };
+        Ok(Self { cargo, target_dir, limits, limits_provenance: provenance })
+    }
+
+    fn resolve_limits(
+        &self,
+        request: &BuildRequest,
+        extras: &NormalizedArguments,
+        environment_root: Option<&Path>,
+    ) -> Result<(BuildLimits, BuildLimitsProvenance, Option<PathBuf>), String> {
+        let default = BuildLimits::default();
+        let mut limits = self.limits.clone();
+        let mut provenance = self.limits_provenance.clone();
+        if limits.timeout_ms != default.timeout_ms && provenance.timeout_ms == BuildLimitOrigin::Default {
+            provenance.timeout_ms = BuildLimitOrigin::ProviderConfig;
+        }
+        if limits.stream_bytes != default.stream_bytes && provenance.stream_bytes == BuildLimitOrigin::Default {
+            provenance.stream_bytes = BuildLimitOrigin::ProviderConfig;
+        }
+        if limits.probe_timeout_ms != default.probe_timeout_ms && provenance.probe_timeout_ms == BuildLimitOrigin::Default {
+            provenance.probe_timeout_ms = BuildLimitOrigin::ProviderConfig;
+        }
+        if limits.jobs != default.jobs && provenance.jobs == BuildLimitOrigin::Default {
+            provenance.jobs = BuildLimitOrigin::ProviderConfig;
+        }
+        if let Some(timeout_ms) = request.timeout_ms {
+            limits.timeout_ms = timeout_ms;
+            provenance.timeout_ms = BuildLimitOrigin::Request;
+        }
+        if let Some(probe_timeout_ms) = request.probe_timeout_ms {
+            limits.probe_timeout_ms = probe_timeout_ms;
+            provenance.probe_timeout_ms = BuildLimitOrigin::Request;
+        }
+        match (request.jobs, extras.jobs) {
+            (Some(req_jobs), Some(arg_jobs)) if req_jobs != arg_jobs => {
+                return Err(format!(
+                    "conflicting --jobs values between request ({req_jobs}) and extra_args ({arg_jobs})"
+                ));
+            }
+            (_, Some(arg_jobs)) => {
+                limits.jobs = Some(arg_jobs);
+                provenance.jobs = BuildLimitOrigin::ExtraArgs;
+            }
+            (Some(req_jobs), None) => {
+                limits.jobs = Some(req_jobs);
+                provenance.jobs = BuildLimitOrigin::Request;
+            }
+            (None, None) => {}
+        }
+        let argument_root = match (&request.target_dir, &extras.target_root) {
+            (Some(req_root), Some(arg_root)) if req_root != arg_root => {
+                return Err(format!(
+                    "conflicting target_dir root preferences between request ({}) and extra_args ({})",
+                    req_root.display(),
+                    arg_root.display()
+                ));
+            }
+            (_, Some(arg_root)) => {
+                provenance.target_root = BuildLimitOrigin::ExtraArgs;
+                Some(arg_root.clone())
+            }
+            (Some(req_root), None) => {
+                provenance.target_root = BuildLimitOrigin::Request;
+                Some(req_root.clone())
+            }
+            (None, None) => {
+                if self.target_dir.is_some() {
+                    if provenance.target_root == BuildLimitOrigin::Default {
+                        provenance.target_root = BuildLimitOrigin::ProviderConfig;
+                    }
+                } else if environment_root.is_some() {
+                    provenance.target_root = BuildLimitOrigin::Environment;
+                }
+                None
+            }
+        };
+        limits.validate()?;
+        Ok((limits, provenance, argument_root))
     }
 }
 
@@ -314,22 +625,28 @@ impl BuildProvider for CargoBuildProvider {
             Ok(extras) => extras,
             Err(error) => return Err(outcome.refuse(error)),
         };
-        if self.limits.timeout_ms == 0 || self.limits.stream_bytes == 0 {
-            return Err(outcome.refuse("build collection limits must be positive"));
-        }
+        let environment_root = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+        let (effective_limits, provenance, argument_root) =
+            match self.resolve_limits(request, &extras, environment_root.as_deref()) {
+                Ok(resolved) => resolved,
+                Err(error) => return Err(outcome.refuse(error)),
+            };
+        outcome.effective_limits = Some(effective_limits.clone());
+        outcome.limits_provenance = Some(provenance);
         let source = match std::fs::canonicalize(&request.source_dir) {
             Ok(path) => path,
             Err(error) => return Err(outcome.refuse(format!("source directory unavailable: {error}"))),
         };
-        outcome.source_before = Some(observe_source(&source).await);
+        let probe = effective_limits.probe();
+        let metadata_probe = effective_limits.metadata_probe();
+        outcome.source_before = Some(observe_source(&source, &probe).await);
         outcome.cargo_version = Some(observe_command(&self.cargo, &["--version".into(), "--verbose".into()],
-            &source, None, &probe_limits()).await);
-        let environment_root = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+            &source, None, &probe).await);
         let metadata_root_preference = self.target_dir.as_deref().or(environment_root.as_deref());
         let mut metadata_args = vec!["metadata".into(), "--no-deps".into(), "--format-version=1".into(), "--locked".into()];
         metadata_args.extend(extras.metadata.iter().cloned());
         let metadata_observation = observe_command(&self.cargo, &metadata_args, &source,
-            metadata_root_preference, &BuildLimits { timeout_ms: 15_000, stream_bytes: 4 * 1024 * 1024 }).await;
+            metadata_root_preference, &metadata_probe).await;
         outcome.cargo_metadata = Some(metadata_observation);
         let metadata = match outcome.cargo_metadata.as_ref().filter(|observation| observation.succeeded()) {
             Some(observation) => match serde_json::from_slice::<serde_json::Value>(&observation.stdout.bytes) {
@@ -342,7 +659,7 @@ impl BuildProvider for CargoBuildProvider {
             return Err(outcome.refuse("Cargo metadata format version is not 1"));
         }
         let layout = match owned_output_layout(outcome.build_id, &source, self.target_dir.as_deref(),
-            environment_root.as_deref(), extras.target_root.as_deref(), &metadata) {
+            environment_root.as_deref(), argument_root.as_deref(), &metadata) {
             Ok(layout) => layout,
             Err(error) => return Err(outcome.refuse(format!("owned build output cannot be prepared: {error}"))),
         };
@@ -353,18 +670,22 @@ impl BuildProvider for CargoBuildProvider {
             None => return Err(outcome.refuse("owned output path is not representable in Cargo JSON evidence")),
         };
         // Original extra arguments remain in the request. Only the explicit
-        // root preference is replaced by this attempt's unique output tree.
+        // root preference and jobs flag are emitted canonically alongside this
+        // attempt's unique output tree.
         args.truncate(args.len() - request.extra_args.len());
         args.extend(extras.build);
+        if let Some(jobs) = effective_limits.jobs {
+            args.extend(["--jobs".into(), jobs.to_string()]);
+        }
         args.extend(["--target-dir".into(), owned_arg]);
         outcome.command = vec![self.cargo.to_string_lossy().into_owned()];
         outcome.command.extend(args.iter().cloned());
-        let invocation = observe_command(&self.cargo, &args, &source, Some(&owned), &self.limits).await;
+        let invocation = observe_command(&self.cargo, &args, &source, Some(&owned), &effective_limits).await;
         outcome.exit_code = invocation.exit_code.unwrap_or(-1);
         outcome.stdout_tail = tail(&String::from_utf8_lossy(&invocation.stdout.bytes));
         outcome.stderr_tail = tail(&String::from_utf8_lossy(&invocation.stderr.bytes));
         outcome.invocation = Some(invocation);
-        outcome.source_after = Some(observe_source(&source).await);
+        outcome.source_after = Some(observe_source(&source, &probe).await);
         let invocation = match outcome.invocation.as_ref() {
             Some(value) => value,
             None => return Err(outcome.refuse("build invocation observation is missing")),
@@ -468,10 +789,16 @@ struct NormalizedArguments {
     build: Vec<String>,
     metadata: Vec<String>,
     target_root: Option<PathBuf>,
+    jobs: Option<u32>,
 }
 
 fn normalized_arguments(arguments: &[String]) -> Result<NormalizedArguments, String> {
-    let mut normalized = NormalizedArguments { build: Vec::new(), metadata: Vec::new(), target_root: None };
+    let mut normalized = NormalizedArguments {
+        build: Vec::new(),
+        metadata: Vec::new(),
+        target_root: None,
+        jobs: None,
+    };
     let mut manifest_seen = false;
     let mut index = 0;
     while let Some(argument) = arguments.get(index) {
@@ -481,6 +808,14 @@ fn normalized_arguments(arguments: &[String]) -> Result<NormalizedArguments, Str
         if ["--message-format", "--artifact-dir", "--out-dir", "--lockfile-path"].iter().any(|name|
             argument.as_str() == *name || argument.starts_with(&format!("{name}="))) {
             return Err("extra arguments cannot override managed compiler evidence, output, or lockfile semantics".into());
+        }
+        if let Some(raw_jobs) = parse_jobs_argument(arguments, &mut index)? {
+            let parsed = parse_positive_u32("--jobs", &raw_jobs)?;
+            if normalized.jobs.replace(parsed).is_some() {
+                return Err("multiple --jobs/-j arguments are ambiguous".into());
+            }
+            index += 1;
+            continue;
         }
         let mut handled = false;
         for name in ["--target-dir", "--manifest-path", "--config"] {
@@ -519,6 +854,31 @@ fn normalized_arguments(arguments: &[String]) -> Result<NormalizedArguments, Str
         index += 1;
     }
     Ok(normalized)
+}
+
+fn parse_jobs_argument(arguments: &[String], index: &mut usize) -> Result<Option<String>, String> {
+    let argument = &arguments[*index];
+    if argument == "--jobs" || argument == "-j" {
+        *index += 1;
+        let value = arguments
+            .get(*index)
+            .filter(|value| !value.starts_with('-'))
+            .ok_or_else(|| format!("{argument} requires a positive integer value"))?;
+        return Ok(Some(value.clone()));
+    }
+    if let Some(value) = argument.strip_prefix("--jobs=") {
+        if value.is_empty() {
+            return Err("--jobs cannot be empty".into());
+        }
+        return Ok(Some(value.to_owned()));
+    }
+    if let Some(value) = argument.strip_prefix("-j") {
+        if value.is_empty() {
+            return Err("-j requires a positive integer value".into());
+        }
+        return Ok(Some(value.to_owned()));
+    }
+    Ok(None)
 }
 
 fn owned_output_layout(
@@ -567,12 +927,13 @@ fn validate_metadata_target(
     Ok(())
 }
 
-fn probe_limits() -> BuildLimits { BuildLimits { timeout_ms: 15_000, stream_bytes: PROBE_OUTPUT_BYTES } }
+#[cfg(test)]
+fn probe_limits() -> BuildLimits { BuildLimits::default().probe() }
 
-async fn observe_source(source: &Path) -> SourceObservation {
+async fn observe_source(source: &Path, probe: &BuildLimits) -> SourceObservation {
     SourceObservation {
-        head: observe_command(Path::new("git"), &["rev-parse".into(), "--verify".into(), "HEAD".into()], source, None, &probe_limits()).await,
-        status: observe_command(Path::new("git"), &["status".into(), "--porcelain=v1".into(), "-z".into(), "--untracked-files=all".into()], source, None, &probe_limits()).await,
+        head: observe_command(Path::new("git"), &["rev-parse".into(), "--verify".into(), "HEAD".into()], source, None, probe).await,
+        status: observe_command(Path::new("git"), &["status".into(), "--porcelain=v1".into(), "-z".into(), "--untracked-files=all".into()], source, None, probe).await,
         manifest: observe_file(&source.join("Cargo.toml")),
         lockfile: observe_file(&source.join("Cargo.lock")),
     }

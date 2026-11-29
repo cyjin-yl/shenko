@@ -42,18 +42,20 @@
 //! so re-observing one never writes a duplicate record.
 
 use crate::seat::{
-    AnswerConfirmation, PreflightRefusalKind, QuestionSourceKind, SeatAdapter, SeatAnswer,
-    SeatHandle, SeatObservation, SeatOption, SeatPreflight, SeatQuestionCandidate, SeatResponse,
-    SeatWriteFence, inferred_question_id, question_fingerprint,
+    AnswerConfirmation, PreflightRefusalKind, QuestionSourceKind, SeatAdapter, SeatAdapterId,
+    SeatAnswer, SeatControlMode, SeatHandle, SeatObservation, SeatOption, SeatPreflight,
+    SeatQuestionCandidate, SeatResponse, SeatWriteFence, inferred_question_id,
+    question_fingerprint,
 };
 use anyhow::{Context, Result, ensure};
 use shenko_store::{
     SeatAnswerDecisionRecord, SeatAnswerDecisionState, SeatAnswerFact, SeatAnswerOutcome,
-    SeatConfidenceFact, SeatDecisionExpectation, SeatLocation, SeatOptionFact, SeatQuestionFact,
-    SeatQuestionRecord, SeatQuestionState, SeatRecord, SeatStatus, SeatFleetEntry, Store,
+    SeatCapability, SeatConfidenceFact, SeatDecisionExpectation, SeatFleetEntry,
+    SeatLeaseRequest, SeatLocation, SeatOptionFact, SeatQuestionFact, SeatQuestionRecord,
+    SeatQuestionState, SeatRecord, SeatStatus, Store,
 };
 use shenko_types::commit::CommitRef;
-use shenko_types::ids::{EntityId, LedgerSeq, RecordRevision};
+use shenko_types::ids::{EntityId, LedgerSeq, RecordRevision, SeatIncarnation};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -96,6 +98,72 @@ pub struct SeatFleetView {
     /// runtime registry alone never justifies a claim that it is alive.
     pub transport_live: Option<bool>,
     pub durable_only: bool,
+    /// Honest ownership mode declared by the currently attached adapter
+    /// (`tmux_tui` for existing tmux TUIs, never `claude_sdk`/`omp_rpc`).
+    /// Omitted on durable-only records that have no attached adapter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_mode: Option<SeatControlMode>,
+    /// True only when an attached adapter owns a structured SDK/RPC channel.
+    /// Always `Some(false)` for attached existing tmux panes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdk_owned: Option<bool>,
+}
+
+/// Request to attach an existing authorized tmux pane (local or SSH) and bind
+/// it durably to a Shenko task and v2 writer lease.
+#[derive(Debug, Clone)]
+pub struct TmuxAttachRequest {
+    /// Owning task that holds the durable seat and writer lease.
+    pub task_id: EntityId,
+    /// Pre-chosen seat record id (required for a new binding; mutually
+    /// exclusive with `supersedes_seat_id`).
+    pub seat_id: Option<EntityId>,
+    /// Predecessor seat id when relocating existing work to a new pane.
+    pub supersedes_seat_id: Option<EntityId>,
+    /// Pre-chosen v2 writer lease id.
+    pub lease_id: EntityId,
+    /// Strictly increasing writer lease epoch (`> 0`).
+    pub lease_epoch: u64,
+    /// Exact input fence capability bound to the lease.
+    pub fence_capability: String,
+    /// Existing tmux target (`%pane_id` or `session:window.pane`).
+    pub target: String,
+    /// Explicit tmux server socket (`Default`, `Name(-L)`, or `Path(-S)`).
+    pub socket: crate::TmuxSocket,
+    /// `None` for local tmux; `Some(target)` for remote tmux over OpenSSH.
+    pub ssh_target: Option<crate::SshTarget>,
+}
+
+/// Honest receipt of an existing tmux pane attachment.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TmuxAttachReceipt {
+    pub seat_id: EntityId,
+    pub lease_id: EntityId,
+    pub lease_epoch: u64,
+    pub task_id: EntityId,
+    pub location_id: String,
+    pub location: SeatLocation,
+    pub handle: SeatHandle,
+    pub adapter: SeatAdapterId,
+    pub adapter_version: String,
+    pub control_mode: SeatControlMode,
+    pub sdk_owned: bool,
+    pub capability: SeatCapability,
+    pub observed_agent_kind: Option<crate::SeatKind>,
+    pub processes: Vec<String>,
+}
+
+/// Durable metadata paired with one live observed question.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ObservedQuestionBinding {
+    pub semantic_question_id: String,
+    pub durable_question_id: EntityId,
+    pub question_revision: u64,
+    pub question_record_revision: u64,
+    pub fingerprint: String,
+    pub state: String,
+    pub seat_incarnation: u64,
+    pub lease_epoch: u64,
 }
 
 /// One answer request, with the authority the decider acted under.
@@ -115,6 +183,14 @@ pub struct SeatRespondRequest {
     pub authority_revision: Option<u64>,
     /// The trusted operation that carries the effect.
     pub operation_id: EntityId,
+    /// Optional caller-observed semantic question revision for CAS fencing.
+    pub expected_question_revision: Option<u64>,
+    /// Optional caller-observed question fingerprint for CAS fencing.
+    pub expected_fingerprint: Option<String>,
+    /// Optional caller-observed seat incarnation for CAS fencing.
+    pub expected_seat_incarnation: Option<u64>,
+    /// Optional caller-observed writer lease epoch for CAS fencing.
+    pub expected_lease_epoch: Option<u64>,
 }
 
 /// What one answered question produced: the transport result and the durable
@@ -180,18 +256,281 @@ impl SeatRuntime {
             "seat adapter 没有发现任何 seat"
         );
         let handle = discovered.remove(0);
+        self.attach_handle(adapter, handle, attachment).await
+    }
+
+    /// Attach a specifically resolved [`SeatHandle`] to its durable bindings,
+    /// rebinding any still-open durable questions from the Store.
+    pub async fn attach_handle(
+        &self,
+        adapter: Arc<dyn SeatAdapter>,
+        handle: SeatHandle,
+        attachment: SeatAttachment,
+    ) -> Result<SeatHandle> {
+        ensure!(!self.closed.load(Ordering::Acquire), "seat runtime is closed");
+        let stored_record = self.store.seat(attachment.seat_record_id)?;
+        ensure!(
+            stored_record
+                .as_ref()
+                .is_none_or(|seat| seat.read_only_operation.is_none()),
+            "owner-selected local seats require exact read-only attachment"
+        );
         let key = handle.location_id.clone();
-        let seat = LiveSeat {
+        let mut seat = LiveSeat {
             adapter,
             attachment,
             handle: handle.clone(),
             durable_questions: Mutex::new(BTreeMap::new()),
         };
+        if let Some(record) = &stored_record {
+            self.rebind_durable_questions(record, &handle, &mut seat).await;
+        }
         let mut seats = self.seats.lock().await;
         ensure!(!self.closed.load(Ordering::Acquire), "seat runtime closed during attach");
         ensure!(!seats.contains_key(&key), "a live seat already owns this location");
         seats.insert(key, seat);
         Ok(handle)
+    }
+
+    /// Discover/verify an existing authorized tmux pane (`%pane_id` or
+    /// `session:window.pane`, local or SSH), durably bind its `SeatRecord` and
+    /// v2 writer `SeatLease`, and attach it to this runtime.
+    ///
+    /// Always classifies the attached seat honestly as `adapter = "tmux"` /
+    /// `control_mode = tmux_tui` (`sdk_owned = false`), even when the
+    /// foreground program is `claude` or `omp`.
+    pub async fn attach_existing_tmux(
+        &self,
+        request: TmuxAttachRequest,
+    ) -> Result<TmuxAttachReceipt> {
+        ensure!(!self.closed.load(Ordering::Acquire), "seat runtime is closed");
+        ensure!(
+            request.seat_id.is_some() != request.supersedes_seat_id.is_some(),
+            "exactly one of seat_id (new seat) or supersedes_seat_id (relocate) is required"
+        );
+        ensure!(request.lease_epoch > 0, "seat lease_epoch must be > 0");
+        ensure!(
+            !request.fence_capability.is_empty() && request.fence_capability.len() <= 256,
+            "seat fence_capability must be non-empty and <= 256 bytes"
+        );
+        let owning_task = self
+            .store
+            .get_task(request.task_id)?
+            .with_context(|| format!("owning task missing: {}", request.task_id))?;
+        ensure!(
+            !owning_task.is_terminal() && owning_task.abort_request.is_none(),
+            "owning task {} is terminal or aborting",
+            request.task_id
+        );
+        let adapter = match request.ssh_target {
+            Some(ssh_target) => {
+                crate::seat::tmux::TmuxSeatAdapter::remote_socket(ssh_target, request.socket)?
+            }
+            None => crate::seat::tmux::TmuxSeatAdapter::local_socket(request.socket)?,
+        };
+        let resolved = adapter.resolve_handle(&request.target).await?;
+        let capability = adapter.capability();
+        let control_mode = adapter.control_mode();
+        let seat_record_id = match (request.seat_id, request.supersedes_seat_id) {
+            (Some(seat_id), None) => {
+                self.store.register_seat(
+                    seat_id,
+                    request.task_id,
+                    SeatAdapterId::Tmux.as_str(),
+                    adapter.adapter_version(),
+                    resolved.location.clone(),
+                )?;
+                seat_id
+            }
+            (None, Some(previous)) => {
+                let record = self.store.relocate_seat(
+                    previous,
+                    request.task_id,
+                    SeatAdapterId::Tmux.as_str(),
+                    adapter.adapter_version(),
+                    resolved.location.clone(),
+                )?;
+                record.seat_id
+            }
+            _ => unreachable!("exactly one of seat_id or supersedes_seat_id validated above"),
+        };
+        let lease = self.store.acquire_seat_lease(SeatLeaseRequest {
+            lease_id: request.lease_id,
+            seat_id: seat_record_id,
+            holder_task_id: request.task_id,
+            lease_epoch: request.lease_epoch,
+            fence_capability: request.fence_capability,
+        })?;
+        // For local seats, pin the live adapter to the verified exact socket_path
+        // recorded in LocalTmuxIdentity so later operations never drift if env changes.
+        let pinned_adapter = if let SeatLocation::Tmux {
+            local_identity: Some(ref identity),
+            ..
+        } = resolved.location
+        {
+            Arc::new(crate::seat::tmux::TmuxSeatAdapter::local_socket(
+                crate::TmuxSocket::Path {
+                    path: identity.socket_path.clone(),
+                },
+            )?)
+        } else {
+            Arc::new(adapter)
+        };
+        let handle = self
+            .attach_handle(
+                pinned_adapter,
+                resolved.handle.clone(),
+                SeatAttachment {
+                    task_id: request.task_id,
+                    seat_record_id,
+                    lease_id: lease.lease_id,
+                },
+            )
+            .await?;
+        Ok(TmuxAttachReceipt {
+            seat_id: seat_record_id,
+            lease_id: lease.lease_id,
+            lease_epoch: lease.lease_epoch,
+            task_id: request.task_id,
+            location_id: handle.location_id.clone(),
+            location: resolved.location,
+            handle,
+            adapter: SeatAdapterId::Tmux,
+            adapter_version: crate::seat::tmux::TMUX_ADAPTER_VERSION.into(),
+            control_mode,
+            sdk_owned: control_mode.is_sdk_owned(),
+            capability,
+            observed_agent_kind: resolved.observed_agent_kind,
+            processes: resolved.processes,
+        })
+    }
+
+    /// Reattach a durable remote SSH tmux seat after restart using an explicit
+    /// `SshTarget` (credentials/key paths are never stored in `SeatLocation`).
+    pub async fn reattach_remote_tmux(
+        &self,
+        seat_id: EntityId,
+        ssh_target: crate::SshTarget,
+        socket: crate::TmuxSocket,
+    ) -> Result<SeatHandle> {
+        ensure!(!self.closed.load(Ordering::Acquire), "seat runtime is closed");
+        let record = self
+            .store
+            .seat(seat_id)?
+            .with_context(|| format!("durable seat missing: {seat_id}"))?;
+        ensure!(record.status == SeatStatus::Active, "seat {seat_id} is retired");
+        let SeatLocation::Tmux {
+            host,
+            pane_id,
+            cwd,
+            current_command,
+            ..
+        } = &record.location
+        else {
+            anyhow::bail!("seat {seat_id} is not a tmux seat");
+        };
+        ensure!(host != "local", "use reattach_active_seats for local tmux seats");
+        let lease = self
+            .store
+            .seat_current_lease(seat_id)?
+            .context("no current writer lease for remote tmux seat")?;
+        ensure!(
+            lease.is_writer_fence()
+                && lease.is_current()
+                && lease.holder_task_id == record.task_id
+                && lease.acquired_at_incarnation == record.incarnation,
+            "current lease is not a valid writer fence for remote tmux seat"
+        );
+        let adapter = Arc::new(crate::seat::tmux::TmuxSeatAdapter::remote_socket(
+            ssh_target, socket,
+        )?);
+        let resolved = adapter.resolve_handle(pane_id).await?;
+        ensure!(
+            resolved.pane.pane_id == *pane_id
+                && resolved.pane.current_command == *current_command
+                && resolved.pane.cwd == *cwd,
+            "remote tmux pane occupant, command or cwd changed since binding"
+        );
+        self.attach_handle(
+            adapter,
+            resolved.handle,
+            SeatAttachment {
+                task_id: record.task_id,
+                seat_record_id: record.seat_id,
+                lease_id: lease.lease_id,
+            },
+        )
+        .await
+    }
+
+    /// Look up the attached location_id for a durable `seat_id`, if live in
+    /// this runtime.
+    pub async fn location_for_seat(&self, seat_id: EntityId) -> Option<String> {
+        self.seats
+            .lock()
+            .await
+            .values()
+            .find(|live| live.attachment.seat_record_id == seat_id)
+            .map(|live| live.handle.location_id.clone())
+    }
+
+    /// Return the adapter identity, control mode, and effective capability
+    /// (honoring read-only attachments) for a live seat in this runtime.
+    pub async fn seat_metadata(
+        &self,
+        location_id: &str,
+    ) -> Result<(SeatAdapterId, SeatControlMode, SeatCapability, SeatAttachment)> {
+        let (adapter, _handle, attachment) = self.live(location_id).await?;
+        let mut capability = adapter.capability();
+        if self
+            .store
+            .seat(attachment.seat_record_id)?
+            .is_some_and(|record| record.read_only_operation.is_some())
+        {
+            capability.structured_answers = false;
+            capability.steer = false;
+            capability.interrupt = false;
+            capability.resume = false;
+            capability.notes.push(
+                "Owner-selected attachment is observation-only; terminal input is refused durably."
+                    .into(),
+            );
+        }
+        Ok((adapter.adapter_id(), adapter.control_mode(), capability, attachment))
+    }
+
+    /// Resolve durable question metadata (durable id, question revision,
+    /// fingerprint, state, seat incarnation, lease epoch) for a set of
+    /// observed semantic question candidates on an attached seat.
+    pub async fn observed_question_bindings(
+        &self,
+        location_id: &str,
+        questions: &[SeatQuestionCandidate],
+    ) -> Result<Vec<ObservedQuestionBinding>> {
+        let seats = self.seats.lock().await;
+        let Some(live) = seats.get(location_id) else {
+            return Ok(Vec::new());
+        };
+        let durable_map = live.durable_questions.lock().await;
+        let mut out = Vec::with_capacity(questions.len());
+        for q in questions {
+            let Some(&durable_id) = durable_map.get(&q.question_id) else {
+                continue;
+            };
+            if let Some(record) = self.store.seat_question(durable_id)? {
+                out.push(ObservedQuestionBinding {
+                    semantic_question_id: q.question_id.clone(),
+                    durable_question_id: record.question_id,
+                    question_revision: record.question_revision,
+                    question_record_revision: record.record_revision.0,
+                    fingerprint: record.question.fingerprint,
+                    state: record.state.as_str().to_string(),
+                    seat_incarnation: record.seat_incarnation.0,
+                    lease_epoch: record.lease_epoch,
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// Rebuild only the original owner-request binding. The handle comes from
@@ -217,7 +556,16 @@ impl SeatRuntime {
             && self.store.seat_current_lease(seat_id)?.is_some_and(|current| current.lease_id == lease_id),
             "original local lease is no longer current");
         let handle = local_handle_for_location(&record.location)?;
-        let adapter = Arc::new(crate::seat::tmux::TmuxSeatAdapter::local());
+        let socket = match &record.location {
+            SeatLocation::Tmux {
+                local_identity: Some(identity),
+                ..
+            } => crate::TmuxSocket::Path {
+                path: identity.socket_path.clone(),
+            },
+            _ => crate::TmuxSocket::Default,
+        };
+        let adapter = Arc::new(crate::seat::tmux::TmuxSeatAdapter::local_socket(socket)?);
         ensure!(adapter.local_location(&handle).await? == record.location,
             "original local pane incarnation or locator changed");
         // A suspension in the physical observation cannot refresh authority.
@@ -262,8 +610,8 @@ impl SeatRuntime {
             .collect();
         let mut views = Vec::with_capacity(durable.len());
         for mut seat in durable {
-            let transport_live = match attached.get(&seat.seat_id) {
-                None => Some(false),
+            let (transport_live, control_mode, sdk_owned) = match attached.get(&seat.seat_id) {
+                None => (Some(false), None, None),
                 Some((adapter, handle)) => {
                     // The adapter declares what it can do; the fleet publishes
                     // those flags independently of transport liveness. An
@@ -277,7 +625,8 @@ impl SeatRuntime {
                         capability.notes.push("Owner-selected attachment is observation-only; terminal input is refused durably.".into());
                     }
                     seat.capability = Some(capability);
-                    match tokio::time::timeout(
+                    let mode = adapter.control_mode();
+                    let live = match tokio::time::timeout(
                         std::time::Duration::from_millis(500),
                         adapter.transport_live(handle),
                     ).await {
@@ -288,13 +637,16 @@ impl SeatRuntime {
                         // A failed/deadline-limited observation is unknown,
                         // not evidence that a remote process stopped.
                         Ok(Err(_)) | Err(_) => None,
-                    }
+                    };
+                    (live, Some(mode), Some(mode.is_sdk_owned()))
                 }
             };
             views.push(SeatFleetView {
                 seat,
                 transport_live,
                 durable_only: transport_live != Some(true),
+                control_mode,
+                sdk_owned,
             });
         }
         Ok((views, truncated))
@@ -379,20 +731,37 @@ impl SeatRuntime {
                 Err(error) => skip(report, format!("original read-only attachment unavailable: {error:#}")),
             };
         }
-        let adapter = Arc::new(crate::seat::tmux::TmuxSeatAdapter::local());
-        let discovered = match adapter.discover().await {
-            Ok(handles) => handles,
-            Err(error) => return skip(report, format!("discover failed: {error:#}")),
+        let adapter = match crate::seat::tmux::TmuxSeatAdapter::local_socket(
+            crate::TmuxSocket::Path {
+                path: expected_identity.socket_path.clone(),
+            },
+        ) {
+            Ok(adapter) => Arc::new(adapter),
+            Err(error) => return skip(report, format!("stored tmux socket path invalid: {error:#}")),
         };
-        let Some(handle) = discovered.into_iter().find(|h| h.location_id == *pane_id) else {
-            return skip(report, format!("pane {pane_id} not found on the local tmux server"));
+        let handle = match local_handle_for_location(&record.location) {
+            Ok(handle) => handle,
+            Err(error) => return skip(report, format!("stored local tmux locator invalid: {error:#}")),
         };
         let observed_location = match adapter.local_location(&handle).await {
             Ok(location) => location,
-            Err(error) => return skip(report, format!("local tmux identity unavailable: {error:#}")),
+            Err(error) => return skip(report, format!("pane {pane_id} unavailable or changed: {error:#}")),
         };
         if observed_location != record.location {
             return skip(report, "local tmux locator or process/server incarnation changed; original seat remains durable-only".into());
+        }
+        // Verify foreground did not drop back to a bare shell when the original
+        // seat was an active non-shell TUI program.
+        if let SeatLocation::Tmux { current_command, .. } = &record.location
+            && !crate::ssh_exec::is_shell_or_wrapper(current_command)
+            && let Ok(pane) = adapter.seat().resolve_pane(pane_id).await
+            && let Ok((_, kind)) = adapter.seat().inspect_pane_foreground(&pane).await
+            && kind.is_none()
+        {
+            return skip(
+                report,
+                "local tmux foreground returned to shell; original seat remains durable-only".into(),
+            );
         }
         let mut live_seat = LiveSeat {
             adapter,
@@ -616,13 +985,41 @@ impl SeatRuntime {
             .get_task(attachment.task_id)?
             .with_context(|| format!("持久 task 记录不存在：{}", attachment.task_id))?;
         let candidate = candidate_from_fact(&request.semantic_question_id, &question.question)?;
+        if let Some(expected_fp) = request.expected_fingerprint.as_deref() {
+            ensure!(
+                question.question.fingerprint == expected_fp,
+                "stale_question: question fingerprint mismatch (expected {expected_fp}, actual {})",
+                question.question.fingerprint
+            );
+        }
+        if let Some(expires_at_ms) = candidate.expires_at_ms
+            && chrono::Utc::now().timestamp_millis() >= expires_at_ms
+        {
+            let _ = self.store.mark_seat_question_state(
+                durable_id,
+                question.record_revision,
+                &[SeatQuestionState::Open],
+                SeatQuestionState::Expired,
+            );
+            anyhow::bail!("seat_question_expired: question {durable_id} expired before decision");
+        }
+        let expected_question_revision = request
+            .expected_question_revision
+            .unwrap_or(question.question_revision);
+        let expected_seat_incarnation = request
+            .expected_seat_incarnation
+            .map(SeatIncarnation)
+            .unwrap_or(seat.incarnation);
+        let expected_lease_epoch = request
+            .expected_lease_epoch
+            .unwrap_or(lease.lease_epoch);
         let expectation = SeatDecisionExpectation {
-            question_revision: question.question_revision,
+            question_revision: expected_question_revision,
             question_record_revision: question.record_revision,
-            seat_incarnation: seat.incarnation,
+            seat_incarnation: expected_seat_incarnation,
             seat_revision: seat.record_revision,
             task_revision: task.task_revision,
-            lease_epoch: lease.lease_epoch,
+            lease_epoch: expected_lease_epoch,
         };
         let decision = SeatAnswerDecisionRecord {
             schema_version: 2,
@@ -631,7 +1028,7 @@ impl SeatRuntime {
             seat_id: attachment.seat_record_id,
             task_id: attachment.task_id,
             lease_id: attachment.lease_id,
-            lease_epoch: lease.lease_epoch,
+            lease_epoch: expectation.lease_epoch,
             fence_capability: lease.fence_capability.clone(),
             expected_question_revision: expectation.question_revision,
             expected_question_record_revision: expectation.question_record_revision,
@@ -1248,6 +1645,8 @@ mod tests {
                     allow: None, reason: "controlled answer".into() },
                 deciding_actor: "subject".into(), delegation_grant_ref: None,
                 authority_revision: None, operation_id: EntityId::new(),
+                expected_question_revision: None, expected_fingerprint: None,
+                expected_seat_incarnation: None, expected_lease_epoch: None,
             };
             let result = runtime.respond(request.clone()).await?;
             assert_eq!(result.decision_state, SeatAnswerDecisionState::Armed);
@@ -1414,5 +1813,182 @@ mod tests {
         assert!(view[0].durable_only);
         assert!(view[0].seat.capability.is_none(), "a reopened runtime has no adapter attached");
         assert_eq!(view[0].seat.last_observed_at, None, "no observation time is invented on reopen");
+    }
+
+    #[tokio::test]
+    async fn respond_cas_fencing_and_read_only_relocation_refusal() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-seat-cas-fence-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let database = dir.join("store.db");
+        let cas = dir.join("cas");
+        let output = dir.join("never-written.bin");
+        let store = Arc::new(Store::open(database.clone(), cas)?);
+        let task = EntityId::new();
+        let input = store.cas.seal_object(b"seat fence owner", "text/plain", "fixture", "raw", 1)?.object;
+        let mut batch = shenko_types::store::WriteBatch::new();
+        batch.task_upserts.push(shenko_types::task::TaskRecord::subject_root(
+            task,
+            EntityId::new(),
+            input,
+            CommitRef::new(store.ledger.ledger_id(), LedgerSeq::ZERO),
+        ));
+        store.commit(batch)?;
+
+        let seat = store.register_seat(
+            EntityId::new(),
+            task,
+            "tmux",
+            "lost-reply-fixture",
+            SeatLocation::Tmux {
+                host: "local".into(),
+                session: "fence".into(),
+                window: 0,
+                pane: 0,
+                pane_id: "%3".into(),
+                cwd: "/project".into(),
+                current_command: "omp".into(),
+                local_identity: None,
+            },
+        )?;
+        let lease = store.acquire_seat_lease(shenko_store::SeatLeaseRequest {
+            lease_id: EntityId::new(),
+            seat_id: seat.seat_id,
+            holder_task_id: task,
+            lease_epoch: 2,
+            fence_capability: "fixture-fence".into(),
+        })?;
+        let adapter = Arc::new(LostReply {
+            database: database.clone(),
+            output: output.clone(),
+            original_arm: Mutex::new(None),
+        });
+        let runtime = SeatRuntime::new(Arc::clone(&store));
+        runtime
+            .attach(
+                adapter,
+                SeatAttachment {
+                    task_id: task,
+                    seat_record_id: seat.seat_id,
+                    lease_id: lease.lease_id,
+                },
+            )
+            .await?;
+        let obs = runtime.observe("%3").await?;
+        let bindings = runtime.observed_question_bindings("%3", &obs.questions).await?;
+        assert_eq!(bindings.len(), 1);
+        let binding = &bindings[0];
+
+        let base_req = || SeatRespondRequest {
+            location_id: "%3".into(),
+            semantic_question_id: binding.semantic_question_id.clone(),
+            answer: SeatAnswer {
+                option_id: Some("yes".into()),
+                text: Some("should-never-write\n".into()),
+                allow: None,
+                reason: "cas fence probe".into(),
+            },
+            deciding_actor: "subject".into(),
+            delegation_grant_ref: None,
+            authority_revision: None,
+            operation_id: EntityId::new(),
+            expected_question_revision: Some(binding.question_revision),
+            expected_fingerprint: Some(binding.fingerprint.clone()),
+            expected_seat_incarnation: Some(binding.seat_incarnation),
+            expected_lease_epoch: Some(binding.lease_epoch),
+        };
+
+        // 1. Stale fingerprint refused BEFORE committing any decision or touching transport.
+        let mut stale_fp = base_req();
+        stale_fp.expected_fingerprint = Some("wrong-fingerprint".into());
+        let err = runtime.respond(stale_fp).await.unwrap_err();
+        assert!(format!("{err:#}").contains("stale_question"), "unexpected err: {err:#}");
+
+        // 2. Stale question_revision refused by durable CAS.
+        let mut stale_qrev = base_req();
+        stale_qrev.expected_question_revision = Some(binding.question_revision + 1);
+        assert!(runtime.respond(stale_qrev).await.is_err());
+
+        // 3. Stale seat_incarnation refused by durable CAS.
+        let mut stale_inc = base_req();
+        stale_inc.expected_seat_incarnation = Some(binding.seat_incarnation + 1);
+        assert!(runtime.respond(stale_inc).await.is_err());
+
+        // 4. Stale lease_epoch refused by durable CAS.
+        let mut stale_epoch = base_req();
+        stale_epoch.expected_lease_epoch = Some(binding.lease_epoch + 1);
+        assert!(runtime.respond(stale_epoch).await.is_err());
+
+        // Zero bytes written to transport and question remains Open.
+        assert!(!output.exists(), "stale fenced respond must never touch transport");
+        assert_eq!(
+            store.seat_question(binding.durable_question_id)?.map(|q| q.state),
+            Some(SeatQuestionState::Open)
+        );
+
+        // 5. B6 / Decision 0011 §2: Store::relocate_seat refuses relocating an
+        //    owner-bound read-only seat (`read_only_operation.is_some()`).
+        let ro_seat = store.register_seat(
+            EntityId::new(),
+            task,
+            "tmux",
+            "tmux-capture-v1",
+            SeatLocation::Tmux {
+                host: "local".into(),
+                session: "ro".into(),
+                window: 0,
+                pane: 0,
+                pane_id: "%9".into(),
+                cwd: "/project".into(),
+                current_command: "claude".into(),
+                local_identity: None,
+            },
+        )?;
+        {
+            let conn = rusqlite::Connection::open(&database)?;
+            let raw: String = conn.query_row(
+                "SELECT data FROM seat_records WHERE seat_id=?1",
+                [ro_seat.seat_id.to_string()],
+                |r| r.get(0),
+            )?;
+            let mut rec: shenko_store::SeatRecord = serde_json::from_str(&raw)?;
+            rec.read_only_operation = Some(EntityId::new());
+            conn.execute(
+                "UPDATE seat_records SET data=?1 WHERE seat_id=?2",
+                rusqlite::params![serde_json::to_string(&rec)?, ro_seat.seat_id.to_string()],
+            )?;
+        }
+        let relocate_err = store
+            .relocate_seat(
+                ro_seat.seat_id,
+                task,
+                "tmux",
+                "tmux-capture-v1",
+                SeatLocation::Tmux {
+                    host: "local".into(),
+                    session: "ro".into(),
+                    window: 0,
+                    pane: 1,
+                    pane_id: "%10".into(),
+                    cwd: "/project".into(),
+                    current_command: "claude".into(),
+                    local_identity: None,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            format!("{relocate_err:#}").contains("seat_read_only_relocation_forbidden"),
+            "read-only relocation must fail closed: {relocate_err:#}"
+        );
+        assert_eq!(
+            store.seat(ro_seat.seat_id)?.map(|s| s.status),
+            Some(SeatStatus::Active),
+            "refused relocation must leave original read-only seat active"
+        );
+
+        runtime.close().await?;
+        drop(runtime);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

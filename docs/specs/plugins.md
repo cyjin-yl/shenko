@@ -888,3 +888,11 @@ Seed 可带 [§44.2](plugins.md#spec-44-2) 所列的若干小 awareness。其说
 | BOOT06 | 单独安装、替换或停用一项 awareness，例如网络变更影响意识；直接调用配置基元，并在无模型时恢复首启；之后接入 NapCat/tmux 或重开既有实例 | 其它 awareness 的安装状态不被连带改变；配置执行、探测和恢复 capabilities 按各自合同仍可调用，确定性首启不等待意识的 LLM 判断，无隐藏五阶段硬门或强制总插件；接入不生成第二主体，QQ→child→seat 可按 [§35](self-update.md#spec-35)继续；恢复不重做出生/认领 |
 
 <!-- /migrated-contract: SPEC:44.9 -->
+
+<a id="plugin-vs-composition-reconciliation-20261129"></a>
+## 通用组合与原生插件的分工（2026-11-29）
+
+[§18.1](#spec-18-1) 的“常用执行能力优先包装成原生插件”与 [Decision 0009 §1](../decisions/0009-agent-loop-tools-and-self-optimization-2026-11-20.md) 的“通用组合优先，专用工具仅在满足五项判据之一时才建”按两阶段适用（见 [Decision 0011 §5](../decisions/0011-s2-spec-reconciliation-2026-11-29.md#reconcile-cross-spec)）：
+
+1. **是否创建专用工具**：先按 Decision 0009 §1 评估；未满足五项判据（通用能力触不到、需要类型化持久收据/原子边界、上下文成本大、高频调用、或安全/凭证隔离需要）的流程优先以脚本/REPL/WASM/远端座席组合完成，不为单次或低频流程新建专用插件。
+2. **专用工具的实现形态**：一旦满足上述判据决定提供专用能力，按 [§18.1](#spec-18-1) 优先包装为 Shenko 原生插件（而非另起外部 MCP 或常驻 wrapper 进程），并在 [§18.2](#spec-18-2) 可使用性包中写明对应的 Decision 0009 判据与恢复边界。

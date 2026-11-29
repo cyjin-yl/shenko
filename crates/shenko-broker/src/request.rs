@@ -640,14 +640,19 @@ pub struct ProviderRejection {
     /// A 429 carries real bucket evidence; it is never discarded just
     /// because the request failed.
     pub ratelimit_headers: Vec<(String, String)>,
+    /// Verbatim bounded HTTP response body returned by the provider, retained
+    /// for structured diagnostics without copying it into the runtime error
+    /// journal (§13.7 passthrough).
+    pub raw_body: Option<String>,
 }
 
 impl ProviderRejection {
     /// Only statuses that are an explicit request rejection become terminal
     /// evidence. Timeouts, conflicts and server/transport failures stay unknown.
-    pub(crate) fn from_status(
+    pub(crate) fn from_status_with_body(
         status: reqwest::StatusCode,
         ratelimit_headers: Vec<(String, String)>,
+        raw_body: Option<String>,
     ) -> Option<Self> {
         use reqwest::StatusCode;
         matches!(
@@ -666,6 +671,7 @@ impl ProviderRejection {
         .then_some(Self {
             http_status: status.as_u16(),
             ratelimit_headers,
+            raw_body,
         })
     }
 }

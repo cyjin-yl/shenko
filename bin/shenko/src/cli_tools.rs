@@ -3,7 +3,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::cli::{ToolCommand, ToolEnvironmentCommand};
+use crate::cli::{SeatCommand, SeatTransportArgs, ToolCommand, ToolEnvironmentCommand};
 use crate::{node_sync, tool_install};
 use crate::runtime_bootstrap::open_installation_store;
 
@@ -147,6 +147,10 @@ pub(crate) fn tool_command(data_dir: &Path, command: ToolCommand) -> Result<()> 
     let tools_root = data_dir.join(shenko_wasm::TOOL_DIR_NAME);
     match command {
         ToolCommand::Profile { command } => crate::workspace_tools::command(data_dir, command)?,
+        ToolCommand::Seat { command } => {
+            let output = execute_seat_command(data_dir, command)?;
+            println!("{}", serde_json::to_string_pretty(&output)?);
+        }
         ToolCommand::List => {
             // Pure read: never creates or migrates storage, never writes a
             // registry file. An installation that has no node DB simply has
@@ -658,4 +662,397 @@ pub(crate) fn tool_command(data_dir: &Path, command: ToolCommand) -> Result<()> 
         }
     }
     Ok(())
+}
+
+fn block_on_seat<T, F: std::future::Future<Output = Result<T>>>(future: F) -> Result<T> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => tokio::task::block_in_place(|| handle.block_on(future)),
+        Err(_) => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(future),
+    }
+}
+
+fn seat_socket_from_args(args: &SeatTransportArgs) -> Result<shenko_exec_ssh::TmuxSocket> {
+    let socket = match (&args.tmux_socket, &args.tmux_socket_path) {
+        (None, None) => shenko_exec_ssh::TmuxSocket::Default,
+        (Some(name), None) => shenko_exec_ssh::TmuxSocket::Name { name: name.clone() },
+        (None, Some(path)) => shenko_exec_ssh::TmuxSocket::Path { path: path.clone() },
+        (Some(_), Some(_)) => {
+            anyhow::bail!("pass at most one of --tmux-socket or --tmux-socket-path")
+        }
+    };
+    socket.validate()?;
+    Ok(socket)
+}
+
+fn seat_ssh_target_from_args(args: &SeatTransportArgs) -> Result<Option<shenko_exec_ssh::SshTarget>> {
+    let Some(host) = args.ssh_host.clone() else {
+        return Ok(None);
+    };
+    let user = args
+        .ssh_user
+        .clone()
+        .context("--ssh-user is required with --ssh-host")?;
+    let key_path = args
+        .ssh_key
+        .clone()
+        .context("--ssh-key is required with --ssh-host")?;
+    let known_hosts_path = args
+        .ssh_known_hosts
+        .clone()
+        .context("--ssh-known-hosts is required with --ssh-host")?;
+    Ok(Some(shenko_exec_ssh::SshTarget {
+        host,
+        port: args.ssh_port,
+        user,
+        key_path: Some(key_path),
+        password: None,
+        known_hosts_path: Some(known_hosts_path),
+        use_agent: false,
+    }))
+}
+
+fn resolve_seat_owning_task(
+    store: &shenko_store::Store,
+    requested: Option<shenko_types::ids::EntityId>,
+) -> Result<shenko_types::ids::EntityId> {
+    if let Some(task_id) = requested {
+        return Ok(task_id);
+    }
+    let agent_id = store
+        .get_existing_agent_id()?
+        .context("no initialized subject in this data directory; pass --task-id or run `shenko start` first")?;
+    let (head, _) = store.load_subject(agent_id)?;
+    Ok(head.subject_root_task_id)
+}
+
+async fn reattach_seat_for_cli(
+    runtime: &shenko_exec_ssh::seat::runtime::SeatRuntime,
+    store: &shenko_store::Store,
+    seat_id: shenko_types::ids::EntityId,
+    transport: &SeatTransportArgs,
+) -> Result<String> {
+    let record = store
+        .seat(seat_id)?
+        .with_context(|| format!("durable seat record not found: {seat_id}"))?;
+    match &record.location {
+        shenko_store::SeatLocation::Tmux { host, .. } if host == "local" => {
+            let report = runtime.reattach_from_store(record.task_id).await?;
+            if let Some(location_id) = runtime.location_for_seat(seat_id).await {
+                return Ok(location_id);
+            }
+            let reason = report
+                .skipped
+                .into_iter()
+                .find(|(id, _)| *id == seat_id)
+                .map(|(_, reason)| reason)
+                .unwrap_or_else(|| "local tmux seat could not be reattached".into());
+            anyhow::bail!("seat {seat_id} is durable_only: {reason}");
+        }
+        shenko_store::SeatLocation::Tmux { .. } => {
+            let ssh_target = seat_ssh_target_from_args(transport)?
+                .context("remote tmux seat requires --ssh-host/--ssh-user/--ssh-key")?;
+            let socket = seat_socket_from_args(transport)?;
+            let handle = runtime
+                .reattach_remote_tmux(seat_id, ssh_target, socket)
+                .await?;
+            Ok(handle.location_id)
+        }
+        other => anyhow::bail!(
+            "seat {seat_id} uses managed location {other:?}, which does not survive process exit"
+        ),
+    }
+}
+
+pub(crate) fn execute_seat_command(
+    data_dir: &Path,
+    command: SeatCommand,
+) -> Result<serde_json::Value> {
+    use shenko_exec_ssh::seat::{
+        SeatAdapter as _, SeatAnswer,
+        runtime::{SeatRespondRequest, SeatRuntime, TmuxAttachRequest},
+        tmux::TmuxSeatAdapter,
+    };
+    use std::sync::Arc;
+
+    match command {
+        SeatCommand::Discover {
+            all_panes,
+            transport,
+        } => {
+            let socket = seat_socket_from_args(&transport)?;
+            let ssh_target = seat_ssh_target_from_args(&transport)?;
+            block_on_seat(async move {
+                let adapter = match ssh_target {
+                    Some(target) => TmuxSeatAdapter::remote_socket(target, socket)?,
+                    None => TmuxSeatAdapter::local_socket(socket)?,
+                };
+                let agent_seats = adapter.seat().discover_agent_seats().await?;
+                let handles = adapter.discover().await?;
+                let panes = if all_panes {
+                    Some(adapter.seat().list_panes().await?)
+                } else {
+                    None
+                };
+                let control_mode = adapter.control_mode();
+                Ok(serde_json::json!({
+                    "adapter": adapter.adapter_id().as_str(),
+                    "adapter_version": adapter.adapter_version(),
+                    "control_mode": control_mode.as_str(),
+                    "sdk_owned": control_mode.is_sdk_owned(),
+                    "capability": adapter.capability(),
+                    "agent_seats": agent_seats,
+                    "handles": handles,
+                    "panes": panes,
+                }))
+            })
+        }
+        SeatCommand::Attach {
+            target,
+            task_id,
+            seat_id,
+            supersedes_seat_id,
+            lease_id,
+            lease_epoch,
+            fence_capability,
+            transport,
+        } => {
+            let socket = seat_socket_from_args(&transport)?;
+            let ssh_target = seat_ssh_target_from_args(&transport)?;
+            let store = Arc::new(open_installation_store(data_dir)?);
+            let owning_task_id = resolve_seat_owning_task(&store, task_id)?;
+            let chosen_seat_id = if supersedes_seat_id.is_some() {
+                None
+            } else {
+                Some(seat_id.unwrap_or_default())
+            };
+            let chosen_lease_id = lease_id.unwrap_or_default();
+            let host_label = match &ssh_target {
+                Some(t) => format!("{}@{}:{}", t.user, t.host, t.port),
+                None => "local".into(),
+            };
+            let fence_capability = fence_capability
+                .unwrap_or_else(|| format!("tmux.tui:{host_label}:{target}"));
+            block_on_seat(async move {
+                let runtime = SeatRuntime::new(Arc::clone(&store));
+                let outcome = async {
+                    let receipt = runtime
+                        .attach_existing_tmux(TmuxAttachRequest {
+                            task_id: owning_task_id,
+                            seat_id: chosen_seat_id,
+                            supersedes_seat_id,
+                            lease_id: chosen_lease_id,
+                            lease_epoch,
+                            fence_capability,
+                            target,
+                            socket,
+                            ssh_target,
+                        })
+                        .await?;
+                    let initial_observation = runtime.observe(&receipt.location_id).await?;
+                    let durable_questions = runtime
+                        .observed_question_bindings(
+                            &receipt.location_id,
+                            &initial_observation.questions,
+                        )
+                        .await?;
+                    Ok::<_, anyhow::Error>(serde_json::json!({
+                        "attachment": receipt,
+                        "initial_observation": {
+                            "observation_revision": initial_observation.observation_revision,
+                            "screen": initial_observation.screen,
+                            "screen_text": initial_observation.screen_text,
+                            "questions": initial_observation.questions,
+                            "durable_questions": durable_questions,
+                            "unknown": initial_observation.unknown,
+                        },
+                    }))
+                }
+                .await;
+                let closed = runtime.close().await;
+                let value = outcome?;
+                closed?;
+                Ok(value)
+            })
+        }
+        SeatCommand::Fleet {
+            task_id,
+            no_reattach,
+        } => {
+            let store = Arc::new(open_installation_store(data_dir)?);
+            block_on_seat(async move {
+                let runtime = SeatRuntime::new(Arc::clone(&store));
+                let outcome = async {
+                    let reattach = if no_reattach {
+                        None
+                    } else {
+                        let report = match task_id {
+                            Some(task) => runtime.reattach_from_store(task).await?,
+                            None => runtime.reattach_active_seats().await?,
+                        };
+                        Some(serde_json::json!({
+                            "reattached": report.reattached,
+                            "skipped": report.skipped,
+                        }))
+                    };
+                    let (seats, truncated) = runtime.fleet_view(task_id).await?;
+                    Ok::<_, anyhow::Error>(serde_json::json!({
+                        "reattach": reattach,
+                        "seats": seats,
+                        "truncated": truncated,
+                    }))
+                }
+                .await;
+                let closed = runtime.close().await;
+                let value = outcome?;
+                closed?;
+                Ok(value)
+            })
+        }
+        SeatCommand::Observe { seat_id, transport } => {
+            let store = Arc::new(open_installation_store(data_dir)?);
+            block_on_seat(async move {
+                let runtime = SeatRuntime::new(Arc::clone(&store));
+                let outcome = async {
+                    let location_id =
+                        reattach_seat_for_cli(&runtime, &store, seat_id, &transport).await?;
+                    let obs = runtime.observe(&location_id).await?;
+                    let (_adapter_id, control_mode, capability, attachment) =
+                        runtime.seat_metadata(&location_id).await?;
+                    let durable_questions = runtime
+                        .observed_question_bindings(&location_id, &obs.questions)
+                        .await?;
+                    Ok::<_, anyhow::Error>(serde_json::json!({
+                        "seat_id": attachment.seat_record_id,
+                        "task_id": attachment.task_id,
+                        "lease_id": attachment.lease_id,
+                        "location_id": location_id,
+                        "seat": obs.seat,
+                        "control_mode": control_mode.as_str(),
+                        "sdk_owned": control_mode.is_sdk_owned(),
+                        "capability": capability,
+                        "observation_revision": obs.observation_revision,
+                        "screen": obs.screen,
+                        "screen_text": obs.screen_text,
+                        "questions": obs.questions,
+                        "durable_questions": durable_questions,
+                        "unknown": obs.unknown,
+                    }))
+                }
+                .await;
+                let closed = runtime.close().await;
+                let value = outcome?;
+                closed?;
+                Ok(value)
+            })
+        }
+        SeatCommand::Respond {
+            seat_id,
+            question_id,
+            option_id,
+            text,
+            allow,
+            reason,
+            deciding_actor,
+            expected_question_revision,
+            expected_fingerprint,
+            expected_seat_incarnation,
+            expected_lease_epoch,
+            operation_id,
+            transport,
+        } => {
+            let store = Arc::new(open_installation_store(data_dir)?);
+            block_on_seat(async move {
+                let runtime = SeatRuntime::new(Arc::clone(&store));
+                let outcome = async {
+                    let location_id =
+                        reattach_seat_for_cli(&runtime, &store, seat_id, &transport).await?;
+                    let res = runtime
+                        .respond(SeatRespondRequest {
+                            location_id: location_id.clone(),
+                            semantic_question_id: question_id,
+                            answer: SeatAnswer {
+                                option_id,
+                                text,
+                                allow,
+                                reason,
+                            },
+                            deciding_actor: deciding_actor.unwrap_or_else(|| "operator".into()),
+                            delegation_grant_ref: None,
+                            authority_revision: None,
+                            operation_id: operation_id.unwrap_or_default(),
+                            expected_question_revision,
+                            expected_fingerprint,
+                            expected_seat_incarnation,
+                            expected_lease_epoch,
+                        })
+                        .await?;
+                    Ok::<_, anyhow::Error>(serde_json::json!({
+                        "seat_id": seat_id,
+                        "location_id": location_id,
+                        "decision_id": res.decision_id,
+                        "question_id": res.question_id,
+                        "decision_state": res.decision_state.as_str(),
+                        "question_state": res.question_state.as_str(),
+                        "effect_input_digest": res.effect_input_digest,
+                        "refusal": res.refusal,
+                        "response": res.response,
+                    }))
+                }
+                .await;
+                let closed = runtime.close().await;
+                let value = outcome?;
+                closed?;
+                Ok(value)
+            })
+        }
+        SeatCommand::Submit {
+            seat_id,
+            text,
+            expected_command,
+            allow_open_questions,
+            transport,
+        } => {
+            let store = Arc::new(open_installation_store(data_dir)?);
+            block_on_seat(async move {
+                let runtime = SeatRuntime::new(Arc::clone(&store));
+                let outcome = async {
+                    let location_id =
+                        reattach_seat_for_cli(&runtime, &store, seat_id, &transport).await?;
+                    let obs = runtime.observe(&location_id).await?;
+                    if let Some(expected) = expected_command.as_deref() {
+                        anyhow::ensure!(
+                            obs.seat.current_command.as_deref() == Some(expected),
+                            "foreground command mismatch: expected {expected:?}, observed {:?}",
+                            obs.seat.current_command
+                        );
+                    }
+                    if !allow_open_questions && !obs.questions.is_empty() {
+                        anyhow::bail!(
+                            "seat has {} open question(s); answer them or pass --allow-open-questions",
+                            obs.questions.len()
+                        );
+                    }
+                    let response = runtime.submit(&location_id, &text).await?;
+                    Ok::<_, anyhow::Error>(serde_json::json!({
+                        "seat_id": seat_id,
+                        "location_id": location_id,
+                        "response": response,
+                    }))
+                }
+                .await;
+                let closed = runtime.close().await;
+                let value = outcome?;
+                closed?;
+                Ok(value)
+            })
+        }
+        SeatCommand::Retire { seat_id } => {
+            let store = open_installation_store(data_dir)?;
+            let retired = store.retire_seat(seat_id)?;
+            Ok(serde_json::to_value(retired)?)
+        }
+    }
 }

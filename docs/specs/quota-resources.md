@@ -589,3 +589,8 @@ armed 的发送继续按自己的原记录结算。
 payload。Store 在原生 T1 中核对封口和 send 标记，并原子领取同一 send。
 等待使用原调用的取消信号。本地策略决定和既有 schema 1 的恢复沿用原来
 的记录与回执。
+
+<a id="quota-compat-effort-boundary-20261129"></a>
+### 2026-11-29：compat smoothing 与计价 effort 边界
+
+参见 [Decision 0011 §1](../decisions/0011-s2-spec-reconciliation-2026-11-29.md#reconcile-compat-smoothing) 与 [inference.md#provider-compat-smoothing-20261129](inference.md#provider-compat-smoothing-20261129)。`ProviderRuntime::resolve_effort` 只能依据来源为 `declared` 或 `probed` 的显式 effort 绑定解析计价 `EffortLevel.effort`；来自 `pi-ai` 风格方言默认的 `profile_default`（如按 URL/族推断的 `thinkingFormat`）不得自动解锁计价 effort，也不得把未声明 effort 映射静默计费，缺少显式或实测映射时继续在 S0 封口与新准入前返回 `QUOTA_EFFORT_BINDING_UNSUPPORTED`。

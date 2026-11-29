@@ -569,3 +569,11 @@ AnswerDecision 允许 allow、deny、选项、文本、修改后的参数等适�
 ### tmux 窗格记录
 
 本地和 SSH 路径在读取 tmux 窗格记录时使用可打印分隔符，并将 tmux 转义后的名称和路径作为数据解码。发现和输入前检查保留原窗格、命令和进程身份。不能完整解析的本地身份记录不得用于输入。
+
+<a id="tmux-takeover-fencing-reconciliation-20261129"></a>
+## 已有 tmux 座席接管与围栏边界澄清（2026-11-29）
+
+本节统一 [§17.1](#spec-17-1)、[§17.2](#spec-17-2)、[V1-04](self-update.md#spec-35-10) 与 [§35.5](#spec-35-5)、[§41.11](#spec-41-11)、[DX17](verification.md#spec-41-16-1) / [RT09](verification.md#spec-41-16-2)，完整说明见 [Decision 0011 §2](../decisions/0011-s2-spec-reconciliation-2026-11-29.md#reconcile-tmux-fencing)。
+
+- **受管边界与旁路人类的区分**：在 Shenko 受管边界内，v2 writer lease（`lease_epoch`、`fence_capability`）、Store CAS/T1 arm 复核与每座席 writer 串行化严格排除并发 Shenko writer 与旧 epoch 写入。对于原始 `tmux` 上的旁路人类输入，系统无原子 compare-and-send-keys（`check_and_input=best_effort`）：凡在 preflight 或目标端窗格/进程/命令守卫时可观测到的人类接管、已回答、问题 revision 变更、窗格复用或退回 shell，必须拒绝继续输入（`not_sent`）；若竞态发生在 preflight 之后、输入在途，必须诚实记为 `answer_unknown`（严禁仅因提示从屏幕消失记为 `answered`），并在恢复时先核对现场而不盲目重发，同时不因此新增全局人工审批门。
+- **只读 `seat.attach.local` v1 与可写接管分离**：上节 `seat.attach.local` v1 仅覆盖只读观测绑定；对已有本地或 SSH `tmux` coding seat 的可写接管（#12、V1-02/04/09）是独立的已授权动作，须显式取得 v2 writer lease、声明真实 `fence_capability` 与 `check_and_input=best_effort` 并保留完整窗格/进程/socket/命令实例身份，不得在无新显式持久接管记录与租约的情况下将只读绑定静默升级为可写。

@@ -1233,7 +1233,12 @@ pub(super) fn read_table(conn: &rusqlite::Connection, spec: &TableSpec) -> Resul
         "SELECT {columns} FROM {table} ORDER BY {order}",
         table = spec.name
     );
-    let mut stmt = conn.prepare(&sql).map_err(db)?;
+    let key_indices: Vec<Option<usize>> = spec
+        .key
+        .iter()
+        .map(|name| spec.columns.iter().position(|column| column == name))
+        .collect();
+    let mut stmt = conn.prepare_cached(&sql).map_err(db)?;
     let mut rows: Vec<CognitionRow> = Vec::new();
     let mut cursor = stmt.query([]).map_err(db)?;
     while let Some(row) = cursor.next().map_err(db)? {
@@ -1241,18 +1246,15 @@ pub(super) fn read_table(conn: &rusqlite::Connection, spec: &TableSpec) -> Resul
         for index in 0..spec.columns.len() {
             values.push((spec.columns[index].to_string(), column_text(row, index)?));
         }
-        let key = spec
-            .key
-            .iter()
-            .map(|name| {
-                values
-                    .iter()
-                    .find(|(column, _)| column == name)
-                    .and_then(|(_, value)| value.clone())
-                    .unwrap_or_default()
-            })
-            .collect::<Vec<_>>()
-            .join("\u{1f}");
+        let mut key = String::new();
+        for (i, key_index) in key_indices.iter().enumerate() {
+            if i != 0 {
+                key.push('\u{1f}');
+            }
+            if let Some(val) = key_index.and_then(|idx| values[idx].1.as_deref()) {
+                key.push_str(val);
+            }
+        }
         rows.push(CognitionRow {
             table: spec.name.to_string(),
             key,
@@ -1264,7 +1266,7 @@ pub(super) fn read_table(conn: &rusqlite::Connection, spec: &TableSpec) -> Resul
 
 pub(super) fn read_derivatives(conn: &rusqlite::Connection) -> Result<Vec<CognitionDerivative>> {
     let mut stmt = conn
-        .prepare("SELECT window_id,idx,media_type,blake3,bytes FROM context_window_derivatives ORDER BY window_id,idx")
+        .prepare_cached("SELECT window_id,idx,media_type,blake3,bytes FROM context_window_derivatives ORDER BY window_id,idx")
         .map_err(db)?;
     let mut out: Vec<CognitionDerivative> = Vec::new();
     let mut cursor = stmt.query([]).map_err(db)?;

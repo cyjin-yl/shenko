@@ -1,0 +1,1406 @@
+//! Unified response and streaming event parsing with verbatim passthrough.
+//!
+//! Normalizes wire differences across OpenAI Completions, OpenAI Responses,
+//! Anthropic Messages, and Google Generative AI while strictly preserving:
+//!
+//! * Verbatim `raw_response` (JSON body or joined raw SSE frames)
+//! * Verbatim `reasoning` across both blocking and streaming paths (#409
+//!   reasoning-only answer invariant)
+//! * Verbatim provider response handles (`provider_response_id`),
+//!   `reasoning_details`, `citations`, and `ratelimit_headers` (§13.7)
+//! * Verbatim reported token counts: Shenko NEVER mutates or subtracts
+//!   `cache_read_tokens` from `input_tokens`, and NEVER turns absent/invalid
+//!   counters into `0` (§13.5).
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+use crate::anthropic_rules::ProviderCitation;
+use crate::compat::schema::{ApiProtocol, ResolvedProviderCompat};
+use crate::profile::ProviderProfile;
+use crate::request::{InferenceResponse, TokenUsage};
+use crate::stream::{
+    BoundedStreamPublisher, SseFrame, StreamEvent, StreamOutcome, StreamParseError,
+};
+
+/// Protocol-normalized stop reason alongside the verbatim wire `stop_reason`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NormalizedStopReason {
+    Stop,
+    Length,
+    ToolUse,
+    PauseTurn,
+    Refusal,
+    /// Unrecognized or absent stop reason: NEVER treated as a conclusive
+    /// terminal outcome (`TerminationKind::Unknown`).
+    Unknown(String),
+}
+
+impl NormalizedStopReason {
+    /// Classify a verbatim wire stop reason for a protocol family.
+    pub fn classify(protocol: ApiProtocol, raw: &str) -> Self {
+        match protocol {
+            ApiProtocol::AnthropicMessages => match raw {
+                "end_turn" | "stop_sequence" => Self::Stop,
+                "max_tokens" => Self::Length,
+                "tool_use" => Self::ToolUse,
+                "pause_turn" => Self::PauseTurn,
+                "refusal" => Self::Refusal,
+                other => Self::Unknown(other.to_string()),
+            },
+            ApiProtocol::OpenAiCompletions => match raw {
+                "stop" | "end" | "end_turn" => Self::Stop,
+                "length" => Self::Length,
+                "tool_calls" | "function_call" => Self::ToolUse,
+                "content_filter" => Self::Refusal,
+                other => Self::Unknown(other.to_string()),
+            },
+            ApiProtocol::OpenAiResponses => match raw {
+                "completed" | "stop" => Self::Stop,
+                "incomplete" | "max_output_tokens" | "length" => Self::Length,
+                "tool_calls" | "function_call" => Self::ToolUse,
+                "content_filter" | "refusal" => Self::Refusal,
+                other => Self::Unknown(other.to_string()),
+            },
+            ApiProtocol::GoogleGenerativeAi => match raw {
+                "STOP" => Self::Stop,
+                "MAX_TOKENS" => Self::Length,
+                "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "SPII" | "BLOCKLIST" => {
+                    Self::Refusal
+                }
+                other => Self::Unknown(other.to_string()),
+            },
+        }
+    }
+
+    /// True only when the provider reported a recognized terminal outcome.
+    pub fn is_terminal(&self) -> bool {
+        !matches!(self, Self::Unknown(_))
+    }
+
+    /// True when the generation hit its output token limit.
+    pub fn is_length(&self) -> bool {
+        matches!(self, Self::Length)
+    }
+}
+
+/// One structured tool call extracted from a non-streaming response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParsedToolCall {
+    pub id: String,
+    pub name: String,
+    /// Verbatim arguments JSON (string or object as reported by the backend).
+    pub arguments: serde_json::Value,
+}
+
+/// Parsed response carrying both Shenko's [`InferenceResponse`] and verbatim
+/// cross-provider metadata (handles, structured reasoning replay, tool calls,
+/// normalized stop reason).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedResponse {
+    pub response: InferenceResponse,
+    pub normalized_stop_reason: NormalizedStopReason,
+    /// Verbatim provider response/message identifier (`id`), if reported.
+    pub provider_response_id: Option<String>,
+    /// Verbatim model string echoed by the provider, if reported.
+    pub provider_model: Option<String>,
+    /// Verbatim structured `reasoning_details` array (e.g. OpenRouter /
+    /// OpenAI-compat encrypted or summary replay objects).
+    pub reasoning_details: Option<Vec<serde_json::Value>>,
+    /// Non-streaming tool calls emitted by the provider.
+    pub tool_calls: Vec<ParsedToolCall>,
+}
+
+/// Extract reasoning text and optional structured `reasoning_details` from an
+/// OpenAI-compatible `message` or `delta` JSON object.
+///
+/// Mirrors `pi-ai/src/api/openai-completions.ts:159-199`: checks
+/// `reasoning_content`, `reasoning`, and `reasoning_text` in priority order and
+/// uses the FIRST non-empty string to avoid duplication on proxies (e.g.
+/// chutes.ai) that populate multiple fields with identical text. Also extracts
+/// verbatim `reasoning_details` text/summary when no scalar field was present.
+pub fn extract_openai_reasoning(
+    container: &serde_json::Value,
+) -> (Option<String>, Option<Vec<serde_json::Value>>) {
+    let scalar = ["reasoning_content", "reasoning", "reasoning_text"]
+        .iter()
+        .find_map(|field| {
+            container
+                .get(*field)
+                .and_then(serde_json::Value::as_str)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+        });
+
+    let details = container
+        .get("reasoning_details")
+        .and_then(serde_json::Value::as_array)
+        .filter(|items| !items.is_empty())
+        .cloned();
+
+    let text = scalar.or_else(|| {
+        let items = details.as_ref()?;
+        let mut combined = String::new();
+        for item in items {
+            if let Some(t) = item
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| item.get("summary").and_then(serde_json::Value::as_str))
+            {
+                combined.push_str(t);
+            }
+        }
+        (!combined.is_empty()).then_some(combined)
+    });
+
+    (text, details)
+}
+
+/// Parse a non-streaming response body for any [`ApiProtocol`].
+pub fn parse_response(
+    protocol: ApiProtocol,
+    raw_response: String,
+    profile: Option<&ProviderProfile>,
+    ratelimit_headers: Vec<(String, String)>,
+) -> Result<ParsedResponse> {
+    match protocol {
+        ApiProtocol::OpenAiCompletions => {
+            parse_openai_completions_response(raw_response, profile, ratelimit_headers)
+        }
+        ApiProtocol::OpenAiResponses => {
+            parse_openai_responses_response(raw_response, ratelimit_headers)
+        }
+        ApiProtocol::AnthropicMessages => {
+            parse_anthropic_messages_response(raw_response, ratelimit_headers)
+        }
+        ApiProtocol::GoogleGenerativeAi => {
+            parse_google_generative_ai_response(raw_response, ratelimit_headers)
+        }
+    }
+}
+
+/// Parse a blocking OpenAI Chat Completions JSON response.
+pub fn parse_openai_completions_response(
+    raw_response: String,
+    profile: Option<&ProviderProfile>,
+    ratelimit_headers: Vec<(String, String)>,
+) -> Result<ParsedResponse> {
+    let raw: serde_json::Value = serde_json::from_str(&raw_response)?;
+    let choice = raw
+        .get("choices")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|choices| choices.first());
+    let message = choice.and_then(|c| c.get("message"));
+
+    let content = message
+        .and_then(|m| m.get("content"))
+        .and_then(extract_text_or_parts)
+        .unwrap_or_default();
+
+    let (reasoning, reasoning_details) = message
+        .map(extract_openai_reasoning)
+        .unwrap_or((None, None));
+
+    let stop_reason = choice
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+
+    let tool_calls = message
+        .and_then(|m| m.get("tool_calls"))
+        .and_then(serde_json::Value::as_array)
+        .map(|calls| {
+            calls
+                .iter()
+                .map(|call| {
+                    let id = call
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let name = call
+                        .pointer("/function/name")
+                        .or_else(|| call.pointer("/custom/name"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let arguments = call
+                        .pointer("/function/arguments")
+                        .or_else(|| call.pointer("/custom/input"))
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    ParsedToolCall {
+                        id,
+                        name,
+                        arguments,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let usage = parse_openai_completions_usage(&raw, choice, profile);
+    let normalized_stop_reason =
+        NormalizedStopReason::classify(ApiProtocol::OpenAiCompletions, &stop_reason);
+    let provider_response_id = raw
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let provider_model = raw
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+
+    Ok(ParsedResponse {
+        response: InferenceResponse {
+            content,
+            reasoning,
+            stop_reason,
+            raw_response,
+            usage,
+            ratelimit_headers,
+            citations: Vec::new(),
+        },
+        normalized_stop_reason,
+        provider_response_id,
+        provider_model,
+        reasoning_details,
+        tool_calls,
+    })
+}
+
+fn extract_text_or_parts(value: &serde_json::Value) -> Option<String> {
+    if let Some(s) = value.as_str() {
+        return Some(s.to_string());
+    }
+    if let Some(parts) = value.as_array() {
+        let mut combined = String::new();
+        for part in parts {
+            if let Some(t) = part.get("text").and_then(serde_json::Value::as_str) {
+                combined.push_str(t);
+            }
+        }
+        return Some(combined);
+    }
+    None
+}
+
+/// Read OpenAI-compatible usage counters while preserving Shenko's exact
+/// verbatim counter contract (§13.5):
+///
+/// * `input_tokens` stays verbatim as reported (`prompt_tokens`).
+/// * Missing or invalid fields stay `None`; explicit `0` stays `Some(0)`.
+/// * When a `ProviderProfile` explicitly leaves `cache_read_tokens_path` unset
+///   (e.g. `1Cat`, `NInfer`, `Strata`), cache-read counters are NOT guessed
+///   from unmapped fields.
+pub(crate) fn parse_openai_completions_usage(
+    raw: &serde_json::Value,
+    choice: Option<&serde_json::Value>,
+    profile: Option<&ProviderProfile>,
+) -> Option<TokenUsage> {
+    let usage_obj = raw
+        .get("usage")
+        .filter(|v| v.is_object())
+        .or_else(|| choice.and_then(|c| c.get("usage")).filter(|v| v.is_object()));
+
+    if let Some(profile) = profile {
+        let mut parsed = if raw.get("usage").is_some_and(serde_json::Value::is_object) {
+            profile.read_usage(raw)
+        } else if let Some(choice_obj) =
+            choice.filter(|c| c.get("usage").is_some_and(serde_json::Value::is_object))
+        {
+            profile.read_usage(choice_obj)
+        } else {
+            profile.read_usage(raw)
+        };
+        let mapped_cache_read = profile.usage.cache_read_tokens_path.is_some();
+        if let Some(u) = usage_obj.and_then(serde_json::Value::as_object) {
+            if parsed.input_tokens.is_none() && profile.usage.input_tokens_path.is_none() {
+                parsed.input_tokens = u.get("prompt_tokens").and_then(serde_json::Value::as_u64);
+            }
+            if parsed.output_tokens.is_none() && profile.usage.output_tokens_path.is_none() {
+                parsed.output_tokens = u
+                    .get("completion_tokens")
+                    .and_then(serde_json::Value::as_u64);
+            }
+            if mapped_cache_read && parsed.cache_read_tokens.is_none() {
+                parsed.cache_read_tokens = u
+                    .get("prompt_tokens_details")
+                    .and_then(|d| d.get("cached_tokens"))
+                    .and_then(serde_json::Value::as_u64)
+                    .or_else(|| {
+                        u.get("prompt_cache_hit_tokens")
+                            .and_then(serde_json::Value::as_u64)
+                    })
+                    .or_else(|| u.get("cached_tokens").and_then(serde_json::Value::as_u64));
+            }
+            if parsed.cache_write_tokens.is_none() && profile.usage.cache_write_tokens_path.is_none()
+            {
+                parsed.cache_write_tokens = u
+                    .get("prompt_tokens_details")
+                    .and_then(|d| d.get("cache_write_tokens"))
+                    .and_then(serde_json::Value::as_u64);
+            }
+            return Some(parsed);
+        }
+        let any_field = parsed.input_tokens.is_some()
+            || parsed.output_tokens.is_some()
+            || parsed.cache_read_tokens.is_some()
+            || parsed.cache_write_tokens.is_some();
+        return any_field.then_some(parsed);
+    }
+
+    let u = usage_obj?.as_object()?;
+    Some(parse_openai_usage_object(u))
+}
+
+fn parse_openai_usage_object(u: &serde_json::Map<String, serde_json::Value>) -> TokenUsage {
+    TokenUsage {
+        input_tokens: u.get("prompt_tokens").and_then(serde_json::Value::as_u64),
+        output_tokens: u
+            .get("completion_tokens")
+            .and_then(serde_json::Value::as_u64),
+        cache_read_tokens: u
+            .get("prompt_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(serde_json::Value::as_u64)
+            .or_else(|| {
+                u.get("prompt_cache_hit_tokens")
+                    .and_then(serde_json::Value::as_u64)
+            })
+            .or_else(|| u.get("cached_tokens").and_then(serde_json::Value::as_u64)),
+        cache_write_tokens: u
+            .get("prompt_tokens_details")
+            .and_then(|d| d.get("cache_write_tokens"))
+            .and_then(serde_json::Value::as_u64),
+    }
+}
+
+/// Parse a blocking OpenAI Responses API JSON response.
+pub fn parse_openai_responses_response(
+    raw_response: String,
+    ratelimit_headers: Vec<(String, String)>,
+) -> Result<ParsedResponse> {
+    let raw: serde_json::Value = serde_json::from_str(&raw_response)?;
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut tool_calls = Vec::new();
+
+    if let Some(items) = raw.get("output").and_then(serde_json::Value::as_array) {
+        for item in items {
+            match item.get("type").and_then(serde_json::Value::as_str) {
+                Some("message") => {
+                    if let Some(parts) = item.get("content").and_then(serde_json::Value::as_array) {
+                        for part in parts {
+                            if matches!(
+                                part.get("type").and_then(serde_json::Value::as_str),
+                                Some("output_text" | "text")
+                            ) && let Some(t) = part.get("text").and_then(serde_json::Value::as_str)
+                            {
+                                content.push_str(t);
+                            }
+                        }
+                    }
+                }
+                Some("reasoning") => {
+                    if let Some(summaries) =
+                        item.get("summary").and_then(serde_json::Value::as_array)
+                    {
+                        for entry in summaries {
+                            if let Some(t) = entry.get("text").and_then(serde_json::Value::as_str) {
+                                reasoning.push_str(t);
+                            }
+                        }
+                    }
+                    if let Some(parts) = item.get("content").and_then(serde_json::Value::as_array) {
+                        for part in parts {
+                            if let Some(t) = part.get("text").and_then(serde_json::Value::as_str) {
+                                reasoning.push_str(t);
+                            }
+                        }
+                    }
+                }
+                Some("function_call") => {
+                    tool_calls.push(ParsedToolCall {
+                        id: item
+                            .get("call_id")
+                            .or_else(|| item.get("id"))
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        name: item
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        arguments: item
+                            .get("arguments")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let status = raw
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let stop_reason = if status == "incomplete" {
+        raw.pointer("/incomplete_details/reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("incomplete")
+            .to_string()
+    } else if !tool_calls.is_empty() && status == "completed" {
+        "tool_calls".to_string()
+    } else {
+        status.to_string()
+    };
+
+    let usage = raw.get("usage").and_then(serde_json::Value::as_object).map(|u| {
+        TokenUsage {
+            input_tokens: u.get("input_tokens").and_then(serde_json::Value::as_u64),
+            output_tokens: u.get("output_tokens").and_then(serde_json::Value::as_u64),
+            cache_read_tokens: u
+                .get("input_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(serde_json::Value::as_u64),
+            cache_write_tokens: None,
+        }
+    });
+
+    let normalized_stop_reason =
+        NormalizedStopReason::classify(ApiProtocol::OpenAiResponses, &stop_reason);
+    let provider_response_id = raw
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let provider_model = raw
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+
+    Ok(ParsedResponse {
+        response: InferenceResponse {
+            content,
+            reasoning: (!reasoning.is_empty()).then_some(reasoning),
+            stop_reason,
+            raw_response,
+            usage,
+            ratelimit_headers,
+            citations: Vec::new(),
+        },
+        normalized_stop_reason,
+        provider_response_id,
+        provider_model,
+        reasoning_details: None,
+        tool_calls,
+    })
+}
+
+/// Parse a blocking Anthropic Messages API JSON response.
+pub fn parse_anthropic_messages_response(
+    raw_response: String,
+    ratelimit_headers: Vec<(String, String)>,
+) -> Result<ParsedResponse> {
+    let raw: serde_json::Value = serde_json::from_str(&raw_response)?;
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut citations = Vec::new();
+    let mut tool_calls = Vec::new();
+
+    if let Some(blocks) = raw.get("content").and_then(serde_json::Value::as_array) {
+        for block in blocks {
+            match block.get("type").and_then(serde_json::Value::as_str) {
+                Some("text") => {
+                    if let Some(text) = block.get("text").and_then(serde_json::Value::as_str) {
+                        content.push_str(text);
+                    }
+                    if let Some(items) = block.get("citations").and_then(serde_json::Value::as_array)
+                    {
+                        for citation in items {
+                            citations.push(ProviderCitation {
+                                text: citation
+                                    .get("text")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                cited_text: citation
+                                    .get("cited_text")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                document_index: citation
+                                    .get("document_index")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .map(|value| value as u32),
+                                document_title: citation
+                                    .get("document_title")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_string),
+                            });
+                        }
+                    }
+                }
+                Some("tool_use") => {
+                    tool_calls.push(ParsedToolCall {
+                        id: block
+                            .get("id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        name: block
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        arguments: block
+                            .get("input")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null),
+                    });
+                }
+                Some("thinking") => {
+                    if let Some(text) = block.get("thinking").and_then(serde_json::Value::as_str) {
+                        reasoning.push_str(text);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let stop_reason = raw
+        .get("stop_reason")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+
+    let usage = raw.get("usage").and_then(serde_json::Value::as_object).map(|u| {
+        TokenUsage {
+            input_tokens: u.get("input_tokens").and_then(serde_json::Value::as_u64),
+            output_tokens: u.get("output_tokens").and_then(serde_json::Value::as_u64),
+            cache_read_tokens: u
+                .get("cache_read_input_tokens")
+                .and_then(serde_json::Value::as_u64),
+            cache_write_tokens: u
+                .get("cache_creation_input_tokens")
+                .and_then(serde_json::Value::as_u64),
+        }
+    });
+
+    let normalized_stop_reason =
+        NormalizedStopReason::classify(ApiProtocol::AnthropicMessages, &stop_reason);
+    let provider_response_id = raw
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let provider_model = raw
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+
+    Ok(ParsedResponse {
+        response: InferenceResponse {
+            content,
+            reasoning: (!reasoning.is_empty()).then_some(reasoning),
+            stop_reason,
+            raw_response,
+            usage,
+            ratelimit_headers,
+            citations,
+        },
+        normalized_stop_reason,
+        provider_response_id,
+        provider_model,
+        reasoning_details: None,
+        tool_calls,
+    })
+}
+
+/// Parse a blocking Google Generative AI JSON response.
+pub fn parse_google_generative_ai_response(
+    raw_response: String,
+    ratelimit_headers: Vec<(String, String)>,
+) -> Result<ParsedResponse> {
+    let raw: serde_json::Value = serde_json::from_str(&raw_response)?;
+    let candidate = raw
+        .get("candidates")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|c| c.first());
+
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut tool_calls = Vec::new();
+
+    if let Some(parts) = candidate
+        .and_then(|c| c.pointer("/content/parts"))
+        .and_then(serde_json::Value::as_array)
+    {
+        for (idx, part) in parts.iter().enumerate() {
+            if let Some(text) = part.get("text").and_then(serde_json::Value::as_str) {
+                if part.get("thought").and_then(serde_json::Value::as_bool) == Some(true) {
+                    reasoning.push_str(text);
+                } else {
+                    content.push_str(text);
+                }
+            }
+            if let Some(fc) = part.get("functionCall") {
+                tool_calls.push(ParsedToolCall {
+                    id: fc
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("call_{idx}")),
+                    name: fc
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    arguments: fc.get("args").cloned().unwrap_or(serde_json::Value::Null),
+                });
+            }
+        }
+    }
+
+    let stop_reason = candidate
+        .and_then(|c| c.get("finishReason"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+
+    let usage = raw
+        .get("usageMetadata")
+        .and_then(serde_json::Value::as_object)
+        .map(|u| TokenUsage {
+            input_tokens: u
+                .get("promptTokenCount")
+                .and_then(serde_json::Value::as_u64),
+            output_tokens: u
+                .get("candidatesTokenCount")
+                .and_then(serde_json::Value::as_u64),
+            cache_read_tokens: u
+                .get("cachedContentTokenCount")
+                .and_then(serde_json::Value::as_u64),
+            cache_write_tokens: None,
+        });
+
+    let normalized_stop_reason =
+        NormalizedStopReason::classify(ApiProtocol::GoogleGenerativeAi, &stop_reason);
+    let provider_response_id = raw
+        .get("responseId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let provider_model = raw
+        .get("modelVersion")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+
+    Ok(ParsedResponse {
+        response: InferenceResponse {
+            content,
+            reasoning: (!reasoning.is_empty()).then_some(reasoning),
+            stop_reason,
+            raw_response,
+            usage,
+            ratelimit_headers,
+            citations: Vec::new(),
+        },
+        normalized_stop_reason,
+        provider_response_id,
+        provider_model,
+        reasoning_details: None,
+        tool_calls,
+    })
+}
+
+/// Dispatch one decoded SSE frame to the parser of `protocol`.
+pub fn parse_stream_frame(
+    protocol: ApiProtocol,
+    frame: &SseFrame,
+) -> Result<Vec<StreamEvent>, StreamParseError> {
+    parse_stream_frame_with_profile(protocol, frame, None)
+}
+
+/// Dispatch one decoded SSE frame to the parser of `protocol`, honoring an
+/// optional [`ProviderProfile`] usage schema (e.g., keeping `cache_read_tokens`
+/// unset on backends whose profile leaves `cache_read_tokens_path` unmapped).
+pub fn parse_stream_frame_with_profile(
+    protocol: ApiProtocol,
+    frame: &SseFrame,
+    profile: Option<&ProviderProfile>,
+) -> Result<Vec<StreamEvent>, StreamParseError> {
+    match protocol {
+        ApiProtocol::OpenAiCompletions => parse_openai_completions_frame_with_profile(frame, profile),
+        ApiProtocol::OpenAiResponses => parse_openai_responses_frame(frame),
+        ApiProtocol::AnthropicMessages => parse_anthropic_messages_frame(frame),
+        ApiProtocol::GoogleGenerativeAi => parse_google_generative_ai_frame(frame),
+    }
+}
+
+/// Parse one OpenAI-compatible Chat Completions SSE frame.
+pub fn parse_openai_completions_frame(
+    frame: &SseFrame,
+) -> Result<Vec<StreamEvent>, StreamParseError> {
+    parse_openai_completions_frame_with_profile(frame, None)
+}
+
+/// Parse one OpenAI-compatible Chat Completions SSE frame with optional
+/// profile-aware usage mapping.
+pub fn parse_openai_completions_frame_with_profile(
+    frame: &SseFrame,
+    profile: Option<&ProviderProfile>,
+) -> Result<Vec<StreamEvent>, StreamParseError> {
+    if frame.data.trim() == "[DONE]" {
+        return Ok(Vec::new());
+    }
+    let value: serde_json::Value = serde_json::from_str(&frame.data)
+        .map_err(|error| StreamParseError::InvalidJson(error.to_string()))?;
+
+    // Some proxies (OpenRouter, vLLM, LiteLLM) emit inline error frames on an
+    // HTTP 200 SSE stream; surface them verbatim rather than swallowing them.
+    if let Some(error) = value.get("error").filter(|v| !v.is_null()) {
+        let detail = error
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| error.to_string());
+        return Err(StreamParseError::ProviderError(detail));
+    }
+
+    let mut events = Vec::new();
+    let choice = value
+        .get("choices")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|choices| choices.first());
+
+    if let Some(usage) = parse_openai_completions_usage(&value, choice, profile) {
+        events.push(StreamEvent::Usage { usage });
+    }
+
+    let Some(choice) = choice else {
+        return Ok(events);
+    };
+
+    if let Some(delta) = choice.get("delta") {
+        // Extract visible text delta.
+        if let Some(text) = delta.get("content").and_then(serde_json::Value::as_str)
+            && !text.is_empty()
+        {
+            events.push(StreamEvent::TextDelta {
+                text: text.to_string(),
+            });
+        }
+        // Extract native reasoning delta (`reasoning_content` / `reasoning` /
+        // `reasoning_text` / `reasoning_details`) without duplicating when a
+        // proxy populates multiple fields.
+        let (reasoning_text, _) = extract_openai_reasoning(delta);
+        if let Some(text) = reasoning_text {
+            events.push(StreamEvent::ReasoningDelta { text });
+        }
+        // Extract tool call deltas (function or grammar custom tool calls).
+        if let Some(calls) = delta
+            .get("tool_calls")
+            .and_then(serde_json::Value::as_array)
+        {
+            for call in calls {
+                let index = call
+                    .get("index")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0) as u32;
+                let id = call.get("id").and_then(serde_json::Value::as_str);
+                let name = call
+                    .pointer("/function/name")
+                    .or_else(|| call.pointer("/custom/name"))
+                    .and_then(serde_json::Value::as_str);
+                if id.is_some() || name.is_some() {
+                    events.push(StreamEvent::ToolUseStart {
+                        index,
+                        id: id.unwrap_or_default().to_string(),
+                        name: name.unwrap_or_default().to_string(),
+                    });
+                }
+                if let Some(arguments) = call
+                    .pointer("/function/arguments")
+                    .or_else(|| call.pointer("/custom/input"))
+                    .and_then(serde_json::Value::as_str)
+                    && !arguments.is_empty()
+                {
+                    events.push(StreamEvent::ToolUseDelta {
+                        index,
+                        partial_json: arguments.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(finish) = choice
+        .get("finish_reason")
+        .and_then(serde_json::Value::as_str)
+    {
+        events.push(StreamEvent::MessageStop {
+            stop_reason: finish.to_string(),
+        });
+    }
+
+    Ok(events)
+}
+
+/// Parse one OpenAI Responses API SSE frame.
+pub fn parse_openai_responses_frame(
+    frame: &SseFrame,
+) -> Result<Vec<StreamEvent>, StreamParseError> {
+    if frame.data.trim() == "[DONE]" {
+        return Ok(Vec::new());
+    }
+    let value: serde_json::Value = serde_json::from_str(&frame.data)
+        .map_err(|error| StreamParseError::InvalidJson(error.to_string()))?;
+    let event_type = frame
+        .event
+        .as_deref()
+        .or_else(|| value.get("type").and_then(serde_json::Value::as_str))
+        .unwrap_or_default();
+
+    match event_type {
+        "response.output_text.delta" => {
+            if let Some(delta) = value.get("delta").and_then(serde_json::Value::as_str)
+                && !delta.is_empty()
+            {
+                return Ok(vec![StreamEvent::TextDelta {
+                    text: delta.to_string(),
+                }]);
+            }
+            Ok(Vec::new())
+        }
+        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+            if let Some(delta) = value.get("delta").and_then(serde_json::Value::as_str)
+                && !delta.is_empty()
+            {
+                return Ok(vec![StreamEvent::ReasoningDelta {
+                    text: delta.to_string(),
+                }]);
+            }
+            Ok(Vec::new())
+        }
+        "response.output_item.added" => {
+            let index = value
+                .get("output_index")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as u32;
+            let Some(item) = value.get("item") else {
+                return Ok(Vec::new());
+            };
+            if item.get("type").and_then(serde_json::Value::as_str) == Some("function_call") {
+                return Ok(vec![StreamEvent::ToolUseStart {
+                    index,
+                    id: item
+                        .get("call_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    name: item
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                }]);
+            }
+            Ok(Vec::new())
+        }
+        "response.function_call_arguments.delta" => {
+            let index = value
+                .get("output_index")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as u32;
+            if let Some(delta) = value.get("delta").and_then(serde_json::Value::as_str)
+                && !delta.is_empty()
+            {
+                return Ok(vec![StreamEvent::ToolUseDelta {
+                    index,
+                    partial_json: delta.to_string(),
+                }]);
+            }
+            Ok(Vec::new())
+        }
+        "response.output_item.done" => {
+            let index = value
+                .get("output_index")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as u32;
+            if value.pointer("/item/type").and_then(serde_json::Value::as_str)
+                == Some("function_call")
+            {
+                return Ok(vec![StreamEvent::ToolUseStop { index }]);
+            }
+            Ok(Vec::new())
+        }
+        "response.completed" | "response.incomplete" => {
+            let mut events = Vec::new();
+            let response = value.get("response");
+            if let Some(usage) = response
+                .and_then(|r| r.get("usage"))
+                .and_then(serde_json::Value::as_object)
+            {
+                events.push(StreamEvent::Usage {
+                    usage: TokenUsage {
+                        input_tokens: usage.get("input_tokens").and_then(serde_json::Value::as_u64),
+                        output_tokens: usage
+                            .get("output_tokens")
+                            .and_then(serde_json::Value::as_u64),
+                        cache_read_tokens: usage
+                            .get("input_tokens_details")
+                            .and_then(|d| d.get("cached_tokens"))
+                            .and_then(serde_json::Value::as_u64),
+                        cache_write_tokens: None,
+                    },
+                });
+            }
+            let stop_reason = if event_type == "response.incomplete" {
+                response
+                    .and_then(|r| r.pointer("/incomplete_details/reason"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("incomplete")
+                    .to_string()
+            } else {
+                "completed".to_string()
+            };
+            events.push(StreamEvent::MessageStop { stop_reason });
+            Ok(events)
+        }
+        "response.failed" | "error" => {
+            let detail = value
+                .pointer("/response/error/message")
+                .or_else(|| value.pointer("/error/message"))
+                .or_else(|| value.get("message"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("provider stream error")
+                .to_string();
+            Err(StreamParseError::ProviderError(detail))
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Parse one Anthropic Messages SSE frame.
+pub fn parse_anthropic_messages_frame(
+    frame: &SseFrame,
+) -> Result<Vec<StreamEvent>, StreamParseError> {
+    if frame.event.as_deref() == Some("ping") {
+        return Ok(Vec::new());
+    }
+    let value: serde_json::Value = serde_json::from_str(&frame.data)
+        .map_err(|error| StreamParseError::InvalidJson(error.to_string()))?;
+    let name = frame
+        .event
+        .as_deref()
+        .or_else(|| value.get("type").and_then(serde_json::Value::as_str))
+        .unwrap_or_default();
+    if name == "ping" {
+        return Ok(Vec::new());
+    }
+
+    match name {
+        "message_start" => {
+            let usage = value
+                .pointer("/message/usage")
+                .map(|usage| TokenUsage {
+                    input_tokens: usage.get("input_tokens").and_then(serde_json::Value::as_u64),
+                    output_tokens: usage
+                        .get("output_tokens")
+                        .and_then(serde_json::Value::as_u64),
+                    cache_read_tokens: usage
+                        .get("cache_read_input_tokens")
+                        .and_then(serde_json::Value::as_u64),
+                    cache_write_tokens: usage
+                        .get("cache_creation_input_tokens")
+                        .and_then(serde_json::Value::as_u64),
+                })
+                .unwrap_or(TokenUsage {
+                    input_tokens: None,
+                    output_tokens: None,
+                    cache_read_tokens: None,
+                    cache_write_tokens: None,
+                });
+            Ok(vec![StreamEvent::Usage { usage }])
+        }
+        "content_block_start" => {
+            let index = value
+                .get("index")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as u32;
+            let block = value.get("content_block");
+            let kind = block
+                .and_then(|block| block.get("type"))
+                .and_then(serde_json::Value::as_str);
+            match kind {
+                Some("tool_use") => Ok(vec![StreamEvent::ToolUseStart {
+                    index,
+                    id: block
+                        .and_then(|block| block.get("id"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    name: block
+                        .and_then(|block| block.get("name"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                }]),
+                _ => Ok(Vec::new()),
+            }
+        }
+        "content_block_delta" => {
+            let index = value
+                .get("index")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as u32;
+            let delta = value.get("delta");
+            let kind = delta
+                .and_then(|delta| delta.get("type"))
+                .and_then(serde_json::Value::as_str);
+            match kind {
+                Some("text_delta") => Ok(vec![StreamEvent::TextDelta {
+                    text: delta
+                        .and_then(|delta| delta.get("text"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                }]),
+                Some("input_json_delta") => Ok(vec![StreamEvent::ToolUseDelta {
+                    index,
+                    partial_json: delta
+                        .and_then(|delta| delta.get("partial_json"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                }]),
+                Some("thinking_delta") => Ok(vec![StreamEvent::ReasoningDelta {
+                    text: delta
+                        .and_then(|delta| delta.get("thinking"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                }]),
+                _ => Ok(Vec::new()),
+            }
+        }
+        "content_block_stop" => {
+            let index = value
+                .get("index")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as u32;
+            Ok(vec![StreamEvent::ToolUseStop { index }])
+        }
+        "message_delta" => {
+            let stop_reason = value
+                .pointer("/delta/stop_reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let mut events = Vec::new();
+            if let Some(usage) = value.get("usage") {
+                events.push(StreamEvent::Usage {
+                    usage: TokenUsage {
+                        input_tokens: usage.get("input_tokens").and_then(serde_json::Value::as_u64),
+                        output_tokens: usage
+                            .get("output_tokens")
+                            .and_then(serde_json::Value::as_u64),
+                        cache_read_tokens: usage
+                            .get("cache_read_input_tokens")
+                            .and_then(serde_json::Value::as_u64),
+                        cache_write_tokens: usage
+                            .get("cache_creation_input_tokens")
+                            .and_then(serde_json::Value::as_u64),
+                    },
+                });
+            }
+            events.push(StreamEvent::MessageStop { stop_reason });
+            Ok(events)
+        }
+        "message_stop" => Ok(vec![StreamEvent::MessageStop {
+            stop_reason: String::new(),
+        }]),
+        "error" => {
+            let detail = value
+                .pointer("/error/message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("provider stream error")
+                .to_string();
+            Err(StreamParseError::ProviderError(detail))
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Parse one Google Generative AI SSE frame.
+pub fn parse_google_generative_ai_frame(
+    frame: &SseFrame,
+) -> Result<Vec<StreamEvent>, StreamParseError> {
+    if frame.data.trim() == "[DONE]" {
+        return Ok(Vec::new());
+    }
+    let value: serde_json::Value = serde_json::from_str(&frame.data)
+        .map_err(|error| StreamParseError::InvalidJson(error.to_string()))?;
+
+    if let Some(error) = value.get("error").filter(|v| !v.is_null()) {
+        let detail = error
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| error.to_string());
+        return Err(StreamParseError::ProviderError(detail));
+    }
+
+    let mut events = Vec::new();
+    if let Some(usage) = value
+        .get("usageMetadata")
+        .and_then(serde_json::Value::as_object)
+    {
+        events.push(StreamEvent::Usage {
+            usage: TokenUsage {
+                input_tokens: usage
+                    .get("promptTokenCount")
+                    .and_then(serde_json::Value::as_u64),
+                output_tokens: usage
+                    .get("candidatesTokenCount")
+                    .and_then(serde_json::Value::as_u64),
+                cache_read_tokens: usage
+                    .get("cachedContentTokenCount")
+                    .and_then(serde_json::Value::as_u64),
+                cache_write_tokens: None,
+            },
+        });
+    }
+
+    let Some(candidate) = value
+        .get("candidates")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|c| c.first())
+    else {
+        return Ok(events);
+    };
+
+    if let Some(parts) = candidate
+        .pointer("/content/parts")
+        .and_then(serde_json::Value::as_array)
+    {
+        for (idx, part) in parts.iter().enumerate() {
+            if let Some(text) = part.get("text").and_then(serde_json::Value::as_str)
+                && !text.is_empty()
+            {
+                if part.get("thought").and_then(serde_json::Value::as_bool) == Some(true) {
+                    events.push(StreamEvent::ReasoningDelta {
+                        text: text.to_string(),
+                    });
+                } else {
+                    events.push(StreamEvent::TextDelta {
+                        text: text.to_string(),
+                    });
+                }
+            }
+            if let Some(fc) = part.get("functionCall") {
+                let index = idx as u32;
+                let id = fc
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("call_{idx}"));
+                let name = fc
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                events.push(StreamEvent::ToolUseStart { index, id, name });
+                if let Some(args) = fc.get("args") {
+                    events.push(StreamEvent::ToolUseDelta {
+                        index,
+                        partial_json: args.to_string(),
+                    });
+                }
+                events.push(StreamEvent::ToolUseStop { index });
+            }
+        }
+    }
+
+    if let Some(finish) = candidate
+        .get("finishReason")
+        .and_then(serde_json::Value::as_str)
+    {
+        events.push(StreamEvent::MessageStop {
+            stop_reason: finish.to_string(),
+        });
+    }
+
+    Ok(events)
+}
+
+/// Shared SSE stream accumulator used across `LocalModelProvider`,
+/// `NativeBackendProvider`, and `AnthropicProvider`.
+///
+/// Guarantees:
+/// * Identical handling of `TextDelta`, `ReasoningDelta`, `ToolUseStart`,
+///   `MessageStop`, and incremental `Usage` merging across every provider.
+/// * Verbatim retention of every raw SSE frame and verbatim `reasoning` text
+///   (#409 reasoning-only answer invariant).
+/// * `supports_finish_reason == false` infers `"tool_calls"` or `"stop"` on
+///   clean EOF; when `true` (default), an absent stop reason stays empty so
+///   Shenko's broker classifies truncated streams as `TerminationKind::Unknown`.
+pub struct StreamAccumulator {
+    protocol: ApiProtocol,
+    profile: Option<ProviderProfile>,
+    supports_finish_reason: bool,
+    raw_frames: Vec<String>,
+    content: String,
+    reasoning: String,
+    stop_reason: String,
+    usage: Option<TokenUsage>,
+    citations: Vec<ProviderCitation>,
+    saw_tool_calls: bool,
+    events: u64,
+    batches: u64,
+}
+
+impl StreamAccumulator {
+    pub fn new(compat: &ResolvedProviderCompat) -> Self {
+        Self::with_optional_profile(None, compat)
+    }
+
+    pub fn for_profile(profile: &ProviderProfile, compat: &ResolvedProviderCompat) -> Self {
+        Self::with_optional_profile(Some(profile.clone()), compat)
+    }
+
+    fn with_optional_profile(
+        profile: Option<ProviderProfile>,
+        compat: &ResolvedProviderCompat,
+    ) -> Self {
+        Self {
+            protocol: compat.protocol(),
+            profile,
+            supports_finish_reason: compat.supports_finish_reason(),
+            raw_frames: Vec::new(),
+            content: String::new(),
+            reasoning: String::new(),
+            stop_reason: String::new(),
+            usage: None,
+            citations: Vec::new(),
+            saw_tool_calls: false,
+            events: 0,
+            batches: 0,
+        }
+    }
+
+    /// Feed one decoded SSE frame, publish its normalized events to `publisher`,
+    /// and retain its verbatim raw payload.
+    pub fn push_frame(
+        &mut self,
+        frame: &SseFrame,
+        publisher: &BoundedStreamPublisher,
+        now_ms: i64,
+    ) -> Result<()> {
+        self.raw_frames.push(frame.data.clone());
+        self.capture_anthropic_citation_delta(frame);
+        for event in parse_stream_frame_with_profile(self.protocol, frame, self.profile.as_ref())? {
+            self.events += 1;
+            match &event {
+                StreamEvent::TextDelta { text } => self.content.push_str(text),
+                StreamEvent::ReasoningDelta { text } => self.reasoning.push_str(text),
+                StreamEvent::ToolUseStart { .. } => self.saw_tool_calls = true,
+                StreamEvent::MessageStop { stop_reason } => {
+                    if !stop_reason.is_empty() {
+                        self.stop_reason = stop_reason.clone();
+                    }
+                }
+                StreamEvent::Usage { usage: reported } => {
+                    self.usage = Some(merge_usage(self.usage.as_ref(), reported));
+                }
+                _ => {}
+            }
+            publisher.push(event, now_ms)?;
+            self.batches += 1;
+        }
+        Ok(())
+    }
+
+    fn capture_anthropic_citation_delta(&mut self, frame: &SseFrame) {
+        if self.protocol != ApiProtocol::AnthropicMessages {
+            return;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&frame.data) else {
+            return;
+        };
+        if value.pointer("/delta/type").and_then(serde_json::Value::as_str)
+            != Some("citations_delta")
+        {
+            return;
+        }
+        if let Some(citation) = value.pointer("/delta/citation") {
+            self.citations.push(ProviderCitation {
+                text: citation
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                cited_text: citation
+                    .get("cited_text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                document_index: citation
+                    .get("document_index")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|v| v as u32),
+                document_title: citation
+                    .get("document_title")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
+            });
+        }
+    }
+
+    /// Finalize the stream into a [`StreamOutcome`].
+    pub fn finish(mut self, ratelimit_headers: Vec<(String, String)>) -> StreamOutcome {
+        if self.stop_reason.is_empty() && !self.supports_finish_reason {
+            self.stop_reason = if self.saw_tool_calls {
+                "tool_calls".to_string()
+            } else {
+                "stop".to_string()
+            };
+        }
+        StreamOutcome {
+            response: InferenceResponse {
+                content: self.content,
+                reasoning: (!self.reasoning.is_empty()).then_some(self.reasoning),
+                stop_reason: self.stop_reason,
+                raw_response: self.raw_frames.join("\n"),
+                usage: self.usage,
+                ratelimit_headers,
+                citations: self.citations,
+            },
+            events: self.events,
+            batches: self.batches,
+        }
+    }
+}
+
+fn merge_usage(previous: Option<&TokenUsage>, reported: &TokenUsage) -> TokenUsage {
+    TokenUsage {
+        input_tokens: reported
+            .input_tokens
+            .or_else(|| previous.and_then(|u| u.input_tokens)),
+        output_tokens: reported
+            .output_tokens
+            .or_else(|| previous.and_then(|u| u.output_tokens)),
+        cache_read_tokens: reported
+            .cache_read_tokens
+            .or_else(|| previous.and_then(|u| u.cache_read_tokens)),
+        cache_write_tokens: reported
+            .cache_write_tokens
+            .or_else(|| previous.and_then(|u| u.cache_write_tokens)),
+    }
+}

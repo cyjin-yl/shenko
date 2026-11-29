@@ -383,6 +383,13 @@ pub enum ToolCommand {
         #[command(subcommand)]
         command: ToolProfileCommand,
     },
+    /// Discover, attach, observe, answer and submit tasks to existing
+    /// authorized tmux coding seats (Claude Code, OMP, etc.) with durable
+    /// task binding, v2 writer leases and honest tmux_tui capability reporting.
+    Seat {
+        #[command(subcommand)]
+        command: SeatCommand,
+    },
     /// Install a real WASI artifact under a name. `--abi wasi_preview1`
     /// requires the module to actually import only wasi_snapshot_preview1 and
     /// export `_start`+`memory`; any other declared ABI is catalogued but not
@@ -627,6 +634,140 @@ pub enum ToolEnvironmentCommand {
     Rollback {
         #[arg(long)]
         expected_revision: u64,
+    },
+}
+
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct SeatTransportArgs {
+    /// Explicit tmux server socket name (`tmux -L <name>`).
+    #[arg(long, conflicts_with = "tmux_socket_path")]
+    pub tmux_socket: Option<String>,
+    /// Explicit tmux server socket path (`tmux -S <path>`).
+    #[arg(long, conflicts_with = "tmux_socket")]
+    pub tmux_socket_path: Option<String>,
+    /// Optional SSH host for a remote tmux server (omit for local tmux).
+    #[arg(long, requires_all = ["ssh_user", "ssh_key", "ssh_known_hosts"])]
+    pub ssh_host: Option<String>,
+    /// Remote SSH port (used with --ssh-host).
+    #[arg(long, default_value_t = 22)]
+    pub ssh_port: u16,
+    /// Remote SSH user (used with --ssh-host).
+    #[arg(long)]
+    pub ssh_user: Option<String>,
+    /// Explicit private key file path (used with --ssh-host; never ambient keys).
+    #[arg(long)]
+    pub ssh_key: Option<PathBuf>,
+    /// Explicit known_hosts file path (used with --ssh-host).
+    #[arg(long)]
+    pub ssh_known_hosts: Option<PathBuf>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SeatCommand {
+    /// Discover running authorized tmux coding seats without mutating Store.
+    Discover {
+        /// Also include raw panes (including shells) in the report.
+        #[arg(long)]
+        all_panes: bool,
+        #[command(flatten)]
+        transport: SeatTransportArgs,
+    },
+    /// Attach an existing authorized tmux pane (`%pane_id` or
+    /// `session:window.pane`) to a Shenko task with a durable SeatRecord and
+    /// v2 writer lease. Always reports honest `tmux_tui` (`sdk_owned: false`).
+    Attach {
+        /// Existing tmux target (`%pane_id` or `session:window.pane`).
+        #[arg(long)]
+        target: String,
+        /// Owning task UUID (defaults to this installation's subject root task).
+        #[arg(long)]
+        task_id: Option<shenko_types::ids::EntityId>,
+        /// Pre-chosen seat record UUID (generated if omitted when not relocating).
+        #[arg(long, conflicts_with = "supersedes_seat_id")]
+        seat_id: Option<shenko_types::ids::EntityId>,
+        /// Relocate an existing seat record to this pane instead of creating a new one.
+        #[arg(long, conflicts_with = "seat_id")]
+        supersedes_seat_id: Option<shenko_types::ids::EntityId>,
+        /// Pre-chosen v2 writer lease UUID (generated if omitted).
+        #[arg(long)]
+        lease_id: Option<shenko_types::ids::EntityId>,
+        /// Strictly increasing writer lease epoch (`> 0`).
+        #[arg(long, default_value_t = 1)]
+        lease_epoch: u64,
+        /// Explicit writer fence capability string.
+        #[arg(long)]
+        fence_capability: Option<String>,
+        #[command(flatten)]
+        transport: SeatTransportArgs,
+    },
+    /// Inspect durable seat records and live transport status (reattaching
+    /// surviving local tmux seats unless `--no-reattach` is passed).
+    Fleet {
+        #[arg(long)]
+        task_id: Option<shenko_types::ids::EntityId>,
+        /// Do not reattach surviving local tmux panes before reading fleet status.
+        #[arg(long)]
+        no_reattach: bool,
+    },
+    /// Reattach (if needed) and observe one bound seat, preserving styled ANSI
+    /// `ScreenGrid` metadata, CJK widths, duplicate options and durable question
+    /// revisions/fingerprints.
+    Observe {
+        #[arg(long)]
+        seat_id: shenko_types::ids::EntityId,
+        #[command(flatten)]
+        transport: SeatTransportArgs,
+    },
+    /// Answer one open durable question on a bound seat with exact question
+    /// revision/fingerprint CAS fencing, live preflight and guarded send.
+    Respond {
+        #[arg(long)]
+        seat_id: shenko_types::ids::EntityId,
+        /// Semantic question id returned by `observe`.
+        #[arg(long)]
+        question_id: String,
+        #[arg(long)]
+        option_id: Option<String>,
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long)]
+        allow: Option<bool>,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        deciding_actor: Option<String>,
+        #[arg(long)]
+        expected_question_revision: Option<u64>,
+        #[arg(long)]
+        expected_fingerprint: Option<String>,
+        #[arg(long)]
+        expected_seat_incarnation: Option<u64>,
+        #[arg(long)]
+        expected_lease_epoch: Option<u64>,
+        #[arg(long)]
+        operation_id: Option<shenko_types::ids::EntityId>,
+        #[command(flatten)]
+        transport: SeatTransportArgs,
+    },
+    /// Submit a prompt to a bound writable seat after live inspection under the
+    /// v2 writer fence.
+    Submit {
+        #[arg(long)]
+        seat_id: shenko_types::ids::EntityId,
+        #[arg(long)]
+        text: String,
+        #[arg(long)]
+        expected_command: Option<String>,
+        /// Allow submission even when an inferred open question is visible.
+        #[arg(long)]
+        allow_open_questions: bool,
+        #[command(flatten)]
+        transport: SeatTransportArgs,
+    },
+    /// Retire a durable seat record and end its current writer lease.
+    Retire {
+        #[arg(long)]
+        seat_id: shenko_types::ids::EntityId,
     },
 }
 

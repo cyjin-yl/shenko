@@ -283,6 +283,16 @@ pub struct ProviderProfile {
     /// installations that share transport metadata cannot serve one another.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_generation: Option<ProcessProviderIdentity>,
+    /// Explicit API wire protocol family. When `None`, inferred from
+    /// `backend_family` (`Anthropic` -> `AnthropicMessages`, all others ->
+    /// `OpenAiCompletions`). Historical profiles omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_protocol: Option<crate::compat::ApiProtocol>,
+    /// Explicit operator/plugin wire compatibility overrides modeled on `pi-ai`.
+    /// Every override here carries `CompatProvenance::Declared` and never
+    /// advertises probed backend capabilities (§13.6 / §13.7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compat: Option<Box<crate::compat::ProviderCompat>>,
 }
 
 fn default_max_tokens() -> u64 {
@@ -306,6 +316,33 @@ impl ProviderProfile {
         let mut profile = self.clone();
         profile.model_id = model_id.to_string();
         profile
+    }
+
+    /// Effective API wire protocol family of this profile.
+    pub fn api_protocol(&self) -> crate::compat::ApiProtocol {
+        crate::compat::ApiProtocol::from_profile(self)
+    }
+
+    /// Pin an explicit wire API protocol family on this profile.
+    pub fn with_api_protocol(mut self, protocol: crate::compat::ApiProtocol) -> Self {
+        self.api_protocol = Some(protocol);
+        self
+    }
+
+    /// Attach explicit `pi-ai`-style compatibility overrides (`Declared`
+    /// provenance) to this profile. Also aligns `api_protocol` when unset.
+    pub fn with_compat(mut self, compat: crate::compat::ProviderCompat) -> Self {
+        if self.api_protocol.is_none() {
+            self.api_protocol = Some(compat.protocol());
+        }
+        self.compat = Some(Box::new(compat));
+        self
+    }
+
+    /// Resolve effective wire compatibility settings with explicit per-field
+    /// provenance (`Declared` over `HeuristicDefault`).
+    pub fn resolved_compat(&self) -> crate::compat::ResolvedProviderCompat {
+        crate::compat::resolve_provider_compat(self)
     }
 
     /// Identity comparison of two profiles. The credential fingerprint is part
@@ -338,6 +375,8 @@ impl ProviderProfile {
             && self.default_max_tokens == other.default_max_tokens
             && self.serializer_revision == other.serializer_revision
             && self.process_generation == other.process_generation
+            && self.api_protocol == other.api_protocol
+            && self.compat == other.compat
     }
 
     /// The installed process generation this binding executes, when the
@@ -383,6 +422,15 @@ impl ProviderProfile {
                         byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
                     }),
                 "provider auth header name is invalid"
+            );
+        }
+        if let Some(compat) = &self.compat {
+            let effective_protocol = self.api_protocol();
+            anyhow::ensure!(
+                compat.protocol() == effective_protocol,
+                "provider compat protocol ({}) differs from profile api_protocol ({})",
+                compat.protocol().as_str(),
+                effective_protocol.as_str(),
             );
         }
         Ok(())
@@ -497,6 +545,8 @@ pub mod native_backends {
             default_max_tokens: super::default_max_tokens(),
             serializer_revision: 1,
             process_generation: None,
+            api_protocol: None,
+            compat: None,
         }
     }
 

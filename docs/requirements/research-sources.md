@@ -42,3 +42,8 @@
 **证据等级：**源码/规范说明某能力存在的设计或实现路径；官方教程说明支持部署方法；真正可用需记录目标配置下的运行结果；性能/稳定性结论需相同任务与资源预算的可复查测量。推断、建议默认、公开事实和用户明确要求不能互相替代。
 
 <!-- /migrated-contract: SPEC:31 -->
+
+<a id="pi-ai-compat-reference-20261129"></a>
+## 补充研究入口：pi-ai provider compat smoothing（2026-11-29）
+
+上述 `SPEC:31` 固定树 `earendil-works/pi@74f46864025c68504cd10c89eeb626b7e3d64cea` 的表项保持原字节不变。除 coding harness、树形 session 与 operation 抽象外，该同一固定树中的 `packages/ai/src/providers/compat-schema.ts` 与 `packages/ai/src/api/*`（如 `openai-completions.ts` 中的兼容字段模式与流式/推理字段规范化）也作为 Shenko 模型适配层线协议方言平滑的参考来源。其采用范围与反假定边界见 [inference.md#provider-compat-smoothing-20261129](../specs/inference.md#provider-compat-smoothing-20261129) 与 [Decision 0011 §1](../decisions/0011-s2-spec-reconciliation-2026-11-29.md#reconcile-compat-smoothing)：只借鉴方言兼容映射，不以 URL/族启发式替代真实部署能力探测、物理资源域识别或计价 effort 绑定。

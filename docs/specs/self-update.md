@@ -123,8 +123,12 @@ this directory ownership. The exclusive outputs remain available for inspection;
 they are not a shared incremental target cache.
 
 The default compiler deadline is 30 minutes and each raw stream is capped at
-16 MiB. Source/version probes use 15 seconds and 128 KiB per stream; the metadata
-probe has the same deadline and 4 MiB per stream. One compiler JSON record is
+16 MiB. Source/version probes default to 15 seconds and 128 KiB per stream; the
+metadata probe defaults to the same deadline and 4 MiB per stream. Explicit
+bounded finite compiler and probe deadlines may override those defaults before a
+fresh build attempt (see [A/B build isolation and bounded limits](#ab-build-isolation-and-timeouts-20261129));
+zero, negative or unbounded limits fail closed and every effective limit is
+recorded verbatim in `CommandObservation.limits`. One compiler JSON record is
 bounded at 1 MiB. Overflow is a failed build observation with retained prefix,
 observed byte count and explicit truncation, never a successful truncated
 receipt. Both pipes are drained concurrently before reaping the leader; on a
@@ -722,3 +726,12 @@ receiving ledger records its own ordered pause request and boundary commits.
 On Unix, a slot copy keeps source-private directories private from creation.
 The destination owner can populate the copy. Group and other users gain no
 directory access beyond what the source allowed.
+
+<a id="ab-build-isolation-and-timeouts-20261129"></a>
+## A/B 构建隔离、有界超时配置与回滚闭包（2026-11-29）
+
+本节对齐本页构建契约、[§9.3](#spec-9-3)、[V1-06–08/13](#spec-35-10)、[§41.12](#spec-41-12) 与 [Decision 0009 §2](../decisions/0009-agent-loop-tools-and-self-optimization-2026-11-20.md)，完整说明见 [Decision 0011 §3](../decisions/0011-s2-spec-reconciliation-2026-11-29.md#reconcile-ab-build-timeouts)。
+
+- **可配置有界超时、目标根目录与并行度**：30 分钟编译超时与 15 秒 source/version/metadata 探测超时是默认值，而非不可调整的硬上限。`BuildProvider` 可在一次新构建尝试开始前接收显式、有限、正值的编译/探测超时、目标根目录（`--target-dir` / `CARGO_TARGET_DIR`，例如本地高速卷或 `tmpfs`）及 `--jobs N`；零值、负值或无界配置必须 fail-closed 拒绝，所有实际生效限额、规范化目标根目录与完整 `argv` 均原样记录在 `CommandObservation.limits` 与构建回执中。已失败的构建尝试不得通过事后放宽限额改判为通过。
+- **独占 `.shenko-builds/<build_id>` 与合法构建加速**：每次构建仍必须分配全新独占的 `<canonical_target_root>/.shenko-builds/<build_id>` 输出树，禁止复用、预填充、软硬链接或覆盖先前/失败尝试的输出树与 `build_id`，接受的候选可执行文件必须规范解析位于本次 `.shenko-builds/<build_id>` 内。将 target root 置于高速本地存储、显式设置 `--jobs`、按 [§9.3](#spec-9-3) 使用远端/Nix `BuildProvider`，或使用显式来源绑定的编译缓存包装器（将包装器身份、输入摘要与命中观测密封进构建回执，同时把产物产出在全新 `.shenko-builds/<build_id>` 中）均符合本隔离合同；未记录来源的共享可变 target 目录仍被禁止。
+- **回滚闭包不减损**：上述构建参数配置不削弱 git/manifest/lockfile 如实观测、`recovery_closure_ref` 或 V1-08 回滚闭包（保留旧代 A 可执行文件、B 激活后新增事实与未竟债务、以及版本化 reader/migrator 闭包）。

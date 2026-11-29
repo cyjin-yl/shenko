@@ -7,23 +7,20 @@
 //! exposes. A native extension is only claimed where the deployment showed
 //! it; the profile's namespace name is not itself a guarantee.
 
-use std::time::Duration;
-
 use anyhow::{Result, anyhow};
 
 use crate::capability::{
-    BackendCapabilitySnapshot, CacheSurfaces, CapacityEntry, CapacityUnit, DeclaredCapability,
-    ProviderCapabilityDeclaration, QuotaSurfaces, classify_operations,
+    BackendCapabilitySnapshot, CacheSurfaces, DeclaredCapability, ProviderCapabilityDeclaration,
+    QuotaSurfaces, probe_http_backend,
 };
-use crate::profile::{AuthMethod, BackendFamily, ProviderProfile};
-use crate::provider::merge_native_options;
-use crate::request::{
-    InferencePayload, InferenceRequest, InferenceResponse, ProviderBinding, ProviderRejection,
-    TokenUsage,
+use crate::compat::{
+    HttpTransport, ProviderAdapter, ProviderCompat, build_http_client, resolve_declared_effort,
 };
-use crate::stream::{
-    BoundedStreamPublisher, SseDecoder, StreamEvent, StreamOutcome, parse_openai_frame,
-};
+use crate::profile::ProviderProfile;
+#[cfg(test)]
+use crate::request::InferencePayload;
+use crate::request::{InferenceRequest, InferenceResponse, ProviderBinding};
+use crate::stream::{BoundedStreamPublisher, StreamOutcome};
 
 /// One native backend binding.
 #[derive(Debug, Clone)]
@@ -44,20 +41,23 @@ impl NativeBackendProvider {
         self
     }
 
+    /// Attach explicit `pi-ai`-style wire compatibility overrides (`Declared`
+    /// provenance) to this native provider profile and re-validate.
+    pub fn with_compat(mut self, compat: ProviderCompat) -> Result<Self> {
+        self.profile = self.profile.with_compat(compat);
+        self.profile.validate()?;
+        Ok(self)
+    }
+
     fn base_url(&self) -> String {
         self.profile.endpoint_origin.trim_end_matches('/').to_string()
     }
 
     fn client(&self) -> Result<reqwest::Client> {
-        let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(180));
-        if self.allow_invalid_certs {
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-        // A sealed request is bound to this endpoint. A redirect would replay
-        // the frozen payload on another host while the receipt still names
-        // this one, so a redirect is reported as an unknown outcome.
-        builder = builder.redirect(reqwest::redirect::Policy::none());
-        Ok(builder.build()?)
+        build_http_client(
+            crate::request::DEFAULT_LOCAL_REQUEST_TIMEOUT_MS,
+            self.allow_invalid_certs,
+        )
     }
 
     /// Validate the sealed binding against this runtime's profile.
@@ -88,59 +88,15 @@ impl NativeBackendProvider {
     /// fields are not native options, so a sealed option cannot rewrite the
     /// model, the messages, the output reservation or the transport: it is an
     /// explicit error instead of a silent re-interpretation of the seal.
+    #[cfg(test)]
     fn body(
         &self,
         payload: &InferencePayload,
         model: &str,
         stream: bool,
     ) -> Result<serde_json::Value> {
-        let mut messages: Vec<serde_json::Value> = Vec::with_capacity(payload.messages.len() + 1);
-        if !payload.system_prompt.is_empty() {
-            messages.push(serde_json::json!({
-                "role": "system",
-                "content": payload.system_prompt,
-            }));
-        }
-        for message in &payload.messages {
-            messages.push(serde_json::json!({
-                "role": message.role,
-                "content": crate::local_provider::openai_content(&message.parts)?,
-            }));
-        }
-        let mut body = serde_json::json!({
-            "model": model,
-            "max_tokens": payload.max_tokens.unwrap_or(self.profile.default_max_tokens),
-            "messages": messages,
-        });
-        if !payload.tools.is_empty() {
-            body["tools"] = serde_json::Value::Array(payload.tools.clone());
-        }
-        merge_native_options(&mut body, &payload.native_options, false)?;
-        if stream {
-            body["stream"] = serde_json::Value::Bool(true);
-            body["stream_options"] = serde_json::json!({ "include_usage": true });
-        }
-        Ok(body)
-    }
-
-    fn apply_auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        let Some(key) = &self.api_key else { return builder };
-        match self.profile.effective_auth() {
-            AuthMethod::Bearer => builder.header("authorization", format!("Bearer {key}")),
-            AuthMethod::ApiKeyHeader => builder.header("x-api-key", key),
-            AuthMethod::None => builder,
-        }
-    }
-
-    fn ratelimit_headers(response: &reqwest::Response) -> Vec<(String, String)> {
-        response
-            .headers()
-            .iter()
-            .filter(|(name, _)| name.as_str().starts_with(crate::QUOTA_HEADER_PREFIX))
-            .map(|(name, value)| {
-                (name.as_str().to_string(), value.to_str().unwrap_or_default().to_string())
-            })
-            .collect()
+        let adapter = ProviderAdapter::for_profile(&self.profile);
+        Ok(adapter.project_request(payload, model, stream)?.body)
     }
 }
 
@@ -152,6 +108,10 @@ impl crate::registry::ProviderRuntime for NativeBackendProvider {
 
     fn binding(&self) -> ProviderBinding {
         self.profile.binding()
+    }
+
+    fn resolve_effort(&self, requested: &str) -> Option<crate::effort::ProviderEffort> {
+        resolve_declared_effort(&self.profile, requested)
     }
 
     fn declaration(&self) -> ProviderCapabilityDeclaration {
@@ -176,44 +136,20 @@ impl crate::registry::ProviderRuntime for NativeBackendProvider {
 
     async fn complete(&self, request: &InferenceRequest) -> Result<InferenceResponse> {
         self.validate_binding(request)?;
-        let body = self.body(&request.payload, request.provider_binding.model(), false)?;
+        let model = request.provider_binding.model();
+        let adapter = ProviderAdapter::for_profile(&self.profile);
         let client = self.client()?;
-        let response = self
-            .apply_auth(client.post(format!("{}/v1/chat/completions", self.base_url())))
-            .header("content-type", "application/json")
-            .json(&body)
-            .send()
+        let base_url = self.base_url();
+        let transport = HttpTransport {
+            client: &client,
+            base_url: &base_url,
+            api_key: self.api_key.as_deref(),
+            provider_label: "native backend",
+        };
+        let parsed = adapter
+            .execute_complete(&transport, &request.payload, model)
             .await?;
-        let ratelimit_headers = Self::ratelimit_headers(&response);
-        if !response.status().is_success() {
-            let status = response.status();
-            if let Some(rejection) = ProviderRejection::from_status(status, ratelimit_headers) {
-                return Err(rejection.into());
-            }
-            return Err(anyhow!("native backend HTTP {status}; terminal outcome unknown"));
-        }
-        let raw_response = response.text().await?;
-        let raw: serde_json::Value = serde_json::from_str(&raw_response)?;
-        let content = raw
-            .pointer("/choices/0/message/content")
-            .and_then(|value| value.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let stop_reason = raw
-            .pointer("/choices/0/finish_reason")
-            .and_then(|value| value.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let usage = self.profile.read_usage(&raw);
-        Ok(InferenceResponse {
-            content,
-            reasoning: None,
-            stop_reason,
-            raw_response,
-            usage: Some(usage),
-            ratelimit_headers,
-            citations: Vec::new(),
-        })
+        Ok(parsed.response)
     }
 
     async fn stream(
@@ -222,87 +158,19 @@ impl crate::registry::ProviderRuntime for NativeBackendProvider {
         publisher: &BoundedStreamPublisher,
     ) -> Result<StreamOutcome> {
         self.validate_binding(request)?;
-        let body = self.body(&request.payload, request.provider_binding.model(), true)?;
+        let model = request.provider_binding.model();
+        let adapter = ProviderAdapter::for_profile(&self.profile);
         let client = self.client()?;
-        let mut response = self
-            .apply_auth(client.post(format!("{}/v1/chat/completions", self.base_url())))
-            .header("content-type", "application/json")
-            .json(&body)
-            .send()
-            .await?;
-        let ratelimit_headers = Self::ratelimit_headers(&response);
-        if !response.status().is_success() {
-            let status = response.status();
-            if let Some(rejection) = ProviderRejection::from_status(status, ratelimit_headers) {
-                return Err(rejection.into());
-            }
-            return Err(anyhow!("native backend HTTP {status}; terminal outcome unknown"));
-        }
-        let mut decoder = SseDecoder::new();
-        let mut raw_frames: Vec<String> = Vec::new();
-        let mut content = String::new();
-        let mut stop_reason = String::new();
-        let mut usage: Option<TokenUsage> = None;
-        let mut events = 0u64;
-        let mut batches = 0u64;
-        let mut buffer: Vec<u8> = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            buffer.extend_from_slice(&chunk);
-            while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
-                let line: Vec<u8> = buffer.drain(..=position).collect();
-                let line = String::from_utf8_lossy(&line).to_string();
-                let Some(frame) = decoder.feed_line(&line) else { continue };
-                raw_frames.push(frame.data.clone());
-                for event in parse_openai_frame(&frame)? {
-                    events += 1;
-                    match &event {
-                        StreamEvent::TextDelta { text } => content.push_str(text),
-                        StreamEvent::MessageStop { stop_reason: reason } => {
-                            if !reason.is_empty() {
-                                stop_reason = reason.clone();
-                            }
-                        }
-                        StreamEvent::Usage { usage: reported } => {
-                            usage = Some(TokenUsage {
-                                input_tokens: reported.input_tokens.or_else(|| {
-                                    usage.as_ref().and_then(|usage| usage.input_tokens)
-                                }),
-                                output_tokens: reported.output_tokens.or_else(|| {
-                                    usage.as_ref().and_then(|usage| usage.output_tokens)
-                                }),
-                                cache_read_tokens: reported.cache_read_tokens.or_else(|| {
-                                    usage.as_ref().and_then(|usage| usage.cache_read_tokens)
-                                }),
-                                cache_write_tokens: reported.cache_write_tokens.or_else(|| {
-                                    usage.as_ref().and_then(|usage| usage.cache_write_tokens)
-                                }),
-                            });
-                        }
-                        _ => {}
-                    }
-                    publisher.push(event, now_ms())?;
-                    batches += 1;
-                }
-            }
-        }
-        let raw_response = raw_frames.join("\n");
-        let usage = usage.or_else(|| {
-            let raw: serde_json::Value = serde_json::from_str(&raw_response).ok()?;
-            Some(self.profile.read_usage(&raw))
-        });
-        Ok(StreamOutcome {
-            response: InferenceResponse {
-                content,
-                reasoning: None,
-                stop_reason,
-                raw_response,
-                usage,
-                ratelimit_headers,
-                citations: Vec::new(),
-            },
-            events,
-            batches,
-        })
+        let base_url = self.base_url();
+        let transport = HttpTransport {
+            client: &client,
+            base_url: &base_url,
+            api_key: self.api_key.as_deref(),
+            provider_label: "native backend",
+        };
+        adapter
+            .execute_stream(&transport, &request.payload, model, publisher)
+            .await
     }
 
     async fn count_tokens(&self, request: &InferenceRequest) -> Result<crate::registry::TokenCount> {
@@ -314,107 +182,9 @@ impl crate::registry::ProviderRuntime for NativeBackendProvider {
 
     async fn probe(&self) -> Result<BackendCapabilitySnapshot> {
         let client = self.client()?;
-        let mut evidence: Vec<serde_json::Value> = Vec::new();
-        let metadata = self
-            .apply_auth(client.get(format!("{}/v1/models", self.base_url())))
-            .send()
-            .await;
-        match metadata {
-            Ok(response) if response.status().is_success() => {
-                let raw = response.text().await?;
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    evidence.push(value);
-                }
-            }
-            Ok(response) => {
-                evidence.push(serde_json::json!({
-                    "probe_error": format!("HTTP {}", response.status()),
-                    "probe_endpoint": "/v1/models", "probe_http_status": response.status().as_u16(),
-                }));
-            }
-            Err(error) => {
-                evidence.push(serde_json::json!({ "probe_error": error.to_string() }));
-            }
-        }
-        // 1Cat exposes its own SM70 acceleration diagnostics; the answer is
-        // kept as evidence, whether or not it succeeded.
-        if matches!(self.profile.backend_family, BackendFamily::OneCat) {
-            let diagnostics = self
-                .apply_auth(client.get(format!("{}/v1/sm70/acceleration", self.base_url())))
-                .send()
-                .await;
-            match diagnostics {
-                Ok(response) => {
-                    let raw = response.text().await.unwrap_or_default();
-                    match serde_json::from_str::<serde_json::Value>(&raw) {
-                        Ok(value) => evidence.push(value),
-                        Err(_) => evidence.push(serde_json::json!({
-                            "probe_error": "diagnostics response is not JSON",
-                        })),
-                    }
-                }
-                Err(error) => {
-                    evidence.push(serde_json::json!({ "probe_error": error.to_string() }));
-                }
-            }
-        }
-        // The engine's own metrics surface is where a real KV pool figure lives.
-        // It is one idempotent read, never a generation and never retried; a
-        // backend that does not expose it keeps the pool unknown. Strata speaks
-        // its own engine protocol, so no metrics endpoint is assumed for it.
-        if !matches!(
-            self.profile.backend_family,
-            BackendFamily::Strata | BackendFamily::Anthropic
-        ) {
-            evidence.push(
-                crate::capability::metrics_evidence(&client, &self.base_url(), |builder| {
-                    self.apply_auth(builder)
-                })
-                .await,
-            );
-        }
-        let operations = classify_operations(&self.profile.backend_family, &evidence);
-        let kv = crate::capability::discover_kv_capacity(&self.profile.backend_family, &evidence);
-        let snapshot = BackendCapabilitySnapshot {
-            capability_id: format!("{}/{}", self.profile.profile_id, self.profile.revision),
-            provider_implementation_digest: self.profile.profile_id.clone(),
-            backend_family: self.profile.backend_family.clone(),
-            backend_build: None,
-            transport: self.profile.transport,
-            configuration_digest: None,
-            engine_incarnation: self.profile.engine_incarnation.clone(),
-            model_fingerprint: None,
-            tokenizer_fingerprint: None,
-            template_fingerprint: None,
-            toolset_digest: None,
-            operations,
-            capacities: vec![
-                CapacityEntry {
-                    pool: crate::admission::CapacityPool::Compute,
-                    unit: CapacityUnit::Requests,
-                    value: None,
-                    provenance: crate::admission::CapacityProvenance::Unknown,
-                },
-                CapacityEntry {
-                    pool: crate::admission::CapacityPool::ContextKv,
-                    unit: CapacityUnit::Tokens,
-                    value: kv.as_ref().map(|observed| observed.tokens),
-                    provenance: kv
-                        .as_ref()
-                        .map(|observed| observed.provenance)
-                        .unwrap_or(crate::admission::CapacityProvenance::Unknown),
-                },
-            ],
-            raw_evidence: evidence,
-        };
-        Ok(snapshot)
+        let base_url = self.base_url();
+        probe_http_backend(&client, &self.profile, &base_url, self.api_key.as_deref()).await
     }
-}
-
-/// The current wall clock in milliseconds. The publisher batches on this
-/// clock; it is not a deadline and it never releases capacity.
-fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
 }
 
 #[cfg(test)]

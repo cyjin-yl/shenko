@@ -72,10 +72,13 @@ fn request(path: &Path, generation: &str) -> BuildRequest {
 }
 
 fn provider(target: PathBuf) -> CargoBuildProvider {
-    CargoBuildProvider {
-        cargo: cargo(), target_dir: Some(target),
-        limits: BuildLimits { timeout_ms: 120_000, stream_bytes: 1024 * 1024 },
-    }
+    CargoBuildProvider::new(cargo())
+        .with_target_dir(target)
+        .with_limits(BuildLimits {
+            timeout_ms: 120_000,
+            stream_bytes: 1024 * 1024,
+            ..BuildLimits::default()
+        })
 }
 
 fn read_json(cas: &ContentStore, reference: &ObjectRef) -> Result<serde_json::Value> {
@@ -239,6 +242,192 @@ fn overflowing_real_compiler_output_is_stopped_and_never_an_artifact() -> Result
             "the original child and readers were not settled: {invocation:?}");
         anyhow::ensure!(invocation.error.is_some() && invocation.cleanup_error.is_none(), "{invocation:?}");
         workspace.1.finish()?;
+        Ok(())
+    })
+}
+
+fn git_ok(dir: &Path, args: &[&str]) -> Result<String> {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "Shenko Test")
+        .env("GIT_AUTHOR_EMAIL", "test@shenko.local")
+        .env("GIT_COMMITTER_NAME", "Shenko Test")
+        .env("GIT_COMMITTER_EMAIL", "test@shenko.local")
+        .output()
+        .with_context(|| format!("git {args:?} failed to spawn"))?;
+    anyhow::ensure!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+#[test]
+fn configurable_build_limits_jobs_probe_timeout_and_target_root_provenance() -> Result<()> {
+    // 1. Default limits remain SPEC-faithful; env overrides are validated and tracked.
+    let (defaults, default_prov) = BuildLimits::from_env_lookup(|_| None).map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(defaults.timeout_ms == DEFAULT_BUILD_TIMEOUT_MS);
+    anyhow::ensure!(defaults.probe_timeout_ms == DEFAULT_PROBE_TIMEOUT_MS);
+    anyhow::ensure!(defaults.stream_bytes == DEFAULT_BUILD_STREAM_BYTES);
+    anyhow::ensure!(defaults.jobs.is_none());
+    anyhow::ensure!(default_prov.timeout_ms == BuildLimitOrigin::Default);
+    anyhow::ensure!(default_prov.probe_timeout_ms == BuildLimitOrigin::Default);
+    anyhow::ensure!(default_prov.jobs == BuildLimitOrigin::Default);
+
+    let env_provider = CargoBuildProvider::from_env_lookup(|key| match key {
+        ENV_BUILD_TIMEOUT_MS => Some("3600000".into()),
+        ENV_BUILD_PROBE_TIMEOUT_MS => Some("45000".into()),
+        ENV_BUILD_JOBS => Some("4".into()),
+        ENV_BUILD_TARGET_DIR => Some("/dev/shm/example-build-root".into()),
+        _ => None,
+    })
+    .map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(env_provider.limits.timeout_ms == 3_600_000);
+    anyhow::ensure!(env_provider.limits.probe_timeout_ms == 45_000);
+    anyhow::ensure!(env_provider.limits.jobs == Some(4));
+    anyhow::ensure!(env_provider.limits_provenance.timeout_ms == BuildLimitOrigin::Environment);
+    anyhow::ensure!(env_provider.limits_provenance.probe_timeout_ms == BuildLimitOrigin::Environment);
+    anyhow::ensure!(env_provider.limits_provenance.jobs == BuildLimitOrigin::Environment);
+    anyhow::ensure!(env_provider.limits_provenance.target_root == BuildLimitOrigin::Environment);
+
+    // Zero or malformed overrides are refused loudly, never silently defaulted.
+    anyhow::ensure!(BuildLimits::from_env_lookup(|key| (key == ENV_BUILD_JOBS).then(|| "0".into())).is_err());
+    anyhow::ensure!(BuildLimits::from_env_lookup(|key| (key == ENV_BUILD_PROBE_TIMEOUT_MS).then(|| "0".into())).is_err());
+    anyhow::ensure!(BuildLimits::from_env_lookup(|key| (key == ENV_BUILD_TIMEOUT_MS).then(|| "nope".into())).is_err());
+
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+        let workspace = Workspace::new("configurable-limits-provenance")?;
+        let source = workspace.0.join("repo");
+        project(&source, "provenance-candidate", "clean build")?;
+        std::fs::write(
+            source.join("Cargo.lock"),
+            "version = 4\n[[package]]\nname = \"provenance-candidate\"\nversion = \"0.1.0\"\n",
+        )?;
+        git_ok(&source, &["init"])?;
+        git_ok(&source, &["add", "."])?;
+        git_ok(&source, &["commit", "-m", "initial clean source"])?;
+        let head = git_ok(&source, &["rev-parse", "HEAD"])?;
+
+        let explicit_target_parent = workspace.0.join("explicit-target-root");
+        let builder = CargoBuildProvider::new(cargo())
+            .with_target_dir(workspace.0.join("provider-default-root"))
+            .with_limits(BuildLimits {
+                timeout_ms: 180_000,
+                stream_bytes: 2 * 1024 * 1024,
+                probe_timeout_ms: 20_000,
+                jobs: Some(2),
+            });
+
+        // Conflicting --jobs between typed request and extra_args is refused.
+        let mut conflict = BuildRequest::new(&source, RuntimeGeneration::new("gen-conflict"));
+        conflict.profile = BuildProfile::Debug;
+        conflict.jobs = Some(2);
+        conflict.extra_args = vec!["--offline".into(), "--jobs=1".into()];
+        let conflict_err = builder.build(&conflict).await.expect_err("conflicting jobs must be refused");
+        anyhow::ensure!(conflict_err.to_string().contains("conflicting --jobs"), "{conflict_err}");
+
+        // Valid request overrides target_dir, jobs, timeout_ms, probe_timeout_ms while
+        // STILL creating an exclusive .shenko-builds/<build_id> directory and recording provenance.
+        let mut clean_req = BuildRequest::new(&source, RuntimeGeneration::new("gen-clean"));
+        clean_req.profile = BuildProfile::Debug;
+        clean_req.extra_args = vec!["--offline".into()];
+        clean_req.timeout_ms = Some(240_000);
+        clean_req.probe_timeout_ms = Some(30_000);
+        clean_req.jobs = Some(1);
+        clean_req.target_dir = Some(explicit_target_parent.clone());
+
+        let outcome = builder.build(&clean_req).await?;
+        let artifact = outcome.artifact.as_ref().context("clean build missing artifact")?;
+        anyhow::ensure!(
+            artifact.source_revision.as_deref() == Some(head.as_str()),
+            "clean git checkout must record exact HEAD provenance, got {:?}",
+            artifact.source_revision
+        );
+        let layout = outcome.output_layout.as_ref().context("output_layout missing")?;
+        let expected_owned = std::fs::canonicalize(&explicit_target_parent)?
+            .join(".shenko-builds")
+            .join(outcome.build_id.to_string());
+        anyhow::ensure!(layout.owned_directory == expected_owned);
+        anyhow::ensure!(artifact.path.starts_with(&expected_owned));
+        let eff = outcome.effective_limits.as_ref().context("effective_limits missing")?;
+        anyhow::ensure!(eff.timeout_ms == 240_000 && eff.probe_timeout_ms == 30_000 && eff.jobs == Some(1));
+        let prov = outcome.limits_provenance.as_ref().context("limits_provenance missing")?;
+        anyhow::ensure!(prov.timeout_ms == BuildLimitOrigin::Request);
+        anyhow::ensure!(prov.probe_timeout_ms == BuildLimitOrigin::Request);
+        anyhow::ensure!(prov.jobs == BuildLimitOrigin::Request);
+        anyhow::ensure!(prov.target_root == BuildLimitOrigin::Request);
+        let inv = outcome.invocation.as_ref().context("invocation missing")?;
+        anyhow::ensure!(inv.command.windows(2).any(|w| w == ["--jobs", "1"]), "canonical --jobs 1 missing: {:?}", inv.command);
+
+        let cas = ContentStore::new(workspace.0.join("cas"))?;
+        let receipt_ref = outcome.seal(&cas)?;
+        let saved = read_json(&cas, &receipt_ref)?;
+        anyhow::ensure!(saved["effective_limits"]["probe_timeout_ms"] == 30_000);
+        anyhow::ensure!(saved["effective_limits"]["jobs"] == 1);
+        anyhow::ensure!(saved["limits_provenance"]["jobs"] == "request");
+        anyhow::ensure!(saved["limits_provenance"]["target_root"] == "request");
+
+        // Dirtying the source tree must never claim clean HEAD provenance.
+        std::fs::write(source.join("untracked.txt"), "dirty\n")?;
+        let dirty_outcome = builder.build(&clean_req).await?;
+        anyhow::ensure!(dirty_outcome.build_id != outcome.build_id);
+        anyhow::ensure!(
+            dirty_outcome.output_layout.as_ref().context("dirty layout")?.owned_directory != expected_owned,
+            "every build must use a fresh exclusive .shenko-builds/<build_id> directory"
+        );
+        anyhow::ensure!(
+            dirty_outcome.artifact.as_ref().context("dirty artifact")?.source_revision.is_none(),
+            "dirty worktree must never claim a clean source_revision"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[cfg(unix)]
+fn expired_probe_timeout_is_recorded_honestly_and_never_claims_clean_head() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+        let workspace = Workspace::new("expired-probe-timeout")?;
+        let source = workspace.0.join("repo");
+        project(&source, "slow-probe-candidate", "hello")?;
+        std::fs::write(
+            source.join("Cargo.lock"),
+            "version = 4\n[[package]]\nname = \"slow-probe-candidate\"\nversion = \"0.1.0\"\n",
+        )?;
+
+        // A real shim cargo binary that sleeps on `metadata` to reproduce slow NFS/ZFS probe stalls.
+        let shim = workspace.0.join("slow-cargo.sh");
+        std::fs::write(
+            &shim,
+            "#!/bin/sh\nif [ \"$1\" = \"metadata\" ]; then sleep 2; exit 0; fi\necho \"cargo 1.98.1\"\nexit 0\n",
+        )?;
+        let mut perms = std::fs::metadata(&shim)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&shim, perms)?;
+
+        let builder = CargoBuildProvider::new(&shim).with_target_dir(workspace.0.join("target"));
+        let mut req = BuildRequest::new(&source, RuntimeGeneration::new("gen-slow-probe"));
+        req.profile = BuildProfile::Debug;
+        req.probe_timeout_ms = Some(60);
+
+        let err = builder.build(&req).await.expect_err("timed-out metadata probe must fail honestly");
+        let observed = err.outcome().context("timed-out probe must preserve its BuildOutcome receipt")?;
+        anyhow::ensure!(observed.artifact.is_none());
+        let meta = observed.cargo_metadata.as_ref().context("cargo_metadata observation missing")?;
+        anyhow::ensure!(
+            meta.error.as_deref() == Some("command or output observation deadline elapsed"),
+            "metadata probe must record deadline elapsed: {meta:?}"
+        );
+        anyhow::ensure!(meta.local_process_reaped, "timed-out probe child must be reaped");
+        anyhow::ensure!(meta.limits.timeout_ms == 60);
+        anyhow::ensure!(observed.effective_limits.as_ref().map(|l| l.probe_timeout_ms) == Some(60));
+        anyhow::ensure!(
+            observed.limits_provenance.as_ref().map(|p| p.probe_timeout_ms) == Some(BuildLimitOrigin::Request)
+        );
         Ok(())
     })
 }

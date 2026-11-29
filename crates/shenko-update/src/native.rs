@@ -48,6 +48,14 @@ struct UpdateInput {
     profile: Option<String>,
     target: Option<String>,
     extra_args: Option<Vec<String>>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    probe_timeout_ms: Option<u64>,
+    #[serde(default)]
+    jobs: Option<u32>,
+    #[serde(default)]
+    target_dir: Option<String>,
     activation_id: Option<EntityId>,
     expected_selector_revision: Option<u64>,
 }
@@ -73,6 +81,14 @@ struct FrozenUpdateInput {
     profile: Option<String>,
     target: Option<String>,
     extra_args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    probe_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    jobs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_dir: Option<String>,
     activation_id: Option<EntityId>,
     expected_selector_revision: Option<u64>,
     digest: String,
@@ -114,12 +130,13 @@ impl UpdateControlHandler {
     fn service(&self, _agent_id: EntityId) -> Result<UpdateService> {
         let live_slot = slots::resolve_live_slot(&self.data_dir)?
             .unwrap_or_else(|| self.data_dir.clone());
+        let builder = CargoBuildProvider::from_env().map_err(anyhow::Error::msg)?;
         let mut service = UpdateService::new(
             self.data_dir.clone(),
             live_slot,
             Arc::clone(&self.store),
             Arc::clone(&self.participants),
-            Arc::new(CargoBuildProvider::default()),
+            Arc::new(builder),
         );
         if let Some(source) = &self.claim_source {
             service = service.with_claim_source(Arc::clone(source));
@@ -158,6 +175,10 @@ impl UpdateControlHandler {
                 "profile": input.profile,
                 "target": input.target,
                 "extra_args": input.extra_args,
+                "timeout_ms": input.timeout_ms,
+                "probe_timeout_ms": input.probe_timeout_ms,
+                "jobs": input.jobs,
+                "target_dir": input.target_dir,
                 "activation_id": input.activation_id,
                 "expected_selector_revision": input.expected_selector_revision,
             }))?
@@ -173,6 +194,10 @@ impl UpdateControlHandler {
             profile: input.profile,
             target: input.target,
             extra_args: input.extra_args,
+            timeout_ms: input.timeout_ms,
+            probe_timeout_ms: input.probe_timeout_ms,
+            jobs: input.jobs,
+            target_dir: input.target_dir,
             activation_id: input.activation_id,
             expected_selector_revision: input.expected_selector_revision,
             digest: digest.to_string(),
@@ -320,6 +345,10 @@ impl UpdateControlHandler {
                         },
                         target: frozen.target.clone(),
                         extra_args: frozen.extra_args.clone().unwrap_or_default(),
+                        timeout_ms: frozen.timeout_ms,
+                        probe_timeout_ms: frozen.probe_timeout_ms,
+                        jobs: frozen.jobs,
+                        target_dir: frozen.target_dir.as_ref().map(PathBuf::from),
                     },
                     (None, Some(artifact)) => CandidateSource::Prebuilt {
                         path: PathBuf::from(artifact),

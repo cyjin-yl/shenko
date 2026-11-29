@@ -128,12 +128,14 @@ impl Store {
         let _phase = crate::timing::Phase::bound("control.predecessor", crate::timing::Binding {
             subject_id: Some(head.agent_id), ..Default::default()
         });
-        let export = crate::timing::measure("control.snapshot", || self.export_cognition(&CognitionSnapshotOptions {
-            include_git_history: false,
-            ..Default::default()
-        }))?;
+        let (export, declared_roots, external) = crate::timing::measure("control.snapshot", || {
+            self.export_cognition_for_control(&CognitionSnapshotOptions {
+                include_git_history: false,
+                ..Default::default()
+            })
+        })?;
         let mut manifest = export.manifest;
-        crate::timing::measure("control.validate", || self.validate_control_manifest(&manifest))?;
+        crate::timing::measure("control.validate", || self.validate_fresh_control_manifest(&manifest))?;
         let actual = manifest.rows.iter().find(|row| row.table == "subject_branch_heads"
             && row.key == head.agent_id.to_string()).context("snapshot has no requested subject head")?;
         let actual: SubjectBranchHead = serde_json::from_str(actual.value("data").context("head body missing")?)?;
@@ -206,7 +208,7 @@ impl Store {
         // another tree of wrapper pages. That root metadata still grows with
         // object count; this is a frozen-evidence fix, not constant-cost capture.
         let mut roots = BTreeMap::new();
-        for mut reference in self.cognition_object_roots_in_inventory(&manifest.rows, &inventory) {
+        for mut reference in self.roots_in_inventory(declared_roots, external, &inventory) {
             reference.locator.clear();
             let key = Digest::blake3(&serde_json::to_vec(&reference)?).0;
             roots.insert(key.clone(), Entry { key, value: reference });
@@ -310,9 +312,21 @@ impl Store {
                 "root tree key differs from its typed reference");
             Ok(entry.value)
         }).collect::<Result<Vec<_>>>()?;
-        let (objects, missing) = crate::timing::measure("control.inspect_closure", || match &inventory {
-            Some(inventory) => self.collect_closure_in_inventory(&roots, inventory),
-            None => self.collect_closure(&roots),
+        let (objects, missing, verified_map) = crate::timing::measure("control.inspect_closure", || -> Result<_> {
+            match &inventory {
+                Some(inventory) if manifest.schema >= 13 => {
+                    let verified = self.collect_closure_in_inventory_verified(&roots, inventory)?;
+                    Ok((verified.objects, verified.missing, Some(verified.verified)))
+                }
+                Some(inventory) => {
+                    let (objects, missing) = self.collect_closure_in_inventory(&roots, inventory)?;
+                    Ok((objects, missing, None))
+                }
+                None => {
+                    let (objects, missing) = self.collect_closure(&roots)?;
+                    Ok((objects, missing, None))
+                }
+            }
         })?;
         ensure!(missing.is_empty() && objects.len() == root.object_count, "snapshot object closure is incomplete");
         ensure!(inventory.as_ref().is_none_or(|expected|
@@ -325,7 +339,10 @@ impl Store {
             ensure!(Digest::blake3(&frame.bytes).0 == frame.blake3, "derivative bytes differ from their digest");
             Ok(frame)
         }).collect::<Result<Vec<_>>>()?;
-        crate::timing::measure("control.validate", || self.validate_control_manifest(&manifest))?;
+        crate::timing::measure("control.validate", || match &verified_map {
+            Some(verified) => self.validate_control_manifest_with_verified(&manifest, verified),
+            None => self.validate_control_manifest(&manifest),
+        })?;
         let actual: SubjectBranchHead = serde_json::from_str(manifest.rows.iter()
             .find(|row| row.table == "subject_branch_heads" && row.key == root.head.agent_id.to_string())
             .and_then(|row| row.value("data")).context("snapshot subject head is absent")?)?;
@@ -384,7 +401,7 @@ impl Store {
             ensure!(page.children.windows(2).all(|pair| pair[0].nibble < pair[1].nibble), "unordered snapshot children");
             for entry in page.entries {
                 ensure!(out.len() < count && keys.insert(entry.key.clone())
-                    && key_path(&entry.key).starts_with(&path), "snapshot count, key or path differs");
+                    && key_matches_path(&entry.key, &path), "snapshot count, key or path differs");
                 out.push(entry);
             }
             for edge in page.children {
@@ -408,19 +425,199 @@ fn write_control_tree(
 ) -> Result<ObjectRef> {
     entries.sort_by(|left, right| left.key.cmp(&right.key));
     ensure!(entries.windows(2).all(|pair| pair[0].key != pair[1].key), "duplicate snapshot item identity");
+    let hashed: Vec<([u8; 32], Entry)> = entries
+        .into_iter()
+        .map(|entry| (*blake3::hash(entry.key.as_bytes()).as_bytes(), entry))
+        .collect();
+    write_hashed_control_tree(graph, kind, hashed, depth)
+}
+
+fn write_hashed_control_tree(
+    graph: &mut PendingObjectGraph<'_>, kind: &str, hashed: Vec<([u8; 32], Entry)>, depth: usize,
+) -> Result<ObjectRef> {
     let mut children = Vec::new();
-    if entries.len() > PAGE_CAPACITY && depth < 64 {
-        let mut groups: BTreeMap<u8, Vec<Entry>> = BTreeMap::new();
-        for entry in std::mem::take(&mut entries) {
-            groups.entry(key_path(&entry.key)[depth]).or_default().push(entry);
+    let entries = if hashed.len() > PAGE_CAPACITY && depth < 64 {
+        let mut buckets: [Vec<([u8; 32], Entry)>; 16] = std::array::from_fn(|_| Vec::new());
+        for (hash, entry) in hashed {
+            buckets[hash_nibble(&hash, depth) as usize].push((hash, entry));
         }
-        for (nibble, group) in groups {
-            children.push(Edge { nibble, child: write_control_tree(graph, kind, group, depth + 1)? });
+        for (nibble, group) in buckets.into_iter().enumerate() {
+            if !group.is_empty() {
+                children.push(Edge {
+                    nibble: nibble as u8,
+                    child: write_hashed_control_tree(graph, kind, group, depth + 1)?,
+                });
+            }
         }
-    }
+        Vec::new()
+    } else {
+        hashed.into_iter().map(|(_, entry)| entry).collect()
+    };
     write_control_value(graph, &Page { schema_version: 1, kind: kind.into(), entries, children }, PAGE_CODEC)
 }
 
-fn key_path(key: &str) -> Vec<u8> {
-    blake3::hash(key.as_bytes()).as_bytes().iter().flat_map(|byte| [byte >> 4, byte & 15]).collect()
+#[inline]
+fn hash_nibble(hash: &[u8; 32], depth: usize) -> u8 {
+    let byte = hash[depth >> 1];
+    if (depth & 1) == 0 { byte >> 4 } else { byte & 15 }
+}
+
+fn key_matches_path(key: &str, path: &[u8]) -> bool {
+    let hash = blake3::hash(key.as_bytes());
+    let bytes = hash.as_bytes();
+    path.iter().enumerate().all(|(depth, &nibble)| hash_nibble(bytes, depth) == nibble)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shenko_types::{
+        authority::CommitAdmission,
+        commit::CommitRef,
+        ids::{BranchId, ControllerEpoch, LedgerSeq, RecordRevision, RuntimeGeneration},
+        inbox::{InboxEvent, InboxEventKind},
+        subject::{GenesisRef, SubjectMode},
+    };
+
+    /// Single-pass `prepare_control_predecessor`, `inspect_control_predecessor`,
+    /// and `admission_objects` must all keep full disk-byte CAS verification
+    /// (catching in-place corruption) and refuse a tampered `Predecessor` that
+    /// omits a root declared by `manifest.rows` or downgrades its schema.
+    #[test]
+    fn control_predecessor_and_admission_objects_enforce_single_pass_integrity_and_refuse_omitted_roots() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("pred.db"), dir.path().join("cas"))?;
+        let agent = EntityId::new();
+        let branch = BranchId::new();
+        let root_task = EntityId::new();
+        let first_step = EntityId::new();
+        let genesis_id = EntityId::new();
+        let genesis_commit = CommitRef::new(store.ledger.ledger_id(), LedgerSeq(0));
+        let dummy_ref = store.cas.seal_object(b"genesis", "text/plain", "genesis", "raw", 1)?.object;
+        let genesis = shenko_types::subject::SubjectGenesis {
+            genesis_id,
+            subject_id: agent,
+            bootstrap_id: EntityId::new(),
+            launch_id: EntityId::new(),
+            seed_manifest_ref: dummy_ref.clone(),
+            initial_profile_ref: dummy_ref.clone(),
+            home_manifest_ref: dummy_ref.clone(),
+            bootstrap_event_ref: dummy_ref.clone(),
+            created_commit: genesis_commit,
+        };
+        let head = SubjectBranchHead {
+            branch_origin: None,
+            agent_id: agent,
+            branch_id: branch.clone(),
+            subject_root_task_id: root_task,
+            controller_epoch: ControllerEpoch(1),
+            software_generation: RuntimeGeneration::default(),
+            genesis_ref: GenesisRef { ledger_id: store.ledger.ledger_id(), genesis_id },
+            committed_step_no: 0,
+            committed_step_id: None,
+            committed_at: genesis_commit,
+            next_step_id: first_step,
+            mode: SubjectMode::Active,
+            mode_reason_ref: None,
+            record_revision: RecordRevision(0),
+        };
+        let step = SubjectStep {
+            step_id: first_step,
+            branch_id: branch.clone(),
+            step_no: 1,
+            expected_parent_commit: head.committed_at,
+            controller_epoch: head.controller_epoch,
+            software_generation: head.software_generation.clone(),
+            state: shenko_types::subject::SubjectStepState::Planned,
+            input_plan_ref: None,
+            context_revision: None,
+            active_request_id: None,
+            active_attempt_id: None,
+            model_result_ref: None,
+            model_outcome_ref: None,
+            decision_ref: None,
+            commit_ref: None,
+            retry_reason_ref: None,
+            record_revision: RecordRevision(0),
+            created_by_step_id: None,
+        };
+        let root_task_rec = TaskRecord::subject_root(root_task, agent, dummy_ref, genesis_commit);
+        store.initialize_genesis_with(&genesis, &head, &step, &root_task_rec, None)?;
+
+        // Seal a JSON object and an opaque artifact referenced from an inbox event.
+        let child_bytes = b"opaque-payload-for-integrity-check";
+        let child_ref = store.cas.seal_object(child_bytes, "application/octet-stream", "test", "raw", 1)?.object;
+        let parent_json = serde_json::to_vec(&serde_json::json!({"nested_ref": child_ref}))?;
+        let parent_ref = store.cas.seal_object(&parent_json, "application/json", "test", "nested", 1)?.object;
+        let event = InboxEvent {
+            event_id: EntityId::new(),
+            kind: InboxEventKind::SystemEvent,
+            source: "test".into(),
+            created_at: chrono::Utc::now(),
+            payload: serde_json::json!({"kind": "check", "ref": parent_ref}),
+        };
+        store.admit_inbox_event(event.event_id, agent, "system_event", "test", &serde_json::to_value(&event)?)?;
+
+        let (head, _) = store.load_subject(agent)?;
+        let pred_ref = store.prepare_control_predecessor(&head)?;
+        let admission = CommitAdmission {
+            schema_version: 1,
+            subject_id: agent,
+            branch_id: branch,
+            conflict_key: "test/single-pass".into(),
+            conflict_aliases: vec![],
+            required_unconsumed: vec![],
+            action_id: EntityId::new(),
+            expected_parent: Some(head.committed_at),
+            expected_head_revision: Some(head.record_revision),
+            controller_epoch: head.controller_epoch,
+            software_generation: head.software_generation.clone(),
+            operation_id: None,
+            attempt_id: None,
+            payload_ref: pred_ref.clone(),
+        };
+
+        // Clean inspect + single-pass admission_objects must succeed and include child_ref.
+        store.inspect_control_predecessor(&pred_ref, &admission)?;
+        let shipped = store.admission_objects(&pred_ref)?;
+        assert!(shipped.iter().any(|obj| obj.reference.digest == child_ref.digest && obj.bytes == child_bytes));
+
+        // Tampered Predecessor that drops `parent_ref` from `root.roots` (and
+        // its inventory) while `manifest.rows` still declares it must be refused!
+        let mut tampered: Predecessor = serde_json::from_slice(&store.cas.read_object(&pred_ref.digest)?)?;
+        let kept_roots: Vec<Entry> = store
+            .read_control_tree("roots", &tampered.roots, tampered.root_count)?
+            .into_iter()
+            .filter(|entry| entry.value.digest != parent_ref.digest)
+            .collect();
+        let kept_inv: Vec<Digest> = tampered
+            .object_inventory
+            .clone()
+            .unwrap()
+            .into_iter()
+            .filter(|d| *d != parent_ref.digest && *d != child_ref.digest)
+            .collect();
+        tampered.root_count = kept_roots.len();
+        tampered.object_count = kept_inv.len();
+        tampered.object_inventory = Some(kept_inv);
+        let tampered_ref = store.cas.seal_graph_root("application/json", "commit-authority", ROOT_CODEC, 2, |graph| {
+            tampered.roots = write_control_tree(graph, "roots", kept_roots, 0)?;
+            Ok(serde_json::to_vec(&tampered)?)
+        })?.object;
+        assert!(
+            store.inspect_control_predecessor(&tampered_ref, &admission).is_err(),
+            "inspect_control_predecessor must refuse a predecessor omitting declared row roots",
+        );
+
+        // Corrupt `child_ref` on disk in-place (preserving exact length):
+        // single-pass prepare, inspect, and admission_objects MUST all fail!
+        let hex = child_ref.digest.hex();
+        let child_path = store.cas.base().join(&hex[..2]).join(&hex[2..4]).join(hex);
+        let damaged = vec![b'X'; child_bytes.len()];
+        std::fs::write(&child_path, &damaged)?;
+        assert!(store.admission_objects(&pred_ref).is_err(), "admission_objects must catch on-disk corruption");
+        assert!(store.inspect_control_predecessor(&pred_ref, &admission).is_err(), "inspect must catch on-disk corruption");
+        assert!(store.prepare_control_predecessor(&head).is_err(), "prepare must catch on-disk corruption");
+        Ok(())
+    }
 }

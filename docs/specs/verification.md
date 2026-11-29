@@ -510,3 +510,12 @@ RT 编号独立于已有 A/E/H/K/P 编号。均为实现后的可执行用例；
 - **证据边界**：本章的验收项是确定性记账与真实消费者行为（真实 Store、真实安装权威、真实平台段格式、真实浏览器），不是模型效能。模型效能按 [§55.4](verification.md#spec-55-4) 用真实模型 + 留出场景另测；"框架不再写死主体的话"不等于"主体因此更聪明"，后者需要独立测量。
 
 <!-- /migrated-contract: SPEC:57.14 -->
+
+<a id="verification-reconciliation-20261129"></a>
+## 现行验收读法补充（2026-11-29）
+
+上述 `SPEC:29`、`SPEC:57.13` 与 `SPEC:57.14` 迁移块保持原字节不变；现行验收结合后续已落地决定（见 [Decision 0011](../decisions/0011-s2-spec-reconciliation-2026-11-29.md)）按以下三条口径判定，不降低真实运行证据等级：
+
+- **`AW13` 与 `§57.14` D 项按 Issue #325 判定**：依据 [subject-runtime.md#subject-interactive-ingress-20261117](subject-runtime.md#subject-interactive-ingress-20261117) 与 [product-rulings.md](../decisions/product-rulings.md#input-disposition-definition-conflict-20261112)，未被主体处置的输入记为系统 `Deferred` 并附显式“无主体决定”理由、按呈现提交轮转；主体显式 `Ignored` 仍为终态。不再以自动 `Ignored` 判定 `AW13`。
+- **`UI-S12` 与 `§57.14` 浅色首帧防闪暗的 CSP 形式**：`§57.14` 原先描述的 `<head>` 内联脚本已被现行严格 CSP（`script-src 'self'`）下的同源外部阻塞脚本 `/assets/theme-bootstrap.js` 取代（见 [web-interface.md](web-interface.md#spec-57-7) 上下对应实现说明）；`UI-S12` 的首屏无暗色闪烁、单一来源样式与无构建漂移要求不变。
+- **`§29` S2 阶段 QQ 通道验收与 `§57.15` 对齐**：结合 [channels.md#spec-57-15](channels.md#spec-57-15)，S2 的 `V1-01`/`V1-10` 要求运营者配置并验证一条真实 QQ 往返通道——默认采用 NapCat，也可在目标部署显式提供真实凭据并满足对应消息/回执能力时采用官方 QQ 机器人适配器；`local_protocol` 证据始终与 `verified_real` 严格分开。

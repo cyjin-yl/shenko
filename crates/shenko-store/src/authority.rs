@@ -604,19 +604,19 @@ impl Store {
     pub fn admission_objects(
         &self, root: &shenko_types::object::ObjectRef,
     ) -> anyhow::Result<Vec<shenko_types::authority::CommitAdmissionObject>> {
-        let (closure, missing) = self.collect_closure(std::slice::from_ref(root))?;
+        let (objects, missing) = self.collect_closure_with_bytes(std::slice::from_ref(root))?;
         anyhow::ensure!(missing.is_empty(), "admission CAS closure is incomplete");
-        closure.into_iter().map(|object| {
-            let bytes = self.cas.read_object(&object.digest)?;
-            anyhow::ensure!(bytes.len() as u64 == object.bytes
-                && shenko_types::object::Digest::blake3(&bytes) == object.digest,
-                "admission CAS object changed during export");
-            Ok(shenko_types::authority::CommitAdmissionObject {
-                reference: shenko_types::object::ObjectRef { digest: object.digest, bytes: object.bytes,
-                    media_type: object.media_type, store_namespace: object.store_namespace,
-                    locator: String::new(), codec: object.codec }, bytes,
-            })
-        }).collect()
+        Ok(objects)
+    }
+
+    /// Streaming verification of an admission closure when the caller only
+    /// checks completeness/integrity and does not ship the raw bytes.
+    pub(crate) fn verify_admission_objects(
+        &self, root: &shenko_types::object::ObjectRef,
+    ) -> anyhow::Result<()> {
+        let (_, missing) = self.collect_closure(std::slice::from_ref(root))?;
+        anyhow::ensure!(missing.is_empty(), "admission CAS closure is incomplete");
+        Ok(())
     }
 
     pub fn subject_authority_binding(

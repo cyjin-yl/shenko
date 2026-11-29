@@ -41,8 +41,9 @@ fn service(data_dir: &Path, store: Arc<shenko_store::Store>, participants: Arc<H
     let agent_id = store.get_existing_agent_id()?.context("subject missing")?;
     let slot = shenko_update::slots::resolve_live_slot(data_dir)?.unwrap_or_else(|| data_dir.to_owned());
     let authority = Arc::new(crate::update_runtime::NodeAuthority { data_dir: data_dir.to_owned(), store: Arc::clone(&store), agent_id });
+    let builder = shenko_update::build::CargoBuildProvider::from_env().map_err(anyhow::Error::msg)?;
     Ok((UpdateService::new(data_dir.to_owned(), slot, store, participants,
-        Arc::new(shenko_update::build::CargoBuildProvider::default())).with_claim_source(authority), agent_id))
+        Arc::new(builder)).with_claim_source(authority), agent_id))
 }
 
 fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -94,15 +95,22 @@ async fn prepare_process_handoff(command: UpdateCommand, data_dir: &Path, store:
         source_selector, source_slot, helper_digest: Digest::blake3(&std::fs::read(&helper)?), };
     // Freeze the finite continuation BEFORE stopping its producer. This CAS
     // object and private no-replace file survive a helper/old-process crash.
+    // Hold StorePublication across sealing + SQLite reference publication so
+    // GC cannot sweep the newly sealed objects before they are rooted.
     let bytes = serde_json::to_vec(&request)?;
-    let frozen = store.cas.seal_object(&bytes, "application/json", "activation", "process-handoff-request", 1)?.object;
     let path = data_dir.join(format!("update-handoff-{request_id}.json"));
-    private_write(&path, &bytes)?;
-    let mut record = store.activation_record(activation)?.context("activation missing")?;
-    let mut closure: serde_json::Value = serde_json::from_slice(&store.cas.read_object(&record.recovery_closure_ref.digest)?)?;
-    closure["process_handoff_request_ref"] = serde_json::to_value(&frozen)?;
-    record.recovery_closure_ref = store.cas.seal_object(&serde_json::to_vec(&closure)?, "application/json", "activation", "recovery-closure", 1)?.object;
-    store.update_activation_record(&record, shenko_types::ids::RecordRevision(record.record_revision))?;
+    let frozen = {
+        let publication = shenko_store::StorePublication::acquire(data_dir.join("cas"))?;
+        publication.validate_cas(store.cas.base())?;
+        let frozen = store.cas.seal_object(&bytes, "application/json", "activation", "process-handoff-request", 1)?.object;
+        private_write(&path, &bytes)?;
+        let mut record = store.activation_record(activation)?.context("activation missing")?;
+        let mut closure: serde_json::Value = serde_json::from_slice(&store.cas.read_object(&record.recovery_closure_ref.digest)?)?;
+        closure["process_handoff_request_ref"] = serde_json::to_value(&frozen)?;
+        record.recovery_closure_ref = store.cas.seal_object(&serde_json::to_vec(&closure)?, "application/json", "activation", "recovery-closure", 1)?.object;
+        store.update_activation_record_under(&record, shenko_types::ids::RecordRevision(record.record_revision), &publication, None)?;
+        frozen
+    };
     service.quiesce_for_process_handoff(activation, request_id, expected).await?;
     // RuntimeOwner is O_CLOEXEC: this finite helper MUST NOT inherit the old
     // owner's file description, otherwise waiting for retirement deadlocks.

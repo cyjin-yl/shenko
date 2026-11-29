@@ -136,11 +136,16 @@ pub(super) async fn install_seat_sessions(
     supervisor: &shenko_kernel::Supervisor,
     store: &Arc<shenko_store::Store>,
 ) -> Result<()> {
-    let _seat_owner = supervisor.spawn(SeatSessionsPlugin, Arc::clone(store)).await?;
+    let _seat_owner = supervisor
+        .spawn(SeatSessionsPlugin, Arc::clone(store))
+        .await?;
     Ok(())
 }
 
-/// The handler catalog and its shared transports have one Cordis generation.
+/// The handler catalog (10 handlers: SSH exec/PTY, managed OMP/Claude seats,
+/// existing-pane `tmux.seat` takeover, `seat.observe`/`seat.respond`/
+/// `seat.submit`/`seat.fleet`, and owner `seat.attach.local`) and its shared
+/// `SeatRuntime` share one Cordis generation and one teardown barrier.
 /// A restart constructs a new runtime; retained old handles remain closed.
 struct SeatSessionsPlugin;
 
@@ -164,8 +169,8 @@ impl shenko_kernel::Plugin for SeatSessionsPlugin {
     }
 
     async fn apply(&self, ctx: shenko_kernel::Context, store: &Self::Input) -> Result<(), Self::ApplyError> {
-        // SSH PTY, managed OMP/Claude seats and seat question/answer operations
-        // share one live seat owner.
+        // SSH PTY, existing tmux panes, managed OMP/Claude seats and seat
+        // question/answer/submit operations share one live seat owner.
         let seat_runtime = Arc::new(shenko_exec_ssh::seat::runtime::SeatRuntime::new(Arc::clone(store)));
         let teardown = Arc::clone(&seat_runtime);
         ctx.effect(move || async move {
@@ -175,7 +180,7 @@ impl shenko_kernel::Plugin for SeatSessionsPlugin {
                 panic!("seat generation teardown failed: {error:#}");
             }
         }).map_err(std::io::Error::other)?;
-        let seat_ssh_handlers: [Arc<dyn shenko_kernel::task::NativeTaskHandler>; 8] = [
+        let seat_ssh_handlers: [Arc<dyn shenko_kernel::task::NativeTaskHandler>; 10] = [
             Arc::new(shenko_exec_ssh::LocalSeatAttachHandler::new(
                 Arc::clone(store),
                 Arc::clone(&seat_runtime),
@@ -202,6 +207,14 @@ impl shenko_kernel::Plugin for SeatSessionsPlugin {
                 Arc::clone(&seat_runtime),
             )),
             Arc::new(shenko_exec_ssh::SeatFleetHandler::new(
+                Arc::clone(store),
+                Arc::clone(&seat_runtime),
+            )),
+            Arc::new(shenko_exec_ssh::TmuxSeatAttachHandler::new(
+                Arc::clone(store),
+                Arc::clone(&seat_runtime),
+            )),
+            Arc::new(shenko_exec_ssh::SeatSubmitHandler::new(
                 Arc::clone(store),
                 Arc::clone(&seat_runtime),
             )),
