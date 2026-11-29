@@ -158,8 +158,11 @@ impl ScreenGrid {
         out
     }
 
-    /// The character range of the first run in `line` that marks a selection,
-    /// if the terminal showed one.
+    /// The character range of the highlighted selection span in `line`, if the
+    /// terminal showed a single unambiguous selection span. Adjacent runs that
+    /// both mark selection (e.g. a bold prefix and normal label sharing one
+    /// highlight background) merge into one span; genuinely separate
+    /// highlighted spans on the same line remain ambiguous and return `None`.
     pub fn highlighted_range(&self, line: usize) -> Option<(usize, usize)> {
         let runs = self.lines.get(line)?.runs.as_slice();
         let mut found: Option<(usize, usize)> = None;
@@ -167,12 +170,14 @@ impl ScreenGrid {
             if run.style.marks_selection() {
                 match found {
                     None => found = Some((run.start, run.end)),
-                    Some((start, _)) if run.start != start => {
+                    Some((start, end)) if run.start <= end => {
+                        found = Some((start, end.max(run.end)));
+                    }
+                    Some(_) => {
                         // Two separate highlighted runs in one line: the
                         // selection is not unambiguous.
                         return None;
                     }
-                    Some(_) => {}
                 }
             }
         }
@@ -348,6 +353,22 @@ impl TerminalScreen {
         // capture-pane terminates its last row with LF. That separator is
         // not a live terminal line-feed which may scroll the captured rows.
         self.feed(bytes.strip_suffix(b"\n").unwrap_or(bytes));
+    }
+
+    /// Apply pane-level cursor and screen-buffer facts reported alongside a
+    /// `tmux capture-pane` dump (`#{cursor_x}`, `#{cursor_y}`, `#{cursor_flag}`,
+    /// `#{alternate_on}`), since `capture-pane -p -e` emits cell SGRs only.
+    pub fn set_capture_metadata(
+        &mut self,
+        cursor_column: u16,
+        cursor_row: u16,
+        cursor_visible: bool,
+        alternate_screen: bool,
+    ) {
+        self.cursor_column = cursor_column.min(self.columns.saturating_sub(1));
+        self.cursor_row = cursor_row.min(self.rows.saturating_sub(1));
+        self.cursor_visible = cursor_visible;
+        self.alternate = alternate_screen;
     }
 
     fn index(&self, row: u16, column: u16) -> usize {
@@ -540,12 +561,33 @@ impl TerminalScreen {
         let row = self.cursor_row;
         let column = self.cursor_column;
         let index = self.index(row, column);
+        // Clean up any half of an overwritten double-width glyph so wide
+        // characters never leave orphaned lead or continuation cells.
+        if self.cells[index].continuation && column > 0 {
+            let lead = self.index(row, column - 1);
+            let lead_style = self.cells[lead].style;
+            self.cells[lead] = ScreenCell::blank(lead_style);
+        }
+        if column + 1 < self.columns {
+            let next = self.index(row, column + 1);
+            if self.cells[next].continuation {
+                let next_style = self.cells[next].style;
+                self.cells[next] = ScreenCell::blank(next_style);
+            }
+        }
         self.cells[index] = ScreenCell {
             ch,
             style,
             continuation: false,
         };
         if width == 2 && column + 1 < self.columns {
+            if column + 2 < self.columns {
+                let after = self.index(row, column + 2);
+                if self.cells[after].continuation {
+                    let after_style = self.cells[after].style;
+                    self.cells[after] = ScreenCell::blank(after_style);
+                }
+            }
             let next = self.index(row, column + 1);
             self.cells[next] = ScreenCell {
                 ch: ' ',
@@ -955,7 +997,7 @@ impl TerminalScreen {
             b'X' => self.erase_characters(count(first)),
             b'S' => self.scroll_up(count(first)),
             b'T' => self.scroll_down(count(first)),
-            b'm' => self.apply_sgr(&params),
+            b'm' => self.apply_sgr_csi(),
             b'r' => {
                 let top = params.first().copied().unwrap_or(1);
                 let bottom = params.get(1).copied().unwrap_or(self.rows);
@@ -990,6 +1032,91 @@ impl TerminalScreen {
         }
     }
 
+    fn apply_sgr_csi(&mut self) {
+        let mut body: &[u8] = &self.csi_params;
+        if let Some(&first) = body.first()
+            && matches!(first, b'?' | b'>' | b'<' | b'=')
+        {
+            body = &body[1..];
+        }
+        if body.is_empty() {
+            self.current_style = CellStyle::default();
+            self.revision += 1;
+            return;
+        }
+        // If no colon subparameters appear, keep the direct numeric path.
+        if !body.contains(&b':') {
+            let (_, params) = self.parse_csi_params();
+            self.apply_sgr(&params);
+            return;
+        }
+        // ITU T.416 / xterm colon-delimited SGR subparameters (e.g.
+        // `38:2::r:g:b`, `48:2:r:g:b`, `48:5:236`, `4:3`) may be mixed with
+        // semicolon-delimited codes in the same SGR sequence.
+        let owned_body = body.to_vec();
+        let mut plain_params: Vec<u16> = Vec::new();
+        for part in owned_body.split(|&byte| byte == b';') {
+            if !part.contains(&b':') {
+                plain_params.push(parse_csi_u16(part));
+                continue;
+            }
+            if !plain_params.is_empty() {
+                self.apply_sgr(&plain_params);
+                plain_params.clear();
+            }
+            let subs: Vec<Option<u16>> = part
+                .split(|&byte| byte == b':')
+                .map(|sub| if sub.is_empty() { None } else { Some(parse_csi_u16(sub)) })
+                .collect();
+            let code = subs.first().copied().flatten().unwrap_or(0);
+            match code {
+                4 => {
+                    let style = subs.get(1).copied().flatten().unwrap_or(1);
+                    self.current_style.underline = style != 0;
+                }
+                38 | 48 => {
+                    let target_background = code == 48;
+                    let kind = subs.get(1).copied().flatten().unwrap_or(0);
+                    let color = match kind {
+                        5 => subs
+                            .get(2)
+                            .copied()
+                            .flatten()
+                            .map(|v| TerminalColor::Indexed(v as u8)),
+                        2 => {
+                            // `38:2:<colorspace>:r:g:b` (6 parts) or `38:2:r:g:b` (5 parts).
+                            let (r_idx, g_idx, b_idx) = if subs.len() >= 6 {
+                                (3, 4, 5)
+                            } else {
+                                (2, 3, 4)
+                            };
+                            let r = subs.get(r_idx).copied().flatten().unwrap_or(0) as u8;
+                            let g = subs.get(g_idx).copied().flatten().unwrap_or(0) as u8;
+                            let b = subs.get(b_idx).copied().flatten().unwrap_or(0) as u8;
+                            Some(TerminalColor::Rgb(r, g, b))
+                        }
+                        _ => None,
+                    };
+                    if let Some(color) = color {
+                        if target_background {
+                            self.current_style.background = color;
+                        } else {
+                            self.current_style.foreground = color;
+                        }
+                    }
+                }
+                other => {
+                    plain_params.push(other);
+                }
+            }
+        }
+        if !plain_params.is_empty() {
+            self.apply_sgr(&plain_params);
+        } else {
+            self.revision += 1;
+        }
+    }
+
     fn parse_csi_params(&self) -> (bool, Vec<u16>) {
         let mut private = false;
         let mut body: &[u8] = &self.csi_params;
@@ -1005,24 +1132,7 @@ impl TerminalScreen {
                 Some(index) => &part[..index],
                 None => part,
             };
-            if part.is_empty() {
-                out.push(0);
-                continue;
-            }
-            let mut value: u32 = 0;
-            let mut valid = true;
-            for &byte in part {
-                if !byte.is_ascii_digit() {
-                    valid = false;
-                    break;
-                }
-                value = value.saturating_mul(10).saturating_add((byte - b'0') as u32);
-            }
-            out.push(if valid {
-                value.min(u16::MAX as u32) as u16
-            } else {
-                0
-            });
+            out.push(parse_csi_u16(part));
         }
         (private, out)
     }
@@ -1088,6 +1198,15 @@ impl TerminalScreen {
                 let target = row * columns as usize + column;
                 cells[target] = self.cells[source].clone();
             }
+            // If shrinking clipped the continuation cell of a double-width
+            // character at the new right margin, blank the orphaned lead cell.
+            if copy_columns > 0 && copy_columns < self.columns as usize {
+                let last = row * columns as usize + (copy_columns - 1);
+                if char_width(cells[last].ch) == 2 && !cells[last].continuation {
+                    let style = cells[last].style;
+                    cells[last] = ScreenCell::blank(style);
+                }
+            }
         }
         self.cells = cells;
         self.columns = columns;
@@ -1148,6 +1267,20 @@ impl TerminalScreen {
             lines,
         }
     }
+}
+
+fn parse_csi_u16(part: &[u8]) -> u16 {
+    if part.is_empty() {
+        return 0;
+    }
+    let mut value: u32 = 0;
+    for &byte in part {
+        if !byte.is_ascii_digit() {
+            return 0;
+        }
+        value = value.saturating_mul(10).saturating_add((byte - b'0') as u32);
+    }
+    value.min(u16::MAX as u32) as u16
 }
 
 /// Display width of one character in terminal cells.
@@ -1338,5 +1471,50 @@ mod tests {
         let grid = screen.grid();
         assert_eq!(grid.lines[0].text.trim_end(), "one");
         assert_eq!(grid.lines[1].text.trim_end(), "two");
+    }
+
+    #[test]
+    fn colon_sgr_subparameters_and_wide_char_overwrite_or_resize_clip_cleanly() {
+        // V1-02: ITU T.416 colon-delimited SGR subparameters (RGB with colorspace,
+        // 5-part RGB, indexed 256-color bg, curly underline enable/disable, reverse).
+        let grid = grid_of(
+            b"\x1b[1;38:2::12:34:56;48:5:236;4:3mHi\x1b[4:0;7;38:2:1:2:3mX\x1b[0m",
+        );
+        let line = &grid.lines[0];
+        assert_eq!(line.text.trim_end(), "HiX");
+        let hi_run = line
+            .runs
+            .iter()
+            .find(|r| r.start == 0 && r.end == 2)
+            .expect("Hi style run");
+        assert!(hi_run.style.bold);
+        assert!(hi_run.style.underline);
+        assert!(!hi_run.style.reverse);
+        assert_eq!(hi_run.style.foreground, TerminalColor::Rgb(12, 34, 56));
+        assert_eq!(hi_run.style.background, TerminalColor::Indexed(236));
+        let x_run = line
+            .runs
+            .iter()
+            .find(|r| r.start == 2 && r.end == 3)
+            .expect("X style run");
+        assert!(!x_run.style.underline);
+        assert!(x_run.style.reverse);
+        assert_eq!(x_run.style.foreground, TerminalColor::Rgb(1, 2, 3));
+
+        // Overwriting the continuation cell of a double-width CJK glyph blanks
+        // the orphaned lead cell cleanly.
+        let mut overwrite = TerminalScreen::new(6, 2, TerminalMode::Stream);
+        overwrite.feed("中a".as_bytes());
+        overwrite.feed(b"\x1b[1;2Hb");
+        let ow_grid = overwrite.grid();
+        assert_eq!(ow_grid.lines[0].text.trim_end(), " ba");
+
+        // Shrinking columns right across a double-width CJK glyph blanks its
+        // orphaned lead cell at the new right margin.
+        let mut clipped = TerminalScreen::new(4, 2, TerminalMode::Stream);
+        clipped.feed("a中".as_bytes());
+        clipped.resize(2, 2);
+        let clip_grid = clipped.grid();
+        assert_eq!(clip_grid.lines[0].text, "a ");
     }
 }

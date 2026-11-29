@@ -57,6 +57,9 @@ pub const OMP_ADAPTER_VERSION: &str = "omp-rpc-v1";
 pub enum OmpEvent {
     /// The ready frame; carries the negotiated protocol version.
     Ready { protocol_version: u32 },
+    /// A prompt command produced a `prompt_result` frame (accepted locally, not
+    /// necessarily a settled session).
+    PromptResult { agent_invoked: Option<bool> },
     /// A turn ended. `terminal` is false when the runtime says more work is
     /// scheduled — a prompt result is not a settled session.
     TurnEnded { terminal: bool },
@@ -67,6 +70,20 @@ pub enum OmpEvent {
     /// The decoded native response, including its original id and result.
     /// This is a protocol observation, not evidence of completed coding work.
     CommandResponse { response: Value },
+}
+
+/// Structured OMP lifecycle summary distinguishing prompt acceptance, turn
+/// completion, ongoing background work (`isTerminal: false` before
+/// `session_settled`) and full session settlement (V1-03).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmpSessionLifecycle {
+    pub ready: bool,
+    pub accepted_prompts: u64,
+    pub last_prompt_invoked_agent: Option<bool>,
+    pub turn_ended: bool,
+    pub turn_terminal: bool,
+    pub background_active: bool,
+    pub session_settled: bool,
 }
 
 /// What happened to one open question.
@@ -102,6 +119,7 @@ struct Inner {
 struct State {
     ready: bool,
     protocol_version: u32,
+    lifecycle: OmpSessionLifecycle,
     questions: BTreeMap<String, SeatQuestionCandidate>,
     question_states: BTreeMap<String, OmpQuestionState>,
     events: VecDeque<OmpEvent>,
@@ -187,6 +205,12 @@ impl OmpRpcSeat {
         self.inner.state.lock().await.events.iter().cloned().collect()
     }
 
+    /// Current structured session lifecycle state (accepted vs turn ended vs
+    /// background work still active vs session settled).
+    pub async fn session_lifecycle(&self) -> OmpSessionLifecycle {
+        self.inner.state.lock().await.lifecycle.clone()
+    }
+
     async fn send_frame(&self, frame: &Value) -> Result<()> {
         self.inner.process.write_frame(frame).await
     }
@@ -262,6 +286,7 @@ fn ingest_frame(value: &Value, state: &mut State) {
     match kind {
         "ready" => {
             state.ready = true;
+            state.lifecycle.ready = true;
             state.protocol_version = value
                 .get("protocolVersion")
                 .and_then(Value::as_u64)
@@ -285,15 +310,19 @@ fn ingest_frame(value: &Value, state: &mut State) {
         }
         "response" => {
             push_event(state, OmpEvent::CommandResponse { response: value.clone() });
-            if value.get("success").and_then(Value::as_bool) == Some(false) {
+            let command = value.get("command").and_then(Value::as_str).unwrap_or("");
+            let success = value.get("success").and_then(Value::as_bool);
+            if command == "prompt" && success == Some(true) {
+                state.lifecycle.accepted_prompts += 1;
+                state.lifecycle.turn_ended = false;
+                state.lifecycle.turn_terminal = false;
+                state.lifecycle.session_settled = false;
+            }
+            if success == Some(false) {
                 push_event(
                     state,
                     OmpEvent::CommandFailed {
-                        command: value
-                            .get("command")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
+                        command: command.to_string(),
                         error: value
                             .get("error")
                             .and_then(Value::as_str)
@@ -305,10 +334,15 @@ fn ingest_frame(value: &Value, state: &mut State) {
         }
         "agent_end" => {
             let terminal = value.get("isTerminal").and_then(Value::as_bool).unwrap_or(true);
+            state.lifecycle.turn_ended = true;
+            state.lifecycle.turn_terminal = terminal;
+            state.lifecycle.background_active = !terminal && !state.lifecycle.session_settled;
             push_event(state, OmpEvent::TurnEnded { terminal });
             resolve_open_questions(state, "远端回合结束，问题不再等待回答");
         }
         "session_settled" => {
+            state.lifecycle.session_settled = true;
+            state.lifecycle.background_active = false;
             push_event(state, OmpEvent::SessionSettled);
             resolve_open_questions(state, "远端 session 已结算，问题不再等待回答");
         }
@@ -316,6 +350,12 @@ fn ingest_frame(value: &Value, state: &mut State) {
             // A prompt result says the prompt resolved locally; it is not a
             // settled session.
             let agent_invoked = value.get("agentInvoked").and_then(Value::as_bool);
+            state.lifecycle.accepted_prompts += 1;
+            state.lifecycle.last_prompt_invoked_agent = agent_invoked;
+            if agent_invoked == Some(true) {
+                state.lifecycle.session_settled = false;
+            }
+            push_event(state, OmpEvent::PromptResult { agent_invoked });
             if agent_invoked == Some(false) {
                 resolve_open_questions(state, "远端 prompt 已本地结算");
             }

@@ -21,12 +21,15 @@
 
 use crate::{
     seat::{
-        AnswerConfirmation, AnswerTransport, Confidence, ProcessIdentity, QuestionKind,
-        QuestionSourceKind, SeatAdapter, SeatAdapterId, SeatAnswer, SeatEffectPlan,
-        PreflightRefusalKind, SeatHandle, SeatObservation, SeatOption, SeatPreflight,
-        SeatQuestionCandidate, SeatResponse, SeatWriteFence, inferred_question_id,
+        AnswerConfirmation, AnswerTransport, Confidence, PreflightRefusalKind, ProcessIdentity,
+        QuestionKind, QuestionSourceKind, SeatAdapter, SeatAdapterId, SeatAnswer, SeatEffectPlan,
+        SeatHandle, SeatObservation, SeatOption, SeatPreflight, SeatQuestionCandidate,
+        SeatResponse, SeatWriteFence, inferred_question_id, question_fingerprint,
     },
-    ssh_exec::{ExecFailure, ExecResult, SeatRefusal, TmuxSeat},
+    ssh_exec::{
+        ExecFailure, ExecResult, SeatKind, SeatRefusal, TmuxPane, TmuxSeat, TmuxSocket,
+        is_shell_or_wrapper,
+    },
     terminal::{ScreenGrid, TerminalMode, TerminalScreen},
 };
 use anyhow::{Result, ensure};
@@ -38,7 +41,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const TMUX_ADAPTER_VERSION: &str = "tmux-capture-v1";
 
 /// Markers a TUI draws in front of the option it currently has selected.
-const CURSOR_MARKERS: &[&str] = &["❯", "›", "➤"];
+const CURSOR_MARKERS: &[&str] = &["❯", "›", "➤", "▶", "▸"];
+
+/// Resolved identity of an existing live tmux pane ready for durable binding.
+#[derive(Debug, Clone)]
+pub struct ResolvedTmuxPane {
+    pub pane: TmuxPane,
+    pub handle: SeatHandle,
+    pub location: SeatLocation,
+    pub observed_agent_kind: Option<SeatKind>,
+    pub processes: Vec<String>,
+}
 
 /// A tmux pane adapter bound to one host (local, or an SSH target).
 pub struct TmuxSeatAdapter {
@@ -56,6 +69,14 @@ impl TmuxSeatAdapter {
         }
     }
 
+    pub fn local_socket(socket: TmuxSocket) -> Result<Self> {
+        Ok(Self {
+            seat: TmuxSeat::local_socket(socket)?,
+            local: true,
+            observation_seq: AtomicU64::new(0),
+        })
+    }
+
     pub fn remote(target: crate::SshTarget) -> Self {
         Self {
             seat: TmuxSeat::remote(target),
@@ -63,9 +84,91 @@ impl TmuxSeatAdapter {
             observation_seq: AtomicU64::new(0),
         }
     }
+
+    pub fn remote_socket(target: crate::SshTarget, socket: TmuxSocket) -> Result<Self> {
+        Ok(Self {
+            seat: TmuxSeat::remote_socket(target, socket)?,
+            local: false,
+            observation_seq: AtomicU64::new(0),
+        })
+    }
+
+    pub fn seat(&self) -> &TmuxSeat {
+        &self.seat
+    }
+
+    pub fn socket(&self) -> &TmuxSocket {
+        self.seat.socket()
+    }
 }
 
 impl TmuxSeatAdapter {
+    /// Resolve an existing tmux pane target (`%pane_id` or `session:window.pane`)
+    /// to its verified live handle, durable `SeatLocation::Tmux`, and foreground
+    /// process classification.
+    ///
+    /// Dead panes and bare shells are refused so an idle shell is never
+    /// mistakenly bound as a live coding-agent seat. Even when the foreground
+    /// process is `claude` or `omp`, the returned handle ALWAYS declares
+    /// `SeatAdapterId::Tmux` (`tmux_tui` control mode), never `claude_sdk` or
+    /// `omp_rpc`.
+    pub async fn resolve_handle(&self, target: &str) -> Result<ResolvedTmuxPane> {
+        let pane = self.seat.resolve_pane(target).await?;
+        ensure!(!pane.dead, SeatRefusal::PaneDead);
+        let (processes, observed_agent_kind) = self.seat.inspect_pane_foreground(&pane).await?;
+        ensure!(
+            observed_agent_kind.is_some(),
+            "tmux pane {} ({}) foreground is a shell/wrapper, not an active coding-agent TUI",
+            pane.pane_id,
+            pane.current_command
+        );
+        let host = self.seat.host_label();
+        let (pane, local_identity, start_token) = if self.local {
+            let (verified_pane, identity) = self.seat.local_pane_identity(&pane.pane_id).await?;
+            ensure!(
+                verified_pane.pane_pid == pane.pane_pid
+                    && verified_pane.current_command == pane.current_command
+                    && verified_pane.cwd == pane.cwd,
+                "local tmux occupant changed during pane resolution"
+            );
+            let token = serde_json::to_string(&identity)?;
+            (verified_pane, Some(identity), Some(token))
+        } else {
+            (pane, None, None)
+        };
+        let handle = SeatHandle {
+            location_id: pane.pane_id.clone(),
+            adapter: SeatAdapterId::Tmux,
+            adapter_version: TMUX_ADAPTER_VERSION.into(),
+            host: host.clone(),
+            cwd: Some(pane.cwd.clone()),
+            remote_session_id: None,
+            current_command: Some(pane.current_command.clone()),
+            process_identity: Some(ProcessIdentity {
+                pid: Some(pane.pane_pid),
+                start_token,
+                executable: Some(pane.current_command.clone()),
+            }),
+        };
+        let location = SeatLocation::Tmux {
+            host,
+            session: pane.session.clone(),
+            window: pane.window,
+            pane: pane.pane,
+            pane_id: pane.pane_id.clone(),
+            cwd: pane.cwd.clone(),
+            current_command: pane.current_command.clone(),
+            local_identity,
+        };
+        Ok(ResolvedTmuxPane {
+            pane,
+            handle,
+            location,
+            observed_agent_kind,
+            processes,
+        })
+    }
+
     /// Prepare durable facts for an already selected local handle, without
     /// Store mutation, lease acquisition, registration or terminal input.
     pub async fn local_location(&self, handle: &SeatHandle) -> Result<SeatLocation> {
@@ -86,7 +189,8 @@ impl TmuxSeatAdapter {
     async fn check_local_handle(&self, handle: &SeatHandle) -> Result<bool> {
         let expected = local_handle_identity(handle)?;
         let (pane, identity) = self.seat.local_pane_identity(&handle.location_id).await?;
-        Ok(identity == expected
+        Ok(!pane.dead
+            && identity == expected
             && handle.current_command.as_deref() == Some(pane.current_command.as_str())
             && handle.cwd.as_deref() == Some(pane.cwd.as_str()))
     }
@@ -157,6 +261,7 @@ impl SeatAdapter for TmuxSeatAdapter {
             interrupt: true,
             resume: false,
             notes: vec![
+                "控制模式为 tmux_tui（现有 tmux 前台 TUI 观察与按键通道），不是 claude_sdk 或 omp_rpc 结构化 SDK/RPC 接管".into(),
                 "问题由终端画面推断，保留置信与未知；原生结构化事件优先于它".into(),
                 "tmux 没有原子的“核对问题并输入”，写入只证明传输，人工并发竞态仍然存在".into(),
                 "画面消失不证明答案被接受".into(),
@@ -166,6 +271,7 @@ impl SeatAdapter for TmuxSeatAdapter {
 
     async fn discover(&self) -> Result<Vec<SeatHandle>> {
         let seats = self.seat.discover_agent_seats().await?;
+        let host = self.seat.host_label();
         let mut handles = Vec::with_capacity(seats.len());
         for agent in seats {
             let start_token = if self.local {
@@ -182,7 +288,7 @@ impl SeatAdapter for TmuxSeatAdapter {
                 location_id: agent.pane.pane_id.clone(),
                 adapter: SeatAdapterId::Tmux,
                 adapter_version: TMUX_ADAPTER_VERSION.into(),
-                host: "local".into(),
+                host: host.clone(),
                 cwd: Some(agent.pane.cwd.clone()),
                 remote_session_id: None,
                 current_command: Some(agent.pane.current_command.clone()),
@@ -200,7 +306,28 @@ impl SeatAdapter for TmuxSeatAdapter {
         if self.local {
             return self.check_local_handle(seat).await;
         }
-        Ok(self.discover().await?.iter().any(|current| current.location_id == seat.location_id))
+        match self.seat.resolve_pane(&seat.location_id).await {
+            Ok(pane) => {
+                if pane.dead {
+                    return Ok(false);
+                }
+                if let Some(expected_cmd) = seat.current_command.as_deref()
+                    && !expected_cmd.is_empty()
+                    && pane.current_command != expected_cmd
+                {
+                    return Ok(false);
+                }
+                if let Some(expected_pid) = seat.process_identity.as_ref().and_then(|p| p.pid)
+                    && expected_pid > 0
+                    && pane.pane_pid != expected_pid
+                {
+                    return Ok(false);
+                }
+                Ok(true)
+            }
+            Err(error) if error.downcast_ref::<SeatRefusal>().is_some() => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     async fn observe(&self, seat: &SeatHandle) -> Result<SeatObservation> {
@@ -221,6 +348,12 @@ impl SeatAdapter for TmuxSeatAdapter {
             TerminalMode::ScreenDump,
         );
         screen.feed_screen_dump(capture.raw.as_bytes());
+        screen.set_capture_metadata(
+            capture.cursor_x,
+            capture.cursor_y,
+            capture.cursor_visible,
+            capture.alternate_on,
+        );
         let grid = screen.grid();
         let questions = infer_questions(&grid, seat);
         let revision = self.observation_seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -280,16 +413,56 @@ impl SeatAdapter for TmuxSeatAdapter {
         &self,
         seat: &SeatHandle,
         question: &SeatQuestionCandidate,
-        _plan: &SeatEffectPlan,
+        plan: &SeatEffectPlan,
     ) -> Result<SeatPreflight> {
+        if let Some(expires_at) = question.expires_at_ms
+            && chrono::Utc::now().timestamp_millis() >= expires_at
+        {
+            return Ok(SeatPreflight::Refused {
+                kind: PreflightRefusalKind::QuestionGone,
+                reason: "问题已超过声明的截止时间，拒绝向过期提示发送按键".into(),
+            });
+        }
+        if self.local {
+            match self.check_local_handle(seat).await {
+                Ok(true) => {}
+                Ok(false) | Err(_) => {
+                    return Ok(SeatPreflight::Refused {
+                        kind: PreflightRefusalKind::StateChanged,
+                        reason: "本地 tmux pane 进程身份、前台程序或工作目录已变化，拒绝写入".into(),
+                    });
+                }
+            }
+        }
         // Re-read the live pane. tmux has no atomic "check the question and
         // type", so the only honest guard is a fresh capture immediately
         // before the write.
-        let capture = self.seat.capture_pane(&seat.location_id).await?;
+        let capture = match self.seat.capture_pane(&seat.location_id).await {
+            Ok(capture) => capture,
+            Err(error) if error.downcast_ref::<SeatRefusal>().is_some() => {
+                return Ok(SeatPreflight::Refused {
+                    kind: PreflightRefusalKind::StateChanged,
+                    reason: format!("pane 不可用：{error:#}"),
+                });
+            }
+            Err(error) => return Err(error),
+        };
         if capture.pane.dead {
             return Ok(SeatPreflight::Refused {
                 kind: PreflightRefusalKind::StateChanged,
                 reason: "pane 已 dead：进程退出，输入不会到达原 agent".into(),
+            });
+        }
+        if let Some(expected_pid) = seat.process_identity.as_ref().and_then(|p| p.pid)
+            && expected_pid > 0
+            && capture.pane.pane_pid != expected_pid
+        {
+            return Ok(SeatPreflight::Refused {
+                kind: PreflightRefusalKind::StateChanged,
+                reason: format!(
+                    "pane 根进程已更换：{} → {}",
+                    expected_pid, capture.pane.pane_pid
+                ),
             });
         }
         if let Some(expected) = seat.current_command.as_deref() {
@@ -302,6 +475,25 @@ impl SeatAdapter for TmuxSeatAdapter {
                     ),
                 });
             }
+            if !is_shell_or_wrapper(expected) {
+                if is_shell_or_wrapper(&capture.pane.current_command) {
+                    return Ok(SeatPreflight::Refused {
+                        kind: PreflightRefusalKind::StateChanged,
+                        reason: format!(
+                            "pane 已退回 shell（{}），拒绝将答案发送到 shell",
+                            capture.pane.current_command
+                        ),
+                    });
+                }
+                if let Ok((_, foreground_kind)) = self.seat.inspect_pane_foreground(&capture.pane).await
+                    && foreground_kind.is_none()
+                {
+                    return Ok(SeatPreflight::Refused {
+                        kind: PreflightRefusalKind::StateChanged,
+                        reason: "pane 前台进程组已退回 shell，拒绝将答案发送到 shell".into(),
+                    });
+                }
+            }
         }
         let mut screen = TerminalScreen::new(
             capture.pane.width.max(1).min(u32::from(u16::MAX)) as u16,
@@ -309,19 +501,40 @@ impl SeatAdapter for TmuxSeatAdapter {
             TerminalMode::ScreenDump,
         );
         screen.feed_screen_dump(capture.raw.as_bytes());
+        screen.set_capture_metadata(
+            capture.cursor_x,
+            capture.cursor_y,
+            capture.cursor_visible,
+            capture.alternate_on,
+        );
         let live = infer_questions(&screen.grid(), seat);
-        if !live
-            .iter()
-            .any(|candidate| candidate.question_id == question.question_id)
-        {
+        let expected_fp = question_fingerprint(question);
+        let Some(matched) = live.iter().find(|candidate| {
+            candidate.question_id == question.question_id
+                && question_fingerprint(candidate) == expected_fp
+        }) else {
             return Ok(SeatPreflight::Refused {
                 kind: PreflightRefusalKind::QuestionGone,
-                reason: "现场画面上已没有这个问题：可能已被人类或远端处理，或问题已改写".into(),
+                reason: "现场画面上已没有相同版本的问题：可能已被人类或远端处理，或问题/选项已改写".into(),
+            });
+        };
+        // An empty payload means "press Enter to confirm the currently
+        // highlighted/selected option". If the selection moved since
+        // observation, blind Enter would confirm the wrong option.
+        if plan.payload.is_empty()
+            && (question.selected_option.is_none() || matched.selected_option != question.selected_option)
+        {
+            return Ok(SeatPreflight::Refused {
+                kind: PreflightRefusalKind::StateChanged,
+                reason: format!(
+                    "现场高亮选中项已变化（{:?} → {:?}），拒绝盲按 Enter",
+                    question.selected_option, matched.selected_option
+                ),
             });
         }
         Ok(SeatPreflight::Ready {
             detail: format!(
-                "pane {} 仍是 {}，问题仍在画面上",
+                "pane {} 仍是 {}，同指纹问题仍在画面上",
                 capture.pane.pane_id, capture.pane.current_command
             ),
         })
@@ -337,6 +550,16 @@ impl SeatAdapter for TmuxSeatAdapter {
             .current_command
             .clone()
             .ok_or_else(|| anyhow::anyhow!("seat 没有记录前台程序，拒绝写入"))?;
+        if self.local && !self.check_local_handle(seat).await.unwrap_or(false) {
+            return Ok(SeatResponse {
+                adapter: SeatAdapterId::Tmux,
+                transport: AnswerTransport::TerminalInput,
+                confirmation: AnswerConfirmation::NotSent {
+                    reason: "写入前复核本地 tmux 进程身份失败，未发送任何按键".into(),
+                },
+                detail: None,
+            });
+        }
         // The pane's process identity is the target-side incarnation fence:
         // the guarded command re-checks it on the far side, so a pane that
         // was reused by another process cannot receive this answer.
@@ -361,6 +584,16 @@ impl SeatAdapter for TmuxSeatAdapter {
             .current_command
             .clone()
             .ok_or_else(|| anyhow::anyhow!("seat 没有记录前台程序，拒绝写入"))?;
+        if self.local && !self.check_local_handle(seat).await.unwrap_or(false) {
+            return Ok(SeatResponse {
+                adapter: SeatAdapterId::Tmux,
+                transport: AnswerTransport::TerminalInput,
+                confirmation: AnswerConfirmation::NotSent {
+                    reason: "写入前复核本地 tmux 进程身份失败，未发送任何文本".into(),
+                },
+                detail: None,
+            });
+        }
         let expected_pid = seat.process_identity.as_ref().and_then(|identity| identity.pid);
         let result = self
             .seat
@@ -377,6 +610,16 @@ impl SeatAdapter for TmuxSeatAdapter {
             .current_command
             .clone()
             .ok_or_else(|| anyhow::anyhow!("seat 没有记录前台程序，拒绝写入"))?;
+        if self.local && !self.check_local_handle(seat).await.unwrap_or(false) {
+            return Ok(SeatResponse {
+                adapter: SeatAdapterId::Tmux,
+                transport: AnswerTransport::TerminalInput,
+                confirmation: AnswerConfirmation::NotSent {
+                    reason: "中断前复核本地 tmux 进程身份失败，未发送中断按键".into(),
+                },
+                detail: None,
+            });
+        }
         let expected_pid = seat.process_identity.as_ref().and_then(|identity| identity.pid);
         let result = self
             .seat
@@ -472,7 +715,7 @@ pub fn is_yes_no_prompt(text: &str) -> bool {
 
 /// True when the line reads like something the remote agent is asking.
 fn looks_like_question(text: &str) -> bool {
-    if text.ends_with('?') || is_yes_no_prompt(text) {
+    if text.ends_with('?') || text.ends_with('？') || is_yes_no_prompt(text) {
         return true;
     }
     const MARKERS: &[&str] = &[
@@ -486,32 +729,74 @@ fn looks_like_question(text: &str) -> bool {
     MARKERS.iter().any(|marker| text.contains(marker))
 }
 
-/// The byte length of an option marker at the start of `text`, when the line
-/// really is an option line.
-fn option_marker(text: &str) -> Option<usize> {
+struct ParsedOptionMarker {
+    /// Byte length consumed from the start of the trimmed line.
+    marker_bytes: usize,
+    /// True when the line began with a TUI cursor glyph (`❯`, `›`, `➤`, …).
+    cursor_marked: bool,
+    /// Numeric key when the option carries a numbered prefix (`1. `, `2) `),
+    /// including after a cursor glyph (`❯ 1. Yes`).
+    numeric: Option<String>,
+}
+
+fn parse_numeric_prefix(text: &str) -> Option<(usize, String)> {
     let bytes = text.as_bytes();
     let digits = bytes.iter().take_while(|byte| byte.is_ascii_digit()).count();
-    if digits > 0 && digits <= 2 {
-        if let Some(&marker) = bytes.get(digits) {
-            if (marker == b'.' || marker == b')') && bytes.get(digits + 1) == Some(&b' ') {
-                return Some(digits + 2);
+    if digits > 0
+        && digits <= 2
+        && let Some(&marker) = bytes.get(digits)
+        && (marker == b'.' || marker == b')')
+        && bytes.get(digits + 1) == Some(&b' ')
+    {
+        let value = text[..digits].to_string();
+        return Some((digits + 2, value));
+    }
+    None
+}
+
+/// Parse an option marker at the start of `text`, when the line really is an
+/// option line. Handles combined cursor + numbered markers (`❯ 1. Yes`) so
+/// moving the cursor preserves the option's label and numeric key.
+fn parse_option_marker(text: &str) -> Option<ParsedOptionMarker> {
+    if let Some((len, num)) = parse_numeric_prefix(text) {
+        return Some(ParsedOptionMarker {
+            marker_bytes: len,
+            cursor_marked: false,
+            numeric: Some(num),
+        });
+    }
+    for marker in ["❯", "›", "➤", "➜", "»", "▸", "▶", "•", "◦", "●", "○", "*", "-", ">"] {
+        if let Some(rest) = text.strip_prefix(marker)
+            && rest.starts_with(' ')
+        {
+            let cursor_marked = CURSOR_MARKERS.contains(&marker);
+            let after_space = &rest[1..];
+            let extra_ws = after_space.len() - after_space.trim_start().len();
+            let candidate = &after_space[extra_ws..];
+            if let Some((num_len, num)) = parse_numeric_prefix(candidate) {
+                return Some(ParsedOptionMarker {
+                    marker_bytes: marker.len() + 1 + extra_ws + num_len,
+                    cursor_marked,
+                    numeric: Some(num),
+                });
             }
+            return Some(ParsedOptionMarker {
+                marker_bytes: marker.len() + 1,
+                cursor_marked,
+                numeric: None,
+            });
         }
     }
-    for marker in ["❯", "➜", "»", "▸", "▶", "•", "◦", "*", "-", ">"] {
-        if text.starts_with(marker) {
-            let rest = &text[marker.len()..];
-            if rest.starts_with(' ') {
-                return Some(marker.len() + 1);
-            }
-        }
-    }
-    if text.starts_with('[') {
-        if let Some(close) = text.find(']') {
-            if close == 2 && text.as_bytes().get(3) == Some(&b' ') {
-                return Some(4);
-            }
-        }
+    if text.starts_with('[')
+        && let Some(close) = text.find(']')
+        && close == 2
+        && text.as_bytes().get(3) == Some(&b' ')
+    {
+        return Some(ParsedOptionMarker {
+            marker_bytes: 4,
+            cursor_marked: false,
+            numeric: None,
+        });
     }
     None
 }
@@ -536,47 +821,39 @@ pub fn infer_questions(grid: &ScreenGrid, seat: &SeatHandle) -> Vec<SeatQuestion
             continue;
         }
         let mut options: Vec<SeatOption> = Vec::new();
-        let mut highlighted: Option<String> = None;
-        let mut cursor_marked: Option<String> = None;
+        let mut highlighted_ids: Vec<String> = Vec::new();
+        let mut cursor_marked_ids: Vec<String> = Vec::new();
         for &next in rows[start + offset + 1..].iter() {
             let raw = &grid.lines[next].text;
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let marker = option_marker(trimmed);
+            let parsed_marker = parse_option_marker(trimmed);
             let highlight = grid.highlighted_range(next);
-            if marker.is_none() && highlight.is_none() {
+            if parsed_marker.is_none() && highlight.is_none() {
                 break;
             }
             let leading = raw.len() - raw.trim_start().len();
-            let (label, label_start) = match marker {
-                Some(marker) => {
-                    let label = trimmed[marker..].trim().to_string();
-                    let start_char = raw[..leading + marker].chars().count();
-                    (label, start_char)
+            let (label, label_start, native_value, cursor_marked) = match parsed_marker {
+                Some(parsed) => {
+                    let after_marker = &trimmed[parsed.marker_bytes..];
+                    let extra_ws = after_marker.len() - after_marker.trim_start().len();
+                    let label = after_marker[extra_ws..].trim_end().to_string();
+                    let start_char = raw[..leading + parsed.marker_bytes + extra_ws].chars().count();
+                    (label, start_char, parsed.numeric, parsed.cursor_marked)
                 }
                 None => {
                     let start_char = raw[..leading].chars().count();
-                    (trimmed.to_string(), start_char)
+                    (trimmed.to_string(), start_char, None, false)
                 }
             };
             if label.is_empty() {
                 break;
             }
             let option_id = format!("opt-{}", options.len() + 1);
-            let marker_text = marker.map(|marker| &trimmed[..marker]).unwrap_or("");
-            let numeric = marker_text.trim_end().trim_end_matches(['.', ')']);
-            // A numbered option can be selected by its number; that mapping
-            // is justified by the screen itself.
-            let native_value = if !numeric.is_empty() && numeric.chars().all(|c| c.is_ascii_digit())
-            {
-                Some(numeric.to_string())
-            } else {
-                None
-            };
-            if cursor_marked.is_none() && CURSOR_MARKERS.iter().any(|m| trimmed.starts_with(m)) {
-                cursor_marked = Some(option_id.clone());
+            if cursor_marked {
+                cursor_marked_ids.push(option_id.clone());
             }
             options.push(SeatOption {
                 option_id: option_id.clone(),
@@ -587,30 +864,61 @@ pub fn infer_questions(grid: &ScreenGrid, seat: &SeatHandle) -> Vec<SeatQuestion
             if let Some((start_char, end_char)) = highlight {
                 let label_end = label_start + label.chars().count();
                 if label_start < end_char && start_char < label_end {
-                    highlighted = Some(option_id.clone());
+                    highlighted_ids.push(option_id.clone());
                 }
             }
             if options.len() >= 8 {
                 break;
             }
         }
+        // Disambiguate duplicate option labels deterministically by ordinal slot
+        // (independent of scroll row) so identical labels such as repeated
+        // "继续" / "Allow" entries stay distinguishable to both model and CAS.
+        let mut label_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        for option in &options {
+            *label_counts.entry(option.label.clone()).or_insert(0) += 1;
+        }
+        let mut seen_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        for (idx, option) in options.iter_mut().enumerate() {
+            let total = label_counts.get(&option.label).copied().unwrap_or(1);
+            if total > 1 {
+                let occ = seen_counts.entry(option.label.clone()).or_insert(0);
+                *occ += 1;
+                if option.meaning.is_none() {
+                    option.meaning = Some(format!("同名选项 #{occ}/{total}（第 {} 项）", idx + 1));
+                }
+            }
+        }
+
         let question_kind = if is_yes_no_prompt(&text) {
             QuestionKind::ToolPermission
         } else {
             QuestionKind::Planning
         };
         let mut unknown = vec!["问题类型由终端形状推断，原程序没有声明其语义".to_string()];
-        let (selected, confidence) = if let Some(option_id) = highlighted {
+        let (selected, confidence) = if highlighted_ids.len() == 1 {
             unknown.push("选中项依据画面保留的高亮属性判断；高亮本身不代表答案已被接受".to_string());
             (
-                Some(option_id),
+                Some(highlighted_ids.remove(0)),
                 Confidence::medium("终端画面显示提问、选项，并保留了一处高亮属性"),
             )
-        } else if let Some(option_id) = cursor_marked {
+        } else if highlighted_ids.len() > 1 {
+            unknown.push("选中项未知：多处选项同时带高亮属性，无法唯一判定当前选中项".to_string());
+            (
+                None,
+                Confidence::medium("终端画面显示提问与选项，但存在多处高亮，选中状态不唯一"),
+            )
+        } else if cursor_marked_ids.len() == 1 {
             unknown.push("选中项依据选项行前的光标标记推断，屏幕未保留高亮属性".to_string());
             (
-                Some(option_id),
+                Some(cursor_marked_ids.remove(0)),
                 Confidence::medium("终端画面显示提问、选项，并观察到一处光标标记"),
+            )
+        } else if cursor_marked_ids.len() > 1 {
+            unknown.push("选中项未知：多处选项行前出现光标标记，无法唯一判定当前选中项".to_string());
+            (
+                None,
+                Confidence::medium("终端画面显示提问与选项，但存在多处光标标记"),
             )
         } else {
             unknown.push("选中项未知：画面没有保留可判定的高亮属性，也没有光标标记".to_string());

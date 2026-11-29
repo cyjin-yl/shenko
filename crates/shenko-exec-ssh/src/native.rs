@@ -47,6 +47,8 @@ use std::time::Duration;
 mod support;
 mod local_attach;
 pub use local_attach::*;
+mod tmux_attach;
+pub use tmux_attach::*;
 
 const EXEC_CONTRACT: &[u8] = b"shenko.ssh.exec/v1: one exact remote command over the registered-CAS trust binding and an owned stream; the installer resolves the exact selected key locally; remote exit255 is a real status here; recovery queries only the original observation, never resends";
 const PTY_CONTRACT: &[u8] = b"shenko.ssh.pty/v1: one live PTY seat over the registered-CAS trust binding; the seat record, the v2 writer lease and the runtime attachment are recorded under the trusted operation id; recovery reads the durable seat facts, never re-opens the PTY";
@@ -694,20 +696,39 @@ impl NativeTaskHandler for SeatObserveHandler {
             return Ok(existing);
         }
         let (payload, outcome, effect) = match self.runtime.observe(&frozen.location_id).await {
-            Ok(observation) => (
-                serde_json::json!({
-                    "schema_version": 1,
-                    "status": "observed",
-                    "location_id": frozen.location_id,
-                    "seat_id": frozen.seat_id,
-                    "observation_revision": observation.observation_revision,
-                    "screen_text": observation.screen_text,
-                    "questions": observation.questions,
-                    "unknown": observation.unknown,
-                }),
-                Some(OperationOutcome::Succeeded),
-                EffectStatus::Complete,
-            ),
+            Ok(observation) => {
+                let meta = self.runtime.seat_metadata(&frozen.location_id).await.ok();
+                let control_mode = meta
+                    .as_ref()
+                    .map(|(_, mode, _, _)| *mode)
+                    .unwrap_or_else(|| observation.seat.adapter.control_mode());
+                let capability = meta.map(|(_, _, cap, _)| cap);
+                let durable_questions = self
+                    .runtime
+                    .observed_question_bindings(&frozen.location_id, &observation.questions)
+                    .await
+                    .unwrap_or_default();
+                (
+                    serde_json::json!({
+                        "schema_version": 1,
+                        "status": "observed",
+                        "location_id": frozen.location_id,
+                        "seat_id": frozen.seat_id,
+                        "seat": observation.seat,
+                        "control_mode": control_mode.as_str(),
+                        "sdk_owned": control_mode.is_sdk_owned(),
+                        "capability": capability,
+                        "observation_revision": observation.observation_revision,
+                        "screen": observation.screen,
+                        "screen_text": observation.screen_text,
+                        "questions": observation.questions,
+                        "durable_questions": durable_questions,
+                        "unknown": observation.unknown,
+                    }),
+                    Some(OperationOutcome::Succeeded),
+                    EffectStatus::Complete,
+                )
+            }
             Err(live_error) => {
                 let durable: Vec<shenko_store::SeatQuestionRecord> =
                     self.store.seat_questions(frozen.seat_id).unwrap_or_default();
@@ -889,6 +910,18 @@ struct RespondInput {
     /// The authority revision the decision was made under.
     #[serde(default)]
     authority_revision: Option<u64>,
+    /// Optional caller-observed semantic question revision for CAS fencing.
+    #[serde(default)]
+    expected_question_revision: Option<u64>,
+    /// Optional caller-observed question fingerprint for CAS fencing.
+    #[serde(default)]
+    expected_fingerprint: Option<String>,
+    /// Optional caller-observed seat incarnation for CAS fencing.
+    #[serde(default)]
+    expected_seat_incarnation: Option<u64>,
+    /// Optional caller-observed writer lease epoch for CAS fencing.
+    #[serde(default)]
+    expected_lease_epoch: Option<u64>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -914,6 +947,14 @@ struct RespondFrozen {
     deciding_actor: String,
     delegation_grant_ref: Option<String>,
     authority_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_question_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_seat_incarnation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_lease_epoch: Option<u64>,
 }
 
 #[async_trait]
@@ -961,6 +1002,10 @@ impl NativeTaskHandler for SeatRespondHandler {
                 .unwrap_or_else(|| "subject".to_string()),
             delegation_grant_ref: input.delegation_grant_ref,
             authority_revision: input.authority_revision,
+            expected_question_revision: input.expected_question_revision,
+            expected_fingerprint: input.expected_fingerprint,
+            expected_seat_incarnation: input.expected_seat_incarnation,
+            expected_lease_epoch: input.expected_lease_epoch,
         };
         let input_ref = support::seal(&self.store, &frozen, "seat-respond-frozen-input")?;
         let (mut operation, mut attempt) = support::operation_parts(
@@ -993,6 +1038,10 @@ impl NativeTaskHandler for SeatRespondHandler {
             delegation_grant_ref: frozen.delegation_grant_ref.clone(),
             authority_revision: frozen.authority_revision,
             operation_id: invocation.operation_id,
+            expected_question_revision: frozen.expected_question_revision,
+            expected_fingerprint: frozen.expected_fingerprint.clone(),
+            expected_seat_incarnation: frozen.expected_seat_incarnation,
+            expected_lease_epoch: frozen.expected_lease_epoch,
         };
         let (payload, outcome, effect) = match self.runtime.respond(request).await {
             Ok(result) => {

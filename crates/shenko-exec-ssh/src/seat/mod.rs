@@ -54,6 +54,40 @@ pub enum SeatAdapterId {
     SshPty,
 }
 
+/// Honest observation/control ownership mode of a seat.
+///
+/// An existing tmux foreground TUI running `claude` or `omp` is ALWAYS
+/// [`SeatControlMode::TmuxTui`] (`sdk_owned() == false`) — never misreported
+/// as [`SeatControlMode::ClaudeSdk`] or [`SeatControlMode::OmpRpc`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeatControlMode {
+    /// Existing tmux foreground TUI observed via `capture-pane -e` and driven by guarded keys.
+    TmuxTui,
+    /// Managed OMP process speaking structured JSONL RPC over owned stdio.
+    OmpRpc,
+    /// Managed Claude Code process speaking the structured stream-json control protocol.
+    ClaudeSdk,
+    /// Managed remote process over a live native SSH PTY channel.
+    SshPty,
+}
+
+impl SeatControlMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TmuxTui => "tmux_tui",
+            Self::OmpRpc => "omp_rpc",
+            Self::ClaudeSdk => "claude_sdk",
+            Self::SshPty => "ssh_pty",
+        }
+    }
+
+    /// True only when the adapter owns a structured SDK/RPC protocol channel.
+    pub fn is_sdk_owned(self) -> bool {
+        matches!(self, Self::OmpRpc | Self::ClaudeSdk)
+    }
+}
+
 impl SeatAdapterId {
     /// Stable identifier used in durable records and receipts.
     pub fn as_str(self) -> &'static str {
@@ -73,6 +107,16 @@ impl SeatAdapterId {
             "claude_sdk" => Some(Self::ClaudeSdk),
             "ssh_pty" => Some(Self::SshPty),
             _ => None,
+        }
+    }
+
+    /// Honest control/observation mode for this adapter family.
+    pub fn control_mode(self) -> SeatControlMode {
+        match self {
+            Self::Tmux => SeatControlMode::TmuxTui,
+            Self::OmpRpc => SeatControlMode::OmpRpc,
+            Self::ClaudeSdk => SeatControlMode::ClaudeSdk,
+            Self::SshPty => SeatControlMode::SshPty,
         }
     }
 }
@@ -497,6 +541,10 @@ pub enum PreflightRefusalKind {
 #[async_trait]
 pub trait SeatAdapter: Send + Sync + std::any::Any {
     fn adapter_id(&self) -> SeatAdapterId;
+    /// Honest ownership/observation mode (`tmux_tui` vs `omp_rpc` / `claude_sdk` / `ssh_pty`).
+    fn control_mode(&self) -> SeatControlMode {
+        self.adapter_id().control_mode()
+    }
     /// The adapter implementation version, bound into durable records.
     fn adapter_version(&self) -> &str;
     fn capability(&self) -> SeatCapability;
