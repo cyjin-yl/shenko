@@ -13,8 +13,8 @@ use crate::capability::{
     ProviderCapabilityDeclaration, QuotaSurfaces, classify_operations,
 };
 use crate::compat::{
-    OpenAiCompletionsCompat, ProviderAdapter, ProviderCompat, apply_extra_headers,
-    apply_profile_auth, check_http_response, drive_sse_stream, resolve_declared_effort,
+    HttpTransport, OpenAiCompletionsCompat, ProviderAdapter, ProviderCompat, apply_profile_auth,
+    build_http_client, resolve_declared_effort,
 };
 use crate::profile::{
     AuthBinding, AuthMethod, BackendFamily, ProviderProfile, SamplingCapabilities, TransportKind,
@@ -180,15 +180,7 @@ impl LocalModelProvider {
     fn client(&self) -> Result<reqwest::Client> {
         let timeout_ms = self.request_timeout_ms
             .unwrap_or(crate::request::DEFAULT_LOCAL_REQUEST_TIMEOUT_MS);
-        let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_millis(timeout_ms));
-        if self.allow_invalid_certs {
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-        // A sealed request is bound to this endpoint; an automatic redirect
-        // would replay the frozen payload on another host while the receipt is
-        // still attributed here. Any 3xx therefore reports terminal unknown.
-        builder = builder.redirect(reqwest::redirect::Policy::none());
-        Ok(builder.build()?)
+        build_http_client(timeout_ms, self.allow_invalid_certs)
     }
 
     fn apply_auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -200,21 +192,14 @@ impl LocalModelProvider {
         self.validate_binding(req)?;
         let model = req.provider_binding.model();
         let adapter = ProviderAdapter::for_profile(&self.profile);
-        let projected = adapter.project_request(&req.payload, model, false)?;
         let client = self.client()?;
-
-        let resp = apply_extra_headers(
-            self.apply_auth(client.post(adapter.endpoint_url(&self.base_url, model, false))),
-            &projected.extra_headers,
-        )
-        .header("content-type", "application/json")
-        .json(&projected.body)
-        .send()
-        .await?;
-
-        let (resp, ratelimit_headers) = check_http_response(resp, "local model API").await?;
-        let raw_response = resp.text().await?;
-        let parsed = adapter.parse_response(raw_response, ratelimit_headers)?;
+        let transport = HttpTransport {
+            client: &client,
+            base_url: &self.base_url,
+            api_key: self.api_key.as_deref(),
+            provider_label: "local model API",
+        };
+        let parsed = adapter.execute_complete(&transport, &req.payload, model).await?;
 
         info!(
             model = %model,
@@ -236,20 +221,16 @@ impl LocalModelProvider {
         self.validate_binding(req)?;
         let model = req.provider_binding.model();
         let adapter = ProviderAdapter::for_profile(&self.profile);
-        let projected = adapter.project_request(&req.payload, model, true)?;
         let client = self.client()?;
-
-        let resp = apply_extra_headers(
-            self.apply_auth(client.post(adapter.endpoint_url(&self.base_url, model, true))),
-            &projected.extra_headers,
-        )
-        .header("content-type", "application/json")
-        .json(&projected.body)
-        .send()
-        .await?;
-
-        let (resp, ratelimit_headers) = check_http_response(resp, "local model API").await?;
-        drive_sse_stream(resp, &adapter, publisher, ratelimit_headers).await
+        let transport = HttpTransport {
+            client: &client,
+            base_url: &self.base_url,
+            api_key: self.api_key.as_deref(),
+            provider_label: "local model API",
+        };
+        adapter
+            .execute_stream(&transport, &req.payload, model, publisher)
+            .await
     }
 }
 

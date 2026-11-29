@@ -159,6 +159,83 @@ impl<'a> ProviderAdapter<'a> {
     pub fn stream_accumulator(&self) -> StreamAccumulator {
         StreamAccumulator::for_profile(self.profile, &self.compat)
     }
+
+    pub(crate) async fn execute_complete(
+        &self,
+        transport: &HttpTransport<'_>,
+        payload: &InferencePayload,
+        model: &str,
+    ) -> Result<ParsedResponse> {
+        let projected = self.project_request(payload, model, false)?;
+        let resp = apply_extra_headers(
+            apply_profile_auth(
+                transport
+                    .client
+                    .post(self.endpoint_url(transport.base_url, model, false)),
+                self.profile,
+                transport.api_key,
+            ),
+            &projected.extra_headers,
+        )
+        .header("content-type", "application/json")
+        .json(&projected.body)
+        .send()
+        .await?;
+        let (resp, ratelimit_headers) =
+            check_http_response(resp, transport.provider_label).await?;
+        let raw_response = resp.text().await?;
+        self.parse_response(raw_response, ratelimit_headers)
+    }
+
+    pub(crate) async fn execute_stream(
+        &self,
+        transport: &HttpTransport<'_>,
+        payload: &InferencePayload,
+        model: &str,
+        publisher: &BoundedStreamPublisher,
+    ) -> Result<StreamOutcome> {
+        let projected = self.project_request(payload, model, true)?;
+        let resp = apply_extra_headers(
+            apply_profile_auth(
+                transport
+                    .client
+                    .post(self.endpoint_url(transport.base_url, model, true)),
+                self.profile,
+                transport.api_key,
+            ),
+            &projected.extra_headers,
+        )
+        .header("content-type", "application/json")
+        .json(&projected.body)
+        .send()
+        .await?;
+        let (resp, ratelimit_headers) =
+            check_http_response(resp, transport.provider_label).await?;
+        drive_sse_stream(resp, self, publisher, ratelimit_headers).await
+    }
+}
+
+/// Shared non-redirecting HTTP transport parameters for one provider call.
+pub(crate) struct HttpTransport<'a> {
+    pub client: &'a reqwest::Client,
+    pub base_url: &'a str,
+    pub api_key: Option<&'a str>,
+    pub provider_label: &'static str,
+}
+
+/// Build one redirect-disabled HTTP client bound to a sealed provider endpoint.
+/// Automatic 3xx redirects would replay frozen prompts/credentials on another
+/// host while attributing the receipt here, so redirects remain terminal unknown.
+pub(crate) fn build_http_client(
+    timeout_ms: u64,
+    allow_invalid_certs: bool,
+) -> Result<reqwest::Client> {
+    let mut builder =
+        reqwest::Client::builder().timeout(std::time::Duration::from_millis(timeout_ms));
+    if allow_invalid_certs {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    Ok(builder.redirect(reqwest::redirect::Policy::none()).build()?)
 }
 
 /// Resolve an explicit effort name ONLY from a declared (or pinned version)

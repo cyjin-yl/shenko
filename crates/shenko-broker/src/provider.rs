@@ -18,8 +18,8 @@ use crate::capability::{
     ProviderCapabilityDeclaration, QuotaSurfaces, classify_operations,
 };
 use crate::compat::{
-    AnthropicMessagesCompat, ProviderAdapter, ProviderCompat, apply_extra_headers,
-    apply_profile_auth, check_http_response, drive_sse_stream, resolve_declared_effort,
+    AnthropicMessagesCompat, HttpTransport, ProviderAdapter, ProviderCompat, apply_profile_auth,
+    build_http_client, resolve_declared_effort,
 };
 use crate::profile::{
     AuthBinding, AuthMethod, BackendFamily, ProviderProfile, SamplingCapabilities, TransportKind,
@@ -212,14 +212,7 @@ impl AnthropicProvider {
     }
 
     fn client(&self) -> Result<reqwest::Client> {
-        Ok(reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(120))
-            // Inference POSTs are sealed to this endpoint. An automatic 307/308
-            // re-send would replay the frozen prompt (and the credential) on a
-            // different host while attributing the result to the original
-            // endpoint. A redirect is a terminal unknown instead.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?)
+        build_http_client(120_000, false)
     }
 
     /// The rendered request body of one call.
@@ -240,25 +233,14 @@ impl AnthropicProvider {
         self.validate_binding(req)?;
         let model = req.provider_binding.model();
         let adapter = ProviderAdapter::for_profile(&self.profile);
-        let projected = adapter.project_request(&req.payload, model, false)?;
         let client = self.client()?;
-
-        let resp = apply_extra_headers(
-            self.apply_auth(client.post(adapter.endpoint_url(
-                &self.profile.endpoint_origin,
-                model,
-                false,
-            ))),
-            &projected.extra_headers,
-        )
-        .header("content-type", "application/json")
-        .json(&projected.body)
-        .send()
-        .await?;
-
-        let (resp, ratelimit_headers) = check_http_response(resp, "Anthropic API").await?;
-        let raw_response = resp.text().await?;
-        let parsed = adapter.parse_response(raw_response, ratelimit_headers)?;
+        let transport = HttpTransport {
+            client: &client,
+            base_url: &self.profile.endpoint_origin,
+            api_key: Some(self.api_key.as_str()),
+            provider_label: "Anthropic API",
+        };
+        let parsed = adapter.execute_complete(&transport, &req.payload, model).await?;
 
         info!(
             model = %self.profile.model_id,
@@ -275,7 +257,9 @@ impl AnthropicProvider {
     pub async fn count_tokens(&self, req: &InferenceRequest) -> Result<TokenCount> {
         self.validate_binding(req)?;
         let mut body = self.body(&req.payload, req.provider_binding.model(), false)?;
-        body.as_object_mut().expect("provider request body is a JSON object").remove("max_tokens");
+        body.as_object_mut()
+            .ok_or_else(|| anyhow!("provider request body must be a JSON object"))?
+            .remove("max_tokens");
         let client = self.client()?;
         let resp = self
             .apply_auth(client.post(format!(
@@ -311,7 +295,10 @@ impl AnthropicProvider {
             .iter()
             .map(|entry| {
                 let mut params = self.body(&entry.payload, req.provider_binding.model(), false)?;
-                params.as_object_mut().expect("provider request body is a JSON object").remove("stream");
+                params
+                    .as_object_mut()
+                    .ok_or_else(|| anyhow!("provider request body must be a JSON object"))?
+                    .remove("stream");
                 Ok(serde_json::json!({ "custom_id": entry.custom_id, "params": params }))
             })
             .collect::<Result<_>>()?;
@@ -348,22 +335,16 @@ impl AnthropicProvider {
         self.validate_binding(req)?;
         let model = req.provider_binding.model();
         let adapter = ProviderAdapter::for_profile(&self.profile);
-        let projected = adapter.project_request(&req.payload, model, true)?;
         let client = self.client()?;
-        let resp = apply_extra_headers(
-            self.apply_auth(client.post(adapter.endpoint_url(
-                &self.profile.endpoint_origin,
-                model,
-                true,
-            ))),
-            &projected.extra_headers,
-        )
-        .header("content-type", "application/json")
-        .json(&projected.body)
-        .send()
-        .await?;
-        let (resp, ratelimit_headers) = check_http_response(resp, "Anthropic API").await?;
-        drive_sse_stream(resp, &adapter, publisher, ratelimit_headers).await
+        let transport = HttpTransport {
+            client: &client,
+            base_url: &self.profile.endpoint_origin,
+            api_key: Some(self.api_key.as_str()),
+            provider_label: "Anthropic API",
+        };
+        adapter
+            .execute_stream(&transport, &req.payload, model, publisher)
+            .await
     }
 }
 

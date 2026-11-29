@@ -7,8 +7,6 @@
 //! exposes. A native extension is only claimed where the deployment showed
 //! it; the profile's namespace name is not itself a guarantee.
 
-use std::time::Duration;
-
 use anyhow::{Result, anyhow};
 
 use crate::capability::{
@@ -16,8 +14,8 @@ use crate::capability::{
     ProviderCapabilityDeclaration, QuotaSurfaces, classify_operations,
 };
 use crate::compat::{
-    ProviderAdapter, ProviderCompat, apply_extra_headers, apply_profile_auth, check_http_response,
-    drive_sse_stream, resolve_declared_effort,
+    HttpTransport, ProviderAdapter, ProviderCompat, apply_profile_auth, build_http_client,
+    resolve_declared_effort,
 };
 use crate::profile::{BackendFamily, ProviderProfile};
 #[cfg(test)]
@@ -57,15 +55,10 @@ impl NativeBackendProvider {
     }
 
     fn client(&self) -> Result<reqwest::Client> {
-        let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(180));
-        if self.allow_invalid_certs {
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-        // A sealed request is bound to this endpoint. A redirect would replay
-        // the frozen payload on another host while the receipt still names
-        // this one, so a redirect is reported as an unknown outcome.
-        builder = builder.redirect(reqwest::redirect::Policy::none());
-        Ok(builder.build()?)
+        build_http_client(
+            crate::request::DEFAULT_LOCAL_REQUEST_TIMEOUT_MS,
+            self.allow_invalid_certs,
+        )
     }
 
     /// Validate the sealed binding against this runtime's profile.
@@ -150,20 +143,17 @@ impl crate::registry::ProviderRuntime for NativeBackendProvider {
         self.validate_binding(request)?;
         let model = request.provider_binding.model();
         let adapter = ProviderAdapter::for_profile(&self.profile);
-        let projected = adapter.project_request(&request.payload, model, false)?;
         let client = self.client()?;
-        let response = apply_extra_headers(
-            self.apply_auth(client.post(adapter.endpoint_url(&self.base_url(), model, false))),
-            &projected.extra_headers,
-        )
-        .header("content-type", "application/json")
-        .json(&projected.body)
-        .send()
-        .await?;
-        let (response, ratelimit_headers) =
-            check_http_response(response, "native backend").await?;
-        let raw_response = response.text().await?;
-        let parsed = adapter.parse_response(raw_response, ratelimit_headers)?;
+        let base_url = self.base_url();
+        let transport = HttpTransport {
+            client: &client,
+            base_url: &base_url,
+            api_key: self.api_key.as_deref(),
+            provider_label: "native backend",
+        };
+        let parsed = adapter
+            .execute_complete(&transport, &request.payload, model)
+            .await?;
         Ok(parsed.response)
     }
 
@@ -175,19 +165,17 @@ impl crate::registry::ProviderRuntime for NativeBackendProvider {
         self.validate_binding(request)?;
         let model = request.provider_binding.model();
         let adapter = ProviderAdapter::for_profile(&self.profile);
-        let projected = adapter.project_request(&request.payload, model, true)?;
         let client = self.client()?;
-        let response = apply_extra_headers(
-            self.apply_auth(client.post(adapter.endpoint_url(&self.base_url(), model, true))),
-            &projected.extra_headers,
-        )
-        .header("content-type", "application/json")
-        .json(&projected.body)
-        .send()
-        .await?;
-        let (response, ratelimit_headers) =
-            check_http_response(response, "native backend").await?;
-        drive_sse_stream(response, &adapter, publisher, ratelimit_headers).await
+        let base_url = self.base_url();
+        let transport = HttpTransport {
+            client: &client,
+            base_url: &base_url,
+            api_key: self.api_key.as_deref(),
+            provider_label: "native backend",
+        };
+        adapter
+            .execute_stream(&transport, &request.payload, model, publisher)
+            .await
     }
 
     async fn count_tokens(&self, request: &InferenceRequest) -> Result<crate::registry::TokenCount> {

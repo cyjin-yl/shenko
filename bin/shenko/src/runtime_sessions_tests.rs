@@ -1,5 +1,5 @@
 //! One actual Cordis registration/restart/dispose journey, without a seat process.
-use super::{InstalledSeatSessionsPlugin, SeatSessionsPlugin};
+use super::SeatSessionsPlugin;
 use anyhow::{Context as _, Result, ensure};
 use shenko_kernel::Supervisor;
 use shenko_store::Store;
@@ -7,30 +7,21 @@ use shenko_subject::{NativeChildPlugin, NativeChildService};
 use shenko_types::ids::{EntityId, RuntimeGeneration};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
-const KINDS: [&str; 8] = [
-    "ssh.exec", "ssh.pty", "omp.seat", "claude.seat",
-    "seat.observe", "seat.respond", "seat.fleet", "seat.attach.local",
-];
-
-const INSTALLED_KINDS: [&str; 10] = [
+const KINDS: [&str; 10] = [
     "ssh.exec", "ssh.pty", "omp.seat", "claude.seat",
     "seat.observe", "seat.respond", "seat.fleet", "seat.attach.local",
     "tmux.seat", "seat.submit",
 ];
 
-fn installed_set(native: &NativeChildService, supervisor: &Supervisor, kinds: &[&str]) -> Result<()> {
-    let expected: BTreeSet<_> = kinds.iter().map(|kind| ((*kind).to_owned(), 1)).collect();
+fn installed(native: &NativeChildService, supervisor: &Supervisor) -> Result<()> {
+    let expected: BTreeSet<_> = KINDS.into_iter().map(|kind| (kind.to_owned(), 1)).collect();
     let actual: BTreeSet<_> = native.installed_definitions().into_iter().collect();
     ensure!(actual == expected, "seat definitions differ: {actual:?}");
-    for kind in kinds {
+    for kind in KINDS {
         ensure!(supervisor.runtime.provider(&format!("native.{kind}")).is_some(),
             "live provider missing for {kind}");
     }
     Ok(())
-}
-
-fn installed(native: &NativeChildService, supervisor: &Supervisor) -> Result<()> {
-    installed_set(native, supervisor, &KINDS)
 }
 
 fn withdrawn(native: &NativeChildService, supervisor: &Supervisor) -> Result<()> {
@@ -42,7 +33,7 @@ fn withdrawn(native: &NativeChildService, supervisor: &Supervisor) -> Result<()>
 }
 
 #[test]
-fn seat_generation_restart_dispose_and_reinstall_own_all_eight_handlers() -> Result<()> {
+fn seat_generation_restart_dispose_and_reinstall_own_all_ten_handlers() -> Result<()> {
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         let root = std::env::temp_dir().join(format!("shenko-seat-generation-{}", EntityId::new()));
         std::fs::create_dir(&root)?;
@@ -58,7 +49,7 @@ fn seat_generation_restart_dispose_and_reinstall_own_all_eight_handlers() -> Res
             installed(&native, &supervisor)?;
             let initial_revision = supervisor.runtime.revision();
 
-            // Same owner Fiber: the former generation must withdraw all eight
+            // Same owner Fiber: the former generation must withdraw all ten
             // registrations before re-applying the same sealed Store input.
             supervisor.restart(&owner).await?;
             installed(&native, &supervisor)?;
@@ -98,38 +89,6 @@ fn seat_generation_restart_dispose_and_reinstall_own_all_eight_handlers() -> Res
                 "seat generation cleanup also failed: {cleanup:#}; evidence at {}", root.display()
             ))),
         }
-    })
-}
-
-#[test]
-fn installed_seat_generation_owns_all_ten_handlers_including_tmux_takeover() -> Result<()> {
-    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
-        let root = std::env::temp_dir().join(format!("shenko-seat-gen10-{}", EntityId::new()));
-        std::fs::create_dir(&root)?;
-        let store = Arc::new(Store::open(root.join("shenko.db"), root.join("cas"))?);
-        let generation = RuntimeGeneration::new("seat-gen10-fixture");
-        let supervisor = Supervisor::new(generation.clone());
-        let checked = tokio::time::timeout(Duration::from_secs(15), async {
-            supervisor.publish_services().await?;
-            supervisor.spawn(NativeChildPlugin, (store.clone(), generation)).await?;
-            let native = supervisor.context().try_service::<NativeChildService>()?;
-            withdrawn(&native, &supervisor)?;
-            let owner = supervisor.spawn(InstalledSeatSessionsPlugin, store.clone()).await?;
-            installed_set(&native, &supervisor, &INSTALLED_KINDS)?;
-            supervisor.restart(&owner).await?;
-            installed_set(&native, &supervisor, &INSTALLED_KINDS)?;
-            supervisor.uninstall(&owner).await?;
-            withdrawn(&native, &supervisor)?;
-            Ok::<_, anyhow::Error>(())
-        }).await.context("installed seat generation lifecycle exceeded budget")
-            .and_then(|result| result);
-        let stopped = tokio::time::timeout(Duration::from_secs(15), supervisor.stop()).await
-            .context("installed seat fixture host stop barrier exceeded budget")
-            .and_then(|result| result);
-        drop(supervisor);
-        drop(store);
-        let _ = std::fs::remove_dir_all(&root);
-        checked.and(stopped)
     })
 }
 
