@@ -1357,6 +1357,18 @@ pub(crate) fn capabilities_from_snapshot(
 
 /// The provider runtime selected from the environment.
 fn env_runtime() -> Result<Arc<dyn ProviderRuntime>> {
+    if std::env::var("SHENKO_PI_AI_BRIDGE_SCRIPT")
+        .ok()
+        .is_some_and(|path| !path.trim().is_empty())
+    {
+        let provider = crate::pi_ai_bridge::PiAiBridgeProvider::from_env()?;
+        info!(
+            model = %provider.profile().model_id,
+            endpoint = %provider.profile().endpoint_origin,
+            "pi-ai data-plane bridge provider selected with native Rust KV telemetry probe"
+        );
+        return Ok(Arc::new(provider));
+    }
     if std::env::var("SHENKO_USE_LOCAL_MODEL").as_deref() == Ok("1") {
         let provider = crate::local_provider::LocalModelProvider::from_env()?;
         info!(model=%provider.model, "local model provider selected (docs/specs/nodes.md#spec-22-1)");

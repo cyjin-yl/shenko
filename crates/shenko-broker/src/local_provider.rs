@@ -9,12 +9,12 @@ use tracing::{info, instrument};
 
 use crate::anthropic_rules::ProviderCitation;
 use crate::capability::{
-    BackendCapabilitySnapshot, CacheSurfaces, CapacityEntry, CapacityUnit, DeclaredCapability,
-    ProviderCapabilityDeclaration, QuotaSurfaces, classify_operations,
+    BackendCapabilitySnapshot, CacheSurfaces, DeclaredCapability, ProviderCapabilityDeclaration,
+    QuotaSurfaces, probe_http_backend,
 };
 use crate::compat::{
-    HttpTransport, OpenAiCompletionsCompat, ProviderAdapter, ProviderCompat, apply_profile_auth,
-    build_http_client, resolve_declared_effort,
+    HttpTransport, OpenAiCompletionsCompat, ProviderAdapter, ProviderCompat, build_http_client,
+    resolve_declared_effort,
 };
 use crate::profile::{
     AuthBinding, AuthMethod, BackendFamily, ProviderProfile, SamplingCapabilities, TransportKind,
@@ -183,10 +183,6 @@ impl LocalModelProvider {
         build_http_client(timeout_ms, self.allow_invalid_certs)
     }
 
-    fn apply_auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        apply_profile_auth(builder, &self.profile, self.api_key.as_deref())
-    }
-
     #[instrument(skip(self, req))]
     pub async fn complete(&self, req: &InferenceRequest) -> Result<InferenceResponse> {
         self.validate_binding(req)?;
@@ -313,68 +309,7 @@ impl ProviderRuntime for LocalModelProvider {
 
     async fn probe(&self) -> Result<BackendCapabilitySnapshot> {
         let client = self.client()?;
-        let mut evidence: Vec<serde_json::Value> = Vec::new();
-        match self
-            .apply_auth(client.get(format!("{}/v1/models", self.base_url.trim_end_matches('/'))))
-            .send()
-            .await
-        {
-            Ok(response) if response.status().is_success() => {
-                let raw = response.text().await?;
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    evidence.push(value);
-                }
-            }
-            Ok(response) => {
-                evidence.push(serde_json::json!({ "probe_error": format!("HTTP {}", response.status()),
-                    "probe_endpoint": "/v1/models", "probe_http_status": response.status().as_u16() }));
-            }
-            Err(error) => {
-                evidence.push(serde_json::json!({ "probe_error": error.to_string() }));
-            }
-        }
-        // The engine's own metrics surface is where a real KV pool figure lives.
-        // It is one idempotent read, never a generation and never retried.
-        evidence.push(
-            crate::capability::metrics_evidence(&client, &self.base_url, |builder| {
-                self.apply_auth(builder)
-            })
-            .await,
-        );
-        let operations = classify_operations(&self.profile.backend_family, &evidence);
-        // A figure the backend itself reported becomes a configured pool; no
-        // figure keeps the pool unknown. The model's context window is not a
-        // pool and is reported separately, so it is never read from here.
-        let kv = crate::capability::discover_kv_capacity(&self.profile.backend_family, &evidence);
-        Ok(BackendCapabilitySnapshot {
-            capability_id: format!("{}/{}", self.profile.profile_id, self.profile.revision),
-            provider_implementation_digest: self.profile.profile_id.clone(),
-            backend_family: self.profile.backend_family.clone(),
-            backend_build: None,
-            transport: self.profile.transport,
-            configuration_digest: None,
-            engine_incarnation: self.profile.engine_incarnation.clone(),
-            model_fingerprint: None,
-            tokenizer_fingerprint: None,
-            template_fingerprint: None,
-            toolset_digest: None,
-            operations,
-            capacities: vec![
-                CapacityEntry {
-                    pool: crate::admission::CapacityPool::Compute,
-                    unit: CapacityUnit::Requests,
-                    value: None,
-                    provenance: crate::admission::CapacityProvenance::Unknown,
-                },
-                kv.map(|observed| observed.entry()).unwrap_or(CapacityEntry {
-                    pool: crate::admission::CapacityPool::ContextKv,
-                    unit: CapacityUnit::Tokens,
-                    value: None,
-                    provenance: crate::admission::CapacityProvenance::Unknown,
-                }),
-            ],
-            raw_evidence: evidence,
-        })
+        probe_http_backend(&client, &self.profile, &self.base_url, self.api_key.as_deref()).await
     }
 }
 

@@ -22,6 +22,7 @@
 3. **封口与修订不可变性**：生效后的 `ProviderCompatProfile`、字段来源与映射摘要在派发前冻结进 `ProviderProfile` 与 `RequestSeal.provider_wire_profile`；更改 compat 配置产生新 binding revision 与新 `request_id`（`supersedes_request_id`），不得在途或重试时静默改写已封口请求的线协议表达。
 4. **原文保真与 `native.*` 优先**：compat smoothing 只负责协议信封投影与入站标准化抽取（如抽取 `reasoning`/`reasoning_content`、归一化已知 usage 字段）。显式 `native.{ninfer,strata,vllm,1cat}` 字段原样透传；若与 compat 投影冲突，必须在封口前显式报错，不得静默丢弃。原始响应体、SSE 帧、reasoning 原文与错误响应完整保留；缺失的 usage / cache-read 字段保持 `None` / `unknown`，不得强转为 `0`。对 `§47.4` 禁止采样参数（如 Claude `2026-10-21` 的 `temperature`）的显式调用方意图仍返回结构化 capability mismatch。
 5. **计价 `EffortLevel` 禁猜规则**：`quota-resources.md` 的 `ProviderRuntime::resolve_effort` 只能接受来源为 `declared` 或 `probed` 的 effort 映射；`profile_default` 的 `thinkingFormat` 方言默认不得用于计价 `EffortLevel` 准入，缺少显式或实测映射时继续在封口前返回 `QUOTA_EFFORT_BINDING_UNSUPPORTED`。
+6. **双平面解耦（真实 `pi-ai` 数据平面与 Rust KV 控制平面兼得）**：引擎遥测与 KV 槽发现（`probe_http_backend` 直连 `/v1/models`、Prometheus `/metrics` `vllm:cache_config_info`、`1Cat` `/v1/sm70/acceleration`，驱动 `ResourceDomain`/`KvPoolState` 驻留账本）、请求封口、计价 effort 门禁与能力诚实声明固定保留在 Rust 控制平面；推理数据平面可按部署选择纯 Rust `compat` 适配（零 Node 依赖离线可用）或通过 `PiAiBridgeProvider` + `scripts/providers/pi-ai-bridge.mjs` 直接委托真实上游 `pi-ai`（借 `onPayload` 钩子在碰撞校验后原样注入 `cache_salt`/`kv_transfer_params`/`prompt_cache_key` 等 `native_options`，并保留 `#409` reasoning 与 `§13.5` 原始未扣减 usage）。
 
 <a id="reconcile-tmux-fencing"></a>
 ## 2. 已有 `tmux` 座席接管（#12 / V1-02–04/09）与围栏、原子性边界

@@ -9,10 +9,11 @@
 //! Every operation carries the evidence it was classified from. An operation
 //! that was never probed stays `Unknown` with the reason, never `Available`.
 
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::admission::{CapacityPool, CapacityProvenance};
-use crate::profile::{BackendFamily, TransportKind};
+use crate::profile::{BackendFamily, ProviderProfile, TransportKind};
 
 /// Whether one operation can be used on this binding and deployment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1218,4 +1219,113 @@ pub(crate) async fn metrics_evidence(
             PROBE_BODY_KEY: { "path": path, "probe_error": error.to_string() },
         }),
     }
+}
+
+/// Probe one HTTP inference backend's engine control plane directly in Rust:
+///
+/// - `GET /v1/models` (model serving limits / metadata; Anthropic queries `?limit=1000`)
+/// - `GET /v1/sm70/acceleration` (1Cat-vLLM SM70 diagnostics)
+/// - `GET /metrics` (Prometheus `vllm:cache_config_info` KV block geometry for
+///   non-Strata/Anthropic backends)
+///
+/// Keeping engine telemetry and KV pool discovery in one shared control-plane
+/// probe decouples KV slot awareness from the inference data-plane driver: both
+/// pure-Rust HTTP providers and external `pi-ai` bridge runtimes inherit the
+/// exact same `BackendCapabilitySnapshot` and `ResourceDomain` KV accounting.
+pub(crate) async fn probe_http_backend(
+    client: &reqwest::Client,
+    profile: &ProviderProfile,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Result<BackendCapabilitySnapshot> {
+    let base_url = base_url.trim_end_matches('/');
+    let mut evidence: Vec<serde_json::Value> = Vec::new();
+    let mut models_req =
+        crate::compat::apply_profile_auth(client.get(format!("{base_url}/v1/models")), profile, api_key);
+    if matches!(profile.backend_family, BackendFamily::Anthropic) {
+        models_req = models_req.query(&[("limit", "1000")]);
+    }
+    match models_req.send().await {
+        Ok(response) if response.status().is_success() => {
+            let raw = response.text().await?;
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+                evidence.push(value);
+            }
+        }
+        Ok(response) => {
+            evidence.push(serde_json::json!({
+                "probe_error": format!("HTTP {}", response.status()),
+                "probe_endpoint": "/v1/models",
+                "probe_http_status": response.status().as_u16(),
+            }));
+        }
+        Err(error) => {
+            evidence.push(serde_json::json!({ "probe_error": error.to_string() }));
+        }
+    }
+    if matches!(profile.backend_family, BackendFamily::OneCat) {
+        let diagnostics = crate::compat::apply_profile_auth(
+            client.get(format!("{base_url}/v1/sm70/acceleration")),
+            profile,
+            api_key,
+        )
+        .send()
+        .await;
+        match diagnostics {
+            Ok(response) => {
+                let raw = response.text().await.unwrap_or_default();
+                match serde_json::from_str::<serde_json::Value>(&raw) {
+                    Ok(value) => evidence.push(value),
+                    Err(_) => evidence.push(serde_json::json!({
+                        "probe_error": "diagnostics response is not JSON",
+                    })),
+                }
+            }
+            Err(error) => {
+                evidence.push(serde_json::json!({ "probe_error": error.to_string() }));
+            }
+        }
+    }
+    if !matches!(
+        profile.backend_family,
+        BackendFamily::Strata | BackendFamily::Anthropic
+    ) {
+        evidence.push(
+            metrics_evidence(client, base_url, |builder| {
+                crate::compat::apply_profile_auth(builder, profile, api_key)
+            })
+            .await,
+        );
+    }
+    let operations = classify_operations(&profile.backend_family, &evidence);
+    let kv = discover_kv_capacity(&profile.backend_family, &evidence);
+    Ok(BackendCapabilitySnapshot {
+        capability_id: format!("{}/{}", profile.profile_id, profile.revision),
+        provider_implementation_digest: profile.profile_id.clone(),
+        backend_family: profile.backend_family.clone(),
+        backend_build: None,
+        transport: profile.transport,
+        configuration_digest: None,
+        engine_incarnation: profile.engine_incarnation.clone(),
+        model_fingerprint: None,
+        tokenizer_fingerprint: None,
+        template_fingerprint: None,
+        toolset_digest: None,
+        operations,
+        capacities: vec![
+            CapacityEntry {
+                pool: CapacityPool::Compute,
+                unit: CapacityUnit::Requests,
+                value: None,
+                provenance: CapacityProvenance::Unknown,
+            },
+            kv.map(|observed| observed.entry()).unwrap_or(CapacityEntry {
+                pool: CapacityPool::ContextKv,
+                unit: CapacityUnit::Tokens,
+                value: None,
+                provenance: CapacityProvenance::Unknown,
+            }),
+        ],
+        raw_evidence: evidence,
+    })
 }

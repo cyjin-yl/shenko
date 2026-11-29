@@ -10,14 +10,13 @@
 use anyhow::{Result, anyhow};
 
 use crate::capability::{
-    BackendCapabilitySnapshot, CacheSurfaces, CapacityEntry, CapacityUnit, DeclaredCapability,
-    ProviderCapabilityDeclaration, QuotaSurfaces, classify_operations,
+    BackendCapabilitySnapshot, CacheSurfaces, DeclaredCapability, ProviderCapabilityDeclaration,
+    QuotaSurfaces, probe_http_backend,
 };
 use crate::compat::{
-    HttpTransport, ProviderAdapter, ProviderCompat, apply_profile_auth, build_http_client,
-    resolve_declared_effort,
+    HttpTransport, ProviderAdapter, ProviderCompat, build_http_client, resolve_declared_effort,
 };
-use crate::profile::{BackendFamily, ProviderProfile};
+use crate::profile::ProviderProfile;
 #[cfg(test)]
 use crate::request::InferencePayload;
 use crate::request::{InferenceRequest, InferenceResponse, ProviderBinding};
@@ -98,10 +97,6 @@ impl NativeBackendProvider {
     ) -> Result<serde_json::Value> {
         let adapter = ProviderAdapter::for_profile(&self.profile);
         Ok(adapter.project_request(payload, model, stream)?.body)
-    }
-
-    fn apply_auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        apply_profile_auth(builder, &self.profile, self.api_key.as_deref())
     }
 }
 
@@ -187,100 +182,8 @@ impl crate::registry::ProviderRuntime for NativeBackendProvider {
 
     async fn probe(&self) -> Result<BackendCapabilitySnapshot> {
         let client = self.client()?;
-        let mut evidence: Vec<serde_json::Value> = Vec::new();
-        let metadata = self
-            .apply_auth(client.get(format!("{}/v1/models", self.base_url())))
-            .send()
-            .await;
-        match metadata {
-            Ok(response) if response.status().is_success() => {
-                let raw = response.text().await?;
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    evidence.push(value);
-                }
-            }
-            Ok(response) => {
-                evidence.push(serde_json::json!({
-                    "probe_error": format!("HTTP {}", response.status()),
-                    "probe_endpoint": "/v1/models", "probe_http_status": response.status().as_u16(),
-                }));
-            }
-            Err(error) => {
-                evidence.push(serde_json::json!({ "probe_error": error.to_string() }));
-            }
-        }
-        // 1Cat exposes its own SM70 acceleration diagnostics; the answer is
-        // kept as evidence, whether or not it succeeded.
-        if matches!(self.profile.backend_family, BackendFamily::OneCat) {
-            let diagnostics = self
-                .apply_auth(client.get(format!("{}/v1/sm70/acceleration", self.base_url())))
-                .send()
-                .await;
-            match diagnostics {
-                Ok(response) => {
-                    let raw = response.text().await.unwrap_or_default();
-                    match serde_json::from_str::<serde_json::Value>(&raw) {
-                        Ok(value) => evidence.push(value),
-                        Err(_) => evidence.push(serde_json::json!({
-                            "probe_error": "diagnostics response is not JSON",
-                        })),
-                    }
-                }
-                Err(error) => {
-                    evidence.push(serde_json::json!({ "probe_error": error.to_string() }));
-                }
-            }
-        }
-        // The engine's own metrics surface is where a real KV pool figure lives.
-        // It is one idempotent read, never a generation and never retried; a
-        // backend that does not expose it keeps the pool unknown. Strata speaks
-        // its own engine protocol, so no metrics endpoint is assumed for it.
-        if !matches!(
-            self.profile.backend_family,
-            BackendFamily::Strata | BackendFamily::Anthropic
-        ) {
-            evidence.push(
-                crate::capability::metrics_evidence(&client, &self.base_url(), |builder| {
-                    self.apply_auth(builder)
-                })
-                .await,
-            );
-        }
-        let operations = classify_operations(&self.profile.backend_family, &evidence);
-        let kv = crate::capability::discover_kv_capacity(&self.profile.backend_family, &evidence);
-        let snapshot = BackendCapabilitySnapshot {
-            capability_id: format!("{}/{}", self.profile.profile_id, self.profile.revision),
-            provider_implementation_digest: self.profile.profile_id.clone(),
-            backend_family: self.profile.backend_family.clone(),
-            backend_build: None,
-            transport: self.profile.transport,
-            configuration_digest: None,
-            engine_incarnation: self.profile.engine_incarnation.clone(),
-            model_fingerprint: None,
-            tokenizer_fingerprint: None,
-            template_fingerprint: None,
-            toolset_digest: None,
-            operations,
-            capacities: vec![
-                CapacityEntry {
-                    pool: crate::admission::CapacityPool::Compute,
-                    unit: CapacityUnit::Requests,
-                    value: None,
-                    provenance: crate::admission::CapacityProvenance::Unknown,
-                },
-                CapacityEntry {
-                    pool: crate::admission::CapacityPool::ContextKv,
-                    unit: CapacityUnit::Tokens,
-                    value: kv.as_ref().map(|observed| observed.tokens),
-                    provenance: kv
-                        .as_ref()
-                        .map(|observed| observed.provenance)
-                        .unwrap_or(crate::admission::CapacityProvenance::Unknown),
-                },
-            ],
-            raw_evidence: evidence,
-        };
-        Ok(snapshot)
+        let base_url = self.base_url();
+        probe_http_backend(&client, &self.profile, &base_url, self.api_key.as_deref()).await
     }
 }
 
