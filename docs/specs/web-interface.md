@@ -32,10 +32,10 @@ Playground 让它长期保留兴趣和交流产生的作品。作品可以有前
 | `capabilities` (v2) | `client_hello` 的应答：`surface` 重算（revision 递增，含 `valid_until`） |
 | `timeline_part` (v2) | 已提交 part：全量正文，`chunk_seq=0`，`terminal=true`，`committed_only=true`；`stream/request/attempt` 缺省（当前 OutboxMessage 无此绑定，不推断）。流式前缀与正式正文不一致时，发出修正 part（`part_id="text/0@<commit>"`），客户端按替换处理 |
 | `stream_part` (v2) | 流式 public-text chunk（仅当真实生产者接入；`streaming:false` 时永不发送）。`step` 可为 0（尚无已提交步；客户端不得虚构）；其余 identity 与 `timeline_part` 同构 |
-| `document` (v1) | 已校验并按本连接能力降级的 SemanticDocument（见 [§3](../research/product-positioning.md#spec-3)） |
+| `document` (v1) | 已校验并按本连接能力降级的 SemanticDocument（见 [§3](#web-rich-rendering)） |
 | `document_error` (v1) | 文档块无法成为界面；原文仍可见，富层丢弃，原因可读 |
 | `identity` | 主体身份 revision 变化通知（既有） |
-| `receipt` (v2) / `submission_view` (v2) | 见 [§2](architecture.md#spec-2) |
+| `receipt` (v2) / `submission_view` (v2) | 见 [§2](#web-durable-input) |
 
 修正身份必须精确为 `text/0@${commit_ref}`，并绑定同一 `message_id=step_id`。
 它替换该消息的旧 `text/0` 流式视图（或同一提交引用的 base），清除对应旧流的
@@ -53,6 +53,7 @@ Playground 让它长期保留兴趣和交流产生的作品。作品可以有前
 | `withdraw` (v2) | `submission_id`+`subject_id`+`cancel_id`；持久控制记录，不删除已接纳事实 |
 | `action` (v2) | `document_id`/`action_id`/`revision`/`nonce`/`payload`（取自 DocumentOption 的 canonical payload）；服务端重算 blake3，不信任客户端摘要 |
 
+<a id="web-durable-input"></a>
 ## 2. 持久输入与撤回（[§41.18](web-interface.md#spec-41-18)）
 
 - 接纳顺序：先 `Store::admit_web_submission`（InboxEvent + submission 绑定同事务），
@@ -69,6 +70,7 @@ Playground 让它长期保留兴趣和交流产生的作品。作品可以有前
 - `submission_view.result`：`found`/`not_admitted`（持久证据）/
   `temporarily_unavailable`（永不冒充 not_admitted）/`invalid`。
 
+<a id="web-rich-rendering"></a>
 ## 3. 富呈现（[§21.5](web-interface.md#spec-21-5)、[§21.9](web-interface.md#spec-21-9)）
 
 - 已提交正文中的 ```` ```shenko-ui ```` 围栏块为 `SemanticDocument`（schema v1）。
@@ -100,7 +102,7 @@ Playground 让它长期保留兴趣和交流产生的作品。作品可以有前
 - `projection.ts`：UiState 增 `capabilities`/`surface`/`streaming`/`documents`/
   `document_errors`；Submission 增 `placement`/`withdrawal`；新增
   `ServerCapabilities`/`SubmissionPlacement`/`WithdrawalView`/`DegradedDocument`/
-  `ActionOption` 类型；composer 增 steer 动作；submission 节点增 withdraw 动作
+  `ActionOption` 类型；composer 按[当前统一发送入口](#当前统一发送入口)与 [Decision 0008](../decisions/0008-files-encounters-attachments-2026-11-19.md) 提供单发送入口（`hello.capabilities.steer` 为真时请求 `steer`，否则在允许时请求 `append`，不再设独立 Steer 按钮）；submission 节点增 withdraw 动作
   （按 props 传 action id，不靠 refs 下标）。
 - `live-controller.ts`：hello 解析全部能力；onopen 发 `client_hello`；新处理
   `capabilities`/`document`/`document_error`/`stream_part`；`applyChunk` 统一
@@ -114,9 +116,7 @@ Playground 让它长期保留兴趣和交流产生的作品。作品可以有前
   中性底色、单一强调色（浏览器暴露 `AccentColor` 时跟随系统）、层级来自字号与
   留白、只有真实状态才有颜色（扁平状态点 + 文字，无光晕/脉冲）、外壳不可选中
   且保持箭头光标、动作结果显示为安静的状态行而非浮动 toast。
-- `react-renderer.tsx`：SemanticDocumentView（summary + 编号选项按钮，Rich 显示
-  节点树 JSON）、ReceiptView 增 placement/撤回按钮/撤回标记、Composer 增
-  Steer 按钮与流式事实文案、day 分组兼容 document 节点。详情页按投影的
+- `react-renderer.tsx`：SemanticDocumentView（summary + 编号选项按钮；Rich 按 [UI-S11](verification.md#spec-57-13) 与 [§57.14](verification.md#spec-57-14) 将节点树渲染为真实组件，不退化为 JSON 调试视图）、ReceiptView 增 placement/撤回按钮/撤回标记、Composer 采用单发送入口与流式事实文案、day 分组兼容 document 节点。详情页按投影的
   `kind` 读取 `tasks_surface`、`memory_surface`、`config_surface` 和
   `playground_surface`；导航后呈现接口的实际数据、空状态或错误，不能只改变
   当前导航项而留下空白页面。
@@ -577,7 +577,7 @@ compiler 迁移门槛包括状态一致、事件/焦点、SSR/离线静态部署
 
 <!-- /migrated-contract: SPEC:21.2 -->
 
-2026-11-13 owner 决定以 compiler 模式为目标，adapter 只作过渡。实测成本、逐 family 的阻塞、迁移规则和过渡期的上游修复见 [§6 compiler 模式](web-interface.md#6-compiler-mode)。
+2026-11-13 owner 决定以 compiler 模式为目标，adapter 只作过渡。实测成本、逐 family 的阻塞、迁移规则和过渡期的上游修复见 [§6 compiler 模式](web-interface.md#6-compiler-mode)。2026-11-25 起按 [Decision 0010](../decisions/0010-proto-ui-adapter-and-compiler-source-compatibility-2026-11-25.md) 与 [Decision 0011 §5](../decisions/0011-s2-spec-reconciliation-2026-11-29.md#reconcile-cross-spec) 执行上游 `#1915` 后的主线兼容：当 pin 越过上游旧编译器移除提交时，Shenko 仅有的 2 个本地 Prototype 与上游 shadcn family 同步迁回 `@proto.ui/adapter-react` 继续跟随主线，不因旧编译器移除停滞 pin 追踪，待上游新编译器落地后再行评估迁入。
 
 <a id="spec-21-3"></a>
 <!-- migrated-contract: SPEC:21.3 -->
@@ -1287,7 +1287,7 @@ What the subject sees:
 
 - the name, type, size and digest of every attachment;
 - a text attachment's leading 24 KiB;
-- for an image, the fact that this inference path carries no image input.
+- for an image, static PNG request projection when the bound provider declares vision capability (per [Decision 0008](../decisions/0008-files-encounters-attachments-2026-11-19.md), 2026-11-20); otherwise the explicit text fact that this inference path carries no image input.
 
 
 ## Inspector 中的两个 Tree 域（2026-11-23）

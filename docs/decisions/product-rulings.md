@@ -29,8 +29,8 @@ D1/D2/D3/D7/D8/D9/D11/D12 已收到用户答案并落实正文；四流 128K 与
 <!-- /migrated-contract: SPEC:28 -->
 
 <a id="input-disposition-definition-conflict-20261112"></a>
-## 未处置输入的定义冲突（2026-11-12，未解决）
+## 未处置输入的定义冲突（2026-11-12 记录；2026-11-17 由 Issue #325 裁决解决）
 
-[R152](../requirements/traceability.md) 要求未被主体处置的输入默认进入 `deferred`，在后续 S0 持续可见；[领域正文 §57.3](../specs/subject-runtime.md#spec-57-3)、[B58 的原文](../requirements/design-provenance.md) 与 [AW13](../specs/verification.md#spec-57-13) 则规定：未处置输入记为 `ignored` 并附理由，显式 `deferred` 的输入才继续留队。这是两份现存定义的差异，不能以证据索引的转述消除。
+[R152](../requirements/traceability.md) 要求未被主体处置的输入默认进入 `deferred`，在后续 S0 持续可见；迁移保存的[领域正文 §57.3](../specs/subject-runtime.md#spec-57-3)、[B58 原文](../requirements/design-provenance.md)与 [AW13](../specs/verification.md#spec-57-13) 原先规定：未处置输入记为 `ignored` 并附理由，显式 `deferred` 的输入才继续留队。2026-11-12 记录该差异时，`dispositions_for_events()` 曾沿用 `ignored`，并保留该冲突不以索引转述消除。
 
-当前 `dispositions_for_events()` 采用 `ignored` 与“主体未在本轮处置”理由。证据账本保留 R152、B58、AW13 的逐字来源与迁移来源，B58 的派生 `contract`、`verification` 字段恢复为其自身原表的语义；R152 的实现状态记为 `partial`，冲突列入 blocker，仍为 `satisfied=false`。本记录不选择新的默认行为，不改变原规范，也不把尚未运行的 AW13 判为通过；其余已获授权的开发与验证继续执行。
+**现行状态（2026-11-17 起已解决，2026-11-29 同步登记）：** [主体运行时 2026-11-17 修订（Issue #325）](../specs/subject-runtime.md#subject-interactive-ingress-20261117) 与 [Decision 0011 §4](0011-s2-spec-reconciliation-2026-11-29.md#reconcile-canonical-store-and-325) 已明确取代旧的自动 `Ignored` 行为：未被主体处置的输入由系统记为 `Deferred` 并附显式的**系统观察到无主体决定**理由（不标记为主体主动忽略），按上次呈现提交轮转且在 `LIMIT` 前应用复查时间与来源暂停过滤；主体显式写出的 `Ignored` 仍为终态。冻结迁移块中的 R152、B58、§57.3、AW13 原文和历史回执保持原字节不变；现行验收对 AW13 与 §57.14 D 项的读法见 [verification.md#verification-reconciliation-20261129](../specs/verification.md#verification-reconciliation-20261129)。源码修订本身仍不替代真实运行验收证据。

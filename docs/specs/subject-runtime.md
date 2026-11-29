@@ -98,7 +98,9 @@ Deferred inputs rotate by their last presentation commit; explicit review
 times and source pauses filter before LIMIT. A full wake buffer or a long
 pause therefore cannot silently discard originals or create an unbounded
 in-memory hold. Historical receipts and the migrated source text keep their
-original meanings.
+original meanings. See [product-rulings.md](../decisions/product-rulings.md#input-disposition-definition-conflict-20261112)
+and [Decision 0011 §4](../decisions/0011-s2-spec-reconciliation-2026-11-29.md#reconcile-canonical-store-and-325)
+for the synchronized reading of `AW13` and `§57.14`.
 
 ## The step
 
@@ -113,12 +115,13 @@ park or mutate the subject's own root task.
 
 | Phase | What commits | What may still fail |
 | --- | --- | --- |
-| S0 (`planned → preparing`) | the sealed input plan (schema 12) | the plan CAS may reject a moved source; the step stays `planned` and is re-projected |
+| S0 (`planned → preparing`) | the sealed input plan (schemas 12–16; new seals emit 15, or 16 when quota `max_output_tokens` is active) | the plan CAS may reject a moved source; the step stays `planned` and is re-projected |
 | dispatch (`preparing → awaiting_model`) | the `AwaitingModel` transition, the quota send claim and the **armed request row** in ONE transaction | nothing may be sent before the arm is committed |
 | result (`awaiting_model → result_recorded`) | the sealed model text and the sealed outcome | the result may be non-terminal; that is a retry fact, not a decision |
 | S1 (`result_recorded → committed`) | the decision, the per-event dispositions, the intents, the head and the unique successor in ONE transaction | a rejected commit leaves the step resumable; it never creates a second successor |
 
-## The sealed request (schema 12)
+<a id="the-sealed-request-schema-12"></a>
+## The sealed request (schemas 12–16)
 
 `FrozenStepInput` is the immutable projection of one step's input. It is
 sealed into CAS and read back by the store, the retry path and the recovery
@@ -126,7 +129,7 @@ path, so all of them see the same facts.
 
 | Field | Why it is sealed |
 | --- | --- |
-| `schema_version` | exactly `12`. A reader that sees another version refuses the step instead of guessing. |
+| `schema_version` | currently `12..=16` (12 baseline; 13 reconciliation docket; 14 payload layout & major-matched codec; 15 frozen `child_provider_bindings` per [model-children.md](model-children.md); 16 quota `max_output_tokens` per [quota-resources.md](quota-resources.md)). New seals emit `15` (or `16` when a quota output cap applies); readers enforce version-specific invariants and refuse any unrecognized version instead of guessing. |
 | `step_id`, `step_no` | the plan belongs to exactly one step of one branch. |
 | `events` | the original inbox events selected into this step, with their durable ids. A disposition may only name one of them. |
 | `provider_binding`, `payload` | the exact wire request. The store re-checks the seal against the provider binding on every admission. |
@@ -143,7 +146,8 @@ Readers of this schema: `shenko-store/src/store.rs`
 `shenko-store/src/raw_session.rs`, `shenko-store/src/intents.rs`
 (`validate_model_child_intent`), `shenko-store/src/semantic_wait.rs` and
 `shenko-subject/src/loop_runner.rs`. They are migrated together; there is no
-compatibility alias for version 11.
+compatibility alias for version 11, and legacy 12–14 seals keep their exact
+historical invariants without inferred newer fields.
 
 ## Durable main-request receipts
 

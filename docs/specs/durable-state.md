@@ -90,7 +90,7 @@ this physical proof.
 
 ## Cognition archive ([§5.4](nodes.md#spec-5-4)、[§36](durable-state.md#spec-36))
 
-`ARCHIVE_SCHEMA` is 13. Readers recognize exactly versions 2–7 and 10–13 and apply the
+`ARCHIVE_SCHEMA` is 15 (updated sequentially from 13 through 14 and 15 below). Readers recognize exactly versions 2–7 and 10–15 and apply the
 original version's format and fact ownership before reporting recovery. Two
 historical writers independently used 7: one declares both `dialogue_endpoints`
 and `dialogue_messages`, the other both `subject_branch_forks` and
@@ -1070,3 +1070,14 @@ tmux send-keys、按回车确认、任意 shell、无端到端幂等承诺的消
 `Store::record_external_evidence_if_current` 将 decoder 所读的 operation revision 与新回执接纳放在同一事务里核对。head 已变化时不写入；调用者读取当前 head 与不可变回执后重新归并。decoder 识别出的终态内容矛盾可以在同一 E1 提交中保留两个原文，并将 `outcome_conflict` 与 Unknown 固定下来；即使两个回执的 outcome 枚举都写作成功，也不能用后到的正文覆盖先前正文。原有无条件 E1 调用接口保持不变，内核只核对身份、revision 与冲突事实，不解释 provider 的文档内容。
 
 文档插件以此接纳 transport 观察并提交最终页 checkpoint 清单。收到的 HTTP 正文以 E1 `raw_ref` 直接引用，绑定原 attempt 的类型化观察与采集元数据以 `normalized_ref` 引用；完整且未删改的正文才能成为页来源的 `raw_output_ref`，部分接收或可识别凭据回显被明确标记，历史类型化回执不被补造原文。网络调用仍在事务外，T2 仍由现有 native task runtime 核对。它在可用性探测后调用 `arm_native_operation_for_dispatch`，将原有 T1 准入与每 attempt 的 native dispatch marker 放在同一事务、同一 CommitRef；当前 invocation、generation、owner 与取消状态仍在实际准入点检查。重复调用只能取得原 operation，不能取得第二次发送权；重建后的 receipt adapter 不携带准入 invocation。原始 attempt 的不可变绑定在 `checkpoint_scope_ref`，后续回执由已有 E1 历史引用 CAS；没有第二套调度或任务状态。取消、重开、等待期限与迟到矛盾的受控机制证据见[文档解析恢复记录](../evidence/document-parse-recovery-20261115.md)，原始响应的范围与未验证边界见[原始响应延续记录](../evidence/document-parse-raw-response-20261115.md)。
+
+<a id="canonical-scoped-read-witnesses-20261129"></a>
+## Canonical Store 显式标记的收窄读见证（#266，2026-11-29）
+
+[§41.2](#spec-41-2)–[§41.4](#spec-41-4) 与[内核合同](kernel.md#kernel-1)要求规范存储转移的读见证准确证明动作所依赖事实的现行性与缺席性，不要求对所有读表一律使用整表 `complete_read` 哈希。在同时满足以下五项不变量时，显式标记、版本化、封闭集合的收窄读见证（例如将 `inbox_events` 读见证收窄到本次动作精确选中的事件 ID 与/或 `authority.bound` 事实，以隔离互不相关的兄弟 `authority.admission_applied` 回执）完全符合持久性与围栏合同（完整说明见 [Decision 0011 §4](../decisions/0011-s2-spec-reconciliation-2026-11-29.md#reconcile-canonical-store-and-325)）：
+
+1. **封闭类型化选择器**：收窄选择器属于由已校验动作计划派生的封闭枚举，绝不接受外部或对端传入的任意 SQL 谓词；
+2. **捕获与物化同谓词对称**：捕获端（savepoint 前后）与接收端物化（`IMMEDIATE` 事务内）执行同一谓词，完整校验命中行与缺席事实；
+3. **物理写封闭与禁止隐式读**：保留 `preupdate_hook` 物理写约束，并拒绝任何经由触发器或视图间接读取已收窄表的路径；
+4. **显式版本升级**：新增收窄读见证必须同步升级对应的行 schema / codec / `ARCHIVE_SCHEMA` 版本，旧 reader 在发布前 fail-closed 拒绝，历史 codec 保持原整表见证语义；
+5. **围栏与幂等零削弱**：不削弱 `subject_authority_bindings`、`authority.bound`/epoch/generation 核对、`subject_branch_heads`，以及每项动作自身的确定性 `commit-authority-admission-v1` 幂等键与本地 `control_materializations` 核对。
