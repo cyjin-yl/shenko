@@ -543,7 +543,7 @@ shadcn/base「拍平」成本地文件再编译，都不允许。那样焦点、
 
 | 用户要完成的事情 | 必须具备的内容与交互 |
 | --- | --- |
-| 初始化与命名 | 区分框架品牌和实例姓名；可由用户取名，或让 Agent 自主取名；用户取名在对话里提出，由主体接受并改名，界面只读展示名字及其来历（[决定 0012](../decisions/0012-subject-card-rename-in-conversation-2026-11-29.md)）；恢复已有实例时保留其身份与姓名 |
+| 初始化与命名 | 区分框架品牌和实例姓名；可由用户取名，或让 Agent 自主取名；恢复已有实例时保留其身份与姓名 |
 | 默认主体时间线 | 用户输入、主体表达、相关进展与结果；append/steer 的 accepted/selected/committed 回执可区分，不开启独立聊天主体 |
 | 理解或调整一项工作 | 目标、阶段、证据、成果与可用 steering；可以进入 child 协作和原始现场 |
 | 处理需要注意的事项 | 未决问题、完成结果、投递状态与可继续的动作，不要求逐个查看工具日志 |
@@ -562,6 +562,8 @@ shadcn/base「拍平」成本地文件再编译，都不允许。那样焦点、
 使用 shadcn 当期组件与 token 体系，参考 2026 年 10 月新增的 AI 工作流表达，但不把某个流行外观当作唯一“2026 标准”。第三方 Trace/Reasoning 组件只展示真实可公开的摘要或事件，不自动输出完整内部思维。[shadcn changelog](https://ui.shadcn.com/docs/changelog)
 
 <!-- /migrated-contract: SPEC:21.1 -->
+
+2026-11-29 owner 决定（[Decision 0012](../decisions/0012-subject-card-rename-in-conversation-2026-11-29.md)）：上表“可由用户取名”经对话实现。所有者在对话里提出新名字，主体通过身份控件接受并改名；主体卡片只读展示名字、来历与身份版本，不提供改名表单。认领凭据不进入对话，仍用输入框。
 
 <a id="spec-21-2"></a>
 <!-- migrated-contract: SPEC:21.2 -->
