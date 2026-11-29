@@ -18,7 +18,8 @@ const IM_DORMANT_MS = 7 * 86_400_000;
 export interface ImRevealRequest {
   requestId: number;
   threadId: string;
-  messageKey: string;
+  /** The message to bring into view; absent means only open the thread. */
+  messageKey?: string;
 }
 
 function threadTimestamp(thread: Thread): number {
@@ -366,6 +367,10 @@ function ThreadView({ thread, revealRequest, onRevealComplete, composer, renderA
   const viewport = React.useRef<MessageViewport>(null);
   React.useEffect(() => {
     if (!revealRequest) return;
+    if (revealRequest.messageKey === undefined) {
+      onRevealComplete?.(revealRequest.requestId);
+      return;
+    }
     return viewport.current?.revealMessage(revealRequest.messageKey,
       () => onRevealComplete?.(revealRequest.requestId));
   }, [revealRequest, onRevealComplete]);

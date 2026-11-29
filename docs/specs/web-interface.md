@@ -380,7 +380,7 @@ producer、独立重建和新候选完整回执，原失败记录保持不变。
 `eae18430bd967c94def36809b6d3305fa156a96548b08215a18dfe8a43923c07`。
 界面实际采用的 **16 个上游 shadcn family 均经运行时 adapter**：
 button、textarea、scroll-area、message-scroller、collapsible、drawer（主体详情）、
-toggle-group（视图与会话切换）、toggle（代码软换行）、input（命名、认领、配置）、
+toggle-group（视图与会话切换）、toggle（代码软换行）、input（认领、配置）、
 separator（日期分隔）、resizable（Inspector）、tree（Tasks 与 Playground）、
 card、tabs、context-menu、dropdown（DropdownMenu；后四项用于 Playground）。
 Shenko 自有的 **2 个 Prototype**（transport-badge、message-bubble）仍由
@@ -543,7 +543,7 @@ shadcn/base「拍平」成本地文件再编译，都不允许。那样焦点、
 
 | 用户要完成的事情 | 必须具备的内容与交互 |
 | --- | --- |
-| 初始化与命名 | 区分框架品牌和实例姓名；可由用户取名，或让 Agent 自主取名；恢复已有实例时保留其身份与姓名 |
+| 初始化与命名 | 区分框架品牌和实例姓名；可由用户取名，或让 Agent 自主取名；用户取名在对话里提出，由主体接受并改名，界面只读展示名字及其来历（[决定 0012](../decisions/0012-subject-card-rename-in-conversation-2026-11-29.md)）；恢复已有实例时保留其身份与姓名 |
 | 默认主体时间线 | 用户输入、主体表达、相关进展与结果；append/steer 的 accepted/selected/committed 回执可区分，不开启独立聊天主体 |
 | 理解或调整一项工作 | 目标、阶段、证据、成果与可用 steering；可以进入 child 协作和原始现场 |
 | 处理需要注意的事项 | 未决问题、完成结果、投递状态与可继续的动作，不要求逐个查看工具日志 |

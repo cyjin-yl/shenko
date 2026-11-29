@@ -493,7 +493,6 @@ export interface UiState {
   /** The ownership facts: whether this installation is claimed. */
   owner_state?: OwnerState;
   /** The name the reader is trying to give the instance. */
-  name_draft?: string;
   /** The claim capability the reader pasted, if any. */
   claim_draft?: string;
   playground_error: boolean;
@@ -997,9 +996,8 @@ export function buildProjection(state: UiState, revision: number): UiProjection 
       ));
     }
   }
-  // The naming and the claim are the reader's own acts.
-  const nameDraftRef = addAction(actions, 'identity.name.draft', 'identity.name.draft', 'identity-v1', true);
-  const nameRef = addAction(actions, 'identity.name', 'identity.name', 'identity-v1', state.connection === 'online');
+  // The claim is the reader's own act. The name is the subject's: the reader
+  // asks for a new one in the conversation, and the subject adopts it there.
   const claimDraftRef = addAction(actions, 'owner.claim.draft', 'owner.claim.draft', 'owner-v1', true);
   const claimRef = addAction(actions, 'owner.claim', 'owner.claim', 'owner-v1', state.connection === 'online');
   const panel = node('context', 'context_panel', {
@@ -1015,10 +1013,7 @@ export function buildProjection(state: UiState, revision: number): UiProjection 
     work_error: state.work_error === true,
     work_action_refs: workActionRefs,
     owner_state: state.owner_state,
-    name_draft: state.name_draft,
     claim_draft: state.claim_draft,
-    identity_name_ref: nameRef,
-    identity_name_draft_ref: nameDraftRef,
     owner_claim_ref: claimRef,
     owner_claim_draft_ref: claimDraftRef,
   }, sectionNodes, {

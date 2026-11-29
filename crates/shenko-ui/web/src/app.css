@@ -25,6 +25,8 @@
   --danger: oklch(0.56 0.19 27);
   --shadow-float: 0 1px 2px oklch(0 0 0 / 0.05), 0 4px 16px oklch(0 0 0 / 0.06);
   --shadow-sheet: -12px 0 32px oklch(0 0 0 / 0.08);
+  --shadow-sheet-start: 12px 0 32px oklch(0 0 0 / 0.08);
+  --sheet-dim: oklch(0 0 0 / 0.28);
   --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Noto Sans CJK SC", system-ui, sans-serif;
   --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", "Noto Sans Mono CJK SC", monospace;
   --column: 720px;
@@ -69,6 +71,8 @@
   --danger: oklch(0.7 0.17 27);
   --shadow-float: 0 1px 2px oklch(0 0 0 / 0.3), 0 6px 20px oklch(0 0 0 / 0.25);
   --shadow-sheet: -12px 0 32px oklch(0 0 0 / 0.35);
+  --shadow-sheet-start: 12px 0 32px oklch(0 0 0 / 0.35);
+  --sheet-dim: oklch(0 0 0 / 0.55);
 }
 
 /* Follow the operating system's accent where the browser exposes it. */
@@ -1060,7 +1064,9 @@ code.row-sub, code.row-title { font-size: 12px; }
 
 .sheet-root { position: fixed; top: 0; left: 0; width: 0; height: 0; z-index: 50; }
 
-.sheet-mask { background: oklch(0 0 0 / 0.2); backdrop-filter: none; }
+/* Dim enough on both themes that what the sheet covers reads as behind it,
+   never as a clipped toolbar or column. */
+.sheet-mask { background: var(--sheet-dim); backdrop-filter: none; }
 .sheet {
   background: var(--surface); color: var(--ink);
   border-left: 1px solid var(--line); box-shadow: var(--shadow-sheet);
@@ -1084,6 +1090,45 @@ code.row-sub, code.row-title { font-size: 12px; }
 .work-content-viewport { max-height: 240px; }
 .work-content { margin: 0; padding: 10px 12px; font-size: 12.5px; min-width: max-content; }
 .button-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+
+/* The subject card: a contact card for the subject, opened from its name. It
+   rises from the start edge (where the name is) on desktop and from the bottom
+   on a phone. The name is read-only: renaming happens in the conversation. */
+.subject-card {
+  border-left: 0; border-right: 1px solid var(--line); box-shadow: var(--shadow-sheet-start);
+}
+.subject-card.is-bottom {
+  border-right: 0; border-top: 1px solid var(--line); box-shadow: none;
+  border-radius: 14px 14px 0 0; max-height: 88dvh; padding-bottom: env(safe-area-inset-bottom);
+}
+.card-head {
+  position: relative; display: flex; flex-direction: column; align-items: center;
+  padding: 30px 20px 18px; text-align: center; border-bottom: 1px solid var(--line);
+}
+.card-close { position: absolute; top: 10px; right: 10px; }
+.card-avatar { width: 72px; height: 72px; margin-bottom: 12px; }
+.card-avatar .monogram { font-size: 30px; font-weight: 560; }
+.card-name {
+  max-width: 100%; font-size: 22px; font-weight: 650; line-height: 1.25;
+  letter-spacing: -0.01em; overflow-wrap: anywhere;
+}
+.card-sub { margin: 4px 0 0; font-size: 12.5px; color: var(--muted); }
+.card-action {
+  margin-top: 16px; display: inline-flex; flex-direction: column; align-items: center; gap: 3px;
+  min-width: 84px; padding: 9px 16px 8px; border: 0; border-radius: 12px;
+  background: var(--sunken); color: var(--im-blue);
+  font: inherit; font-size: 12px; font-weight: 560; cursor: pointer;
+}
+.card-action:hover { background: var(--hover); }
+.card-action:active { background: var(--press); }
+.card-action:focus-visible { outline: 2px solid var(--accent-color); outline-offset: 2px; }
+.card-hint { margin: 10px 0 0; font-size: 12px; color: var(--faint); }
+.card-section { padding: 14px 0 4px; }
+.card-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; font-size: 13px; }
+.card-row-label { color: var(--muted); }
+.card-row-value { color: var(--ink); font-weight: 520; }
+.card-claim { margin-top: 10px; }
+.card-footnote { margin: 8px 0 0; font-size: 12px; line-height: 1.45; color: var(--muted); }
 
 .disclosure { border-bottom: 1px solid var(--line); gap: 0; }
 .disclosure-trigger {

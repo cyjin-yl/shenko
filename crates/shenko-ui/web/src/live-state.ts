@@ -60,7 +60,6 @@ export function initialState(): UiState {
   /** The ownership facts. */
   owner_state: undefined as OwnerState | undefined,
   /** The name the reader is trying to give the instance. */
-  name_draft: '',
   /** The claim capability the reader pasted, if any. */
   claim_draft: '',
     display,
