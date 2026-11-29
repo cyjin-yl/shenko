@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, anyhow, ensure};
 use shenko_types::ids::EntityId;
+use shenko_types::object::Digest;
 
 use crate::cognition_archive::{CognitionGap, CognitionManifest, CognitionRow};
 use crate::store::Store;
@@ -19,6 +20,26 @@ impl Store {
     /// and CAS closure checks as a normal cognition import. It deliberately
     /// excludes installation credentials, writer leases and filesystem state.
     pub(crate) fn validate_control_manifest(&self, manifest: &CognitionManifest) -> Result<()> {
+        self.validate_control_manifest_inner(manifest, None)
+    }
+
+    /// Same control-manifest validation when the caller just verified
+    /// `manifest.objects` in this same call (`manifest.schema >= 13`) and
+    /// provides the verified `(bytes, expansion)` map so required row roots
+    /// are checked against it without a second full-CAS hash pass.
+    pub(crate) fn validate_control_manifest_with_verified(
+        &self,
+        manifest: &CognitionManifest,
+        verified_map: &HashMap<Digest, (u64, u8)>,
+    ) -> Result<()> {
+        self.validate_control_manifest_inner(manifest, Some(verified_map))
+    }
+
+    fn validate_control_manifest_inner(
+        &self,
+        manifest: &CognitionManifest,
+        verified_map: Option<&HashMap<Digest, (u64, u8)>>,
+    ) -> Result<()> {
         ensure!(manifest.fingerprint == fingerprint_of_manifest(manifest), "control snapshot fingerprint differs");
         ensure!(manifest.files.is_empty() && manifest.file_origins.is_empty() && manifest.git_history.is_none(),
             "control predecessor is not a filesystem handover");
@@ -31,8 +52,30 @@ impl Store {
         gaps.extend(memory_intent_binding_gaps(&manifest.rows));
         gaps.extend(crate::media::media_recovery_gaps(&manifest.rows));
         gaps.extend(archive_membership_gaps(&manifest.rows));
-        gaps.extend(self.verify_manifest_closure(manifest));
+        match verified_map {
+            Some(verified) if manifest.schema >= 13 => {
+                gaps.extend(self.verify_declared_roots_against_verified(manifest, verified));
+            }
+            _ => gaps.extend(self.verify_manifest_closure(manifest)),
+        }
         ensure!(!gaps.iter().any(|gap| gap.blocking), "control predecessor has an incomplete required fact closure: {gaps:?}");
+        Ok(())
+    }
+
+    /// Finish validating a manifest freshly produced by `export_cognition_for_control`
+    /// in the same call: `export_cognition_for_control` has already computed the
+    /// fingerprint, verified the entire CAS closure on disk, and populated
+    /// `manifest.gaps` with memory-intent, media-recovery, archive-membership,
+    /// root-fact, and obligation-row checks. Run the remaining structural and
+    /// control-boundary gates without duplicating the full CAS/fact passes.
+    pub(crate) fn validate_fresh_control_manifest(&self, manifest: &CognitionManifest) -> Result<()> {
+        ensure!(manifest.files.is_empty() && manifest.file_origins.is_empty() && manifest.git_history.is_none(),
+            "control predecessor is not a filesystem handover");
+        check_archive_membership(manifest)?;
+        ensure!(!LOCAL_CONTROL_CLASSES.iter().any(|class| manifest.fact_classes.iter().any(|declared| declared == *class)
+            || manifest.rows.iter().any(|row| row.table == **class)), "control predecessor carries installation-local control");
+        validate_cognition_row_layouts_and_branches(manifest)?;
+        ensure!(!manifest.gaps.iter().any(|gap| gap.blocking), "control predecessor has an incomplete required fact closure: {:?}", manifest.gaps);
         Ok(())
     }
 
@@ -200,6 +243,12 @@ pub(super) fn migrate_legacy_rows(manifest: &mut CognitionManifest) -> Vec<Cogni
 /// labels. Bind those two views, and the primary-key identity, before any
 /// publication. Both supported archive schemas use these same TableSpecs.
 pub(super) fn validate_cognition_rows(manifest: &CognitionManifest) -> Result<()> {
+    validate_cognition_row_layouts_and_branches(manifest)?;
+    super::root_facts::validate_root_facts(&manifest.rows)?;
+    Ok(())
+}
+
+fn validate_cognition_row_layouts_and_branches(manifest: &CognitionManifest) -> Result<()> {
     let mut identities = HashSet::with_capacity(manifest.rows.len());
     for row in &manifest.rows {
         let spec = spec_for(&row.table)
@@ -224,7 +273,6 @@ pub(super) fn validate_cognition_rows(manifest: &CognitionManifest) -> Result<()
             "duplicate cognition fact identity in {}", row.table);
     }
     crate::subject_branches::validate_branch_rows(&manifest.rows)?;
-    super::root_facts::validate_root_facts(&manifest.rows)?;
     Ok(())
 }
 

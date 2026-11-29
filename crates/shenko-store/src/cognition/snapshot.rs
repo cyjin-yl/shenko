@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use rusqlite::{OptionalExtension, TransactionBehavior};
 
 use shenko_types::ids::{EntityId, LedgerSeq};
-use shenko_types::object::Digest;
+use shenko_types::object::{Digest, ObjectRef};
 
 use crate::cognition_archive::{
     CognitionDerivative, CognitionFileDescriptor, CognitionFileOrigin, CognitionGap,
@@ -34,6 +34,8 @@ struct Collected {
     rows: Vec<CognitionRow>,
     derivatives: Vec<CognitionDerivative>,
     objects: Vec<CognitionObjectDescriptor>,
+    declared_roots: Vec<ObjectRef>,
+    external: Vec<Digest>,
     files: Vec<(CognitionFileDescriptor, PathBuf)>,
     file_origins: Vec<CognitionFileOrigin>,
     git_history: Option<CognitionGitDescriptor>,
@@ -130,9 +132,28 @@ impl Store {
         self.export_cognition_owned(options, publication, permit)
     }
 
+    pub(crate) fn export_cognition_for_control(
+        &self,
+        options: &CognitionSnapshotOptions,
+    ) -> Result<(CognitionExport, Vec<ObjectRef>, Vec<Digest>)> {
+        let publication = Arc::new(crate::timing::measure("snapshot.cas_publication_wait", || {
+            self.ledger.acquire_cas_publication()
+        })?);
+        self.export_cognition_owned_with_roots(options, publication, None)
+    }
+
     fn export_cognition_owned(&self, options: &CognitionSnapshotOptions,
         publication: Arc<crate::roots::CasWriteLease>,
         permit: Option<&shenko_types::installation::InstallationPermit>) -> Result<CognitionExport> {
+        Ok(self.export_cognition_owned_with_roots(options, publication, permit)?.0)
+    }
+
+    fn export_cognition_owned_with_roots(
+        &self,
+        options: &CognitionSnapshotOptions,
+        publication: Arc<crate::roots::CasWriteLease>,
+        permit: Option<&shenko_types::installation::InstallationPermit>,
+    ) -> Result<(CognitionExport, Vec<ObjectRef>, Vec<Digest>)> {
         let collected = self.collect_snapshot(options, true, permit)?;
         let fingerprint = fingerprint_of(&collected);
         let source_snapshot_seq = collected
@@ -163,13 +184,17 @@ impl Store {
             gaps: collected.gaps,
         };
         crate::cognition_archive::validate_manifest_schema(&manifest)?;
-        Ok(CognitionExport {
-            manifest,
-            cas: Arc::clone(&self.cas),
-            files: collected.files,
-            git_bundle: collected.git_bundle,
-            _publication: publication,
-        })
+        Ok((
+            CognitionExport {
+                manifest,
+                cas: Arc::clone(&self.cas),
+                files: collected.files,
+                git_bundle: collected.git_bundle,
+                _publication: publication,
+            },
+            collected.declared_roots,
+            collected.external,
+        ))
     }
 
     /// Write the recovery snapshot as a streamable archive.
@@ -215,17 +240,20 @@ impl Store {
     ) -> Result<Collected> {
         let (rows, derivatives, agent_id, high_water, snapshot_seq) =
             crate::timing::measure("snapshot.rows", || self.snapshot_rows(allocate_order, options.local_boundary_preserved, permit))?;
-        let (roots, external) = self.cognition_object_roots(&rows);
+        let (roots, declared_roots, external, missing_external) =
+            self.cognition_object_roots_detailed(&rows);
         let (objects, missing) = crate::timing::measure("snapshot.closure", || self.collect_closure(&roots))?;
 
         let mut files: Vec<(CognitionFileDescriptor, PathBuf)> = Vec::new();
-        let retired_roots = {
+        let retired_roots = if options.memory_root.is_some() || !options.workspace_roots.is_empty() {
             let conn = self.ledger.conn.lock();
-            let mut stmt = conn.prepare("SELECT path FROM cognition_retirements")?;
+            let mut stmt = conn.prepare_cached("SELECT path FROM cognition_retirements")?;
             let rows = stmt
                 .query_map([], |row| row.get::<_, String>(0))?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             rows.into_iter().map(PathBuf::from).collect::<BTreeSet<_>>()
+        } else {
+            BTreeSet::new()
         };
         let mut file_origins = Vec::new();
         let _validation = crate::timing::Phase::new("snapshot.validate_facts");
@@ -291,19 +319,19 @@ impl Store {
                 blocking: true,
             });
         }
-        for digest in &external {
-            if !self.cas.object_exists(digest) {
-                gaps.push(CognitionGap {
-                    kind: "external_artifact".into(),
-                    detail: digest.to_string(),
-                    blocking: false,
-                });
-            }
+        for digest in missing_external {
+            gaps.push(CognitionGap {
+                kind: "external_artifact".into(),
+                detail: digest.to_string(),
+                blocking: false,
+            });
         }
         Ok(Collected {
             rows,
             derivatives,
             objects,
+            declared_roots,
+            external,
             files,
             file_origins,
             git_history,
@@ -440,45 +468,45 @@ fn fingerprint_parts<'a>(
     file_origins: &[CognitionFileOrigin],
     git_history: Option<&CognitionGitDescriptor>,
 ) -> Digest {
-    let mut buffer: Vec<u8> = Vec::new();
-    buffer.extend_from_slice(b"shenko-cognition-fingerprint/2\n");
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"shenko-cognition-fingerprint/2\n");
     let mut ordered_rows: Vec<&CognitionRow> = rows.iter().collect();
     ordered_rows.sort_by(|a, b| a.table.cmp(&b.table).then(a.key.cmp(&b.key)));
     for row in ordered_rows {
-        buffer.extend_from_slice(b"row\t");
-        buffer.extend_from_slice(row.table.as_bytes());
-        buffer.push(b'\t');
-        buffer.extend_from_slice(row.key.as_bytes());
+        hasher.update(b"row\t");
+        hasher.update(row.table.as_bytes());
+        hasher.update(b"\t");
+        hasher.update(row.key.as_bytes());
         for (name, value) in &row.values {
-            buffer.push(b'\t');
-            buffer.extend_from_slice(name.as_bytes());
-            buffer.push(b'=');
+            hasher.update(b"\t");
+            hasher.update(name.as_bytes());
+            hasher.update(b"=");
             if let Some(value) = value {
-                buffer.extend_from_slice(value.as_bytes());
+                hasher.update(value.as_bytes());
             }
         }
-        buffer.push(b'\n');
+        hasher.update(b"\n");
     }
     // The imported application rows have new storage autoids. Preserve their
     // relative append order using their original durable identities.
     for row in rows.iter().filter(|row| row.table == "cognitive_root_applications") {
-        buffer.extend_from_slice(b"root-application-order\t");
-        buffer.extend_from_slice(row.key.as_bytes());
-        buffer.push(b'\n');
+        hasher.update(b"root-application-order\t");
+        hasher.update(row.key.as_bytes());
+        hasher.update(b"\n");
     }
     let mut objects: Vec<&CognitionObjectDescriptor> = objects.iter().collect();
     objects.sort_by(|a, b| a.digest.0.cmp(&b.digest.0));
     for descriptor in objects {
-        buffer.extend_from_slice(b"object\t");
-        buffer.extend_from_slice(descriptor.digest.0.as_bytes());
-        buffer.push(b'\n');
+        hasher.update(b"object\t");
+        hasher.update(descriptor.digest.0.as_bytes());
+        hasher.update(b"\n");
     }
     let mut file_origins = file_origins.to_vec();
     file_origins.sort_unstable();
     for origin in file_origins {
-        buffer.extend_from_slice(b"file-origin\t");
-        buffer.extend_from_slice(file_origin_name(origin).as_bytes());
-        buffer.push(b'\n');
+        hasher.update(b"file-origin\t");
+        hasher.update(file_origin_name(origin).as_bytes());
+        hasher.update(b"\n");
     }
     let mut files: Vec<&CognitionFileDescriptor> = files.into_iter().collect();
     files.sort_by(|a, b| {
@@ -488,27 +516,27 @@ fn fingerprint_parts<'a>(
             .then(a.digest.0.cmp(&b.digest.0))
     });
     for descriptor in files {
-        buffer.extend_from_slice(b"file\t");
-        buffer.extend_from_slice(file_origin_name(descriptor.origin).as_bytes());
-        buffer.push(b'\t');
-        buffer.extend_from_slice(descriptor.path.as_bytes());
-        buffer.push(b'\t');
-        buffer.extend_from_slice(descriptor.digest.0.as_bytes());
-        buffer.push(b'\n');
+        hasher.update(b"file\t");
+        hasher.update(file_origin_name(descriptor.origin).as_bytes());
+        hasher.update(b"\t");
+        hasher.update(descriptor.path.as_bytes());
+        hasher.update(b"\t");
+        hasher.update(descriptor.digest.0.as_bytes());
+        hasher.update(b"\n");
     }
     if let Some(descriptor) = git_history {
-        buffer.extend_from_slice(b"git-head\t");
-        buffer.extend_from_slice(descriptor.head.as_bytes());
-        buffer.push(b'\n');
+        hasher.update(b"git-head\t");
+        hasher.update(descriptor.head.as_bytes());
+        hasher.update(b"\n");
         let mut refs: Vec<&(String, String)> = descriptor.refs.iter().collect();
         refs.sort();
         for (name, sha) in refs {
-            buffer.extend_from_slice(b"git\t");
-            buffer.extend_from_slice(name.as_bytes());
-            buffer.push(b'\t');
-            buffer.extend_from_slice(sha.as_bytes());
-            buffer.push(b'\n');
+            hasher.update(b"git\t");
+            hasher.update(name.as_bytes());
+            hasher.update(b"\t");
+            hasher.update(sha.as_bytes());
+            hasher.update(b"\n");
         }
     }
-    Digest::blake3(&buffer)
+    Digest(format!("blake3:{}", hasher.finalize().to_hex()))
 }

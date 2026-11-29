@@ -76,7 +76,10 @@ mod rows;
 mod snapshot;
 mod tasks;
 
-pub(crate) use closure::{collect_object_references, collect_references, declared_text_object_roots, is_json_reference};
+pub(crate) use closure::{
+    collect_object_references, collect_references_from_json_slice, declared_text_object_roots,
+    is_json_reference, raw_codec,
+};
 pub(crate) use rows::archive_rows;
 
 /// Local bookkeeping of the replication exchange, plus the declared recovery

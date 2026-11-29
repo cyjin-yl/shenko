@@ -35,7 +35,8 @@ use crate::{
     },
     control_transition::{
         Cell, MAX_IMAGE_BYTES, NATIVE_OPERATION_READ_SCHEMA, NATIVE_SUBJECT_READ_SCHEMA,
-        NativeReadSelector, PreparedTransition, RowTransition, RowTransitionInput, TableTransition,
+        NativeReadSelector, PreparedTransition, RowTransition, RowTransitionInput,
+        SCOPED_READ_RANGE_SCHEMA, TableTransition,
     },
     native_facts::CanonicalFact,
     store::storage_error,
@@ -594,7 +595,7 @@ impl Store {
         birth: &S1Birth,
     ) -> Result<SubjectStep, ShenkoError> {
         admission_type(&birth.admission.payload_ref)?;
-        self.admission_objects(&birth.admission.payload_ref)
+        self.verify_admission_objects(&birth.admission.payload_ref)
             .map_err(invalid)?;
         let envelope: serde_json::Value =
             serde_json::from_slice(&self.cas.read_object(&birth.admission.payload_ref.digest)?)
@@ -621,7 +622,7 @@ impl Store {
             || envelope["action"]["transition_ref"] != serde_json::to_value(&birth.transition_ref)?
             || envelope["action"]["expected_head"] != serde_json::to_value(&head)?
             || envelope["source_ledger_id"] != serde_json::to_value(rows.source_ledger_id)?
-            || !matches!(rows.schema_version, 1 | 2)
+            || !matches!(rows.schema_version, 1 | 2 | SCOPED_READ_RANGE_SCHEMA)
             || rows.action_id != admission.action_id
             || admission.action_id
                 != EntityId::derived(

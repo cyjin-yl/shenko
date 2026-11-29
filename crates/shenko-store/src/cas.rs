@@ -1,16 +1,45 @@
 //! Content-addressed object store.
 //! Objects are immutable; locators may change.
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use anyhow::Result;
+use parking_lot::RwLock;
 use shenko_types::object::{Digest, ObjectRef, SchemaRef, SealedObjectRef};
 use shenko_types::error::ShenkoError;
 
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SyncedLink {
+    dev: u64,
+    ino: u64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+#[cfg(unix)]
+impl SyncedLink {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
 pub struct ContentStore {
     base: PathBuf,
+    /// Directory links whose ancestor directories THIS `ContentStore` already
+    /// durably synced (`sync_directory`). Keyed by exact `(dev, ino, ctime)`
+    /// so any unlink, replacement, or in-place mutation invalidates the entry;
+    /// full disk-byte verification (`verify_file`) ALWAYS runs unconditionally.
+    #[cfg(unix)]
+    synced_links: RwLock<HashMap<Digest, SyncedLink>>,
 }
 
 /// Provisional child references for one internal graph construction. There is
@@ -21,6 +50,8 @@ pub(super) struct PendingObjectGraph<'a> {
     // Every object has two digest shards. The set is bounded by that fixed
     // directory namespace, not by the number of historical objects.
     directories: BTreeSet<(Reverse<usize>, PathBuf)>,
+    #[cfg(unix)]
+    pending_synced: Vec<(Digest, SyncedLink)>,
 }
 
 impl PendingObjectGraph<'_> {
@@ -32,12 +63,18 @@ impl PendingObjectGraph<'_> {
         let digest = Digest::blake3(data);
         let path = cas.object_path(&digest)?;
         let directories = &mut self.directories;
-        cas.write_object_bytes(data, &digest, &path, |path| {
+        #[cfg(unix)]
+        let pending_synced = &mut self.pending_synced;
+        cas.write_object_bytes(data, &digest, &path, |path, _synced_link| {
             let parent = path.parent().ok_or_else(||
                 io::Error::new(io::ErrorKind::InvalidInput, "CAS object has no parent"))?;
             for directory in parent.ancestors() {
                 directories.insert((Reverse(directory.components().count()), directory.to_path_buf()));
                 if directory == cas.base { break; }
+            }
+            #[cfg(unix)]
+            if let Some(link) = _synced_link {
+                pending_synced.push((digest.clone(), link));
             }
             Ok(())
         })?;
@@ -51,6 +88,13 @@ impl PendingObjectGraph<'_> {
         for (_, directory) in self.directories {
             sync_directory(&directory)?;
         }
+        #[cfg(unix)]
+        if !self.pending_synced.is_empty() {
+            let mut synced = self.cas.synced_links.write();
+            for (digest, link) in self.pending_synced {
+                synced.insert(digest, link);
+            }
+        }
         Ok(())
     }
 }
@@ -62,7 +106,11 @@ impl ContentStore {
         if !base.is_dir() {
             return Err(ShenkoError::not_found("CAS directory does not exist"));
         }
-        Ok(Self { base })
+        Ok(Self {
+            base,
+            #[cfg(unix)]
+            synced_links: RwLock::new(HashMap::new()),
+        })
     }
 
     pub fn new(base: PathBuf) -> Result<Self, ShenkoError> {
@@ -74,7 +122,11 @@ impl ContentStore {
             sync_directory(directory)
                 .map_err(|error| ShenkoError::storage(format!("CAS directory sync: {error}")))?;
         }
-        Ok(Self { base })
+        Ok(Self {
+            base,
+            #[cfg(unix)]
+            synced_links: RwLock::new(HashMap::new()),
+        })
     }
 
     fn object_path(&self, digest: &Digest) -> Result<PathBuf, ShenkoError> {
@@ -87,6 +139,16 @@ impl ContentStore {
         Ok(self.base.join(&hex[..2]).join(&hex[2..4]).join(hex))
     }
 
+    #[cfg(unix)]
+    fn is_link_synced(&self, digest: &Digest, link: SyncedLink) -> bool {
+        self.synced_links.read().get(digest).copied() == Some(link)
+    }
+
+    #[cfg(unix)]
+    fn record_synced_link(&self, digest: &Digest, link: SyncedLink) {
+        self.synced_links.write().insert(digest.clone(), link);
+    }
+
     pub fn seal_object(
         &self,
         data: &[u8],
@@ -97,7 +159,14 @@ impl ContentStore {
     ) -> Result<SealedObjectRef, ShenkoError> {
         let digest = Digest::blake3(data);
         let path = self.object_path(&digest)?;
-        self.write_object_bytes(data, &digest, &path, |path| self.sync_object_directories(path))?;
+        self.write_object_bytes(data, &digest, &path, |path, _link| {
+            self.sync_object_directories(path)?;
+            #[cfg(unix)]
+            if let Some(link) = _link {
+                self.record_synced_link(&digest, link);
+            }
+            Ok(())
+        })?;
 
         Ok(SealedObjectRef {
             object: Self::object_reference(&path, digest, data.len() as u64,
@@ -118,7 +187,12 @@ impl ContentStore {
         &self, media_type: &str, namespace: &str, codec_name: &str, codec_major: u32,
         build: impl FnOnce(&mut PendingObjectGraph<'_>) -> Result<Vec<u8>>,
     ) -> Result<SealedObjectRef> {
-        let mut graph = PendingObjectGraph { cas: self, directories: BTreeSet::new() };
+        let mut graph = PendingObjectGraph {
+            cas: self,
+            directories: BTreeSet::new(),
+            #[cfg(unix)]
+            pending_synced: Vec::new(),
+        };
         let root = build(&mut graph)?;
         graph.finish().map_err(|error| ShenkoError::storage(format!("CAS graph directory sync: {error}")))?;
         Ok(self.seal_object(&root, media_type, namespace, codec_name, codec_major)?)
@@ -126,11 +200,30 @@ impl ContentStore {
 
     fn write_object_bytes(
         &self, data: &[u8], digest: &Digest, path: &Path,
-        directories: impl FnOnce(&Path) -> io::Result<()>,
+        #[cfg(unix)] directories: impl FnOnce(&Path, Option<SyncedLink>) -> io::Result<()>,
+        #[cfg(not(unix))] directories: impl FnOnce(&Path, Option<()>) -> io::Result<()>,
     ) -> Result<(), ShenkoError> {
         let result = match fs::File::open(path) {
-            Ok(mut existing) => verify_file(&mut existing, digest, data.len() as u64)
-                .and_then(|()| directories(path)),
+            Ok(mut existing) => {
+                // Always verify full on-disk bytes even for deduplicated hits;
+                // only skip redundant ancestor directory fsyncs when this
+                // ContentStore already synced the exact same (dev, ino, ctime).
+                verify_file(&mut existing, digest, data.len() as u64).and_then(|meta| {
+                    #[cfg(unix)]
+                    {
+                        let link = SyncedLink::from_metadata(&meta);
+                        if self.is_link_synced(digest, link) {
+                            return Ok(());
+                        }
+                        directories(path, Some(link))
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = meta;
+                        directories(path, None)
+                    }
+                })
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let temporary = self.base.join(format!(".object-{}", shenko_types::ids::EntityId::new()));
                 let mut output = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)
@@ -139,11 +232,20 @@ impl ContentStore {
                     output.write_all(data)?;
                     output.sync_all()?;
                     self.link_temporary(&temporary, path, digest, data.len() as u64)?;
-                    directories(path)
+                    directories(path, None)
                 })();
                 drop(output);
                 // Cleanup owns only a staging file successfully created here.
                 let _ = fs::remove_file(&temporary);
+                #[cfg(unix)]
+                if result.is_ok()
+                    && let Ok(meta) = fs::metadata(path)
+                {
+                    // Record link metadata AFTER removing the staging link so
+                    // the st_nlink decrement's ctime update is captured on the
+                    // first deduplicated hit.
+                    self.record_synced_link(digest, SyncedLink::from_metadata(&meta));
+                }
                 result
             }
             Err(error) => Err(error),
@@ -321,7 +423,12 @@ impl ContentStore {
 
     fn publish_temporary(&self, temporary: &Path, destination: &Path, digest: &Digest, bytes: u64) -> io::Result<()> {
         self.link_temporary(temporary, destination, digest, bytes)?;
-        self.sync_object_directories(destination)
+        self.sync_object_directories(destination)?;
+        #[cfg(unix)]
+        if let Ok(meta) = fs::metadata(destination) {
+            self.record_synced_link(digest, SyncedLink::from_metadata(&meta));
+        }
+        Ok(())
     }
 
     fn link_temporary(&self, temporary: &Path, destination: &Path, digest: &Digest, bytes: u64) -> io::Result<()> {
@@ -430,6 +537,8 @@ impl ContentStore {
     /// object unreachable may call this; the store itself has no root graph.
     pub fn remove_object(&self, digest: &Digest) -> Result<bool, ShenkoError> {
         let path = self.object_path(digest)?;
+        #[cfg(unix)]
+        self.synced_links.write().remove(digest);
         match fs::remove_file(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -462,16 +571,16 @@ pub(crate) fn sync_directory(_directory: &Path) -> io::Result<()> {
         "durable directory synchronization is not supported on this platform"))
 }
 
-fn verify_file(file: &mut fs::File, digest: &Digest, expected_bytes: u64) -> io::Result<()> {
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() != expected_bytes {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "CAS object size/type mismatch"));
-    }
-    let mut buffer = [0u8; 64 * 1024];
+fn verify_file_with_buffer(
+    file: &mut fs::File,
+    digest: &Digest,
+    expected_bytes: u64,
+    buffer: &mut [u8],
+) -> io::Result<()> {
     let mut hash = blake3::Hasher::new();
     let mut bytes = 0u64;
     loop {
-        let count = match file.read(&mut buffer) {
+        let count = match file.read(buffer) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             other => other?,
         };
@@ -483,6 +592,21 @@ fn verify_file(file: &mut fs::File, digest: &Digest, expected_bytes: u64) -> io:
         return Err(io::Error::new(io::ErrorKind::InvalidData, "CAS object digest/size mismatch"));
     }
     Ok(())
+}
+
+fn verify_file(file: &mut fs::File, digest: &Digest, expected_bytes: u64) -> io::Result<fs::Metadata> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() != expected_bytes {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "CAS object size/type mismatch"));
+    }
+    if expected_bytes <= 4096 {
+        let mut small = [0u8; 4096];
+        verify_file_with_buffer(file, digest, expected_bytes, &mut small)?;
+    } else {
+        let mut large = [0u8; 64 * 1024];
+        verify_file_with_buffer(file, digest, expected_bytes, &mut large)?;
+    }
+    Ok(metadata)
 }
 
 #[cfg(test)]

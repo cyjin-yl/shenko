@@ -53,6 +53,10 @@ pub(crate) const NATIVE_SUBJECT_READ_SCHEMA: u32 = 3;
 pub(crate) const NATIVE_OPERATION_READ_SCHEMA: u32 = 4;
 pub(crate) const NATIVE_ANCESTRY_READ_SCHEMA: u32 = 5;
 pub(crate) const NATIVE_DIRECT_COMPLETION_READ_SCHEMA: u32 = 6;
+/// S1 transitions carrying one or more explicitly declared, typed `ReadScope`
+/// predicates on `RangeImage`. Older readers that only recognize S1 v1/v2
+/// fail-closed before materialization, while v2 retains whole-table semantics.
+pub(crate) const SCOPED_READ_RANGE_SCHEMA: u32 = 7;
 // Account all retained before/after rows and duplicated change cells together,
 // before the eventual sealed JSON size is known. Untouched tables are not
 // scanned. S1 complete-read ranges stream borrowed values into fixed digests.
@@ -146,11 +150,39 @@ pub(crate) struct TableTransition {
     pub changes: Vec<Change>,
 }
 
+/// A typed, closed predicate for one transition's frozen read range.
+///
+/// The sealed transition carries the scope and application re-uses it verbatim,
+/// so the captured range and its check can never disagree about which rows the
+/// evaluated body depended on. Every variant names a predicate the transition
+/// body itself reads; no open SQL text travels inside a sealed object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum ReadScope {
+    /// The subject root actor's original `authority.bound` bindings for one
+    /// agent. Store-internal `authority.admission_applied` receipts are outside
+    /// this scope: S1 authority checks freeze only the bound events, and every
+    /// sibling canonical apply writes exactly one admission receipt.
+    InboxAuthorityBound { agent_id: EntityId },
+}
+
+impl ReadScope {
+    pub(crate) fn table(&self) -> &'static str {
+        match self {
+            Self::InboxAuthorityBound { .. } => "inbox_events",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RangeImage {
     pub before: Digest,
     pub after: Digest,
+    /// Absent for the original whole-table range. Present only when the
+    /// transition body read this typed sub-range instead of every row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<ReadScope>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,10 +225,26 @@ impl RowTransition {
         {
             return Err(invalid("older row schema cannot carry native read selectors"));
         }
+        for table in &self.tables {
+            if let Some(scope) = table.read_range.as_ref().and_then(|range| range.scope.as_ref()) {
+                if !table.complete_read || scope.table() != table.before.table.name {
+                    return Err(invalid("read scope differs from its complete read table"));
+                }
+                let ReadScope::InboxAuthorityBound { agent_id } = scope;
+                if *agent_id != self.original_head.agent_id {
+                    return Err(invalid("read scope subject differs from original branch head"));
+                }
+            }
+        }
         match self.schema_version {
             1 if self.tables.iter().all(|table| table.read_range.is_none()) => Ok(()),
             2 if self.tables.iter().all(|table| table.complete_read == table.read_range.is_some()
+                && table.read_range.as_ref().is_none_or(|range| range.scope.is_none())
                 && table.before.rows.keys().all(|key| table.changes.iter().any(|change| &change.key == key))) => Ok(()),
+            SCOPED_READ_RANGE_SCHEMA if self.tables.iter().any(|table|
+                table.read_range.as_ref().is_some_and(|range| range.scope.is_some()))
+                && self.tables.iter().all(|table| table.complete_read == table.read_range.is_some()
+                    && table.before.rows.keys().all(|key| table.changes.iter().any(|change| &change.key == key))) => Ok(()),
             NATIVE_SUBJECT_READ_SCHEMA | NATIVE_OPERATION_READ_SCHEMA | NATIVE_DIRECT_COMPLETION_READ_SCHEMA
                 if self.tables.iter().all(|table| table.read_range.is_none()
                     && table.read_selector.as_ref().is_none_or(|selector|
@@ -264,7 +312,12 @@ impl RowTransition {
                 } else { "direct native subject predecessor differs" }));
             }
         }
-        let actual_layouts = layouts(tx)?;
+        let required_tables: BTreeSet<&str> = self
+            .tables
+            .iter()
+            .map(|table| table.before.table.name.as_str())
+            .collect();
+        let actual_layouts = layouts_for_tables(tx, &required_tables)?;
         let mut seen = BTreeSet::new();
         let mut direct_head = None;
         for table in &self.tables {
@@ -286,10 +339,11 @@ impl RowTransition {
             }
         }
         // Preserve an actual read/hash error, rather than treating it as a
-        // matching predecessor or silently weakening the range condition.
+        // matching predecessor or silently weakening the range condition. A
+        // scoped witness re-uses its sealed predicate when it is applied.
         for table in &self.tables {
             if let Some(range) = &table.read_range
-                && range_digest(tx, &table.before.table)? != range.before
+                && read_range_digest(tx, &table.before.table, range.scope.as_ref())? != range.before
             {
                 return Err(conflict(format!("read range differs for {}", table.before.table.name)));
             }
@@ -319,7 +373,7 @@ impl RowTransition {
                 }
             }
             if current_image(tx, table, self.schema_version)? != expected
-                || match &table.read_range { Some(range) => range_digest(tx, &expected.table)? != range.after, None => false } {
+                || match &table.read_range { Some(range) => read_range_digest(tx, &expected.table, range.scope.as_ref())? != range.after, None => false } {
                 return Err(invalid(format!("applied writes differ from frozen result for {}", expected.table.name)));
             }
         }
@@ -539,23 +593,66 @@ fn verified_projection_triggers(conn: &Connection) -> Result<BTreeMap<String, St
 }
 
 fn layouts(conn: &Connection) -> Result<BTreeMap<String, Table>, ShenkoError> {
+    layouts_filtered(conn, None)
+}
+
+fn layouts_for_tables(
+    conn: &Connection,
+    only: &BTreeSet<&str>,
+) -> Result<BTreeMap<String, Table>, ShenkoError> {
+    layouts_filtered(conn, Some(only))
+}
+
+fn layouts_filtered(
+    conn: &Connection,
+    only: Option<&BTreeSet<&str>>,
+) -> Result<BTreeMap<String, Table>, ShenkoError> {
     // table_list distinguishes virtual/shadow FTS projections from base facts.
     // Triggers rebuild those and the local execution invalidation index from
     // the exact admitted base writes; freezing the index would apply it twice.
-    let mut stmt = conn.prepare("SELECT name FROM pragma_table_list WHERE schema='main' AND type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+    let mut stmt = conn.prepare_cached("SELECT name FROM pragma_table_list WHERE schema='main' AND type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
         .map_err(storage_error)?;
     let names = stmt
         .query_map([], |row| row.get::<_, String>(0))
         .map_err(storage_error)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(storage_error)?;
+    drop(stmt);
+    // Load all main.sqlite_master entries in one scan instead of issuing one
+    // SELECT per table. Ordering by (tbl_name, type, name) preserves the exact
+    // per-table ORDER BY type, name sequence used in schema_digest.
+    let mut master_stmt = conn.prepare_cached(
+        "SELECT tbl_name, type, name, sql FROM main.sqlite_master WHERE sql IS NOT NULL ORDER BY tbl_name, type, name",
+    ).map_err(storage_error)?;
+    let mut master_by_table: std::collections::HashMap<String, Vec<(String, String, String)>> =
+        std::collections::HashMap::new();
+    let mut master_rows = master_stmt.query([]).map_err(storage_error)?;
+    while let Some(row) = master_rows.next().map_err(storage_error)? {
+        let tbl_name: String = row.get(0).map_err(storage_error)?;
+        master_by_table.entry(tbl_name).or_default().push((
+            row.get(1).map_err(storage_error)?,
+            row.get(2).map_err(storage_error)?,
+            row.get(3).map_err(storage_error)?,
+        ));
+    }
+    drop(master_rows);
+    drop(master_stmt);
+    let mut projection_schema: Vec<(String, String, String)> = Vec::new();
+    for proj in ["context_execution_clock", "context_execution_revisions"] {
+        if let Some(entries) = master_by_table.get(proj) {
+            projection_schema.extend(entries.iter().cloned());
+        }
+    }
     let mut tables = BTreeMap::new();
     for name in names {
         if local_table(&name) || execution_projection(&name) {
             continue;
         }
+        if only.is_some_and(|wanted| !wanted.contains(name.as_str())) {
+            continue;
+        }
         let mut columns = conn
-            .prepare(&format!("PRAGMA table_info({})", quoted(&name)))
+            .prepare_cached(&format!("PRAGMA table_info({})", quoted(&name)))
             .map_err(storage_error)?;
         let columns = columns
             .query_map([], |row| {
@@ -571,31 +668,14 @@ fn layouts(conn: &Connection) -> Result<BTreeMap<String, Table>, ShenkoError> {
             .map(|(index, (_, ordinal))| (*ordinal, index))
             .collect::<Vec<_>>();
         key.sort_unstable();
-        let mut schema = conn.prepare("SELECT type,name,sql FROM sqlite_master WHERE tbl_name=?1 AND sql IS NOT NULL ORDER BY type,name")
-            .map_err(storage_error)?;
-        let mut schema = schema
-            .query_map([&name], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(storage_error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(storage_error)?;
+        let mut schema = master_by_table.remove(&name).unwrap_or_default();
         if schema.iter().any(|(kind, name, _)| kind == "trigger"
             && execution_projection_trigger(Some(name)))
         {
             // The receiver regenerates this local index through these row
             // triggers. Bind its schema too: a new secondary trigger on the
             // projection must not introduce writes outside the frozen result.
-            let mut projection_schema = conn.prepare("SELECT type,name,sql FROM sqlite_master
-                WHERE tbl_name IN ('context_execution_clock','context_execution_revisions')
-                AND sql IS NOT NULL ORDER BY type,name").map_err(storage_error)?;
-            schema.extend(projection_schema.query_map([], |row| Ok((row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?, row.get::<_, String>(2)?))).map_err(storage_error)?
-                .collect::<rusqlite::Result<Vec<_>>>().map_err(storage_error)?);
+            schema.extend(projection_schema.iter().cloned());
             schema.sort();
         }
         let local_sequence = crate::cognition::control_local_sequence(&name)
@@ -935,10 +1015,54 @@ fn hash_query(
     Ok(())
 }
 
+/// The digest of the range this transition actually froze: the whole table
+/// unless the table's sealed witness carries a typed read scope.
+fn read_range_digest(
+    conn: &Connection, table: &Table, scope: Option<&ReadScope>,
+) -> Result<Digest, ShenkoError> {
+    match scope {
+        Some(scope) => range_digest_scoped(conn, table, scope),
+        None => range_digest(conn, table),
+    }
+}
+
+/// Stream the range of one typed scope. The predicate is a closed constant of
+/// this module, never caller text, and the scope must name its own table.
+fn range_digest_scoped(
+    conn: &Connection, table: &Table, scope: &ReadScope,
+) -> Result<Digest, ShenkoError> {
+    if scope.table() != table.name {
+        return Err(invalid("read scope names another table"));
+    }
+    match scope {
+        ReadScope::InboxAuthorityBound { agent_id } => stream_range(conn, table, Some((
+            "inbox-authority-bound-v1",
+            "WHERE \"agent_id\" IS ?1 AND \"source\" IS ?2 \
+             AND json_extract(\"data\",'$.payload.kind') IS ?3",
+            vec![
+                Value::Text(agent_id.to_string()),
+                Value::Text("commit-authority".to_owned()),
+                Value::Text("authority.bound".to_owned()),
+            ],
+        ))),
+    }
+}
+
 /// Stream the complete logical range without retaining its historical cells.
 /// Local materialization sequence numbers use the same projection as Image.
 /// This remains a whole-table dependency, including empty ranges and absence.
 fn range_digest(conn: &Connection, table: &Table) -> Result<Digest, ShenkoError> {
+    stream_range(conn, table, None)
+}
+
+/// Stream one logical read range into a domain-separated digest. A scoped range
+/// adds its typed tag and bound parameter values to the digest domain, so a
+/// predicate-defined witness can never equal or be substituted for a
+/// whole-table witness or another subject's empty scope.
+fn stream_range(
+    conn: &Connection, table: &Table,
+    scope: Option<(&str, &str, Vec<Value>)>,
+) -> Result<Digest, ShenkoError> {
     let columns = table.columns.iter().map(|column| quoted(column)).collect::<Vec<_>>();
     let order = table.key.iter().copied()
         .chain((0..columns.len()).filter(|index| !table.key.contains(index)))
@@ -947,10 +1071,28 @@ fn range_digest(conn: &Connection, table: &Table) -> Result<Digest, ShenkoError>
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"shenko-canonical-read-range-v2\0");
     hasher.update(table.schema_digest.0.as_bytes());
+    if let Some((tag, _, values)) = &scope {
+        hasher.update(b"shenko-canonical-read-scope\0");
+        hasher.update(tag.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(&(values.len() as u64).to_le_bytes());
+        for value in values {
+            hash_cell(&mut hasher, ValueRef::from(value));
+        }
+    }
     hasher.update(&(columns.len() as u64).to_le_bytes());
-    let mut statement = conn.prepare(&format!("SELECT {} FROM main.{} ORDER BY {order}",
-        columns.join(","), quoted(&table.name))).map_err(storage_error)?;
-    let mut rows = statement.query([]).map_err(storage_error)?;
+    let mut sql = format!("SELECT {} FROM main.{}", columns.join(","), quoted(&table.name));
+    if let Some((_, predicate, _)) = &scope {
+        sql.push(' ');
+        sql.push_str(predicate);
+    }
+    sql.push_str(" ORDER BY ");
+    sql.push_str(&order);
+    let mut statement = conn.prepare(&sql).map_err(storage_error)?;
+    let mut rows = match &scope {
+        Some((_, _, values)) => statement.query(params_from_iter(values.iter())).map_err(storage_error)?,
+        None => statement.query([]).map_err(storage_error)?,
+    };
     while let Some(row) = rows.next().map_err(storage_error)? {
         hasher.update(&[1]);
         for index in 0..columns.len() {
@@ -1081,6 +1223,13 @@ fn input_digest(
     )?))
 }
 
+struct CaptureMode<'a> {
+    summarize_reads: bool,
+    scopes: &'a BTreeMap<String, ReadScope>,
+    direct_task: Option<&'a TaskRecord>,
+    native_reads: Option<NativeReads<'a>>,
+}
+
 impl Store {
     /// Native v1 retains full read witnesses used by its typed validators.
     /// A direct action may supply the same independently proven target that
@@ -1093,7 +1242,18 @@ impl Store {
         evaluate: impl FnOnce(CommitRef, chrono::DateTime<chrono::Utc>)
             -> Result<(Vec<UpdatedEntity>, T), ShenkoError>,
     ) -> Result<(RowTransition, T), ShenkoError> {
-        self.capture_row_transition_inner(tx, input, false, direct_task, None, evaluate)
+        let empty = BTreeMap::new();
+        self.capture_row_transition_inner(
+            tx,
+            input,
+            CaptureMode {
+                summarize_reads: false,
+                scopes: &empty,
+                direct_task,
+                native_reads: None,
+            },
+            evaluate,
+        )
     }
 
     /// Only the direct-root native readers with an independently verified S1
@@ -1105,8 +1265,18 @@ impl Store {
         evaluate: impl FnOnce(CommitRef, chrono::DateTime<chrono::Utc>)
             -> Result<(Vec<UpdatedEntity>, T), ShenkoError>,
     ) -> Result<(RowTransition, T), ShenkoError> {
-        self.capture_row_transition_inner(tx, input, false, Some(task),
-            Some(NativeReads::Direct { creator, selectors }), evaluate)
+        let empty = BTreeMap::new();
+        self.capture_row_transition_inner(
+            tx,
+            input,
+            CaptureMode {
+                summarize_reads: false,
+                scopes: &empty,
+                direct_task: Some(task),
+                native_reads: Some(NativeReads::Direct { creator, selectors }),
+            },
+            evaluate,
+        )
     }
 
     /// General native execution keeps its full bounded owner chain and all
@@ -1117,28 +1287,87 @@ impl Store {
         evaluate: impl FnOnce(CommitRef, chrono::DateTime<chrono::Utc>)
             -> Result<(Vec<UpdatedEntity>, T), ShenkoError>,
     ) -> Result<(RowTransition, T), ShenkoError> {
-        self.capture_row_transition_inner(tx, input, false, None,
-            Some(NativeReads::Ancestry(selectors)), evaluate)
+        let empty = BTreeMap::new();
+        self.capture_row_transition_inner(
+            tx,
+            input,
+            CaptureMode {
+                summarize_reads: false,
+                scopes: &empty,
+                direct_task: None,
+                native_reads: Some(NativeReads::Ancestry(selectors)),
+            },
+            evaluate,
+        )
     }
 
     /// S1 v2 freezes the same conservative complete read ranges as streamed
     /// digests. Only physically touched rows become retained write witnesses.
+    #[cfg(test)]
     fn capture_row_transition_with_ranges<T>(
         &self, tx: &Transaction<'_>, input: RowTransitionInput<'_>,
         evaluate: impl FnOnce(CommitRef, chrono::DateTime<chrono::Utc>)
             -> Result<(Vec<UpdatedEntity>, T), ShenkoError>,
     ) -> Result<(RowTransition, T), ShenkoError> {
-        self.capture_row_transition_inner(tx, input, true, None, None, evaluate)
+        let empty = BTreeMap::new();
+        self.capture_row_transition_inner(
+            tx,
+            input,
+            CaptureMode {
+                summarize_reads: true,
+                scopes: &empty,
+                direct_task: None,
+                native_reads: None,
+            },
+            evaluate,
+        )
+    }
+
+    /// S1 with explicitly declared typed read scopes. A scope narrows only the
+    /// named table's frozen range to the predicate its own body read and
+    /// upgrades the sealed transition to `SCOPED_READ_RANGE_SCHEMA`; any table
+    /// without a declaration keeps the ordinary whole-table range.
+    pub(crate) fn capture_row_transition_with_scopes<T>(
+        &self, tx: &Transaction<'_>, input: RowTransitionInput<'_>,
+        scopes: &BTreeMap<String, ReadScope>,
+        evaluate: impl FnOnce(CommitRef, chrono::DateTime<chrono::Utc>)
+            -> Result<(Vec<UpdatedEntity>, T), ShenkoError>,
+    ) -> Result<(RowTransition, T), ShenkoError> {
+        self.capture_row_transition_inner(
+            tx,
+            input,
+            CaptureMode {
+                summarize_reads: true,
+                scopes,
+                direct_task: None,
+                native_reads: None,
+            },
+            evaluate,
+        )
     }
 
     /// Evaluate exactly once in a rollback savepoint. No provider call belongs
     /// in this callback; generated IDs/time and the real write bytes are frozen.
     fn capture_row_transition_inner<T>(
-        &self, tx: &Transaction<'_>, input: RowTransitionInput<'_>, summarize_reads: bool,
-        direct_task: Option<&TaskRecord>, native_reads: Option<NativeReads<'_>>,
+        &self, tx: &Transaction<'_>, input: RowTransitionInput<'_>,
+        mode: CaptureMode<'_>,
         evaluate: impl FnOnce(CommitRef, chrono::DateTime<chrono::Utc>)
             -> Result<(Vec<UpdatedEntity>, T), ShenkoError>,
     ) -> Result<(RowTransition, T), ShenkoError> {
+        let CaptureMode {
+            summarize_reads,
+            scopes,
+            direct_task,
+            native_reads,
+        } = mode;
+        if !scopes.is_empty() && !summarize_reads {
+            return Err(invalid("read scopes require range-summarized capture"));
+        }
+        for (name, scope) in scopes {
+            if scope.table() != name {
+                return Err(invalid("read scope names another table"));
+            }
+        }
         let direct_creator = match native_reads {
             Some(NativeReads::Direct { creator, .. }) => Some(creator),
             _ => None,
@@ -1183,7 +1412,7 @@ impl Store {
         let captured = crate::timing::measure("capture.postimages", || -> Result<_, ShenkoError> {
             if let Some(refusal) = accesses.refusal { return Err(conflict(refusal)); }
             let (updated, result) = evaluated?;
-            if layouts(tx)? != tables || schema_fingerprint(tx)? != schema {
+            if schema_fingerprint(tx)? != schema {
                 return Err(conflict("transition changed a schema or table layout"));
             }
             if let Some(error) = physical.refusal.take() { return Err(error); }
@@ -1192,6 +1421,9 @@ impl Store {
             }
             if selected.keys().any(|table| accesses.indirect_reads.contains(*table)) {
                 return Err(conflict("direct native operation witness cannot narrow a trigger or view read"));
+            }
+            if scopes.keys().any(|table| accesses.indirect_reads.contains(table)) {
+                return Err(conflict("scoped read witness cannot narrow a trigger or view read"));
             }
             // Actual writes are independently observed at execution time,
             // including a cached statement or an observer removed by a helper.
@@ -1233,7 +1465,7 @@ impl Store {
                     image
                 } else if !full_witness {
                     if summarize_reads && accesses.reads.contains(name) {
-                        range_after.insert(name.clone(), range_digest(tx, table)?);
+                        range_after.insert(name.clone(), read_range_digest(tx, table, scopes.get(name))?);
                     }
                     image_for_keys_with_budget(tx, table,
                         physical.rows.get(name).into_iter().flat_map(|rows| rows.values())
@@ -1250,7 +1482,7 @@ impl Store {
         // FTS rollback closes its own incremental reader. An application-owned
         // cursor must not escape the one captured evaluation either.
         if tx.is_busy() { return Err(conflict("capture ended with an active SQLite statement")); }
-        if layouts(tx)? != tables || schema_fingerprint(tx)? != schema {
+        if schema_fingerprint(tx)? != schema {
             return Err(invalid("rollback did not restore the captured schema"));
         }
         let _preimages = crate::timing::Phase::new("capture.preimages");
@@ -1276,8 +1508,12 @@ impl Store {
                 original.rows.retain(|key, _| changes.iter().any(|change| &change.key == key));
             }
             let read_range = if summarize_reads && complete_read {
-                Some(RangeImage { before: range_digest(tx, &tables[&name])?,
-                    after: range_after.get(&name).cloned().ok_or_else(|| invalid("missing captured post-range"))? })
+                let scope = scopes.get(&name);
+                Some(RangeImage {
+                    before: read_range_digest(tx, &tables[&name], scope)?,
+                    after: range_after.get(&name).cloned().ok_or_else(|| invalid("missing captured post-range"))?,
+                    scope: scope.cloned(),
+                })
             } else { None };
             transitions.push(TableTransition { complete_read, read_range, read_selector, before: original, changes });
         }
@@ -1292,11 +1528,15 @@ impl Store {
         if !missing.is_empty() {
             return Err(ShenkoError::ObjectClosureIncomplete { missing_count: missing.len() });
         }
+        let has_scoped_range = transitions.iter().any(|table| {
+            table.read_range.as_ref().is_some_and(|range| range.scope.is_some())
+        });
         let transition = RowTransition {
             schema_version: if matches!(native_reads, Some(NativeReads::Ancestry(_))) { NATIVE_ANCESTRY_READ_SCHEMA }
                 else if selected.contains_key("subject_branch_heads") { NATIVE_DIRECT_COMPLETION_READ_SCHEMA }
                 else if !selectors.is_empty() { NATIVE_OPERATION_READ_SCHEMA }
                 else if direct_creator.is_some() { NATIVE_SUBJECT_READ_SCHEMA }
+                else if has_scoped_range { SCOPED_READ_RANGE_SCHEMA }
                 else if summarize_reads { 2 } else { 1 },
             action_id: input.action_id, input_digest: input.input_digest,
             source_ledger_id: self.ledger.ledger_id(), original_head: input.head.clone(),
@@ -1345,9 +1585,15 @@ impl Store {
             let tx = crate::timing::immediate(&mut conn).map_err(storage_error)?;
             authority.check(&tx, self.capabilities.incarnation, Some(head.agent_id))?;
             if let Some(prepared) = prepared_transition_at(&tx, action_id, &input_digest)? { return Ok(prepared); }
-            let (transition, ()) = self.capture_row_transition_with_ranges(&tx, RowTransitionInput {
+            let scopes = BTreeMap::from([(
+                "inbox_events".to_owned(),
+                ReadScope::InboxAuthorityBound {
+                    agent_id: head.agent_id,
+                },
+            )]);
+            let (transition, ()) = self.capture_row_transition_with_scopes(&tx, RowTransitionInput {
                 action_id, input_digest: input_digest.clone(), head,
-            }, |commit, _| {
+            }, &scopes, |commit, _| {
                 let receipt = self.apply_step_commit_tx(&tx, step, head, next, commit)?;
                 Ok((receipt.updated, ()))
             })?;
@@ -1438,7 +1684,7 @@ impl Store {
                 }
             };
             if !current { continue; }
-            self.admission_objects(&admission.payload_ref)?;
+            self.verify_admission_objects(&admission.payload_ref)?;
             let reservation = self
                 .reserve_sealed_admission(admission.clone(), Vec::new(), Vec::new())?
                 .prepared_recovery();
@@ -1544,7 +1790,7 @@ impl Store {
         reference: &ObjectRef,
     ) -> Result<RowTransition, ShenkoError> {
         if reference.codec.name != CODEC
-            || !matches!(reference.codec.major, 1 | 2)
+            || !matches!(reference.codec.major, 1 | 2 | SCOPED_READ_RANGE_SCHEMA)
             || reference.media_type != "application/json"
             || reference.bytes > MAX_IMAGE_BYTES as u64
         {
@@ -1580,7 +1826,7 @@ impl Store {
             ..Default::default()
         });
         let transition = self.read_step_transition(reference)?;
-        if !matches!(transition.schema_version, 1 | 2)
+        if !matches!(transition.schema_version, 1 | 2 | SCOPED_READ_RANGE_SCHEMA)
             || transition.action_id != admission.action_id
             || transition.input_digest != input_digest(step, head, next)?
             || serde_json::to_value(&transition.original_head)? != serde_json::to_value(head)?
@@ -1896,6 +2142,155 @@ mod tests {
         assert!(!capture_budget_refusal(&ShenkoError::storage(IMAGE_CAPTURE_REFUSAL)));
         let mut remaining = MAX_CAPTURE_BYTES;
         assert!(charge_image(&mut remaining, 1).is_ok());
+    }
+
+    /// Scoped `inbox_events` read witness (#266 / Decision 0011 §4):
+    /// isolates sibling `authority.admission_applied` receipts and unrelated
+    /// agents' bindings, strictly fences `authority.bound` for the scoped
+    /// agent, keeps unscoped tables whole-table fenced on schema v2, upgrades
+    /// scoped captures to `SCOPED_READ_RANGE_SCHEMA`, and rejects indirect
+    /// view/trigger reads or mismatched codec/schema versions fail-closed.
+    #[test]
+    fn scoped_inbox_read_tolerates_sibling_admission_receipts_and_keeps_binding_fences() -> anyhow::Result<()> {
+        use shenko_types::{ids::{BranchId, ControllerEpoch, RecordRevision, RuntimeGeneration},
+            subject::{GenesisRef, SubjectMode}};
+        fn insert(tx: &Transaction<'_>, agent: EntityId, id: EntityId, kind: &str) -> rusqlite::Result<()> {
+            let event = serde_json::json!({"event_id": id, "kind": "system_event",
+                "source": "commit-authority", "created_at": chrono::Utc::now(),
+                "payload": {"kind": kind}}).to_string();
+            tx.execute("INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data)
+                VALUES(?1,?2,'system_event','commit-authority',0,?3)",
+                params![id.to_string(), agent.to_string(), event])?;
+            Ok(())
+        }
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(directory.path().join("read-scope.db"), directory.path().join("cas"))?;
+        let agent = EntityId::new();
+        let other_agent = EntityId::new();
+        let head = SubjectBranchHead {
+            branch_origin: None, agent_id: agent, branch_id: BranchId::new(),
+            subject_root_task_id: EntityId::new(), controller_epoch: ControllerEpoch(1),
+            software_generation: RuntimeGeneration::default(),
+            genesis_ref: GenesisRef { ledger_id: store.ledger.ledger_id(), genesis_id: EntityId::new() },
+            committed_step_no: 0, committed_step_id: None,
+            committed_at: CommitRef::new(store.ledger.ledger_id(), LedgerSeq(0)),
+            next_step_id: EntityId::new(), mode: SubjectMode::Active,
+            mode_reason_ref: None, record_revision: RecordRevision(0),
+        };
+        let input = || RowTransitionInput {
+            action_id: head.next_step_id, input_digest: Digest::blake3(b"scoped inbox range"), head: &head,
+        };
+        let scoped = || BTreeMap::from([("inbox_events".to_owned(),
+            ReadScope::InboxAuthorityBound { agent_id: agent })]);
+        let mut conn = store.ledger.conn.lock();
+        {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // Empty scoped ranges for two distinct agents must never collide.
+            let tbl = layouts(&tx)?.remove("inbox_events").context("inbox_events table")?;
+            let empty_a = read_range_digest(&tx, &tbl, Some(&ReadScope::InboxAuthorityBound { agent_id: agent }))?;
+            let empty_b = read_range_digest(&tx, &tbl, Some(&ReadScope::InboxAuthorityBound { agent_id: other_agent }))?;
+            let empty_full = read_range_digest(&tx, &tbl, None)?;
+            assert_ne!(empty_a, empty_b, "empty scoped digests must bind their agent parameter");
+            assert_ne!(empty_a, empty_full, "scoped digest must be domain-separated from whole-table digest");
+
+            insert(&tx, agent, EntityId::new(), "authority.bound")?;
+            insert(&tx, agent, EntityId::new(), "authority.admission_applied")?;
+            let (transition, ()) = store.capture_row_transition_with_scopes(&tx, input(), &scoped(), |_, _| {
+                let observed: i64 = tx
+                    .query_row("SELECT count(*) FROM inbox_events", [], |row| row.get(0))
+                    .map_err(storage_error)?;
+                assert_eq!(observed, 2);
+                Ok((Vec::new(), ()))
+            })?;
+            assert_eq!(transition.schema_version, SCOPED_READ_RANGE_SCHEMA);
+            let inbox = transition
+                .tables
+                .iter()
+                .find(|table| table.before.table.name == "inbox_events")
+                .context("the dialogue binding read remains a frozen dependency")?;
+            assert!(inbox.complete_read);
+            assert_eq!(
+                inbox.read_range.as_ref().and_then(|range| range.scope.as_ref()),
+                Some(&ReadScope::InboxAuthorityBound { agent_id: agent }),
+            );
+            assert!(inbox.before.rows.is_empty() && inbox.changes.is_empty());
+
+            // Codec/schema version boundary: sealing under SCOPED_READ_RANGE_SCHEMA
+            // round-trips cleanly, whereas claiming legacy v2 fails closed.
+            let bytes = sealed_image_bytes(&transition)?;
+            let sealed = store.cas.seal_object(&bytes, "application/json", "commit-authority", CODEC, transition.schema_version)?.object;
+            assert_eq!(store.read_step_transition(&sealed)?.schema_version, SCOPED_READ_RANGE_SCHEMA);
+            let mut mismatched_ref = sealed.clone();
+            mismatched_ref.codec.major = 2;
+            assert!(store.read_step_transition(&mismatched_ref).is_err(), "v2 codec must reject scoped transition");
+            let mut downgraded = transition.clone();
+            downgraded.schema_version = 2;
+            assert!(downgraded.validate_capture_shape().is_err(), "schema v2 must reject scoped ranges");
+            let mut wrong_agent_scope = transition.clone();
+            for table in &mut wrong_agent_scope.tables {
+                if table.before.table.name == "inbox_events"
+                    && let Some(range) = table.read_range.as_mut()
+                {
+                    range.scope = Some(ReadScope::InboxAuthorityBound {
+                        agent_id: other_agent,
+                    });
+                }
+            }
+            assert!(
+                wrong_agent_scope.validate_capture_shape().is_err(),
+                "receiver must reject a ReadScope bound to a different subject agent_id"
+            );
+
+            // A sibling canonical apply receipt and another agent's binding stay outside scope.
+            insert(&tx, agent, EntityId::new(), "authority.admission_applied")?;
+            insert(&tx, other_agent, EntityId::new(), "authority.bound")?;
+            transition.apply_rows(&tx, transition.result_commit.seq)?;
+            // A newly committed binding for the scoped agent still fences the step.
+            insert(&tx, agent, EntityId::new(), "authority.bound")?;
+            assert!(
+                matches!(transition.apply_rows(&tx, transition.result_commit.seq), Err(ShenkoError::Conflict(_))),
+                "a new authority.bound row fences the same frozen step",
+            );
+
+            // Wrong table scope must be rejected upfront.
+            let wrong_table = BTreeMap::from([("tasks".to_owned(), ReadScope::InboxAuthorityBound { agent_id: agent })]);
+            assert!(store.capture_row_transition_with_scopes(&tx, input(), &wrong_table, |_, _| Ok((Vec::new(), ()))).is_err());
+        }
+        {
+            // Indirect view read on a scoped table must be rejected (Decision 0011 §4 invariant 3).
+            conn.execute_batch("CREATE VIEW scoped_inbox_view AS SELECT event_id FROM inbox_events;")?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let indirect = store.capture_row_transition_with_scopes(&tx, input(), &scoped(), |_, _| {
+                let _count: i64 = tx.query_row("SELECT count(*) FROM scoped_inbox_view", [], |r| r.get(0))
+                    .map_err(storage_error)?;
+                Ok((Vec::new(), ()))
+            });
+            assert!(matches!(indirect, Err(ShenkoError::Conflict(_))), "view read on scoped table must be refused");
+            drop(tx);
+            conn.execute_batch("DROP VIEW scoped_inbox_view;")?;
+        }
+        {
+            // Without the declaration the same receipt keeps fencing the step on schema v2.
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let (unscoped, ()) = store.capture_row_transition_with_ranges(&tx, input(), |_, _| {
+                let observed: i64 = tx
+                    .query_row("SELECT count(*) FROM inbox_events", [], |row| row.get(0))
+                    .map_err(storage_error)?;
+                assert_eq!(observed, 0);
+                Ok((Vec::new(), ()))
+            })?;
+            assert_eq!(unscoped.schema_version, 2);
+            let inbox = unscoped.tables.iter()
+                .find(|table| table.before.table.name == "inbox_events")
+                .context("the ordinary inbox read stays a complete range")?;
+            assert!(inbox.read_range.as_ref().is_some_and(|range| range.scope.is_none()));
+            insert(&tx, agent, EntityId::new(), "authority.admission_applied")?;
+            assert!(
+                matches!(unscoped.apply_rows(&tx, unscoped.result_commit.seq), Err(ShenkoError::Conflict(_))),
+                "an undeclared table keeps its whole-table range",
+            );
+        }
+        Ok(())
     }
 
     /// One row-engine journey: held cached SQL and FTS, an absent range, an

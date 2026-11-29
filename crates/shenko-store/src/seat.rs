@@ -1501,6 +1501,17 @@ impl Store {
                     )
                     .into());
                 }
+                if old.read_only_operation.is_some() {
+                    return Err(seat_error(
+                        "seat_read_only_relocation_forbidden",
+                        RetryStrategy::NeverAutomatically,
+                        serde_json::json!({
+                            "seat_id": previous.to_string(),
+                            "read_only_operation": old.read_only_operation,
+                        }),
+                    )
+                    .into());
+                }
                 // Idempotent replay of an already-committed relocation.
                 if let Some(next) = old.supersedes_or_successor(&tx)? {
                     ensure!(next.task_id == task_id && next.adapter == adapter
