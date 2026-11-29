@@ -2470,3 +2470,159 @@ fn activate_refuses_replaced_program_and_manifest_after_preparation_reopens() ->
         Ok(())
     })
 }
+
+/// Full A -> B takeover + new facts committed on B + tampered rollback refusal
+/// against immutable sealed `from_artifact` + clean B -> A rollback preserving
+/// B's new facts and verifying complete CAS object closure on both slots.
+#[tokio::test]
+#[cfg(unix)]
+async fn ab_takeover_and_rollback_preserves_b_facts_verifies_sealed_custody_and_clean_closure() {
+    let fixture = installation();
+    let initial_generation = fixture.generation.clone();
+    let target = RuntimeGeneration::new("gen-b-closure");
+    let candidate = write_executable(&fixture.data_dir, "candidate-b-closure", &smoke_script(&target.0));
+    let record = fixture
+        .service
+        .prepare(PrepareRequest {
+            agent_id: fixture.agent_id,
+            generation: target.clone(),
+            source: CandidateSource::Prebuilt { path: candidate },
+            primary_claim: None,
+        })
+        .await
+        .expect("prepare(gen-b) must succeed");
+
+    let slot_b = candidate_slot(&fixture, &target);
+    assert!(
+        !slot_b.join("recovery-programs").exists(),
+        "copy_slot must never duplicate installation-level recovery-programs into version slots"
+    );
+
+    let activated = fixture
+        .service
+        .activate(record.activation_id, 0)
+        .await
+        .expect("activate(gen-b) must succeed");
+    assert_eq!(activated.selector.selector_revision, 1);
+    assert_eq!(activated.selector.generation, target);
+
+    // Commit a new durable fact on live B after activation.
+    let store_b = Arc::new(Store::open(slot_b.join(SLOT_DB_FILENAME), fixture.data_dir.join("cas")).unwrap());
+    let (head_b, _) = store_b.load_subject(fixture.agent_id).unwrap();
+    let b_fact_ref = seal(
+        &store_b,
+        &serde_json::json!({
+            "schema_version": 1,
+            "kind": "post_takeover_fact_on_b",
+            "fact": "must survive B -> A rollback",
+        }),
+    );
+    let b_observation_id = EntityId::new();
+    store_b
+        .append_update_build_observation(&head_b, b_observation_id, &b_fact_ref)
+        .expect("B must commit new durable facts");
+
+    let rollback_service = UpdateService::new(
+        fixture.data_dir.clone(),
+        slot_b.clone(),
+        Arc::clone(&store_b),
+        Arc::new(HandoffParticipantRegistry::for_exclusively_owned_stopped_installation()),
+        Arc::new(crate::build::CargoBuildProvider::default()),
+    )
+    .with_claim_source(Arc::new(FixtureAuthority));
+
+    // Tamper BOTH mutable slot A witnesses (slot.json + retained executable)
+    // so they agree on a rogue binary while immutable sealed `from_artifact`
+    // still binds the real generation A binary. Rollback MUST refuse BEFORE
+    // quiescing B.
+    let original_manifest = slots::read_slot_manifest(&fixture.live_slot).unwrap();
+    let retained_path = PathBuf::from(original_manifest.artifact_path.as_ref().unwrap());
+    let original_binary = fs::read(&retained_path).unwrap();
+    let rogue_binary = b"#!/bin/sh\nexit 42\n";
+    fs::write(&retained_path, rogue_binary).unwrap();
+    let mut tampered_manifest = original_manifest.clone();
+    tampered_manifest.artifact_digest = Some(Digest::blake3(rogue_binary));
+    slots::write_slot_manifest(&fixture.live_slot, &tampered_manifest).unwrap();
+
+    let tamper_err = rollback_service
+        .rollback(record.activation_id, 1)
+        .await
+        .expect_err("rollback must refuse tampered retained manifest/binary against sealed from_artifact");
+    assert!(
+        format!("{tamper_err:#}").contains("does not match the sealed previous route authority"),
+        "expected sealed previous route refusal, got: {tamper_err:#}"
+    );
+    assert!(
+        store_b.open_subject_quiesce(fixture.agent_id).unwrap().is_none(),
+        "pre-quiesce custody refusal must never quiesce live B"
+    );
+    assert_eq!(store_b.load_subject(fixture.agent_id).unwrap().0.mode, SubjectMode::Active);
+    assert_eq!(
+        store_b.activation_selector(fixture.agent_id).unwrap().unwrap().selector_revision,
+        1
+    );
+
+    // Restore original retained executable & manifest, then execute real B -> A rollback.
+    fs::write(&retained_path, &original_binary).unwrap();
+    slots::write_slot_manifest(&fixture.live_slot, &original_manifest).unwrap();
+
+    let rollback = rollback_service
+        .rollback(record.activation_id, 1)
+        .await
+        .expect("verified rollback B -> A must succeed");
+    assert_eq!(rollback.selector.selector_revision, 2);
+    assert_eq!(rollback.selector.active_epoch, 3);
+    assert_eq!(rollback.selector.generation, initial_generation);
+    assert_eq!(rollback.fenced_head.mode, SubjectMode::Handoff);
+    assert_eq!(rollback.fenced_head.software_generation, target);
+
+    // Verify B's new fact survived into A and CAS object closure is complete on both slots.
+    let a_events = fixture
+        .store
+        .session_events_range(EntityId(head_b.branch_id.0), 0, i64::MAX)
+        .unwrap();
+    let expected_obs_id = b_observation_id.to_string();
+    let expected_fact_digest = b_fact_ref.digest.to_string();
+    assert!(
+        a_events.iter().any(|event| {
+            event.event_type == "update_build_observation"
+                && event.data.contains(&expected_obs_id)
+                && event.data.contains(&expected_fact_digest)
+        }),
+        "new fact committed on B must be preserved in A after rollback"
+    );
+    assert_eq!(
+        read_build_json(&fixture.store, &b_fact_ref).unwrap()["fact"],
+        serde_json::json!("must survive B -> A rollback")
+    );
+
+    let retained_a = fixture
+        .store
+        .retained_object_snapshot(shenko_store::RetentionLimits::default())
+        .unwrap();
+    assert!(retained_a.complete, "slot A retention gaps: {:?}", retained_a.gaps);
+    assert!(retained_a.verified_objects.contains(&b_fact_ref.digest));
+
+    let cas = shenko_store::ContentStore::open_existing(fixture.data_dir.join("cas")).unwrap();
+    for db_path in [
+        fixture.live_slot.join(SLOT_DB_FILENAME),
+        slot_b.join(SLOT_DB_FILENAME),
+    ] {
+        let conn = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let closure = shenko_store::roots::referenced_objects(&conn, &cas).unwrap();
+        assert!(
+            closure.missing.is_empty(),
+            "slot {} object closure must have zero missing objects, missing={:?}",
+            db_path.display(),
+            closure.missing
+        );
+    }
+
+    drop(rollback_service);
+    drop(store_b);
+    fixture.cleanup();
+}

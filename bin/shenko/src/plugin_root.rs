@@ -1,24 +1,57 @@
-//! The durable plugin-root lifecycle of an installed definition.
+//! The durable plugin-root lifecycle of an installed definition, plus the
+//! zero-restart live WASI self-plugin controller (V1-05).
 //!
-//! The live plugin registry is a projection of this process; the durable
-//! record is what survives a crash. The prepared, published and attached
-//! phases are written by the composition that installs the definition; this
-//! module owns the last phase: the retirement, recorded when the runtime
-//! withdraws the definition.
+//! The live plugin registry (`PLUGIN_RUNTIME_SERVICE`) is a projection of this
+//! process; the durable record in `Store` is what survives a crash.
 //!
-//! The retirement is its own plugin so it runs in the same teardown as the
-//! live registration it retires. The plugin is spawned after the definition it
-//! retires, so the definition's own withdrawal runs first and the retirement
-//! is recorded after it.
+//! * `PluginRootLifecyclePlugin` records the retirement of startup-installed
+//!   definitions (e.g. `workspace_tools`) when the runtime tears down.
+//! * `WasiToolPlugin` + [`install_live_wasi_plugin`] + [`LiveWasiPluginHandle`]
+//!   wire the full live self-plugin chain in a single running runtime session
+//!   without process restart:
+//!   1. Verify exact WASI preview1 binary bytes, ABI, imports, and CAS digest.
+//!   2. Import into `Node` and pin the locked environment generation.
+//!   3. Commit durable `prepare_plugin_root` bound via `PluginArtifactBinding::StoreCas`.
+//!   4. Spawn `WasiToolPlugin` onto the live `Supervisor`, publishing provider,
+//!      capability, and help into `PLUGIN_RUNTIME_SERVICE` immediately.
+//!   5. Commit durable `publish_plugin_root` and `attach_plugin_root` (rolling
+//!      back the live fiber on error so no unattached live provider lingers).
+//!   6. Transition provider health to `ProviderHealth::Healthy` only after real
+//!      execution succeeds (`mark_verified_healthy`).
+//!   7. Retire cleanly on fault (`retire_and_rollback`): withdraw live
+//!      registrations through Cordis's cleanup barrier, roll back the Node
+//!      environment generation / disable the tool unit, and commit durable
+//!      `retire_plugin_root` while keeping CAS bytes and prior receipts readable.
 
 use std::borrow::Cow;
 use std::convert::Infallible;
+use std::path::Path;
 use std::sync::Arc;
 
-use cordis_core::{Context, InjectSpec, Plugin};
+use anyhow::{Context as _, Result};
+use cordis_core::{Context, FiberHandle, InjectSpec, Plugin};
+use parking_lot::Mutex;
+use shenko_kernel::runtime::{
+    CapabilityRegistration, GenerationRegistrations, HelpRegistration, PLUGIN_RUNTIME_SERVICE,
+    PluginRuntime, ProviderRegistration,
+};
+use shenko_kernel::Supervisor;
+use shenko_node::Node;
 use shenko_store::Store;
+use shenko_types::effect::{
+    CancelContract, CheckpointContract, EffectActionKind, EffectContractBuilder, ExternalEffect,
+    GuaranteeBasis, IdempotencyGuarantee, LifecycleContract, ResourceAccess,
+};
 use shenko_types::ids::{EntityId, RuntimeGeneration};
-use shenko_types::plugin_runtime::PluginRetireRequest;
+use shenko_types::object::{ArtifactRef, Digest, ObjectRef, SchemaRef, VersionedRef};
+use shenko_types::plugin_runtime::{
+    OperationEffectView, PluginArtifactBinding, PluginAttachRequest, PluginPrepareRequest,
+    PluginPublishRequest, PluginRetireRequest, PluginRootIdentity, PluginRootRecord,
+    ProviderHealth,
+};
+use shenko_wasm::{
+    InstalledWasiPlugin, WasiPluginInstallRequest, install_wasi_plugin, retire_wasi_tool_unit,
+};
 
 /// One installed definition's retirement.
 pub struct PluginRootRetirement {
@@ -80,5 +113,836 @@ impl Plugin for PluginRootLifecyclePlugin {
         })
         .map_err(std::io::Error::other)?;
         Ok(())
+    }
+}
+
+/// Configuration for registering one verified WASI tool plugin live on
+/// `PLUGIN_RUNTIME_SERVICE` with generation-scoped teardown.
+#[derive(Debug, Clone)]
+pub struct WasiToolPluginConfig {
+    pub plugin_id: EntityId,
+    pub tool_name: String,
+    pub version: String,
+    pub provider_id: String,
+    pub capability_id: String,
+    pub description: String,
+    pub implementation: VersionedRef,
+    pub operations: Vec<OperationEffectView>,
+}
+
+/// Cordis plugin that publishes a verified WASI tool into the live
+/// `PLUGIN_RUNTIME_SERVICE` and withdraws its exact generation tokens on
+/// teardown, without requiring a process restart.
+pub struct WasiToolPlugin;
+
+impl Plugin for WasiToolPlugin {
+    type Config = WasiToolPluginConfig;
+    type Input = WasiToolPluginConfig;
+    type PrepareError = Infallible;
+    type ApplyError = std::io::Error;
+
+    fn name(&self) -> Cow<'_, str> {
+        Cow::Borrowed("shenko.wasi-tool.live")
+    }
+
+    fn inject(&self) -> InjectSpec {
+        InjectSpec::none().require(PLUGIN_RUNTIME_SERVICE)
+    }
+
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(config)
+    }
+
+    async fn apply(&self, ctx: Context, config: &Self::Input) -> Result<(), Self::ApplyError> {
+        let runtime = ctx
+            .try_service::<PluginRuntime>()
+            .map_err(std::io::Error::other)?;
+        let mut regs = GenerationRegistrations::new();
+
+        let provider_handle = runtime
+            .register_provider(ProviderRegistration {
+                provider_id: config.provider_id.clone(),
+                kind: "wasi.tool".into(),
+                version: config.version.clone(),
+                plugin_id: config.plugin_id,
+                implementation: config.implementation.clone(),
+                description: config.description.clone(),
+                operations: config.operations.clone(),
+                capabilities: vec![config.capability_id.clone()],
+                // Installed until real execution succeeds (`mark_verified_healthy`).
+                health: ProviderHealth::Installed,
+            })
+            .map_err(std::io::Error::other)?;
+        regs.record_provider(provider_handle);
+
+        let capability_handle = match runtime.register_capability(CapabilityRegistration {
+            capability_id: config.capability_id.clone(),
+            version: config.version.clone(),
+            description: config.description.clone(),
+            plugin_id: config.plugin_id,
+            provider_id: Some(config.provider_id.clone()),
+            enabled: true,
+        }) {
+            Ok(handle) => handle,
+            Err(error) => {
+                regs.withdraw(&runtime);
+                return Err(std::io::Error::other(error));
+            }
+        };
+        regs.record_capability(capability_handle);
+
+        let help_handle = match runtime.register_help(HelpRegistration {
+            capability_id: config.capability_id.clone(),
+            version: config.version.clone(),
+            purpose: config.description.clone(),
+            key_methods: vec![format!("wasi.exec {}", config.tool_name)],
+            applies_when: vec![format!(
+                "when the runtime needs WASI tool `{}` ({})",
+                config.tool_name, config.version
+            )],
+            does_not_apply_when: vec![
+                "when the plugin installation is retired or detached".into(),
+            ],
+            schema_help: Some(format!(
+                "delegate:wasi.exec:2 {{\"tool\":\"{}@{}\",\"args\":[],\"mount_profile\":\"read_only\"}}",
+                config.tool_name, config.version
+            )),
+            limitations: vec![
+                "executes strictly inside WasmRuntime under admitted WASI preview1 capabilities"
+                    .into(),
+            ],
+            recovery: Some(
+                "retire the plugin installation to withdraw live registration and roll back the environment generation".into(),
+            ),
+            implementation: config.implementation.clone(),
+        }) {
+            Ok(handle) => handle,
+            Err(error) => {
+                regs.withdraw(&runtime);
+                return Err(std::io::Error::other(error));
+            }
+        };
+        regs.record_help(help_handle);
+
+        let held = Arc::new(Mutex::new(regs));
+        let runtime_for_drop = Arc::clone(&runtime);
+        ctx.effect_sync(move || {
+            let mut guard = held.lock();
+            let _ = guard.withdraw(&runtime_for_drop);
+            Ok::<(), std::io::Error>(())
+        })
+        .map_err(std::io::Error::other)?;
+        Ok(())
+    }
+}
+
+/// Live handle to a WASI self-plugin that was verified in CAS, durably
+/// `prepare -> publish -> attach`ed, and registered live on `Supervisor` without
+/// restarting the process.
+pub struct LiveWasiPluginHandle {
+    pub installation_id: EntityId,
+    pub plugin_id: EntityId,
+    pub provider_id: String,
+    pub capability_id: String,
+    pub installed: InstalledWasiPlugin,
+    pub runtime_generation: RuntimeGeneration,
+    pub fiber: FiberHandle,
+}
+
+impl LiveWasiPluginHandle {
+    /// Promote this live provider's health from `Installed` to `Healthy` after
+    /// real execution through `WasiExecHandler` / `WasmRuntime` succeeded.
+    pub fn mark_verified_healthy(&self, supervisor: &Supervisor) -> Result<()> {
+        supervisor
+            .runtime
+            .set_provider_health(&self.provider_id, ProviderHealth::Healthy)
+            .map_err(|error| anyhow::anyhow!("set live WASI provider healthy: {error}"))
+    }
+
+    /// Cleanly retire this live plugin on fault or explicit withdrawal:
+    /// 1. Uninstall the Cordis fiber (immediately withdrawing provider,
+    ///    capability, and help from `PLUGIN_RUNTIME_SERVICE`).
+    /// 2. Roll back Node's environment generation (if there was a prior one)
+    ///    and disable the tool unit while keeping artifact bytes retained.
+    /// 3. Commit durable `PluginRootPhase::Retired` in `Store` while keeping
+    ///    prior operation contracts and evidence receipts readable.
+    pub async fn retire_and_rollback(
+        self,
+        supervisor: &Supervisor,
+        store: &Store,
+        node: &mut Node,
+        reason: impl Into<String>,
+        evidence: Vec<ObjectRef>,
+    ) -> Result<PluginRootRecord> {
+        let reason = reason.into();
+        supervisor
+            .uninstall(&self.fiber)
+            .await
+            .context("withdraw live WASI tool plugin fiber")?;
+        retire_wasi_tool_unit(
+            node,
+            &self.installed.unit_id,
+            self.installed.previous_environment_generation,
+        )
+        .context("retire WASI tool unit and roll back Node environment")?;
+        let retired = store.retire_plugin_root(
+            self.installation_id,
+            &PluginRetireRequest {
+                runtime_generation: self.runtime_generation,
+                reason,
+                artifact_retained: true,
+                evidence,
+            },
+        )?;
+        Ok(retired)
+    }
+}
+
+/// Execute the full live WASI self-plugin install & attachment sequence in the
+/// current runtime session without restarting the process:
+///
+/// 1. Verify WASI preview1 binary bytes, ABI, imports, and CAS digest; import
+///    into `Node` and pin the locked environment generation.
+/// 2. Durable `prepare_plugin_root` with `PluginArtifactBinding::StoreCas`.
+/// 3. Live `supervisor.spawn(WasiToolPlugin, ...)` publishing provider,
+///    capability, and help onto `PLUGIN_RUNTIME_SERVICE`.
+/// 4. Durable `publish_plugin_root` and `attach_plugin_root` recording the
+///    observed registry/capability revisions and hook graph digest. If either
+///    durable commit fails, the live fiber is uninstalled before returning.
+pub async fn install_live_wasi_plugin(
+    supervisor: &Supervisor,
+    store: &Arc<Store>,
+    node: &mut Node,
+    tools_root: &Path,
+    request: &WasiPluginInstallRequest,
+    description: impl Into<String>,
+    evidence: Vec<ObjectRef>,
+) -> Result<LiveWasiPluginHandle> {
+    let description = description.into();
+    let installed = install_wasi_plugin(node, store, tools_root, request)?;
+    let runtime_generation = supervisor.lifecycle.generation.clone();
+    let provider_id = format!("wasi.tool.{}", installed.name);
+    let capability_id = format!("wasi.tool.{}", installed.name);
+    let plugin_id = EntityId::derived(
+        "shenko.wasi-plugin/v1",
+        format!("{}@{}", installed.unit_id, installed.version).as_bytes(),
+    );
+    let implementation = VersionedRef {
+        artifact: ArtifactRef {
+            digest: installed.digest.clone(),
+            locator: installed.cas_object.locator.clone(),
+        },
+        symbol: "_start".into(),
+        schema: SchemaRef {
+            name: "wasi.preview1.command".into(),
+            major: 1,
+            digest: Digest::blake3(b"wasi.preview1.command/1"),
+        },
+    };
+    let identity = PluginRootIdentity {
+        unit_id: installed.unit_id.clone(),
+        unit_revision: installed.version.clone(),
+        unit_artifact_digest: installed.digest.clone(),
+        plugin_id,
+        implementation: implementation.clone(),
+        provider_ids: vec![provider_id.clone()],
+        capability_ids: vec![capability_id.clone()],
+    };
+    let installation_id = identity.installation_id();
+
+    store.prepare_plugin_root(
+        &identity,
+        &PluginPrepareRequest {
+            runtime_generation: runtime_generation.clone(),
+            artifact: PluginArtifactBinding::StoreCas {
+                object: installed.cas_object.clone(),
+            },
+            reason: format!(
+                "verified WASI preview1 artifact {}@{} in CAS ({})",
+                installed.name, installed.version, installed.digest
+            ),
+            evidence: evidence.clone(),
+        },
+    )?;
+
+    let effect_contract = EffectContractBuilder::new(
+        plugin_id,
+        implementation.clone(),
+        "wasi.exec.v2",
+        2,
+    )
+    .resource("wasm_module", "installed_tool_unit", ResourceAccess::Execute)
+    .resource("managed_home_mounts", "mount_profile", ResourceAccess::ReadWrite)
+    .action(EffectActionKind::Cancel)
+    .idempotency(IdempotencyGuarantee::None)
+    .external_effect(ExternalEffect {
+        kind: "guest_process".into(),
+        description: "executes verified WASI preview1 module bytes inside WasmRuntime".into(),
+        reversible: false,
+        compensation_possible: false,
+    })
+    .cancel(CancelContract {
+        can_cancel_before_start: true,
+        can_cancel_in_flight: true,
+        cancel_confirms_stopped: false,
+        may_have_partial_effect: true,
+    })
+    .checkpoint(CheckpointContract {
+        capturable: vec!["guest epoch checkpoint".into()],
+        excluded: vec!["host mounts outside the declared closure".into()],
+        coordinated: false,
+        consistency: "guest_epoch".into(),
+    })
+    .lifecycle(LifecycleContract {
+        on_upgrade: "an in-flight guest is not re-run; the attempt stays queryable".into(),
+        on_uninstall: "live registration withdraws immediately and historical receipts stay readable".into(),
+        on_crash: "in-flight attempt stays unknown until reconciled".into(),
+        receipt_readable_after_removal: true,
+    })
+    .basis(GuaranteeBasis::ClaimOnly)
+    .build();
+
+    let fiber = supervisor
+        .spawn(
+            WasiToolPlugin,
+            WasiToolPluginConfig {
+                plugin_id,
+                tool_name: installed.name.clone(),
+                version: installed.version.clone(),
+                provider_id: provider_id.clone(),
+                capability_id: capability_id.clone(),
+                description,
+                implementation,
+                operations: vec![OperationEffectView {
+                    operation_name: "wasi.exec.v2".into(),
+                    effect_contract,
+                }],
+            },
+        )
+        .await
+        .context("spawn live WasiToolPlugin onto Supervisor")?;
+
+    let hook_digest = supervisor.hooks.snapshot().graph_digest().clone();
+    let commit_result = (|| -> Result<()> {
+        store.publish_plugin_root(
+            installation_id,
+            &PluginPublishRequest {
+                runtime_generation: runtime_generation.clone(),
+                observed_registry_revision: supervisor.runtime.revision(),
+                observed_capability_revision: supervisor.runtime.capability_revision(),
+                observed_hook_graph_digest: Some(hook_digest),
+                reason: format!(
+                    "published live WASI tool {}@{} to PLUGIN_RUNTIME_SERVICE",
+                    installed.name, installed.version
+                ),
+                evidence: evidence.clone(),
+            },
+        )?;
+        store.attach_plugin_root(
+            installation_id,
+            &PluginAttachRequest {
+                runtime_generation: runtime_generation.clone(),
+                observed_registry_revision: supervisor.runtime.revision(),
+                observed_capability_revision: supervisor.runtime.capability_revision(),
+                reason: format!(
+                    "attached live WASI tool {}@{} in runtime generation {}",
+                    installed.name, installed.version, runtime_generation.0
+                ),
+                evidence,
+            },
+        )?;
+        Ok(())
+    })();
+    if let Err(error) = commit_result {
+        let _ = supervisor.uninstall(&fiber).await;
+        return Err(error);
+    }
+
+    Ok(LiveWasiPluginHandle {
+        installation_id,
+        plugin_id,
+        provider_id,
+        capability_id,
+        installed,
+        runtime_generation,
+        fiber,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::ensure;
+    use shenko_exec_host::build_provider::BuildProvider;
+    use shenko_exec_host::WasiExecHandler;
+    use shenko_kernel::task::{ChildToolCall, NativeTaskHandler};
+    use shenko_subject::{NativeChildPlugin, NativeChildService, NativeTaskHandlerPlugin};
+    use shenko_types::commit::CommitRef;
+    use shenko_types::ids::{BranchId, ControllerEpoch, LedgerSeq, RecordRevision};
+    use shenko_types::operation::{AuthorityRef, OperationOutcome, OperationState};
+    use shenko_types::plugin_runtime::PluginRootPhase;
+    use shenko_types::subject::{
+        GenesisRef, SubjectBranchHead, SubjectGenesis, SubjectMode, SubjectStep, SubjectStepState,
+    };
+    use shenko_types::task::TaskRecord;
+    use shenko_wasm::ToolSource;
+
+    fn git_ok(dir: &Path, args: &[&str]) -> Result<String> {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Shenko Test")
+            .env("GIT_AUTHOR_EMAIL", "test@shenko.local")
+            .env("GIT_COMMITTER_NAME", "Shenko Test")
+            .env("GIT_COMMITTER_EMAIL", "test@shenko.local")
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    fn encode_leb_u32(mut value: u32, out: &mut Vec<u8>) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    fn encode_wasm_section(id: u8, body: &[u8], out: &mut Vec<u8>) {
+        out.push(id);
+        encode_leb_u32(body.len() as u32, out);
+        out.extend_from_slice(body);
+    }
+
+    fn encode_wasm_str(text: &str, out: &mut Vec<u8>) {
+        encode_leb_u32(text.len() as u32, out);
+        out.extend_from_slice(text.as_bytes());
+    }
+
+    /// Encode a real runnable WASI preview1 command module that emits `payload`
+    /// to stdout via `wasi_snapshot_preview1.fd_write`.
+    fn real_wasi_stdout_module(payload: &[u8]) -> Vec<u8> {
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let types = vec![2, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 0, 0];
+        encode_wasm_section(1, &types, &mut wasm);
+
+        let mut imports = vec![1];
+        encode_wasm_str("wasi_snapshot_preview1", &mut imports);
+        encode_wasm_str("fd_write", &mut imports);
+        imports.extend_from_slice(&[0x00, 0x00]);
+        encode_wasm_section(2, &imports, &mut wasm);
+
+        encode_wasm_section(3, &[1, 1], &mut wasm);
+        encode_wasm_section(5, &[1, 0x00, 1], &mut wasm);
+
+        let mut exports = vec![2];
+        encode_wasm_str("memory", &mut exports);
+        exports.extend_from_slice(&[0x02, 0]);
+        encode_wasm_str("_start", &mut exports);
+        exports.extend_from_slice(&[0x00, 1]);
+        encode_wasm_section(7, &exports, &mut wasm);
+
+        let func_body = vec![0, 0x41, 1, 0x41, 0, 0x41, 1, 0x41, 8, 0x10, 0, 0x1a, 0x0b];
+        let mut code = vec![1];
+        encode_leb_u32(func_body.len() as u32, &mut code);
+        code.extend_from_slice(&func_body);
+        encode_wasm_section(10, &code, &mut wasm);
+
+        let mut data_bytes = Vec::with_capacity(16 + payload.len());
+        data_bytes.extend_from_slice(&16u32.to_le_bytes());
+        data_bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        data_bytes.extend_from_slice(&[0u8; 8]);
+        data_bytes.extend_from_slice(payload);
+        let mut data = vec![1, 0x00, 0x41, 0, 0x0b];
+        encode_leb_u32(data_bytes.len() as u32, &mut data);
+        data.extend_from_slice(&data_bytes);
+        encode_wasm_section(11, &data, &mut wasm);
+        wasm
+    }
+
+    fn init_subject_store(store: &Store, generation: &RuntimeGeneration) -> Result<(TaskRecord, AuthorityRef)> {
+        let ledger_id = store.ledger.ledger_id();
+        let agent_id = EntityId::new();
+        let genesis_id = EntityId::new();
+        let installation_id = EntityId::new();
+        let seal = |value: &serde_json::Value| -> Result<ObjectRef> {
+            Ok(store
+                .cas
+                .seal_object(&serde_json::to_vec(value)?, "application/json", "test", "json", 1)?
+                .object)
+        };
+        let seed_manifest = seal(&serde_json::json!({ "kind": "seed_manifest" }))?;
+        let genesis = SubjectGenesis {
+            genesis_id,
+            subject_id: agent_id,
+            bootstrap_id: EntityId::new(),
+            launch_id: EntityId::new(),
+            seed_manifest_ref: seed_manifest.clone(),
+            initial_profile_ref: seal(&serde_json::json!({ "kind": "model_profile" }))?,
+            home_manifest_ref: seal(&serde_json::json!({ "kind": "home" }))?,
+            bootstrap_event_ref: seal(&serde_json::json!({
+                "event": "bootstrap",
+                "kind": "genesis",
+                "installation_id": installation_id,
+                "seed_manifest_ref": seed_manifest,
+            }))?,
+            created_commit: CommitRef::new(ledger_id, LedgerSeq(0)),
+        };
+        let first_step_id = EntityId::new();
+        let branch_id = BranchId::new();
+        let head = SubjectBranchHead {
+            branch_origin: None,
+            agent_id,
+            branch_id: branch_id.clone(),
+            subject_root_task_id: EntityId::new(),
+            controller_epoch: ControllerEpoch(1),
+            software_generation: generation.clone(),
+            genesis_ref: GenesisRef { ledger_id, genesis_id },
+            committed_step_no: 0,
+            committed_step_id: None,
+            committed_at: CommitRef::new(ledger_id, LedgerSeq(0)),
+            next_step_id: first_step_id,
+            mode: SubjectMode::Active,
+            mode_reason_ref: None,
+            record_revision: RecordRevision(0),
+        };
+        let first_step = SubjectStep {
+            step_id: first_step_id,
+            branch_id: branch_id.clone(),
+            step_no: 1,
+            expected_parent_commit: genesis.created_commit,
+            controller_epoch: ControllerEpoch(1),
+            software_generation: generation.clone(),
+            state: SubjectStepState::Planned,
+            input_plan_ref: None,
+            context_revision: None,
+            active_request_id: None,
+            active_attempt_id: None,
+            model_result_ref: None,
+            model_outcome_ref: None,
+            decision_ref: None,
+            commit_ref: None,
+            retry_reason_ref: None,
+            record_revision: RecordRevision(0),
+            created_by_step_id: None,
+        };
+        let root_task = TaskRecord::subject_root(
+            head.subject_root_task_id,
+            agent_id,
+            seed_manifest,
+            genesis.created_commit,
+        );
+        store.initialize_genesis_with(&genesis, &head, &first_step, &root_task, None)?;
+        store.start_subject_dispatcher()?;
+        let authority = AuthorityRef {
+            delegation_id: root_task.task_id,
+            delegation_revision: RecordRevision(0),
+            decision_ref: EntityId(branch_id.0),
+        };
+        Ok((root_task, authority))
+    }
+
+    /// End-to-end V1-05 self-plugin lifecycle in ONE live runtime session
+    /// without restarting the process:
+    /// detect gap -> build isolated WASI plugin (preserving dirty host worktree)
+    /// -> verify exact CAS bytes/digest -> durable prepare/publish/attach
+    /// -> live discovery on PLUGIN_RUNTIME_SERVICE -> execute to complete task
+    /// -> fault retirement/rollback keeping prior receipts readable.
+    #[tokio::test(flavor = "current_thread")]
+    async fn end_to_end_v1_05_natural_task_self_plugin_lifecycle_without_restart() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-v1-05-e2e-{}", EntityId::new()));
+        std::fs::create_dir_all(dir.join("home"))?;
+        let outcome = async {
+            let gen_live = RuntimeGeneration::new("gen-live-v105");
+            let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+            let (root_task, authority) = init_subject_store(&store, &gen_live)?;
+            let mut node = crate::node_sync::open_node(&dir, &store)?;
+
+            // Boot ONE live runtime session (Supervisor + PLUGIN_RUNTIME_SERVICE + WasiExecHandler).
+            let supervisor = Supervisor::new(gen_live.clone());
+            supervisor.publish_services().await?;
+            supervisor
+                .runtime
+                .attach_hook_graph(Arc::clone(&supervisor.hooks));
+            supervisor
+                .spawn(NativeChildPlugin, (Arc::clone(&store), gen_live.clone()))
+                .await?;
+            let mut home_mount = shenko_wasm::MountSpec::new(
+                dir.join("home"),
+                "/home",
+                shenko_wasm::MountMode::ReadOnly,
+                true,
+                false,
+            );
+            home_mount.withdraw_write();
+            let wasi_handler: Arc<dyn NativeTaskHandler> = Arc::new(WasiExecHandler::new(
+                Arc::clone(&store),
+                vec![home_mount],
+                dir.clone(),
+            ));
+            supervisor
+                .spawn(NativeTaskHandlerPlugin, wasi_handler)
+                .await?;
+            let native_child = supervisor.context().try_service::<NativeChildService>()?;
+            let live_runtime = supervisor.context().try_service::<PluginRuntime>()?;
+
+            // 1. Detect capability gap in the live runtime.
+            ensure!(live_runtime.capability("wasi.tool.csv-rollup").is_none());
+            let gap_call = native_child
+                .call_tool(
+                    &ChildToolCall {
+                        call_id: "gap-detect-1".into(),
+                        task_id: EntityId::new(),
+                        kind: "wasi.exec".into(),
+                        definition_version: 2,
+                        input: serde_json::json!({
+                            "tool": "csv-rollup",
+                            "mount_profile": "read_only"
+                        }),
+                    },
+                    &root_task,
+                    &authority,
+                )
+                .await?;
+            ensure!(gap_call.outcome == "failed");
+            let gap_err = gap_call
+                .result
+                .as_ref()
+                .and_then(|v| v.get("error"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            ensure!(
+                gap_err.contains("TOOL_UNAVAILABLE:csv-rollup"),
+                "expected honest capability gap refusal, got: {gap_call:?}"
+            );
+
+            // 2. Prepare a host git repository with dirty edits and build the
+            //    WASI plugin inside an isolated git worktree + exclusive .shenko-builds/<build_id>.
+            let host_repo = dir.join("host-repo");
+            std::fs::create_dir_all(&host_repo)?;
+            std::fs::write(host_repo.join("README.md"), "clean base\n")?;
+            git_ok(&host_repo, &["init"])?;
+            git_ok(&host_repo, &["add", "."])?;
+            git_ok(&host_repo, &["commit", "-m", "base"])?;
+            // Dirty host repo: modified tracked file + untracked work-in-progress file.
+            std::fs::write(host_repo.join("README.md"), "dirty tracked edit\n")?;
+            std::fs::write(host_repo.join("host-wip.txt"), "do not touch\n")?;
+
+            let builder = BuildProvider::new(host_repo.clone())
+                .with_worktree_parent(dir.join("isolated-worktrees"));
+            let host_before = builder.snapshot_host_worktree().await?;
+            ensure!(host_before.dirty, "host repo must start dirty to prove preservation");
+            let worktree = builder
+                .create_worktree("self-plugin/csv-rollup-v1", "HEAD")
+                .await?;
+            let (build_id, owned_build_dir) =
+                BuildProvider::allocate_owned_build_dir(&dir.join("build-targets"))?;
+            let built_wasm_bytes = real_wasi_stdout_module(b"rollup_sum=42\n");
+            let built_wasm_path = owned_build_dir.join("csv-rollup.wasm");
+            std::fs::write(&built_wasm_path, &built_wasm_bytes)?;
+            let build_receipt = builder
+                .verify_isolated_wasi_artifact(
+                    &worktree,
+                    build_id,
+                    &owned_build_dir,
+                    &built_wasm_path,
+                    host_before.clone(),
+                )
+                .await?;
+            ensure!(build_receipt.host_worktree_preserved);
+            ensure!(build_receipt.host_before == build_receipt.host_after);
+            ensure!(
+                build_receipt.imports == vec!["wasi_snapshot_preview1.fd_write".to_string()],
+                "unexpected observed WASI imports: {:?}",
+                build_receipt.imports
+            );
+            builder.remove_worktree(&worktree).await?;
+            // Host dirty files remain byte-for-byte intact.
+            ensure!(std::fs::read_to_string(host_repo.join("README.md"))? == "dirty tracked edit\n");
+            ensure!(std::fs::read_to_string(host_repo.join("host-wip.txt"))? == "do not touch\n");
+
+            // 3 & 4. Seal build receipt in CAS, verify exact CAS bytes/digest,
+            //    install via durable prepare -> publish -> attach, and discover
+            //    LIVE on PLUGIN_RUNTIME_SERVICE without restarting the runtime.
+            let build_receipt_ref = store
+                .cas
+                .seal_object(
+                    &serde_json::to_vec(&build_receipt)?,
+                    "application/json",
+                    "wasm-plugin",
+                    "wasi-build-receipt",
+                    1,
+                )?
+                .object;
+            let rev_before = live_runtime.revision();
+            let handle = install_live_wasi_plugin(
+                &supervisor,
+                &store,
+                &mut node,
+                &dir.join("tools"),
+                &WasiPluginInstallRequest {
+                    name: "csv-rollup".into(),
+                    version: "0.1.0".into(),
+                    entrypoint: "/tools/csv-rollup".into(),
+                    source: ToolSource {
+                        uri: format!("git+file://{}#{}", host_repo.display(), build_receipt.worktree_head_sha),
+                        release: "0.1.0".into(),
+                        provenance: format!("isolated_worktree:{}", build_receipt.build_id),
+                    },
+                    license: Some("MIT".into()),
+                    expected_digest: Some(build_receipt.artifact_digest.clone()),
+                    expected_sha256: Some(build_receipt.artifact_sha256.clone()),
+                    artifact_path: build_receipt.artifact_path.clone(),
+                    capabilities: shenko_node::PackageDeclaration::unrecorded(),
+                    sync_environment: true,
+                },
+                "Compute CSV rollups inside WasmRuntime",
+                vec![build_receipt_ref.clone()],
+            )
+            .await?;
+
+            // Exact CAS bytes/digest verified; live discovery works with ZERO restart.
+            ensure!(handle.installed.cas_object.digest == build_receipt.artifact_digest);
+            ensure!(store.cas.read_object(&handle.installed.cas_object.digest)? == built_wasm_bytes);
+            ensure!(live_runtime.revision() > rev_before);
+            let live_provider = live_runtime
+                .provider("wasi.tool.csv-rollup")
+                .context("live provider missing after zero-restart attach")?;
+            ensure!(live_provider.health == ProviderHealth::Installed);
+            ensure!(live_runtime.capability("wasi.tool.csv-rollup").is_some_and(|c| c.enabled));
+            ensure!(live_runtime.help("wasi.tool.csv-rollup").is_some());
+
+            let durable_attached = store
+                .plugin_root_record(handle.installation_id)?
+                .context("durable plugin root record missing")?;
+            ensure!(durable_attached.phase == PluginRootPhase::Attached);
+            ensure!(durable_attached.admits_new_calls(&gen_live));
+            ensure!(store.plugin_root_admissions(handle.installation_id)?.len() == 3);
+
+            // 5. Execute the newly installed WASI plugin in the SAME live session
+            //    to complete the natural task!
+            let exec_call = native_child
+                .call_tool(
+                    &ChildToolCall {
+                        call_id: "complete-task-1".into(),
+                        task_id: EntityId::new(),
+                        kind: "wasi.exec".into(),
+                        definition_version: 2,
+                        input: serde_json::json!({
+                            "tool": "csv-rollup",
+                            "mount_profile": "read_only"
+                        }),
+                    },
+                    &root_task,
+                    &authority,
+                )
+                .await?;
+            ensure!(
+                exec_call.outcome == "succeeded",
+                "expected WASI plugin execution to succeed, got: {exec_call:?}"
+            );
+            let exec_result = exec_call.result.as_ref().context("exec result missing")?;
+            ensure!(exec_result["exit_code"] == 0);
+            ensure!(exec_result["stdout_utf8"] == "rollup_sum=42\n");
+            let stdout_ref: ObjectRef = serde_json::from_value(exec_result["stdout_ref"].clone())?;
+            ensure!(store.cas.read_object(&stdout_ref.digest)? == b"rollup_sum=42\n");
+            let exec_op = store.external_operation(exec_call.operation_id)?;
+            ensure!(exec_op.state == OperationState::Resolved);
+            ensure!(exec_op.outcome == Some(OperationOutcome::Succeeded));
+
+            // Promote provider health to Healthy only after real execution succeeded.
+            handle.mark_verified_healthy(&supervisor)?;
+            ensure!(
+                live_runtime
+                    .provider("wasi.tool.csv-rollup")
+                    .context("provider missing")?
+                    .health
+                    == ProviderHealth::Healthy
+            );
+
+            // 6. Retire/rollback cleanly on fault without restart while keeping
+            //    all prior receipts and CAS objects readable.
+            let installation_id = handle.installation_id;
+            let cas_artifact_ref = handle.installed.cas_object.clone();
+            let retired = handle
+                .retire_and_rollback(
+                    &supervisor,
+                    &store,
+                    &mut node,
+                    "post-execution fault rollback",
+                    vec![build_receipt_ref.clone()],
+                )
+                .await?;
+            ensure!(retired.phase == PluginRootPhase::Retired);
+            ensure!(retired.artifact_retained && retired.evidence_retained);
+            ensure!(!retired.admits_new_calls(&gen_live));
+            ensure!(
+                store.plugin_root_admissions(installation_id)?.len() == 4,
+                "prepare + publish + attach + retire must produce 4 durable admissions"
+            );
+            ensure!(live_runtime.provider("wasi.tool.csv-rollup").is_none());
+            ensure!(live_runtime.capability("wasi.tool.csv-rollup").is_none());
+            ensure!(live_runtime.help("wasi.tool.csv-rollup").is_none());
+
+            // Post-retirement calls are refused loudly (both bare name and name@version).
+            let post_retire = native_child
+                .call_tool(
+                    &ChildToolCall {
+                        call_id: "after-retire-1".into(),
+                        task_id: EntityId::new(),
+                        kind: "wasi.exec".into(),
+                        definition_version: 2,
+                        input: serde_json::json!({
+                            "tool": "csv-rollup@0.1.0",
+                            "mount_profile": "read_only"
+                        }),
+                    },
+                    &root_task,
+                    &authority,
+                )
+                .await?;
+            ensure!(post_retire.outcome == "failed");
+            let retire_err = post_retire
+                .result
+                .as_ref()
+                .and_then(|v| v.get("error"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            ensure!(
+                retire_err.contains("TOOL_DISABLED")
+                    || retire_err.contains("TOOL_RETIRED")
+                    || retire_err.contains("TOOL_UNAVAILABLE"),
+                "expected post-retirement refusal, got: {post_retire:?}"
+            );
+
+            // Historical operation, evidence receipt, stdout CAS bytes, build receipt,
+            // and WASI artifact bytes all remain readable after retirement!
+            let historic_op = store.external_operation(exec_call.operation_id)?;
+            ensure!(historic_op.outcome == Some(OperationOutcome::Succeeded));
+            let historic_evidence_ref = exec_call
+                .evidence_ref
+                .as_ref()
+                .context("historical evidence_ref missing")?;
+            ensure!(!store.cas.read_object(&historic_evidence_ref.digest)?.is_empty());
+            ensure!(store.cas.read_object(&stdout_ref.digest)? == b"rollup_sum=42\n");
+            ensure!(store.cas.read_object(&build_receipt_ref.digest)?.len() as u64 == build_receipt_ref.bytes);
+            ensure!(store.cas.read_object(&cas_artifact_ref.digest)? == built_wasm_bytes);
+
+            supervisor.stop().await?;
+            Ok(())
+        }
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        outcome
     }
 }

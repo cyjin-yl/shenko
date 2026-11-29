@@ -417,9 +417,21 @@ fn copy_dir_tree(src: &Path, dst: &Path, skip_db: &Path, installation_root: &Pat
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let src_path = entry.path();
-        if src == installation_root && matches!(entry.file_name().to_str(),
-            Some("versions" | "cas" | "node" | "current-slot" | "update-control.json"
-                | shenko_types::installation::MUTATION_LOCK_FILENAME)) {
+        let name = entry.file_name();
+        if src == installation_root && name.to_str().is_some_and(|name| {
+            matches!(
+                name,
+                "versions"
+                    | "cas"
+                    | "node"
+                    | "current-slot"
+                    | "update-control.json"
+                    | "recovery-programs"
+                    | shenko_types::installation::MUTATION_LOCK_FILENAME
+            ) || name.starts_with("update-handoff-")
+                || name.starts_with(".update-control-")
+                || name.starts_with(".current-slot.stage-")
+        }) {
             continue;
         }
         if is_sqlite_file(&src_path, skip_db) {
@@ -488,6 +500,52 @@ pub fn sanitize_generation(generation: &RuntimeGeneration) -> String {
         .collect();
     format!("{}-{}", sanitized.trim_matches('.').chars().take(48).collect::<String>(),
         Digest::blake3(generation.0.as_bytes()).to_string().replace(':', "-"))
+}
+
+/// Publish a retained executable atomically without leaving a partial target
+/// on crash. If the target already exists, callers still verify its bytes.
+pub(crate) fn retain_file_no_replace(
+    directory: &Path,
+    name: &str,
+    bytes: &[u8],
+    permissions: Option<fs::Permissions>,
+) -> Result<PathBuf> {
+    use std::io::Write;
+    let target = directory.join(name);
+    if target.exists() {
+        return Ok(target);
+    }
+    let staged = directory.join(format!(".{name}.stage-{}", uuid::Uuid::new_v4()));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)?;
+        file.write_all(bytes)?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&staged);
+        return Err(error.into());
+    }
+    match rename_no_replace(&staged, &target) {
+        Ok(()) => {
+            fs::File::open(directory)?.sync_all()?;
+            Ok(target)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&staged);
+            Ok(target)
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&staged);
+            Err(error.into())
+        }
+    }
 }
 
 #[cfg(any(

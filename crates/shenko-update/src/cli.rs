@@ -132,6 +132,10 @@ pub async fn execute(command: UpdateCommand, service: &UpdateService, agent_id: 
                             args.split_whitespace().map(|part| part.to_string()).collect()
                         })
                         .unwrap_or_default(),
+                    timeout_ms: None,
+                    probe_timeout_ms: None,
+                    jobs: None,
+                    target_dir: None,
                 },
                 (None, Some(artifact)) => CandidateSource::Prebuilt { path: artifact },
                 _ => bail!("prepare needs exactly one of --source-dir or --artifact"),

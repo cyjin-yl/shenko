@@ -48,7 +48,7 @@ use shenko_types::installation::{InstallationDomain, InstallationPermit};
 use shenko_types::object::{ArtifactRef, Digest, ObjectRef, SchemaRef, VersionRef};
 use shenko_types::subject::{SubjectBranchHead, SubjectMode};
 
-use crate::build::{BuildOutcome, BuildProvider, CandidateArtifact};
+use crate::build::{BuildOutcome, BuildProvider};
 use crate::migration::{self, ImportReport};
 use crate::slots::{self, AbSlot, SlotLayout, SLOT_DB_FILENAME};
 use crate::smoke::{self, SmokeReport};
@@ -199,6 +199,14 @@ pub enum CandidateSource {
         profile: crate::build::BuildProfile,
         target: Option<String>,
         extra_args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        probe_timeout_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        jobs: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_dir: Option<PathBuf>,
     },
     /// Accept an artifact that was built elsewhere.
     Prebuilt { path: PathBuf },
@@ -890,6 +898,143 @@ impl UpdateService {
         Ok((executable, digest))
     }
 
+    /// The retained rollback program this rollback will reinstate, re-verified
+    /// against its immutable sealed closure and state copy.
+    ///
+    /// Checked both before quiescing the live generation and again under the
+    /// installation permit immediately before `activate_successor_under`, so a
+    /// tampered slot manifest or mutated retained binary can never quiesce the
+    /// working runtime or receive selector authority.
+    fn verified_rollback_program(
+        &self,
+        record: &ActivationRecord,
+        previous_slot: &Path,
+    ) -> UpdateResult<(PathBuf, Digest, serde_json::Value)> {
+        let closure_bytes = self.store.cas.read_object(&record.recovery_closure_ref.digest)
+            .map_err(anyhow::Error::from)?;
+        ensure!(
+            Digest::blake3(&closure_bytes) == record.recovery_closure_ref.digest
+                && closure_bytes.len() as u64 == record.recovery_closure_ref.bytes,
+            "the activation recovery closure does not match its sealed reference"
+        );
+        let closure: serde_json::Value = serde_json::from_slice(&closure_bytes)
+            .context("the activation recovery closure is not readable JSON")?;
+        ensure!(
+            closure.get("schema_version").and_then(|value| value.as_u64()) == Some(1),
+            "unsupported activation recovery closure schema"
+        );
+
+        let state_bytes = self.store.cas.read_object(&record.from_state_ref.digest)
+            .map_err(anyhow::Error::from)?;
+        ensure!(
+            Digest::blake3(&state_bytes) == record.from_state_ref.digest
+                && state_bytes.len() as u64 == record.from_state_ref.bytes,
+            "the retained rollback state copy does not match its sealed reference"
+        );
+        let state: PreparedStateCopy = serde_json::from_slice(&state_bytes)
+            .context("the retained rollback state copy has no readable slot binding")?;
+        ensure!(state.schema_version == 1, "unsupported retained state-copy schema");
+        ensure!(
+            state.generation == record.from_generation
+                && same_slot_path(&state.slot_dir, previous_slot)
+                && same_slot_path(&state.db_path, &previous_slot.join(SLOT_DB_FILENAME)),
+            "the sealed retained state copy does not name this activation's previous generation and slot"
+        );
+        let versions = self.data_dir.join("versions");
+        ensure!(
+            same_slot_path(previous_slot, &self.data_dir)
+                || previous_slot
+                    .parent()
+                    .is_some_and(|parent| same_slot_path(parent, &versions)),
+            "retained rollback slot is outside this installation's declared slot roots"
+        );
+
+        let manifest = slots::read_slot_manifest(previous_slot).map_err(anyhow::Error::from)?;
+        ensure!(
+            manifest.schema_version == slots::SlotManifest::SCHEMA_VERSION,
+            "unsupported retained rollback slot manifest schema"
+        );
+        ensure!(
+            manifest.generation == record.from_generation.0,
+            "the retained slot manifest names generation {}, not rollback target {}",
+            manifest.generation,
+            record.from_generation.0
+        );
+        let resolve_program = |path: PathBuf| {
+            if path.is_absolute() { path } else { previous_slot.join(path) }
+        };
+        let executable = resolve_program(PathBuf::from(
+            manifest.artifact_path.context("retained rollback executable missing")?,
+        ));
+        let manifest_digest = manifest
+            .artifact_digest
+            .context("retained rollback digest missing")?;
+
+        let matches_from_slot = closure
+            .get("from_slot")
+            .and_then(|value| value.as_str())
+            .is_some_and(|from_slot| same_slot_path(Path::new(from_slot), previous_slot));
+        let matches_to_slot = closure
+            .get("to_slot")
+            .and_then(|value| value.as_str())
+            .is_some_and(|to_slot| same_slot_path(Path::new(to_slot), previous_slot));
+
+        if closure.get("rollback_of").is_none() || matches_from_slot {
+            if let Some(from_slot) = closure.get("from_slot").and_then(|value| value.as_str()) {
+                ensure!(
+                    same_slot_path(Path::new(from_slot), previous_slot),
+                    "the sealed recovery closure from_slot does not match the rollback target slot"
+                );
+            }
+            if let Some(from_artifact) = closure.get("from_artifact").filter(|value| !value.is_null()) {
+                let route_ref: ObjectRef = serde_json::from_value(from_artifact.clone())
+                    .context("the sealed recovery closure from_artifact reference is malformed")?;
+                let route_bytes = self.store.cas.read_object(&route_ref.digest)
+                    .map_err(anyhow::Error::from)?;
+                ensure!(
+                    Digest::blake3(&route_bytes) == route_ref.digest
+                        && route_bytes.len() as u64 == route_ref.bytes,
+                    "the sealed previous route authority does not match its CAS reference"
+                );
+                let from_route: RouteAuthority = serde_json::from_slice(&route_bytes)
+                    .context("the sealed previous route authority is unreadable")?;
+                ensure!(
+                    from_route.schema_version == RouteAuthority::SCHEMA_VERSION
+                        && from_route.agent_id == record.agent_id
+                        && from_route.generation == record.from_generation,
+                    "the sealed previous route authority does not bind this activation's previous generation"
+                );
+                ensure!(
+                    manifest_digest == from_route.artifact_digest,
+                    "the retained slot manifest digest does not match the sealed previous route authority"
+                );
+            }
+        } else {
+            ensure!(
+                matches_to_slot || closure.get("to_slot").is_none(),
+                "the sealed recovery closure to_slot does not match the rollback target slot"
+            );
+            if let Some(to_artifact) = closure.get("to_artifact").filter(|value| !value.is_null()) {
+                let prepared: PreparedProgram = serde_json::from_value(to_artifact.clone())
+                    .context("the sealed recovery closure to_artifact binding is malformed")?;
+                ensure!(
+                    manifest_digest == prepared.digest,
+                    "the retained slot manifest digest does not match the sealed target artifact digest"
+                );
+            }
+        }
+
+        let bytes = std::fs::read(&executable).with_context(|| {
+            format!("retained rollback executable {} is unreadable", executable.display())
+        })?;
+        ensure!(
+            Digest::blake3(&bytes) == manifest_digest,
+            "retained rollback executable {} does not match its verified digest",
+            executable.display()
+        );
+        Ok((executable, manifest_digest, closure))
+    }
+
     fn authority_snapshot(&self) -> UpdateResult<serde_json::Value> {
         let source = self.claim_source.as_ref()
             .ok_or_else(|| anyhow!("AUTHORITY_UNBOUND: runtime must bind its node or explicit local branch"))?;
@@ -1381,24 +1526,25 @@ impl UpdateService {
             "previous runnable artifact differs from its committed route");
         let recovery_dir = self.data_dir.join("recovery-programs").join(previous_route.artifact_digest.to_string().replace(':', "-"));
         std::fs::create_dir_all(&recovery_dir)?;
-        let retained_program = recovery_dir.join("shenko");
-        if !retained_program.exists() {
-            use std::io::Write;
-            let mut retained = std::fs::OpenOptions::new().write(true).create_new(true).open(&retained_program)?;
-            retained.write_all(&previous_bytes)?;
-            retained.set_permissions(std::fs::metadata(&previous_route.artifact_path)?.permissions())?;
-            retained.sync_all()?;
-            std::fs::File::open(&recovery_dir)?.sync_all()?;
-        }
+        let permissions = std::fs::metadata(&previous_route.artifact_path)?.permissions();
+        let retained_program = slots::retain_file_no_replace(
+            &recovery_dir,
+            "shenko",
+            &previous_bytes,
+            Some(permissions),
+        ).map_err(anyhow::Error::from)?;
         ensure!(Digest::blake3(&std::fs::read(&retained_program)?) == previous_route.artifact_digest,
             "retained previous executable is incomplete or corrupt");
-        slots::write_slot_manifest(&self.live_slot, &slots::SlotManifest {
-            schema_version: slots::SlotManifest::SCHEMA_VERSION,
-            generation: current.generation.0.clone(), cas_dir: self.cas_dir.to_string_lossy().into_owned(),
-            artifact_path: Some(retained_program.to_string_lossy().into_owned()),
-            artifact_digest: Some(previous_route.artifact_digest), copied_through_seq: None,
-            created_at: chrono::Utc::now().to_rfc3339(),
-        }).map_err(anyhow::Error::from)?;
+        {
+            let permit = self.store.acquire_installation_permit()?;
+            slots::write_slot_manifest_under(&self.live_slot, &slots::SlotManifest {
+                schema_version: slots::SlotManifest::SCHEMA_VERSION,
+                generation: current.generation.0.clone(), cas_dir: self.cas_dir.to_string_lossy().into_owned(),
+                artifact_path: Some(retained_program.to_string_lossy().into_owned()),
+                artifact_digest: Some(previous_route.artifact_digest), copied_through_seq: None,
+                created_at: chrono::Utc::now().to_rfc3339(),
+            }, publication, permit.as_ref()).map_err(anyhow::Error::from)?;
+        }
 
         // The receipt names the original source of this preparation even if
         // the subject advances while the bounded compiler process is running.
@@ -1410,6 +1556,10 @@ impl UpdateService {
                 profile,
                 target,
                 extra_args,
+                timeout_ms,
+                probe_timeout_ms,
+                jobs,
+                target_dir,
             } => {
                 let build_request = crate::build::BuildRequest {
                     source_dir: source_dir.clone(),
@@ -1418,6 +1568,10 @@ impl UpdateService {
                     target: target.clone(),
                     extra_args: extra_args.clone(),
                     binary_name: "shenko".to_string(),
+                    timeout_ms: *timeout_ms,
+                    probe_timeout_ms: *probe_timeout_ms,
+                    jobs: *jobs,
+                    target_dir: target_dir.clone(),
                 };
                 self.builder.build(&build_request).await
             }
@@ -1981,10 +2135,18 @@ impl UpdateService {
                 expected_selector_revision
             );
         }
+        ensure!(current.generation == record.to_generation, "rollback source is not the currently selected generation");
+        let from_slot = self.live_slot.join(SLOT_DB_FILENAME);
+        let previous_slot = self.state_slot(&record.from_state_ref)?;
+        let to_slot = previous_slot.join(SLOT_DB_FILENAME);
+        // Verify the retained rollback closure and binary BEFORE quiescing the
+        // live generation so tampering or missing custody never stops the
+        // working runtime.
+        let (retained_executable, _, mut recovery) = self.verified_rollback_program(&record, &previous_slot)?;
 
         // 1. Fence the newer writer: it must not produce more facts while we
         //    take its state.
-        let quiesce_request = self.quiesce_subject(record.agent_id, request_id, publication).await?;
+        let _quiesce_request = self.quiesce_subject(record.agent_id, request_id, publication).await?;
         let participants = self
             .participants
             .quiesce_all()
@@ -1993,33 +2155,25 @@ impl UpdateService {
 
         // 2. Use the declared typed recovery/conflict units. Never overwrite
         // a conflicting task/effect closure as a generic row merge.
-        ensure!(current.generation == record.to_generation, "rollback source is not the currently selected generation");
-        let from_slot = self.live_slot.join(SLOT_DB_FILENAME);
-        let previous_slot = self.state_slot(&record.from_state_ref)?;
-        let to_slot = previous_slot.join(SLOT_DB_FILENAME);
         // Bring the retained copy current for its smoke. The final snapshot is
         // taken again under the cutover permit after that subprocess exits.
-        let initial_import = migration::import_rollback_delta(&from_slot, &to_slot, &self.cas_dir)
+        let initial_import = migration::import_rollback_delta_under(&from_slot, &to_slot, &self.cas_dir, publication, None)
             .map_err(anyhow::Error::from)?;
         if !initial_import.blocked_units.is_empty() {
             return Err(UpdateError::MigrationBlocked(initial_import.blocked_units));
         }
         ensure!(self.authority_snapshot()? == rollback_authority,
             "rollback authority changed during catchup");
-        let recovery_bytes = self.store.cas.read_object(&record.recovery_closure_ref.digest).map_err(anyhow::Error::from)?;
-        let mut recovery: serde_json::Value = serde_json::from_slice(&recovery_bytes).map_err(anyhow::Error::from)?;
         recovery["authority"] = rollback_authority.clone();
         recovery["rollback_of"] = serde_json::to_value(record.activation_id).map_err(anyhow::Error::from)?;
         let rollback_recovery = self.seal_json(&recovery, "activation", "recovery-closure")?;
 
-        // 3. A new activation record back to the old generation.
-        let previous_manifest = slots::read_slot_manifest(&previous_slot).map_err(anyhow::Error::from)?;
-        // The retained executable must pass its smoke against the older
-        // copy exactly like a forward candidate: a failed or absent report
-        // is an error and no rollback record is created for it. The working
-        // runtime stays selected and its quiesced writers are resumed.
+        // 3. Smoke the verified retained executable against the older copy
+        //    exactly like a forward candidate: a failed or absent report is an
+        //    error and no rollback record is created for it. The working
+        //    runtime stays selected and its quiesced writers are resumed.
         let rollback_smoke = smoke::launch_smoke(
-            Path::new(previous_manifest.artifact_path.as_ref().context("retained rollback executable missing")?),
+            &retained_executable,
             &previous_slot, &record.from_generation,
         ).await.map_err(|error| UpdateError::SmokeFailed(error.to_string()))?;
 
@@ -2028,6 +2182,9 @@ impl UpdateService {
         let reserved_authority = self.authority_snapshot_under(&permit)?;
         ensure!(reserved_authority == rollback_authority,
             "rollback authority changed before final selection");
+        // Re-verify the retained executable bytes and sealed custody under the
+        // cutover permit immediately before committing the rollback selector.
+        let (verified_executable, verified_digest, _) = self.verified_rollback_program(&record, &previous_slot)?;
         let import = migration::import_rollback_delta_under(&from_slot, &to_slot, &self.cas_dir, publication, Some(&permit))
             .map_err(anyhow::Error::from)?;
         if !import.blocked_units.is_empty() {
@@ -2071,20 +2228,19 @@ impl UpdateService {
             Some(&permit),
         )
         .map_err(UpdateError::Other)?;
+        let verified_executable_str = verified_executable.to_string_lossy().into_owned();
         let rollback_route = RouteAuthority {
             schema_version: RouteAuthority::SCHEMA_VERSION,
             agent_id: record.agent_id, generation: record.from_generation.clone(),
             active_epoch: rollback_record.target_epoch, selector_revision: current.selector_revision + 1,
             data_dir: self.data_dir.to_string_lossy().into_owned(),
             slot_dir: previous_slot.to_string_lossy().into_owned(),
-            artifact_path: previous_manifest.artifact_path.context("retained rollback program missing")?,
-            artifact_digest: previous_manifest.artifact_digest.context("retained rollback digest missing")?,
-            launch_command: Vec::new(), primary_claim: rollback_record.expected_primary_claim.clone(),
+            artifact_path: verified_executable_str.clone(),
+            artifact_digest: verified_digest,
+            launch_command: vec![verified_executable_str, "--data-dir".into(),
+                self.data_dir.to_string_lossy().into_owned(), "start".into()],
+            primary_claim: rollback_record.expected_primary_claim.clone(),
             activation_id: Some(rollback_record.activation_id),
-        };
-        let rollback_route = RouteAuthority {
-            launch_command: vec![rollback_route.artifact_path.clone(), "--data-dir".into(),
-                self.data_dir.to_string_lossy().into_owned(), "start".into()], ..rollback_route
         };
         let rollback_route_ref = self.seal_json(&rollback_route, "activation", "route-authority")?;
         old_store.create_activation_record_under(&rollback_record, publication, Some(&permit))?;
