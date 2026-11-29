@@ -796,6 +796,8 @@ mod tests {
             default_max_tokens: 1024,
             serializer_revision: 1,
             process_generation: None,
+            api_protocol: None,
+            compat: None,
         }
     }
 

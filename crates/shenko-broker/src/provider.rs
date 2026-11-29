@@ -6,16 +6,20 @@
 //! streaming, token counting and Batch. The credential method is a property
 //! of the binding, so the same account is used the same way on every path.
 use anyhow::{Result, anyhow};
+#[cfg(test)]
 use std::collections::BTreeMap;
 use tracing::{info, instrument};
 
 use crate::anthropic_rules::{
-    ANTHROPIC_API_VERSION, AnthropicRuleViolation, ProviderCitation, validate_messages,
-    validate_native_options,
+    ANTHROPIC_API_VERSION, AnthropicRuleViolation, validate_messages,
 };
 use crate::capability::{
     BackendCapabilitySnapshot, CacheSurfaces, CapacityEntry, CapacityUnit, DeclaredCapability,
     ProviderCapabilityDeclaration, QuotaSurfaces, classify_operations,
+};
+use crate::compat::{
+    AnthropicMessagesCompat, ProviderAdapter, ProviderCompat, apply_extra_headers,
+    apply_profile_auth, check_http_response, drive_sse_stream, resolve_declared_effort,
 };
 use crate::profile::{
     AuthBinding, AuthMethod, BackendFamily, ProviderProfile, SamplingCapabilities, TransportKind,
@@ -23,14 +27,10 @@ use crate::profile::{
 };
 use crate::registry::{ProviderRuntime, TokenCount};
 use crate::request::{
-    InferencePart, InferencePayload, InferenceRequest, InferenceResponse, ProviderBinding,
-    ProviderRejection, ProviderWireError, TokenUsage, base64_image_bytes, validate_image_part,
+    InferencePayload, InferenceRequest, InferenceResponse, ProviderBinding, ProviderWireError,
 };
-use crate::stream::{
-    BoundedStreamPublisher, SseDecoder, StreamEvent, StreamOutcome, parse_anthropic_frame,
-};
+use crate::stream::{BoundedStreamPublisher, StreamOutcome};
 
-pub(crate) const ANTHROPIC_API_VERSION_HEADER: &str = ANTHROPIC_API_VERSION;
 const DEFAULT_MODEL: &str = "claude-opus-5-5";
 pub(crate) const SERIALIZER_REVISION: u32 = 3;
 
@@ -118,6 +118,17 @@ impl AnthropicProvider {
         self
     }
 
+    /// Attach explicit `pi-ai`-style Anthropic Messages compatibility overrides
+    /// (`Declared` provenance). Switches to `ProviderBinding::Profile` so the
+    /// sealed request freezes the exact compat configuration (§47.3).
+    pub fn with_compat(mut self, compat: AnthropicMessagesCompat) -> Self {
+        self.profile = self
+            .profile
+            .with_compat(ProviderCompat::AnthropicMessages(compat));
+        self.shape = BindingShape::Profile;
+        self
+    }
+
     pub fn from_env() -> Option<Self> {
         std::env::var("ANTHROPIC_API_KEY")
             .ok()
@@ -164,6 +175,9 @@ impl AnthropicProvider {
                 serializer_revision,
                 default_max_tokens,
             } => {
+                if self.shape == BindingShape::Profile || self.profile.compat.is_some() {
+                    return Err(ProviderWireError::BindingMismatch.into());
+                }
                 if base_url != &self.profile.endpoint_origin
                     || api_version != ANTHROPIC_API_VERSION
                     || credential_fingerprint.as_deref() != Some(self.credential_fingerprint().as_str())
@@ -191,20 +205,10 @@ impl AnthropicProvider {
         Ok(&req.provider_binding)
     }
 
-    /// The API version this binding speaks.
-    fn api_version(&self) -> &str {
-        self.profile.api_version.as_deref().unwrap_or(ANTHROPIC_API_VERSION)
-    }
-
     /// The request headers of this binding. The credential method is bound to
     /// the profile, so every path sends the same identity.
     fn apply_auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        let builder = builder.header("anthropic-version", self.api_version());
-        match self.profile.effective_auth() {
-            AuthMethod::Bearer => builder.header("authorization", format!("Bearer {}", self.api_key)),
-            AuthMethod::ApiKeyHeader => builder.header("x-api-key", &self.api_key),
-            AuthMethod::None => builder,
-        }
+        apply_profile_auth(builder, &self.profile, Some(&self.api_key))
     }
 
     fn client(&self) -> Result<reqwest::Client> {
@@ -225,16 +229,8 @@ impl AnthropicProvider {
         model: &str,
         stream: bool,
     ) -> Result<serde_json::Value> {
-        let rules = self.api_version();
-        validate_messages(&payload.messages, rules)
-            .map_err(|violation| ProviderWireError::MessageRule(violation.to_string()))?;
-        validate_native_options(&payload.native_options, rules)
-            .map_err(|violation| ProviderWireError::MessageRule(violation.to_string()))?;
-        let mut body = anthropic_body(payload, model)?;
-        if stream {
-            body["stream"] = serde_json::Value::Bool(true);
-        }
-        Ok(body)
+        let adapter = ProviderAdapter::for_profile(&self.profile);
+        Ok(adapter.project_request(payload, model, stream)?.body)
     }
 
     #[instrument(skip(self, req))]
@@ -242,65 +238,36 @@ impl AnthropicProvider {
         // The request's frozen binding is authoritative; ambient environment or
         // a provider-wide override cannot rewrite an in-flight request.
         self.validate_binding(req)?;
-        let payload = &req.payload;
-        let body = self.body(payload, req.provider_binding.model(), false)?;
+        let model = req.provider_binding.model();
+        let adapter = ProviderAdapter::for_profile(&self.profile);
+        let projected = adapter.project_request(&req.payload, model, false)?;
         let client = self.client()?;
 
-        let resp = self
-            .apply_auth(client.post(format!(
-                "{}/v1/messages",
-                self.profile.endpoint_origin.trim_end_matches('/')
-            )))
-            .header("content-type", "application/json")
-            .json(&body)
-            .send()
-            .await?;
+        let resp = apply_extra_headers(
+            self.apply_auth(client.post(adapter.endpoint_url(
+                &self.profile.endpoint_origin,
+                model,
+                false,
+            ))),
+            &projected.extra_headers,
+        )
+        .header("content-type", "application/json")
+        .json(&projected.body)
+        .send()
+        .await?;
 
-        // Retain only the exact rate-limit names the observer contract owns;
-        // every other response header is ignored.
-        let ratelimit_headers: Vec<(String, String)> = resp
-            .headers()
-            .iter()
-            .filter(|(name, _)| name.as_str().starts_with(crate::QUOTA_HEADER_PREFIX))
-            .map(|(name, value)| {
-                (name.as_str().to_string(), value.to_str().unwrap_or_default().to_string())
-            })
-            .collect();
-        if !resp.status().is_success() {
-            let status = resp.status();
-            if let Some(rejection) = ProviderRejection::from_status(status, ratelimit_headers) {
-                return Err(rejection.into());
-            }
-            return Err(anyhow!(
-                "Anthropic API HTTP {status}; terminal outcome unknown"
-            ));
-        }
-
+        let (resp, ratelimit_headers) = check_http_response(resp, "Anthropic API").await?;
         let raw_response = resp.text().await?;
-        let raw: serde_json::Value = serde_json::from_str(&raw_response)?;
-        let (content, reasoning, citations) = anthropic_content_and_citations(&raw);
+        let parsed = adapter.parse_response(raw_response, ratelimit_headers)?;
 
-        let stop_reason = raw["stop_reason"].as_str().unwrap_or_default().to_string();
-
-        let usage = raw["usage"].as_object().map(|u| TokenUsage {
-            input_tokens: u.get("input_tokens").and_then(|v| v.as_u64()),
-            output_tokens: u.get("output_tokens").and_then(|v| v.as_u64()),
-            cache_read_tokens: u.get("cache_read_input_tokens").and_then(|v| v.as_u64()),
-            cache_write_tokens: u
-                .get("cache_creation_input_tokens")
-                .and_then(|v| v.as_u64()),
-        });
-
-        info!(model=%self.profile.model_id, stop_reason=%stop_reason, in_tokens=?usage.as_ref().and_then(|u|u.input_tokens), out_tokens=?usage.as_ref().and_then(|u|u.output_tokens), "inference complete");
-        Ok(InferenceResponse {
-            content,
-            reasoning,
-            stop_reason,
-            raw_response,
-            usage,
-            ratelimit_headers,
-            citations,
-        })
+        info!(
+            model = %self.profile.model_id,
+            stop_reason = %parsed.response.stop_reason,
+            in_tokens = ?parsed.response.usage.as_ref().and_then(|u| u.input_tokens),
+            out_tokens = ?parsed.response.usage.as_ref().and_then(|u| u.output_tokens),
+            "inference complete"
+        );
+        Ok(parsed.response)
     }
 
     /// Count the tokens one request would send. The same version rules apply
@@ -379,96 +346,24 @@ impl AnthropicProvider {
         publisher: &BoundedStreamPublisher,
     ) -> Result<StreamOutcome> {
         self.validate_binding(req)?;
-        let body = self.body(&req.payload, req.provider_binding.model(), true)?;
+        let model = req.provider_binding.model();
+        let adapter = ProviderAdapter::for_profile(&self.profile);
+        let projected = adapter.project_request(&req.payload, model, true)?;
         let client = self.client()?;
-        let mut resp = self
-            .apply_auth(client.post(format!(
-                "{}/v1/messages",
-                self.profile.endpoint_origin.trim_end_matches('/')
-            )))
-            .header("content-type", "application/json")
-            .json(&body)
-            .send()
-            .await?;
-        let ratelimit_headers: Vec<(String, String)> = resp
-            .headers()
-            .iter()
-            .filter(|(name, _)| name.as_str().starts_with(crate::QUOTA_HEADER_PREFIX))
-            .map(|(name, value)| {
-                (name.as_str().to_string(), value.to_str().unwrap_or_default().to_string())
-            })
-            .collect();
-        if !resp.status().is_success() {
-            let status = resp.status();
-            if let Some(rejection) = ProviderRejection::from_status(status, ratelimit_headers) {
-                return Err(rejection.into());
-            }
-            return Err(anyhow!(
-                "Anthropic API HTTP {status}; terminal outcome unknown"
-            ));
-        }
-        let mut decoder = SseDecoder::new();
-        let mut raw_frames: Vec<String> = Vec::new();
-        let mut content = String::new();
-        let mut reasoning = String::new();
-        let mut stop_reason = String::new();
-        let mut usage: Option<TokenUsage> = None;
-        let mut events = 0u64;
-        let mut batches = 0u64;
-        let mut buffer: Vec<u8> = Vec::new();
-        while let Some(chunk) = resp.chunk().await? {
-            buffer.extend_from_slice(&chunk);
-            while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
-                let line: Vec<u8> = buffer.drain(..=position).collect();
-                let line = String::from_utf8_lossy(&line).to_string();
-                let Some(frame) = decoder.feed_line(&line) else { continue };
-                raw_frames.push(frame.data.clone());
-                for event in parse_anthropic_frame(&frame)? {
-                    events += 1;
-                    match &event {
-                        StreamEvent::TextDelta { text } => content.push_str(text),
-                        StreamEvent::ReasoningDelta { text } => reasoning.push_str(text),
-                        StreamEvent::MessageStop { stop_reason: reason } => {
-                            if !reason.is_empty() {
-                                stop_reason = reason.clone();
-                            }
-                        }
-                        StreamEvent::Usage { usage: reported } => {
-                            usage = Some(TokenUsage {
-                                input_tokens: reported.input_tokens.or_else(|| {
-                                    usage.as_ref().and_then(|usage| usage.input_tokens)
-                                }),
-                                output_tokens: reported.output_tokens.or_else(|| {
-                                    usage.as_ref().and_then(|usage| usage.output_tokens)
-                                }),
-                                cache_read_tokens: reported.cache_read_tokens.or_else(|| {
-                                    usage.as_ref().and_then(|usage| usage.cache_read_tokens)
-                                }),
-                                cache_write_tokens: reported.cache_write_tokens.or_else(|| {
-                                    usage.as_ref().and_then(|usage| usage.cache_write_tokens)
-                                }),
-                            });
-                        }
-                        _ => {}
-                    }
-                    publisher.push(event, now_ms())?;
-                    batches += 1;
-                }
-            }
-        }
-        Ok(StreamOutcome {
-            response: InferenceResponse {
-                content,
-                reasoning: (!reasoning.is_empty()).then_some(reasoning),
-                stop_reason,
-                raw_response: raw_frames.join("\n"),
-                usage,
-                ratelimit_headers,
-                citations: Vec::new(),
-            },
-            events,
-            batches,
-        })
+        let resp = apply_extra_headers(
+            self.apply_auth(client.post(adapter.endpoint_url(
+                &self.profile.endpoint_origin,
+                model,
+                true,
+            ))),
+            &projected.extra_headers,
+        )
+        .header("content-type", "application/json")
+        .json(&projected.body)
+        .send()
+        .await?;
+        let (resp, ratelimit_headers) = check_http_response(resp, "Anthropic API").await?;
+        drive_sse_stream(resp, &adapter, publisher, ratelimit_headers).await
     }
 }
 
@@ -536,6 +431,8 @@ fn anthropic_profile(
         default_max_tokens: crate::request::DEFAULT_MAX_TOKENS,
         serializer_revision: SERIALIZER_REVISION,
         process_generation: None,
+        api_protocol: None,
+        compat: None,
     }
 }
 
@@ -584,9 +481,7 @@ impl ProviderRuntime for AnthropicProvider {
         // This adapter serializes the pinned Messages API contract. Resolving
         // its exact native value is not a claim of remote model availability
         // or a guaranteed number of generated/thinking tokens.
-        if self.api_version() != ANTHROPIC_API_VERSION { return None; }
-        crate::effort::AnthropicEffort::from_name(requested)
-            .map(|level| crate::effort::ProviderEffort::AnthropicMessages { level })
+        resolve_declared_effort(&self.profile, requested)
     }
 
     async fn complete(&self, request: &InferenceRequest) -> Result<InferenceResponse> {
@@ -690,202 +585,13 @@ impl ProviderRuntime for AnthropicProvider {
     }
 }
 
-fn anthropic_body(payload: &InferencePayload, model: &str) -> Result<serde_json::Value> {
-    let mut messages = Vec::with_capacity(payload.messages.len());
-    for message in &payload.messages {
-        messages.push(serde_json::json!({
-            "role": message.role,
-            "content": anthropic_content(&message.parts)?,
-        }));
-    }
-
-    let mut body = serde_json::json!({
-        "model": model,
-        "max_tokens": payload.max_tokens.unwrap_or(crate::request::DEFAULT_MAX_TOKENS),
-        "messages": messages,
-    });
-
-    if !payload.system_prompt.is_empty() {
-        body["system"] = serde_json::Value::String(payload.system_prompt.clone());
-    }
-    if !payload.tools.is_empty() {
-        body["tools"] = serde_json::Value::Array(payload.tools.clone());
-    }
-    merge_native_options(&mut body, &payload.native_options, true)?;
-    Ok(body)
-}
-
-/// The plain text and the citations of one Anthropic response.
-fn anthropic_content_and_citations(
-    raw: &serde_json::Value,
-) -> (String, Option<String>, Vec<ProviderCitation>) {
-    let mut content = String::new();
-    let mut reasoning = String::new();
-    let mut citations = Vec::new();
-    let Some(blocks) = raw["content"].as_array() else {
-        return (content, None, citations);
-    };
-    for block in blocks {
-        match block["type"].as_str() {
-            Some("text") => {
-                if let Some(text) = block["text"].as_str() {
-                    content.push_str(text);
-                }
-                if let Some(items) = block["citations"].as_array() {
-                    for citation in items {
-                        citations.push(ProviderCitation {
-                            text: citation["text"].as_str().unwrap_or_default().to_string(),
-                            cited_text: citation["cited_text"].as_str().unwrap_or_default().to_string(),
-                            document_index: citation["document_index"].as_u64().map(|value| value as u32),
-                            document_title: citation["document_title"].as_str().map(str::to_string),
-                        });
-                    }
-                }
-            }
-            Some("tool_use") => {
-                content.push_str("");
-            }
-            // An extended-thinking turn can carry the whole reply in a
-            // thinking block. The text is kept as the backend reported it so
-            // the response can still say what the model answered.
-            Some("thinking") => {
-                if let Some(text) = block["thinking"].as_str() {
-                    reasoning.push_str(text);
-                }
-            }
-            _ => {}
-        }
-    }
-    (content, (!reasoning.is_empty()).then_some(reasoning), citations)
-}
-
-/// Anthropic message content: the plain string a text-only message keeps, and
-/// ordered blocks once an image or a document is present.
-fn anthropic_content(parts: &[InferencePart]) -> Result<serde_json::Value> {
-    let structured = parts
-        .iter()
-        .any(|part| !matches!(part, InferencePart::Text { .. }));
-    if !structured {
-        let text = parts
-            .iter()
-            .filter_map(|part| match part {
-                InferencePart::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<String>();
-        return Ok(serde_json::Value::String(text));
-    }
-    let mut blocks = Vec::with_capacity(parts.len());
-    for part in parts {
-        match part {
-            InferencePart::Text { text } => blocks.push(serde_json::json!({
-                "type": "text",
-                "text": text,
-            })),
-            InferencePart::Image { media_type, bytes } => {
-                validate_image_part(media_type, bytes)?;
-                let mut block = serde_json::json!({
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": media_type,
-                    },
-                });
-                block["source"]["data"] = serde_json::Value::String(base64_image_bytes(bytes));
-                blocks.push(block);
-            }
-            InferencePart::Document { source, media_type, title, citations_enabled } => {
-                let mut block = serde_json::json!({
-                    "type": "document",
-                    "source": {
-                        "type": "text",
-                        "data": source,
-                    },
-                });
-                if let Some(media_type) = media_type {
-                    block["source"]["media_type"] = serde_json::Value::String(media_type.clone());
-                }
-                if let Some(title) = title {
-                    block["title"] = serde_json::Value::String(title.clone());
-                }
-                if *citations_enabled {
-                    block["citations"] = serde_json::json!({ "enabled": true });
-                }
-                blocks.push(block);
-            }
-            InferencePart::Citation { text, cited_text, document_index, document_title } => {
-                let mut block = serde_json::json!({
-                    "type": "text",
-                    "text": text,
-                });
-                let mut citation = serde_json::json!({
-                    "type": "char_location",
-                    "cited_text": cited_text,
-                });
-                if let Some(index) = document_index {
-                    citation["document_index"] = serde_json::Value::from(*index);
-                }
-                if let Some(title) = document_title {
-                    citation["document_title"] = serde_json::Value::String(title.clone());
-                }
-                block["citations"] = serde_json::Value::Array(vec![citation]);
-                blocks.push(block);
-            }
-            InferencePart::SearchResult { source, title, content, citations_enabled } => {
-                let mut block = serde_json::json!({
-                    "type": "search_result",
-                    "source": source,
-                    "content": content,
-                });
-                if let Some(title) = title {
-                    block["title"] = serde_json::Value::String(title.clone());
-                }
-                if *citations_enabled {
-                    block["citations"] = serde_json::json!({ "enabled": true });
-                }
-                blocks.push(block);
-            }
-        }
-    }
-    Ok(serde_json::Value::Array(blocks))
-}
-
+#[cfg(test)]
 pub(crate) fn merge_native_options(
     body: &mut serde_json::Value,
     options: &BTreeMap<String, serde_json::Value>,
     anthropic_2026_10_21: bool,
 ) -> Result<(), ProviderWireError> {
-    const RESERVED: &[&str] = &[
-        "model",
-        "max_tokens",
-        "max_completion_tokens",
-        "messages",
-        "system",
-        "tools",
-        "stream",
-    ];
-    for key in options.keys() {
-        if RESERVED.contains(&key.as_str()) {
-            return Err(ProviderWireError::ReservedOption(key.clone()));
-        }
-        if anthropic_2026_10_21 && matches!(key.as_str(), "temperature" | "top_p" | "top_k") {
-            return Err(ProviderWireError::ForbiddenSampling(key.clone()));
-        }
-    }
-    let object = body
-        .as_object_mut()
-        .expect("provider request body is a JSON object");
-    object.extend(
-        options
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone())),
-    );
-    Ok(())
-}
-
-/// The current wall clock in milliseconds.
-fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    crate::compat::wire::merge_native_options(body, options, anthropic_2026_10_21)
 }
 
 /// The rule violations of this binding, exposed for diagnostics.

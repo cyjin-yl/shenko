@@ -5,7 +5,6 @@
 //! once at construction, and the sealed binding keeps the exact identity the
 //! request was sent with.
 use anyhow::{Context as _, Result, anyhow};
-use base64::Engine as _;
 use tracing::{info, instrument};
 
 use crate::anthropic_rules::ProviderCitation;
@@ -13,19 +12,21 @@ use crate::capability::{
     BackendCapabilitySnapshot, CacheSurfaces, CapacityEntry, CapacityUnit, DeclaredCapability,
     ProviderCapabilityDeclaration, QuotaSurfaces, classify_operations,
 };
+use crate::compat::{
+    OpenAiCompletionsCompat, ProviderAdapter, ProviderCompat, apply_extra_headers,
+    apply_profile_auth, check_http_response, drive_sse_stream, resolve_declared_effort,
+};
 use crate::profile::{
     AuthBinding, AuthMethod, BackendFamily, ProviderProfile, SamplingCapabilities, TransportKind,
     UsageFieldMapping,
 };
-use crate::provider::merge_native_options;
 use crate::registry::{ProviderRuntime, TokenCount};
+#[cfg(test)]
+use crate::request::InferencePart;
 use crate::request::{
-    InferencePart, InferencePayload, InferenceRequest, InferenceResponse, ProviderBinding,
-    ProviderRejection, ProviderWireError, TokenUsage, validate_image_part,
+    InferenceRequest, InferenceResponse, ProviderBinding, ProviderWireError,
 };
-use crate::stream::{
-    BoundedStreamPublisher, SseDecoder, StreamEvent, StreamOutcome, parse_openai_frame,
-};
+use crate::stream::{BoundedStreamPublisher, StreamOutcome};
 
 const DEFAULT_MODEL: &str = "qwen3.8-27b";
 pub(crate) const SERIALIZER_REVISION: u32 = 3;
@@ -108,6 +109,17 @@ impl LocalModelProvider {
         self
     }
 
+    /// Attach explicit `pi-ai`-style OpenAI-compatible wire settings
+    /// (`Declared` provenance) to this binding. Sealing switches to the open
+    /// `ProviderBinding::Profile` envelope so the exact compat contract is
+    /// frozen into every request seal (§47.3).
+    pub fn with_compat(mut self, compat: OpenAiCompletionsCompat) -> Self {
+        self.profile = self
+            .profile
+            .with_compat(ProviderCompat::OpenAiCompletions(compat));
+        self
+    }
+
     /// The non-secret description of this binding.
     pub fn profile(&self) -> &ProviderProfile {
         &self.profile
@@ -117,6 +129,9 @@ impl LocalModelProvider {
     /// behavior evaluation) seal requests with it instead of rebuilding the
     /// non-secret envelope by hand.
     pub fn binding(&self) -> ProviderBinding {
+        if self.profile.compat.is_some() || self.profile.api_protocol.is_some() {
+            return self.profile.binding();
+        }
         ProviderBinding::Local {
             base_url: self.base_url.clone(),
             model: self.model.clone(),
@@ -128,29 +143,38 @@ impl LocalModelProvider {
     }
 
     fn validate_binding<'a>(&self, req: &'a InferenceRequest) -> Result<&'a ProviderBinding> {
-        let ProviderBinding::Local {
-            base_url,
-            model,
-            allow_invalid_certs,
-            serializer_revision,
-            default_max_tokens,
-            request_timeout_ms,
-        } = &req.provider_binding
-        else {
-            return Err(ProviderWireError::BindingMismatch.into());
-        };
-        if base_url != &self.base_url
-            || allow_invalid_certs != &self.allow_invalid_certs
-            || *serializer_revision != self.profile.serializer_revision
-            || *default_max_tokens != crate::request::DEFAULT_MAX_TOKENS
-            || request_timeout_ms != &self.request_timeout_ms
-        {
-            return Err(ProviderWireError::BindingMismatch.into());
+        match &req.provider_binding {
+            ProviderBinding::Local {
+                base_url,
+                model,
+                allow_invalid_certs,
+                serializer_revision,
+                default_max_tokens,
+                request_timeout_ms,
+            } => {
+                if self.profile.compat.is_some()
+                    || self.profile.api_protocol.is_some()
+                    || base_url != &self.base_url
+                    || allow_invalid_certs != &self.allow_invalid_certs
+                    || *serializer_revision != self.profile.serializer_revision
+                    || *default_max_tokens != crate::request::DEFAULT_MAX_TOKENS
+                    || request_timeout_ms != &self.request_timeout_ms
+                {
+                    return Err(ProviderWireError::BindingMismatch.into());
+                }
+                // The model is the caller's choice on this transport; the sealed
+                // request names the exact one that goes on the wire.
+                let _ = model;
+                Ok(&req.provider_binding)
+            }
+            ProviderBinding::Profile { profile, prepared } => {
+                if prepared.is_some() || !self.profile.matches_except_model(profile) {
+                    return Err(ProviderWireError::BindingMismatch.into());
+                }
+                Ok(&req.provider_binding)
+            }
+            _ => Err(ProviderWireError::BindingMismatch.into()),
         }
-        // The model is the caller's choice on this transport; the sealed
-        // request names the exact one that goes on the wire.
-        let _ = model;
-        Ok(&req.provider_binding)
     }
 
     fn client(&self) -> Result<reqwest::Client> {
@@ -168,130 +192,39 @@ impl LocalModelProvider {
     }
 
     fn apply_auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        let Some(key) = &self.api_key else { return builder };
-        match self.profile.effective_auth() {
-            AuthMethod::Bearer => builder.header("authorization", format!("Bearer {key}")),
-            AuthMethod::ApiKeyHeader => builder.header("x-api-key", key),
-            AuthMethod::None => builder,
-        }
+        apply_profile_auth(builder, &self.profile, self.api_key.as_deref())
     }
 
     #[instrument(skip(self, req))]
     pub async fn complete(&self, req: &InferenceRequest) -> Result<InferenceResponse> {
         self.validate_binding(req)?;
-        let ProviderBinding::Local {
-            base_url, model, ..
-        } = &req.provider_binding
-        else {
-            unreachable!("binding checked above")
-        };
-        let payload = &req.payload;
+        let model = req.provider_binding.model();
+        let adapter = ProviderAdapter::for_profile(&self.profile);
+        let projected = adapter.project_request(&req.payload, model, false)?;
         let client = self.client()?;
 
-        let body = local_body(payload, model)?;
-        let resp = self
-            .apply_auth(client.post(format!(
-                "{}/v1/chat/completions",
-                base_url.trim_end_matches('/')
-            )))
-            .header("content-type", "application/json")
-            .json(&body)
-            .send()
-            .await?;
+        let resp = apply_extra_headers(
+            self.apply_auth(client.post(adapter.endpoint_url(&self.base_url, model, false))),
+            &projected.extra_headers,
+        )
+        .header("content-type", "application/json")
+        .json(&projected.body)
+        .send()
+        .await?;
 
-        // Retained verbatim for later source contracts; only the observed
-        // quota header family is kept, never unrelated headers.
-        let ratelimit_headers: Vec<(String, String)> = resp
-            .headers()
-            .iter()
-            .filter(|(name, _)| {
-                name.as_str().starts_with(crate::QUOTA_HEADER_PREFIX)
-            })
-            .map(|(name, value)| {
-                (name.as_str().to_string(), value.to_str().unwrap_or_default().to_string())
-            })
-            .collect();
-        if !resp.status().is_success() {
-            let status = resp.status();
-            if let Some(rejection) = ProviderRejection::from_status(status, ratelimit_headers) {
-                return Err(rejection.into());
-            }
-            return Err(anyhow!(
-                "local model API HTTP {status}; terminal outcome unknown"
-            ));
-        }
-
+        let (resp, ratelimit_headers) = check_http_response(resp, "local model API").await?;
         let raw_response = resp.text().await?;
-        let raw: serde_json::Value = serde_json::from_str(&raw_response)?;
-        let message = raw["choices"]
-            .as_array()
-            .and_then(|choices| choices.first())
-            .and_then(|choice| choice.get("message"));
-        let content = message
-            .and_then(|message| message.get("content"))
-            .and_then(|value| value.as_str())
-            .unwrap_or_default()
-            .to_string();
-        // A reasoning backend can end its turn with the visible content empty
-        // and the whole reply in its native reasoning field. The text is kept
-        // exactly as the backend reported it, so the response can say which
-        // channel carried the answer instead of dropping it.
-        let reasoning = message
-            .and_then(|message| {
-                message
-                    .get("reasoning_content")
-                    .or_else(|| message.get("reasoning"))
-            })
-            .and_then(|value| value.as_str())
-            .map(str::to_string)
-            .filter(|text| !text.is_empty());
-        let finish_reason = raw["choices"]
-            .as_array()
-            .and_then(|choices| choices.first())
-            .and_then(|choice| choice["finish_reason"].as_str())
-            .unwrap_or_default()
-            .to_string();
-
-        let usage = raw["usage"].as_object().map(|u| TokenUsage {
-            input_tokens: u.get("prompt_tokens").and_then(|v| v.as_u64()),
-            output_tokens: u
-                .get("completion_tokens")
-                .and_then(|v| v.as_u64()),
-            // Passive prefix-cache evidence: OpenAI-compatible backends that
-            // support it report `prompt_tokens_details.cached_tokens` (current
-            // shape) or a flat `prompt_cache_hit_tokens` (older vLLM-family
-            // shape). Both become cache_read; absent/invalid fields stay
-            // unknown rather than 0, and a backend with no reporting keeps
-            // `None`. This is a hit observation only — never a residency
-            // guarantee.
-            cache_read_tokens: u
-                .get("prompt_tokens_details")
-                .and_then(|details| details.get("cached_tokens"))
-                .and_then(|v| v.as_u64())
-                .or_else(|| {
-                    u.get("prompt_cache_hit_tokens")
-                        .and_then(|v| v.as_u64())
-                }),
-            cache_write_tokens: None,
-        });
+        let parsed = adapter.parse_response(raw_response, ratelimit_headers)?;
 
         info!(
             model = %model,
-            finish_reason = %finish_reason,
-            in_tokens = ?usage.as_ref().and_then(|u| u.input_tokens),
-            out_tokens = ?usage.as_ref().and_then(|u| u.output_tokens),
+            finish_reason = %parsed.response.stop_reason,
+            in_tokens = ?parsed.response.usage.as_ref().and_then(|u| u.input_tokens),
+            out_tokens = ?parsed.response.usage.as_ref().and_then(|u| u.output_tokens),
             "local inference complete"
         );
 
-        Ok(InferenceResponse {
-            content,
-            reasoning,
-            stop_reason: finish_reason,
-            raw_response,
-            usage,
-            ratelimit_headers,
-            citations: Vec::new(),
-        })
+        Ok(parsed.response)
     }
 
     /// Stream one request from the provider's own event stream.
@@ -301,106 +234,22 @@ impl LocalModelProvider {
         publisher: &BoundedStreamPublisher,
     ) -> Result<StreamOutcome> {
         self.validate_binding(req)?;
-        let ProviderBinding::Local {
-            base_url, model, ..
-        } = &req.provider_binding
-        else {
-            unreachable!("binding checked above")
-        };
+        let model = req.provider_binding.model();
+        let adapter = ProviderAdapter::for_profile(&self.profile);
+        let projected = adapter.project_request(&req.payload, model, true)?;
         let client = self.client()?;
-        let mut body = local_body(&req.payload, model)?;
-        body["stream"] = serde_json::Value::Bool(true);
-        body["stream_options"] = serde_json::json!({ "include_usage": true });
-        let mut resp = self
-            .apply_auth(client.post(format!(
-                "{}/v1/chat/completions",
-                base_url.trim_end_matches('/')
-            )))
-            .header("content-type", "application/json")
-            .json(&body)
-            .send()
-            .await?;
-        let ratelimit_headers: Vec<(String, String)> = resp
-            .headers()
-            .iter()
-            .filter(|(name, _)| {
-                name.as_str().starts_with(crate::QUOTA_HEADER_PREFIX)
-            })
-            .map(|(name, value)| {
-                (name.as_str().to_string(), value.to_str().unwrap_or_default().to_string())
-            })
-            .collect();
-        if !resp.status().is_success() {
-            let status = resp.status();
-            if let Some(rejection) = ProviderRejection::from_status(status, ratelimit_headers) {
-                return Err(rejection.into());
-            }
-            return Err(anyhow!(
-                "local model API HTTP {status}; terminal outcome unknown"
-            ));
-        }
-        let mut decoder = SseDecoder::new();
-        let mut raw_frames: Vec<String> = Vec::new();
-        let mut content = String::new();
-        let mut reasoning = String::new();
-        let mut stop_reason = String::new();
-        let mut usage: Option<TokenUsage> = None;
-        let mut events = 0u64;
-        let mut batches = 0u64;
-        let mut buffer: Vec<u8> = Vec::new();
-        while let Some(chunk) = resp.chunk().await? {
-            buffer.extend_from_slice(&chunk);
-            while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
-                let line: Vec<u8> = buffer.drain(..=position).collect();
-                let line = String::from_utf8_lossy(&line).to_string();
-                let Some(frame) = decoder.feed_line(&line) else { continue };
-                raw_frames.push(frame.data.clone());
-                for event in parse_openai_frame(&frame)? {
-                    events += 1;
-                    match &event {
-                        StreamEvent::TextDelta { text } => content.push_str(text),
-                        StreamEvent::ReasoningDelta { text } => reasoning.push_str(text),
-                        StreamEvent::MessageStop { stop_reason: reason } => {
-                            if !reason.is_empty() {
-                                stop_reason = reason.clone();
-                            }
-                        }
-                        StreamEvent::Usage { usage: reported } => {
-                            usage = Some(TokenUsage {
-                                input_tokens: reported.input_tokens.or_else(|| {
-                                    usage.as_ref().and_then(|usage| usage.input_tokens)
-                                }),
-                                output_tokens: reported.output_tokens.or_else(|| {
-                                    usage.as_ref().and_then(|usage| usage.output_tokens)
-                                }),
-                                cache_read_tokens: reported.cache_read_tokens.or_else(|| {
-                                    usage.as_ref().and_then(|usage| usage.cache_read_tokens)
-                                }),
-                                cache_write_tokens: reported.cache_write_tokens.or_else(|| {
-                                    usage.as_ref().and_then(|usage| usage.cache_write_tokens)
-                                }),
-                            });
-                        }
-                        _ => {}
-                    }
-                    publisher.push(event, now_ms())?;
-                    batches += 1;
-                }
-            }
-        }
-        Ok(StreamOutcome {
-            response: InferenceResponse {
-                content,
-                reasoning: (!reasoning.is_empty()).then_some(reasoning),
-                stop_reason,
-                raw_response: raw_frames.join("\n"),
-                usage,
-                ratelimit_headers,
-                citations: Vec::new(),
-            },
-            events,
-            batches,
-        })
+
+        let resp = apply_extra_headers(
+            self.apply_auth(client.post(adapter.endpoint_url(&self.base_url, model, true))),
+            &projected.extra_headers,
+        )
+        .header("content-type", "application/json")
+        .json(&projected.body)
+        .send()
+        .await?;
+
+        let (resp, ratelimit_headers) = check_http_response(resp, "local model API").await?;
+        drive_sse_stream(resp, &adapter, publisher, ratelimit_headers).await
     }
 }
 
@@ -433,6 +282,10 @@ impl ProviderRuntime for LocalModelProvider {
             },
             quota: QuotaSurfaces::UNDECLARED,
         }
+    }
+
+    fn resolve_effort(&self, requested: &str) -> Option<crate::effort::ProviderEffort> {
+        resolve_declared_effort(&self.profile, requested)
     }
 
     async fn complete(&self, request: &InferenceRequest) -> Result<InferenceResponse> {
@@ -586,105 +439,16 @@ fn local_profile(
         default_max_tokens: crate::request::DEFAULT_MAX_TOKENS,
         serializer_revision: SERIALIZER_REVISION,
         process_generation: None,
+        api_protocol: None,
+        compat: None,
     }
 }
 
-/// OpenAI-compatible request body: a text-only message keeps the plain string
-/// content, and a message with an image carries ordered content parts.
-fn local_body(payload: &InferencePayload, model: &str) -> Result<serde_json::Value> {
-    let mut messages = Vec::with_capacity(payload.messages.len() + 1);
-    if !payload.system_prompt.is_empty() {
-        messages.push(serde_json::json!({
-            "role": "system",
-            "content": payload.system_prompt,
-        }));
-    }
-    for message in &payload.messages {
-        messages.push(serde_json::json!({
-            "role": message.role,
-            "content": openai_content(&message.parts)?,
-        }));
-    }
-    let mut body = serde_json::json!({
-        "model": model,
-        "max_tokens": payload.max_tokens.unwrap_or(crate::request::DEFAULT_MAX_TOKENS),
-        "messages": messages,
-    });
-    merge_native_options(&mut body, &payload.native_options, false)?;
-    Ok(body)
-}
-
-/// Render message parts for an OpenAI-compatible surface. Messages without
-/// images keep the plain string form, including rich parts projected to text;
-/// messages with an image carry the same projections as ordered content parts.
+/// Render message parts for an OpenAI-compatible surface. Delegates to the
+/// unified `compat::wire` projection so local and native runtimes stay in sync.
+#[cfg(test)]
 pub(crate) fn openai_content(parts: &[InferencePart]) -> Result<serde_json::Value> {
-    if !parts.iter().any(InferencePart::is_image) {
-        let mut text = String::new();
-        for part in parts {
-            if let Some(projected) = openai_text(part) {
-                text.push_str(&projected);
-            }
-        }
-        return Ok(serde_json::Value::String(text));
-    }
-    let mut blocks = Vec::with_capacity(parts.len());
-    for part in parts {
-        if let Some(text) = openai_text(part) {
-            blocks.push(serde_json::json!({ "type": "text", "text": text }));
-        } else if let InferencePart::Image { media_type, bytes } = part {
-            validate_image_part(media_type, bytes)?;
-            let mut url = String::with_capacity(
-                13 + media_type.len() + bytes.len().div_ceil(3) * 4,
-            );
-            url.push_str("data:");
-            url.push_str(media_type);
-            url.push_str(";base64,");
-            base64::engine::general_purpose::STANDARD.encode_string(bytes, &mut url);
-            let mut block = serde_json::json!({
-                "type": "image_url",
-                "image_url": {},
-            });
-            block["image_url"]["url"] = serde_json::Value::String(url);
-            blocks.push(block);
-        }
-    }
-    Ok(serde_json::Value::Array(blocks))
-}
-
-/// One shared text projection for string and image-containing messages.
-/// Existing text is borrowed; only structured text projections allocate.
-fn openai_text(part: &InferencePart) -> Option<std::borrow::Cow<'_, str>> {
-    use std::borrow::Cow;
-
-    match part {
-        InferencePart::Text { text } | InferencePart::Citation { text, .. } => {
-            Some(Cow::Borrowed(text))
-        }
-        InferencePart::Document { source, media_type, title, .. } => Some(Cow::Owned(
-            document_text(source, media_type.as_deref(), title.as_deref()),
-        )),
-        InferencePart::SearchResult { source, title, content, .. } => Some(Cow::Owned(
-            format!("[{source}] {}\n{content}", title.as_deref().unwrap_or_default()),
-        )),
-        InferencePart::Image { .. } => None,
-    }
-}
-
-/// The plain-text projection of a document block for transports without a
-/// document block. The source stays visible; the transport cannot carry the
-/// structured block.
-pub(crate) fn document_text(source: &str, media_type: Option<&str>, title: Option<&str>) -> String {
-    match (media_type, title) {
-        (Some(media_type), Some(title)) => format!("[document {media_type}] {title} ({source})"),
-        (Some(media_type), None) => format!("[document {media_type}] {source}"),
-        (None, Some(title)) => format!("[document] {title} ({source})"),
-        (None, None) => format!("[document] {source}"),
-    }
-}
-
-/// The current wall clock in milliseconds.
-fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    crate::compat::wire::openai_content(parts)
 }
 
 /// The citations a provider returned, kept verbatim.

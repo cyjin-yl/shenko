@@ -438,16 +438,8 @@ pub(crate) fn terminal_stop_reason(
     runtime: &Arc<dyn ProviderRuntime>,
     stop_reason: &str,
 ) -> bool {
-    match runtime.profile().backend_family {
-        crate::profile::BackendFamily::Anthropic => matches!(
-            stop_reason,
-            "end_turn" | "max_tokens" | "stop_sequence" | "tool_use" | "pause_turn" | "refusal"
-        ),
-        _ => matches!(
-            stop_reason,
-            "stop" | "length" | "tool_calls" | "function_call" | "content_filter" | "end_turn"
-        ),
-    }
+    crate::compat::NormalizedStopReason::classify(runtime.profile().api_protocol(), stop_reason)
+        .is_terminal()
 }
 
 /// The terminal evidence of one provider response. `max_tokens` is the
@@ -467,7 +459,10 @@ pub(crate) fn termination_evidence(
             stop_reason: Some(response.stop_reason.clone()),
             max_tokens: Some(max_tokens),
             output_tokens,
-            length: matches!(response.stop_reason.as_str(), "max_tokens" | "length"),
+            length: matches!(
+                response.stop_reason.as_str(),
+                "max_tokens" | "length" | "max_output_tokens" | "MAX_TOKENS"
+            ),
         }
     } else {
         TerminationEvidence {
@@ -762,6 +757,8 @@ mod tests {
                     default_max_tokens: crate::request::DEFAULT_MAX_TOKENS,
                     serializer_revision: crate::local_provider::SERIALIZER_REVISION,
                     process_generation: None,
+                    api_protocol: None,
+                    compat: None,
                 });
             &PROFILE
         }
@@ -985,6 +982,7 @@ mod tests {
         let rejection = anyhow::Error::new(ProviderRejection {
             http_status: 429,
             ratelimit_headers: vec![("retry-after".into(), "1".into())],
+            raw_body: None,
         });
         let result = failure_result(&request, RequestPurpose::Subject, &rejection, None);
         assert_eq!(result.status, InferenceStatus::Rejected { http_status: 429 });
@@ -993,7 +991,7 @@ mod tests {
         assert_eq!(result.quota_headers, vec![("retry-after".to_string(), "1".to_string())]);
 
         let forbidden = anyhow::Error::new(ProviderRejection {
-            http_status: 403, ratelimit_headers: vec![],
+            http_status: 403, ratelimit_headers: vec![], raw_body: None,
         });
         let result = failure_result(&request, RequestPurpose::Subject, &forbidden, None);
         assert_eq!(crate::health::inference_usability(&result), crate::health::BindingUsability::BindingRejected);

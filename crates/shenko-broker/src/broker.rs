@@ -1419,6 +1419,8 @@ impl ProviderRuntime for OfflineRuntime {
             default_max_tokens: crate::request::DEFAULT_MAX_TOKENS,
             serializer_revision: 2,
             process_generation: None,
+            api_protocol: None,
+            compat: None,
         });
         &PROFILE
     }
@@ -1567,6 +1569,8 @@ mod tests {
                 default_max_tokens: crate::request::DEFAULT_MAX_TOKENS,
                 serializer_revision: crate::local_provider::SERIALIZER_REVISION,
                 process_generation: None,
+                api_protocol: None,
+                compat: None,
             });
             &PROFILE
         }

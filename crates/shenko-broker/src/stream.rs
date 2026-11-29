@@ -579,6 +579,20 @@ impl SseDecoder {
         }
         None
     }
+
+    /// Flush any buffered event/data at clean EOF when a provider closed the
+    /// stream without a trailing blank line.
+    pub fn finish(&mut self) -> Option<SseFrame> {
+        if self.data.is_empty() && self.event.is_none() {
+            return None;
+        }
+        let frame = SseFrame {
+            event: self.event.take(),
+            data: self.data.join("\n"),
+        };
+        self.data.clear();
+        Some(frame)
+    }
 }
 
 /// Why a provider stream frame could not be interpreted.
@@ -592,186 +606,10 @@ pub enum StreamParseError {
 
 /// Interpret one Anthropic Messages stream frame.
 pub fn parse_anthropic_frame(frame: &SseFrame) -> Result<Vec<StreamEvent>, StreamParseError> {
-    let name = frame.event.as_deref().unwrap_or_default();
-    if name == "ping" {
-        return Ok(Vec::new());
-    }
-    let value: serde_json::Value = serde_json::from_str(&frame.data)
-        .map_err(|error| StreamParseError::InvalidJson(error.to_string()))?;
-    match name {
-        "message_start" => {
-            let usage = value
-                .pointer("/message/usage")
-                .map(|usage| TokenUsage {
-                    input_tokens: usage.get("input_tokens").and_then(|v| v.as_u64()),
-                    output_tokens: usage.get("output_tokens").and_then(|v| v.as_u64()),
-                    cache_read_tokens: usage.get("cache_read_input_tokens").and_then(|v| v.as_u64()),
-                    cache_write_tokens: usage.get("cache_creation_input_tokens").and_then(|v| v.as_u64()),
-                })
-                .unwrap_or(TokenUsage {
-                    input_tokens: None,
-                    output_tokens: None,
-                    cache_read_tokens: None,
-                    cache_write_tokens: None,
-                });
-            Ok(vec![StreamEvent::Usage { usage }])
-        }
-        "content_block_start" => {
-            let index = value.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let block = value.get("content_block");
-            let kind = block.and_then(|block| block.get("type")).and_then(|v| v.as_str());
-            match kind {
-                Some("tool_use") => Ok(vec![StreamEvent::ToolUseStart {
-                    index,
-                    id: block
-                        .and_then(|block| block.get("id"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_string(),
-                    name: block
-                        .and_then(|block| block.get("name"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_string(),
-                }]),
-                _ => Ok(Vec::new()),
-            }
-        }
-        "content_block_delta" => {
-            let index = value.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let delta = value.get("delta");
-            let kind = delta.and_then(|delta| delta.get("type")).and_then(|v| v.as_str());
-            match kind {
-                Some("text_delta") => Ok(vec![StreamEvent::TextDelta {
-                    text: delta
-                        .and_then(|delta| delta.get("text"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_string(),
-                }]),
-                Some("input_json_delta") => Ok(vec![StreamEvent::ToolUseDelta {
-                    index,
-                    partial_json: delta
-                        .and_then(|delta| delta.get("partial_json"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_string(),
-                }]),
-                Some("thinking_delta") => Ok(vec![StreamEvent::ReasoningDelta {
-                    text: delta
-                        .and_then(|delta| delta.get("thinking"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_string(),
-                }]),
-                _ => Ok(Vec::new()),
-            }
-        }
-        "content_block_stop" => {
-            let index = value.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            Ok(vec![StreamEvent::ToolUseStop { index }])
-        }
-        "message_delta" => {
-            let stop_reason = value
-                .pointer("/delta/stop_reason")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let mut events = Vec::new();
-            if let Some(usage) = value.get("usage") {
-                events.push(StreamEvent::Usage {
-                    usage: TokenUsage {
-                        input_tokens: usage.get("input_tokens").and_then(|v| v.as_u64()),
-                        output_tokens: usage.get("output_tokens").and_then(|v| v.as_u64()),
-                        cache_read_tokens: usage.get("cache_read_input_tokens").and_then(|v| v.as_u64()),
-                        cache_write_tokens: usage.get("cache_creation_input_tokens").and_then(|v| v.as_u64()),
-                    },
-                });
-            }
-            events.push(StreamEvent::MessageStop { stop_reason });
-            Ok(events)
-        }
-        "message_stop" => Ok(vec![StreamEvent::MessageStop { stop_reason: String::new() }]),
-        "error" => {
-            let detail = value
-                .pointer("/error/message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("provider stream error")
-                .to_string();
-            Err(StreamParseError::ProviderError(detail))
-        }
-        _ => Ok(Vec::new()),
-    }
+    crate::compat::response::parse_anthropic_messages_frame(frame)
 }
 
 /// Interpret one OpenAI-compatible stream frame.
 pub fn parse_openai_frame(frame: &SseFrame) -> Result<Vec<StreamEvent>, StreamParseError> {
-    if frame.data.trim() == "[DONE]" {
-        return Ok(Vec::new());
-    }
-    let value: serde_json::Value = serde_json::from_str(&frame.data)
-        .map_err(|error| StreamParseError::InvalidJson(error.to_string()))?;
-    let mut events = Vec::new();
-    if let Some(usage) = value.get("usage").filter(|usage| !usage.is_null()) {
-        events.push(StreamEvent::Usage {
-            usage: TokenUsage {
-                input_tokens: usage.get("prompt_tokens").and_then(|v| v.as_u64()),
-                output_tokens: usage.get("completion_tokens").and_then(|v| v.as_u64()),
-                cache_read_tokens: usage
-                    .get("prompt_tokens_details")
-                    .and_then(|details| details.get("cached_tokens"))
-                    .and_then(|v| v.as_u64()),
-                cache_write_tokens: None,
-            },
-        });
-    }
-    let Some(choice) = value
-        .get("choices")
-        .and_then(|choices| choices.as_array())
-        .and_then(|choices| choices.first())
-    else {
-        return Ok(events);
-    };
-    if let Some(text) = choice.pointer("/delta/content").and_then(|v| v.as_str())
-        && !text.is_empty()
-    {
-        events.push(StreamEvent::TextDelta { text: text.to_string() });
-    }
-    // A reasoning backend streams its deliberation beside the visible answer.
-    // The deltas stay a separate event so the visible stream keeps exactly
-    // the content the backend published there.
-    if let Some(text) = choice
-        .pointer("/delta/reasoning_content")
-        .or_else(|| choice.pointer("/delta/reasoning"))
-        .and_then(|v| v.as_str())
-        && !text.is_empty()
-    {
-        events.push(StreamEvent::ReasoningDelta { text: text.to_string() });
-    }
-    if let Some(calls) = choice.pointer("/delta/tool_calls").and_then(|v| v.as_array()) {
-        for call in calls {
-            let index = call.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let id = call.get("id").and_then(|v| v.as_str());
-            let name = call.pointer("/function/name").and_then(|v| v.as_str());
-            if id.is_some() || name.is_some() {
-                events.push(StreamEvent::ToolUseStart {
-                    index,
-                    id: id.unwrap_or_default().to_string(),
-                    name: name.unwrap_or_default().to_string(),
-                });
-            }
-            if let Some(arguments) = call.pointer("/function/arguments").and_then(|v| v.as_str()) {
-                if !arguments.is_empty() {
-                    events.push(StreamEvent::ToolUseDelta {
-                        index,
-                        partial_json: arguments.to_string(),
-                    });
-                }
-            }
-        }
-    }
-    if let Some(finish) = choice.get("finish_reason").and_then(|v| v.as_str()) {
-        events.push(StreamEvent::MessageStop { stop_reason: finish.to_string() });
-    }
-    Ok(events)
+    crate::compat::response::parse_openai_completions_frame(frame)
 }
