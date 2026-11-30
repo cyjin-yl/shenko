@@ -1446,7 +1446,7 @@ fn run_receipt_conflict_helper(path: &std::path::Path) -> Result<()> {
 /// Arm the existing T1 record without spawning a process. This is explicitly
 /// a fault/interleaving simulation; only the preceding test is real process
 /// execution evidence. It verifies fencing and recovery, not SSH or a model.
-fn arm_simulated_native_operation(
+pub(super) fn arm_simulated_native_operation(
     store: &shenko_store::store::Store,
     claim: &shenko_store::NativeTaskClaim,
     implementation: shenko_types::task::ImplementationRef,
