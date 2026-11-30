@@ -2035,6 +2035,7 @@ class Harness:
                    and reconciliation.get("state") == "nothing_to_do",
                    reconciliation=reconciliation)
         final = self.status("status_final")
+        self._cache["refusal_post_cold_selector"] = final.get("selector")
         case.check("offline_status_matches_selected_generation",
                    (final.get("selector") or {}).get("generation")
                    == self.generation_b
@@ -2120,9 +2121,23 @@ class Harness:
         case.check("prepare_into_retained_generation_refused",
                    row["refused"] and row["matched"], observation=row)
         after = self.status("status_after_refusals")
+        before_selector = snapshot["selector"]
+        post_cold_selector = self._cache.get("refusal_post_cold_selector")
+        expected_post_cold_selector = None
+        if (isinstance(before_selector, dict)
+                and type(before_selector.get("selector_revision")) is int
+                and type(before_selector.get("active_epoch")) is int):
+            expected_post_cold_selector = {
+                **before_selector,
+                "selector_revision": before_selector["selector_revision"] + 1,
+                "active_epoch": before_selector["active_epoch"] + 1,
+            }
         case.check("refusals_left_selector_unchanged",
-                   after.get("selector") == snapshot["selector"],
-                   before=snapshot["selector"], after=after.get("selector"))
+                   expected_post_cold_selector is not None
+                   and post_cold_selector == expected_post_cold_selector
+                   and after.get("selector") == post_cold_selector,
+                   before=before_selector, post_cold=post_cold_selector,
+                   after=after.get("selector"))
         case.check("refusals_left_activation_history_unchanged",
                    len(after.get("history") or []) == snapshot["history"],
                    before=snapshot["history"],
