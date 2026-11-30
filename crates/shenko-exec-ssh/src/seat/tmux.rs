@@ -140,7 +140,7 @@ impl TmuxSeatAdapter {
                 && verified_pane.cwd == pane.cwd,
                 "remote tmux occupant changed during pane resolution");
             let token = serde_json::to_string(&identity)?;
-            (verified_pane, None, Some(identity), Some(token))
+            (verified_pane, None, Some(Box::new(identity)), Some(token))
         };
         let handle = SeatHandle {
             location_id: pane.pane_id.clone(),

@@ -189,7 +189,7 @@ pub enum SeatLocation {
         /// Absent on historical remote records, which remain readable but
         /// cannot be rebound to a process observed after the original attach.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        remote_identity: Option<RemoteTmuxIdentity>,
+        remote_identity: Option<Box<RemoteTmuxIdentity>>,
     },
     /// Managed remote agent over the native SSH PTY transport.
     /// Identity uniqueness comes from the single-writer lease, not a pane.
@@ -2553,7 +2553,7 @@ mod local_tmux_identity_tests {
         let mut location = SeatLocation::Tmux {
             host: "owner@host:22".into(), session: "owned".into(), window: 0, pane: 1,
             pane_id: "%4".into(), cwd: "/project".into(), current_command: "omp".into(),
-            local_identity: None, remote_identity: Some(original),
+            local_identity: None, remote_identity: Some(Box::new(original)),
         };
         location.validate_identity()?;
         let mut json = serde_json::to_value(&location)?;
@@ -2562,7 +2562,7 @@ mod local_tmux_identity_tests {
         json["remote_identity"].as_object_mut().unwrap().remove("foreground");
         let historical: SeatLocation = serde_json::from_value(json.clone())?;
         assert!(matches!(&historical, SeatLocation::Tmux {
-            remote_identity: Some(RemoteTmuxIdentity { foreground: None, .. }), .. }));
+            remote_identity: Some(identity), .. } if identity.foreground.is_none()));
         assert_eq!(serde_json::to_value(historical)?, json);
         if let SeatLocation::Tmux { host, .. } = &mut location { *host = "local".into(); }
         assert!(location.validate_identity().is_err());

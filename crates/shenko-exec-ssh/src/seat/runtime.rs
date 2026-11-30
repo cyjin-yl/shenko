@@ -430,7 +430,7 @@ impl SeatRuntime {
             anyhow::bail!("seat {seat_id} is not a tmux seat");
         };
         ensure!(host != "local", "use reattach_active_seats for local tmux seats");
-        let original = remote_identity.as_ref().context(
+        let original = remote_identity.as_deref().context(
             "original remote tmux identity unavailable; historical seat remains durable-only",
         )?;
         original.validate()?;
@@ -1406,9 +1406,9 @@ mod remote_reopen_tests {
         let mut pane_only = original.clone();
         pane_only.foreground = None;
         let pane_only = store.register_seat(EntityId::new(), task, "tmux", "tmux-capture-v1",
-            location("%6", Some(pane_only)))?;
+            location("%6", Some(Box::new(pane_only))))?;
         let recorded = store.register_seat(EntityId::new(), task, "tmux", "tmux-capture-v1",
-            location("%5", Some(original)))?;
+            location("%5", Some(Box::new(original))))?;
         let lease = store.acquire_seat_lease(SeatLeaseRequest { lease_id: EntityId::new(),
             seat_id: recorded.seat_id, holder_task_id: task, lease_epoch: 1,
             fence_capability: "tmux.send-keys:%5".into() })?;
