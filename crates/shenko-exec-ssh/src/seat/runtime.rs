@@ -434,6 +434,8 @@ impl SeatRuntime {
             "original remote tmux identity unavailable; historical seat remains durable-only",
         )?;
         original.validate()?;
+        ensure!(original.foreground.is_some(),
+            "original remote foreground identity unavailable; historical seat remains durable-only");
         let lease = self
             .store
             .seat_current_lease(seat_id)?
@@ -1366,7 +1368,7 @@ impl SeatRuntime {
 #[cfg(test)]
 mod remote_reopen_tests {
     use super::*;
-    use shenko_store::{RemoteTmuxIdentity, TmuxProcessIdentity};
+    use shenko_store::{RemoteTmuxIdentity, TmuxForegroundIdentity, TmuxProcessIdentity};
     use shenko_types::object::Digest;
 
     #[tokio::test]
@@ -1391,6 +1393,8 @@ mod remote_reopen_tests {
             process: TmuxProcessIdentity { boot_id: "boot-a".into(), pane_pid: 41,
                 pane_start_ticks: 123, server_pid: 20, server_start_ticks: 80,
                 socket_path: "/owned/tmux.sock".into() },
+            foreground: Some(TmuxForegroundIdentity { pid: 57, start_ticks: 300,
+                session_id: 41, tty_number: 34816 }),
         };
         let location = |pane: &str, remote_identity| SeatLocation::Tmux {
             host: "fixture@unreachable.invalid:22".into(), session: "owned".into(),
@@ -1399,6 +1403,10 @@ mod remote_reopen_tests {
         };
         let legacy = store.register_seat(EntityId::new(), task, "tmux", "tmux-capture-v1",
             location("%4", None))?;
+        let mut pane_only = original.clone();
+        pane_only.foreground = None;
+        let pane_only = store.register_seat(EntityId::new(), task, "tmux", "tmux-capture-v1",
+            location("%6", Some(pane_only)))?;
         let recorded = store.register_seat(EntityId::new(), task, "tmux", "tmux-capture-v1",
             location("%5", Some(original)))?;
         let lease = store.acquire_seat_lease(SeatLeaseRequest { lease_id: EntityId::new(),
@@ -1412,6 +1420,9 @@ mod remote_reopen_tests {
         let error = runtime.reattach_remote_tmux(legacy.seat_id, target.clone(),
             crate::TmuxSocket::Default).await.unwrap_err();
         assert!(format!("{error:#}").contains("historical seat remains durable-only"));
+        let error = runtime.reattach_remote_tmux(pane_only.seat_id, target.clone(),
+            crate::TmuxSocket::Default).await.unwrap_err();
+        assert!(format!("{error:#}").contains("original remote foreground identity unavailable"));
         let mut different = target.clone();
         different.host = "different.invalid".into();
         let error = runtime.reattach_remote_tmux(recorded.seat_id, different,
@@ -1421,10 +1432,11 @@ mod remote_reopen_tests {
             crate::TmuxSocket::Default).await.unwrap_err();
         assert!(format!("{error:#}").contains("SSH trust differs"));
         assert_eq!(serde_json::to_value(store.seat(legacy.seat_id)?.unwrap())?, serde_json::to_value(legacy)?);
+        assert_eq!(serde_json::to_value(store.seat(pane_only.seat_id)?.unwrap())?, serde_json::to_value(pane_only)?);
         assert_eq!(serde_json::to_value(store.seat(recorded.seat_id)?.unwrap())?, serde_json::to_value(recorded)?);
         assert_eq!(serde_json::to_value(store.seat_lease(lease.lease_id)?.unwrap())?, serde_json::to_value(lease)?);
         let (fleet, _) = runtime.fleet_view(Some(task)).await?;
-        assert_eq!(fleet.len(), 2);
+        assert_eq!(fleet.len(), 3);
         assert!(fleet.iter().all(|entry| entry.durable_only));
         runtime.close().await?;
         drop(runtime);

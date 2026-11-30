@@ -235,6 +235,7 @@ pub(crate) fn remote_handle_identity(handle: &SeatHandle) -> Result<RemoteTmuxId
     let identity: RemoteTmuxIdentity = serde_json::from_str(process.start_token.as_deref()
         .ok_or_else(|| anyhow::anyhow!("original remote tmux incarnation token unavailable"))?)?;
     identity.validate()?;
+    ensure!(identity.foreground.is_some(), "original remote foreground identity unavailable");
     ensure!(process.pid == Some(identity.process.pane_pid), "remote tmux pid/token mismatch");
     Ok(identity)
 }
