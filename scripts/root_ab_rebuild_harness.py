@@ -1560,6 +1560,15 @@ class Harness:
 
         return self.wait_for(observe, label, timeout)
 
+    def _wait_for_new_control(self, prior_runtime_id, label: str, timeout: float):
+        # A durable selection and a running executable precede live control
+        # publication. Only the endpoint's non-secret incarnation is observed.
+        def observe():
+            current = read_control_runtime_id(self.data)
+            return current if isinstance(current, str) and current and current != prior_runtime_id else None
+
+        return self.wait_for(observe, label, timeout)
+
     def _install_a(self, bootstrap: dict) -> dict:
         case = self.case("AB-03", "native")
         before = self._source_material(case, "source_before_a")
@@ -1643,11 +1652,10 @@ class Harness:
                      == os.path.realpath(facts["slot_artifact_path"]),
                      processes=running)
         self._cache["a_pid"] = running[0]["pid"]
-        case.require("a_control_endpoint_replaced",
-                     bool(self.wait_for(
-                         lambda: read_control_runtime_id(self.data)
-                         != bootstrap["control_runtime_id"],
-                         "a_control", 600)))
+        control_a = self._wait_for_new_control(
+            bootstrap["control_runtime_id"], "a_control", 600)
+        case.require("a_control_endpoint_replaced", bool(control_a))
+        self._cache["a_control_runtime_id"] = control_a
         selector_a = selector_of(committed)
         head_a = head_of(committed)
         _raw, route_a = read_cas(self.cas(), selector_a["route_authority_ref"])
@@ -1847,6 +1855,7 @@ class Harness:
 
     def _switch(self, facts_a: dict, facts_b: dict) -> None:
         case = self.case("AB-05", "native")
+        control_a = self._cache["a_control_runtime_id"]
         launch_revision = facts_a["selector_revision"] + 1
         launch_epoch = facts_a["selector_epoch"] + 1
         ack = self.activate("activate_b", facts_b["activation_id"],
@@ -1875,6 +1884,8 @@ class Harness:
             "b_runtime_process", 900)
         case.require("new_runtime_process_runs_b_artifact", bool(running),
                      processes=running)
+        case.require("b_control_endpoint_replaced", bool(self._wait_for_new_control(
+            control_a, "b_control", 900)))
         manifest_b = read_slot_manifest(facts_b["slot_dir"])
         self._refresh_selection(facts_b, selector_b, head_b, launch, route_b,
                                 manifest_b)

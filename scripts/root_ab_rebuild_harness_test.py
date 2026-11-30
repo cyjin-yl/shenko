@@ -63,6 +63,44 @@ class RootABRollbackChecks(unittest.TestCase):
     def test_stale_rollback_that_mutates_control_stops_before_valid_submission(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
+            # Exercise the actual B handoff path: selection plus an executable
+            # must not advance to live status while its control file is absent
+            # or still names A. The activation is submitted exactly once.
+            ready = harness.Harness.__new__(harness.Harness)
+            ready.root, ready.data = root, root / "data"
+            ready.generation_a, ready.generation_b = "a", "b"
+            ready.failures, ready.cases = [], {}
+            ready._cache = {"a_pid": 41, "a_control_runtime_id": "a-control"}
+            ready.journal = SimpleNamespace(emit=mock.Mock())
+            ready.deadline = harness.time.monotonic() + 5
+            ready.activate = mock.Mock(return_value={
+                "state": "awaiting_old_process_retirement", "activation_succeeded": False})
+            ready._started_selection = mock.Mock(return_value=(
+                {"selectors": [{"route_authority_ref": {}}], "heads": [{}]}, {}))
+            ready.status = mock.Mock()
+            facts_a = {"selector_revision": 3, "selector_epoch": 4}
+            facts_b = {"activation_id": "b-activation", "record": {"expected_selector_revision": 3},
+                       "slot_dir": str(root / "b"), "slot_artifact_path": str(root / "b/shenko")}
+            with (mock.patch.object(harness, "read_control_runtime_id",
+                                    side_effect=[None, "", "a-control", "b-control"]) as endpoint,
+                  mock.patch.object(harness, "process_identity", return_value=None),
+                  mock.patch.object(harness, "scan_processes", return_value={"runtimes": [{"pid": 42}]}),
+                  mock.patch.object(harness, "read_cas", return_value=(b"", {})),
+                  mock.patch.object(harness, "read_slot_manifest",
+                                    side_effect=RuntimeError("stop after new control was observed")),
+                  mock.patch.object(harness.time, "sleep")):
+                with self.assertRaisesRegex(RuntimeError, "stop after new control was observed"):
+                    ready._switch(facts_a, facts_b)
+            self.assertEqual(endpoint.call_count, 4)
+            ready.activate.assert_called_once_with("activate_b", "b-activation", 3, timeout=900)
+            self.assertTrue(ready.cases["AB-05"].checks["b_control_endpoint_replaced"])
+            ready.status.assert_not_called()
+            # A bounded gate that obtains no replacement remains false; it
+            # does not manufacture a live endpoint or submit another handoff.
+            with mock.patch.object(harness, "read_control_runtime_id", return_value=None):
+                self.assertIsNone(ready._wait_for_new_control("a-control", "expired-control", 0))
+            ready.activate.assert_called_once()
+
             harness.seal_file(root, "binding/binding.json", {"historical": True})
             runner = harness.Harness.__new__(harness.Harness)
             runner.root, runner.data = root, root / "data"
