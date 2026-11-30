@@ -673,7 +673,7 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
     // missing model configuration cannot convert a learned result into debt.
     let (expected, committed, next) = prepared_fixture_step(&successor, agent)?;
     let chosen_step = committed.step_id;
-    let (chosen, release) = pausing(&successor, global.clone(), true)?;
+    let (chosen, release) = pausing(&successor, global.clone(), PausePoint::AfterOrder)?;
     let committing = std::thread::spawn({
         let store = successor.clone();
         let expected = expected.clone();
