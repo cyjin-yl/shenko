@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Matched A/B rebuild and A->B generation hand-over, on the real product.
+"""Matched A/B rebuild, A->B hand-over and B->A rollback on the real product.
 
 This harness builds *two independent candidates from the same source tree*
 (``--source-dir``), installs the first as generation A, installs the second as
@@ -18,6 +18,12 @@ things from original retained bytes:
    retired A slot keeps its own bytes and manifest generation, and nothing
    inside B's slot aliases A's slot by hard link or carries an executable
    other than B's selected artifact or an inert, digest-named retained program.
+
+After sealing those A->B observations, AB-10 reopens B, commits a unique
+identity revision through the public CLI, checks a stale rollback refusal,
+and rolls B->A through the live control endpoint. The new A process must read
+back B's exact identity fact. Its selector, route, launch, executable and
+retained-object audit are recorded separately from the historical A->B binding.
 
 Nothing is mocked at the update layer: real Cargo builds through the product's
 ``CargoBuildProvider``, real SQLite backup/delta import/smoke, the real
@@ -57,6 +63,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import signal
 import sqlite3
 import stat
@@ -188,6 +195,17 @@ def binding_of(path: Path, base: Path) -> dict:
     except ValueError:
         shown = str(path)
     return {"path": shown, "sha256": file_sha256(path)}
+
+
+def command_failure_summary(raw: bytes, limit: int = 4000) -> str:
+    """Keep the root error and the final diagnostic; originals stay on disk."""
+    text = raw.decode(errors="replace")
+    if len(text) <= limit:
+        return text
+    portion = max(1, (limit - 96) // 2)
+    omitted = len(text) - 2 * portion
+    return ("%s\n[... %s characters omitted; full stderr retained ...]\n%s"
+            % (text[:portion], omitted, text[-portion:]))
 
 
 def is_hex64(value) -> bool:
@@ -935,6 +953,24 @@ def validate_receipt(receipt, base: Path, require_passed: bool = True) -> list[s
             if ab.get("kind") != BINDING_KIND:
                 errors.append("ab extension kind is not %s" % BINDING_KIND)
             _bound_file_errors(base, ab.get("binding"), "ab.binding", errors)
+            if ab.get("rollback") is not None:
+                _bound_file_errors(base, ab["rollback"], "ab.rollback", errors)
+    configuration = receipt.get("configuration")
+    if (require_passed and isinstance(configuration, dict)
+            and configuration.get("rollback_required")):
+        rollback = next((row for row in cases
+                         if isinstance(row, dict) and row.get("case_id") == "AB-10"), {})
+        observations = rollback.get("observations")
+        observation = (observations.get("recovery")
+                       if isinstance(observations, dict) else None)
+        observation = observation if isinstance(observation, dict) else {}
+        if (rollback.get("status") != "passed"
+                or observation.get("status") != "passed"):
+            errors.append("required B->A rollback observation AB-10 did not pass")
+        if not isinstance(ab, dict) or not ab.get("rollback"):
+            errors.append("required B->A rollback binding is missing")
+        elif ab["rollback"] != observation.get("output"):
+            errors.append("ab.rollback does not bind the AB-10 recovery observation")
     return errors
 
 
@@ -1142,7 +1178,7 @@ class Harness:
         code, stdout, stderr = self.cli(label, *arguments, timeout=timeout)
         if code != 0:
             raise HarnessStop("%s exited %s: %s" % (
-                label, code, stderr.decode(errors="replace")[-4000:]))
+                label, code, command_failure_summary(stderr)))
         return json.loads(stdout)
 
     def stop(self, row: dict, sig=signal.SIGINT, timeout: float = 60.0):
@@ -1186,7 +1222,7 @@ class Harness:
             timeout=120)
         if code != 0:
             case.note(**{"%s_pause_error" % label:
-                         stderr.decode(errors="replace")[-2000:]})
+                         command_failure_summary(stderr, 2000)})
             return None
         sample = 0
 
@@ -1342,6 +1378,7 @@ class Harness:
         self._refusals_retained(facts_a, facts_b)
         self.cases["AB-08"].finished = True
         self._assembly(facts_a, facts_b)
+        self._rollback(facts_a, facts_b)
 
     def _bootstrap(self) -> dict:
         case = self.case("AB-01", "native")
@@ -1411,6 +1448,7 @@ class Harness:
     def _source_material(self, case: Case, stage: str) -> dict:
         fingerprint = source_fingerprint(self.source, self.env)
         case.note(**{stage: fingerprint})
+        self._cache[stage] = fingerprint
         self.journal.emit("source_fingerprint", stage=stage,
                           fingerprint=fingerprint["fingerprint"],
                           head=fingerprint["head"],
@@ -2009,6 +2047,236 @@ class Harness:
                    and file_sha256(b_artifact) == snapshot["b_sha"])
         case.note(retained_refusal=row, state_after_refusals=after)
 
+    def _stop_rollback_processes(self, case: Case, artifacts: set[str]) -> None:
+        """Retire only this fresh installation's observed A/B processes.
+
+        A handoff child is not a Popen child of the harness. Bind its pidfd
+        before checking argv/executable so PID reuse cannot redirect a signal.
+        """
+        stopped = []
+        observed = scan_processes(self.data)
+        for identity in observed["runtimes"] + observed["helpers"]:
+            pid = identity["pid"]
+            if identity["exe"] not in artifacts:
+                stopped.append({"pid": pid, "retired": False,
+                                "reason": "executable outside this run's A/B artifacts"})
+                continue
+            try:
+                descriptor = os.pidfd_open(pid)
+            except ProcessLookupError:
+                stopped.append({"pid": pid, "retired": True, "already_exited": True})
+                continue
+            try:
+                current = process_identity(pid)
+                if current is None:
+                    stopped.append({"pid": pid, "retired": True, "already_exited": True})
+                    continue
+                if (str(self.data) not in current["argv"]
+                        or current["exe"] not in artifacts
+                        or not {"start", "complete-update"}.intersection(current["argv"])):
+                    stopped.append({"pid": pid, "retired": False,
+                                    "reason": "process no longer matches owned installation"})
+                    continue
+                poller = select.poll()
+                poller.register(descriptor, select.POLLIN)
+                sent = signal.SIGINT
+                try:
+                    signal.pidfd_send_signal(descriptor, sent)
+                    retired = bool(poller.poll(30_000))
+                    if not retired:
+                        sent = signal.SIGKILL
+                        signal.pidfd_send_signal(descriptor, sent)
+                        retired = bool(poller.poll(30_000))
+                except ProcessLookupError:
+                    retired = True
+                stopped.append({"pid": pid, "exe": current["exe"],
+                                "signal": int(sent), "retired": retired})
+            finally:
+                os.close(descriptor)
+        remaining = scan_processes(self.data)
+        case.check("rollback_owned_processes_retired",
+                   not remaining["runtimes"] and not remaining["helpers"]
+                   and all(row["retired"] for row in stopped),
+                   stopped=stopped, remaining=describe_runtime(
+                       remaining["runtimes"] + remaining["helpers"]))
+        case.note(process_cleanup=stopped)
+        self.journal.emit("rollback_process_cleanup", stopped=stopped,
+                          remaining=remaining)
+
+    def _rollback(self, facts_a: dict, facts_b: dict) -> None:
+        """Public live B->A handoff, retaining a fact committed after B started."""
+        case = self.case("AB-10", "recovery")
+        case.require("rollback_has_pidfd_process_control",
+                     hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"))
+        binding_path = self.root / "binding" / "binding.json"
+        historical_binding = binding_of(binding_path, self.root)
+        state_b = read_db(Path(facts_b["slot_dir"]) / SLOT_DB)
+        initial = selector_of(state_b) or {}
+        case.require("rollback_starts_from_selected_paused_b",
+                     initial.get("generation") == self.generation_b
+                     and (head_of(state_b) or {}).get("mode") == "paused",
+                     selector=initial, head=head_of(state_b))
+        prior_control = read_control_runtime_id(self.data)
+        row = self.spawn_runtime("rollback_source_b",
+                                 artifact=Path(facts_b["slot_artifact_path"]))
+        artifacts = {os.path.realpath(facts["slot_artifact_path"])
+                     for facts in (facts_a, facts_b)}
+        try:
+            selected = self._started_selection(
+                Path(facts_b["slot_dir"]) / SLOT_DB, "rollback_b_reopened",
+                self.generation_b, initial["selector_revision"],
+                initial["active_epoch"], "paused", 600)
+            case.require("rollback_b_reopened_paused", bool(selected))
+            state_b, launch_b = selected
+            case.require("rollback_b_control_replaced", bool(self.wait_for(
+                lambda: (read_control_runtime_id(self.data) or prior_control)
+                != prior_control, "rollback_b_control", 120)))
+            control_b = read_control_runtime_id(self.data)
+            identity = process_identity(row["process"].pid)
+            case.require("rollback_source_process_is_b",
+                         bool(identity) and identity["exe"]
+                         == os.path.realpath(facts_b["slot_artifact_path"])
+                         and identity["exe_sha256"] == facts_b["slot_artifact_sha256"],
+                         process=identity)
+
+            profile_before = self.cli_json("rollback_identity_before", "identity")
+            marker = "Retain the fact %s across a software rollback." % self.evidence_id
+            profile_b = self.cli_json(
+                "rollback_identity_on_b", "identity", "--set-soul", marker,
+                "--expected-revision", str(profile_before["revision"]))
+            case.require("post_takeover_b_fact_committed",
+                         profile_b.get("agent_id") == profile_before.get("agent_id")
+                         and profile_b.get("revision") == profile_before["revision"] + 1
+                         and profile_b.get("soul") == marker,
+                         before=profile_before, committed=profile_b)
+
+            # Refusal must leave the paused controller and its selection intact.
+            # Do not proceed to a valid rollback if that negative control mutates.
+            before = read_db(Path(facts_b["slot_dir"]) / SLOT_DB)
+            selector_b = selector_of(before) or {}
+            revision = selector_b["selector_revision"]
+            epoch = selector_b["active_epoch"]
+            code, stdout, stderr = self.cli(
+                "rollback_stale_selector", "update", "rollback",
+                "--activation", facts_b["activation_id"],
+                "--expected-selector-revision", str(revision - 1))
+            refusal = self.expect_refusal(
+                "rollback_stale_selector", code, stdout, stderr,
+                ("selector_revision_conflict",))
+            after = read_db(Path(facts_b["slot_dir"]) / SLOT_DB)
+            case.require("stale_rollback_refused_without_control_mutation",
+                         refusal["refused"] and bool(refusal["matched"])
+                         and selector_of(after) == selector_b
+                         and head_of(after) == head_of(before)
+                         and (after or {}).get("records") == (before or {}).get("records")
+                         and (after or {}).get("quiesce") == (before or {}).get("quiesce")
+                         and row["process"].poll() is None,
+                         refusal=refusal, selector_before=selector_b,
+                         selector_after=selector_of(after))
+
+            ack = self.cli_json(
+                "rollback_to_a", "update", "rollback",
+                "--activation", facts_b["activation_id"],
+                "--expected-selector-revision", str(revision), timeout=600)
+            case.require("rollback_ack_is_not_activation_success",
+                         ack.get("state") == "awaiting_old_process_retirement"
+                         and ack.get("activation_succeeded") is False, ack=ack)
+            case.require("rollback_b_process_retired", bool(self.wait_for(
+                lambda: row["process"].poll() is not None,
+                "rollback_b_retired", 600)), pid=row["process"].pid)
+            launch_revision, launch_epoch = revision + 1, epoch + 1
+            selected = self._started_selection(
+                Path(facts_a["slot_dir"]) / SLOT_DB, "rollback_a_selected",
+                self.generation_a, launch_revision, launch_epoch, "active", 600)
+            case.require("rollback_a_started_authority_committed", bool(selected))
+            state_a, launch_a = selected
+            selector_a = selector_of(state_a)
+            _raw, route_a = read_cas(self.cas(), selector_a["route_authority_ref"])
+            running = self.wait_for(
+                lambda: scan_processes(self.data, Path(
+                    facts_a["slot_artifact_path"]))["runtimes"],
+                "rollback_a_runtime", 120) or []
+            case.require("rollback_runs_original_a_artifact",
+                         len(running) == 1 and running[0]["exe_sha256"]
+                         == facts_a["slot_artifact_sha256"],
+                         processes=describe_runtime(running))
+            case.require("rollback_a_control_replaced", bool(self.wait_for(
+                lambda: read_control_runtime_id(self.data)
+                not in (None, control_b),
+                "rollback_a_control", 120)))
+
+            pointer = read_pointer(self.data) or {}
+            manifest = read_slot_manifest(facts_a["slot_dir"]) or {}
+            case.check("rollback_pointer_manifest_route_and_launch_bind_a",
+                       os.path.realpath(pointer.get("slot_dir") or "/nonexistent")
+                       == os.path.realpath(facts_a["slot_dir"])
+                       and manifest.get("generation") == self.generation_a
+                       and manifest.get("artifact_digest") == facts_a["artifact_digest"]
+                       and (route_a or {}).get("generation") == self.generation_a
+                       and (route_a or {}).get("artifact_digest") == facts_a["artifact_digest"]
+                       and os.path.realpath((route_a or {}).get("artifact_path") or "/nonexistent")
+                       == os.path.realpath(facts_a["slot_artifact_path"])
+                       and (route_a or {}).get("selector_revision")
+                       == selector_a["selector_revision"]
+                       and (route_a or {}).get("active_epoch") == selector_a["active_epoch"]
+                       and launch_a.get("generation") == self.generation_a
+                       and os.path.realpath(launch_a.get("slot_dir") or "/nonexistent")
+                       == os.path.realpath(facts_a["slot_dir"]),
+                       pointer=pointer, manifest=manifest, route=route_a, launch=launch_a)
+            rollback_id = (selector_a.get("origin") or {}).get("activation_id")
+            record = (record_for(state_a, rollback_id) or {}).get("data") or {}
+            closure = {}
+            if record.get("recovery_closure_ref"):
+                _raw, closure = read_cas(self.cas(), record["recovery_closure_ref"])
+            case.check("rollback_has_new_record_bound_to_b_activation",
+                       rollback_id not in (None, facts_b["activation_id"])
+                       and record.get("from_generation") == self.generation_b
+                       and record.get("to_generation") == self.generation_a
+                       and record.get("expected_selector_revision") == revision
+                       and (closure or {}).get("rollback_of") == facts_b["activation_id"],
+                       activation=record, rollback_of=(closure or {}).get("rollback_of"))
+
+            retired_b = read_db(Path(facts_b["slot_dir"]) / SLOT_DB)
+            mirror = selector_of(retired_b) or {}
+            case.check("rollback_retired_b_is_fenced_and_mirrors_a_cutover",
+                       (head_of(retired_b) or {}).get("mode") == "handoff"
+                       and (head_of(retired_b) or {}).get("software_generation")
+                       == self.generation_b
+                       and mirror.get("generation") == self.generation_a
+                       and mirror.get("selector_revision") == launch_revision
+                       and mirror.get("active_epoch") == launch_epoch,
+                       selector=mirror, head=head_of(retired_b))
+            pause = self.pause_subject("pause_after_rollback", case)
+            case.require("rollback_a_paused_for_final_observation", bool(pause))
+            profile_a = self.cli_json("rollback_identity_on_a", "identity")
+            case.check("post_takeover_b_fact_preserved_on_a", profile_a == profile_b,
+                       committed_on_b=profile_b, observed_on_a=profile_a)
+            audit = self.cli_json(
+                "rollback_retained_objects", "check", "--retained-objects", timeout=600)
+            case.check("rollback_selected_a_retained_object_closure_complete",
+                       audit.get("complete") is True and not audit.get("gaps"),
+                       output=binding_of(
+                           self.root / "rollback_retained_objects.stdout", self.root),
+                       complete=audit.get("complete"), gaps=audit.get("gaps"))
+            case.check("historical_ab_binding_unchanged",
+                       binding_of(binding_path, self.root) == historical_binding)
+            case.note(
+                historical_ab_binding=historical_binding,
+                b_launch_before_rollback=launch_b, rollback_acknowledgement=ack,
+                selector_before=selector_b, selector_after=selector_a,
+                a_launch_after_rollback=launch_a, pause_request=pause,
+                b_fact=profile_b, a_fact=profile_a)
+            self.journal.emit("rolled_back", selector=selector_a, launch=launch_a,
+                              preserved_identity_revision=profile_a.get("revision"))
+        finally:
+            try:
+                self._stop_rollback_processes(case, artifacts)
+            finally:
+                # Reap a directly spawned B process on every refusal/failure path.
+                if row["process"].poll() is None:
+                    self.stop(row, signal.SIGKILL, timeout=30)
+        case.finished = True
+
     def _assembly(self, facts_a: dict, facts_b: dict) -> None:
         surface_a = self._surface(facts_a)
         surface_b = self._surface(facts_b)
@@ -2134,7 +2402,8 @@ class Harness:
         if errors:
             self.failures.extend("binding:%s" % error for error in errors)
             self.journal.emit("binding_invalid", errors=errors)
-        self._write_receipt(facts_b)
+        # Keep this historical A->B binding sealed before rollback changes A.
+        # The final receipt is written after AB-10 and process cleanup.
 
     # -- assembly helpers -------------------------------------------------
     @staticmethod
@@ -2231,9 +2500,15 @@ class Harness:
         }
 
     def _boundaries(self) -> list[str]:
-        head_observed = bool(
-            ((self._cache.get("a") or {}).get("artifact_record") or {})
-            .get("source_revision"))
+        source_states = [
+            self._cache.get("source_before_%s" % label)
+            or (self._cache.get(label) or {}).get("_source_state")
+            for label in ("a", "b")
+        ]
+        observed_sources = [state for state in source_states if state is not None]
+        completed_sources = sum(bool(
+            ((self._cache.get(label) or {}).get("artifact_record") or {})
+            .get("source_revision")) for label in ("a", "b"))
         boundaries = [
             ("no model-behaviour claim: the runtime used a bounded loopback "
              "transport fixture")
@@ -2251,11 +2526,15 @@ class Harness:
             ("exit-code-zero and JSON parseability are local facts only, not "
              "behaviour proof"),
         ]
-        if not head_observed:
+        if any(not state.get("status_clean") for state in observed_sources):
             boundaries.append(
-                "the source checkout was dirty or unobservable during at least one "
-                "build; matched inputs rest on the harness's tracked/untracked "
-                "fingerprint, not on a clean HEAD")
+                "at least one pre-build source observation was dirty or "
+                "unobservable; inspect its retained fingerprint and status")
+        if len(observed_sources) < 2 or completed_sources < 2:
+            boundaries.append(
+                "source evidence is incomplete: %s/2 pre-build snapshots and "
+                "%s/2 completed build source revisions were observed"
+                % (len(observed_sources), completed_sources))
         if not self.require_clean_source:
             boundaries.append("--require-clean-source was not set")
         return boundaries
@@ -2328,6 +2607,13 @@ class Harness:
             "require_clean_source": self.require_clean_source,
             "environment_allowlist": sorted(self.env),
             "deadline_seconds": self.total_deadline,
+            "prepare_cli_timeout_seconds": self.build_timeout,
+            "rollback_required": True,
+            "product_build_environment": {
+                name: self.env[name] for name in (
+                    "SHENKO_BUILD_TIMEOUT_MS", "SHENKO_BUILD_PROBE_TIMEOUT_MS",
+                    "SHENKO_BUILD_JOBS", "SHENKO_BUILD_TARGET_DIR",
+                    "SHENKO_BUILD_STREAM_BYTES") if name in self.env},
         }
         environment = {
             "platform": sys.platform,
@@ -2379,6 +2665,9 @@ class Harness:
                 "kind": BINDING_KIND,
                 "schema_version": BINDING_SCHEMA,
                 "binding": binding_binding,
+                "rollback": next((
+                    case["observations"]["recovery"]["output"]
+                    for case in cases if case["case_id"] == "AB-10"), None),
                 "generation_a": self.generation_a,
                 "generation_b": self.generation_b,
                 "build_ids_distinct":
