@@ -3674,7 +3674,11 @@ fn canonical_direct_native_chain_retains_original_e1_and_only_one_effect() -> Re
         let frozen: serde_json::Value = serde_json::from_slice(&store.cas.read_object(&reference.digest)?)?;
         assert!(frozen["rows"]["tables"].as_array().context("native transition tables")?.iter()
             .all(|table| table["before"]["table"]["name"] != "native_capacity_history"));
-        let row_schema = if phase == "native.complete.recovered" { 6 } else { 4 };
+        let row_schema = match phase {
+            "native.claim" => 4,
+            "native.arm_and_dispatch" | "native.complete.recovered" => 6,
+            _ => anyhow::bail!("unexpected native capacity phase {phase}"),
+        };
         assert_eq!(frozen["rows"]["schema_version"], row_schema);
         let creator = frozen["rows"]["tables"].as_array().context("native transition tables")?.iter()
             .find(|table| table["before"]["table"]["name"] == "subject_steps").context("creator point witness")?;
