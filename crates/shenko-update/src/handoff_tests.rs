@@ -1247,6 +1247,7 @@ async fn live_rollback_request_preserves_completed_predecessor_recovery() {
     let original = a.store.activation_record(ab.activation_id).unwrap().unwrap();
     assert_eq!(original.phase, ActivationPhase::Observing);
     let mirrored = a.store.activation_selector(a.agent_id).unwrap().unwrap();
+    let original_boundary = serde_json::to_value(a.store.load_subject(a.agent_id).unwrap()).unwrap();
     record_fixture_launch(&b, &b.live_slot);
     let selected = activate_fixture_controller(&b);
     assert_eq!(selected.selector_revision, mirrored.selector_revision + 1);
@@ -1283,8 +1284,8 @@ async fn live_rollback_request_preserves_completed_predecessor_recovery() {
     // into A nor overwrite the frozen request or resource receipts on B.
     b.service.finish_committed_handoff(b.agent_id).unwrap();
     b.service.finish_committed_handoff(b.agent_id).unwrap();
-    assert_eq!(a.store.activation_selector(a.agent_id).unwrap(), Some(mirrored));
-    assert_eq!(a.store.activation_record(ab.activation_id).unwrap(), Some(original));
+    assert_eq!(a.store.activation_selector(a.agent_id).unwrap(), Some(mirrored.clone()));
+    assert_eq!(a.store.activation_record(ab.activation_id).unwrap(), Some(original.clone()));
     assert_eq!(b.store.activation_record(ab.activation_id).unwrap(), Some(prepared.clone()));
     assert_eq!(b.store.activation_selector(b.agent_id).unwrap().as_ref(), Some(&selected));
     assert_eq!(slots::resolve_live_slot(&a.data_dir).unwrap(), Some(b.live_slot.clone()));
@@ -1299,7 +1300,6 @@ async fn live_rollback_request_preserves_completed_predecessor_recovery() {
     assert_eq!(next.selector_revision, selected.selector_revision + 1);
     assert_eq!(next.active_epoch, selected.active_epoch + 1);
     assert_eq!(next.generation, a.generation);
-    assert_eq!(slots::resolve_live_slot(&a.data_dir).unwrap(), Some(a.live_slot.clone()));
     assert_eq!(b.store.load_subject(b.agent_id).unwrap().0.mode, SubjectMode::Handoff);
     let ActivationOrigin::Activation { activation_id } = next.origin else {
         panic!("rollback must commit a new activation");
@@ -1313,6 +1313,31 @@ async fn live_rollback_request_preserves_completed_predecessor_recovery() {
     ).unwrap();
     assert_eq!(recovery["process_handoff_request_ref"], serde_json::to_value(&frozen).unwrap());
     assert_eq!(recovery["rollback_of"], serde_json::to_value(ab.activation_id).unwrap());
+
+    // Rollback publishes the older program in a fresh current-state copy.
+    // Bind the pointer through this activation's sealed state and custody;
+    // the retired A slot remains the completed predecessor's exact witness.
+    let rollback_slot = b.service.state_slot(&next.state_ref).unwrap();
+    assert_eq!(next.state_ref, rollback.to_state_ref);
+    assert_eq!(rollback.from_state_ref, selected.state_ref);
+    assert_ne!(rollback_slot, a.live_slot);
+    assert_ne!(rollback_slot, b.live_slot);
+    assert_eq!(slots::resolve_live_slot(&a.data_dir).unwrap(), Some(rollback_slot.clone()));
+    assert_eq!(recovery["to_slot"], serde_json::to_value(&rollback_slot).unwrap());
+    assert_eq!(recovery["retained_program_state_ref"], serde_json::to_value(&original.from_state_ref).unwrap());
+    assert_eq!(recovery["retained_program_closure_ref"], serde_json::to_value(&prepared.recovery_closure_ref).unwrap());
+    let retained_route_ref: ObjectRef = serde_json::from_value(saved["from_artifact"].clone()).unwrap();
+    let retained_route: RouteAuthority = serde_json::from_slice(
+        &b.store.cas.read_object(&retained_route_ref.digest).unwrap(),
+    ).unwrap();
+    let manifest = slots::read_slot_manifest(&rollback_slot).unwrap();
+    let executable = rollback_slot.join("artifact/shenko");
+    assert_eq!(manifest.artifact_path, Some(executable.to_string_lossy().into_owned()));
+    assert_eq!(manifest.artifact_digest, Some(retained_route.artifact_digest.clone()));
+    assert_eq!(Digest::blake3(&fs::read(&executable).unwrap()), retained_route.artifact_digest);
+    assert_eq!(a.store.activation_selector(a.agent_id).unwrap(), Some(mirrored));
+    assert_eq!(a.store.activation_record(ab.activation_id).unwrap(), Some(original));
+    assert_eq!(serde_json::to_value(a.store.load_subject(a.agent_id).unwrap()).unwrap(), original_boundary);
     drop(b);
     a.cleanup();
 }

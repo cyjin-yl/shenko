@@ -2155,7 +2155,7 @@ impl UpdateService {
         // Verify the retained rollback closure and binary BEFORE quiescing the
         // live generation so tampering or missing custody never stops the
         // working runtime.
-        let (retained_executable, retained_digest, _) =
+        let (retained_executable, retained_digest, retained_recovery) =
             self.verified_rollback_program(&record, &previous_slot)?;
 
         // 1. Fence the newer writer: it must not produce more facts while we
@@ -2208,7 +2208,7 @@ impl UpdateService {
         }
         ensure!(self.authority_snapshot()? == rollback_authority,
             "rollback authority changed during catchup");
-        let recovery = serde_json::json!({
+        let mut recovery = serde_json::json!({
             "schema_version": 1, "authority": rollback_authority,
             "rollback_of": record.activation_id,
             "retained_program_closure_ref": record.recovery_closure_ref,
@@ -2218,6 +2218,11 @@ impl UpdateService {
             "to_artifact": {"path": candidate_executable, "digest": retained_digest},
             "shared_cas_dir": self.cas_dir, "importer": delta_migrator_ref(),
         });
+        // Retain the exact frozen live-helper request from the integrity-checked
+        // source closure. Offline rollback does not synthesize a request.
+        if let Some(request_ref) = retained_recovery.get("process_handoff_request_ref") {
+            recovery["process_handoff_request_ref"] = request_ref.clone();
+        }
         let rollback_recovery = self.seal_json(&recovery, "activation", "recovery-closure")?;
         let rollback_state = self.seal_json(&serde_json::json!({
             "schema_version": 1, "generation": record.from_generation,
