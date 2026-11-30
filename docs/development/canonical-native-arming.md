@@ -1,11 +1,71 @@
 # Canonical native operation arming
 
-Current reader update (2026-11-22): the direct claim-proven paired path now
-writes codec 3 with the
-[creator-key and current-successor witness](canonical-capture-budget.md#direct-native-subject-witness-2026-11-22).
-Ordinary arming still writes codec 1; retained codec 1 and 2 keep their original
-subject-step witnesses. The original arming design and verification record
-below retain their stated scope and execution-permit rules.
+Current reader update (2026-11-30): an exact original first claim now scopes
+both public T1 entry points. Paired T1/dispatch writes codec 4; arm-only
+`arm_external_operation` writes codec 5. Both use row schema 4 with the
+[creator-key and current-successor witness](canonical-capture-budget.md#direct-native-subject-witness-2026-11-22)
+and the existing typed operation/attempt predicates. Arming without that
+verified first claim still writes codec 1. Retained codecs 1–4 keep their
+original interpretation and execution-permit rules.
+
+## Arm-only first claim and independent sibling progress
+
+A real 27B journey on `0f8ebd8` stopped before its first native operation.
+The first `self.knowledge.query` called `arm_external_operation`, so its
+sealed plan had `native_dispatch=false`. The first-claim proof was previously
+selected only by the paired entry point. The ordinary call therefore froze
+all four task rows in codec 1. While its plan was prepared, an independent
+`repl.session` first claim changed a sibling from Pending/revision 0 to
+Running/revision 1. That claim applied at local commit 115 after the arm's
+preparation at 114. The arm was then chosen as control 12, but its complete
+task-table witness no longer matched. The original runtime error journal
+records `predecessor/schema differs for tasks`; the chosen-but-unapplied
+guard subsequently fenced the runtime. The other five captured tables still
+matched, and no operation, attempt or E1 existed. The failed source ledger
+and its original sealed plan must retain that history.
+
+Codec 5 covers only continuation of the locally applied, original direct-root
+first claim with its original operation ID. It reuses the same verified claim,
+source root, authoring step, active head and current invocation as paired T1.
+The task witness contains the exact target row. `ArmOperation` still checks
+both operation ID and the target task/logical-key collision predicate;
+`ArmAttempt` still checks attempt ID and the original operation's attempts,
+including absence. Trigger/view reads outside those proofs still refuse.
+Independent sibling claims may progress without becoming artificial read
+dependencies. Target or root cancellation, changed authoring/head facts and
+matching operation/attempt collisions remain fences.
+
+The new reader does not add a dispatch marker to arm-only T1. A current fresh
+call still receives its existing single execution permit, a duplicate returns
+only the original fact, and a separate dispatch must win its own admission.
+Prepared/learned recovery does not obtain a fresh permit. An existing codec-1
+preparation is returned unchanged, including a chosen plan that can no longer
+materialize; the new reader does not re-evaluate or repair that old result.
+Codec 5 requires `native_dispatch=false`, while retained codecs 2–4 continue
+to require their original paired dispatch marker.
+
+One focused regression extends the existing production `RuntimeAuthority`
+fixture with an exact pause after Store preparation but before Node ordering.
+It commits an actual canonical S1 with sibling delegations, claims the first,
+freezes its ordinary T1, then commits the sibling claim before releasing the
+first arm. It checks original identities, one locally applied chosen arm,
+no paired marker, a factual duplicate and the later dispatch's single win.
+A second window cancels the target at that same pause and checks that no T1
+can overwrite the cancellation. The fixture uses real Store/Node authority
+and OS threads; its model endpoint serves metadata GETs only and its arming
+helper executes no external effect.
+
+Run only this regression from the current checkout:
+
+```sh
+cargo test --offline --locked -p shenko --lib \\
+  runtime_authority::tests::arm_only_first_claim_survives_sibling_claim_before_ordering \\
+  -- --exact --nocapture
+```
+
+This test is a bounded concurrency/authority check. Its execution and the
+subsequent real-model rerun are recorded by the parent integration run; this
+source change alone is not a passed live journey.
 
 ## Scope and reason
 
@@ -111,8 +171,8 @@ create an authoritative imported Running task, remove its import marker or
 prove foreign execution takeover. Canonical native claim and the matching
 authoritative predecessor remain separate work.
 
-The shared capture still uses conservative complete read tables and a bounded
-image budget. Unrelated progress may conflict. A formerly prepared action can
+Arming without a verified original first claim still uses conservative complete
+read tables and a bounded image budget. Unrelated progress may conflict. A formerly prepared action can
 therefore require reconciliation without having sent anything; absence of a
 dispatch marker still does not prove an armed operation had no external
 effect. Unknown results retain their existing semantics.

@@ -360,11 +360,10 @@ impl ArmTransition {
         plan.validate(head)?;
         rows.validate_native_read_selectors(&plan.read_selectors())?;
         if self.canonical_claim.is_some()
-            && (!plan.native_dispatch
-                || memo_uuid(&plan.task, NATIVE_OPERATION_ID) != Some(plan.operation.operation_id))
+            && memo_uuid(&plan.task, NATIVE_OPERATION_ID) != Some(plan.operation.operation_id)
         {
             return Err(invalid(
-                "direct claim continuation must arm its original operation and dispatch together",
+                "direct claim continuation must arm its original operation",
             ));
         }
         let position = plan.position();
@@ -567,8 +566,10 @@ impl Store {
         position.key = plan.position();
         position.operation_id = Some(plan.operation.operation_id);
         position.attempt_id = Some(plan.attempt.attempt_id);
-        let canonical_claim = if native_dispatch
-            && memo_uuid(&plan.task, NATIVE_OPERATION_ID) == Some(plan.operation.operation_id)
+        // Both public T1 entry points continue the same original first claim.
+        // Whether this call also commits its dispatch marker changes the exact
+        // writes, not which sibling tasks its frozen request depends on.
+        let canonical_claim = if memo_uuid(&plan.task, NATIVE_OPERATION_ID) == Some(plan.operation.operation_id)
         {
             let conn = crate::timing::measure("sqlite.mutex_wait", || self.ledger.conn.lock());
             self.direct_native_claim(&conn, &plan.task)?
@@ -653,7 +654,9 @@ impl Store {
             let bytes = serde_json::to_vec(&transition)?;
             if bytes.len() > MAX_IMAGE_BYTES { return Err(conflict("T1 exceeds the 64 MiB admission budget")); }
             let transition_ref = self.cas.seal_object(&bytes, "application/json", "commit-authority", CODEC,
-                if canonical_claim.is_some() { 4 } else { 1 })?.object;
+                if canonical_claim.is_some() {
+                    if plan.native_dispatch { 4 } else { 5 }
+                } else { 1 })?.object;
             let payload_ref = self.cas.seal_object(&serde_json::to_vec(&serde_json::json!({
                 "schema_version":1,"kind":"store.control_admission","head":head,
                 "source_ledger_id":self.ledger.ledger_id(),"predecessor_ref":predecessor_ref,
@@ -741,7 +744,7 @@ impl Store {
     }
 
     fn read_arm_transition(&self, reference: &ObjectRef) -> Result<ArmTransition, ShenkoError> {
-        if !matches!(reference.codec.major, 1..=4) {
+        if !matches!(reference.codec.major, 1..=5) {
             return Err(invalid("unsupported transition type or size"));
         }
         crate::native_facts::typed_json(reference, CODEC, reference.codec.major)?;
@@ -750,9 +753,14 @@ impl Store {
             return Err(invalid("transition bytes differ"));
         }
         let transition: ArmTransition = serde_json::from_slice(&bytes).map_err(invalid)?;
+        // Codec 5 adds the first-claim proof to ordinary, arm-only T1. Retained
+        // codecs 2–4 still mean paired T1/dispatch; never reinterpret their
+        // original permissions, or upgrade a codec-1 prepared plan on recovery.
         if (reference.codec.major >= 2) != transition.canonical_claim.is_some()
+            || (matches!(reference.codec.major, 2..=4) && !transition.plan.native_dispatch)
+            || (reference.codec.major == 5 && transition.plan.native_dispatch)
             || transition.rows.schema_version != match reference.codec.major {
-                4 => NATIVE_OPERATION_READ_SCHEMA,
+                4 | 5 => NATIVE_OPERATION_READ_SCHEMA,
                 3 => NATIVE_SUBJECT_READ_SCHEMA,
                 _ => 1,
             }

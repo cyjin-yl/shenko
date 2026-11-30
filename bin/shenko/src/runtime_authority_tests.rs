@@ -13,7 +13,7 @@ use shenko_types::{
 
 struct Fixture(PathBuf);
 impl Fixture {
-    fn new() -> Result<(Self, Arc<Store>, EntityId, SubjectRequestAttempt)> {
+    fn seeded() -> Result<(Self, Arc<Store>, EntityId)> {
         let path = std::env::temp_dir().join(format!("shenko-authority-{}", EntityId::new()));
         std::fs::create_dir_all(&path)?;
         let fixture = Self(path);
@@ -22,6 +22,10 @@ impl Fixture {
             data_dir: fixture.0.clone(), ..Default::default()
         }).prepare(store.ledger.ledger_id())?;
         let agent = crate::runtime_bootstrap::bootstrap_genesis(&store, None, &home.manifest, &shenko_seed::ModelProfile::from_env())?;
+        Ok((fixture, store, agent))
+    }
+    fn new() -> Result<(Self, Arc<Store>, EntityId, SubjectRequestAttempt)> {
+        let (fixture, store, agent) = Self::seeded()?;
         let (head, mut step) = store.load_subject(agent)?;
         let plan = crate::recovery_integration_tests::prepare_fixture_s0(&store, &head, &step);
         let old_revision = step.record_revision;
@@ -147,11 +151,14 @@ fn pending(store: &Store, agent: EntityId, owner: Option<EntityId>) -> Result<(T
     Ok((task, raw))
 }
 
-/// Pauses the real provider after it chooses a value or after it reserves
-/// its actual Node connection; it does not replace authority with a mock.
+/// Pauses the real provider around its chosen-value/Node reservation boundary;
+/// it does not replace authority with a mock. BeforeNativeArmOrder reproduces
+/// a sibling claim after the arm's Store preparation but before its choice.
+#[derive(Clone, Copy)]
+enum PausePoint { BeforeNativeArmOrder(EntityId), AfterOrder, AfterAcquire }
 struct PauseAuthority {
     inner: Arc<RuntimeAuthority>,
-    before_acquire: bool,
+    point: PausePoint,
     once: AtomicBool,
     reached: SyncSender<()>,
     release: Mutex<Receiver<()>>,
@@ -168,30 +175,35 @@ impl PauseAuthority {
 impl CommitAuthorityProvider for PauseAuthority {
     fn source_id(&self) -> &str { self.inner.source_id() }
     fn prepare(&self, admission: &CommitAdmission) -> Result<Option<CommitAuthorityGrant>, ShenkoError> {
+        if let PausePoint::BeforeNativeArmOrder(task) = self.point
+            && admission.conflict_key.starts_with(&format!("task/{task}/operation/"))
+        {
+            self.pause()?;
+        }
         let grant = self.inner.prepare(admission)?;
-        if self.before_acquire && grant.is_some() { self.pause()?; }
+        if matches!(self.point, PausePoint::AfterOrder) && grant.is_some() { self.pause()?; }
         Ok(grant)
     }
     fn acquire(&self, grant: Option<&CommitAuthorityGrant>) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
         let guard = self.inner.acquire(grant)?;
-        if !self.before_acquire && grant.is_some() { self.pause()?; }
+        if matches!(self.point, PausePoint::AfterAcquire) && grant.is_some() { self.pause()?; }
         Ok(guard)
     }
     fn acquire_installed(&self, grant: Option<&CommitAuthorityGrant>,
         permit: shenko_types::installation::InstallationPermit,
     ) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
         let guard = self.inner.acquire_installed(grant, permit)?;
-        if !self.before_acquire && grant.is_some() { self.pause()?; }
+        if matches!(self.point, PausePoint::AfterAcquire) && grant.is_some() { self.pause()?; }
         Ok(guard)
     }
     fn action_unmaterialized(&self, grant: &CommitAuthorityGrant) { self.inner.action_unmaterialized(grant); }
 }
-fn pausing(store: &Store, runtime: Arc<RuntimeAuthority>, before_acquire: bool)
+fn pausing(store: &Store, runtime: Arc<RuntimeAuthority>, point: PausePoint)
     -> Result<(Receiver<()>, SyncSender<()>)>
 {
     let (reached, observed) = mpsc::sync_channel(1);
     let (release, proceed) = mpsc::sync_channel(1);
-    store.attach_commit_authority(Arc::new(PauseAuthority { inner: runtime, before_acquire,
+    store.attach_commit_authority(Arc::new(PauseAuthority { inner: runtime, point,
         once: AtomicBool::new(true), reached, release: Mutex::new(proceed) }))?;
     Ok((observed, release))
 }
@@ -247,6 +259,136 @@ fn prepared_fixture_step(store: &Arc<Store>, agent: EntityId)
     Ok((head, step, next))
 }
 
+
+#[test]
+fn arm_only_first_claim_survives_sibling_claim_before_ordering() -> Result<()> {
+    use shenko_store::child::{NATIVE_DISPATCH, NativeDispatchTransition};
+    use shenko_types::{object::ObjectRef, operation::AttemptDispatchStage,
+        subject::DelegationIntent, task::{ImplementationRef, NativeTaskDefinition}};
+
+    let (fixture, store, agent) = Fixture::seeded()?;
+    let authority = runtime(&fixture.0, &store)?;
+    let (head, mut step, next) = prepared_fixture_step(&store, agent)?;
+    let mut decision: StepDecision = serde_json::from_slice(&store.cas.read_object(
+        &step.decision_ref.as_ref().context("fixture decision missing")?.digest)?)?;
+    let [first, sibling] = std::array::from_fn(|_| EntityId::new());
+    for id in [first, sibling] {
+        decision.delegated_task_intents.push(DelegationIntent {
+            intent_id: id, goal: "Freeze an arm-only native request".into(),
+            system_prompt: String::new(), model: None, capabilities: vec![],
+            budget_hint: None, reply_grant: None,
+            definition: Some(NativeTaskDefinition { kind: "fixture.native.arm".into(),
+                definition_version: 1, input: serde_json::json!({"task":id}) }),
+        });
+    }
+    step.decision_ref = Some(store.cas.seal_object(&serde_json::to_vec(&decision)?,
+        "application/json", "test", "StepDecision", 8)?.object);
+    store.commit_step_and_advance_head(&step, &head, next)?;
+    let implementation = ImplementationRef { plugin_id: EntityId::new(),
+        artifact_digest: Digest::blake3(b"runtime-authority arm fixture"), registry_revision: 1 };
+    let first_claim = store.claim_native_task(first, implementation.clone(), false)?
+        .context("first original claim missing")?;
+    let before_sibling = store.external_task(sibling)?;
+    assert!(matches!(before_sibling.state, TaskState::Pending { .. }));
+
+    // Freeze the same arm-only public API used by native handlers. A second
+    // real first claim commits while that first arm has not yet been ordered.
+    // OS threads keep this deterministic without a Tokio scheduling assumption.
+    let (entered, release) = pausing(&store, authority.clone(),
+        PausePoint::BeforeNativeArmOrder(first))?;
+    let (mut operation, mut attempt, sibling_claim) = std::thread::scope(|scope| -> Result<_> {
+        let arming = scope.spawn(|| crate::recovery_integration_tests::arm_simulated_native_operation(
+            &store, &first_claim, implementation.clone(), "fixture.native.arm"));
+        let interleaved = (|| -> Result<_> {
+            entered.recv_timeout(Duration::from_secs(30))?;
+            anyhow::ensure!(store.external_operation_attempts(first_claim.operation_id)?.is_empty(),
+                "arm wrote an attempt before its original choice");
+            let sibling_claim = store.claim_native_task(sibling, implementation.clone(), false)?
+                .context("interleaved sibling claim missing")?;
+            anyhow::ensure!(sibling_claim.task.record_revision == RecordRevision(1),
+                "sibling did not advance from Pending to its first Running revision");
+            Ok(sibling_claim)
+        })();
+        let released = release.send(());
+        drop(release);
+        let armed = arming.join().map_err(|_| anyhow::anyhow!("arm-only writer panicked"))?;
+        let sibling_claim = interleaved?;
+        released?;
+        let (operation, attempt) = armed?;
+        Ok((operation, attempt, sibling_claim))
+    })?;
+    assert!(authority.recovery_required().is_none());
+    assert!(!authority.cancel.is_cancelled());
+    assert_eq!(serde_json::to_value(store.external_task(sibling)?)?,
+        serde_json::to_value(&sibling_claim.task)?);
+    assert_eq!(operation.operation_id, first_claim.operation_id);
+    assert_eq!(attempt.dispatch_stage, AttemptDispatchStage::Armed);
+    assert_eq!(operation.prepared_commit, attempt.armed_commit);
+    assert!(!store.external_task(first)?.memos.contains_key(NATIVE_DISPATCH));
+    assert!(store.external_operation_evidence(operation.operation_id)?.is_empty());
+
+    let grants = crate::node_sync::open_node(&fixture.0, &store)?.committed_admissions(0)?;
+    let grant = grants.iter().find(|grant|
+        grant.admission.operation_id == Some(operation.operation_id))
+        .context("original arm was not chosen by the actual Node")?;
+    assert!(store.control_admission_applied_here(&grant.admission)?);
+    let envelope: serde_json::Value = serde_json::from_slice(
+        &store.cas.read_object(&grant.admission.payload_ref.digest)?)?;
+    let reference: ObjectRef = serde_json::from_value(envelope["action"]["transition_ref"].clone())?;
+    assert_eq!(reference.codec.major, 5);
+    let transition: serde_json::Value =
+        serde_json::from_slice(&store.cas.read_object(&reference.digest)?)?;
+    assert_eq!(transition["plan"]["native_dispatch"], false);
+    assert_eq!(transition["rows"]["schema_version"], 4);
+    assert_eq!(transition["canonical_claim"]["admission"]["action_id"],
+        serde_json::to_value(EntityId::derived("commit-admission-action-v1",
+            format!("task/{first}/claim/0").as_bytes()))?);
+    let tasks = transition["rows"]["tables"].as_array().context("arm table witnesses missing")?
+        .iter().find(|table| table["before"]["table"]["name"] == "tasks")
+        .context("arm task witness missing")?;
+    assert_eq!(tasks["complete_read"], false);
+    assert_eq!(tasks["before"]["rows"].as_object().context("arm predecessor missing")?.len(), 1);
+    assert_eq!(transition["plan"]["task"], serde_json::to_value(&first_claim.task)?);
+    assert_eq!(transition["plan"]["invocation"], serde_json::to_value(&first_claim.invocation)?);
+
+    // The scoped proof cannot turn this ordinary T1 into paired dispatch or
+    // give a duplicate another permit. Its separate dispatch still owns Won.
+    let before_duplicate = store.current_commit_seq()?;
+    assert!(store.arm_external_operation(&first_claim.invocation, &mut operation, &mut attempt)?.is_some());
+    assert_eq!(store.current_commit_seq()?, before_duplicate);
+    assert_eq!(store.external_operation_attempts(operation.operation_id)?.len(), 1);
+    assert_eq!(store.commit_native_dispatch(&first_claim.invocation,
+        operation.operation_id, attempt.attempt_id)?, NativeDispatchTransition::Won);
+    assert_eq!(store.commit_native_dispatch(&first_claim.invocation,
+        operation.operation_id, attempt.attempt_id)?, NativeDispatchTransition::AlreadyCommitted);
+
+    // A changed target remains a real dependency. Cancellation while the
+    // second arm is frozen must not overwrite that task or create its T1.
+    let (entered, release) = pausing(&store, authority.clone(),
+        PausePoint::BeforeNativeArmOrder(sibling))?;
+    let (refused, cancelled) = std::thread::scope(|scope| -> Result<_> {
+        let arming = scope.spawn(|| crate::recovery_integration_tests::arm_simulated_native_operation(
+            &store, &sibling_claim, implementation.clone(), "fixture.native.arm"));
+        let interleaved = (|| -> Result<_> {
+            entered.recv_timeout(Duration::from_secs(30))?;
+            store.request_native_cancellation(sibling, EntityId::new(), EntityId::new(),
+                "the original owner cancelled its frozen request", AbortScope::Task)?;
+            Ok(store.external_task(sibling)?)
+        })();
+        let released = release.send(());
+        drop(release);
+        let armed = arming.join().map_err(|_| anyhow::anyhow!("cancelled arm writer panicked"))?;
+        let cancelled = interleaved?;
+        released?;
+        Ok((armed.is_err(), cancelled))
+    })?;
+    assert!(refused, "a cancelled target regained an arm-only execution permit");
+    assert_eq!(serde_json::to_value(store.external_task(sibling)?)?, serde_json::to_value(cancelled)?);
+    assert!(store.external_operation(sibling_claim.operation_id).is_err());
+    assert!(store.external_operation_attempts(sibling_claim.operation_id)?.is_empty());
+    Ok(())
+}
+
 #[test]
 fn reserved_store_commit_and_ancestor_cancellation_fence_live_owners() -> Result<()> {
     let (fixture, store, agent, original_request) = Fixture::new()?;
@@ -256,7 +398,7 @@ fn reserved_store_commit_and_ancestor_cancellation_fence_live_owners() -> Result
     let (task, event) = pending(&store, agent, None)?;
     let id = task.task_id;
     let implementation = task.implementation_ref.clone();
-    let (entered, release) = pausing(&store, old.clone(), false)?;
+    let (entered, release) = pausing(&store, old.clone(), PausePoint::AfterAcquire)?;
     let committing = std::thread::spawn({ let store = store.clone(); move || store.admit_native_task(&task, &event) });
     entered.recv_timeout(Duration::from_secs(10))?;
     let (started, ready) = mpsc::sync_channel(1);
@@ -343,7 +485,7 @@ fn reserved_store_commit_and_ancestor_cancellation_fence_live_owners() -> Result
     let (child, event) = pending(&successor, agent, Some(parent.task_id))?;
     successor.admit_native_task(&child, &event)?;
     let child_id = child.task_id;
-    let (chosen, release) = pausing(&successor, current.clone(), true)?;
+    let (chosen, release) = pausing(&successor, current.clone(), PausePoint::AfterOrder)?;
     let claiming = std::thread::spawn({ let store = successor.clone(); move ||
         store.claim_native_task(child.task_id, child.implementation_ref, false) });
     chosen.recv_timeout(Duration::from_secs(10))?;
