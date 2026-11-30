@@ -59,7 +59,7 @@ enum Input {
         expected_digest: Digest,
         source: ToolSource,
         description: String,
-        capabilities: shenko_node::PackageDeclaration,
+        capabilities: Box<shenko_node::PackageDeclaration>,
         #[serde(default)]
         expected_sha256: Option<String>,
         #[serde(default)]
@@ -347,7 +347,7 @@ impl WasiPluginControlHandler {
                         expected_digest: Some(expected_digest.clone()),
                         expected_sha256: expected_sha256.clone(),
                         artifact_path: artifact_path.clone(),
-                        capabilities: capabilities.clone(),
+                        capabilities: capabilities.as_ref().clone(),
                         sync_environment: true,
                     },
                     description.clone(),

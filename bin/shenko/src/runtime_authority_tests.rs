@@ -373,7 +373,7 @@ fn arm_only_first_claim_survives_sibling_claim_before_ordering() -> Result<()> {
             entered.recv_timeout(Duration::from_secs(30))?;
             store.request_native_cancellation(sibling, EntityId::new(), EntityId::new(),
                 "the original owner cancelled its frozen request", AbortScope::Task)?;
-            Ok(store.external_task(sibling)?)
+            store.external_task(sibling)
         })();
         let released = release.send(());
         drop(release);
