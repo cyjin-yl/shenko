@@ -113,33 +113,76 @@ shift 19
         loop {
             ensure!(Instant::now() < deadline, "owned cleanup has no observed termination; retain original process token");
             let state = self.remote(&format!("cleanup-stopped-{observation}"), &format!(r#"
-if [ "$(cat /proc/sys/kernel/random/boot_id)" != '{boot}' ]; then
+current_boot=$(cat /proc/sys/kernel/random/boot_id) || exit $?
+if [ "$current_boot" != '{boot}' ]; then
     printf 'remote-boot-changed\n'; exit 0
 fi
-if [ -r /proc/{server_pid}/stat ]; then
+if [ -d /proc/{server_pid} ]; then
     stat=$(cat /proc/{server_pid}/stat) || exit $?
+    case "$stat" in '{server_pid} ('*') '*) ;; *) exit 65;; esac
     tail=${{stat##*) }}
     set -f
     set -- $tail
     [ "$#" -ge 20 ] || exit 65
     state=$1
     shift 19
+    [ "${{#state}}" -eq 1 ] || exit 65
+    case "$1" in ''|*[!0-9]*) exit 65;; esac
     if [ "$1" = '{start_ticks}' ] && [ "$state" != Z ] && [ "$state" != X ]; then
         printf 'original-server-alive\n'; exit 0
     fi
 fi
-if [ -S '{socket_path}' ]; then printf 'socket-still-present\n'; else printf 'stopped\n'; fi
+# tmux can leave its filesystem socket after the original process exits.
+# Require the kernel table to be readable and well formed, and compare the
+# complete generated path. A stale file is retained, never unlinked here.
+socket_state=$(awk -v expected='{socket_path}' '
+NR == 1 {{
+    if (NF != 8 || $1 != "Num" || $2 != "RefCount" || $3 != "Protocol" ||
+        $4 != "Flags" || $5 != "Type" || $6 != "St" || $7 != "Inode" || $8 != "Path") {{
+        invalid = 1; exit 65
+    }}
+    header = 1; next
+}}
+{{
+    if (NF < 7 || $1 !~ /^[[:xdigit:]]+:$/ || $2 !~ /^[[:xdigit:]]+$/ ||
+        $3 !~ /^[[:xdigit:]]+$/ || $4 !~ /^[[:xdigit:]]+$/ ||
+        $5 !~ /^[[:xdigit:]]+$/ || $6 !~ /^[[:xdigit:]]+$/ || $7 !~ /^[0-9]+$/) {{
+        invalid = 1; exit 65
+    }}
+    # The UUID path contains no whitespace; additional pathname fields mean
+    # a different path, even if one component happens to equal expected.
+    if (NF == 8 && $8 == expected) active = 1
+}}
+END {{
+    if (!header || invalid) exit 65
+    if (active) print "active"; else print "absent"
+}}
+' /proc/net/unix) || exit $?
+case "$socket_state" in
+    active) printf 'kernel-socket-still-present\n';;
+    absent)
+        if [ -L '{socket_path}' ]; then exit 65
+        elif [ -S '{socket_path}' ]; then printf 'stopped-stale-socket\n'
+        elif [ -e '{socket_path}' ]; then exit 65
+        else printf 'stopped\n'; fi;;
+    *) exit 65;;
+esac
 "#)).await?;
             observation += 1;
-            if state.trim() == "stopped" {
+            if matches!(state.trim(), "stopped" | "stopped-stale-socket") {
+                let stale_socket = state.trim() == "stopped-stale-socket";
                 std::fs::write(self.root.join("cleanup.json"), serde_json::to_vec_pretty(&serde_json::json!({
                     "server_pid":server_pid,"start_ticks":start_ticks,"boot_id":boot,
-                    "original_server_observed_stopped":true,"socket_absent":true,
+                    "original_server_observed_stopped":true,"kernel_socket_absent":true,
+                    "socket_path":socket_path,"socket_absent":!stale_socket,
+                    "stale_filesystem_socket_retained":stale_socket,
                     "cleanup_command_succeeded":cleanup.is_ok(),"setup_replayed":false,
                 }))?)?;
                 return Ok(());
             }
             ensure!(state.trim() != "remote-boot-changed", "remote boot changed during owned cleanup; original outcome is not rewritten");
+            ensure!(matches!(state.trim(), "original-server-alive" | "kernel-socket-still-present"),
+                "invalid cleanup observation: {state:?}");
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
