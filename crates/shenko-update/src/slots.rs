@@ -48,6 +48,12 @@ impl SlotLayout {
             .join(sanitize_generation(generation))
     }
 
+    /// A rollback reinstalls old program bytes over a fresh state incarnation.
+    /// The retired slot still proves its historical handoff and is never overwritten.
+    pub(crate) fn rollback_slot_dir(&self, generation: &RuntimeGeneration, request: shenko_types::ids::EntityId) -> PathBuf {
+        self.data_dir.join("versions").join(format!("{}-rollback-{request}", sanitize_generation(generation)))
+    }
+
     /// The pointer file that names the live slot.
     pub fn current_slot_file(&self) -> PathBuf {
         self.data_dir.join(CURRENT_SLOT_FILENAME)
@@ -162,6 +168,16 @@ pub(crate) fn copy_slot_under(source: &AbSlot, target: &SlotLayout, generation: 
     prepare_slot_copy_under(source, target, generation, publication)?.publish()
 }
 
+/// Copy the current state into a new incarnation of a retained generation.
+/// Only this generated direct child of the installation's versions directory
+/// is admitted; the original generation directory remains recovery evidence.
+pub(crate) fn copy_rollback_slot_under(source: &AbSlot, target: &SlotLayout,
+    generation: &RuntimeGeneration, request: shenko_types::ids::EntityId,
+    publication: &StorePublication) -> Result<AbSlot> {
+    let slot_dir = target.rollback_slot_dir(generation, request);
+    prepare_slot_copy_at_under(source, target, generation, slot_dir, true, publication)?.publish()
+}
+
 /// A complete but unadvertised candidate. It owns no installation permit, so
 /// filesystem copying and SQLite backup cannot stall live ingress or S1.
 /// Its original source selection is checked again at atomic publication.
@@ -191,10 +207,18 @@ pub(crate) fn prepare_slot_copy(source: &AbSlot, target: &SlotLayout,
 
 fn prepare_slot_copy_under(source: &AbSlot, target: &SlotLayout,
     generation: &RuntimeGeneration, publication: &StorePublication) -> Result<PreparedSlotCopy> {
+    let slot_dir = target.slot_dir(generation);
+    prepare_slot_copy_at_under(source, target, generation, slot_dir, false, publication)
+}
+
+fn prepare_slot_copy_at_under(source: &AbSlot, target: &SlotLayout,
+    generation: &RuntimeGeneration, slot_dir: PathBuf, replace_program: bool,
+    publication: &StorePublication) -> Result<PreparedSlotCopy> {
     publication.validate_cas(&source.cas_dir).map_err(SlotError::PublicationOwner)?;
     publication.validate_cas(&target.data_dir.join("cas")).map_err(SlotError::PublicationOwner)?;
     let domain = shenko_types::installation::InstallationDomain::open(&target.data_dir)?;
-    let slot_dir = domain.root().join("versions").join(sanitize_generation(generation));
+    let slot_name = slot_dir.file_name().ok_or_else(|| SlotError::MissingSlot("candidate slot name missing".into()))?;
+    let slot_dir = domain.root().join("versions").join(slot_name);
     let staged = domain.root().join("versions").join(format!(".shenko-stage-{}", uuid::Uuid::new_v4()));
     // Only installation/path admission and creation of an unadvertised staging
     // directory are serialized here. No bulk file or database copy runs here.
@@ -214,7 +238,9 @@ fn prepare_slot_copy_under(source: &AbSlot, target: &SlotLayout,
     let result = (|| -> Result<()> {
         let source_dir = source.slot_dir.canonicalize()?;
         let db_canon = source.db_path.canonicalize()?;
-        copy_dir_tree(&source_dir, &staged, &db_canon, domain.root())?;
+        let source_artifact = source_dir.join("artifact");
+        copy_dir_tree(&source_dir, &staged, &db_canon, domain.root(),
+            replace_program.then_some(source_artifact.as_path()))?;
         // SQLite's backup API supplies its own consistent transaction snapshot
         // while the live WAL writer continues. The target is still private.
         backup_database(&source.db_path, &staged.join(SLOT_DB_FILENAME))?;
@@ -413,10 +439,15 @@ pub fn open_slot_db(slot: &AbSlot) -> Result<Connection> {
     )?)
 }
 
-fn copy_dir_tree(src: &Path, dst: &Path, skip_db: &Path, installation_root: &Path) -> Result<()> {
+fn copy_dir_tree(src: &Path, dst: &Path, skip_db: &Path, installation_root: &Path,
+    skip_artifact: Option<&Path>) -> Result<()> {
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let src_path = entry.path();
+        // Rollback installs its independently verified retained program into a
+        // newly created directory. Never carry a source artifact symlink into
+        // that write path; ordinary copied symlinks keep their original rules.
+        if skip_artifact == Some(src_path.as_path()) { continue; }
         let name = entry.file_name();
         if src == installation_root && name.to_str().is_some_and(|name| {
             matches!(
@@ -450,7 +481,7 @@ fn copy_dir_tree(src: &Path, dst: &Path, skip_db: &Path, installation_root: &Pat
                 builder.mode(0o700 | (entry.metadata()?.permissions().mode() & 0o077));
             }
             builder.create(&dst_path)?;
-            copy_dir_tree(&src_path, &dst_path, skip_db, installation_root)?;
+            copy_dir_tree(&src_path, &dst_path, skip_db, installation_root, skip_artifact)?;
         } else if file_type.is_symlink() {
             #[cfg(unix)]
             {

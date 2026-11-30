@@ -202,11 +202,42 @@ class RootABRollbackChecks(unittest.TestCase):
             self.assertEqual(cleanup["stopped"][0]["identity"], original)
             sent.assert_called_once_with(44, harness.signal.SIGINT)
 
+            runner._cache["rollback_source_selector"] = {
+                "generation": "b", "selector_revision": 5, "active_epoch": 6}
+            a_slot_name = "a-blake3-" + "a" * 64
+            admission_a = {"slot_dir": str(runner.data / "versions" / a_slot_name)}
+            admission_b = {"slot_dir": str(runner.data / "versions/b")}
+            for path in (root / "unowned" / (a_slot_name + "-rollback-00000000-0000-0000-0000-000000000001"),
+                         runner.data / "versions" / a_slot_name,
+                         runner.data / "versions" / (a_slot_name + "-rollback-not-an-incarnation")):
+                with (mock.patch.object(harness, "read_pointer",
+                                        return_value={"slot_dir": str(path)}),
+                      mock.patch.object(harness, "read_db") as read,
+                      mock.patch.object(harness.signal, "pidfd_send_signal") as sent):
+                    with self.assertRaises(harness.HarnessStop):
+                        runner._rollback_candidate(admission_a, admission_b)
+                    read.assert_not_called()
+                    sent.assert_not_called()
+            # A genuine product-shaped name reaches the record/custody gate;
+            # the previous generation-only prefix rejected it before any read.
+            new_slot = runner.data / "versions" / (a_slot_name + "-rollback-00000000-0000-0000-0000-000000000001")
+            with (mock.patch.object(harness, "read_pointer",
+                                    return_value={"slot_dir": str(new_slot)}),
+                  mock.patch.object(harness, "read_db", return_value={}) as read):
+                with self.assertRaisesRegex(harness.HarnessStop, "record does not bind"):
+                    runner._rollback_candidate(admission_a, admission_b)
+                read.assert_called_once_with(new_slot / harness.SLOT_DB)
+            runner._cache.pop("rollback_source_selector")
+
             final_root = root / "failed-run"
             runner.root, runner.data = final_root, final_root / "data"
             artifact = str(runner.data / "versions/a/artifact/shenko")
+            rollback_artifact = str(runner.data / "versions/a-rollback-bound/artifact/shenko")
             runner._cache = {"a": {"slot_artifact_path": artifact,
-                                   "slot_artifact_sha256": digest}}
+                                   "slot_artifact_sha256": digest},
+                             "rollback_candidate": {
+                                 "slot_artifact_path": rollback_artifact,
+                                 "slot_artifact_sha256": digest}}
             runner.processes = [{"process": SimpleNamespace(poll=lambda: 0)}]
             runner.transport = SimpleNamespace(stop=mock.Mock())
             runner.run = mock.Mock(side_effect=harness.HarnessStop("original AB-04 pause failure"))
@@ -217,7 +248,8 @@ class RootABRollbackChecks(unittest.TestCase):
                 code = harness.run(Path(__file__), root, final_root, None)
             self.assertEqual(code, 1)
             runner.stop.assert_not_called()
-            runner._stop_owned_processes.assert_called_once_with({artifact: digest})
+            runner._stop_owned_processes.assert_called_once_with({
+                artifact: digest, rollback_artifact: digest})
             self.assertTrue((final_root / "process-cleanup.final.json").is_file())
             self.assertIn("stopped: original AB-04 pause failure", runner.failures)
             self.assertFalse(runner.cases["AB-10"].finished)

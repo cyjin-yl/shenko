@@ -20,8 +20,10 @@ refusal is observed does the driver submit the rollback with the current revisio
 
 The acknowledgement is only an old-process retirement acknowledgement. Success
 also requires B's process to exit, a new rollback activation bound to the original
-B activation, the original A executable to run, and consistent A selector, route,
-launch, manifest and launcher pointer. B must be fenced in handoff mode. A is
+B activation, the original A executable bytes to run from a new state incarnation,
+and consistent A selector, route, launch, manifest and launcher pointer. The
+new state reference must bind the current B source and the retained A program;
+the original retired A slot must remain unchanged. B must be fenced in handoff mode. A is
 paused for a stable final observation, and the public identity read must return
 the exact revision committed on B. The public retained-object audit must be
 complete. These checks use the real CLI, runtime and Store; the driver never
@@ -34,8 +36,11 @@ written after the rollback stage and cleanup; the historical `ab.binding` file
 remains unchanged.
 
 Cleanup uses Linux pidfds and checks both the fresh data directory in argv and
-this run's A/B executable paths. It does not signal a process merely because its
-PID or command name matches.
+this run's A/B executable paths. The new rollback artifact path joins that
+allowlist only after its selected record, state reference, route, manifest and
+original A byte identity agree. This binding also runs during final cleanup if
+a later readiness check failed. It does not signal a process merely because its
+PID, command name or executable hash matches an unbound path.
 
 ## Finite build budgets
 

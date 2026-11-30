@@ -2241,6 +2241,110 @@ class Harness:
                 "clean": not observed["errors"] and not remaining["errors"]
                 and not remaining["processes"] and all(row["retired"] for row in stopped)}
 
+    def _rollback_candidate(self, facts_a: dict, facts_b: dict):
+        """Bind a new A state path to this rollback's sealed source and program.
+
+        This also runs before cleanup if a later observation failed. It admits
+        only the fixed artifact path inside the exact new selected state copy;
+        matching old A's hash at an arbitrary path never grants ownership.
+        """
+        source = self._cache.get("rollback_source_selector")
+        if not source:
+            return None
+        pointer = read_pointer(self.data) or {}
+        path = pointer.get("slot_dir")
+        if not isinstance(path, str) or not path:
+            return None
+        slot = Path(os.path.realpath(path))
+        if slot == Path(os.path.realpath(facts_b["slot_dir"])):
+            return None
+        versions = Path(os.path.realpath(self.data / "versions"))
+        # The original prepared A slot already carries the product's exact
+        # sanitized/truncated name plus generation digest.
+        prefix = Path(facts_a["slot_dir"]).name + "-rollback-"
+        if (slot.parent != versions or str(slot) != path or slot.is_symlink()
+                or slot == Path(os.path.realpath(facts_a["slot_dir"]))
+                or not slot.name.startswith(prefix)):
+            raise HarnessStop("rollback candidate is not this installation's fresh A state copy")
+        try:
+            uuid.UUID(slot.name[len(prefix):])
+        except ValueError as error:
+            raise HarnessStop("rollback candidate has no unique state incarnation") from error
+        state = read_db(slot / SLOT_DB)
+        selector = selector_of(state) or {}
+        activation = (selector.get("origin") or {}).get("activation_id")
+        record = (record_for(state, activation) or {}).get("data") or {}
+        if (not activation or activation in (facts_a["activation_id"], facts_b["activation_id"])
+                or record.get("agent_id") != source.get("agent_id")
+                or record.get("from_generation") != self.generation_b
+                or record.get("to_generation") != self.generation_a
+                or record.get("from_state_ref") != source.get("state_ref")
+                or record.get("to_state_ref") != selector.get("state_ref")
+                or record.get("expected_selector_revision") != source["selector_revision"]
+                or record.get("target_epoch") != source["active_epoch"] + 1
+                or record.get("phase") not in ("activated", "observing", "retired")
+                or selector.get("agent_id") != source.get("agent_id")
+                or selector.get("generation") != self.generation_a):
+            raise HarnessStop("rollback candidate record does not bind this B source selection")
+        _raw, target = read_cas(self.cas(), selector["state_ref"])
+        _raw, route = read_cas(self.cas(), selector["route_authority_ref"])
+        _raw, closure = read_cas(self.cas(), record["recovery_closure_ref"])
+        _raw, retained = read_cas(self.cas(), closure.get("retained_program_closure_ref"))
+        original = facts_b["closure"]
+        _raw, original_route = read_cas(self.cas(), original.get("from_artifact"))
+        artifact = slot / "artifact" / "shenko"
+        manifest = read_slot_manifest(slot) or {}
+        revision, epoch = source["selector_revision"] + 1, source["active_epoch"] + 1
+        selected_position = (selector.get("selector_revision"), selector.get("active_epoch"))
+        fixed_path = str(artifact)
+        if (target.get("schema_version") != 1 or target.get("generation") != self.generation_a
+                or target.get("slot_dir") != str(slot) or target.get("db_path") != str(slot / SLOT_DB)
+                or target.get("source_state_ref") != source.get("state_ref")
+                or closure.get("rollback_of") != facts_b["activation_id"]
+                or closure.get("retained_program_state_ref") != facts_b["record"]["from_state_ref"]
+                or retained.get("from_artifact") != original.get("from_artifact")
+                or original_route.get("generation") != self.generation_a
+                or original_route.get("artifact_digest") != facts_a["artifact_digest"]
+                or original_route.get("slot_dir") != facts_a["slot_dir"]
+                or closure.get("from_slot") != facts_b["slot_dir"]
+                or closure.get("to_slot") != str(slot)
+                or closure.get("from_artifact") != source.get("route_authority_ref")
+                or closure.get("to_artifact") != {"path": fixed_path, "digest": facts_a["artifact_digest"]}
+                or route.get("schema_version") != 1 or route.get("agent_id") != source.get("agent_id")
+                or route.get("activation_id") != activation
+                or route.get("generation") != self.generation_a
+                or route.get("data_dir") != str(self.data) or route.get("slot_dir") != str(slot)
+                or route.get("artifact_path") != fixed_path
+                or route.get("artifact_digest") != facts_a["artifact_digest"]
+                or route.get("selector_revision") != revision or route.get("active_epoch") != epoch
+                or route.get("launch_command") != [fixed_path, "--data-dir", str(self.data), "start"]
+                or selected_position not in ((revision, epoch), (revision + 1, epoch + 1))
+                or manifest.get("generation") != self.generation_a
+                or manifest.get("artifact_path") != fixed_path
+                or manifest.get("artifact_digest") != facts_a["artifact_digest"]
+                or os.path.realpath(manifest.get("cas_dir") or "/nonexistent") != os.path.realpath(self.cas())
+                or artifact.parent.is_symlink() or artifact.is_symlink()
+                or os.path.realpath(artifact) != fixed_path or not artifact.is_file()
+                or file_sha256(artifact) != facts_a["slot_artifact_sha256"]):
+            raise HarnessStop("rollback candidate state/route/program custody differs from original A")
+        binding = {"slot_dir": str(slot), "slot_artifact_path": fixed_path,
+                   "slot_artifact_sha256": facts_a["slot_artifact_sha256"],
+                   "selector": selector, "record": record, "state_copy": target,
+                   "route": route, "manifest": manifest, "closure": closure}
+        self._cache["rollback_candidate"] = binding
+        return binding
+
+    def _add_rollback_cleanup_artifact(self, artifacts: dict[str, str]) -> None:
+        facts_a, facts_b = self._cache.get("a"), self._cache.get("b")
+        if self._cache.get("rollback_source_selector") and facts_a and facts_b:
+            try:
+                self._rollback_candidate(facts_a, facts_b)
+            except (OSError, ValueError, KeyError, TypeError, HarnessStop) as error:
+                self.failures.append("rollback cleanup binding refused: %s" % error)
+        bound = self._cache.get("rollback_candidate")
+        if bound:
+            artifacts[bound["slot_artifact_path"]] = bound["slot_artifact_sha256"]
+
     def _stop_rollback_processes(self, case: Case, artifacts: dict[str, str]) -> None:
         cleanup = self._stop_owned_processes(artifacts)
         case.check("rollback_owned_processes_retired", cleanup["clean"],
@@ -2259,6 +2363,7 @@ class Harness:
                 if not isinstance(path, str) or not path:
                     raise HarnessStop("cleanup has no recorded %s artifact path" % label)
                 artifacts[path] = facts.get("slot_artifact_sha256")
+        self._add_rollback_cleanup_artifact(artifacts)
         cleanup = self._stop_owned_processes(artifacts)
         seal_file(self.root, "process-cleanup.final.json", cleanup)
         self.journal.emit("final_process_cleanup", **cleanup)
@@ -2336,6 +2441,8 @@ class Harness:
                          refusal=refusal, selector_before=selector_b,
                          selector_after=selector_of(after))
 
+            historical_a_state = read_db(Path(facts_a["slot_dir"]) / SLOT_DB)
+            self._cache["rollback_source_selector"] = dict(selector_b)
             ack = self.cli_json(
                 "rollback_to_a", "update", "rollback",
                 "--activation", facts_b["activation_id"],
@@ -2347,16 +2454,24 @@ class Harness:
                 lambda: row["process"].poll() is not None,
                 "rollback_b_retired", 600)), pid=row["process"].pid)
             launch_revision, launch_epoch = revision + 1, epoch + 1
+            selection_deadline = time.monotonic() + 600
+            candidate = self.wait_for(
+                lambda: self._rollback_candidate(facts_a, facts_b),
+                "rollback_a_state_copy", 600)
+            case.require("rollback_new_state_copy_binds_original_a_program", bool(candidate),
+                         candidate=candidate)
+            artifacts[candidate["slot_artifact_path"]] = candidate["slot_artifact_sha256"]
             selected = self._started_selection(
-                Path(facts_a["slot_dir"]) / SLOT_DB, "rollback_a_selected",
-                self.generation_a, launch_revision, launch_epoch, "active", 600)
+                Path(candidate["slot_dir"]) / SLOT_DB, "rollback_a_selected",
+                self.generation_a, launch_revision, launch_epoch, "active",
+                max(0, selection_deadline - time.monotonic()))
             case.require("rollback_a_started_authority_committed", bool(selected))
             state_a, launch_a = selected
             selector_a = selector_of(state_a)
             _raw, route_a = read_cas(self.cas(), selector_a["route_authority_ref"])
             running = self.wait_for(
                 lambda: scan_processes(self.data, Path(
-                    facts_a["slot_artifact_path"]))["runtimes"],
+                    candidate["slot_artifact_path"]))["runtimes"],
                 "rollback_a_runtime", 120) or []
             case.require("rollback_runs_original_a_artifact",
                          len(running) == 1 and running[0]["exe_sha256"]
@@ -2368,22 +2483,22 @@ class Harness:
                 "rollback_a_control", 120)))
 
             pointer = read_pointer(self.data) or {}
-            manifest = read_slot_manifest(facts_a["slot_dir"]) or {}
+            manifest = read_slot_manifest(candidate["slot_dir"]) or {}
             case.check("rollback_pointer_manifest_route_and_launch_bind_a",
                        os.path.realpath(pointer.get("slot_dir") or "/nonexistent")
-                       == os.path.realpath(facts_a["slot_dir"])
+                       == os.path.realpath(candidate["slot_dir"])
                        and manifest.get("generation") == self.generation_a
                        and manifest.get("artifact_digest") == facts_a["artifact_digest"]
                        and (route_a or {}).get("generation") == self.generation_a
                        and (route_a or {}).get("artifact_digest") == facts_a["artifact_digest"]
                        and os.path.realpath((route_a or {}).get("artifact_path") or "/nonexistent")
-                       == os.path.realpath(facts_a["slot_artifact_path"])
+                       == os.path.realpath(candidate["slot_artifact_path"])
                        and (route_a or {}).get("selector_revision")
                        == launch_revision
                        and (route_a or {}).get("active_epoch") == launch_epoch
                        and launch_a.get("generation") == self.generation_a
                        and os.path.realpath(launch_a.get("slot_dir") or "/nonexistent")
-                       == os.path.realpath(facts_a["slot_dir"]),
+                       == os.path.realpath(candidate["slot_dir"]),
                        pointer=pointer, manifest=manifest, route=route_a, launch=launch_a)
             rollback_id = (selector_a.get("origin") or {}).get("activation_id")
             record = (record_for(state_a, rollback_id) or {}).get("data") or {}
@@ -2408,6 +2523,10 @@ class Harness:
                        and mirror.get("selector_revision") == launch_revision
                        and mirror.get("active_epoch") == launch_epoch,
                        selector=mirror, head=head_of(retired_b))
+            case.check("original_retired_a_control_and_history_preserved",
+                       read_db(Path(facts_a["slot_dir"]) / SLOT_DB) == historical_a_state,
+                       before=historical_a_state,
+                       after=read_db(Path(facts_a["slot_dir"]) / SLOT_DB))
             pause = self.pause_subject("pause_after_rollback", case)
             case.require("rollback_a_paused_for_final_observation", bool(pause))
             profile_a = self.cli_json("rollback_identity_on_a", "identity")
@@ -2426,12 +2545,13 @@ class Harness:
                 historical_ab_binding=historical_binding,
                 b_launch_before_rollback=launch_b, rollback_acknowledgement=ack,
                 selector_before=selector_b, selector_after=selector_a,
-                a_launch_after_rollback=launch_a, pause_request=pause,
+                a_launch_after_rollback=launch_a, rollback_candidate=candidate, pause_request=pause,
                 b_fact=profile_b, a_fact=profile_a)
             self.journal.emit("rolled_back", selector=selector_a, launch=launch_a,
                               preserved_identity_revision=profile_a.get("revision"))
         finally:
             try:
+                self._add_rollback_cleanup_artifact(artifacts)
                 self._stop_rollback_processes(case, artifacts)
             finally:
                 # Reap a directly spawned B process on every refusal/failure path.
