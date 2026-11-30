@@ -58,14 +58,15 @@ helper executes no external effect.
 Run only this regression from the current checkout:
 
 ```sh
-cargo test --offline --locked -p shenko --lib \\
-  runtime_authority::tests::arm_only_first_claim_survives_sibling_claim_before_ordering \\
+cargo test --offline --locked -p shenko --lib \
+  runtime_authority::tests::arm_only_first_claim_survives_sibling_claim_before_ordering \
   -- --exact --nocapture
 ```
 
-This test is a bounded concurrency/authority check. Its execution and the
-subsequent real-model rerun are recorded by the parent integration run; this
-source change alone is not a passed live journey.
+This test is a bounded concurrency/authority check. At this source commit,
+the new regression and a real-model rerun have not yet been executed. The
+parent integration run must record their results before either is called
+passed.
 
 ## Scope and reason
 
