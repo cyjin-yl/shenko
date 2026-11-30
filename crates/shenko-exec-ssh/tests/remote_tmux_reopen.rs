@@ -8,6 +8,8 @@
 //! Store on slow hosts; the remote socket and identity checks are unchanged.
 //! Both success and failure retain the local Store and JSON observations under
 //! the printed evidence directory, including a summary.json for CI collection.
+//! SHENKO_TMUX_EVIDENCE_ROOT overrides TMPDIR for retained UUID directories;
+//! configuring this root requires the SSH target, so CI cannot silently skip.
 //!
 //! Creates only its UUID socket and interactive bash/cat pane, then removes that server. It
 //! never enumerates or sends input to an existing user pane. This proves
@@ -145,9 +147,15 @@ if [ -S '{socket_path}' ]; then printf 'socket-still-present\n'; else printf 'st
 
 #[tokio::test]
 async fn real_remote_tmux_reopen_preserves_identity_and_refuses_foreground_restart() -> Result<()> {
-    let Ok(target) = std::env::var("SHENKO_TMUX_SSH_TARGET") else {
-        eprintln!("SKIP: set SHENKO_TMUX_SSH_TARGET, SHENKO_TMUX_SSH_KNOWN_HOSTS, SHENKO_TMUX_SSH_KEY");
-        return Ok(());
+    let evidence_root = std::env::var_os("SHENKO_TMUX_EVIDENCE_ROOT");
+    let target = match std::env::var("SHENKO_TMUX_SSH_TARGET") {
+        Ok(target) => target,
+        Err(std::env::VarError::NotPresent) => {
+            ensure!(evidence_root.is_none(), "SHENKO_TMUX_EVIDENCE_ROOT requires the provisioned SSH target; refusing to skip");
+            eprintln!("SKIP: set SHENKO_TMUX_SSH_TARGET, SHENKO_TMUX_SSH_KNOWN_HOSTS, SHENKO_TMUX_SSH_KEY");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
     };
     let (user, host_port) = target.split_once('@').context("target needs user@host:port")?;
     let (host, port) = host_port.rsplit_once(':').context("target needs explicit port")?;
@@ -163,7 +171,14 @@ async fn real_remote_tmux_reopen_preserves_identity_and_refuses_foreground_resta
     // All shell fragments are fixed or generated UUIDs, never user text.
     let tmux = format!("tmux -S '{socket_path}'");
     let executor = SshExecutor::over_ssh(target.clone());
-    let root = std::env::temp_dir().join(format!("shenko-real-tmux-reopen-{id}"));
+    let evidence_root = match evidence_root {
+        Some(path) => {
+            ensure!(!path.is_empty(), "SHENKO_TMUX_EVIDENCE_ROOT must not be empty");
+            PathBuf::from(path)
+        }
+        None => std::env::temp_dir(),
+    };
+    let root = evidence_root.join(format!("shenko-real-tmux-reopen-{id}"));
     std::fs::create_dir_all(&root)?;
     let command_seconds = budget("SHENKO_TMUX_SSH_COMMAND_TIMEOUT_SECS", 120, 300)?;
     let fixture_seconds = budget("SHENKO_TMUX_FIXTURE_TIMEOUT_SECS", 900, 3600)?;
