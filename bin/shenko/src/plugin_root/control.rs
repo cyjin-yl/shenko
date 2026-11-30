@@ -57,7 +57,7 @@ enum Input {
         version: String,
         artifact_path: PathBuf,
         expected_digest: Digest,
-        source: ToolSource,
+        source: Box<ToolSource>,
         description: String,
         capabilities: Box<shenko_node::PackageDeclaration>,
         #[serde(default)]
@@ -342,7 +342,7 @@ impl WasiPluginControlHandler {
                         name: name.clone(),
                         version: version.clone(),
                         entrypoint: format!("/tools/{name}"),
-                        source: source.clone(),
+                        source: source.as_ref().clone(),
                         license: license.clone(),
                         expected_digest: Some(expected_digest.clone()),
                         expected_sha256: expected_sha256.clone(),
