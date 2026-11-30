@@ -2364,8 +2364,8 @@ class Harness:
                        and os.path.realpath((route_a or {}).get("artifact_path") or "/nonexistent")
                        == os.path.realpath(facts_a["slot_artifact_path"])
                        and (route_a or {}).get("selector_revision")
-                       == selector_a["selector_revision"]
-                       and (route_a or {}).get("active_epoch") == selector_a["active_epoch"]
+                       == launch_revision
+                       and (route_a or {}).get("active_epoch") == launch_epoch
                        and launch_a.get("generation") == self.generation_a
                        and os.path.realpath(launch_a.get("slot_dir") or "/nonexistent")
                        == os.path.realpath(facts_a["slot_dir"]),
