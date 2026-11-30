@@ -568,7 +568,28 @@ AnswerDecision 允许 allow、deny、选项、文本、修改后的参数等适�
 
 ### tmux 窗格记录
 
-本地和 SSH 路径在读取 tmux 窗格记录时使用可打印分隔符，并将 tmux 转义后的名称和路径作为数据解码。发现和输入前检查保留原窗格、命令和进程身份。不能完整解析的本地身份记录不得用于输入。
+本地和 SSH 路径在读取 tmux 窗格记录时使用可打印分隔符，并将 tmux 转义后的名称和路径作为数据解码。发现和输入前检查保留原窗格、命令和进程身份。不能完整解析的本地或 SSH 身份记录不得用于输入。
+
+### SSH tmux 原绑定身份与重开
+
+SSH 接管在原始 `SeatLocation::Tmux` 中持久保存 `remote_identity`：显式
+`known_hosts` 文件的内容摘要，以及远端 Linux boot id、pane 与 tmux server
+各自的 PID / `/proc/<pid>/stat` start ticks、实际 socket 路径。`host` 保留
+原 user / host / port。公钥信任摘要不包含客户端私钥。原 `local_identity`
+磁盘形状不变；两条路径共用 `TmuxProcessIdentity` 进程实例结构。
+
+重开须显式提供 SSH 凭据，先核对原目标与信任摘要，再通过 SSH 读取远端的
+原 pane / server 实例和完整定位。完整匹配后沿用原 seat、原 incarnation
+与原 writer lease，并固定到原实际 socket；不以相同命令、工作目录或 pane id
+代替进程实例核验。观察和输入前再次复核原身份，证据缺失、信任变化或实例被
+替换均拒绝接管。没有原 `remote_identity` 的历史条目继续可读，保持
+`durable_only`，不能将今天观察到的进程补写成过去的身份。
+
+这个核验仍是离散观察，保留上述 `check_and_input=best_effort` 与 Unknown
+边界。`remote_tmux_reopen` 集成测试以显式 `SHENKO_TMUX_SSH_TARGET=user@host:port`、
+`SHENKO_TMUX_SSH_KNOWN_HOSTS` 和 `SHENKO_TMUX_SSH_KEY` 启用，在自建 UUID socket
+上验证真实 SSH / Store 重开和同命令 respawn 拒绝；未配置时明确跳过。
+它不构成真实 Claude / OMP 完整问答或编码结果验收。
 
 <a id="tmux-takeover-fencing-reconciliation-20261129"></a>
 ## 已有 tmux 座席接管与围栏边界澄清（2026-11-29）

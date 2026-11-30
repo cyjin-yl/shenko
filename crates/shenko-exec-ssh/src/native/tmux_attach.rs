@@ -1146,7 +1146,7 @@ mod tests {
                 pane_id: "%777".into(),
                 cwd: "/tmp".into(),
                 current_command: "cat".into(),
-                local_identity: None,
+                local_identity: None, remote_identity: None,
             },
         )?;
 

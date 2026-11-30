@@ -322,7 +322,7 @@ impl SeatRuntime {
             "owning task {} is terminal or aborting",
             request.task_id
         );
-        let adapter = match request.ssh_target {
+        let adapter = match request.ssh_target.clone() {
             Some(ssh_target) => {
                 crate::seat::tmux::TmuxSeatAdapter::remote_socket(ssh_target, request.socket)?
             }
@@ -361,20 +361,21 @@ impl SeatRuntime {
             lease_epoch: request.lease_epoch,
             fence_capability: request.fence_capability,
         })?;
-        // For local seats, pin the live adapter to the verified exact socket_path
-        // recorded in LocalTmuxIdentity so later operations never drift if env changes.
-        let pinned_adapter = if let SeatLocation::Tmux {
-            local_identity: Some(ref identity),
-            ..
-        } = resolved.location
-        {
-            Arc::new(crate::seat::tmux::TmuxSeatAdapter::local_socket(
-                crate::TmuxSocket::Path {
-                    path: identity.socket_path.clone(),
-                },
-            )?)
-        } else {
-            Arc::new(adapter)
+        // Pin either transport to the observed socket rather than allowing a
+        // later environment/default-socket change to select another server.
+        let pinned_adapter = match &resolved.location {
+            SeatLocation::Tmux { local_identity: Some(identity), .. } => {
+                Arc::new(crate::seat::tmux::TmuxSeatAdapter::local_socket(
+                    crate::TmuxSocket::Path { path: identity.socket_path.clone() },
+                )?)
+            }
+            SeatLocation::Tmux { remote_identity: Some(identity), .. } => {
+                Arc::new(crate::seat::tmux::TmuxSeatAdapter::remote_socket(
+                    request.ssh_target.context("remote tmux target missing")?,
+                    crate::TmuxSocket::Path { path: identity.process.socket_path.clone() },
+                )?)
+            }
+            _ => anyhow::bail!("original tmux process identity missing"),
         };
         let handle = self
             .attach_handle(
@@ -422,14 +423,17 @@ impl SeatRuntime {
         let SeatLocation::Tmux {
             host,
             pane_id,
-            cwd,
-            current_command,
+            remote_identity,
             ..
         } = &record.location
         else {
             anyhow::bail!("seat {seat_id} is not a tmux seat");
         };
         ensure!(host != "local", "use reattach_active_seats for local tmux seats");
+        let original = remote_identity.as_ref().context(
+            "original remote tmux identity unavailable; historical seat remains durable-only",
+        )?;
+        original.validate()?;
         let lease = self
             .store
             .seat_current_lease(seat_id)?
@@ -441,16 +445,27 @@ impl SeatRuntime {
                 && lease.acquired_at_incarnation == record.incarnation,
             "current lease is not a valid writer fence for remote tmux seat"
         );
-        let adapter = Arc::new(crate::seat::tmux::TmuxSeatAdapter::remote_socket(
-            ssh_target, socket,
-        )?);
+        let adapter = crate::seat::tmux::TmuxSeatAdapter::remote_socket(
+            ssh_target.clone(), socket,
+        )?;
+        ensure!(adapter.seat().host_label() == *host,
+            "remote tmux SSH target differs from the original binding");
+        ensure!(adapter.seat().remote_trust_digest()? == original.known_hosts_digest,
+            "remote tmux SSH trust differs from the original binding");
         let resolved = adapter.resolve_handle(pane_id).await?;
         ensure!(
-            resolved.pane.pane_id == *pane_id
-                && resolved.pane.current_command == *current_command
-                && resolved.pane.cwd == *cwd,
-            "remote tmux pane occupant, command or cwd changed since binding"
+            resolved.location == record.location,
+            "remote tmux original target, server, process, command or cwd changed since binding"
         );
+        let adapter = Arc::new(crate::seat::tmux::TmuxSeatAdapter::remote_socket(
+            ssh_target,
+            crate::TmuxSocket::Path { path: original.process.socket_path.clone() },
+        )?);
+        let current = self.store.seat(seat_id)?.context("original remote seat disappeared")?;
+        ensure!(current.record_revision == record.record_revision && current.status == SeatStatus::Active
+            && self.store.seat_current_lease(seat_id)?.is_some_and(|current|
+                current.lease_id == lease.lease_id && current.lease_epoch == lease.lease_epoch),
+            "original remote seat or writer lease changed during reattachment");
         self.attach_handle(
             adapter,
             resolved.handle,
@@ -1348,6 +1363,77 @@ impl SeatRuntime {
     }
 }
 
+#[cfg(test)]
+mod remote_reopen_tests {
+    use super::*;
+    use shenko_store::{RemoteTmuxIdentity, TmuxProcessIdentity};
+    use shenko_types::object::Digest;
+
+    #[tokio::test]
+    async fn remote_reopen_refuses_missing_original_identity_or_target_trust_drift() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-remote-reopen-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let database = dir.join("store.db");
+        let cas = dir.join("cas");
+        let trust_path = dir.join("known_hosts");
+        // Deliberately no SSH peer or credentials. These refusals must occur
+        // before any transport, while the original Store facts survive reopen.
+        std::fs::write(&trust_path, b"changed public host trust")?;
+        let store = Store::open(database.clone(), cas.clone())?;
+        let task = EntityId::new();
+        let input = store.cas.seal_object(b"remote reopen owner", "text/plain", "fixture", "raw", 1)?.object;
+        let mut batch = shenko_types::store::WriteBatch::new();
+        batch.task_upserts.push(shenko_types::task::TaskRecord::subject_root(task,
+            EntityId::new(), input, CommitRef::new(store.ledger.ledger_id(), LedgerSeq::ZERO)));
+        store.commit(batch)?;
+        let original = RemoteTmuxIdentity {
+            known_hosts_digest: Digest::blake3(b"original public host trust"),
+            process: TmuxProcessIdentity { boot_id: "boot-a".into(), pane_pid: 41,
+                pane_start_ticks: 123, server_pid: 20, server_start_ticks: 80,
+                socket_path: "/owned/tmux.sock".into() },
+        };
+        let location = |pane: &str, remote_identity| SeatLocation::Tmux {
+            host: "fixture@unreachable.invalid:22".into(), session: "owned".into(),
+            window: 0, pane: 1, pane_id: pane.into(), cwd: "/project".into(),
+            current_command: "omp".into(), local_identity: None, remote_identity,
+        };
+        let legacy = store.register_seat(EntityId::new(), task, "tmux", "tmux-capture-v1",
+            location("%4", None))?;
+        let recorded = store.register_seat(EntityId::new(), task, "tmux", "tmux-capture-v1",
+            location("%5", Some(original)))?;
+        let lease = store.acquire_seat_lease(SeatLeaseRequest { lease_id: EntityId::new(),
+            seat_id: recorded.seat_id, holder_task_id: task, lease_epoch: 1,
+            fence_capability: "tmux.send-keys:%5".into() })?;
+        drop(store);
+        let store = Arc::new(Store::open(database, cas)?);
+        let runtime = SeatRuntime::new(Arc::clone(&store));
+        let target = crate::SshTarget { host: "unreachable.invalid".into(), user: "fixture".into(),
+            known_hosts_path: Some(trust_path), ..crate::SshTarget::default() };
+        let error = runtime.reattach_remote_tmux(legacy.seat_id, target.clone(),
+            crate::TmuxSocket::Default).await.unwrap_err();
+        assert!(format!("{error:#}").contains("historical seat remains durable-only"));
+        let mut different = target.clone();
+        different.host = "different.invalid".into();
+        let error = runtime.reattach_remote_tmux(recorded.seat_id, different,
+            crate::TmuxSocket::Default).await.unwrap_err();
+        assert!(format!("{error:#}").contains("SSH target differs"));
+        let error = runtime.reattach_remote_tmux(recorded.seat_id, target,
+            crate::TmuxSocket::Default).await.unwrap_err();
+        assert!(format!("{error:#}").contains("SSH trust differs"));
+        assert_eq!(serde_json::to_value(store.seat(legacy.seat_id)?.unwrap())?, serde_json::to_value(legacy)?);
+        assert_eq!(serde_json::to_value(store.seat(recorded.seat_id)?.unwrap())?, serde_json::to_value(recorded)?);
+        assert_eq!(serde_json::to_value(store.seat_lease(lease.lease_id)?.unwrap())?, serde_json::to_value(lease)?);
+        let (fleet, _) = runtime.fleet_view(Some(task)).await?;
+        assert_eq!(fleet.len(), 2);
+        assert!(fleet.iter().all(|entry| entry.durable_only));
+        runtime.close().await?;
+        drop(runtime);
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+}
+
 pub(crate) fn local_handle_for_location(location: &SeatLocation) -> Result<SeatHandle> {
     let SeatLocation::Tmux { host, pane_id, cwd, current_command,
         local_identity: Some(identity), .. } = location else {
@@ -1625,7 +1711,7 @@ mod tests {
             let seat = store.register_seat(EntityId::new(), task, "tmux", "lost-reply-fixture",
                 SeatLocation::Tmux { host: "local".into(), session: "fixture".into(), window: 0,
                     pane: 0, pane_id: "%3".into(), cwd: "/project".into(), current_command: "omp".into(),
-                    local_identity: None })?;
+                    local_identity: None, remote_identity: None })?;
             let lease = store.acquire_seat_lease(shenko_store::SeatLeaseRequest {
                 lease_id: EntityId::new(), seat_id: seat.seat_id, holder_task_id: task,
                 lease_epoch: 1, fence_capability: "fixture-original-input".into(),
@@ -1847,7 +1933,7 @@ mod tests {
                 pane_id: "%3".into(),
                 cwd: "/project".into(),
                 current_command: "omp".into(),
-                local_identity: None,
+                local_identity: None, remote_identity: None,
             },
         )?;
         let lease = store.acquire_seat_lease(shenko_store::SeatLeaseRequest {
@@ -1940,7 +2026,7 @@ mod tests {
                 pane_id: "%9".into(),
                 cwd: "/project".into(),
                 current_command: "claude".into(),
-                local_identity: None,
+                local_identity: None, remote_identity: None,
             },
         )?;
         {
@@ -1971,7 +2057,7 @@ mod tests {
                     pane_id: "%10".into(),
                     cwd: "/project".into(),
                     current_command: "claude".into(),
-                    local_identity: None,
+                    local_identity: None, remote_identity: None,
                 },
             )
             .unwrap_err();

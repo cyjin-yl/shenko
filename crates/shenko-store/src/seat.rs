@@ -24,6 +24,7 @@ use shenko_types::{
     commit::CommitRef,
     error::{ErrorScope, ProtocolError, RetryStrategy, ShenkoError},
     ids::*,
+    object::Digest,
     task::TaskRecord,
 };
 
@@ -96,11 +97,11 @@ CREATE INDEX IF NOT EXISTS idx_seat_decisions_question
     ON seat_answer_decisions(question_id, updated_commit_seq);
 "#;
 
-/// Exact Linux process/server observation for a local tmux pane. This is
+/// Exact Linux process/server observation on the tmux host. This is
 /// evidence, not ownership or a continuous target-side write fence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct LocalTmuxIdentity {
+pub struct TmuxProcessIdentity {
     pub boot_id: String,
     pub pane_pid: u32,
     pub pane_start_ticks: u64,
@@ -109,15 +110,32 @@ pub struct LocalTmuxIdentity {
     pub socket_path: String,
 }
 
-impl LocalTmuxIdentity {
+impl TmuxProcessIdentity {
     pub fn validate(&self) -> Result<()> {
-        ensure!(!self.boot_id.trim().is_empty(), "local tmux boot identity unavailable");
+        ensure!(!self.boot_id.trim().is_empty(), "tmux boot identity unavailable");
         ensure!(self.pane_pid > 0 && self.pane_start_ticks > 0,
-            "local tmux pane process identity unavailable");
+            "tmux pane process identity unavailable");
         ensure!(self.server_pid > 0 && self.server_start_ticks > 0,
-            "local tmux server process identity unavailable");
-        ensure!(!self.socket_path.is_empty(), "local tmux socket identity unavailable");
+            "tmux server process identity unavailable");
+        ensure!(!self.socket_path.is_empty(), "tmux socket identity unavailable");
         Ok(())
+    }
+}
+
+/// Original SSH trust and Linux incarnation observed on the remote host.
+/// No credential or current host observation can fill this in for an old seat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteTmuxIdentity {
+    pub known_hosts_digest: Digest,
+    pub process: TmuxProcessIdentity,
+}
+
+impl RemoteTmuxIdentity {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.known_hosts_digest.canonical_blake3_hex().is_some(),
+            "remote tmux trust identity unavailable");
+        self.process.validate()
     }
 }
 
@@ -142,7 +160,11 @@ pub enum SeatLocation {
         /// Absent on legacy records and remote tmux locators. Never infer
         /// this identity from today's occupant during restart recovery.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        local_identity: Option<LocalTmuxIdentity>,
+        local_identity: Option<TmuxProcessIdentity>,
+        /// Absent on historical remote records, which remain readable but
+        /// cannot be rebound to a process observed after the original attach.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_identity: Option<RemoteTmuxIdentity>,
     },
     /// Managed remote agent over the native SSH PTY transport.
     /// Identity uniqueness comes from the single-writer lease, not a pane.
@@ -175,9 +197,14 @@ pub enum SeatLocation {
 }
 
 impl SeatLocation {
-    fn validate_local_identity(&self) -> Result<()> {
+    fn validate_identity(&self) -> Result<()> {
         if let Self::Tmux { host, local_identity: Some(identity), .. } = self {
             ensure!(host == "local", "local tmux identity cannot describe an SSH target");
+            identity.validate()?;
+        }
+        if let Self::Tmux { host, local_identity, remote_identity: Some(identity), .. } = self {
+            ensure!(host != "local" && local_identity.is_none(),
+                "remote tmux identity cannot describe a local pane");
             identity.validate()?;
         }
         Ok(())
@@ -1087,7 +1114,7 @@ impl Store {
         ensure!(matches!(&location, SeatLocation::Tmux {
             host, local_identity: Some(_), ..
         } if host == "local"), "read-only attachment requires exact local identity");
-        location.validate_local_identity()?;
+        location.validate_identity()?;
         // The original CAS input, rather than fresh caller arguments, owns the
         // selected task/revision, principal and complete physical locator.
         let original = self.external_operation(operation_id)?;
@@ -1174,7 +1201,7 @@ impl Store {
         adapter_version: impl Into<String>,
         location: SeatLocation,
     ) -> Result<SeatRecord> {
-        location.validate_local_identity()?;
+        location.validate_identity()?;
         let adapter = adapter.into();
         let adapter_version = adapter_version.into();
         self.ledger.with_mutation(
@@ -1479,7 +1506,7 @@ impl Store {
         adapter_version: impl Into<String>,
         location: SeatLocation,
     ) -> Result<SeatRecord> {
-        location.validate_local_identity()?;
+        location.validate_identity()?;
         let adapter = adapter.into();
         let adapter_version = adapter_version.into();
         self.ledger.with_mutation(
@@ -2489,6 +2516,28 @@ mod local_tmux_identity_tests {
     }
 
     #[test]
+    fn remote_identity_roundtrips_and_cannot_describe_a_local_pane() -> Result<()> {
+        let original = RemoteTmuxIdentity {
+            known_hosts_digest: Digest::blake3(b"original known hosts"),
+            process: TmuxProcessIdentity { boot_id: "boot-a".into(), pane_pid: 41,
+                pane_start_ticks: 123, server_pid: 20, server_start_ticks: 80,
+                socket_path: "/owned/tmux.sock".into() },
+        };
+        let mut location = SeatLocation::Tmux {
+            host: "owner@host:22".into(), session: "owned".into(), window: 0, pane: 1,
+            pane_id: "%4".into(), cwd: "/project".into(), current_command: "omp".into(),
+            local_identity: None, remote_identity: Some(original),
+        };
+        location.validate_identity()?;
+        let json = serde_json::to_value(&location)?;
+        assert!(json.get("local_identity").is_none());
+        assert_eq!(serde_json::from_value::<SeatLocation>(json)?, location);
+        if let SeatLocation::Tmux { host, .. } = &mut location { *host = "local".into(); }
+        assert!(location.validate_identity().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn local_identity_roundtrips_without_changing_location_claim() -> Result<()> {
         let mut location: SeatLocation = serde_json::from_value(serde_json::json!({
             "kind":"tmux", "host":"local", "session":"owned", "window":0, "pane":1,
@@ -2496,20 +2545,20 @@ mod local_tmux_identity_tests {
             "local_identity":{"boot_id":"boot-a", "pane_pid":41, "pane_start_ticks":123,
                 "server_pid":20, "server_start_ticks":80, "socket_path":"/owned/tmux.sock"}
         }))?;
-        location.validate_local_identity()?;
+        location.validate_identity()?;
         assert_eq!(location.claim_key(), Some(("local", "%4")));
         assert_eq!(serde_json::from_str::<SeatLocation>(&serde_json::to_string(&location)?)?, location);
         if let SeatLocation::Tmux { host, .. } = &mut location { *host = "ssh-target".into(); }
-        assert!(location.validate_local_identity().is_err());
+        assert!(location.validate_identity().is_err());
         Ok(())
     }
 
     #[test]
     fn partial_or_empty_identity_is_never_complete() -> Result<()> {
-        assert!(serde_json::from_value::<LocalTmuxIdentity>(serde_json::json!({
+        assert!(serde_json::from_value::<TmuxProcessIdentity>(serde_json::json!({
             "boot_id":"boot-a", "pane_pid":41
         })).is_err());
-        let identity = LocalTmuxIdentity { boot_id: "boot-a".into(), pane_pid: 41,
+        let identity = TmuxProcessIdentity { boot_id: "boot-a".into(), pane_pid: 41,
             pane_start_ticks: 0, server_pid: 20, server_start_ticks: 80,
             socket_path: "/owned/tmux.sock".into() };
         assert!(identity.validate().is_err());
