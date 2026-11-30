@@ -3,7 +3,7 @@
 //! SHENKO_TMUX_SSH_KNOWN_HOSTS=/absolute/public-known-hosts
 //! SHENKO_TMUX_SSH_KEY=/absolute/authorized-private-key
 //!
-//! Creates only its UUID socket and cat pane, then removes that server. It
+//! Creates only its UUID socket and interactive bash/cat pane, then removes that server. It
 //! never enumerates or sends input to an existing user pane. This proves
 //! incarnation recovery, not a real coding agent's question/answer result.
 #![cfg(unix)]
@@ -22,7 +22,7 @@ async fn remote(executor: &SshExecutor, command: &str) -> Result<String> {
 }
 
 #[tokio::test]
-async fn real_remote_tmux_reopen_preserves_identity_and_refuses_same_command_respawn() -> Result<()> {
+async fn real_remote_tmux_reopen_preserves_identity_and_refuses_foreground_restart() -> Result<()> {
     let Ok(target) = std::env::var("SHENKO_TMUX_SSH_TARGET") else {
         eprintln!("SKIP: set SHENKO_TMUX_SSH_TARGET, SHENKO_TMUX_SSH_KNOWN_HOSTS, SHENKO_TMUX_SSH_KEY");
         return Ok(());
@@ -46,11 +46,22 @@ async fn real_remote_tmux_reopen_preserves_identity_and_refuses_same_command_res
     eprintln!("remote tmux reopen evidence: {} ; owned socket: {socket_path}", root.display());
     let result = tokio::time::timeout(Duration::from_secs(120), async {
         let pane = remote(&executor, &format!(
-            "{tmux} -f /dev/null new-session -d -s identity -c /tmp -P -F '#{{pane_id}}' 'exec cat'"
+            "{tmux} -f /dev/null new-session -d -s identity -c /tmp -P -F '#{{pane_id}}' 'exec bash --noprofile --norc -i'"
         )).await?.trim().to_string();
         ensure!(pane.strip_prefix('%').is_some_and(|id|
             !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())), "invalid owned pane id");
         let probe = TmuxSeat::remote_socket(target.clone(), socket.clone())?;
+        let mut shell_pid = None;
+        for _ in 0..30 {
+            let current = probe.resolve_pane(&pane).await?;
+            if current.current_command == "bash" {
+                shell_pid = Some(current.pane_pid);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let shell_pid = shell_pid.context("owned interactive shell never became ready")?;
+        remote(&executor, &format!("set -e\n{tmux} send-keys -l -t '{pane}' 'cat'\n{tmux} send-keys -t '{pane}' Enter")).await?;
         let mut ready = false;
         for _ in 0..30 {
             if probe.resolve_pane(&pane).await?.current_command == "cat" {
@@ -80,6 +91,9 @@ async fn real_remote_tmux_reopen_preserves_identity_and_refuses_same_command_res
             anyhow::bail!("attach did not preserve the original remote identity");
         };
         ensure!(original.process.socket_path == socket_path, "different tmux socket recorded");
+        ensure!(original.process.pane_pid == shell_pid, "fixture replaced its persistent shell");
+        let foreground = original.foreground.as_ref().context("foreground identity missing")?;
+        ensure!(foreground.pid != shell_pid, "fixture did not create a distinct foreground job");
         let original_seat = serde_json::to_value(store.seat(receipt.seat_id)?.unwrap())?;
         let original_lease = serde_json::to_value(store.seat_lease(receipt.lease_id)?.unwrap())?;
         runtime.close().await?;
@@ -98,17 +112,34 @@ async fn real_remote_tmux_reopen_preserves_identity_and_refuses_same_command_res
         ensure!(observation.seat.process_identity == receipt.handle.process_identity,
             "observation discarded the original identity");
         let before_replacement = serde_json::to_value(store.seat(receipt.seat_id)?.unwrap())?;
-        remote(&executor, &format!("{tmux} respawn-pane -k -t '{pane}' -c /tmp 'exec cat'")).await?;
-        let mut replacement = None;
+        // End only the foreground job, preserving the shell, pane, server,
+        // cwd and command name of the next job. A pane-root token alone would
+        // silently adopt that new process as the original attached agent.
+        remote(&executor, &format!("{tmux} send-keys -t '{pane}' C-c")).await?;
+        let mut shell_returned = false;
         for _ in 0..30 {
             let current = probe.resolve_pane(&pane).await?;
-            if current.current_command == "cat" && current.pane_pid != original.process.pane_pid {
-                replacement = Some(current);
+            ensure!(current.pane_pid == shell_pid, "foreground exit killed the pane shell");
+            if current.current_command == "bash" {
+                shell_returned = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        ensure!(replacement.is_some(), "same-command replacement never became ready");
+        ensure!(shell_returned, "owned foreground job did not exit");
+        remote(&executor, &format!("set -e\n{tmux} send-keys -l -t '{pane}' 'cat'\n{tmux} send-keys -t '{pane}' Enter")).await?;
+        let mut replacement = false;
+        for _ in 0..30 {
+            let current = probe.resolve_pane(&pane).await?;
+            ensure!(current.pane_pid == shell_pid, "restarted foreground job replaced its shell");
+            if current.current_command == "cat" {
+                ensure!(current.cwd == "/tmp", "foreground replacement changed cwd");
+                replacement = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        ensure!(replacement, "same-command replacement never became ready");
         ensure!(runtime.observe(&pane).await.is_err(), "old live handle adopted the replacement");
         runtime.close().await?;
         let restarted = SeatRuntime::new(Arc::clone(&store));

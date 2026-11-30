@@ -578,17 +578,25 @@ SSH 接管在原始 `SeatLocation::Tmux` 中持久保存 `remote_identity`：显
 原 user / host / port。公钥信任摘要不包含客户端私钥。原 `local_identity`
 磁盘形状不变；两条路径共用 `TmuxProcessIdentity` 进程实例结构。
 
+远端 `foreground` token 另行记录控制终端的前台进程组 leader PID / start ticks、
+session 与 tty 编号。pane 根可能是长期存活的交互 shell，不能用它的存活推断
+前台 agent 未重启。观察由远端 `/proc` 的 tpgid 定位 leader，并核对相同终端、
+session 与进程组结构；直接 exec 在 pane 根的前台进程同样允许。实例依据是
+内核身份，不以进程名名单判断，也不固定可能随正常工具执行变化的组成员全集。
+
 重开须显式提供 SSH 凭据，先核对原目标与信任摘要，再通过 SSH 读取远端的
 原 pane / server 实例和完整定位。完整匹配后沿用原 seat、原 incarnation
 与原 writer lease，并固定到原实际 socket；不以相同命令、工作目录或 pane id
 代替进程实例核验。观察和输入前再次复核原身份，证据缺失、信任变化或实例被
-替换均拒绝接管。没有原 `remote_identity` 的历史条目继续可读，保持
+替换均拒绝接管。没有原 `remote_identity`，或只记录 pane/server 而没有原
+`foreground` token 的历史条目继续可读，保持
 `durable_only`，不能将今天观察到的进程补写成过去的身份。
 
 这个核验仍是离散观察，保留上述 `check_and_input=best_effort` 与 Unknown
 边界。`remote_tmux_reopen` 集成测试以显式 `SHENKO_TMUX_SSH_TARGET=user@host:port`、
 `SHENKO_TMUX_SSH_KNOWN_HOSTS` 和 `SHENKO_TMUX_SSH_KEY` 启用，在自建 UUID socket
-上验证真实 SSH / Store 重开和同命令 respawn 拒绝；未配置时明确跳过。
+上验证真实 SSH / Store 重开，以及交互 shell 保持存活时同命令前台进程重启
+后的拒绝；目标另需 bash，未配置时明确跳过。
 它不构成真实 Claude / OMP 完整问答或编码结果验收。
 
 <a id="tmux-takeover-fencing-reconciliation-20261129"></a>

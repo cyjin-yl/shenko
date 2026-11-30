@@ -573,39 +573,100 @@ fn linux_process_start_ticks(stat: &str, expected_pid: u32) -> Result<u64> {
     Ok(ticks)
 }
 
+struct LinuxTerminalProcess {
+    start_ticks: u64,
+    process_group: u32,
+    session_id: u32,
+    tty_number: i64,
+    foreground_group: i64,
+}
+
+fn linux_terminal_process(stat: &str, expected_pid: u32) -> Result<LinuxTerminalProcess> {
+    let start_ticks = linux_process_start_ticks(stat, expected_pid)?;
+    let (_, tail) = stat.rsplit_once(") ")
+        .ok_or_else(|| anyhow::anyhow!("process stat has no comm/state boundary"))?;
+    let fields: Vec<_> = tail.split_whitespace().collect();
+    anyhow::ensure!(fields.len() >= 20, "process terminal identity unavailable");
+    Ok(LinuxTerminalProcess {
+        start_ticks,
+        process_group: fields[2].parse()?,
+        session_id: fields[3].parse()?,
+        tty_number: fields[4].parse()?,
+        foreground_group: fields[5].parse()?,
+    })
+}
+
+fn remote_foreground_identity(
+    pane_stat: &str,
+    pane_pid: u32,
+    foreground_stat: &str,
+) -> Result<shenko_store::TmuxForegroundIdentity> {
+    let pane = linux_terminal_process(pane_stat, pane_pid)?;
+    let pid = u32::try_from(pane.foreground_group)?;
+    anyhow::ensure!(pid > 0, "pane has no observable foreground process group");
+    let foreground = linux_terminal_process(foreground_stat, pid)?;
+    anyhow::ensure!(foreground.process_group == pid
+        && foreground.foreground_group == i64::from(pid)
+        && foreground.session_id == pane.session_id
+        && foreground.tty_number == pane.tty_number,
+        "foreground leader does not belong to the pane's controlling terminal/session");
+    let identity = shenko_store::TmuxForegroundIdentity {
+        pid, start_ticks: foreground.start_ticks,
+        session_id: foreground.session_id, tty_number: foreground.tty_number,
+    };
+    identity.validate()?;
+    Ok(identity)
+}
+
 #[cfg(test)]
 mod local_incarnation_tests {
     use super::*;
 
     #[test]
     fn remote_snapshot_requires_the_same_original_server_and_process() -> Result<()> {
-        let stat = |pid: u32, ticks: u64| {
+        let stat = |pid: u32, ticks: u64, group: u32, foreground: u32| {
             let mut tail = vec!["0".to_string(); 22];
             tail[0] = "S".into();
+            tail[2] = group.to_string();
+            tail[3] = "41".into();
+            tail[4] = "34816".into();
+            tail[5] = foreground.to_string();
             tail[19] = ticks.to_string();
             format!("{pid} (agent ) with spaces)) {}", tail.join(" "))
         };
         let row = "owned|0|1|%4|omp|/project|1|80|24|41|0|20|/owned/tmux.sock";
         let lines = vec![row.to_string(), "41:20".into(), "boot-a".into(),
-            stat(41, 123_u64), stat(20, 80_u64), row.into(), "boot-a".into(),
-            stat(41, 123_u64), stat(20, 80_u64)];
+            stat(41, 123, 41, 57), stat(20, 80, 20, 20), row.into(), "boot-a".into(),
+            stat(41, 123, 41, 57), stat(20, 80, 20, 20),
+            stat(57, 300, 57, 57), stat(57, 300, 57, 57)];
         let trust = shenko_types::object::Digest::blake3(b"original known hosts");
         let (pane, identity) = parse_remote_identity_snapshot(&lines.join("\n"), "%4", trust.clone())?;
         assert_eq!(pane.pane_pid, 41);
         assert_eq!(identity.known_hosts_digest, trust);
         assert_eq!(identity.process.pane_start_ticks, 123);
         assert_eq!(identity.process.server_start_ticks, 80);
+        assert_eq!(identity.foreground.as_ref().unwrap().pid, 57);
+        assert_eq!(identity.foreground.as_ref().unwrap().start_ticks, 300);
         // Same pid/command/cwd does not survive process reuse, reboot, or a
         // different server/socket during the observation.
         for (index, changed) in [
-            (7, stat(41, 124)), (8, stat(20, 81)), (6, "boot-b".into()),
+            (7, stat(41, 124, 41, 57)), (8, stat(20, 81, 20, 20)), (6, "boot-b".into()),
             (5, row.replace("/owned/tmux.sock", "/different.sock")),
+            (10, stat(57, 301, 57, 57)),
+            (7, stat(41, 123, 41, 58)),
+            (9, stat(57, 300, 58, 57)),
         ] {
             let mut drifted = lines.clone();
             drifted[index] = changed;
             assert!(parse_remote_identity_snapshot(&drifted.join("\n"), "%4", trust.clone()).is_err());
         }
-        assert!(parse_remote_identity_snapshot(&lines[..8].join("\n"), "%4", trust).is_err());
+        assert!(parse_remote_identity_snapshot(&lines[..9].join("\n"), "%4", trust.clone()).is_err());
+        // A directly exec'd agent is also valid: the pane root itself may
+        // lead the foreground group. No command-name blacklist defines it.
+        let mut direct = lines;
+        for index in [3, 7, 9, 10] { direct[index] = stat(41, 123, 41, 41); }
+        let (_, direct) = parse_remote_identity_snapshot(&direct.join("\n"), "%4", trust)?;
+        assert_eq!(direct.foreground.unwrap().pid, 41);
         Ok(())
     }
 
@@ -698,7 +759,7 @@ fn parse_remote_identity_snapshot(
     known_hosts_digest: shenko_types::object::Digest,
 ) -> Result<(TmuxPane, shenko_store::RemoteTmuxIdentity)> {
     let lines: Vec<_> = stdout.lines().collect();
-    anyhow::ensure!(lines.len() == 9, "remote tmux identity response is incomplete or ambiguous");
+    anyhow::ensure!(lines.len() == 11, "remote tmux identity response is incomplete or ambiguous");
     let (pane, server_pid, socket_path) = parse_tmux_identity_line(lines[0], expected_pane)?;
     anyhow::ensure!(lines[1] == format!("{}:{server_pid}", pane.pane_pid),
         "remote tmux process selection changed during observation");
@@ -711,12 +772,16 @@ fn parse_remote_identity_snapshot(
         socket_path,
     };
     identity.validate()?;
+    let foreground = remote_foreground_identity(lines[3], pane.pane_pid, lines[9])?;
     anyhow::ensure!(lines[0] == lines[5]
         && lines[6].trim() == identity.boot_id
         && linux_process_start_ticks(lines[7], pane.pane_pid)? == identity.pane_start_ticks
-        && linux_process_start_ticks(lines[8], server_pid)? == identity.server_start_ticks,
+        && linux_process_start_ticks(lines[8], server_pid)? == identity.server_start_ticks
+        && remote_foreground_identity(lines[7], pane.pane_pid, lines[10])? == foreground,
         "remote tmux locator or process incarnation changed during observation");
-    let remote = shenko_store::RemoteTmuxIdentity { known_hosts_digest, process: identity };
+    let remote = shenko_store::RemoteTmuxIdentity {
+        known_hosts_digest, process: identity, foreground: Some(foreground),
+    };
     remote.validate()?;
     Ok((pane, remote))
 }
@@ -931,11 +996,22 @@ case "$server_pid" in *:*) exit 65;; esac
 boot=$(cat /proc/sys/kernel/random/boot_id)
 pane_stat=$(cat "/proc/$pane_pid/stat")
 server_stat=$(cat "/proc/$server_pid/stat")
+# Parse after the last comm parenthesis, not whitespace in the process name.
+# Kernel field 8 (tail field 6) names the controlling terminal's foreground
+# process group. Its leader may be pane_pid for a directly exec'd agent.
+pane_tail=${{pane_stat##*) }}
+set -f
+set -- $pane_tail
+[ "$#" -ge 6 ] || exit 65
+foreground_pid=$6
+case "$foreground_pid" in ''|*[!0-9]*|0) exit 65;; esac
+foreground_stat=$(cat "/proc/$foreground_pid/stat")
 second="$({query})"
 boot_after=$(cat /proc/sys/kernel/random/boot_id)
 pane_after=$(cat "/proc/$pane_pid/stat")
 server_after=$(cat "/proc/$server_pid/stat")
-printf '%s\n' "$first" "$pids" "$boot" "$pane_stat" "$server_stat" "$second" "$boot_after" "$pane_after" "$server_after"
+foreground_after=$(cat "/proc/$foreground_pid/stat")
+printf '%s\n' "$first" "$pids" "$boot" "$pane_stat" "$server_stat" "$second" "$boot_after" "$pane_after" "$server_after" "$foreground_stat" "$foreground_after"
 "#);
         let observed = self.executor.run_with_timeout(&command, 10).await?;
         observed.require_success()?;

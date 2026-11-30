@@ -122,20 +122,45 @@ impl TmuxProcessIdentity {
     }
 }
 
-/// Original SSH trust and Linux incarnation observed on the remote host.
-/// No credential or current host observation can fill this in for an old seat.
+/// Kernel identity of the original foreground job on the pane's terminal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TmuxForegroundIdentity {
+    /// The kernel foreground process-group leader, not the member set. A
+    /// persistent interactive shell may own pane_pid while this job changes.
+    pub pid: u32,
+    pub start_ticks: u64,
+    pub session_id: u32,
+    pub tty_number: i64,
+}
+
+impl TmuxForegroundIdentity {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.pid > 0 && self.start_ticks > 0 && self.session_id > 0
+            && self.tty_number != 0, "tmux foreground process identity unavailable");
+        Ok(())
+    }
+}
+
+/// Original remote transport, pane/server and foreground job observation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemoteTmuxIdentity {
     pub known_hosts_digest: Digest,
     pub process: TmuxProcessIdentity,
+    /// Historical pane-only identities remain readable, but cannot prove
+    /// that the original foreground job survived and must not be reattached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground: Option<TmuxForegroundIdentity>,
 }
 
 impl RemoteTmuxIdentity {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.known_hosts_digest.canonical_blake3_hex().is_some(),
             "remote tmux trust identity unavailable");
-        self.process.validate()
+        self.process.validate()?;
+        if let Some(foreground) = &self.foreground { foreground.validate()?; }
+        Ok(())
     }
 }
 
@@ -2522,6 +2547,8 @@ mod local_tmux_identity_tests {
             process: TmuxProcessIdentity { boot_id: "boot-a".into(), pane_pid: 41,
                 pane_start_ticks: 123, server_pid: 20, server_start_ticks: 80,
                 socket_path: "/owned/tmux.sock".into() },
+            foreground: Some(TmuxForegroundIdentity { pid: 57, start_ticks: 300,
+                session_id: 41, tty_number: 34816 }),
         };
         let mut location = SeatLocation::Tmux {
             host: "owner@host:22".into(), session: "owned".into(), window: 0, pane: 1,
@@ -2529,9 +2556,14 @@ mod local_tmux_identity_tests {
             local_identity: None, remote_identity: Some(original),
         };
         location.validate_identity()?;
-        let json = serde_json::to_value(&location)?;
+        let mut json = serde_json::to_value(&location)?;
         assert!(json.get("local_identity").is_none());
-        assert_eq!(serde_json::from_value::<SeatLocation>(json)?, location);
+        assert_eq!(serde_json::from_value::<SeatLocation>(json.clone())?, location);
+        json["remote_identity"].as_object_mut().unwrap().remove("foreground");
+        let historical: SeatLocation = serde_json::from_value(json.clone())?;
+        assert!(matches!(&historical, SeatLocation::Tmux {
+            remote_identity: Some(RemoteTmuxIdentity { foreground: None, .. }), .. }));
+        assert_eq!(serde_json::to_value(historical)?, json);
         if let SeatLocation::Tmux { host, .. } = &mut location { *host = "local".into(); }
         assert!(location.validate_identity().is_err());
         Ok(())
