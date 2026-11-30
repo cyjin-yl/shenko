@@ -277,18 +277,15 @@ impl LiveWasiPluginHandle {
         evidence: Vec<ObjectRef>,
     ) -> Result<PluginRootRecord> {
         let reason = reason.into();
-        let current = node
-            .installed_unit_fact(&self.installed.unit_id)?
-            .context("retired WASI tool is no longer installed")?;
+        // Freeze both Node fences in one read snapshot before the cleanup
+        // await. The final mutation must use these exact original fences.
+        let retirement = node.prepare_unit_retirement(&self.installed.unit_id)?;
         anyhow::ensure!(
-            current.revision == self.installed.version,
-            "TOOL_RETIRE_VERSION_CHANGED: current tool revision differs from the owned live fiber"
+            retirement.revision() == self.installed.version
+                && retirement.artifact_digest() == &self.installed.unit_artifact_digest,
+            "TOOL_RETIRE_VERSION_CHANGED: current tool identity differs from the owned live fiber"
         );
-        // A later plugin install may have activated a successor environment.
-        // Withdrawing this fiber must not roll that unrelated work back.
-        let active = node
-            .environment_selector()?
-            .map(|selector| selector.generation);
+        let active = retirement.environment().map(|selector| selector.generation);
         let rollback = if active == self.installed.active_environment_generation {
             self.installed.previous_environment_generation
         } else {
@@ -298,7 +295,7 @@ impl LiveWasiPluginHandle {
             .uninstall(&self.fiber)
             .await
             .context("withdraw live WASI tool plugin fiber")?;
-        retire_wasi_tool_unit(node, &self.installed.unit_id, rollback)
+        retire_wasi_tool_unit(node, &retirement, rollback)
             .context("retire WASI tool unit and roll back Node environment")?;
         let retired = store.retire_plugin_root(
             self.installation_id,
@@ -697,7 +694,7 @@ mod tests {
             let gen_live = RuntimeGeneration::new("gen-live-v105");
             let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
             let (root_task, authority) = init_subject_store(&store, &gen_live)?;
-            let node = crate::node_sync::open_node(&dir, &store)?;
+            let mut node = crate::node_sync::open_node(&dir, &store)?;
 
             // Boot ONE live runtime session (Supervisor + PLUGIN_RUNTIME_SERVICE + WasiExecHandler).
             let supervisor = Supervisor::new(gen_live.clone());
@@ -917,6 +914,7 @@ mod tests {
 
             // Install another tool before retiring the first. Retirement must
             // preserve this successor environment and its live registrations.
+            let stale_retirement = node.prepare_unit_retirement(&installed.unit_id)?;
             let mut successor_input = install_input.clone();
             successor_input["name"] = serde_json::json!("later-fixture");
             let successor = native_child.call_tool(
@@ -929,6 +927,15 @@ mod tests {
             ensure!(successor.outcome == "succeeded", "successor install failed: {successor:?}");
             let successor_id: EntityId = serde_json::from_value(successor.result.as_ref().context("successor result missing")?["installation_id"].clone())?;
             let successor_generation = node.environment_selector()?.context("successor environment missing")?.generation;
+            // The old guard models another writer winning during Cordis's
+            // cleanup await. Both rollback and disable must be refused.
+            let stale_error = retire_wasi_tool_unit(
+                &mut node, &stale_retirement, installed.previous_environment_generation,
+            ).expect_err("stale environment retirement must be refused");
+            ensure!(stale_error.to_string().contains("UNIT_RETIRE_ENVIRONMENT_CHANGED"));
+            ensure!(node.installed_unit_fact(&installed.unit_id)?.context("original unit missing")?.enabled);
+            ensure!(node.environment_selector()?.context("successor environment missing")?.generation == successor_generation);
+
 
             // 6. Retire through the same native task surface, retaining all
             // original execution and artifact evidence.
@@ -1011,6 +1018,48 @@ mod tests {
             ensure!(store.cas.read_object(&stdout_ref.digest)? == b"rollup_sum=42\n");
             ensure!(store.cas.read_object(&build_receipt_ref.digest)?.len() as u64 == build_receipt_ref.bytes);
             ensure!(store.cas.read_object(&cas_artifact_ref.digest)? == built_wasm_bytes);
+
+            // A version changed by a separate Node writer cannot be disabled
+            // by the old live handle. Once retirement is Unknown, a fresh
+            // operation must refer back to it instead of repeating cleanup.
+            let mut other_node = crate::node_sync::open_node(&dir, &store)?;
+            install_wasi_plugin(
+                &mut other_node, &store, &dir.join("tools"),
+                &WasiPluginInstallRequest {
+                    name: "later-fixture".into(), version: "0.2.0".into(),
+                    entrypoint: "/tools/later-fixture".into(),
+                    source: shenko_wasm::ToolSource {
+                        uri: "local://lifecycle-fixture".into(), release: "0.2.0".into(),
+                        provenance: "controlled concurrent Node writer".into(),
+                    },
+                    license: None, expected_digest: Some(build_receipt.artifact_digest.clone()),
+                    expected_sha256: None, artifact_path: build_receipt.artifact_path.clone(),
+                    capabilities: shenko_node::PackageDeclaration::declared(Default::default()),
+                    sync_environment: false,
+                },
+            )?;
+            let pending_retirement = serde_json::json!({"action":"retire","installation_id":successor_id,"reason":"verify original identity fencing"});
+            let unknown_retire = native_child.call_tool(
+                &ChildToolCall {
+                    call_id: "retire-observed-old-version".into(), task_id: EntityId::new(),
+                    kind: "wasi.plugin.control".into(), definition_version: 1,
+                    input: pending_retirement.clone(),
+                }, &root_task, &authority,
+            ).await?;
+            let unknown_operation = store.external_operation(unknown_retire.operation_id)?;
+            ensure!(unknown_operation.outcome.is_none() && unknown_operation.effect_status == shenko_types::operation::EffectStatus::Unknown);
+            let repeated_retire = native_child.call_tool(
+                &ChildToolCall {
+                    call_id: "retire-fresh-operation-must-not-replay".into(), task_id: EntityId::new(),
+                    kind: "wasi.plugin.control".into(), definition_version: 1,
+                    input: pending_retirement,
+                }, &root_task, &authority,
+            ).await?;
+            ensure!(repeated_retire.outcome == "failed");
+            ensure!(repeated_retire.result.as_ref().and_then(|r| r["error"].as_str()).unwrap_or_default().contains("WASI_PLUGIN_RETIRE_PENDING"));
+            let later_current = node.installed_unit_fact("tool.later-fixture")?.context("successor unit missing")?;
+            ensure!(later_current.revision == "0.2.0" && later_current.enabled);
+            ensure!(store.external_operation(unknown_retire.operation_id)?.outcome.is_none());
 
             // Stop this runtime with the successor still installed, then
             // inspect from a new generation. The retained Node unit is not a

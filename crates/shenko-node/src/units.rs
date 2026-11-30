@@ -69,7 +69,7 @@ pub use codec::{
 pub use environment::{
     ENVIRONMENT_CLOSURE_VERSION, EnvironmentGeneration, EnvironmentMember, EnvironmentPin,
     EnvironmentRole, EnvironmentRoot, EnvironmentSelector, MAX_ENVIRONMENT_MEMBERS,
-    MAX_ENVIRONMENT_ROOTS, UNIT_ENVIRONMENT_SCHEMA,
+    MAX_ENVIRONMENT_ROOTS, UNIT_ENVIRONMENT_SCHEMA, UnitRetirementGuard,
 };
 pub use installation::{InstalledUnitFact, SupersededVersion, ToolUnitFact, UnitContent};
 pub use materialization::{MaterializationFact, RetainedPath};

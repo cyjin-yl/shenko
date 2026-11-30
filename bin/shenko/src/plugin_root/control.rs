@@ -159,13 +159,19 @@ impl Host {
     }
 }
 
+struct OwnedPlugin {
+    handle: LiveWasiPluginHandle,
+    // Once started, a fresh operation cannot repeat an uncertain retirement.
+    retirement_operation: Option<EntityId>,
+}
+
 pub struct WasiPluginControlHandler {
     store: Arc<Store>,
     data_dir: PathBuf,
     host: Host,
     // Serializes installation/environment mutations and retains the exact
     // fiber tokens needed by retire. Never used as a discovery catalog.
-    owned: tokio::sync::Mutex<HashMap<EntityId, LiveWasiPluginHandle>>,
+    owned: tokio::sync::Mutex<HashMap<EntityId, OwnedPlugin>>,
 }
 
 impl WasiPluginControlHandler {
@@ -260,7 +266,8 @@ impl WasiPluginControlHandler {
         host: &Supervisor,
         input: &Input,
         input_ref: &ObjectRef,
-        owned: &mut HashMap<EntityId, LiveWasiPluginHandle>,
+        operation_id: EntityId,
+        owned: &mut HashMap<EntityId, OwnedPlugin>,
         mutating_started: &mut bool,
     ) -> Result<Value> {
         match input {
@@ -276,7 +283,9 @@ impl WasiPluginControlHandler {
                 license,
                 evidence,
             } => {
-                if let Some(handle) = owned.values().find(|h| h.installed.name == *name) {
+                if let Some(entry) = owned.values().find(|h| h.handle.installed.name == *name) {
+                    ensure!(entry.retirement_operation.is_none(), "WASI_PLUGIN_RETIRE_PENDING: inspect original retirement operation {:?}", entry.retirement_operation);
+                    let handle = &entry.handle;
                     ensure!(
                         handle.installed.version == *version
                             && handle.installed.digest == *expected_digest
@@ -347,7 +356,7 @@ impl WasiPluginControlHandler {
                 .await?;
                 let installation_id = handle.installation_id;
                 let installed = serde_json::to_value(&handle.installed)?;
-                owned.insert(installation_id, handle);
+                owned.insert(installation_id, OwnedPlugin { handle, retirement_operation: None });
                 let mut result = self.snapshot(host, installation_id, true)?;
                 ensure!(
                     result["live"] == true,
@@ -358,7 +367,12 @@ impl WasiPluginControlHandler {
                 Ok(result)
             }
             Input::Inspect { installation_id } => {
-                self.snapshot(host, *installation_id, owned.contains_key(installation_id))
+                let mut result = self.snapshot(host, *installation_id, owned.contains_key(installation_id))?;
+                if let Some(original) = owned.get(installation_id).and_then(|entry| entry.retirement_operation) {
+                    result["retirement_operation_id"] = json!(original);
+                    result["recovery"] = json!("inspect the original retirement operation; a fresh operation cannot repeat uncertain cleanup");
+                }
+                Ok(result)
             }
             Input::Retire {
                 installation_id,
@@ -370,12 +384,14 @@ impl WasiPluginControlHandler {
                 if before["runtime_state"] == "retired" && !owned.contains_key(installation_id) {
                     return Ok(before);
                 }
-                let handle = owned.get(installation_id).context("WASI_PLUGIN_FIBER_NOT_OWNED: this process cannot claim a previous process's cleanup; inspect original lifecycle evidence")?;
+                let entry = owned.get_mut(installation_id).context("WASI_PLUGIN_FIBER_NOT_OWNED: this process cannot claim a previous process's cleanup; inspect original lifecycle evidence")?;
+                ensure!(entry.retirement_operation.is_none(), "WASI_PLUGIN_RETIRE_PENDING: inspect original retirement operation {:?}", entry.retirement_operation);
+                entry.retirement_operation = Some(operation_id);
                 *mutating_started = true;
                 let mut node = crate::node_sync::open_node(&self.data_dir, &self.store)?;
                 let mut evidence = evidence.clone();
                 evidence.push(input_ref.clone());
-                handle
+                entry.handle
                     .retire_and_rollback(host, &self.store, &mut node, reason.clone(), evidence)
                     .await?;
                 owned.remove(installation_id);
@@ -535,7 +551,7 @@ impl WasiPluginControlHandler {
         let mut started = false;
         let result = match self.host.upgrade() {
             Ok(host) => {
-                self.apply(&host, &input, &input_ref, &mut owned, &mut started)
+                self.apply(&host, &input, &input_ref, invocation.operation_id, &mut owned, &mut started)
                     .await
             }
             Err(error) => Err(error),
