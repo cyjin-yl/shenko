@@ -604,7 +604,8 @@ session 与进程组结构；直接 exec 在 pane 根的前台进程同样允许
 每次生成的主机/客户端密钥仅保存在 `RUNNER_TEMP` 的私有目录，不写系统
 `authorized_keys` 或 sshd 配置，也不上传私钥。认证失败直接使配置步骤失败。
 工作流始终运行 `stop`，核对原 listener 的 PID、start ticks、boot id、可执行文件
-与私有配置后，通过 pidfd 收尾该进程，再删除自己的私钥目录。
+与私有配置后，通过 pidfd 收尾该进程。原始文件和私钥目录均保留；私钥仍在
+上传范围外的 `0700` 目录中，以 `0600` 权限保存，不由该 helper 删除。
 `SHENKO_TMUX_EVIDENCE_ROOT` 将原有测试的 UUID 目录绑定到
 `.ci/evidence/remote-tmux`；成功与失败均保留 Store、CAS、原命令回执和收尾记录。
 设定该目录而没有 SSH 目标时测试拒绝跳过；本地不设时仍使用 `TMPDIR`。

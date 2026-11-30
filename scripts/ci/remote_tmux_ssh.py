@@ -2,7 +2,8 @@
 """Start/stop only this CI fixture's private loopback OpenSSH listener.
 
 The real Rust tmux regression owns its separate UUID socket and retains its
-Store/CAS/receipts below --evidence-root. Keys stay outside the uploaded evidence.
+Store/CAS/receipts below --evidence-root. Keys stay outside the uploaded evidence,
+including after stop; this helper preserves all original files and observations.
 Provisioning includes a pinned-key authenticated round trip; failure is fatal.
 """
 
@@ -83,18 +84,6 @@ def retire(listener):
         raise
     finally:
         os.close(fd)
-
-
-def remove_private(preparation):
-    private = Path(preparation["private_directory"])
-    if not private.exists():
-        return
-    marker = {"fixture_id": preparation["fixture_id"], "evidence_root": preparation["evidence_root"]}
-    if (private.is_symlink() or not private.name.startswith("shenko-tmux-ssh-")
-            or private.stat().st_uid != os.geteuid()
-            or json.loads((private / "owner.json").read_text()) != marker):
-        raise RuntimeError("REFUSED: private key directory no longer belongs to this fixture")
-    shutil.rmtree(private)
 
 
 def command(argv):
@@ -214,9 +203,9 @@ def start(arguments):
             elif child and child.poll() is None:
                 # Do not invent a historical token if launch observation failed.
                 raise RuntimeError("launch identity unavailable; no signal sent, inspect owned configuration")
-            remove_private(preparation)
         except BaseException as cleanup_error:
             cleanup = {"status": "unresolved", "error": str(cleanup_error)}
+        cleanup.update(private_directory=str(private), private_directory_retained=private.is_dir())
         write_json(root / "provision.json", {"status": "failed", "error": str(error), "cleanup": cleanup})
         raise
 
@@ -224,7 +213,7 @@ def start(arguments):
 def stop(arguments):
     root = arguments.evidence_root.resolve()
     root.mkdir(parents=True, exist_ok=True)
-    report = {"requested_unix_ns": time.time_ns(), "scope": "owned OpenSSH listener and private keys"}
+    report = {"requested_unix_ns": time.time_ns(), "scope": "owned OpenSSH listener; original files retained"}
     try:
         preparation_path = root / "preparation.json"
         if not preparation_path.exists():
@@ -241,8 +230,8 @@ def stop(arguments):
                 if (Path(preparation["private_directory"]) / "pid").exists():
                     raise RuntimeError("unrecorded listener pidfile; no signal sent")
                 report["status"] = "not_started"
-            remove_private(preparation)
-            report["private_keys_removed"] = True
+            report["private_directory"] = preparation["private_directory"]
+            report["private_directory_retained"] = Path(preparation["private_directory"]).is_dir()
     except BaseException as error:
         report.update(status="unresolved", error=str(error))
     write_json(root / f"cleanup-{report['requested_unix_ns']}.json", report)
