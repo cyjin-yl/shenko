@@ -468,7 +468,7 @@ impl Store {
         if !root.join(".git").exists() {
             fs::create_dir_all(root)?;
             let initial_branch = format!("--initial-branch={branch}");
-            let (ok, _, error) = git(root, &["init", "--quiet", initial_branch.as_str()])?;
+            let (ok, _, error) = git(root, &["init", "--quiet", "--template=", initial_branch.as_str()])?;
             ensure!(ok, "git init failed: {error}");
         }
         let label = peer_id.to_string();

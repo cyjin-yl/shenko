@@ -266,6 +266,36 @@ class RootABRollbackChecks(unittest.TestCase):
             self.assertEqual(harness.validate_receipt(
                 failed, root, require_passed=False), [])
 
+            # Managed Git init must avoid ambient templates; the existing
+            # slot predicate still rejects executable metadata or real hooks.
+            a_slot, b_slot = root / "slot-a", root / "slot-b"
+            a_slot.mkdir()
+            program = b_slot / "artifact" / "shenko"
+            program.parent.mkdir(parents=True)
+            program.write_bytes(b"bound slot artifact fixture\n")
+            program.chmod(0o700)
+            tree_args = dict(b_artifact_path=program,
+                             b_artifact_sha256=harness.file_sha256(program),
+                             recorded_artifact_sha256=set())
+            self.assertTrue(all(harness.slot_tree_checks(
+                a_slot, b_slot, **tree_args)["checks"].values()))
+            sample = b_slot / "memory" / ".git" / "hooks" / "post-update.sample"
+            sample.parent.mkdir(parents=True)
+            sample.write_bytes(b"#!/bin/sh\nexit 0\n")
+            sample.chmod(0o770)
+            tree = harness.slot_tree_checks(a_slot, b_slot, **tree_args)
+            self.assertFalse(tree["checks"][
+                "b_slot_executables_are_selected_artifact_or_retained_program"])
+            self.assertEqual(tree["foreign_executables"],
+                             ["memory/.git/hooks/post-update.sample"])
+            active = sample.with_name("post-update")
+            sample.rename(active)
+            tree = harness.slot_tree_checks(a_slot, b_slot, **tree_args)
+            self.assertFalse(tree["checks"][
+                "b_slot_executables_are_selected_artifact_or_retained_program"])
+            self.assertEqual(tree["foreign_executables"],
+                             ["memory/.git/hooks/post-update"])
+
 
 if __name__ == "__main__":
     unittest.main()

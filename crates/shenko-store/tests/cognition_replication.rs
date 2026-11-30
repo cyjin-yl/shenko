@@ -1038,6 +1038,46 @@ fn debt_needs_a_verified_closure_and_a_replay_duplicates_nothing() {
 
 #[test]
 fn divergence_is_kept_and_the_workspace_is_not_recovery_data() {
+    if git_available() {
+        // The child owns its Git environment; parallel tests and the developer's
+        // Git configuration are not changed.
+        const TEMPLATE_CHILD: &str = "SHENKO_STORE_GIT_TEMPLATE_FIXTURE";
+        if std::env::var_os(TEMPLATE_CHILD).is_none() {
+            let fixture = tmp_dir();
+            let template = fixture.join("template");
+            std::fs::create_dir_all(template.join("hooks")).unwrap();
+            std::fs::write(template.join("hooks/pre-commit"), b"#!/bin/sh\nexit 71\n").unwrap();
+            std::fs::write(template.join("hooks/post-update.sample"), b"#!/bin/sh\nexit 72\n").unwrap();
+            std::fs::write(template.join("template-extra"), b"ambient template bytes\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                for name in ["pre-commit", "post-update.sample"] {
+                    std::fs::set_permissions(template.join("hooks").join(name),
+                        std::fs::Permissions::from_mode(0o770)).unwrap();
+                }
+            }
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "divergence_is_kept_and_the_workspace_is_not_recovery_data", "--nocapture"])
+                .env(TEMPLATE_CHILD, &fixture)
+                .env("GIT_TEMPLATE_DIR", &template)
+                .status().unwrap();
+            assert!(status.success(), "isolated Git template fixture failed");
+            return;
+        }
+        let template_fixture = std::path::PathBuf::from(std::env::var_os(TEMPLATE_CHILD).unwrap());
+        let control = template_fixture.join("ordinary-git-control");
+        std::fs::create_dir(&control).unwrap();
+        let status = std::process::Command::new("git").arg("-C").arg(&control)
+            .args(["init", "--quiet", "--initial-branch=main"]).status().unwrap();
+        assert!(status.success());
+        // Prove that this inherited template would be copied without the explicit
+        // managed-repository option; never execute its injected active hook.
+        for relative in ["hooks/pre-commit", "hooks/post-update.sample", "template-extra"] {
+            assert_eq!(std::fs::read(control.join(".git").join(relative)).unwrap(),
+                std::fs::read(template_fixture.join("template").join(relative)).unwrap());
+        }
+    }
     let a = seeded_store();
     let memory = tmp_dir();
     std::fs::write(memory.join("note.md"), "memory body").unwrap();
@@ -1119,7 +1159,8 @@ fn divergence_is_kept_and_the_workspace_is_not_recovery_data() {
     // configuration never leaves the node.
     if git_available() {
         let git_memory = tmp_dir();
-        assert!(git(&git_memory, &["init", "--quiet", "--initial-branch=main"]).is_some());
+        // This source repository is fixture input, not the receiver under test.
+        assert!(git(&git_memory, &["init", "--quiet", "--template=", "--initial-branch=main"]).is_some());
         std::fs::write(git_memory.join("note.md"), "memory body").unwrap();
         assert!(git(&git_memory, &["add", "."]).is_some());
         assert!(
@@ -1162,6 +1203,10 @@ fn divergence_is_kept_and_the_workspace_is_not_recovery_data() {
             )
             .unwrap();
         assert!(outcome.restored_git_history);
+        for relative in ["hooks/pre-commit", "hooks/post-update.sample", "template-extra"] {
+            assert!(!b_memory.join(".git").join(relative).exists(),
+                "restored managed Git inherited an ambient template: {relative}");
+        }
         assert_eq!(
             std::fs::read_to_string(b_memory.join("note.md")).unwrap(),
             "memory body"
@@ -1171,6 +1216,38 @@ fn divergence_is_kept_and_the_workspace_is_not_recovery_data() {
             git(&git_memory, &["rev-parse", "HEAD"]),
             "the restored history must reach the same commit"
         );
+        let retained_hook = b_memory.join(".git/hooks/pre-commit");
+        std::fs::create_dir_all(retained_hook.parent().unwrap()).unwrap();
+        std::fs::write(&retained_hook, b"#!/bin/sh\n# retained receiver hook\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&retained_hook, std::fs::Permissions::from_mode(0o750)).unwrap();
+        }
+        let hook_bytes = std::fs::read(&retained_hook).unwrap();
+        let config_bytes = std::fs::read(b_memory.join(".git/config")).unwrap();
+        let original_head = git(&b_memory, &["rev-parse", "HEAD"]).unwrap();
+        #[cfg(unix)]
+        let hook_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&retained_hook).unwrap().permissions().mode()
+        };
+        let repeated = b.import_cognition_archive(
+            &git_archive[..],
+            &CognitionImportOptions {
+                memory_root: Some(b_memory.clone()),
+                ..Default::default()
+            },
+        ).unwrap();
+        assert!(repeated.restored_git_history);
+        assert_eq!(git(&b_memory, &["rev-parse", "HEAD"]).unwrap(), original_head);
+        assert_eq!(std::fs::read(&retained_hook).unwrap(), hook_bytes);
+        assert_eq!(std::fs::read(b_memory.join(".git/config")).unwrap(), config_bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&retained_hook).unwrap().permissions().mode(), hook_mode);
+        }
     }
 }
 

@@ -618,7 +618,7 @@ impl Bootstrap {
                     path: memory,
                 }));
             }
-            run_git(&memory, &["init", "--quiet", "--initial-branch=main"])?;
+            run_git(&memory, &["init", "--quiet", "--template=", "--initial-branch=main"])?;
         }
         verify_git_repository(&memory)?;
 
