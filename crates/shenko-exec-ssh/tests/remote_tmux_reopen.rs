@@ -6,6 +6,8 @@
 //! (default 120, maximum 300) and SHENKO_TMUX_FIXTURE_TIMEOUT_SECS
 //! (default 900, maximum 3600). Use an owned SSD-backed TMPDIR for the local
 //! Store on slow hosts; the remote socket and identity checks are unchanged.
+//! Both success and failure retain the local Store and JSON observations under
+//! the printed evidence directory, including a summary.json for CI collection.
 //!
 //! Creates only its UUID socket and interactive bash/cat pane, then removes that server. It
 //! never enumerates or sends input to an existing user pane. This proves
@@ -166,8 +168,15 @@ async fn real_remote_tmux_reopen_preserves_identity_and_refuses_foreground_resta
     let command_seconds = budget("SHENKO_TMUX_SSH_COMMAND_TIMEOUT_SECS", 120, 300)?;
     let fixture_seconds = budget("SHENKO_TMUX_FIXTURE_TIMEOUT_SECS", 900, 3600)?;
     ensure!(fixture_seconds >= command_seconds, "fixture budget is shorter than one command budget");
+    // Location and credential-selection paths only; never credential bytes,
+    // passwords or tokens, even if SshTarget later gains additional fields.
+    let target_observation = serde_json::json!({
+        "host":target.host,"port":target.port,"user":target.user,
+        "known_hosts_path":target.known_hosts_path,"key_path":target.key_path,
+        "use_agent":target.use_agent,
+    });
     std::fs::write(root.join("fixture.json"), serde_json::to_vec_pretty(&serde_json::json!({
-        "target":target,"socket_path":socket_path,"command_timeout_seconds":command_seconds,
+        "target":target_observation,"socket_path":socket_path,"command_timeout_seconds":command_seconds,
         "fixture_timeout_seconds":fixture_seconds,"local_store_directory":root,
         "basis":"15s setup timed out while the original remote command later created its server; slow-host local Store-only validation took 87.79s",
     }))?)?;
@@ -290,9 +299,23 @@ async fn real_remote_tmux_reopen_preserves_identity_and_refuses_foreground_resta
     }))?);
     let cleanup = fixture.cleanup(&tmux, &socket_path).await;
     if let Err(error) = &cleanup { eprintln!("owned fixture cleanup failed: {error:#}"); }
+    let summary_path = root.join("summary.json");
+    let summary_saved = std::fs::write(&summary_path, serde_json::to_vec_pretty(&serde_json::json!({
+        "schema_version":1,"fixture":"real_remote_tmux_reopen_preserves_identity_and_refuses_foreground_restart",
+        "fixture_id":id,"evidence_directory":root,"owned_socket":socket_path,"target":target_observation,
+        "passed":result.is_ok() && scenario_saved.is_ok() && cleanup.is_ok(),
+        "scenario_succeeded":result.is_ok(),"cleanup_succeeded":cleanup.is_ok(),
+        "scenario_error":result.as_ref().err().map(|error| format!("{error:#}")),
+        "cleanup_error":cleanup.as_ref().err().map(|error| format!("{error:#}")),
+        "scenario_record":"scenario.json","cleanup_record":"cleanup.json",
+        "command_records":"*.request.json and *.result.json retain original execution ids/outcomes",
+        "setup_replayed":false,"evidence_retained_on_success":true,
+    }))?);
+    eprintln!("retained remote tmux fixture summary: {} ; scenario={} cleanup={}",
+        summary_path.display(), result.is_ok(), cleanup.is_ok());
     result?;
     scenario_saved?;
     cleanup?;
-    std::fs::remove_dir_all(root)?;
+    summary_saved?;
     Ok(())
 }
