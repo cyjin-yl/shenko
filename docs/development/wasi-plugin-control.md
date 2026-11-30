@@ -39,7 +39,9 @@ source, compiler output and artifact identity as evidence. Then call:
 ```
 
 `artifact_path` is an absolute **host** path, not the guest's `/home`
-path. `expected_digest` is a required canonical blake3 identity; optional
+path. It must resolve to a regular file of at most 256 MiB. The installer
+checks the actual descriptor, reads a bounded length once, and stages those
+same verified bytes; devices and FIFOs are refused. `expected_digest` is a required canonical blake3 identity; optional
 `expected_sha256` is a 64-digit SHA-256 provenance digest. Optional `license`
 is the author's SPDX string. `source` is an object, not a URI string.
 `evidence` contains existing `ObjectRef` values and may be omitted.
@@ -112,12 +114,18 @@ barrier, disables the exact current Node tool version, and records retirement
 while retaining artifact bytes and historical receipts. It rolls the Node
 environment back only if that installation's environment is still current;
 a later plugin installation's selector is preserved. A changed tool revision
-is refused before the old fiber can disable a successor.
+is refused before the old fiber can disable a successor. The unit revision,
+artifact, enablement counter and environment selector are frozen in one Node
+read snapshot before asynchronous cleanup; optional rollback and disable then
+compare those original fences in one Node write transaction. A writer that
+wins during cleanup causes a refusal without either Node mutation.
 
 Retirement requires a live fiber owned by this controller. It cannot claim
 to clean up a previous process's fiber. Inspection remains available for
-retained roots. A repeated request for an already-retired root observes the
-original retirement.
+retained roots. Once retirement begins, its owner retains the original
+operation ID; inspection exposes `retirement_operation_id`, and a fresh task
+cannot repeat uncertain cleanup. A repeated request for an already-retired
+root observes the original retirement.
 
 ## Evidence and recovery
 
@@ -138,12 +146,15 @@ The focused regression is:
 
 ```sh
 cargo test -p shenko --lib plugin_root::tests::native_wasi_plugin_control_installs_executes_and_retires_without_restart -- --exact --nocapture
+cargo test -p shenko-wasm install::tests::wasi_plugin_install_verifies_cas_bytes_pins_environment_and_rolls_back -- --exact --nocapture
 ```
 
 It exercises the startup registration function and actual native child calls,
 Store/Node/Cordis publication, same-identity reuse, real WASM execution,
 retirement with a later environment, and honest inspection/refusal after a
-runtime restart. Its generated stdout module deliberately prints a fixed
+runtime restart. The existing WASI install test also covers a concurrent unit
+replacement, enablement ABA and special/oversized file refusal. Its generated
+stdout module deliberately prints a fixed
 value. That is deterministic mechanism evidence, not natural-language
 self-development or model acceptance.
 
