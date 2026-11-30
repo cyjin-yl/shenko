@@ -2,6 +2,10 @@
 //! SHENKO_TMUX_SSH_TARGET=user@host:port
 //! SHENKO_TMUX_SSH_KNOWN_HOSTS=/absolute/public-known-hosts
 //! SHENKO_TMUX_SSH_KEY=/absolute/authorized-private-key
+//! Optional finite observation budgets: SHENKO_TMUX_SSH_COMMAND_TIMEOUT_SECS
+//! (default 120, maximum 300) and SHENKO_TMUX_FIXTURE_TIMEOUT_SECS
+//! (default 900, maximum 3600). Use an owned SSD-backed TMPDIR for the local
+//! Store on slow hosts; the remote socket and identity checks are unchanged.
 //!
 //! Creates only its UUID socket and interactive bash/cat pane, then removes that server. It
 //! never enumerates or sends input to an existing user pane. This proves
@@ -13,12 +17,128 @@ use shenko_exec_ssh::{SshExecutor, SshTarget, TmuxSeat, TmuxSocket,
     seat::runtime::{SeatRuntime, TmuxAttachRequest}};
 use shenko_store::{SeatLocation, Store};
 use shenko_types::{commit::CommitRef, ids::*, store::WriteBatch, task::TaskRecord};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::{Duration, Instant}};
 
-async fn remote(executor: &SshExecutor, command: &str) -> Result<String> {
-    let result = executor.run_with_timeout(command, 15).await?;
-    ensure!(result.success(), "owned SSH fixture command failed: {result:?}");
-    Ok(result.stdout)
+fn budget(name: &str, default: u64, maximum: u64) -> Result<u64> {
+    let seconds = match std::env::var(name) {
+        Ok(value) => value.parse::<u64>()?,
+        Err(std::env::VarError::NotPresent) => default,
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(seconds > 0 && seconds <= maximum, "{name} must be between 1 and {maximum} seconds");
+    Ok(seconds)
+}
+
+struct RemoteFixture {
+    executor: SshExecutor,
+    root: PathBuf,
+    command_seconds: u64,
+}
+
+impl RemoteFixture {
+    async fn remote(&self, stage: &str, command: &str) -> Result<String> {
+        // A timeout can outlive the local SSH process. Retain the ORIGINAL
+        // execution id/outcome before any independent read-only reconciliation.
+        std::fs::write(self.root.join(format!("{stage}.request.json")), serde_json::to_vec_pretty(
+            &serde_json::json!({"command":command,"timeout_seconds":self.command_seconds}))?)?;
+        let started = Instant::now();
+        let result = self.executor.run_with_timeout(command, self.command_seconds).await;
+        let observation = match &result {
+            Ok(result) => serde_json::json!({"result":result,"elapsed_ms":started.elapsed().as_millis()}),
+            Err(error) => serde_json::json!({"transport_error":format!("{error:#}"),"elapsed_ms":started.elapsed().as_millis()}),
+        };
+        std::fs::write(self.root.join(format!("{stage}.result.json")), serde_json::to_vec_pretty(&observation)?)?;
+        let result = result?;
+        ensure!(result.success(), "owned SSH fixture {stage} failed: {result:?}");
+        Ok(result.stdout)
+    }
+
+    async fn cleanup(&self, tmux: &str, socket_path: &str) -> Result<()> {
+        // The first new-session can finish AFTER its local SSH deadline and
+        // AFTER an initial cleanup sees no socket. Never repeat new-session,
+        // and never interpret that first absence as remote termination.
+        let deadline = Instant::now() + Duration::from_secs(self.command_seconds * 2);
+        let mut observation = 0;
+        let (server_pid, start_ticks, boot) = loop {
+            ensure!(Instant::now() < deadline,
+                "owned setup remains unresolved: no original server was observed; retain the target/socket and do not replay setup");
+            let value = self.remote(&format!("cleanup-observe-{observation}"), &format!(r#"
+if [ ! -S '{socket_path}' ]; then printf 'absent\n'; exit 0; fi
+server=$({tmux} display-message -p '#{{pid}}') || exit $?
+case "$server" in ''|*[!0-9]*|0) exit 65;; esac
+stat=$(cat "/proc/$server/stat") || exit $?
+tail=${{stat##*) }}
+set -f
+set -- $tail
+[ "$#" -ge 20 ] || exit 65
+shift 19
+boot=$(cat /proc/sys/kernel/random/boot_id) || exit $?
+printf 'present|%s|%s|%s\n' "$server" "$1" "$boot"
+"#)).await?;
+            observation += 1;
+            if value.trim() == "absent" {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            let fields: Vec<_> = value.trim().split('|').collect();
+            ensure!(fields.len() == 4 && fields[0] == "present", "invalid owned server observation");
+            let server: u32 = fields[1].parse()?;
+            let ticks: u64 = fields[2].parse()?;
+            ensure!(server > 0 && ticks > 0 && fields[3].len() == 36
+                && fields[3].bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-'),
+                "invalid owned server process token");
+            break (server, ticks, fields[3].to_owned());
+        };
+        // Exactly one cleanup attempt, fenced by the observed original server.
+        // If its SSH result is Unknown, subsequent commands only observe.
+        let cleanup = self.remote("cleanup-kill", &format!(r#"set -eu
+[ "$(cat /proc/sys/kernel/random/boot_id)" = '{boot}' ]
+[ "$({tmux} display-message -p '#{{pid}}')" = '{server_pid}' ]
+stat=$(cat /proc/{server_pid}/stat)
+tail=${{stat##*) }}
+set -f
+set -- $tail
+[ "$#" -ge 20 ]
+shift 19
+[ "$1" = '{start_ticks}' ]
+{tmux} kill-server
+"#)).await;
+        if let Err(error) = &cleanup {
+            eprintln!("owned cleanup command has no successful receipt; observe original server without replay: {error:#}");
+        }
+        loop {
+            ensure!(Instant::now() < deadline, "owned cleanup has no observed termination; retain original process token");
+            let state = self.remote(&format!("cleanup-stopped-{observation}"), &format!(r#"
+if [ "$(cat /proc/sys/kernel/random/boot_id)" != '{boot}' ]; then
+    printf 'remote-boot-changed\n'; exit 0
+fi
+if [ -r /proc/{server_pid}/stat ]; then
+    stat=$(cat /proc/{server_pid}/stat) || exit $?
+    tail=${{stat##*) }}
+    set -f
+    set -- $tail
+    [ "$#" -ge 20 ] || exit 65
+    state=$1
+    shift 19
+    if [ "$1" = '{start_ticks}' ] && [ "$state" != Z ] && [ "$state" != X ]; then
+        printf 'original-server-alive\n'; exit 0
+    fi
+fi
+if [ -S '{socket_path}' ]; then printf 'socket-still-present\n'; else printf 'stopped\n'; fi
+"#)).await?;
+            observation += 1;
+            if state.trim() == "stopped" {
+                std::fs::write(self.root.join("cleanup.json"), serde_json::to_vec_pretty(&serde_json::json!({
+                    "server_pid":server_pid,"start_ticks":start_ticks,"boot_id":boot,
+                    "original_server_observed_stopped":true,"socket_absent":true,
+                    "cleanup_command_succeeded":cleanup.is_ok(),"setup_replayed":false,
+                }))?)?;
+                return Ok(());
+            }
+            ensure!(state.trim() != "remote-boot-changed", "remote boot changed during owned cleanup; original outcome is not rewritten");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
 }
 
 #[tokio::test]
@@ -43,9 +163,19 @@ async fn real_remote_tmux_reopen_preserves_identity_and_refuses_foreground_resta
     let executor = SshExecutor::over_ssh(target.clone());
     let root = std::env::temp_dir().join(format!("shenko-real-tmux-reopen-{id}"));
     std::fs::create_dir_all(&root)?;
+    let command_seconds = budget("SHENKO_TMUX_SSH_COMMAND_TIMEOUT_SECS", 120, 300)?;
+    let fixture_seconds = budget("SHENKO_TMUX_FIXTURE_TIMEOUT_SECS", 900, 3600)?;
+    ensure!(fixture_seconds >= command_seconds, "fixture budget is shorter than one command budget");
+    std::fs::write(root.join("fixture.json"), serde_json::to_vec_pretty(&serde_json::json!({
+        "target":target,"socket_path":socket_path,"command_timeout_seconds":command_seconds,
+        "fixture_timeout_seconds":fixture_seconds,"local_store_directory":root,
+        "basis":"15s setup timed out while the original remote command later created its server; slow-host local Store-only validation took 87.79s",
+    }))?)?;
+    let fixture = RemoteFixture { executor, root: root.clone(), command_seconds };
     eprintln!("remote tmux reopen evidence: {} ; owned socket: {socket_path}", root.display());
-    let result = tokio::time::timeout(Duration::from_secs(120), async {
-        let pane = remote(&executor, &format!(
+    eprintln!("remote command budget: {command_seconds}s ; fixture budget: {fixture_seconds}s");
+    let result = tokio::time::timeout(Duration::from_secs(fixture_seconds), async {
+        let pane = fixture.remote("setup", &format!(
             "{tmux} -f /dev/null new-session -d -s identity -c /tmp -P -F '#{{pane_id}}' 'exec bash --noprofile --norc -i'"
         )).await?.trim().to_string();
         ensure!(pane.strip_prefix('%').is_some_and(|id|
@@ -61,7 +191,7 @@ async fn real_remote_tmux_reopen_preserves_identity_and_refuses_foreground_resta
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let shell_pid = shell_pid.context("owned interactive shell never became ready")?;
-        remote(&executor, &format!("set -e\n{tmux} send-keys -l -t '{pane}' 'cat'\n{tmux} send-keys -t '{pane}' Enter")).await?;
+        fixture.remote("start-original-foreground", &format!("set -e\n{tmux} send-keys -l -t '{pane}' 'cat'\n{tmux} send-keys -t '{pane}' Enter")).await?;
         let mut ready = false;
         for _ in 0..30 {
             if probe.resolve_pane(&pane).await?.current_command == "cat" {
@@ -115,7 +245,7 @@ async fn real_remote_tmux_reopen_preserves_identity_and_refuses_foreground_resta
         // End only the foreground job, preserving the shell, pane, server,
         // cwd and command name of the next job. A pane-root token alone would
         // silently adopt that new process as the original attached agent.
-        remote(&executor, &format!("{tmux} send-keys -t '{pane}' C-c")).await?;
+        fixture.remote("stop-original-foreground", &format!("{tmux} send-keys -t '{pane}' C-c")).await?;
         let mut shell_returned = false;
         for _ in 0..30 {
             let current = probe.resolve_pane(&pane).await?;
@@ -127,7 +257,7 @@ async fn real_remote_tmux_reopen_preserves_identity_and_refuses_foreground_resta
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         ensure!(shell_returned, "owned foreground job did not exit");
-        remote(&executor, &format!("set -e\n{tmux} send-keys -l -t '{pane}' 'cat'\n{tmux} send-keys -t '{pane}' Enter")).await?;
+        fixture.remote("start-replacement-foreground", &format!("set -e\n{tmux} send-keys -l -t '{pane}' 'cat'\n{tmux} send-keys -t '{pane}' Enter")).await?;
         let mut replacement = false;
         for _ in 0..30 {
             let current = probe.resolve_pane(&pane).await?;
@@ -155,9 +285,13 @@ async fn real_remote_tmux_reopen_preserves_identity_and_refuses_foreground_resta
         Ok::<_, anyhow::Error>(())
     }).await.map_err(|error| anyhow::anyhow!("remote tmux reopen fixture timed out: {error}"))
         .and_then(|result| result);
-    let cleanup = remote(&executor, &format!("{tmux} kill-server")).await;
+    let scenario_saved = std::fs::write(root.join("scenario.json"), serde_json::to_vec_pretty(&serde_json::json!({
+        "passed":result.is_ok(),"error":result.as_ref().err().map(|error| format!("{error:#}")),
+    }))?);
+    let cleanup = fixture.cleanup(&tmux, &socket_path).await;
     if let Err(error) = &cleanup { eprintln!("owned fixture cleanup failed: {error:#}"); }
     result?;
+    scenario_saved?;
     cleanup?;
     std::fs::remove_dir_all(root)?;
     Ok(())
