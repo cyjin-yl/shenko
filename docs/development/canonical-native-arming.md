@@ -1,12 +1,54 @@
 # Canonical native operation arming
 
-Current reader update (2026-11-30): an exact original first claim now scopes
-both public T1 entry points. Paired T1/dispatch writes codec 4; arm-only
-`arm_external_operation` writes codec 5. Both use row schema 4 with the
-[creator-key and current-successor witness](canonical-capture-budget.md#direct-native-subject-witness-2026-11-22)
-and the existing typed operation/attempt predicates. Arming without that
-verified first claim still writes codec 1. Retained codecs 1–4 keep their
-original interpretation and execution-permit rules.
+Current reader update (2026-11-30): an exact original first claim scopes
+both public T1 entry points. Fresh paired T1/dispatch writes codec 6; fresh
+arm-only `arm_external_operation` writes codec 7. Both use row schema 6 with
+the [creator-key and current-successor witness](canonical-capture-budget.md#direct-native-subject-witness-2026-11-22),
+the existing typed operation/attempt predicates and the same head-progress
+predicate already used by direct T2. Arming without that verified first
+claim still writes codec 1. Retained codecs 1–5 keep their original
+interpretation, exact-head requirements and execution-permit rules.
+
+## Direct T1 and ordinary S1 progress
+
+A later real 27B observation on `65526b4` exposed a separate race in paired
+T1. The original `workspace.create` preparation retained head revision 7
+and committed step 1. Before that T1 materialized, a real S1 advanced the
+same subject to head revision 8 and committed step 2. Node chose the
+original arm as control 20, but its codec-4 row witness still required the
+old complete head. The original error journal records
+`direct native subject predecessor differs`. The apply transaction
+refused before its writes, and the chosen action had no local applied marker;
+the runtime then fenced. A concurrent `repl.list_kernels` T2 reported a
+fresh preparation head change, but that T2 was never prepared or chosen.
+The failed stores and both original action histories remain unchanged.
+
+Codecs 6 and 7 add one exact `DirectCompletionHead` selector alongside the
+original operation and attempt selectors. The sealed input still contains
+the complete original head and the independently verified first claim,
+root owner and authoring S1. At materialization the existing schema-6
+predicate permits only ordinary forward S1 progress on the same subject,
+branch, root, epoch, generation, mode and genesis. It proves the retained
+original committed step and checks the current successor through
+`read_subject`. T1 writes no head row and its postcondition preserves the
+live head. Target/root ownership, cancellation, invocation, dispatcher,
+operation/logical-key absence and attempt absence remain exact checks.
+
+Prepared recovery recognizes this head-progress rule only for new arm
+codecs 6/7. It still applies the frozen result without evaluating a handler
+or issuing a fresh execution permit. Learned recovery and duplicates
+remain factual reads. Old prepared or chosen codecs 1–5 are never upgraded,
+re-evaluated or retried as a newly authorized external effect.
+
+The existing production-authority first-claim regression now commits the
+next real S1 inside its original paused arm window, after the independent
+sibling claim. On `65526b4` plus the test-only change it must fail while
+applying that stale-head T1, before any new-codec assertions. The changed
+reader must retain the later live head, original task/operation identities,
+one chosen and locally applied T1, the duplicate's lack of a new permit,
+and the existing target-cancellation fence. This extension has not yet
+been executed at this source commit; its before/after result belongs to
+the parent integration evidence.
 
 ## Arm-only first claim and independent sibling progress
 
@@ -32,7 +74,7 @@ both operation ID and the target task/logical-key collision predicate;
 `ArmAttempt` still checks attempt ID and the original operation's attempts,
 including absence. Trigger/view reads outside those proofs still refuse.
 Independent sibling claims may progress without becoming artificial read
-dependencies. Target or root cancellation, changed authoring/head facts and
+dependencies. Target or root cancellation, changed authoring facts or authority and
 matching operation/attempt collisions remain fences.
 
 The new reader does not add a dispatch marker to arm-only T1. A current fresh

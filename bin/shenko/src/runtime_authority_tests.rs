@@ -288,15 +288,17 @@ fn arm_only_first_claim_survives_sibling_claim_before_ordering() -> Result<()> {
         artifact_digest: Digest::blake3(b"runtime-authority arm fixture"), registry_revision: 1 };
     let first_claim = store.claim_native_task(first, implementation.clone(), false)?
         .context("first original claim missing")?;
+    let frozen_head = store.load_subject(agent)?.0;
     let before_sibling = store.external_task(sibling)?;
     assert!(matches!(before_sibling.state, TaskState::Pending { .. }));
 
-    // Freeze the same arm-only public API used by native handlers. A second
-    // real first claim commits while that first arm has not yet been ordered.
+    // Freeze the same arm-only public API used by native handlers. A sibling
+    // first claim and then a real canonical S1 commit before Node orders T1.
+    // The latter advances the live subject head beyond the sealed arm input.
     // OS threads keep this deterministic without a Tokio scheduling assumption.
     let (entered, release) = pausing(&store, authority.clone(),
         PausePoint::BeforeNativeArmOrder(first))?;
-    let (mut operation, mut attempt, sibling_claim) = std::thread::scope(|scope| -> Result<_> {
+    let (mut operation, mut attempt, sibling_claim, advanced_head) = std::thread::scope(|scope| -> Result<_> {
         let arming = scope.spawn(|| crate::recovery_integration_tests::arm_simulated_native_operation(
             &store, &first_claim, implementation.clone(), "fixture.native.arm"));
         let interleaved = (|| -> Result<_> {
@@ -307,18 +309,27 @@ fn arm_only_first_claim_survives_sibling_claim_before_ordering() -> Result<()> {
                 .context("interleaved sibling claim missing")?;
             anyhow::ensure!(sibling_claim.task.record_revision == RecordRevision(1),
                 "sibling did not advance from Pending to its first Running revision");
-            Ok(sibling_claim)
+            let (head, step, next) = prepared_fixture_step(&store, agent)?;
+            store.commit_step_and_advance_head(&step, &head, next)?;
+            let advanced = store.load_subject(agent)?.0;
+            anyhow::ensure!(advanced.committed_step_no == frozen_head.committed_step_no + 1
+                && advanced.record_revision > frozen_head.record_revision
+                && advanced.committed_step_id == Some(step.step_id),
+                "interleaved S1 did not advance the actual committed subject head");
+            Ok((sibling_claim, advanced))
         })();
         let released = release.send(());
         drop(release);
         let armed = arming.join().map_err(|_| anyhow::anyhow!("arm-only writer panicked"))?;
-        let sibling_claim = interleaved?;
+        let (sibling_claim, advanced_head) = interleaved?;
         released?;
-        let (operation, attempt) = armed?;
-        Ok((operation, attempt, sibling_claim))
+        let (operation, attempt) = armed.context("frozen T1 failed after a real S1 advanced its subject head")?;
+        Ok((operation, attempt, sibling_claim, advanced_head))
     })?;
     assert!(authority.recovery_required().is_none());
     assert!(!authority.cancel.is_cancelled());
+    assert_eq!(serde_json::to_value(store.load_subject(agent)?.0)?, serde_json::to_value(&advanced_head)?,
+        "T1 restored the frozen head over the later S1");
     assert_eq!(serde_json::to_value(store.external_task(sibling)?)?,
         serde_json::to_value(&sibling_claim.task)?);
     assert_eq!(operation.operation_id, first_claim.operation_id);
@@ -335,11 +346,12 @@ fn arm_only_first_claim_survives_sibling_claim_before_ordering() -> Result<()> {
     let envelope: serde_json::Value = serde_json::from_slice(
         &store.cas.read_object(&grant.admission.payload_ref.digest)?)?;
     let reference: ObjectRef = serde_json::from_value(envelope["action"]["transition_ref"].clone())?;
-    assert_eq!(reference.codec.major, 5);
+    assert_eq!(reference.codec.major, 7);
     let transition: serde_json::Value =
         serde_json::from_slice(&store.cas.read_object(&reference.digest)?)?;
     assert_eq!(transition["plan"]["native_dispatch"], false);
-    assert_eq!(transition["rows"]["schema_version"], 4);
+    assert_eq!(transition["rows"]["schema_version"], 6);
+    assert_eq!(transition["rows"]["original_head"], serde_json::to_value(&frozen_head)?);
     assert_eq!(transition["canonical_claim"]["admission"]["action_id"],
         serde_json::to_value(EntityId::derived("commit-admission-action-v1",
             format!("task/{first}/claim/0").as_bytes()))?);
@@ -350,6 +362,14 @@ fn arm_only_first_claim_survives_sibling_claim_before_ordering() -> Result<()> {
     assert_eq!(tasks["before"]["rows"].as_object().context("arm predecessor missing")?.len(), 1);
     assert_eq!(transition["plan"]["task"], serde_json::to_value(&first_claim.task)?);
     assert_eq!(transition["plan"]["invocation"], serde_json::to_value(&first_claim.invocation)?);
+    let head_read = transition["rows"]["tables"].as_array().context("arm table witnesses missing")?
+        .iter().find(|table| table["before"]["table"]["name"] == "subject_branch_heads")
+        .context("arm subject-head witness missing")?;
+    assert_eq!(head_read["complete_read"], false);
+    assert_eq!(head_read["read_selector"], serde_json::json!({
+        "kind":"direct_completion_head", "agent_id":agent,
+    }));
+    assert!(head_read["changes"].as_array().context("arm head changes missing")?.is_empty());
 
     // The scoped proof cannot turn this ordinary T1 into paired dispatch or
     // give a duplicate another permit. Its separate dispatch still owns Won.
