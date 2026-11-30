@@ -1242,6 +1242,16 @@ async fn started_selection_refuses_launch_receipt_for_another_slot() {
 #[cfg(unix)]
 async fn live_rollback_request_preserves_completed_predecessor_recovery() {
     let a = installation();
+    // Capture A's sealed program before completed recovery mirrors B into A.
+    let retained_route_ref = a.store.activation_selector(a.agent_id).unwrap().unwrap().route_authority_ref;
+    let retained_route_bytes = a.store.cas.read_object(&retained_route_ref.digest).unwrap();
+    assert_eq!(Digest::blake3(&retained_route_bytes), retained_route_ref.digest);
+    assert_eq!(retained_route_bytes.len() as u64, retained_route_ref.bytes);
+    let retained_route: RouteAuthority = serde_json::from_slice(&retained_route_bytes).unwrap();
+    assert_eq!(retained_route.agent_id, a.agent_id);
+    assert_eq!(retained_route.generation, a.generation);
+    let retained_program_bytes = fs::read(&retained_route.artifact_path).unwrap();
+    assert_eq!(Digest::blake3(&retained_program_bytes), retained_route.artifact_digest);
     let (b, ab, _) = commit_fixture_successor(&a, &RuntimeGeneration::new("gen-b"));
     a.service.finish_committed_handoff(a.agent_id).unwrap();
     let original = a.store.activation_record(ab.activation_id).unwrap().unwrap();
@@ -1326,15 +1336,13 @@ async fn live_rollback_request_preserves_completed_predecessor_recovery() {
     assert_eq!(recovery["to_slot"], serde_json::to_value(&rollback_slot).unwrap());
     assert_eq!(recovery["retained_program_state_ref"], serde_json::to_value(&original.from_state_ref).unwrap());
     assert_eq!(recovery["retained_program_closure_ref"], serde_json::to_value(&prepared.recovery_closure_ref).unwrap());
-    let retained_route_ref: ObjectRef = serde_json::from_value(saved["from_artifact"].clone()).unwrap();
-    let retained_route: RouteAuthority = serde_json::from_slice(
-        &b.store.cas.read_object(&retained_route_ref.digest).unwrap(),
-    ).unwrap();
     let manifest = slots::read_slot_manifest(&rollback_slot).unwrap();
     let executable = rollback_slot.join("artifact/shenko");
     assert_eq!(manifest.artifact_path, Some(executable.to_string_lossy().into_owned()));
     assert_eq!(manifest.artifact_digest, Some(retained_route.artifact_digest.clone()));
-    assert_eq!(Digest::blake3(&fs::read(&executable).unwrap()), retained_route.artifact_digest);
+    let rollback_program_bytes = fs::read(&executable).unwrap();
+    assert_eq!(rollback_program_bytes, retained_program_bytes);
+    assert_eq!(Digest::blake3(&rollback_program_bytes), retained_route.artifact_digest);
     assert_eq!(a.store.activation_selector(a.agent_id).unwrap(), Some(mirrored));
     assert_eq!(a.store.activation_record(ab.activation_id).unwrap(), Some(original));
     assert_eq!(serde_json::to_value(a.store.load_subject(a.agent_id).unwrap()).unwrap(), original_boundary);
