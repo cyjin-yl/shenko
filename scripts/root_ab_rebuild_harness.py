@@ -602,12 +602,20 @@ def scripted_handler(reply: str, latency: float):
                     or self.path != "/v1/chat/completions":
                 self.send_error(404)
                 return
-            length = int(self.headers.get("Content-Length") or 0)
-            if length:
-                self.rfile.read(min(length, 1 << 20))
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                if not 0 < length <= 1 << 20:
+                    raise ValueError("request body must be between 1 byte and 1 MiB")
+                request = json.loads(self.rfile.read(length))
+                if not isinstance(request, dict) or (
+                        "stream" in request and not isinstance(request["stream"], bool)):
+                    raise ValueError("request must be an object with a boolean stream flag")
+            except ValueError as error:
+                self.send_error(400, str(error))
+                return
             if latency > 0:
                 time.sleep(latency)
-            self._json({
+            payload = {
                 "id": "root-ab-scripted",
                 "object": "chat.completion",
                 "created": 0,
@@ -619,7 +627,31 @@ def scripted_handler(reply: str, latency: float):
                 }],
                 "usage": {"prompt_tokens": 1, "completion_tokens": 1,
                           "total_tokens": 2},
-            })
+            }
+            if request.get("stream") is True:
+                # The real provider needs a terminal finish_reason; [DONE]
+                # alone is only framing and cannot turn Unknown into success.
+                common = {key: payload[key] for key in ("id", "created", "model")}
+                common["object"] = "chat.completion.chunk"
+                chunks = [
+                    {**common, "choices": [{"index": 0,
+                        "delta": {"role": "assistant", "content": reply},
+                        "finish_reason": None}]},
+                    {**common, "choices": [{"index": 0, "delta": {},
+                        "finish_reason": "stop"}], "usage": payload["usage"]},
+                ]
+                raw = b"".join(
+                    b"data: " + json.dumps(chunk, ensure_ascii=False).encode() + b"\n\n"
+                    for chunk in chunks) + b"data: [DONE]\n\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                self.wfile.flush()
+                return
+            self._json(payload)
 
     return Handler
 
