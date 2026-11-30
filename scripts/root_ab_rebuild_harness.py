@@ -2702,8 +2702,10 @@ class Harness:
                     for case in cases if case["case_id"] == "AB-10"), None),
                 "generation_a": self.generation_a,
                 "generation_b": self.generation_b,
-                "build_ids_distinct":
-                    facts_a.get("build_id") != facts_b.get("build_id"),
+                "build_ids_distinct": bool(
+                    isinstance(facts_a.get("build_id"), str) and facts_a["build_id"]
+                    and isinstance(facts_b.get("build_id"), str) and facts_b["build_id"]
+                    and facts_a["build_id"] != facts_b["build_id"]),
                 "matched_source": bool(
                     (facts_a.get("_source_state") or {}).get("fingerprint")
                     and (facts_a.get("_source_state") or {}).get("fingerprint")

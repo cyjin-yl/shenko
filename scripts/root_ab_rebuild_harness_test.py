@@ -2,6 +2,7 @@
 """Focused admission/diagnostic checks; these do not execute native A/B."""
 import copy
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -39,6 +40,25 @@ class RootABRollbackChecks(unittest.TestCase):
         self.assertTrue(any("1/2 pre-build snapshots" in line
                             and "0/2 completed build source revisions" in line
                             for line in boundaries), boundaries)
+        with tempfile.TemporaryDirectory() as temporary:
+            runner.root = runner.source = Path(temporary)
+            runner.binary = Path(__file__)
+            runner.candidate_commit = runner.evidence_id = "partial-build-fixture"
+            runner.generation_a, runner.generation_b = "a", "b"
+            runner.profile, runner.cargo_args, runner.env = "dev", [], {}
+            runner.total_deadline = runner.build_timeout = 1
+            runner.scripted_latency, runner.started_ms = 0, 1
+            runner.receipt_written = False
+            runner.failures, runner.cases = ["B was never built"], {}
+            runner.journal = SimpleNamespace(emit=lambda *args, **kwargs: None)
+            runner._cache["a"] = {"build_id": "observed-build-a"}
+            runner._write_receipt(None)
+            receipt = json.loads((runner.root / "receipt.json").read_text())
+            self.assertEqual(receipt["status"], "failed")
+            self.assertEqual(receipt["build"]["generation_a"]["build_id"],
+                             "observed-build-a")
+            self.assertIsNone(receipt["build"]["generation_b"]["build_id"])
+            self.assertFalse(receipt["ab"]["build_ids_distinct"])
 
     def test_stale_rollback_that_mutates_control_stops_before_valid_submission(self):
         with tempfile.TemporaryDirectory() as temporary:
