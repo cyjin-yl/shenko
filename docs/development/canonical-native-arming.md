@@ -66,8 +66,10 @@ guard subsequently fenced the runtime. The other five captured tables still
 matched, and no operation, attempt or E1 existed. The failed source ledger
 and its original sealed plan must retain that history.
 
-Codec 5 covers only continuation of the locally applied, original direct-root
-first claim with its original operation ID. It reuses the same verified claim,
+Retained codec 5 covers only continuation of the locally applied, original
+direct-root first claim with its original operation ID. Fresh arm-only T1 now
+writes codec 7 with row schema 6 as described above; codec 5 retains its original
+exact-head semantics. It reuses the same verified claim,
 source root, authoring step, active head and current invocation as paired T1.
 The task witness contains the exact target row. `ArmOperation` still checks
 both operation ID and the target task/logical-key collision predicate;
@@ -128,7 +130,9 @@ excluded. Other trusted executors keep their existing T1. Task creation,
 claim, S0 request arming, inference quota and publication transactions are not
 made canonical here.
 
-The action is `native.arm`; its codec is `store-native-arm-transition/1`.
+The action is `native.arm`; its codec family is `store-native-arm-transition`.
+The current writer emits major 6 for paired T1 and major 7 for arm-only T1
+when the original first claim is verified; otherwise it emits major 1.
 Existing `external.arm` descriptors retain their original interpretation and
 reconciliation debt. The stable action position remains the existing task
 ID plus operation logical-key digest, so a new descriptor cannot choose an
