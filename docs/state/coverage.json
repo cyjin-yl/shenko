@@ -2283,7 +2283,7 @@
         "crates/shenko-store/src/identity.rs#read_latest",
         "crates/shenko-subject/src/loop_runner.rs#run_subject_loop",
         "bin/shenko/src/main.rs#main",
-        "crates/shenko-ui/src/api.rs#identity_name_handler",
+        "crates/shenko-ui/web/src/surfaces.tsx#ContextPanel",
         "crates/shenko-ui/src/index.html#id:app"
       ],
       "evidence_refs": [],
@@ -8641,6 +8641,9 @@
       "crates/shenko-exec-ssh/src/ssh_exec.rs#parse_ansi_to_plain": [
         "docs/specs/remote-seats.md#spec-17-5"
       ],
+      "crates/shenko-identity/src/lib.rs#IdentityService": [
+        "docs/specs/web-interface.md#spec-21-1"
+      ],
       "crates/shenko-identity/src/lib.rs#DefaultIdentityPolicy::persona_section": [
         "docs/specs/subject-runtime.md#spec-6"
       ],
@@ -11857,9 +11860,6 @@
       "crates/shenko-types/src/task.rs#TaskState": [
         "docs/specs/durable-state.md#spec-41-4"
       ],
-      "crates/shenko-ui/src/api.rs#IdentityNameRequest": [
-        "docs/specs/web-interface.md#spec-21-1"
-      ],
       "crates/shenko-ui/src/api.rs#config_namespaces_handler": [
         "docs/specs/configuration-playground.md#spec-43-1",
         "docs/specs/plugins.md#spec-44-4"
@@ -11869,9 +11869,6 @@
       ],
       "crates/shenko-ui/src/api.rs#conversations_handler": [
         "docs/specs/web-interface.md#5-2"
-      ],
-      "crates/shenko-ui/src/api.rs#naming_tests": [
-        "docs/specs/web-interface.md#spec-21-1"
       ],
       "crates/shenko-ui/src/api.rs#playground_surface_handler": [
         "docs/specs/cognition-units.md#spec-51-1",
@@ -12234,9 +12231,6 @@
       ],
       "crates/shenko-ui/web/src/live-controller.ts#LiveController::claimOwnership": [
         "docs/specs/plugins.md#spec-44-4"
-      ],
-      "crates/shenko-ui/web/src/live-controller.ts#LiveController::nameInstance": [
-        "docs/specs/web-interface.md#spec-21-1"
       ],
       "crates/shenko-ui/web/src/live-controller.ts#LiveController::onOpen": [
         "docs/specs/web-interface.md#spec-21-5"
@@ -12734,10 +12728,6 @@
         "docs/specs/web-interface.md#spec-21-7",
         "docs/specs/web-interface.md#spec-21-8"
       ],
-      "crates/shenko-ui/web/src/projection.ts#buildProjection::nameDraftRef": [
-        "docs/specs/plugins.md#spec-44-4",
-        "docs/specs/web-interface.md#spec-21-1"
-      ],
       "crates/shenko-ui/web/src/projection.ts#buildProjection::workActionRefs": [
         "docs/specs/configuration-playground.md#spec-57-6"
       ],
@@ -12950,7 +12940,7 @@
       "crates/shenko-ui/web/src/slots.ts#workDisposers": [
         "docs/specs/web-interface.md#spec-21-3"
       ],
-      "crates/shenko-ui/web/src/surfaces.tsx#IdentityPanel": [
+      "crates/shenko-ui/web/src/surfaces.tsx#ContextPanel": [
         "docs/specs/plugins.md#spec-44-4",
         "docs/specs/web-interface.md#spec-21-1"
       ],
@@ -33508,12 +33498,10 @@
       },
       "1faa03831c1a51221984a8ea3e337e3e99a1bcd2c8b2f6d9fb8d92e8c34ce2f5": {
         "symbol_refs": [
-          "crates/shenko-ui/src/api.rs#naming_tests"
+          "crates/shenko-identity/src/lib.rs#IdentityService"
         ],
         "binding_scope": "enclosing_declaration",
-        "citation_locations": {
-          "crates/shenko-ui/src/api.rs": 1
-        }
+        "citation_locations": {}
       },
       "1fb5fda27c952b7fba76c0216ea998c8d0ebbc2f93f8bfce051077decd534784": {
         "symbol_refs": [
@@ -37982,12 +37970,10 @@
       },
       "7dbae547be22bebc85e501a9b1f2e890c6d74e3709c4a381cf8e4e1d15f5e08e": {
         "symbol_refs": [
-          "crates/shenko-ui/src/api.rs#IdentityNameRequest"
+          "crates/shenko-identity/src/lib.rs#IdentityService"
         ],
         "binding_scope": "documented_declaration",
-        "citation_locations": {
-          "crates/shenko-ui/src/api.rs": 1
-        }
+        "citation_locations": {}
       },
       "7dca39169d31d3681b53d46f731e04b3725840c2a95ad15ce6925fd61f2873b5": {
         "symbol_refs": [
@@ -39049,12 +39035,10 @@
       },
       "8e6f3da04a8e1ad52a463d417da9aca2b95501488fd5e1d0f84e381d871dd1b0": {
         "symbol_refs": [
-          "crates/shenko-ui/web/src/surfaces.tsx#IdentityPanel"
+          "crates/shenko-ui/web/src/surfaces.tsx#ContextPanel"
         ],
         "binding_scope": "documented_declaration",
-        "citation_locations": {
-          "crates/shenko-ui/web/src/surfaces.tsx": 1
-        }
+        "citation_locations": {}
       },
       "8ef3baefd6bd2fc18db671ee37e4798cb5188f0b4f274f1d738858f8f40e6d6e": {
         "symbol_refs": [
@@ -40304,12 +40288,10 @@
       },
       "ab077fcffd29c49695426f082d6a90746638b0ddaf5fd79f856850dbe106f9da": {
         "symbol_refs": [
-          "crates/shenko-ui/web/src/projection.ts#buildProjection::nameDraftRef"
+          "crates/shenko-ui/web/src/surfaces.tsx#ContextPanel"
         ],
         "binding_scope": "documented_declaration",
-        "citation_locations": {
-          "crates/shenko-ui/web/src/projection.ts": 1
-        }
+        "citation_locations": {}
       },
       "ab4581a42b765704c210c6360525b8e4c4d5f8a6e39c27084bfbdd5b6e219ba6": {
         "symbol_refs": [
@@ -41279,12 +41261,10 @@
       },
       "c2cd69203d6d4291d9cf1ec9b27ea2812c543c1e3db8da3f4fc3890edb969a26": {
         "symbol_refs": [
-          "crates/shenko-ui/src/api.rs#IdentityNameRequest"
+          "crates/shenko-identity/src/lib.rs#IdentityService"
         ],
         "binding_scope": "documented_declaration",
-        "citation_locations": {
-          "crates/shenko-ui/src/api.rs": 1
-        }
+        "citation_locations": {}
       },
       "c2f4fe8988113b2486e21276781a398c45fcc613d5fa5d375cbcba077e7dddfb": {
         "symbol_refs": [
@@ -41783,12 +41763,10 @@
       },
       "c9e9cbf39d61b83e313b3c315762f12fdb926f374d34393c36a09c8709cf85bb": {
         "symbol_refs": [
-          "crates/shenko-ui/web/src/live-controller.ts#LiveController::nameInstance"
+          "crates/shenko-ui/web/src/surfaces.tsx#ContextPanel"
         ],
         "binding_scope": "documented_declaration",
-        "citation_locations": {
-          "crates/shenko-ui/web/src/live-controller.ts": 1
-        }
+        "citation_locations": {}
       },
       "c9ec57218d9f0da03116422ff438c45aa8d4ffdcdcd81ec6df86af4ae031b851": {
         "symbol_refs": [

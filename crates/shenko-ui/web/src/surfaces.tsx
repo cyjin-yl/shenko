@@ -411,13 +411,48 @@ export function PlaygroundSurface({
 
 const SECTION_LABELS: Record<string, string> = { status: t('config.currentStatus'), activity: t('config.recentCommits'), artifacts: t('config.artifacts'), devices: t('config.devices') };
 
+/** True while the viewport is phone-sized, where sheets rise from the bottom. */
+function useCompactViewport(): boolean {
+  const query = '(max-width: 719px)';
+  const [compact, setCompact] = React.useState(() => typeof matchMedia === 'function' && matchMedia(query).matches);
+  React.useEffect(() => {
+    if (typeof matchMedia !== 'function') return;
+    const list = matchMedia(query);
+    const update = () => setCompact(list.matches);
+    list.addEventListener('change', update);
+    return () => list.removeEventListener('change', update);
+  }, []);
+  return compact;
+}
+
+const NAMING_KEYS = {
+  self_chosen: 'identity.naming.self_chosen',
+  user_given: 'identity.naming.user_given',
+  unnamed: 'identity.naming.unnamed',
+} as const;
+
 /**
- * The subject's details, as an on-demand drawer (the upstream shadcn drawer
- * family owns focus containment, Escape and the mask).
+ * The subject's card, opened from its name in the top bar (the upstream shadcn
+ * drawer family owns focus containment, Escape and the mask).
+ *
+ * It reads like a contact card: who the subject is, where its name came from,
+ * and one way to talk to it. The name is shown, not edited here: the subject
+ * owns it, so the reader asks for a new one in the conversation and the
+ * subject adopts it there. The sheet rises from the side the reader reached
+ * for (the name sits top-left), or from the bottom on a phone, so it never
+ * covers the toolbar and inspector it did not come from.
  */
-export function ContextPanel({ node, projection, emit }: { node: UiNode; projection: UiProjection; emit: Emit }) {
+export function ContextPanel({ node, projection, emit, onMessage }: {
+  node: UiNode; projection: UiProjection; emit: Emit; onMessage: () => void;
+}) {
   const open = Boolean(node.props.open);
-  const name = projection.identity?.display_name;
+  const compact = useCompactViewport();
+  const identity = projection.identity;
+  const name = identity?.display_name;
+  const naming = identity?.naming && Object.hasOwn(NAMING_KEYS, identity.naming)
+    ? t(NAMING_KEYS[identity.naming as keyof typeof NAMING_KEYS])
+    : undefined;
+  const revision = identity?.revision ? t('identity.revision', { revision: identity.revision }) : t('identity.unknownRevision');
   return (
     <DrawerRoot
       className="sheet-root"
@@ -428,77 +463,69 @@ export function ContextPanel({ node, projection, emit }: { node: UiNode; project
       }}
     >
       <DrawerMask className="sheet-mask" />
-      <DrawerContent side="right" className="sheet">
-        <DrawerHeader className="sheet-head">
-          <div className="sheet-title">
-            <DrawerTitle className="sheet-name">{name || t('subject.unnamed')}</DrawerTitle>
-            <DrawerDescription className="sheet-sub">
-              {projection.identity?.revision ? t('identity.revision', { revision: projection.identity.revision }) : t('identity.unknownRevision')}
-            </DrawerDescription>
-          </div>
-          <Button variant="ghost" size="icon" label={t('identity.close')} onClick={() => emit('context', 'panel.toggle')}>
+      <DrawerContent side={compact ? 'bottom' : 'left'} className={`sheet subject-card${compact ? ' is-bottom' : ''}`}>
+        <DrawerHeader className="card-head">
+          <Button variant="ghost" size="icon" className="card-close" label={t('identity.close')} onClick={() => emit('context', 'panel.toggle')}>
             <Icon name="close" />
           </Button>
+          <span className="avatar card-avatar" aria-hidden="true">
+            <span className="monogram role-subject">{name ? Array.from(name.trim())[0] : '·'}</span>
+          </span>
+          <DrawerTitle className="card-name">{name || t('subject.unnamed')}</DrawerTitle>
+          <DrawerDescription className="card-sub">{naming ? `${naming} · ${revision}` : revision}</DrawerDescription>
+          <button type="button" className="card-action" onClick={onMessage}>
+            <Icon name="chat" size={20} />
+            <span>{t('subject.message')}</span>
+          </button>
+          <p className="card-hint">{t('identity.renameHint')}</p>
         </DrawerHeader>
         <ScrollBox className="sheet-scroll" viewportClassName="sheet-body">
           <OpenedWorkPanel node={node} emit={emit} />
-          {(node.props.sections as UiNode[]).map((section) => (
-            <PanelSection key={section.node_id} section={section} node={node} emit={emit} />
-          ))}
-          <IdentityPanel node={node} emit={emit} />
+          <div className="card-group">
+            {(node.props.sections as UiNode[]).map((section) => (
+              <PanelSection key={section.node_id} section={section} node={node} emit={emit} />
+            ))}
+          </div>
+          <OwnershipSection node={node} emit={emit} />
         </ScrollBox>
       </DrawerContent>
     </DrawerRoot>
   );
 }
 
-/// The instance's own name and who owns it.
-///
-/// The name is the instance's, not the brand's, and the reader may give it one
-/// — or let the subject name itself. Ownership is reported as the fact it is:
-/// claimed, not claimed, or a claim still pending.
-function IdentityPanel({ node, emit }: { node: UiNode; emit: Emit }) {
+/// Who owns this installation, reported as the fact it is: claimed, pending,
+/// unclaimed, or no ownership mechanism installed. Only an unclaimed
+/// installation asks for anything, and what it asks for is a credential, which
+/// is why this stays a field rather than a message: a credential must not
+/// enter the conversation the subject reads and remembers.
+function OwnershipSection({ node, emit }: { node: UiNode; emit: Emit }) {
   const owner = node.props.owner_state as OwnerState | undefined;
-  const nameDraft = (node.props.name_draft ?? '') as string;
   const claimDraft = (node.props.claim_draft ?? '') as string;
-  const nameRef = node.props.identity_name_ref as string | undefined;
   const claimRef = node.props.owner_claim_ref as string | undefined;
+  if (owner?.available === false) {
+    return <section className="card-section"><Note text={t('owner.unavailable')} /></section>;
+  }
+  const state = owner?.claimed === true ? t('owner.claimed') : owner?.claim_pending === true ? t('owner.pending') : t('owner.unclaimed');
   return (
-    <section className="sheet-section">
-      <h3>{t('identity.instance')}</h3>
-      <div className="field">
-        <label className="field-label" id="identity-name-label">{t('identity.name')}</label>
-        <div className="field-row">
-          <ProtoInput
-            className="input"
-            labelledBy="identity-name-label"
-            value={nameDraft}
-            placeholder={t('identity.namePlaceholder')}
-            onValueChange={(detail: { value: string }) => emit(node.node_id, node.props.identity_name_draft_ref ?? '', { value: detail.value })}
-          />
-          <Button variant="outline" size="sm" onClick={() => nameRef && emit(node.node_id, nameRef)}>{t('identity.setName')}</Button>
-        </div>
+    <section className="card-section" aria-labelledby="owner-section-label">
+      <div className="card-row">
+        <span className="card-row-label" id="owner-section-label">{t('owner.section')}</span>
+        <span className="card-row-value">{state}</span>
       </div>
-      {owner?.available === false ? (
-        <Note text={t('owner.unavailable')} />
-      ) : (
-        <div className="field">
-          <span className="field-label" id="owner-claim-label">
-            {t('owner.status', { state: owner?.claimed === true ? t('owner.claimed') : owner?.claim_pending === true ? t('owner.pending') : t('owner.unclaimed') })}
-          </span>
-          {!owner?.claimed && (
-            <div className="field-row">
-              <ProtoInput
-                className="input"
-                labelledBy="owner-claim-label"
-                value={claimDraft}
-                placeholder={t('owner.credential')}
-                onValueChange={(detail: { value: string }) => emit(node.node_id, node.props.owner_claim_draft_ref ?? '', { value: detail.value })}
-              />
-              <Button variant="outline" size="sm" onClick={() => claimRef && emit(node.node_id, claimRef)}>{t('owner.claim')}</Button>
-            </div>
-          )}
-        </div>
+      {owner?.claimed !== true && (
+        <>
+          <div className="field-row card-claim">
+            <ProtoInput
+              className="input"
+              labelledBy="owner-section-label"
+              value={claimDraft}
+              placeholder={t('owner.credential')}
+              onValueChange={(detail: { value: string }) => emit(node.node_id, node.props.owner_claim_draft_ref ?? '', { value: detail.value })}
+            />
+            <Button variant="outline" size="sm" onClick={() => claimRef && emit(node.node_id, claimRef)}>{t('owner.claim')}</Button>
+          </div>
+          <p className="card-footnote">{t('owner.claimHint')}</p>
+        </>
       )}
     </section>
   );

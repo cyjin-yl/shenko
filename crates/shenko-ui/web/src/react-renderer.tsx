@@ -464,7 +464,17 @@ function ProjectionView({ projection, dispatch, demoData }: { projection: UiProj
         </DrawerContent>
       </DrawerRoot>
 
-      <ContextPanel node={panel} projection={projection} emit={emit} />
+      <ContextPanel node={panel} projection={projection} emit={emit} onMessage={() => {
+        // The card's one action: talk to the subject. Close the card, open the
+        // direct conversation and put the cursor in the composer.
+        emit('context', 'panel.toggle');
+        // A phone shows one surface at a time; desktop keeps an open lens beside the chat.
+        if (matchMedia('(max-width: 719px)').matches) openLens(undefined);
+        setThreadId('direct');
+        setTab('im');
+        setImReveal({ requestId: ++revealSequence.current, threadId: 'direct' });
+        requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('#composer-editor textarea')?.focus());
+      }} />
       <span className="sr-only" aria-live="polite">{demo ? '' : connectionAnnouncement(projection.connection)}</span>
     </div>
   );

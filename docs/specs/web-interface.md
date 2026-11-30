@@ -380,7 +380,7 @@ producer、独立重建和新候选完整回执，原失败记录保持不变。
 `eae18430bd967c94def36809b6d3305fa156a96548b08215a18dfe8a43923c07`。
 界面实际采用的 **16 个上游 shadcn family 均经运行时 adapter**：
 button、textarea、scroll-area、message-scroller、collapsible、drawer（主体详情）、
-toggle-group（视图与会话切换）、toggle（代码软换行）、input（命名、认领、配置）、
+toggle-group（视图与会话切换）、toggle（代码软换行）、input（认领、配置）、
 separator（日期分隔）、resizable（Inspector）、tree（Tasks 与 Playground）、
 card、tabs、context-menu、dropdown（DropdownMenu；后四项用于 Playground）。
 Shenko 自有的 **2 个 Prototype**（transport-badge、message-bubble）仍由
@@ -562,6 +562,8 @@ shadcn/base「拍平」成本地文件再编译，都不允许。那样焦点、
 使用 shadcn 当期组件与 token 体系，参考 2026 年 10 月新增的 AI 工作流表达，但不把某个流行外观当作唯一“2026 标准”。第三方 Trace/Reasoning 组件只展示真实可公开的摘要或事件，不自动输出完整内部思维。[shadcn changelog](https://ui.shadcn.com/docs/changelog)
 
 <!-- /migrated-contract: SPEC:21.1 -->
+
+2026-11-29 owner 决定（[Decision 0012](../decisions/0012-subject-card-rename-in-conversation-2026-11-29.md)）：上表“可由用户取名”经对话实现。所有者在对话里提出新名字，主体通过身份控件接受并改名；主体卡片只读展示名字、来历与身份版本，不提供改名表单。认领凭据不进入对话，仍用输入框。
 
 <a id="spec-21-2"></a>
 <!-- migrated-contract: SPEC:21.2 -->

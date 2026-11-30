@@ -190,13 +190,6 @@ class LiveController implements ProjectionController {
       case 'config.apply':
         void this.applyConfigEntry(action.payload?.namespace, action.payload?.logical_key);
         break;
-      case 'identity.name.draft':
-        this.state.name_draft = typeof intent.payload?.value === 'string' ? intent.payload.value : '';
-        this.emit();
-        break;
-      case 'identity.name':
-        void this.nameInstance();
-        break;
       case 'owner.claim.draft':
         this.state.claim_draft = typeof intent.payload?.value === 'string' ? intent.payload.value : '';
         this.emit();
@@ -992,36 +985,6 @@ class LiveController implements ProjectionController {
     } catch (error) {
       if (this.disposed || (error instanceof DOMException && error.name === 'AbortError')) return;
       this.state.display.notice = m('error.workAction', { detail: error instanceof Error ? error.message : String(error) });
-      this.emit();
-    }
-  }
-
-  /// Name the instance (可由用户取名，或让 Agent 自主取名).
-  ///
-  /// The name goes through the same identity policy the subject's own naming
-  /// uses; the server answers with the new revision or says why not.
-  private async nameInstance(): Promise<void> {
-    const name = this.state.name_draft?.trim() ?? '';
-    if (name === '') {
-      this.state.display.notice = m('identity.empty');
-      this.emit();
-      return;
-    }
-    try {
-      const data = await this.api.post('/api/identity/name', { name });
-      if (!isObject(data) || data.accepted !== true) {
-        const code = isObject(data) && typeof data.code === 'string' ? data.code : t('identity.rejected');
-        this.state.display.notice = m('identity.outcome', { outcome: code });
-        this.emit();
-        return;
-      }
-      this.state.display.notice = data.changed === true ? m('identity.saved') : m('identity.unchanged');
-      this.state.name_draft = '';
-      await this.readModels.loadSelf();
-      this.emit();
-    } catch (error) {
-      if (this.disposed || (error instanceof DOMException && error.name === 'AbortError')) return;
-      this.state.display.notice = m('identity.error', { detail: error instanceof Error ? error.message : String(error) });
       this.emit();
     }
   }
