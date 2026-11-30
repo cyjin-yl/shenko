@@ -115,6 +115,76 @@ class RootABRollbackChecks(unittest.TestCase):
             runner._stop_rollback_processes.assert_called_once()
             self.assertFalse(runner.cases["AB-10"].finished)
 
+            # Reuse this failure-path fixture: exit of the original Popen
+            # does not prove that its separately parented handoff child exited.
+            artifact = str(runner.data / "versions/a/artifact/shenko")
+            digest = "a" * 64
+            original = {"pid": 71, "boot_id": "original-boot", "start_ticks": 93,
+                        "argv": [artifact, "--data-dir", str(runner.data), "start"],
+                        "exe": artifact, "exe_sha256": digest}
+            seen = {"processes": [{"pid": 71, "argv": original["argv"]}], "errors": []}
+            absent = {"processes": [], "errors": []}
+            for variant in ("wrong_digest", "read_error", "poll_error", "changed_incarnation"):
+                with self.subTest(cleanup_refusal=variant):
+                    identity = copy.deepcopy(original)
+                    if variant == "wrong_digest":
+                        identity["exe_sha256"] = "b" * 64
+                    poller = SimpleNamespace(register=lambda *args: None,
+                        poll=mock.Mock(return_value=(
+                            [(44, harness.select.POLLNVAL)] if variant == "poll_error" else [])))
+                    observations = mock.Mock(return_value=identity)
+                    if variant == "read_error":
+                        observations.side_effect = PermissionError("original /proc fact unreadable")
+                    if variant == "changed_incarnation":
+                        changed_identity = copy.deepcopy(original)
+                        changed_identity["start_ticks"] += 1
+                        observations.side_effect = [original, changed_identity]
+                    with (mock.patch.object(harness, "cleanup_process_candidates",
+                                            side_effect=[seen, absent]),
+                          mock.patch.object(harness, "cleanup_process_identity", observations),
+                          mock.patch.object(harness.os, "pidfd_open", return_value=44),
+                          mock.patch.object(harness.os, "close"),
+                          mock.patch.object(harness.select, "poll", return_value=poller),
+                          mock.patch.object(harness.signal, "pidfd_send_signal") as sent):
+                        cleanup = runner._stop_owned_processes({artifact: digest})
+                    self.assertFalse(cleanup["clean"])
+                    self.assertFalse(cleanup["stopped"][0]["retired"])
+                    sent.assert_not_called()
+            poller = SimpleNamespace(register=lambda *args: None,
+                poll=mock.Mock(side_effect=[[], [], [(44, harness.select.POLLIN)]]))
+            with (mock.patch.object(harness, "cleanup_process_candidates",
+                                    side_effect=[seen, absent]),
+                  mock.patch.object(harness, "cleanup_process_identity", return_value=original),
+                  mock.patch.object(harness.os, "pidfd_open", return_value=44),
+                  mock.patch.object(harness.os, "close"),
+                  mock.patch.object(harness.select, "poll", return_value=poller),
+                  mock.patch.object(harness.signal, "pidfd_send_signal") as sent):
+                cleanup = runner._stop_owned_processes({artifact: digest})
+            self.assertTrue(cleanup["clean"])
+            self.assertEqual(cleanup["stopped"][0]["identity"], original)
+            sent.assert_called_once_with(44, harness.signal.SIGINT)
+
+            final_root = root / "failed-run"
+            runner.root, runner.data = final_root, final_root / "data"
+            artifact = str(runner.data / "versions/a/artifact/shenko")
+            runner._cache = {"a": {"slot_artifact_path": artifact,
+                                   "slot_artifact_sha256": digest}}
+            runner.processes = [{"process": SimpleNamespace(poll=lambda: 0)}]
+            runner.transport = SimpleNamespace(stop=mock.Mock())
+            runner.run = mock.Mock(side_effect=harness.HarnessStop("original AB-04 pause failure"))
+            runner._stop_owned_processes = mock.Mock(return_value=cleanup)
+            runner._write_receipt = mock.Mock()
+            runner.stop.reset_mock()
+            with mock.patch.object(harness, "Harness", return_value=runner):
+                code = harness.run(Path(__file__), root, final_root, None)
+            self.assertEqual(code, 1)
+            runner.stop.assert_not_called()
+            runner._stop_owned_processes.assert_called_once_with({artifact: digest})
+            self.assertTrue((final_root / "process-cleanup.final.json").is_file())
+            self.assertIn("stopped: original AB-04 pause failure", runner.failures)
+            self.assertFalse(runner.cases["AB-10"].finished)
+            runner.transport.stop.assert_called_once()
+
     def test_passed_receipt_requires_the_bound_rollback_observation(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

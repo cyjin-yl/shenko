@@ -470,6 +470,56 @@ def process_identity(pid: int):
     }
 
 
+def cleanup_process_candidates(data_dir: Path) -> dict:
+    """Read argv first; only this installation can become a signal candidate."""
+    matches, errors = [], []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            argv = [os.fsdecode(part) for part in
+                    (entry / "cmdline").read_bytes().split(b"\0") if part]
+        except FileNotFoundError:
+            # There was no bound process yet. A vanished proc directory is
+            # scan churn, while an extant unreadable candidate is not exit.
+            if entry.exists():
+                errors.append({"pid": int(entry.name), "error": "cmdline absent"})
+            continue
+        except OSError as error:
+            errors.append({"pid": int(entry.name), "error": repr(error)})
+            continue
+        if str(data_dir) in argv and {"start", "complete-update"}.intersection(argv):
+            matches.append({"pid": int(entry.name), "argv": argv})
+    return {"processes": matches, "errors": errors}
+
+
+def cleanup_process_identity(pid: int) -> dict:
+    """Bind the kernel incarnation and bytes of the running executable."""
+    base = Path("/proc") / str(pid)
+
+    def incarnation():
+        boot = str(uuid.UUID(Path("/proc/sys/kernel/random/boot_id").read_text().strip()))
+        line = (base / "stat").read_text()
+        ending = line.rfind(")")
+        if not line.startswith(str(pid) + " (") or ending < 0:
+            raise ValueError("malformed process stat")
+        fields = line[ending + 2:].split()
+        if len(fields) < 20 or not fields[19].isdigit() or int(fields[19]) <= 0:
+            raise ValueError("process start ticks unavailable")
+        return {"pid": pid, "boot_id": boot, "start_ticks": int(fields[19])}
+
+    before = incarnation()
+    argv = [os.fsdecode(part) for part in (base / "cmdline").read_bytes().split(b"\0") if part]
+    executable = os.readlink(base / "exe")
+    # Hash /proc/PID/exe itself, not a path that could have been replaced.
+    digest = file_sha256(base / "exe")
+    if (incarnation() != before or os.readlink(base / "exe") != executable
+            or (base / "cmdline").read_bytes().split(b"\0")
+            != [os.fsencode(arg) for arg in argv] + [b""]):
+        raise ValueError("process identity changed while observed")
+    return {**before, "argv": argv, "exe": executable, "exe_sha256": digest}
+
+
 def scan_processes(data_dir: Path, artifact: Path | None = None):
     """Processes whose argv names this installation's data directory."""
     wanted = str(data_dir)
@@ -2079,61 +2129,115 @@ class Harness:
                    and file_sha256(b_artifact) == snapshot["b_sha"])
         case.note(retained_refusal=row, state_after_refusals=after)
 
-    def _stop_rollback_processes(self, case: Case, artifacts: set[str]) -> None:
-        """Retire only this fresh installation's observed A/B processes.
+    def _stop_owned_processes(self, artifacts: dict[str, str]) -> dict:
+        """Retire observed A/B handoff children as well as direct Popen children.
 
-        A handoff child is not a Popen child of the harness. Bind its pidfd
-        before checking argv/executable so PID reuse cannot redirect a signal.
+        pidfds bind signals to a kernel process. A missing /proc observation
+        only counts as exit when that same pidfd reports exit.
         """
+        if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+            raise HarnessStop("owned process cleanup requires pidfd support")
+        for artifact, digest in artifacts.items():
+            if (not os.path.isabs(artifact) or os.path.realpath(artifact) != artifact
+                    or not inside(artifact, self.data / "versions")
+                    or not isinstance(digest, str) or not HEX64.fullmatch(digest)):
+                raise HarnessStop("cleanup artifact lacks this run's path/digest binding")
+        observed = cleanup_process_candidates(self.data)
         stopped = []
-        observed = scan_processes(self.data)
-        for identity in observed["runtimes"] + observed["helpers"]:
-            pid = identity["pid"]
-            if identity["exe"] not in artifacts:
-                stopped.append({"pid": pid, "retired": False,
-                                "reason": "executable outside this run's A/B artifacts"})
-                continue
+        for candidate in observed["processes"]:
+            pid = candidate["pid"]
+            row = {"pid": pid, "retired": False, "signals": []}
+            stopped.append(row)
             try:
                 descriptor = os.pidfd_open(pid)
             except ProcessLookupError:
-                stopped.append({"pid": pid, "retired": True, "already_exited": True})
+                row.update(retired=True, already_exited=True)
                 continue
+            except OSError as error:
+                row["error"] = repr(error)
+                continue
+            exited = None
             try:
-                current = process_identity(pid)
-                if current is None:
-                    stopped.append({"pid": pid, "retired": True, "already_exited": True})
-                    continue
-                if (str(self.data) not in current["argv"]
-                        or current["exe"] not in artifacts
-                        or not {"start", "complete-update"}.intersection(current["argv"])):
-                    stopped.append({"pid": pid, "retired": False,
-                                    "reason": "process no longer matches owned installation"})
-                    continue
                 poller = select.poll()
                 poller.register(descriptor, select.POLLIN)
-                sent = signal.SIGINT
-                try:
+
+                def exited(timeout_ms=0):
+                    events = poller.poll(timeout_ms)
+                    if not events:
+                        return False
+                    if (len(events) != 1 or events[0][0] != descriptor
+                            or events[0][1] & (select.POLLERR | select.POLLNVAL)
+                            or not events[0][1] & select.POLLIN):
+                        raise OSError("pidfd poll did not report process exit")
+                    return True
+
+                if exited():
+                    row.update(retired=True, already_exited=True)
+                    continue
+                current = cleanup_process_identity(pid)
+                row["identity"] = current
+                argv = current["argv"]
+                if (len(argv) < 4 or argv[1:3] != ["--data-dir", str(self.data)]
+                        or argv.count("--data-dir") != 1
+                        or any(arg.startswith("--data-dir=") for arg in argv)
+                        or argv[3] not in ("start", "complete-update")
+                        or os.path.realpath(argv[0]) != current["exe"]
+                        or artifacts.get(current["exe"]) != current["exe_sha256"]):
+                    row["error"] = "process does not match this run's A/B artifact and exact argv"
+                    continue
+                for sent in (signal.SIGINT, signal.SIGKILL):
+                    if exited():
+                        row["retired"] = True
+                        break
+                    # Recheck before escalation as well: the same PID can exec
+                    # a different program without changing its start token.
+                    if cleanup_process_identity(pid) != current:
+                        row["error"] = "process identity changed before signal"
+                        break
+                    self.journal.emit("owned_process_signal",
+                                      identity=current, signal=int(sent))
                     signal.pidfd_send_signal(descriptor, sent)
-                    retired = bool(poller.poll(30_000))
-                    if not retired:
-                        sent = signal.SIGKILL
-                        signal.pidfd_send_signal(descriptor, sent)
-                        retired = bool(poller.poll(30_000))
-                except ProcessLookupError:
-                    retired = True
-                stopped.append({"pid": pid, "exe": current["exe"],
-                                "signal": int(sent), "retired": retired})
+                    row["signals"].append(int(sent))
+                    if exited(30_000):
+                        row["retired"] = True
+                        break
+            except (OSError, ValueError) as error:
+                row["error"] = repr(error)
+                try:
+                    row["retired"] = exited() if exited is not None else False
+                except OSError as poll_error:
+                    row["poll_error"] = repr(poll_error)
             finally:
                 os.close(descriptor)
-        remaining = scan_processes(self.data)
-        case.check("rollback_owned_processes_retired",
-                   not remaining["runtimes"] and not remaining["helpers"]
-                   and all(row["retired"] for row in stopped),
-                   stopped=stopped, remaining=describe_runtime(
-                       remaining["runtimes"] + remaining["helpers"]))
-        case.note(process_cleanup=stopped)
-        self.journal.emit("rollback_process_cleanup", stopped=stopped,
-                          remaining=remaining)
+        remaining = cleanup_process_candidates(self.data)
+        return {"artifacts": artifacts, "observed": observed, "stopped": stopped,
+                "remaining": remaining,
+                "clean": not observed["errors"] and not remaining["errors"]
+                and not remaining["processes"] and all(row["retired"] for row in stopped)}
+
+    def _stop_rollback_processes(self, case: Case, artifacts: dict[str, str]) -> None:
+        cleanup = self._stop_owned_processes(artifacts)
+        case.check("rollback_owned_processes_retired", cleanup["clean"],
+                   stopped=cleanup["stopped"], remaining=cleanup["remaining"])
+        case.note(process_cleanup=cleanup["stopped"])
+        self.journal.emit("rollback_process_cleanup", **cleanup)
+
+    def _stop_final_processes(self) -> None:
+        # These hashes came from read_preparation's original A/B artifacts,
+        # before activation. Never observe today's bytes as a replacement.
+        artifacts = {}
+        for label in ("a", "b"):
+            facts = self._cache.get(label) or {}
+            if facts:
+                path = facts.get("slot_artifact_path")
+                if not isinstance(path, str) or not path:
+                    raise HarnessStop("cleanup has no recorded %s artifact path" % label)
+                artifacts[path] = facts.get("slot_artifact_sha256")
+        cleanup = self._stop_owned_processes(artifacts)
+        seal_file(self.root, "process-cleanup.final.json", cleanup)
+        self.journal.emit("final_process_cleanup", **cleanup)
+        if not cleanup["clean"]:
+            self.failures.append("final owned A/B process cleanup incomplete")
 
     def _rollback(self, facts_a: dict, facts_b: dict) -> None:
         """Public live B->A handoff, retaining a fact committed after B started."""
@@ -2151,8 +2255,8 @@ class Harness:
         prior_control = read_control_runtime_id(self.data)
         row = self.spawn_runtime("rollback_source_b",
                                  artifact=Path(facts_b["slot_artifact_path"]))
-        artifacts = {os.path.realpath(facts["slot_artifact_path"])
-                     for facts in (facts_a, facts_b)}
+        artifacts = {facts["slot_artifact_path"]:
+                     facts.get("slot_artifact_sha256") for facts in (facts_a, facts_b)}
         try:
             selected = self._started_selection(
                 Path(facts_b["slot_dir"]) / SLOT_DB, "rollback_b_reopened",
@@ -2758,11 +2862,27 @@ def run(binary: Path, source: Path, root: Path, options) -> int:
         harness.journal.emit("error", error=repr(error),
                              traceback=traceback.format_exc())
     finally:
-        if harness.transport is not None:
-            harness.transport.stop()
+        # A successful handoff retires the Popen bootstrap and leaves a
+        # separately parented A/B runtime. Stop direct children first, then
+        # verify and retire this installation's handoff children.
         for row in harness.processes:
-            if row["process"].poll() is None:
-                harness.stop(row, signal.SIGKILL, timeout=30)
+            try:
+                if row["process"].poll() is None:
+                    harness.stop(row, signal.SIGKILL, timeout=30)
+            except BaseException as error:  # noqa: BLE001
+                harness.failures.append("direct process cleanup: %r" % error)
+                harness.journal.emit("process_cleanup_failure", error=repr(error))
+        try:
+            harness._stop_final_processes()
+        except BaseException as error:  # noqa: BLE001
+            harness.failures.append("handoff process cleanup: %r" % error)
+            harness.journal.emit("process_cleanup_failure", error=repr(error))
+        if harness.transport is not None:
+            try:
+                harness.transport.stop()
+            except BaseException as error:  # noqa: BLE001
+                harness.failures.append("transport cleanup: %r" % error)
+                harness.journal.emit("transport_cleanup_failure", error=repr(error))
         try:
             harness._write_receipt(harness._cache.get("b"))
         except BaseException as error:  # noqa: BLE001
