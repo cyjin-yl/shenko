@@ -3,7 +3,17 @@ import { text as t } from './messages';
 import type { PlaygroundView, TaskSummary } from './projection';
 import { Icon } from './icons';
 import { isPage } from './slots';
-import { isAttentionTask, isDelegation, shortId, taskStateLabel } from './threads';
+import {
+  isAttentionTask,
+  isDelegation,
+  isSubjectRootTask,
+  shortId,
+  taskDisplayState,
+  taskDisplayStateLabel,
+  taskDisplayTitle,
+  taskRoleLabel,
+  type TrajectoryResponse,
+} from './threads';
 import {
   Button, ScopeTabs, TreeRoot, TreeItem, TreeGroup, type InspectorTreeHandle, formatCompactAge, formatStamp,
 } from './ui-kit';
@@ -11,6 +21,37 @@ import {
   artifactEntries, taskEntries, presentHierarchy,
   type HierarchyEntry, type PresentedHierarchy,
 } from './inspector-tree-model';
+
+export interface TaskDetailContext {
+  task: TaskSummary;
+  supersededRoot: boolean;
+  trajectory?: TrajectoryResponse | null;
+  loading: boolean;
+  error?: string;
+}
+
+export interface TaskDetailRendererPlugin {
+  id: string;
+  priority: number;
+  matches(task: TaskSummary): boolean;
+  render(ctx: TaskDetailContext): React.ReactNode;
+}
+
+const taskDetailPlugins = new Map<string, TaskDetailRendererPlugin>();
+
+/** Register a pluggable renderer for the inspected task detail card. */
+export function registerTaskDetailRenderer(plugin: TaskDetailRendererPlugin): () => void {
+  taskDetailPlugins.set(plugin.id, plugin);
+  return () => {
+    if (taskDetailPlugins.get(plugin.id) === plugin) taskDetailPlugins.delete(plugin.id);
+  };
+}
+
+export function resolveTaskDetailRenderer(task: TaskSummary): TaskDetailRendererPlugin | undefined {
+  return [...taskDetailPlugins.values()]
+    .sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id))
+    .find((plugin) => plugin.matches(task));
+}
 
 export interface PendingDecisionNotice {
   summary: string;
@@ -62,6 +103,28 @@ function taskTimestamp(task: TaskSummary): number {
   return task.created_at ? Date.parse(task.created_at) : NaN;
 }
 
+/** Identify superseded ancestor-branch `subject_root` rows (explicit flag or older duplicate roots). */
+export function findSupersededRootIds(tasks: readonly TaskSummary[]): Set<string> {
+  const superseded = new Set<string>();
+  const roots = tasks.filter(isSubjectRootTask);
+  for (const root of roots) {
+    if (root.superseded === true) superseded.add(root.task_id);
+  }
+  const activeCandidates = roots.filter((root) => !superseded.has(root.task_id));
+  if (activeCandidates.length > 1) {
+    const ordered = [...activeCandidates].sort((a, b) => {
+      const aLive = a.state === 'terminal' ? 0 : 1;
+      const bLive = b.state === 'terminal' ? 0 : 1;
+      if (aLive !== bLive) return bLive - aLive;
+      return (taskTimestamp(b) || 0) - (taskTimestamp(a) || 0);
+    });
+    for (let i = 1; i < ordered.length; i += 1) {
+      superseded.add(ordered[i].task_id);
+    }
+  }
+  return superseded;
+}
+
 function delegationThreadId(task: TaskSummary): string | undefined {
   if (!isDelegation(task)) return undefined;
   return task.team
@@ -101,11 +164,11 @@ function hasGraphDefect(tasks: readonly TaskSummary[]): boolean {
 /**
  * Partition valid long-lived histories into recent/active tasks (kept in the
  * live lineage tree) and dormant historical tasks (> 7d older than the newest
- * task, never active, never root, never ancestor of a kept task).
+ * task, never active, never active root, never ancestor of a kept task).
  * Any structurally invalid graph skips partitioning so public Tree validates
  * every original record verbatim.
  */
-function partitionTasksByHorizon(tasks: readonly TaskSummary[]): {
+function partitionTasksByHorizon(tasks: readonly TaskSummary[], supersededRoots: ReadonlySet<string>): {
   recent: TaskSummary[];
   dormant: TaskSummary[];
   newestMs: number | null;
@@ -122,11 +185,12 @@ function partitionTasksByHorizon(tasks: readonly TaskSummary[]): {
   const kept = new Set<string>();
   for (const task of tasks) {
     const ts = taskTimestamp(task);
+    const isActiveRoot = isSubjectRootTask(task) && !supersededRoots.has(task.task_id);
+    const isSupersededRoot = supersededRoots.has(task.task_id);
     if (
-      task.role === 'subject_root'
+      isActiveRoot
       || isAttentionTask(task)
-      || !Number.isFinite(ts)
-      || (newestMs - ts) <= DORMANT_HORIZON_MS
+      || (!isSupersededRoot && (!Number.isFinite(ts) || (newestMs - ts) <= DORMANT_HORIZON_MS))
     ) {
       kept.add(task.task_id);
     }
@@ -185,7 +249,7 @@ function buildTopics(tasks: readonly TaskSummary[]): TopicItem[] {
   const teams = new Map<string, TaskSummary[]>();
   const singles: TaskSummary[] = [];
   for (const task of tasks) {
-    if (task.role === 'subject_root' || task.role === 'tool') continue;
+    if (isSubjectRootTask(task) || task.role === 'tool') continue;
     if (isDelegation(task) && task.team) {
       const key = `${task.created_by_step_id ?? ''}|${task.team}`;
       const list = teams.get(key);
@@ -224,13 +288,15 @@ function buildTopics(tasks: readonly TaskSummary[]): TopicItem[] {
       threadId: `team:${key}`,
       searchText: [
         teamName,
-        ...ordered.flatMap((member) => [member.name, member.goal, member.kind, member.task_id]),
+        ...ordered.flatMap((member) => [member.title, member.name, member.goal, member.summary, member.kind, member.task_id]),
       ].filter(Boolean).join(' ').toLowerCase(),
     });
   }
   for (const task of singles) {
-    const title = task.name || task.goal || task.kind || task.task_id;
-    const subtitle = task.name && task.goal && task.goal !== task.name ? task.goal : '';
+    const title = taskDisplayTitle(task);
+    const subtitle = task.summary
+      || (task.name && task.goal && task.goal !== task.name ? task.goal : '')
+      || (task.result_preview ?? '');
     out.push({
       id: task.task_id,
       title,
@@ -241,7 +307,7 @@ function buildTopics(tasks: readonly TaskSummary[]): TopicItem[] {
       createdAt: task.created_at,
       createdMs: taskTimestamp(task),
       threadId: delegationThreadId(task),
-      searchText: [task.name, task.goal, task.team, task.kind, task.task_id].filter(Boolean).join(' ').toLowerCase(),
+      searchText: [task.title, task.name, task.goal, task.summary, task.team, task.kind, task.task_id].filter(Boolean).join(' ').toLowerCase(),
     });
   }
   out.sort((a, b) => {
@@ -344,12 +410,13 @@ function InspectorHierarchy<T extends HierarchyEntry>({
 }
 
 function TaskRowItem({
-  title, subtitle, badge, state, createdAt, selected, onInspect, onOpenThread,
+  title, subtitle, badge, displayState, displayStateLabel, createdAt, selected, onInspect, onOpenThread,
 }: {
   title: string;
   subtitle?: string;
   badge?: string;
-  state: string;
+  displayState: string;
+  displayStateLabel: string;
   createdAt?: string;
   selected: boolean;
   onInspect: () => void;
@@ -358,7 +425,7 @@ function TaskRowItem({
   return (
     <div className="topic-row" data-selected={selected ? '' : undefined}>
       <button type="button" className="topic-row-main" onClick={onInspect}>
-        <span className="task-dot" data-state={state} aria-hidden="true" />
+        <span className="task-dot" data-state={displayState} aria-hidden="true" />
         <span className="topic-row-body">
           <span className="topic-row-top">
             <span className="topic-row-title">{title}</span>
@@ -367,7 +434,7 @@ function TaskRowItem({
           {subtitle && <span className="topic-row-sub">{subtitle}</span>}
         </span>
         <span className="topic-row-meta">
-          <span className="task-state-text" data-state={state}>{taskStateLabel(state)}</span>
+          <span className="task-state-text" data-state={displayState}>{displayStateLabel}</span>
           <time title={formatStamp(createdAt)}>{formatCompactAge(createdAt)}</time>
         </span>
       </button>
@@ -386,12 +453,115 @@ function TaskRowItem({
   );
 }
 
-export function TaskHierarchy({ tasks, onOpenThread, pendingDecision }: {
+function summarizeOperationRecord(record: Record<string, unknown> | null): string | null {
+  if (!record) return null;
+  for (const key of ['text', 'summary', 'message', 'error', 'result', 'output']) {
+    const val = record[key];
+    if (typeof val === 'string' && val.trim()) return val.trim().slice(0, 280);
+  }
+  try {
+    const raw = JSON.stringify(record);
+    return raw.length > 280 ? `${raw.slice(0, 277)}…` : raw;
+  } catch {
+    return null;
+  }
+}
+
+function stateWord(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value && typeof value === 'object') {
+    const firstKey = Object.keys(value as Record<string, unknown>)[0];
+    if (firstKey) return firstKey;
+  }
+  return '';
+}
+
+function DefaultTaskDetailView({ task, trajectory, loading, error }: TaskDetailContext) {
+  const brief = trajectory?.brief ?? task.goal ?? undefined;
+  const summary = task.summary ?? task.result_preview ?? undefined;
+  const outcome = task.outcome ?? undefined;
+  const operations = trajectory?.operations ?? [];
+  return <>
+    {brief && (
+      <div className="task-detail-block">
+        <div className="task-detail-label">{t('task.detailBrief')}</div>
+        <p className="inspector-details-goal">{brief}</p>
+      </div>
+    )}
+    {summary && summary !== brief && (
+      <div className="task-detail-block">
+        <div className="task-detail-label">{t('task.detailSummary')}</div>
+        <p className="inspector-details-goal">{summary}</p>
+      </div>
+    )}
+    <dl className="facts is-compact">
+      <div className="fact"><dt>{t('tree.taskIdentity')}</dt><dd className="is-mono">{task.task_id}</dd></div>
+      <div className="fact"><dt>{t('tree.taskParent')}</dt><dd className="is-mono">{task.parent_task_id || '—'}</dd></div>
+      <div className="fact"><dt>{t('tree.taskRole')}</dt><dd>{taskRoleLabel(task.role)}</dd></div>
+      <div className="fact"><dt>{t('tree.taskKind')}</dt><dd className="is-mono">{task.kind}</dd></div>
+      {outcome && (
+        <div className="fact">
+          <dt>{t('task.detailOutcome')}</dt>
+          <dd>{outcome}{task.outcome_reason ? ` · ${task.outcome_reason}` : ''}</dd>
+        </div>
+      )}
+      <div className="fact"><dt>{t('tree.taskCreated')}</dt><dd>{formatStamp(task.created_at)}</dd></div>
+    </dl>
+    <div className="task-detail-trajectory">
+      <div className="task-detail-label">
+        {t('task.detailOperations', { count: operations.length || task.operation_count || 0 })}
+      </div>
+      {loading && <p className="muted">{t('task.detailLoading')}</p>}
+      {error && <p className="muted is-error">{t('task.detailError', { detail: error })}</p>}
+      {!loading && !error && operations.length === 0 && (
+        <p className="muted">{t('task.detailNoOperations')}</p>
+      )}
+      {operations.length > 0 && (
+        <ul className="task-op-list">
+          {operations.map((op) => {
+            const preview = summarizeOperationRecord(op.record);
+            const st = stateWord(op.outcome) || stateWord(op.state);
+            return (
+              <li key={op.operation_id} className="task-op-row">
+                <div className="task-op-head">
+                  <code className="task-op-name">{op.operation_name}</code>
+                  {st && <span className="task-op-state">{st}</span>}
+                  {op.observed_at && <time title={formatStamp(op.observed_at)}>{formatCompactAge(op.observed_at)}</time>}
+                </div>
+                {preview && <pre className="task-op-preview">{preview}</pre>}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  </>;
+}
+
+registerTaskDetailRenderer({
+  id: 'builtin.task_detail',
+  priority: 0,
+  matches: () => true,
+  render: (ctx) => <DefaultTaskDetailView {...ctx} />,
+});
+
+async function defaultFetchTrajectory(taskId: string): Promise<TrajectoryResponse> {
+  const response = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/trajectory`, { cache: 'no-store' });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return await response.json() as TrajectoryResponse;
+}
+
+export function TaskHierarchy({ tasks, onOpenThread, pendingDecision, loadTrajectory }: {
   tasks: readonly TaskSummary[];
   onOpenThread?: (threadId: string) => void;
   pendingDecision?: PendingDecisionNotice;
+  loadTrajectory?: (taskId: string) => Promise<TrajectoryResponse>;
 }) {
-  const { recent, dormant, newestMs } = React.useMemo(() => partitionTasksByHorizon(tasks), [tasks]);
+  const supersededRoots = React.useMemo(() => findSupersededRootIds(tasks), [tasks]);
+  const { recent, dormant, newestMs } = React.useMemo(
+    () => partitionTasksByHorizon(tasks, supersededRoots),
+    [tasks, supersededRoots],
+  );
   const recentEntries = React.useMemo(() => taskEntries(recent), [recent]);
   const topics = React.useMemo(() => buildTopics(tasks), [tasks]);
   const activeTasks = React.useMemo(() => tasks.filter(isAttentionTask), [tasks]);
@@ -400,11 +570,42 @@ export function TaskHierarchy({ tasks, onOpenThread, pendingDecision }: {
   const [query, setQuery] = React.useState('');
   const [archiveOpen, setArchiveOpen] = React.useState(false);
   const [inspectedId, setInspectedId] = React.useState<string | null>(null);
+  const [detailState, setDetailState] = React.useState<{
+    taskId: string | null;
+    loading: boolean;
+    trajectory: TrajectoryResponse | null;
+    error?: string;
+  }>({ taskId: null, loading: false, trajectory: null });
 
   const inspected = tasks.find((task) => task.task_id === inspectedId);
   const openDelegation = inspected && onOpenThread && isDelegation(inspected)
     ? () => onOpenThread(delegationThreadId(inspected)!)
     : undefined;
+
+  React.useEffect(() => {
+    if (!inspectedId || !inspected) {
+      setDetailState({ taskId: null, loading: false, trajectory: null });
+      return;
+    }
+    let alive = true;
+    const loader = loadTrajectory ?? defaultFetchTrajectory;
+    setDetailState({ taskId: inspectedId, loading: true, trajectory: null });
+    loader(inspectedId)
+      .then((trajectory) => {
+        if (alive) setDetailState({ taskId: inspectedId, loading: false, trajectory });
+      })
+      .catch((err) => {
+        if (alive) {
+          setDetailState({
+            taskId: inspectedId,
+            loading: false,
+            trajectory: null,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      });
+    return () => { alive = false; };
+  }, [inspectedId, inspected?.state, inspected?.operation_count, loadTrajectory]);
 
   const refNow = newestMs ?? Date.now();
   const dormantBuckets = React.useMemo(
@@ -424,7 +625,7 @@ export function TaskHierarchy({ tasks, onOpenThread, pendingDecision }: {
     if (!needle) return [];
     return tasks
       .filter((task) => {
-        const hay = [task.name, task.goal, task.team, task.kind, task.task_id]
+        const hay = [task.title, task.name, task.goal, task.summary, task.team, task.kind, task.task_id]
           .filter(Boolean).join(' ').toLowerCase();
         return hay.includes(needle);
       })
@@ -445,15 +646,19 @@ export function TaskHierarchy({ tasks, onOpenThread, pendingDecision }: {
 
   const renderTaskRow = (task: TaskSummary) => {
     const threadId = delegationThreadId(task);
-    const title = task.name || task.goal || task.kind || task.task_id;
-    const subtitle = task.name && task.goal && task.goal !== task.name ? task.goal : undefined;
+    const title = taskDisplayTitle(task);
+    const subtitle = task.summary
+      || (task.name && task.goal && task.goal !== task.name ? task.goal : undefined)
+      || (task.result_preview ?? undefined);
+    const isSuperseded = supersededRoots.has(task.task_id);
     return (
       <TaskRowItem
         key={task.task_id}
         title={title}
         subtitle={subtitle}
         badge={task.team ?? undefined}
-        state={task.state}
+        displayState={taskDisplayState(task, isSuperseded)}
+        displayStateLabel={taskDisplayStateLabel(task, isSuperseded)}
         createdAt={task.created_at}
         selected={inspectedId === task.task_id}
         onInspect={() => setInspectedId(task.task_id)}
@@ -525,14 +730,22 @@ export function TaskHierarchy({ tasks, onOpenThread, pendingDecision }: {
           entries={recentEntries}
           label={t('config.tasks')}
           domain="tasks"
-          renderLabel={(entry) => <>
-            <span className="task-dot" data-state={entry.task.state} aria-hidden="true" />
-            <span className="task-name">{entry.label}</span>
-          </>}
-          renderMetadata={(entry) => <>
-            <span className="task-state-text" data-state={entry.task.state}>{taskStateLabel(entry.task.state)}</span>
-            <time title={formatStamp(entry.task.created_at)}>{formatCompactAge(entry.task.created_at)}</time>
-          </>}
+          renderLabel={(entry) => {
+            const isSuperseded = supersededRoots.has(entry.task.task_id);
+            const displayState = taskDisplayState(entry.task, isSuperseded);
+            return <>
+              <span className="task-dot" data-state={displayState} aria-hidden="true" />
+              <span className="task-name">{entry.label}</span>
+            </>;
+          }}
+          renderMetadata={(entry) => {
+            const isSuperseded = supersededRoots.has(entry.task.task_id);
+            const displayState = taskDisplayState(entry.task, isSuperseded);
+            return <>
+              <span className="task-state-text" data-state={displayState}>{taskDisplayStateLabel(entry.task, isSuperseded)}</span>
+              <time title={formatStamp(entry.task.created_at)}>{formatCompactAge(entry.task.created_at)}</time>
+            </>;
+          }}
           onActivate={(entry) => setInspectedId(entry.task.task_id)}
         />
         {dormant.length > 0 && (
@@ -584,7 +797,8 @@ export function TaskHierarchy({ tasks, onOpenThread, pendingDecision }: {
                   title={topic.title}
                   subtitle={topic.subtitle || undefined}
                   badge={topic.teamCount ? t('tasks.teamMembers', { count: topic.teamCount }) : undefined}
-                  state={topic.state}
+                  displayState={taskDisplayState(topic.primaryTask, supersededRoots.has(topic.primaryTask.task_id))}
+                  displayStateLabel={taskDisplayStateLabel(topic.primaryTask, supersededRoots.has(topic.primaryTask.task_id))}
                   createdAt={topic.createdAt}
                   selected={inspectedId === topic.primaryTask.task_id}
                   onInspect={() => setInspectedId(topic.primaryTask.task_id)}
@@ -621,7 +835,8 @@ export function TaskHierarchy({ tasks, onOpenThread, pendingDecision }: {
                           title={topic.title}
                           subtitle={topic.subtitle || undefined}
                           badge={topic.teamCount ? t('tasks.teamMembers', { count: topic.teamCount }) : undefined}
-                          state={topic.state}
+                          displayState={taskDisplayState(topic.primaryTask, supersededRoots.has(topic.primaryTask.task_id))}
+                          displayStateLabel={taskDisplayStateLabel(topic.primaryTask, supersededRoots.has(topic.primaryTask.task_id))}
                           createdAt={topic.createdAt}
                           selected={inspectedId === topic.primaryTask.task_id}
                           onInspect={() => setInspectedId(topic.primaryTask.task_id)}
@@ -655,8 +870,15 @@ export function TaskHierarchy({ tasks, onOpenThread, pendingDecision }: {
     {inspectedId !== null && <section className="inspector-tree-details" aria-label={t('tree.details')}>
       <header className="inspector-details-head">
         <div className="inspector-details-title">
-          <h3>{inspected ? (inspected.name || inspected.kind || t('tree.details')) : t('tree.details')}</h3>
-          {inspected && <span className="task-state-text" data-state={inspected.state}>{taskStateLabel(inspected.state)}</span>}
+          <h3>{inspected ? taskDisplayTitle(inspected) : t('tree.details')}</h3>
+          {inspected && (
+            <span
+              className="task-state-text"
+              data-state={taskDisplayState(inspected, supersededRoots.has(inspected.task_id))}
+            >
+              {taskDisplayStateLabel(inspected, supersededRoots.has(inspected.task_id))}
+            </span>
+          )}
         </div>
         {openDelegation && (
           <Button variant="outline" size="sm" className="inspector-open-thread" onClick={openDelegation}>
@@ -664,17 +886,15 @@ export function TaskHierarchy({ tasks, onOpenThread, pendingDecision }: {
           </Button>
         )}
       </header>
-      {inspected ? <>
-        {inspected.goal && <p className="inspector-details-goal">{inspected.goal}</p>}
-        <dl className="facts is-compact">
-          <div className="fact"><dt>{t('tree.taskIdentity')}</dt><dd className="is-mono">{inspected.task_id}</dd></div>
-          <div className="fact"><dt>{t('tree.taskParent')}</dt><dd className="is-mono">{inspected.parent_task_id || '—'}</dd></div>
-          <div className="fact"><dt>{t('tree.taskRole')}</dt><dd>{inspected.role}</dd></div>
-          <div className="fact"><dt>{t('tree.taskKind')}</dt><dd className="is-mono">{inspected.kind}</dd></div>
-          <div className="fact"><dt>{t('tree.taskCreated')}</dt><dd>{formatStamp(inspected.created_at)}</dd></div>
-          {!inspected.goal && <div className="fact"><dt>{t('tree.taskGoal')}</dt><dd>—</dd></div>}
-        </dl>
-      </> : <p className="muted">{t('tree.recordGone')}</p>}
+      {inspected
+        ? resolveTaskDetailRenderer(inspected)?.render({
+          task: inspected,
+          supersededRoot: supersededRoots.has(inspected.task_id),
+          trajectory: detailState.taskId === inspected.task_id ? detailState.trajectory : null,
+          loading: detailState.taskId === inspected.task_id ? detailState.loading : false,
+          error: detailState.taskId === inspected.task_id ? detailState.error : undefined,
+        })
+        : <p className="muted">{t('tree.recordGone')}</p>}
     </section>}
   </>;
 }

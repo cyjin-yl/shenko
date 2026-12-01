@@ -20,7 +20,7 @@ import {
 } from './ui-kit';
 import { ConfigSurface, ContextPanel, MemorySurface, PlaygroundSurface, TasksSurface } from './surfaces';
 import { ImView, type ImRevealRequest } from './im';
-import { FilesView, liveFiles, type RecentFileHint } from './files-view';
+import { FilesView, liveFiles, type FileOpenRequest, type RecentFileHint } from './files-view';
 import { collectThreads, isAttentionTask, subjectParticipant, type DemoThreadData, type ThreadMessage } from './threads';
 import { lensSnapshot, subscribeLenses, syncWorkLenses, type LensContribution } from './slots';
 import { WorkFrame } from './work-frame';
@@ -159,7 +159,38 @@ function ProjectionView({ projection, dispatch, demoData }: { projection: UiProj
   const finishImReveal = React.useCallback((requestId: number) => {
     setImReveal((request) => request?.requestId === requestId ? undefined : request);
   }, []);
-  const conversations = useConversations(projection.source === 'live', timeline.props.step as number | null);
+  const [fileOpenRequest, setFileOpenRequest] = React.useState<FileOpenRequest>();
+  const fileOpenSeq = React.useRef(0);
+  const openFileLink = React.useCallback((mountId: string, relativePath?: string) => {
+    const basename = relativePath ? relativePath.split('/').filter(Boolean).pop() : undefined;
+    setFileOpenRequest({ requestId: ++fileOpenSeq.current, mountId, filter: basename });
+    setTab('files');
+  }, []);
+  const conversations = useConversations(
+    projection.source === 'live',
+    timeline.props.step as number | null,
+    projection.conversations_revision ?? 0,
+  );
+  const selfInfo = projection.self;
+  const recentSelfErrors = Array.isArray(selfInfo?.recent_runtime_errors) ? selfInfo.recent_runtime_errors : [];
+  const latestSelfError = recentSelfErrors.length > 0 ? recentSelfErrors[recentSelfErrors.length - 1] : undefined;
+  const latestSelfErrorText = typeof latestSelfError === 'string'
+    ? latestSelfError
+    : latestSelfError && typeof latestSelfError === 'object' && typeof (latestSelfError as Record<string, unknown>).message === 'string'
+      ? String((latestSelfError as Record<string, unknown>).message)
+      : undefined;
+  const isBlocked = !demo && (
+    selfInfo?.status === 'blocked'
+    || Boolean(selfInfo?.blocked_reason)
+    || selfInfo?.model_configured === false
+  );
+  const pendingReconciliations = Array.isArray(selfInfo?.control_reconciliations)
+    ? selfInfo.control_reconciliations.length
+    : 0;
+  const loadDemoTrajectory = React.useMemo(
+    () => (demo && demoData ? (id: string) => Promise.resolve(demoData.trajectory(id)) : undefined),
+    [demo, demoData],
+  );
   const threads = React.useMemo(
     () => collectThreads({ projection, tasks, conversations: demoData?.conversations ?? conversations.rows, demo: demoData }),
     [projection, tasks, conversations.rows, demoData],
@@ -345,8 +376,9 @@ function ProjectionView({ projection, dispatch, demoData }: { projection: UiProj
               ownerKey={JSON.stringify([projection.surface_id, projection.source, projection.subject_id])}
               onOpenThread={inspect.openThread}
               pendingDecision={pendingDecision}
+              loadTrajectory={loadDemoTrajectory}
             />
-            <MemorySurface node={nodes.memory_surface} />
+            <MemorySurface node={nodes.memory_surface} onOpenFileLink={openFileLink} />
             <ConfigSurface node={nodes.config_surface} projection={projection} emit={emit} />
             <PlaygroundSurface
               node={nodes.playground_surface}
@@ -363,8 +395,23 @@ function ProjectionView({ projection, dispatch, demoData }: { projection: UiProj
           </>}
       >
         <main className="stream" id="main" data-tab={tab}>
+          {isBlocked && (
+            <div className="blocked-banner" role="alert">
+              <div className="blocked-banner-head">
+                <strong>{t('inspect.blockedTitle')}</strong>
+                {pendingReconciliations > 0 && (
+                  <span className="blocked-banner-badge">
+                    {t('inspect.reconciliations', { count: pendingReconciliations })}
+                  </span>
+                )}
+              </div>
+              <p className="blocked-banner-body">
+                {selfInfo?.blocked_reason || latestSelfErrorText || t('inspect.blockedDefault')}
+              </p>
+            </div>
+          )}
           {tab === 'files'
-            ? <FilesView source={demoData?.files ?? liveFiles} recentHints={recentFileHints} />
+            ? <FilesView source={demoData?.files ?? liveFiles} recentHints={recentFileHints} openRequest={fileOpenRequest} />
             : tab === 'im'
             ? <ImView
               key={JSON.stringify([projection.surface_id, projection.source, projection.subject_id])}

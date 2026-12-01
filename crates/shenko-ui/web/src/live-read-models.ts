@@ -1,5 +1,6 @@
 import { message as m, resolveMessage, type LocalizedText } from './messages';
-import { compareSubmissionOrder, type BuildManifest, type ConfigEntryView, type IdentityView, type OwnerState, type Submission, type SubmissionCursor, type SubmissionPayload, type UiState } from './projection';
+import { compareSubmissionOrder, type BuildManifest, type ConfigEntryView, type IdentityView, type OwnerState, type StepInspectDto, type Submission, type SubmissionCursor, type SubmissionPayload, type TaskSummary, type UiState } from './projection';
+import { isAttentionTask } from './threads';
 import { isObject, validRevision } from './live-validation';
 import { UiApi } from './ui-api';
 
@@ -233,6 +234,8 @@ export class LiveReadModels {
   }
 
   private taskRefresh: number | undefined;
+  private activeTaskPoll: number | undefined;
+  private lastTaskSignature = '';
 
   scheduleTaskRefresh(): void {
     if (this.taskRefresh !== undefined) return;
@@ -242,22 +245,67 @@ export class LiveReadModels {
         void this.loadTasks();
         void this.loadPlayground();
         void this.loadSubmissionHistory();
+        void this.loadStepsInspect();
       }
     }, 600);
+  }
+
+  private scheduleActiveTaskPoll(items: readonly TaskSummary[]): void {
+    const clearTimer = typeof window === 'undefined' ? clearTimeout : window.clearTimeout.bind(window);
+    if (this.activeTaskPoll !== undefined) {
+      clearTimer(this.activeTaskPoll);
+      this.activeTaskPoll = undefined;
+    }
+    if (this.disposed || !items.some(isAttentionTask)) return;
+    const setTimer = typeof window === 'undefined' ? setTimeout : window.setTimeout.bind(window);
+    this.activeTaskPoll = setTimer(() => {
+      this.activeTaskPoll = undefined;
+      if (!this.disposed) void this.loadTasks();
+    }, 2500) as unknown as number;
   }
 
   async loadTasks(): Promise<void> {
     try {
       const data = await this.api.get('/api/tasks');
       if (!isObject(data)) throw new Error('invalid tasks');
-      this.state.tasks = data as UiState['tasks'];
+      const next = data as UiState['tasks'];
+      const items = Array.isArray(next?.items) ? next.items : [];
+      const sig = items.map((item) => `${item.task_id}:${item.state}:${item.terminal_at ?? ''}`).join('|');
+      if (this.lastTaskSignature && sig !== this.lastTaskSignature) {
+        this.state.conversations_revision += 1;
+      }
+      this.lastTaskSignature = sig;
+      this.state.tasks = next;
       this.state.tasks_error = false;
+      this.scheduleActiveTaskPoll(items);
     } catch (error) {
       if (this.disposed || (error instanceof DOMException && error.name === 'AbortError')) return;
       this.state.tasks = undefined;
       this.state.tasks_error = true;
     }
     if (!this.disposed) this.emit();
+  }
+
+  /** Opportunistic read of per-step Inspect metadata (reasoning, inputs, errors).
+   *  Silently degrades when the server does not expose `/api/steps` yet. */
+  async loadStepsInspect(): Promise<void> {
+    try {
+      const data = await this.api.get('/api/steps?limit=50');
+      if (!isObject(data) || data.available !== true || !Array.isArray(data.items)) return;
+      const merged: Record<string, StepInspectDto> = { ...this.state.steps_inspect };
+      let changed = false;
+      for (const item of data.items) {
+        if (!isObject(item) || typeof item.step_id !== 'string' || !item.step_id) continue;
+        merged[item.step_id] = item as unknown as StepInspectDto;
+        changed = true;
+      }
+      if (changed && !this.disposed) {
+        this.state.steps_inspect = merged;
+        this.emit();
+      }
+    } catch {
+      // Optional endpoint; absence leaves Inspect working with committed text only.
+    }
   }
 
   async loadMemory(): Promise<void> {
@@ -403,7 +451,9 @@ export class LiveReadModels {
     const clearTimer = typeof window === 'undefined' ? clearTimeout : window.clearTimeout.bind(window);
     if (this.identityTimer !== null) clearTimer(this.identityTimer);
     if (this.taskRefresh !== undefined) clearTimer(this.taskRefresh);
+    if (this.activeTaskPoll !== undefined) clearTimer(this.activeTaskPoll);
     this.identityTimer = null;
     this.taskRefresh = undefined;
+    this.activeTaskPoll = undefined;
   }
 }

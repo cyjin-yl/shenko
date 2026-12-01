@@ -1,4 +1,5 @@
 import type { PlaygroundView, TaskSummary } from './projection';
+import { taskDisplayTitle } from './threads';
 
 export interface HierarchyEntry {
   key: string;
@@ -49,7 +50,7 @@ export function taskEntries(tasks: readonly TaskSummary[]): TaskEntry[] {
   return tasks.map((task) => ({
     key: task.task_id ? 'task:' + task.task_id : '',
     ...(task.parent_task_id ? { parentKey: 'task:' + task.parent_task_id } : {}),
-    label: task.name || task.goal || task.kind || task.task_id || '',
+    label: taskDisplayTitle(task),
     kind: 'task' as const, task,
   }));
 }

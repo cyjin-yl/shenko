@@ -68,7 +68,9 @@ impl From<StoredOutputPart> for StreamChunkDto {
             chunk_seq: part.chunk_seq,
             terminal: part.terminal,
             committed_only: true,
-            observed_at: chrono::Utc::now().to_rfc3339(),
+            // Never fabricate wall-clock `Utc::now()` for durable replay rows;
+            // live publishes stamp real observation time in `StreamSink::dto`.
+            observed_at: String::new(),
             step: 0,
             stream_id: part.stream_id.to_string(),
             request_id: part.request_id.to_string(),

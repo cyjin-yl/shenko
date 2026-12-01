@@ -134,6 +134,21 @@ test('English locale resolves all shell, inspector, timeline, and files labels w
     message('widgets.noArchive'),
     message('widgets.noMatches'),
     message('widgets.searchHits', { count: 2 }),
+    message('taskState.subjectRoot'),
+    message('taskState.supersededRoot'),
+    message('taskRole.publication'),
+    message('inspect.reasoning'),
+    message('inspect.inputs'),
+    message('inspect.blockedTitle'),
+    message('files.preview'),
+    message('files.previewTruncated', { shown: '64 KB', total: '2 MB' }),
+    message('memory.sectionIntents'),
+    message('memory.providerMissing'),
+    message('memory.openInFiles'),
+    message('config.searchPlaceholder'),
+    message('config.authLocal'),
+    message('config.hotReload'),
+    message('config.restartRequired'),
   ];
   for (const item of checks) {
     const rendered = resolveMessage(item, 'en');

@@ -158,6 +158,10 @@ registerThreadSource({
     const replySteps = new Set(submissions
       .map((entry) => (entry.props.submission as Submission).selected_step_id)
       .filter((id): id is string => typeof id === 'string'));
+    const hasPendingDirectSubmission = submissions.some((entry) => {
+      const sub = entry.props.submission as Submission;
+      return !sub.withdrawal && ['sending', 'sent', 'accepted', 'selected'].includes(sub.receipt);
+    });
     const history = timeline?.props.submission_history;
     const historyIncomplete = projection.source === 'live'
       && (!history || history.loading || history.error || history.has_older || history.stale === true);
@@ -196,8 +200,10 @@ registerThreadSource({
           // observed_at is transport/replay arrival, not when the subject
           // wrote this message. No historical wall clock is supplied here.
           messages.push({ key: entry.node_id, from: subject, kind: 'message', text: part.content, node: entry });
-        } else if (!part.committed && part.stream_id && !part.terminal) {
-          // Real durable streamed text: the only "typing" the thread shows.
+        } else if (!part.committed && part.stream_id && !part.terminal && (replySteps.has(part.step_id) || hasPendingDirectSubmission)) {
+          // Real durable streamed text for an owner direct reply only; background
+          // or external-channel streams stay in Inspect and never leak into the
+          // owner direct chat preview.
           messages.push({ key: entry.node_id, from: subject, kind: 'message', text: part.content, tone: 'pending', node: entry });
         } else {
           quiet += 1;
@@ -242,8 +248,12 @@ export function isDelegation(task: { role?: unknown }): boolean {
   return task.role === 'delegation';
 }
 
-export function isAttentionTask(task: { role?: unknown; state?: unknown }): boolean {
-  return task.role !== 'subject_root'
+export function isSubjectRootTask(task: { role?: unknown; kind?: unknown }): boolean {
+  return task.role === 'subject_root' || task.kind === 'subject_root';
+}
+
+export function isAttentionTask(task: { role?: unknown; kind?: unknown; state?: unknown }): boolean {
+  return !isSubjectRootTask(task)
     && ['running', 'pending', 'waiting', 'queued'].includes(String(task.state));
 }
 
@@ -256,6 +266,55 @@ export function taskStateLabel(state: unknown): string {
   return (TASK_STATES as readonly string[]).includes(word)
     ? t(`taskState.${word as typeof TASK_STATES[number]}`)
     : word || t('common.unknown');
+}
+
+export function taskDisplayState(task: { role?: unknown; kind?: unknown; state?: unknown }, supersededRoot = false): string {
+  if (isSubjectRootTask(task)) {
+    if (supersededRoot || task.state === 'terminal' || task.state === 'superseded' || task.state === 'archived') {
+      return 'superseded_root';
+    }
+    return 'root';
+  }
+  return String(task.state ?? 'unknown');
+}
+
+export function taskDisplayStateLabel(task: { role?: unknown; kind?: unknown; state?: unknown }, supersededRoot = false): string {
+  const display = taskDisplayState(task, supersededRoot);
+  if (display === 'root') return t('taskState.subjectRoot');
+  if (display === 'superseded_root') return t('taskState.supersededRoot');
+  return taskStateLabel(task.state);
+}
+
+const TASK_ROLES = ['subject_root', 'delegation', 'tool', 'publication', 'unknown'] as const;
+
+export function taskRoleLabel(role: unknown): string {
+  const word = String(role ?? 'unknown');
+  return (TASK_ROLES as readonly string[]).includes(word)
+    ? t(`taskRole.${word as typeof TASK_ROLES[number]}`)
+    : word;
+}
+
+export function taskDisplayTitle(task: TaskSummary): string {
+  if (typeof task.title === 'string' && task.title.trim()) return task.title.trim();
+  if (typeof task.name === 'string' && task.name.trim()) return task.name.trim();
+  if (typeof task.goal === 'string' && task.goal.trim()) return task.goal.trim();
+  if (task.role === 'publication' || task.kind === 'subject_publication' || task.kind === 'subject.publication') {
+    return t('task.synthPublication');
+  }
+  if (task.role === 'subject_root' || task.kind === 'subject_root') {
+    return t('taskRole.subject_root');
+  }
+  return task.kind || task.task_id;
+}
+
+/** Pure, zero-DOM local timestamp formatter that handles nanosecond RFC3339 strings cleanly. */
+export function formatLocalTimestamp(iso: string | null | undefined): string {
+  if (!iso) return t('channel.timeUnknown');
+  const normalized = iso.replace(/(\.\d{3})\d+/, '$1');
+  const date = new Date(normalized);
+  if (Number.isNaN(date.getTime())) return iso;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}/${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 export function shortId(id: string): string {
@@ -515,7 +574,7 @@ registerThreadSource({
       const people = new Map<string, Participant>();
       const messages: ThreadMessage[] = rows.map((row) => {
         const grant = row.sender_admin === true
-          ? t('channel.grant', { time: row.at || t('channel.timeUnknown') })
+          ? t('channel.grant', { time: formatLocalTimestamp(row.at) })
           : undefined;
         if (row.direction === 'outbound') {
           return {

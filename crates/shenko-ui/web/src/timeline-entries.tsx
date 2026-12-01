@@ -1,12 +1,13 @@
 import { text as t, resolveMessage } from './messages';
 import * as React from 'react';
 import { RichDocument, type DocumentNodeView } from './document-view';
-import { partState, type ActionReceiptView, type ConnectionState, type DegradedDocument, type DocumentErrorView, type Submission, type TimelinePart, type UiNode, type WorkView } from './projection';
+import { partState, type ActionReceiptView, type ConnectionState, type DegradedDocument, type DocumentErrorView, type StepInspectDto, type Submission, type TimelinePart, type UiNode, type WorkView } from './projection';
 import { Icon } from './icons';
 import { Markdown } from './markdown';
 import { Button, CollapsibleRoot, CollapsibleTrigger, CollapsibleContent, Separator, dayLabel, formatTime, type Emit } from './ui-kit';
 import { isPage } from './slots';
 import { DelegationBranches } from './delegation-branches';
+import { resolveInspectFacets, splitRuntimeToolBlocks } from './inspect-facets';
 
 export function EmptyTimeline({ connection, demo }: { connection: ConnectionState; demo: boolean; name?: string }) {
   return (
@@ -23,14 +24,24 @@ export function EmptyTimeline({ connection, demo }: { connection: ConnectionStat
   );
 }
 
-function entryTime(entry: UiNode): string | null {
-  if (entry.kind === 'subject_part') return entry.props.part.observed_at;
+function entryTime(entry: UiNode, stepsInspect?: Record<string, StepInspectDto>): string | null {
+  if (entry.kind === 'subject_part') {
+    const part = entry.props.part as TimelinePart;
+    const info = stepsInspect?.[part.step_id];
+    const persisted = info?.committed_at ?? info?.created_at;
+    return persisted || part.observed_at || null;
+  }
   if (entry.kind === 'user_submission') return entry.props.submission.created_at;
   return null;
 }
 
-export function TimelineEntries({ entries, emit, name, onOpenWork }: {
-  entries: UiNode[]; emit: Emit; name?: string; onOpenWork: (artifactId: string) => void;
+export function TimelineEntries({ entries, emit, name, onOpenWork, stepsInspect, liveSource = false }: {
+  entries: UiNode[];
+  emit: Emit;
+  name?: string;
+  onOpenWork: (artifactId: string) => void;
+  stepsInspect?: Record<string, StepInspectDto>;
+  liveSource?: boolean;
 }) {
   let lastDay = '';
   let previous: { kind: string; at: number } | undefined;
@@ -39,15 +50,15 @@ export function TimelineEntries({ entries, emit, name, onOpenWork }: {
     // carried it; it never opens a t('time.unknown') group of its own.
     if (entry.kind === 'semantic_document' || entry.kind === 'document_error' || entry.kind === 'work') {
       previous = undefined;
-      return <EntryView node={entry} emit={emit} key={entry.node_id} name={name} continued={false} onOpenWork={onOpenWork} />;
+      return <EntryView node={entry} emit={emit} key={entry.node_id} name={name} continued={false} onOpenWork={onOpenWork} stepsInspect={stepsInspect} liveSource={liveSource} />;
     }
-    const value = entryTime(entry);
-    const day = dayLabel(value);
-    const separator = day !== lastDay
+    const value = entryTime(entry, stepsInspect);
+    const day = value ? dayLabel(value) : '';
+    const separator = day && day !== lastDay
       ? <div className="day" key={`day-${entry.node_id}`}><Separator className="day-rule" /><span>{day}</span><Separator className="day-rule" /></div>
       : null;
     if (separator) previous = undefined;
-    lastDay = day;
+    if (day) lastDay = day;
     // Consecutive subject rounds within a few minutes read as one voice: the
     // seal and name are shown once, each round keeps its own meta line.
     const at = value ? Date.parse(value) : Number.NaN;
@@ -58,16 +69,17 @@ export function TimelineEntries({ entries, emit, name, onOpenWork }: {
     previous = { kind: entry.kind, at };
     return <React.Fragment key={entry.node_id}>
       {separator}
-      <EntryView node={entry} emit={emit} name={name} continued={continued} onOpenWork={onOpenWork} />
+      <EntryView node={entry} emit={emit} name={name} continued={continued} onOpenWork={onOpenWork} stepsInspect={stepsInspect} liveSource={liveSource} />
     </React.Fragment>;
   })}</div>;
 }
 
-function EntryView({ node, emit, name, continued, onOpenWork }: {
+function EntryView({ node, emit, name, continued, onOpenWork, stepsInspect, liveSource }: {
   node: UiNode; emit: Emit; name?: string; continued: boolean; onOpenWork: (artifactId: string) => void;
+  stepsInspect?: Record<string, StepInspectDto>; liveSource?: boolean;
 }) {
   switch (node.kind) {
-    case 'subject_part': return <SubjectPart node={node} emit={emit} name={name} continued={continued} />;
+    case 'subject_part': return <SubjectPart node={node} emit={emit} name={name} continued={continued} stepInfo={stepsInspect?.[(node.props.part as TimelinePart).step_id]} liveSource={liveSource} />;
     case 'semantic_document': return <SemanticDocumentView node={node} emit={emit} />;
     case 'document_error': return <DocumentErrorEntry node={node} />;
     case 'work': return <WorkEntry node={node} emit={emit} onOpenWork={onOpenWork} />;
@@ -75,17 +87,53 @@ function EntryView({ node, emit, name, continued, onOpenWork }: {
   }
 }
 
-function SubjectPart({ node, emit, name, continued }: { node: UiNode; emit: Emit; name?: string; continued: boolean }) {
+function SubjectPart({ node, emit, name, continued, stepInfo, liveSource }: {
+  node: UiNode; emit: Emit; name?: string; continued: boolean; stepInfo?: StepInspectDto; liveSource?: boolean;
+}) {
   const part = node.props.part as TimelinePart;
   const state = partState(part);
   const live = state.streaming && !part.terminal;
+  const [fetchedStep, setFetchedStep] = React.useState<StepInspectDto | undefined>(undefined);
+  React.useEffect(() => {
+    if (!liveSource || !state.committed || !part.step_id) return;
+    if (stepInfo && (stepInfo.reasoning !== undefined || stepInfo.inputs !== undefined)) return;
+    let active = true;
+    fetch(`/api/steps/${encodeURIComponent(part.step_id)}`, { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && data && data.available === true && data.step && typeof data.step === 'object') {
+          setFetchedStep(data.step as StepInspectDto);
+        }
+      })
+      .catch(() => { /* optional inspect detail endpoint */ });
+    return () => { active = false; };
+  }, [liveSource, state.committed, part.step_id, stepInfo]);
+
+  const effectiveStep = stepInfo ?? fetchedStep;
+  const displayStep = effectiveStep?.cumulative_step_no ?? part.step;
+  const displayTime = effectiveStep?.committed_at ?? effectiveStep?.created_at ?? part.observed_at;
+  const { prose, records } = React.useMemo(() => splitRuntimeToolBlocks(part.content), [part.content]);
+  const facetCtx = { part, step: effectiveStep, toolRecords: records };
+  const beforeFacets = resolveInspectFacets('before_body');
+  const afterFacets = resolveInspectFacets('after_body');
+
   // Only committed text carries a step number. A durable streamed prefix is
   // real ledger content, but labelling it "第 N 轮" would claim an S1 step the
   // part does not have yet.
-  const stepLabel = state.committed ? t('timeline.round', { step: part.step }) : part.terminal ? t('timeline.streamEnded') : t('timeline.streaming');
+  const stepLabel = state.committed ? t('timeline.round', { step: displayStep }) : part.terminal ? t('timeline.streamEnded') : t('timeline.streaming');
   const announcement = state.committed
-    ? t('timeline.committedAnnouncement', { step: part.step })
+    ? t('timeline.committedAnnouncement', { step: displayStep })
     : t('timeline.streamAnnouncement');
+  const usageSummary = React.useMemo(() => {
+    const usage = effectiveStep?.usage;
+    if (!usage) return null;
+    const parts: string[] = [];
+    if (effectiveStep?.stop_reason) parts.push(String(effectiveStep.stop_reason));
+    if (typeof usage.input_tokens === 'number') parts.push(`in ${usage.input_tokens}`);
+    if (typeof usage.output_tokens === 'number') parts.push(`out ${usage.output_tokens}`);
+    return parts.length ? parts.join(' · ') : null;
+  }, [effectiveStep]);
+
   return (
     <article
       className={`entry subject${continued ? ' is-continued' : ''}`}
@@ -106,13 +154,18 @@ function SubjectPart({ node, emit, name, continued }: { node: UiNode; emit: Emit
             {live && <span className="live-dot" aria-hidden="true" />}
             {stepLabel}
           </span>
-          <time dateTime={part.observed_at} title={t('timeline.receivedTime')}>{formatTime(part.observed_at)}</time>
+          {displayTime && <time dateTime={displayTime} title={effectiveStep?.committed_at ? displayTime : t('timeline.receivedTime')}>{formatTime(displayTime)}</time>}
           {!state.committed && <span className="tag tag-quiet">{t('timeline.uncommitted')}</span>}
           {part.gap && <span className="tag tag-warn">{t('timeline.gap')}</span>}
+          {usageSummary && <span className="tag tag-quiet">{usageSummary}</span>}
         </header>
-        <div className="entry-body">
-          <PartErrorBoundary text={part.content}><Markdown text={part.content} /></PartErrorBoundary>
-        </div>
+        {beforeFacets.map((facet) => <React.Fragment key={facet.id}>{facet.render(facetCtx)}</React.Fragment>)}
+        {prose && (
+          <div className="entry-body">
+            <PartErrorBoundary text={prose}><Markdown text={prose} /></PartErrorBoundary>
+          </div>
+        )}
+        {afterFacets.map((facet) => <React.Fragment key={facet.id}>{facet.render(facetCtx)}</React.Fragment>)}
         {state.committed && <DelegationBranches stepId={part.step_id} />}
         <footer className="entry-tools">
           <Button variant="ghost" size="sm" label={t('timeline.copyRound')} onClick={() => emit(node.node_id, node.action_refs[0])}>

@@ -82,7 +82,7 @@ export type ReadingState = 'following_latest' | 'reading_history' | 'selecting_o
 export type ConnectionState = 'connecting' | 'online' | 'reconnecting' | 'offline';
 
 /** Derived by the ledger from ownership and admission, never a plugin name. */
-export type TaskRole = 'subject_root' | 'delegation' | 'tool' | 'unknown';
+export type TaskRole = 'subject_root' | 'delegation' | 'tool' | 'publication' | 'unknown';
 
 export type TaskSummary = {
   task_id: string;
@@ -99,6 +99,16 @@ export type TaskSummary = {
   team?: string | null;
   /** The first line of a delegated task's goal, from its frozen input. */
   goal?: string | null;
+  /** Human-readable task summary (authored, goal-derived, or synthesized). */
+  title?: string | null;
+  title_source?: 'authored' | 'goal' | 'synthesized' | string | null;
+  summary?: string | null;
+  outcome?: 'succeeded' | 'failed' | 'cancelled' | 'interrupted' | string | null;
+  outcome_reason?: string | null;
+  result_preview?: string | null;
+  operation_count?: number;
+  /** True for ancestor-branch `subject_root` rows superseded after a branch fork. */
+  superseded?: boolean;
 };
 
 // Durable admission stages: accepted/selected/committed are
@@ -133,10 +143,58 @@ export interface TimelinePart {
   /** Position in this receiving ledger; the source commit may be foreign. */
   commit_seq?: number;
   observed_at: string;
+  /** Optional verbatim provider reasoning (Inspect only; never shown in IM). */
+  reasoning?: string | null;
   stream_id?: string;
   request_id?: string;
   attempt_id?: string;
   gap: boolean;
+}
+
+export interface StepInspectItemDto {
+  kind?: string;
+  source?: string;
+  label?: string;
+  event_id?: string;
+  at?: string | null;
+  timestamp?: string | null;
+  preview?: string;
+  content?: string;
+  text?: string;
+  role?: string;
+  raw?: unknown;
+  payload?: unknown;
+}
+
+export interface StepRuntimeErrorDto {
+  event_id?: string;
+  at?: string | null;
+  kind?: string;
+  source_module?: string;
+  step_no?: number | null;
+  task_id?: string | null;
+  message?: string;
+  extra?: unknown;
+}
+
+export interface StepInspectDto {
+  step_id: string;
+  branch_id?: string;
+  step_no?: number;
+  cumulative_step_no?: number;
+  state?: string;
+  stop_reason?: string | null;
+  has_reasoning?: boolean;
+  reasoning?: string | null;
+  visible_output?: string | null;
+  usage?: Record<string, unknown> | null;
+  created_at?: string | null;
+  committed_at?: string | null;
+  inputs?: StepInspectItemDto[];
+  perturbations?: StepInspectItemDto[];
+  system_prompts?: StepInspectItemDto[];
+  controls?: unknown[];
+  runtime_errors?: Array<StepRuntimeErrorDto | Record<string, unknown> | string>;
 }
 
 /**
@@ -350,11 +408,34 @@ export interface IdentityView {
   soul?: string;
 }
 
+export interface ConfigKeyOption {
+  value: unknown;
+  label: string;
+  description?: string;
+}
+
+export interface ConfigKeySchema {
+  key: string;
+  title?: string;
+  description?: string;
+  value_schema?: Record<string, unknown>;
+  control?: 'number' | 'nullable_number' | 'boolean' | 'select' | 'string' | 'string_list' | 'object' | 'json' | string;
+  default_value?: unknown;
+  unit?: string;
+  options?: ConfigKeyOption[];
+  application?: string;
+  read_only?: boolean;
+  subject_writable?: boolean;
+}
+
 export interface ConfigView {
   model?: string;
   data_dir?: string;
   generation?: string;
   api_key_configured?: boolean;
+  auth_mode?: 'local_model' | 'api_key' | 'unconfigured' | 'unknown' | string;
+  model_configured?: boolean;
+  inference_capacity?: string;
 }
 
 /// One configuration key as the service reports it: the saved desired
@@ -364,10 +445,18 @@ export interface ConfigView {
 export interface ConfigEntryView {
   namespace: string;
   logical_key: string;
+  category?: string;
+  namespace_title?: string;
+  namespace_description?: string;
   application?: string;
+  schema?: ConfigKeySchema | null;
+  consumers?: string[];
   entry?: { desired_revision?: number; desired_value_ref?: unknown } | null;
   desired_value?: unknown;
   current_value?: unknown;
+  effective_value?: unknown;
+  current_value_error?: string;
+  adoption_status?: 'adopted' | 'pending' | 'diverged' | 'default' | 'unreadable' | string;
   adoptions?: Array<{ consumer_id?: string; adopted_revision?: number; detail?: string }>;
   code?: string;
   error?: string;
@@ -375,6 +464,13 @@ export interface ConfigEntryView {
 
 export interface SelfView {
   status?: string;
+  status_source?: string;
+  blocked_reason?: string | null;
+  model_configured?: boolean;
+  auth_mode?: 'local_model' | 'api_key' | 'unconfigured' | 'unknown' | string;
+  inference_capacity?: string;
+  control_reconciliations?: unknown[];
+  recent_runtime_errors?: Array<StepRuntimeErrorDto | Record<string, unknown> | string>;
   identity?: IdentityView;
   subject_id?: string;
   connected_clients?: number;
@@ -385,6 +481,58 @@ export interface SelfView {
   devices?: Array<{ id: string; label?: string; name?: string; online?: boolean; kind?: string }>;
   activities?: unknown[];
   artifacts?: Array<{ id: string; title?: string; kind?: string }>;
+}
+
+export interface MemoryCounts {
+  live_entries: number;
+  retired_entries: number;
+  intents_accepted: number;
+  intents_committed: number;
+  intents_conflicted: number;
+  intents_failed: number;
+}
+
+export interface MemoryIntentView {
+  intent_id: string;
+  kind?: string;
+  knowledge_kind?: string;
+  scope?: string;
+  content?: string;
+  entry_id?: string | null;
+  state: string;
+  reason?: string | null;
+  created_at_ms?: number;
+  updated_at_ms?: number;
+}
+
+export interface MemoryProviderDescriptor {
+  id: string;
+  title?: string;
+  capabilities?: string[];
+}
+
+export interface MemoryBackingLink {
+  kind: 'file_mount' | 'opaque' | string;
+  label?: string;
+  mount_id?: string;
+  relative_path?: string;
+  ref_id?: string;
+}
+
+export interface MemoryFacet {
+  label: string;
+  value: string;
+}
+
+export interface MemoryView {
+  available?: boolean;
+  agent_id?: string;
+  /** Abstract memory plugin descriptor (`null` means no memory plugin is installed). */
+  provider?: MemoryProviderDescriptor | null;
+  counts?: MemoryCounts | null;
+  items?: Array<Record<string, unknown>>;
+  intents?: MemoryIntentView[];
+  note?: string | null;
 }
 
 export interface BuildManifest {
@@ -484,7 +632,9 @@ export interface UiState {
   self_error: boolean;
   tasks?: { available?: boolean; items?: TaskSummary[]; note?: string };
   tasks_error: boolean;
-  memory?: { items?: Array<Record<string, unknown>>; note?: string };
+  conversations_revision: number;
+  steps_inspect: Record<string, StepInspectDto>;
+  memory?: MemoryView;
   memory_error: boolean;
   playground?: PlaygroundView;
   /** The work the reader opened, and the fact of opening it. */
@@ -540,6 +690,9 @@ export interface UiProjection {
   subject_id: string | null;
   identity?: IdentityView;
   connection: ConnectionState;
+  conversations_revision?: number;
+  steps_inspect?: Record<string, StepInspectDto>;
+  self?: SelfView;
   nodes: UiNode[];
   capabilities: UiCapabilities;
   actions: Record<string, UiAction>;
@@ -1025,14 +1178,23 @@ export function buildProjection(state: UiState, revision: number): UiProjection 
   const configEntryRows = (state.config_entries ?? []).map((entry) => {
     const key = `${entry.namespace}/${entry.logical_key}`;
     const desired_revision = entry.entry?.desired_revision ?? 0;
+    const baselineValue = entry.desired_value !== undefined && entry.desired_value !== null
+      ? entry.desired_value
+      : entry.effective_value !== undefined
+        ? entry.effective_value
+        : entry.current_value !== undefined
+          ? entry.current_value
+          : entry.schema?.default_value !== undefined
+            ? entry.schema.default_value
+            : entry.desired_value;
     const draft = state.config_drafts?.[key]
-      ?? (entry.desired_value === undefined ? '' : JSON.stringify(entry.desired_value));
+      ?? (baselineValue === undefined ? '' : JSON.stringify(baselineValue));
     const apply_action = addAction(
       actions,
       `config.apply.${key}`,
       'config.apply',
       `config:${key}:${desired_revision}`,
-      state.source === 'live' && state.connection === 'online' && !entry.error,
+      state.source === 'live' && state.connection === 'online' && !entry.error && entry.schema?.read_only !== true,
       { namespace: entry.namespace, logical_key: entry.logical_key },
     );
     return { ...entry, key, desired_revision, draft, apply_action };
@@ -1047,6 +1209,9 @@ export function buildProjection(state: UiState, revision: number): UiProjection 
     subject_id: state.subject_id,
     identity: state.identity,
     connection: state.connection,
+    conversations_revision: state.conversations_revision,
+    steps_inspect: state.steps_inspect,
+    self: state.self,
     nodes: [
       node('navigation', 'navigation', { items: navNodes, theme: state.display.theme }, navNodes, {
         action_refs: [panelAction, themeAction],
