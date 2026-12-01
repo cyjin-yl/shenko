@@ -516,6 +516,21 @@ impl SeatRuntime {
         Ok((adapter.adapter_id(), adapter.control_mode(), capability, attachment))
     }
 
+    /// Return the current structured OMP session lifecycle snapshot when
+    /// `location_id` is attached to a live managed [`OmpRpcSeat`].
+    pub async fn omp_session_lifecycle(
+        &self,
+        location_id: &str,
+    ) -> Option<crate::seat::omp_rpc::OmpSessionLifecycle> {
+        let adapter = {
+            let seats = self.seats.lock().await;
+            Arc::clone(&seats.get(location_id)?.adapter)
+        };
+        let any = adapter.as_ref() as &dyn std::any::Any;
+        let omp = any.downcast_ref::<crate::seat::omp_rpc::OmpRpcSeat>()?;
+        Some(omp.session_lifecycle().await)
+    }
+
     /// Resolve durable question metadata (durable id, question revision,
     /// fingerprint, state, seat incarnation, lease epoch) for a set of
     /// observed semantic question candidates on an attached seat.
@@ -898,14 +913,15 @@ impl SeatRuntime {
             match &existing {
                 Some(record)
                     if record.question.fingerprint == fingerprint
+                        && record.question.selected_option == question.selected_option
                         && !record.state.is_closed() =>
                 {
-                    // The same question, unchanged: the durable record stays.
+                    // The same question with unchanged selection: the durable record stays.
                     continue;
                 }
                 Some(record) => {
-                    // The wording changed, or the question was closed and
-                    // appeared again: this is a new question identity.
+                    // The wording or observed selection changed, or the question
+                    // was closed and appeared again: this is a new question identity.
                     superseded = Some((record.question_id, record.record_revision));
                 }
                 None => {}

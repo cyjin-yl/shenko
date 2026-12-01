@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shenko_store::SeatCapability;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
     process::Stdio,
     sync::Arc,
@@ -73,15 +73,21 @@ pub enum OmpEvent {
 }
 
 /// Structured OMP lifecycle summary distinguishing prompt acceptance, turn
-/// completion, ongoing background work (`isTerminal: false` before
-/// `session_settled`) and full session settlement (V1-03).
+/// completion, ongoing background work (`isTerminal: false` / `sessionSettled: false`
+/// before `session_settled`) and full session settlement (V1-03).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OmpSessionLifecycle {
     pub ready: bool,
     pub accepted_prompts: u64,
+    #[serde(default)]
+    pub completed_prompts: u64,
     pub last_prompt_invoked_agent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_prompt_status: Option<String>,
     pub turn_ended: bool,
     pub turn_terminal: bool,
+    #[serde(default)]
+    pub yielded: bool,
     pub background_active: bool,
     pub session_settled: bool,
 }
@@ -120,6 +126,7 @@ struct State {
     ready: bool,
     protocol_version: u32,
     lifecycle: OmpSessionLifecycle,
+    accepted_prompt_ids: BTreeSet<String>,
     questions: BTreeMap<String, SeatQuestionCandidate>,
     question_states: BTreeMap<String, OmpQuestionState>,
     events: VecDeque<OmpEvent>,
@@ -313,9 +320,17 @@ fn ingest_frame(value: &Value, state: &mut State) {
             let command = value.get("command").and_then(Value::as_str).unwrap_or("");
             let success = value.get("success").and_then(Value::as_bool);
             if command == "prompt" && success == Some(true) {
-                state.lifecycle.accepted_prompts += 1;
+                let count_new = match value.get("id").and_then(Value::as_str) {
+                    Some(id) => state.accepted_prompt_ids.insert(id.to_string()),
+                    None => true,
+                };
+                if count_new {
+                    state.lifecycle.accepted_prompts += 1;
+                }
                 state.lifecycle.turn_ended = false;
                 state.lifecycle.turn_terminal = false;
+                state.lifecycle.yielded = false;
+                state.lifecycle.background_active = false;
                 state.lifecycle.session_settled = false;
             }
             if success == Some(false) {
@@ -334,8 +349,10 @@ fn ingest_frame(value: &Value, state: &mut State) {
         }
         "agent_end" => {
             let terminal = value.get("isTerminal").and_then(Value::as_bool).unwrap_or(true);
+            let yielded = value.get("yielded").and_then(Value::as_bool).unwrap_or(false);
             state.lifecycle.turn_ended = true;
             state.lifecycle.turn_terminal = terminal;
+            state.lifecycle.yielded = yielded;
             state.lifecycle.background_active = !terminal && !state.lifecycle.session_settled;
             push_event(state, OmpEvent::TurnEnded { terminal });
             resolve_open_questions(state, "远端回合结束，问题不再等待回答");
@@ -347,13 +364,38 @@ fn ingest_frame(value: &Value, state: &mut State) {
             resolve_open_questions(state, "远端 session 已结算，问题不再等待回答");
         }
         "prompt_result" => {
-            // A prompt result says the prompt resolved locally; it is not a
-            // settled session.
+            // A prompt result reports the prompt's outcome (status, agentInvoked,
+            // and optional sessionSettled). When sessionSettled is false, background
+            // work is still active even though the prompt turn completed.
             let agent_invoked = value.get("agentInvoked").and_then(Value::as_bool);
-            state.lifecycle.accepted_prompts += 1;
+            let status = value.get("status").and_then(Value::as_str);
+            let session_settled = value.get("sessionSettled").and_then(Value::as_bool);
+            let already_accepted = value
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| state.accepted_prompt_ids.contains(id));
+            if !already_accepted {
+                state.lifecycle.accepted_prompts += 1;
+            }
+            state.lifecycle.completed_prompts += 1;
             state.lifecycle.last_prompt_invoked_agent = agent_invoked;
-            if agent_invoked == Some(true) {
-                state.lifecycle.session_settled = false;
+            if let Some(status) = status {
+                state.lifecycle.last_prompt_status = Some(status.to_string());
+            }
+            match session_settled {
+                Some(true) => {
+                    state.lifecycle.session_settled = true;
+                    state.lifecycle.background_active = false;
+                }
+                Some(false) => {
+                    state.lifecycle.session_settled = false;
+                    state.lifecycle.background_active = true;
+                }
+                None => {
+                    if agent_invoked == Some(true) {
+                        state.lifecycle.session_settled = false;
+                    }
+                }
             }
             push_event(state, OmpEvent::PromptResult { agent_invoked });
             if agent_invoked == Some(false) {
@@ -435,7 +477,7 @@ fn question_from_ui_request(value: &Value) -> Option<SeatQuestionCandidate> {
                         .collect()
                 })
                 .unwrap_or_default();
-            let options = labels
+            let mut options: Vec<SeatOption> = labels
                 .iter()
                 .enumerate()
                 .map(|(index, label)| SeatOption {
@@ -445,11 +487,40 @@ fn question_from_ui_request(value: &Value) -> Option<SeatQuestionCandidate> {
                     native_value: Some(label.clone()),
                 })
                 .collect();
-            (QuestionKind::Planning, options)
+            // Disambiguate duplicate option labels deterministically by slot.
+            let mut label_counts: BTreeMap<String, usize> = BTreeMap::new();
+            for option in &options {
+                *label_counts.entry(option.label.clone()).or_insert(0) += 1;
+            }
+            let mut seen_counts: BTreeMap<String, usize> = BTreeMap::new();
+            for (idx, option) in options.iter_mut().enumerate() {
+                let total = label_counts.get(&option.label).copied().unwrap_or(1);
+                if total > 1 {
+                    let occ = seen_counts.entry(option.label.clone()).or_insert(0);
+                    *occ += 1;
+                    if option.meaning.is_none() {
+                        option.meaning = Some(format!("同名选项 #{occ}/{total}（第 {} 项）", idx + 1));
+                    }
+                }
+            }
+            let is_tool_approval = title
+                .as_deref()
+                .is_some_and(|t| t.starts_with("Allow tool:") || t.starts_with("Permission"));
+            let kind = if is_tool_approval {
+                QuestionKind::ToolPermission
+            } else {
+                QuestionKind::Planning
+            };
+            (kind, options)
         }
         "confirm" => (QuestionKind::ToolPermission, Vec::new()),
         "input" | "editor" => (QuestionKind::Information, Vec::new()),
         _ => return None,
+    };
+    let text = if message.trim().is_empty() {
+        title.clone().unwrap_or_default()
+    } else {
+        message
     };
     Some(SeatQuestionCandidate {
         question_id: format!("omp-ui:{id}"),
@@ -461,7 +532,7 @@ fn question_from_ui_request(value: &Value) -> Option<SeatQuestionCandidate> {
         // answer can be compared against what the remote side asked for.
         native_payload: Some(value.clone()),
         title,
-        text: message,
+        text,
         options,
         selected_option: None,
         confidence: Confidence::high("OMP RPC 的 extension_ui_request 结构化事件"),
@@ -692,6 +763,30 @@ impl SeatAdapter for OmpRpcSeat {
     }
 }
 
+/// Match an allow/deny decision to an unambiguous single-shot option in a
+/// `select`-based tool approval prompt (never escalating to session/permanent rules).
+fn match_single_shot_permission_option(
+    options: &[SeatOption],
+    allow: bool,
+) -> Option<&SeatOption> {
+    let matches: Vec<&SeatOption> = options
+        .iter()
+        .filter(|option| {
+            let normalized = option.label.trim().to_ascii_lowercase();
+            if allow {
+                matches!(normalized.as_str(), "approve" | "yes" | "allow")
+            } else {
+                matches!(normalized.as_str(), "deny" | "no" | "reject" | "cancel")
+            }
+        })
+        .collect();
+    if matches.len() == 1 {
+        Some(matches[0])
+    } else {
+        None
+    }
+}
+
 /// Build the exact `extension_ui_response` frame for a decision.
 fn build_ui_response(
     native_id: &str,
@@ -701,31 +796,44 @@ fn build_ui_response(
     let mut frame = serde_json::Map::new();
     frame.insert("type".into(), Value::String("extension_ui_response".into()));
     frame.insert("id".into(), Value::String(native_id.to_string()));
-    match question.question_kind {
-        QuestionKind::ToolPermission => {
-            let allow = answer
-                .allow
-                .context("许可类问题必须给出 allow/deny 决定")?;
-            frame.insert("confirmed".into(), Value::Bool(allow));
-        }
-        _ => {
-            if let Some(option_id) = &answer.option_id {
-                let option = question
-                    .options
-                    .iter()
-                    .find(|option| &option.option_id == option_id)
-                    .context("选择的选项不属于该问题")?;
-                let value = option
-                    .native_value
-                    .clone()
-                    .unwrap_or_else(|| option.label.clone());
-                frame.insert("value".into(), Value::String(value));
-            } else if let Some(text) = &answer.text {
-                frame.insert("value".into(), Value::String(text.clone()));
-            } else {
-                return Err(anyhow::anyhow!("该问题需要选项或文本回答"));
-            }
-        }
+    let method = question
+        .native_payload
+        .as_ref()
+        .and_then(|payload| payload.get("method"))
+        .and_then(Value::as_str);
+    let expects_confirm = match method {
+        Some("confirm") => true,
+        Some(_) => false,
+        None => question.question_kind == QuestionKind::ToolPermission && question.options.is_empty(),
+    };
+    if expects_confirm {
+        let allow = answer
+            .allow
+            .context("许可类问题必须给出 allow/deny 决定")?;
+        frame.insert("confirmed".into(), Value::Bool(allow));
+    } else if let Some(option_id) = &answer.option_id {
+        let option = question
+            .options
+            .iter()
+            .find(|option| &option.option_id == option_id)
+            .context("选择的选项不属于该问题")?;
+        let value = option
+            .native_value
+            .clone()
+            .unwrap_or_else(|| option.label.clone());
+        frame.insert("value".into(), Value::String(value));
+    } else if let Some(allow) = answer.allow {
+        let option = match_single_shot_permission_option(&question.options, allow)
+            .context("无法在不升级权限范围的前提下将 allow/deny 映射到唯一选项")?;
+        let value = option
+            .native_value
+            .clone()
+            .unwrap_or_else(|| option.label.clone());
+        frame.insert("value".into(), Value::String(value));
+    } else if let Some(text) = &answer.text {
+        frame.insert("value".into(), Value::String(text.clone()));
+    } else {
+        return Err(anyhow::anyhow!("该问题需要选项或文本回答"));
     }
     Ok(Value::Object(frame))
 }
@@ -835,5 +943,78 @@ mod tests {
         assert!(!state.questions.contains_key("omp-ui:truncated"));
         assert!(!state.question_states.contains_key("omp-ui:truncated"));
         assert!(!state.chunks.contains_key("bad"));
+    }
+
+    #[test]
+    fn select_uses_title_fallback_disambiguates_duplicates_and_maps_tool_approval_to_value() {
+        // Real OMP 19.x select frames put prompt text in `title` without `message`.
+        let approval = json!({
+            "type": "extension_ui_request",
+            "id": "ui_perm",
+            "method": "select",
+            "title": "Allow tool: bash\nCommand: echo HI",
+            "options": ["Approve", "Approve bash for this session", "Deny"]
+        });
+        let q = question_from_ui_request(&approval).expect("approval question");
+        assert_eq!(q.question_kind, QuestionKind::ToolPermission);
+        assert_eq!(q.text, "Allow tool: bash\nCommand: echo HI");
+        // Single-shot allow maps strictly to "Approve" via `value` (never `confirmed`, never session-wide).
+        let resp = build_ui_response(
+            "ui_perm",
+            &q,
+            &SeatAnswer {
+                option_id: None,
+                text: None,
+                allow: Some(true),
+                reason: "authorized single-shot".into(),
+            },
+        )
+        .expect("value response");
+        assert_eq!(resp["value"], "Approve");
+        assert!(resp.get("confirmed").is_none());
+
+        // Duplicate labels are deterministically disambiguated by slot.
+        let dup = json!({
+            "type": "extension_ui_request",
+            "id": "ui_dup",
+            "method": "select",
+            "title": "请选择？",
+            "options": ["继续", "继续", "中止"]
+        });
+        let dq = question_from_ui_request(&dup).expect("duplicate select");
+        assert_eq!(dq.text, "请选择？");
+        assert!(dq.options[0].meaning.as_deref().is_some_and(|m| m.contains("#1/2")));
+        assert!(dq.options[1].meaning.as_deref().is_some_and(|m| m.contains("#2/2")));
+        assert_eq!(dq.options[2].meaning, None);
+    }
+
+    #[test]
+    fn lifecycle_distinguishes_accepted_completed_background_active_and_settled_without_double_count() {
+        let mut state = State::default();
+        ingest_frame(&json!({"type": "ready", "protocolVersion": 1}), &mut state);
+        ingest_frame(&json!({"id": "a1", "type": "response", "command": "prompt", "success": true}), &mut state);
+        assert_eq!(state.lifecycle.accepted_prompts, 1);
+        assert_eq!(state.lifecycle.completed_prompts, 0);
+        assert!(!state.lifecycle.turn_ended);
+        assert!(!state.lifecycle.background_active);
+        assert!(!state.lifecycle.session_settled);
+
+        // Turn completes while async background job keeps running (`isTerminal: false`, `sessionSettled: false`).
+        ingest_frame(&json!({"type": "agent_end", "isTerminal": false, "yielded": true}), &mut state);
+        ingest_frame(&json!({"type": "prompt_result", "id": "a1", "agentInvoked": true, "status": "completed", "sessionSettled": false}), &mut state);
+        assert_eq!(state.lifecycle.accepted_prompts, 1, "response + prompt_result for same id must not double-count");
+        assert_eq!(state.lifecycle.completed_prompts, 1);
+        assert!(state.lifecycle.turn_ended);
+        assert!(!state.lifecycle.turn_terminal);
+        assert!(state.lifecycle.yielded);
+        assert!(state.lifecycle.background_active);
+        assert!(!state.lifecycle.session_settled);
+
+        // Background job completes and session settles.
+        ingest_frame(&json!({"type": "agent_end", "isTerminal": true, "yielded": true}), &mut state);
+        ingest_frame(&json!({"type": "session_settled"}), &mut state);
+        assert!(state.lifecycle.turn_terminal);
+        assert!(!state.lifecycle.background_active);
+        assert!(state.lifecycle.session_settled);
     }
 }
