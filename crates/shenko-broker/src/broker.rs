@@ -848,7 +848,12 @@ impl Broker {
     }
 
     pub fn new() -> Result<(Self, BrokerHandle)> {
-        Self::from_env_with_admission(AdmissionController::nominal())
+        let admission = match std::env::var("SHENKO_BROKER_MAX_CONCURRENT") {
+            Ok(raw) => parse_broker_max_concurrent(Some(&raw))?,
+            Err(std::env::VarError::NotPresent) => parse_broker_max_concurrent(None)?,
+            Err(_) => anyhow::bail!("SHENKO_BROKER_MAX_CONCURRENT must be valid UTF-8"),
+        };
+        Self::from_env_with_admission(admission)
     }
 
     /// Configure a compute-only concurrency budget. This does not assert a
@@ -1380,6 +1385,21 @@ fn env_runtime() -> Result<Arc<dyn ProviderRuntime>> {
     }
     info!("no inference provider configured — typed unavailable mode");
     Ok(Arc::new(OfflineRuntime))
+}
+
+/// Parse an optional `SHENKO_BROKER_MAX_CONCURRENT` value into the broker's
+/// software compute admission budget. Unset keeps the nominal estimated budget;
+/// zero or malformed values fail construction loudly.
+fn parse_broker_max_concurrent(raw: Option<&str>) -> Result<AdmissionController> {
+    let Some(raw) = raw else {
+        return Ok(AdmissionController::nominal());
+    };
+    let trimmed = raw.trim();
+    let max: u64 = trimmed
+        .parse()
+        .map_err(|_| anyhow!("SHENKO_BROKER_MAX_CONCURRENT must be a positive integer, got {raw:?}"))?;
+    ensure!(max >= 1, "SHENKO_BROKER_MAX_CONCURRENT must be >= 1");
+    Ok(AdmissionController::new(max))
 }
 
 /// The default physical domain of an unclassified deployment.
@@ -2768,5 +2788,24 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn parse_broker_max_concurrent_validates_configured_and_nominal_budgets() {
+        let nominal = parse_broker_max_concurrent(None).unwrap();
+        assert_eq!(nominal.capacity().value, Some(crate::admission::NOMINAL_FLOWS));
+        assert_eq!(nominal.capacity().provenance, crate::admission::CapacityProvenance::Estimated);
+
+        let c1 = parse_broker_max_concurrent(Some("1")).unwrap();
+        assert_eq!(c1.capacity().value, Some(1));
+        assert_eq!(c1.capacity().provenance, crate::admission::CapacityProvenance::Configured);
+
+        let c4 = parse_broker_max_concurrent(Some(" 4 ")).unwrap();
+        assert_eq!(c4.capacity().value, Some(4));
+        assert_eq!(c4.capacity().provenance, crate::admission::CapacityProvenance::Configured);
+
+        assert!(parse_broker_max_concurrent(Some("0")).is_err());
+        assert!(parse_broker_max_concurrent(Some("")).is_err());
+        assert!(parse_broker_max_concurrent(Some("abc")).is_err());
     }
 }

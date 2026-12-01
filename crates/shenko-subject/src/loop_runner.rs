@@ -543,7 +543,7 @@ fn retry_continuation(
     Ok(RetryDecision::Continue(Some((pacing, attempts))))
 }
 
-pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 4096;
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 8192;
 
 /// A fresh S0's model view. The configured broker remains the registry and
 /// recovery owner; context preparation reads the selected binding and only
@@ -2129,10 +2129,10 @@ async fn execute_step(
             input.semantic_wait.as_ref().map(|wait| wait.wait_id),
         )
     } else {
-        Err(ShenkoError::Protocol(shenko_types::error::ProtocolError::new(
-            "MODEL_RESULT_INCOMPLETE", shenko_types::error::ErrorScope::Request,
-            shenko_types::error::RetryStrategy::NewRevision,
-        ).with_details(serde_json::json!({"stop_reason":stop_reason,"reason":"partial/refused/unknown result is not an action decision"}))))
+        Err(ShenkoError::Protocol(incomplete_model_result_error(
+            &stop_reason,
+            input.payload.max_tokens,
+        )))
     };
     // Bind authored model selections to THIS S0, before any S1 action can be
     // accepted. Invalid budget/transport selections use the same sourced R0
@@ -3102,6 +3102,27 @@ fn recover_awaiting_model(
     Ok(AwaitingRecovery::RetryRecorded)
 }
 
+fn incomplete_model_result_error(
+    stop_reason: &str,
+    max_tokens: Option<u64>,
+) -> shenko_types::error::ProtocolError {
+    let reason = if matches!(stop_reason, "length" | "max_tokens") {
+        "output (including reasoning) reached max_tokens ceiling before completion; keep reasoning concise and split multi-step work across turns"
+    } else {
+        "partial/refused/unknown result is not an action decision"
+    };
+    shenko_types::error::ProtocolError::new(
+        "MODEL_RESULT_INCOMPLETE",
+        shenko_types::error::ErrorScope::Request,
+        shenko_types::error::RetryStrategy::NewRevision,
+    )
+    .with_details(serde_json::json!({
+        "stop_reason": stop_reason,
+        "max_tokens": max_tokens,
+        "reason": reason,
+    }))
+}
+
 #[cfg(test)]
 #[path = "recovery_tests.rs"]
 mod recovery_tests;
@@ -3109,3 +3130,29 @@ mod recovery_tests;
 #[cfg(test)]
 #[path = "frame_tests.rs"]
 mod frame_tests;
+
+#[cfg(test)]
+mod output_budget_tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_length_diagnostic_reports_max_tokens_and_reasoning_ceiling() {
+        assert_eq!(DEFAULT_MAX_OUTPUT_TOKENS, 8192);
+        let length_err = incomplete_model_result_error("length", Some(DEFAULT_MAX_OUTPUT_TOKENS));
+        assert_eq!(length_err.code, "MODEL_RESULT_INCOMPLETE");
+        assert_eq!(length_err.details["stop_reason"], "length");
+        assert_eq!(length_err.details["max_tokens"], 8192);
+        assert!(
+            length_err.details["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("reasoning") && r.contains("max_tokens"))
+        );
+
+        let other_err = incomplete_model_result_error("content_filter", Some(8192));
+        assert_eq!(other_err.details["stop_reason"], "content_filter");
+        assert_eq!(
+            other_err.details["reason"],
+            "partial/refused/unknown result is not an action decision"
+        );
+    }
+}
