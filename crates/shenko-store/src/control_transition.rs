@@ -360,7 +360,7 @@ impl RowTransition {
         for table in &self.tables {
             if self.direct_completion_head(table) {
                 if direct_head.take() != Some(current_image(tx, table, self.schema_version)?) {
-                    return Err(invalid("direct native completion changed the live subject head"));
+                    return Err(invalid("direct native action changed the live subject head"));
                 }
                 continue;
             }
@@ -1677,7 +1677,11 @@ impl Store {
             let current = {
                 let conn = self.ledger.conn.lock();
                 let (live, _) = crate::store::read_subject(&conn, subject)?;
-                if kind == Some("native.complete") && crate::native_transition::is_direct_completion(&reference) {
+                let follows_head = (kind == Some("native.complete")
+                    && crate::native_transition::is_direct_completion(&reference))
+                    || (kind == Some("native.arm")
+                        && crate::arming_transition::allows_head_progress(&reference));
+                if follows_head {
                     follows_direct_completion_head(&conn, &head, &live)?
                 } else {
                     serde_json::to_value(live)? == serde_json::to_value(&head)?
@@ -1915,8 +1919,9 @@ pub(crate) fn prepared_transition_at(
     .transpose()
 }
 
-/// A childless T2 can follow ordinary S1 progress on the same owner. The
-/// recorded source head still authenticates the original preparation.
+/// A direct native action with a schema-6 head witness can follow ordinary
+/// S1 progress on the same owner. Its recorded head still authenticates the
+/// original preparation; the action's other reads and writes remain exact.
 fn follows_direct_completion_head(
     conn: &Connection, original: &SubjectBranchHead, current: &SubjectBranchHead,
 ) -> Result<bool, ShenkoError> {

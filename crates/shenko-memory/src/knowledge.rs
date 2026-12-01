@@ -35,7 +35,10 @@ impl GitKnowledgeStore {
             .with_context(|| format!("create memory knowledge root {}", root.display()))?;
         let store = Self { root, projection: std::sync::Mutex::new(()) };
         if !store.root.join(".git").exists() {
-            store.run_git(&["init", "--quiet", "--initial-branch=main"])?;
+            // No template: `git init` otherwise copies executable hook samples
+            // into `.git/hooks`, which then look like programs the installation
+            // never selected.
+            store.run_git(&["init", "--quiet", "--template=", "--initial-branch=main"])?;
         }
         store.run_git(&["rev-parse", "--show-toplevel"])?;
         Ok(store)
@@ -291,6 +294,25 @@ mod tests {
         dir
     }
 
+    /// Initializing the memory repository must not seed executable programs.
+    ///
+    /// `git init` copies hook samples from the system template unless the
+    /// template is disabled, and those samples arrive executable. The
+    /// installation then holds programs it never selected, which the matched
+    /// A/B rebuild refuses in the B slot (AB-07).
+    #[test]
+    fn open_leaves_no_executable_hook_samples() {
+        let root=native_root("hooks");
+        let knowledge=root.join("knowledge");
+        GitKnowledgeStore::open(knowledge.clone()).unwrap();
+        let hooks=knowledge.join(".git").join("hooks");
+        let seeded:Vec<String>=std::fs::read_dir(&hooks).map(|entries|entries
+            .filter_map(|entry|entry.ok())
+            .map(|entry|entry.file_name().to_string_lossy().into_owned())
+            .collect()).unwrap_or_default();
+        assert!(seeded.is_empty(),"git init seeded hook samples: {seeded:?}");
+    }
+
     #[test]
     fn projection_pages_pass_4096_acked_rows_and_keep_retired_work() {
         let root=native_root("pages");
@@ -339,10 +361,52 @@ mod tests {
 
     #[test]
     fn failed_projection_does_not_starve_and_stale_revision_cannot_ack() {
+        // The child owns its Git environment; parallel tests and the developer's
+        // Git configuration are not changed.
+        const TEMPLATE_CHILD: &str = "SHENKO_MEMORY_GIT_TEMPLATE_FIXTURE";
+        if std::env::var_os(TEMPLATE_CHILD).is_none() {
+            let fixture = native_root("git-template");
+            let template = fixture.join("template");
+            std::fs::create_dir_all(template.join("hooks")).unwrap();
+            std::fs::write(template.join("hooks/pre-commit"), b"#!/bin/sh\nexit 71\n").unwrap();
+            std::fs::write(template.join("hooks/post-update.sample"), b"#!/bin/sh\nexit 72\n").unwrap();
+            std::fs::write(template.join("template-extra"), b"ambient template bytes\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                for name in ["pre-commit", "post-update.sample"] {
+                    std::fs::set_permissions(template.join("hooks").join(name),
+                        std::fs::Permissions::from_mode(0o770)).unwrap();
+                }
+            }
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "knowledge::tests::failed_projection_does_not_starve_and_stale_revision_cannot_ack", "--nocapture"])
+                .env(TEMPLATE_CHILD, &fixture)
+                .env("GIT_TEMPLATE_DIR", &template)
+                .status().unwrap();
+            assert!(status.success(), "isolated Git template fixture failed");
+            return;
+        }
+        let template_fixture = std::path::PathBuf::from(std::env::var_os(TEMPLATE_CHILD).unwrap());
+        let control = template_fixture.join("ordinary-git-control");
+        std::fs::create_dir(&control).unwrap();
+        let status = std::process::Command::new("git").arg("-C").arg(&control)
+            .args(["init", "--quiet", "--initial-branch=main"]).status().unwrap();
+        assert!(status.success());
+        // Prove that this inherited template would be copied without the explicit
+        // managed-repository option; never execute its injected active hook.
+        for relative in ["hooks/pre-commit", "hooks/post-update.sample", "template-extra"] {
+            assert_eq!(std::fs::read(control.join(".git").join(relative)).unwrap(),
+                std::fs::read(template_fixture.join("template").join(relative)).unwrap());
+        }
         let root=native_root("failure-race");
         let store=Store::open(root.join("ledger.db"),root.join("cas")).unwrap();
         let agent=EntityId::new();
         let git=GitKnowledgeStore::open(root.join("knowledge")).unwrap();
+        for relative in ["hooks/pre-commit", "hooks/post-update.sample", "template-extra"] {
+            assert!(!git.root.join(".git").join(relative).exists(),
+                "managed Git inherited an ambient template: {relative}");
+        }
         let entries=(0..3).map(|i|MemoryEntry::new(agent,format!("fact {i}"))).collect::<Vec<_>>();
         for entry in &entries {store.insert_memory_entry(entry).unwrap();}
         let broken=git.root.join(git.entry_path(&entries[0]));
@@ -363,5 +427,31 @@ mod tests {
         assert!(git.sync_projected_entry(&store,&current).unwrap());
         assert!(!git.sync_projected_entry(&store,&old).unwrap());
         assert!(git.run_git(&["show",&format!("HEAD:{path}")]).unwrap().contains("new exact revision"));
+        let retained_hook = git.root.join(".git/hooks/pre-commit");
+        std::fs::create_dir_all(retained_hook.parent().unwrap()).unwrap();
+        std::fs::write(&retained_hook, b"#!/bin/sh\n# retained memory hook\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&retained_hook, std::fs::Permissions::from_mode(0o750)).unwrap();
+        }
+        let hook_bytes = std::fs::read(&retained_hook).unwrap();
+        let config_bytes = std::fs::read(git.root.join(".git/config")).unwrap();
+        let original_head = git.head_commit().unwrap();
+        #[cfg(unix)]
+        let hook_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&retained_hook).unwrap().permissions().mode()
+        };
+        drop(git);
+        let reopened = GitKnowledgeStore::open(root.join("knowledge")).unwrap();
+        assert_eq!(reopened.head_commit().unwrap(), original_head);
+        assert_eq!(std::fs::read(&retained_hook).unwrap(), hook_bytes);
+        assert_eq!(std::fs::read(reopened.root.join(".git/config")).unwrap(), config_bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&retained_hook).unwrap().permissions().mode(), hook_mode);
+        }
     }
 }

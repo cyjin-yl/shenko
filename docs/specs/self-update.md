@@ -329,12 +329,19 @@ later references only when the original selection facts and recovery closure
 remain intact and the sealed request names that exact selected activation,
 selector, installation and slot. Other record differences remain conflicts.
 
-Rollback uses the retained previous slot/executable and is a new activation with
-an increasing selector revision/epoch. Current facts pass through typed recovery
-into the previous copy; conflicts and unreadable formats are retained/refused,
-not treated as successful import. The previous executable is smoke-launched
-again against that copy. The rollback record names its original activation and
-captures the **current** scoped authority, not an obsolete earlier incarnation.
+Rollback reinstalls the verified retained executable as a new activation with
+an increasing selector revision/epoch. Its state is a fresh consistent copy of
+the currently selected generation, with a new ledger identity and a unique slot
+path. The original retired slot remains the exact historical handoff witness;
+its planned steps and selector are not overwritten by the current generation.
+Strict typed catch-up and current-source watermark checks still apply. Conflicts
+and unreadable formats are retained/refused, never treated as successful import.
+The previous executable is smoke-launched against the new state copy before
+selection. The rollback record binds the current source state, the new
+destination state, the original activation and retained program custody, and
+captures the **current** scoped authority. A failed candidate remains inspectable.
+The primary failure is recorded before compensation so a later completion error
+cannot replace it.
 A successful rollback advances both ledgers from `Activated` to `Observing`
 through the same revision-checked convergence as forward activation, retaining
 the rollback's sealed recovery bindings. Retired-source completion can finish

@@ -269,6 +269,9 @@ pub(crate) async fn install_native_definitions(
     let _native_wasi_plugin = supervisor
         .spawn(shenko_subject::NativeTaskHandlerPlugin, wasi_handler)
         .await?;
+    // Subject/child-accessible installation uses the same Node/Store/Cordis
+    // lifecycle and publishes into the current capability/help directory.
+    crate::plugin_root::control::install(supervisor, store, data_dir).await?;
     runtime_sessions::install_repl_sessions(supervisor, store, data_dir, &handoff_participants).await?;
     install_node_capability_reader(
         supervisor,

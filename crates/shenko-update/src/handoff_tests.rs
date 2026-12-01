@@ -799,6 +799,15 @@ async fn rollback_refuses_a_retained_executable_whose_smoke_did_not_pass() {
     );
     fixture.store.create_activation_record(&record).unwrap();
 
+    let retained_before = {
+        let conn = rusqlite::Connection::open_with_flags(previous_slot.join(SLOT_DB_FILENAME),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        (
+            conn.query_row("SELECT data FROM subject_branch_heads WHERE agent_id=?1",
+                [fixture.agent_id.to_string()], |row| row.get::<_, String>(0)).unwrap(),
+            shenko_store::activation::read_selector(&conn, fixture.agent_id).unwrap(),
+        )
+    };
     let error = fixture
         .service
         .rollback(record.activation_id, 0)
@@ -820,6 +829,26 @@ async fn rollback_refuses_a_retained_executable_whose_smoke_did_not_pass() {
     assert_eq!(records[0].activation_id, record.activation_id);
     assert_eq!(records[0].phase, ActivationPhase::Activated);
     assert_working_runtime_intact(&fixture);
+    let conn = rusqlite::Connection::open_with_flags(previous_slot.join(SLOT_DB_FILENAME),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let retained_after = (
+        conn.query_row("SELECT data FROM subject_branch_heads WHERE agent_id=?1",
+            [fixture.agent_id.to_string()], |row| row.get::<_, String>(0)).unwrap(),
+        shenko_store::activation::read_selector(&conn, fixture.agent_id).unwrap(),
+    );
+    assert_eq!(retained_after, retained_before, "failed rollback must not overwrite its historical retired mirror");
+    drop(conn);
+    let failed_candidates: Vec<_> = fs::read_dir(fixture.data_dir.join("versions")).unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.file_name().unwrap().to_string_lossy().contains("-rollback-"))
+        .collect();
+    assert_eq!(failed_candidates.len(), 1, "the failed candidate remains inspectable");
+    assert!(failed_candidates[0].join(SLOT_DB_FILENAME).is_file());
+    let events = fixture.store.session_events_range(
+        EntityId(fixture.store.load_subject(fixture.agent_id).unwrap().0.branch_id.0),
+        0, i64::MAX).unwrap();
+    assert!(events.iter().any(|event| event.data.contains("update_rollback") && event.data.contains("exit code 5")),
+        "the primary smoke error is durable before compensation");
     fixture.cleanup();
 }
 
@@ -1213,11 +1242,22 @@ async fn started_selection_refuses_launch_receipt_for_another_slot() {
 #[cfg(unix)]
 async fn live_rollback_request_preserves_completed_predecessor_recovery() {
     let a = installation();
+    // Capture A's sealed program before completed recovery mirrors B into A.
+    let retained_route_ref = a.store.activation_selector(a.agent_id).unwrap().unwrap().route_authority_ref;
+    let retained_route_bytes = a.store.cas.read_object(&retained_route_ref.digest).unwrap();
+    assert_eq!(Digest::blake3(&retained_route_bytes), retained_route_ref.digest);
+    assert_eq!(retained_route_bytes.len() as u64, retained_route_ref.bytes);
+    let retained_route: RouteAuthority = serde_json::from_slice(&retained_route_bytes).unwrap();
+    assert_eq!(retained_route.agent_id, a.agent_id);
+    assert_eq!(retained_route.generation, a.generation);
+    let retained_program_bytes = fs::read(&retained_route.artifact_path).unwrap();
+    assert_eq!(Digest::blake3(&retained_program_bytes), retained_route.artifact_digest);
     let (b, ab, _) = commit_fixture_successor(&a, &RuntimeGeneration::new("gen-b"));
     a.service.finish_committed_handoff(a.agent_id).unwrap();
     let original = a.store.activation_record(ab.activation_id).unwrap().unwrap();
     assert_eq!(original.phase, ActivationPhase::Observing);
     let mirrored = a.store.activation_selector(a.agent_id).unwrap().unwrap();
+    let original_boundary = serde_json::to_value(a.store.load_subject(a.agent_id).unwrap()).unwrap();
     record_fixture_launch(&b, &b.live_slot);
     let selected = activate_fixture_controller(&b);
     assert_eq!(selected.selector_revision, mirrored.selector_revision + 1);
@@ -1254,8 +1294,8 @@ async fn live_rollback_request_preserves_completed_predecessor_recovery() {
     // into A nor overwrite the frozen request or resource receipts on B.
     b.service.finish_committed_handoff(b.agent_id).unwrap();
     b.service.finish_committed_handoff(b.agent_id).unwrap();
-    assert_eq!(a.store.activation_selector(a.agent_id).unwrap(), Some(mirrored));
-    assert_eq!(a.store.activation_record(ab.activation_id).unwrap(), Some(original));
+    assert_eq!(a.store.activation_selector(a.agent_id).unwrap(), Some(mirrored.clone()));
+    assert_eq!(a.store.activation_record(ab.activation_id).unwrap(), Some(original.clone()));
     assert_eq!(b.store.activation_record(ab.activation_id).unwrap(), Some(prepared.clone()));
     assert_eq!(b.store.activation_selector(b.agent_id).unwrap().as_ref(), Some(&selected));
     assert_eq!(slots::resolve_live_slot(&a.data_dir).unwrap(), Some(b.live_slot.clone()));
@@ -1270,7 +1310,6 @@ async fn live_rollback_request_preserves_completed_predecessor_recovery() {
     assert_eq!(next.selector_revision, selected.selector_revision + 1);
     assert_eq!(next.active_epoch, selected.active_epoch + 1);
     assert_eq!(next.generation, a.generation);
-    assert_eq!(slots::resolve_live_slot(&a.data_dir).unwrap(), Some(a.live_slot.clone()));
     assert_eq!(b.store.load_subject(b.agent_id).unwrap().0.mode, SubjectMode::Handoff);
     let ActivationOrigin::Activation { activation_id } = next.origin else {
         panic!("rollback must commit a new activation");
@@ -1284,6 +1323,29 @@ async fn live_rollback_request_preserves_completed_predecessor_recovery() {
     ).unwrap();
     assert_eq!(recovery["process_handoff_request_ref"], serde_json::to_value(&frozen).unwrap());
     assert_eq!(recovery["rollback_of"], serde_json::to_value(ab.activation_id).unwrap());
+
+    // Rollback publishes the older program in a fresh current-state copy.
+    // Bind the pointer through this activation's sealed state and custody;
+    // the retired A slot remains the completed predecessor's exact witness.
+    let rollback_slot = b.service.state_slot(&next.state_ref).unwrap();
+    assert_eq!(next.state_ref, rollback.to_state_ref);
+    assert_eq!(rollback.from_state_ref, selected.state_ref);
+    assert_ne!(rollback_slot, a.live_slot);
+    assert_ne!(rollback_slot, b.live_slot);
+    assert_eq!(slots::resolve_live_slot(&a.data_dir).unwrap(), Some(rollback_slot.clone()));
+    assert_eq!(recovery["to_slot"], serde_json::to_value(&rollback_slot).unwrap());
+    assert_eq!(recovery["retained_program_state_ref"], serde_json::to_value(&original.from_state_ref).unwrap());
+    assert_eq!(recovery["retained_program_closure_ref"], serde_json::to_value(&prepared.recovery_closure_ref).unwrap());
+    let manifest = slots::read_slot_manifest(&rollback_slot).unwrap();
+    let executable = rollback_slot.join("artifact/shenko");
+    assert_eq!(manifest.artifact_path, Some(executable.to_string_lossy().into_owned()));
+    assert_eq!(manifest.artifact_digest, Some(retained_route.artifact_digest.clone()));
+    let rollback_program_bytes = fs::read(&executable).unwrap();
+    assert_eq!(rollback_program_bytes, retained_program_bytes);
+    assert_eq!(Digest::blake3(&rollback_program_bytes), retained_route.artifact_digest);
+    assert_eq!(a.store.activation_selector(a.agent_id).unwrap(), Some(mirrored));
+    assert_eq!(a.store.activation_record(ab.activation_id).unwrap(), Some(original));
+    assert_eq!(serde_json::to_value(a.store.load_subject(a.agent_id).unwrap()).unwrap(), original_boundary);
     drop(b);
     a.cleanup();
 }
@@ -2176,16 +2238,20 @@ async fn activate_commits_a_new_generation_and_fences_the_retired_writer() {
         Arc::new(HandoffParticipantRegistry::for_exclusively_owned_stopped_installation()),
         Arc::new(crate::build::CargoBuildProvider::default()),
     ).with_claim_source(Arc::new(FixtureAuthority));
-    let mut expected_recovery = read_build_json(&selected, &selected_activation.recovery_closure_ref).unwrap();
-    expected_recovery["authority"] = authority_json();
-    expected_recovery["rollback_of"] = serde_json::json!(record.activation_id);
+    let original_retired_selector = fixture.store.activation_selector(fixture.agent_id).unwrap();
+    let original_retired_head = serde_json::to_value(fixture.store.load_subject(fixture.agent_id).unwrap()).unwrap();
     let rollback = rollback_service.rollback(record.activation_id, 1).await
         .expect("the retained generation must accept the successful rollback");
     assert_ne!(rollback.record.activation_id, record.activation_id);
     assert_eq!(rollback.selector.selector_revision, 2);
     assert_eq!(rollback.selector.active_epoch, 3);
     assert_eq!(rollback.selector.generation, fixture.generation);
-    assert_eq!(rollback.selector.state_ref, record.from_state_ref);
+    assert_ne!(rollback.selector.state_ref, record.from_state_ref);
+    let destination_slot = rollback_service.state_slot(&rollback.selector.state_ref).unwrap();
+    assert_ne!(destination_slot, fixture.live_slot);
+    assert_ne!(destination_slot, slot.slot_dir);
+    let destination = Store::open(destination_slot.join(SLOT_DB_FILENAME), fixture.data_dir.join("cas")).unwrap();
+    assert_ne!(destination.ledger.ledger_id(), selected.ledger.ledger_id());
     assert_eq!(rollback.selector.origin, ActivationOrigin::Activation {
         activation_id: rollback.record.activation_id,
     });
@@ -2197,20 +2263,29 @@ async fn activate_commits_a_new_generation_and_fences_the_retired_writer() {
     assert_eq!(rollback.record.rollback_plan_ref, selected_activation.rollback_plan_ref);
     assert_eq!(rollback.record.pending_operations_ref, selected_activation.pending_operations_ref);
     assert_eq!(rollback.record.inference_allocations_ref, selected_activation.inference_allocations_ref);
-    assert_eq!(read_build_json(&selected, &rollback.record.recovery_closure_ref).unwrap(), expected_recovery);
+    let recovery = read_build_json(&selected, &rollback.record.recovery_closure_ref).unwrap();
+    assert_eq!(recovery["authority"], authority_json());
+    assert_eq!(recovery["rollback_of"], serde_json::json!(record.activation_id));
+    assert_eq!(recovery["retained_program_closure_ref"], serde_json::to_value(&selected_activation.recovery_closure_ref).unwrap());
+    assert_eq!(recovery["retained_program_state_ref"], serde_json::to_value(&record.from_state_ref).unwrap());
+    assert_eq!(recovery["from_slot"], serde_json::json!(slot.slot_dir));
+    assert_eq!(recovery["to_slot"], serde_json::json!(destination_slot));
     assert_eq!(rollback.fenced_head.mode, SubjectMode::Handoff);
     assert_eq!(rollback.fenced_head.software_generation, target);
     assert_eq!(selected.activation_record(rollback.record.activation_id).unwrap().as_ref(), Some(&rollback.record));
-    assert_eq!(fixture.store.activation_record(rollback.record.activation_id).unwrap().as_ref(), Some(&rollback.record));
+    assert_eq!(destination.activation_record(rollback.record.activation_id).unwrap().as_ref(), Some(&rollback.record));
+    assert!(fixture.store.activation_record(rollback.record.activation_id).unwrap().is_none());
+    assert_eq!(fixture.store.activation_selector(fixture.agent_id).unwrap(), original_retired_selector);
+    assert_eq!(serde_json::to_value(fixture.store.load_subject(fixture.agent_id).unwrap()).unwrap(), original_retired_head);
 
     // Finish through B, the retired source of this new B -> A activation.
     // The previous one-sided Activated rewrite made this call fail with
     // OBSERVING_REVISION_CONFLICT despite a successfully committed rollback.
     rollback_service.finish_committed_handoff(fixture.agent_id).unwrap();
     let source_commit = selected.current_commit_seq().unwrap();
-    let destination_commit = fixture.store.current_commit_seq().unwrap();
+    let destination_commit = destination.current_commit_seq().unwrap();
+    drop(destination);
     let data_dir = fixture.data_dir.clone();
-    let destination_slot = fixture.live_slot.clone();
     let agent_id = fixture.agent_id;
     drop(rollback_service);
     drop(selected);
@@ -2508,7 +2583,96 @@ async fn ab_takeover_and_rollback_preserves_b_facts_verifies_sealed_custody_and_
 
     // Commit a new durable fact on live B after activation.
     let store_b = Arc::new(Store::open(slot_b.join(SLOT_DB_FILENAME), fixture.data_dir.join("cas")).unwrap());
+    // Commit the original A-planned step on B through the ordinary Store S1
+    // path. A has no peer-B baseline for it: this is the actual rollback race,
+    // not a fabricated SQL conflict or merely a new unrelated row.
+    use shenko_types::subject::{StepDecision, SubjectModelOutcome};
+    let (head, mut step) = store_b.load_subject(fixture.agent_id).unwrap();
+    let original_step_id = step.step_id;
+    let base_revision = step.record_revision.0;
+    let scope = EntityId(head.branch_id.0);
+    let profile = Digest::blake3(b"rollback-committed-b-step");
+    let ledger = shenko_context_policy::WindowLedger::new(Arc::new(
+        shenko_context_policy::StoreWindowLog::new(store_b.clone(), scope)));
+    ledger.rebind_model(1, &profile.0).unwrap();
+    let window = ledger.current().unwrap();
+    let staged = store_b.stage_subject_inputs(&head, &step, &[]).unwrap();
+    let input_raw_event_ids: Vec<_> = staged.iter().map(|record| record.event_id).collect();
+    let events: Vec<_> = staged.iter().map(|record| {
+        let data: serde_json::Value = serde_json::from_str(&record.data).unwrap();
+        data["inbox_event"].clone()
+    }).collect();
+    let plan = serde_json::json!({
+        "schema_version": 12, "step_id": step.step_id, "step_no": step.step_no,
+        "events": events, "reconciliation_docket": [], "semantic_wait": null,
+        "identity": null, "identity_provider_revision": "shenko.identity/default@1",
+        "provider_binding": null,
+        "provider_selection": {"schema_version": 1, "binding": null, "model": null,
+            "profile_id": null, "profile_revision": null, "credential_fingerprint": null,
+            "resource_domain_id": null, "serializer_revision": null},
+        "request_id": "00000000-0000-0000-0000-000000000000",
+        "context": {
+            "source": { "scope_id": scope,
+                "source_commit_seq": store_b.current_commit_seq().unwrap(),
+                "leaf_seq": store_b.session_leaf_seq(scope).unwrap(),
+                "input_raw_event_ids": input_raw_event_ids, "window_id": window.id,
+                "window_generation": window.generation, "model_generation": 1 },
+            "profile_digest": profile,
+            "estimated_input_tokens": null, "budget_input_tokens": null,
+            "trigger_budget_input_tokens": null,
+            "budget_provenance": "Store fixture without measured current input",
+            "reserved_output_tokens": 4096, "unfinished_call_ids": [],
+            "capabilities": null, "observed_input_tokens": null,
+            "token_counter": "heuristic:cjk-1-other-4@1; not a provider tokenizer",
+            "policy_contract": shenko_context_policy::CONTRACT_VERSION,
+            "selection": {"outcome": "unavailable", "reason": "store_fixture_without_model_capabilities"}
+        },
+        "payload": {"system_prompt": "paused successor metadata fixture", "messages": [],
+            "max_tokens": 4096, "tools": []}
+    });
+    step.input_plan_ref = Some(store_b.cas.seal_object(
+        &serde_json::to_vec(&plan).unwrap(), "application/json", "input_plans", "subject_step_input", 12,
+    ).unwrap().object);
+    step.state = SubjectStepState::Preparing;
+    step.record_revision = RecordRevision(base_revision + 1);
+    store_b.upsert_step(&step, &head, RecordRevision(base_revision)).unwrap();
+    step.state = SubjectStepState::AwaitingModel;
+    step.record_revision = RecordRevision(base_revision + 2);
+    step.active_request_id = Some(EntityId::new());
+    store_b.upsert_step(&step, &head, RecordRevision(base_revision + 1)).unwrap();
+    let raw = store_b.cas.seal_object(
+        b"fixture result", "text/plain", "test", "raw", 1,
+    ).unwrap().object;
+    step.model_result_ref = Some(raw.clone());
+    step.model_outcome_ref = Some(seal(&store_b, &serde_json::to_value(SubjectModelOutcome {
+        schema_version: 2, request_id: step.active_request_id.unwrap(), result_ref: raw.clone(),
+        stop_reason: "end_turn".into(), raw_response: "fixture result".into(), usage: None,
+    }).unwrap()));
+    step.state = SubjectStepState::ResultRecorded;
+    step.record_revision = RecordRevision(base_revision + 3);
+    store_b.upsert_step(&step, &head, RecordRevision(base_revision + 2)).unwrap();
+    let successor = EntityId::new();
+    let decision = StepDecision {
+        schema_version: 8,
+        output: shenko_types::output::ParsedOutput {
+            schema_version: 5, step_id: step.step_id, raw_ref: raw,
+            text: "fixture result".into(), controls: vec![],
+        },
+        identity_intent: None, step_id: step.step_id,
+        input_plan_ref: step.input_plan_ref.clone().unwrap(), model_result_ref: step.model_result_ref.clone(),
+        applied_steering_refs: vec![], event_dispositions: vec![], delegated_task_intents: vec![],
+        child_dialogue_intents: vec![], memory_intents: vec![], policy_intents: vec![],
+        publication_intents: vec![], pending_obligations: vec![], attention_policy: None,
+        evidence_refs: vec![], unknown_acknowledgements: vec![], successor_step_id: successor,
+    };
+    step.decision_ref = Some(seal(&store_b, &serde_json::to_value(decision).unwrap()));
+    step.state = SubjectStepState::Committed;
+    step.record_revision = RecordRevision(base_revision + 4);
+    store_b.commit_step_and_advance_head(&step, &head, successor).unwrap();
     let (head_b, _) = store_b.load_subject(fixture.agent_id).unwrap();
+    assert_eq!(head_b.committed_step_id, Some(original_step_id));
+    let original_retired_selector = fixture.store.activation_selector(fixture.agent_id).unwrap();
+    let original_retired_boundary = serde_json::to_value(fixture.store.load_subject(fixture.agent_id).unwrap()).unwrap();
     let b_fact_ref = seal(
         &store_b,
         &serde_json::json!({
@@ -2576,9 +2740,27 @@ async fn ab_takeover_and_rollback_preserves_b_facts_verifies_sealed_custody_and_
     assert_eq!(rollback.fenced_head.mode, SubjectMode::Handoff);
     assert_eq!(rollback.fenced_head.software_generation, target);
 
-    // Verify B's new fact survived into A and CAS object closure is complete on both slots.
-    let a_events = fixture
-        .store
+    let rollback_slot = rollback_service.state_slot(&rollback.selector.state_ref).unwrap();
+    assert_ne!(rollback_slot, fixture.live_slot);
+    assert_ne!(rollback_slot, slot_b);
+    let rollback_store = Store::open(rollback_slot.join(SLOT_DB_FILENAME), fixture.data_dir.join("cas")).unwrap();
+    assert_ne!(rollback_store.ledger.ledger_id(), store_b.ledger.ledger_id());
+    assert_eq!(fixture.store.activation_selector(fixture.agent_id).unwrap(), original_retired_selector);
+    assert_eq!(serde_json::to_value(fixture.store.load_subject(fixture.agent_id).unwrap()).unwrap(), original_retired_boundary,
+        "retired A remains an exact historical recovery witness");
+    let current_b_step: String = rusqlite::Connection::open_with_flags(slot_b.join(SLOT_DB_FILENAME),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap().query_row(
+            "SELECT data FROM subject_steps WHERE step_id=?1", [original_step_id.to_string()],
+            |row| row.get(0)).unwrap();
+    let restored_b_step: String = rusqlite::Connection::open_with_flags(rollback_slot.join(SLOT_DB_FILENAME),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap().query_row(
+            "SELECT data FROM subject_steps WHERE step_id=?1", [original_step_id.to_string()],
+            |row| row.get(0)).unwrap();
+    assert_eq!(restored_b_step, current_b_step, "B's exact committed S1 survives; no merge or replay");
+    rollback_service.finish_committed_handoff(fixture.agent_id).unwrap();
+
+    // Verify B's new fact survived into the new A state and all retained slots.
+    let a_events = rollback_store
         .session_events_range(EntityId(head_b.branch_id.0), 0, i64::MAX)
         .unwrap();
     let expected_obs_id = b_observation_id.to_string();
@@ -2592,12 +2774,11 @@ async fn ab_takeover_and_rollback_preserves_b_facts_verifies_sealed_custody_and_
         "new fact committed on B must be preserved in A after rollback"
     );
     assert_eq!(
-        read_build_json(&fixture.store, &b_fact_ref).unwrap()["fact"],
+        read_build_json(&rollback_store, &b_fact_ref).unwrap()["fact"],
         serde_json::json!("must survive B -> A rollback")
     );
 
-    let retained_a = fixture
-        .store
+    let retained_a = rollback_store
         .retained_object_snapshot(shenko_store::RetentionLimits::default())
         .unwrap();
     assert!(retained_a.complete, "slot A retention gaps: {:?}", retained_a.gaps);
@@ -2607,6 +2788,7 @@ async fn ab_takeover_and_rollback_preserves_b_facts_verifies_sealed_custody_and_
     for db_path in [
         fixture.live_slot.join(SLOT_DB_FILENAME),
         slot_b.join(SLOT_DB_FILENAME),
+        rollback_slot.join(SLOT_DB_FILENAME),
     ] {
         let conn = rusqlite::Connection::open_with_flags(
             &db_path,
@@ -2623,6 +2805,7 @@ async fn ab_takeover_and_rollback_preserves_b_facts_verifies_sealed_custody_and_
     }
 
     drop(rollback_service);
+    drop(rollback_store);
     drop(store_b);
     fixture.cleanup();
 }
