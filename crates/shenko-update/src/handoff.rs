@@ -399,6 +399,26 @@ struct PreparedStateCopy {
 }
 
 impl UpdateService {
+    /// Keep the reason a rollback commit failed, beside the other handoff
+    /// records, without changing the error that is returned.
+    fn record_rollback_step(&self, source: &ActivationRecord, record: &ActivationRecord,
+        next: &ActivationSelector, step: &str, error: &dyn std::fmt::Display) {
+        let path = self.data_dir.join(format!("rollback-step-{}-{step}-{}.json",
+            record.activation_id, EntityId::new()));
+        let payload = serde_json::json!({
+            "step": step,
+            "rollback_activation": record.activation_id,
+            "rollback_of": source.activation_id,
+            "intended_generation": next.generation.0,
+            "intended_selector_revision": next.selector_revision,
+            "intended_active_epoch": next.active_epoch,
+            "error": error.to_string(),
+        });
+        if let Ok(bytes) = serde_json::to_vec(&payload) {
+            let _ = std::fs::write(&path, bytes);
+        }
+    }
+
     pub fn new(
         data_dir: PathBuf,
         live_slot: PathBuf,
@@ -2324,9 +2344,17 @@ impl UpdateService {
             },
             route_authority_ref: rollback_route_ref,
         };
-        let (swapped, _, commit) = old_store
-            .activate_successor_under(current.selector_revision, &next, &rollback_record, publication, Some(&permit))
-            .map_err(UpdateError::CandidateStore)?;
+        let successor = old_store
+            .activate_successor_under(current.selector_revision, &next, &rollback_record, publication, Some(&permit));
+        // This commit is the one that renames the head to the rollback's
+        // generation and resumes the quiesce it just took. When it fails, the
+        // caller still answers "awaiting_old_process_retirement", so the only
+        // surviving explanation is this record. A committed selector with no
+        // successor and no reason is otherwise indistinguishable from a crash.
+        if let Err(error) = &successor {
+            self.record_rollback_step(&record, &rollback_record, &next, "activate_successor", error);
+        }
+        let (swapped, _, commit) = successor.map_err(UpdateError::CandidateStore)?;
 
         // 5. The newer copy mirrors the swap back and is fenced.
         let (head, head_revision) = {
