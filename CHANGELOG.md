@@ -15,7 +15,7 @@ Initial S2 developer-milestone release engineering baseline (workspace version `
 - Unified single-lifecycle plugin runtime (`shenko-kernel`), live capability catalog and hook graph introspection (`shenko capabilities`), deterministic bootstrap and recovery (`shenko check`, `shenko version`), revision-CAS identity management (`shenko identity`), and unified node/unit replication registry (`shenko-node`, `shenko node`, `shenko sync`).
 
 #### Durable State, Memory & Context Management
-- SQLite WAL + FTS5 + `preupdate_hook` store (`shenko-store`), BLAKE3 content-addressed storage (CAS) with streaming verification and atomic object publication, scoped `inbox_events` read witnesses, retention audit (`shenko check --retained-objects`), durable effect ledger with explicit `Unknown` outcome preservation, and schema-6 cognitive recovery archives with explicit obligation terminal settlement.
+- SQLite WAL + FTS5 + `preupdate_hook` store (`shenko-store`), BLAKE3 content-addressed storage (CAS) with streaming verification and atomic object publication, scoped `inbox_events` read witnesses, retention audit (`shenko check --retained-objects`), durable effect ledger with explicit `Unknown` outcome preservation, and schema-15 cognitive recovery archives (retaining reader support for historical schemas `2`–`7` and `10`–`15`, including obligation terminal settlement, schema-14 root facts, and schema-15 direct completion).
 - Git-backed host-mounted memory worker (`shenko-memory`) and machine-admissible evidence/coverage analyzer (`shenko-evidence`).
 - Pluggable context policy framework (`shenko-context-policy`) with independent `shenko-compact-budget`, `shenko-compact-snap`, and `shenko-compact-rollover` plugins.
 

@@ -247,7 +247,9 @@ jobs:
           binary_bytes = staged_bin.stat().st_size
           features = [f for f in os.environ["FEATURE_LIST"].split(",") if f]
           extra = os.environ.get("CARGO_EXTRA_FEATURES", "").strip()
-          cargo_cmd = f"cargo build --release --locked -p shenko {extra} -j2".strip()
+          cargo_cmd = " ".join(
+              part for part in ("cargo build --release --locked -p shenko", extra, "-j2") if part
+          )
 
           build_info = {
               "schema_version": 1,
