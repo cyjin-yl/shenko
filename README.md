@@ -14,26 +14,43 @@ Shenko 是面向 personal agent 的最小框架：一条持续存在的主思考
 
 ## 安装
 
-仓库需要 Rust 1.93 或更高版本与 Cargo，使用 Rust 2024 edition。1.93 是当前锁定的 Wasmtime/Wiggle 依赖声明的最低工具链要求；具体已验证工具链以运行证据为准。
+### 分发模型（预编译包 vs 固定源码构建）
+
+工作区包含固定 revision 的 Git 依赖 `cordis-core`（`rev 9a8a49fa459991ee29da73fb42ea9324cee9b680`，MIT）以及通过 `[patch.crates-io]` 源码固定的原生 SSH 依赖 `russh 0.65.0`（见 [SHENKO-PATCH.md](third-party/russh-duplex/SHENKO-PATCH.md)，Apache-2.0）。因此 Shenko `0.1.0` **不通过 `crates.io` 分发**（不支持 `cargo install shenko`），而是提供以下两种分发方式：
+
+1. **预编译发布包（GitHub Releases，`x86_64-unknown-linux-gnu`）**：[.github/workflows/release.yml](.github/workflows/release.yml) 在 `v*` 标签上使用固定容器 `rust:1.98.1-bookworm` 构建并产出默认特性包（`compat-mcp`、`compat-skill`）与可选 `compat-poppy` 变体，附 `SHA256SUMS` 与构建来源清单（`*-provenance.json`）。单可执行文件内嵌全部 WebUI 静态资源，运行时不需要 Node.js。下载后先校验摘要再解压运行：
+
+```bash
+sha256sum --check --strict SHA256SUMS
+tar -xzf shenko-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+./shenko-v0.1.0-x86_64-unknown-linux-gnu/bin/shenko version
+```
+
+2. **从固定源码构建**：工具链锁定在 **Rust `1.98.1`**（见 [rust-toolchain.toml](rust-toolchain.toml)，与 `Cargo.toml` 的 `rust-version = "1.98.1"` 及 CI 容器 `rust:1.98.1-bookworm` 一致），使用 Rust 2024 edition。`Cargo.lock` 中 `wasmtime 45.0.3` / `wiggle 45.0.3` 声明的依赖下限为 `1.93.0`，但 `1.93`–`1.97` 未经 CI 验证，请使用锁定版本 `1.98.1`。
 
 原生构建还需要 C/C++ 编译器、CMake、pkg-config、OpenSSL 开发文件与 libclang。SQLite preupdate 捕获通过 bindgen 生成绑定；Debian/Ubuntu 可安装 `cmake clang libclang-dev pkg-config libssl-dev`，非标准 LLVM 路径用 `LIBCLANG_PATH` 指向 libclang 所在目录。
 
 ```bash
 git clone https://github.com/cyjin-yl/shenko
 cd shenko
-cargo build --release -p shenko
+cargo build --release --locked -p shenko
+# 如需可选 Poppy 适配器：
+# cargo build --release --locked -p shenko --features compat-poppy
 ```
 
-依赖包含一个固定 revision 的 git 依赖 `cordis-core`（`rev 9a8a49fa459991ee29da73fb42ea9324cee9b680`，MIT）。首次构建需要能取到该 git 依赖与 crates.io 索引；离线环境按 `.agents/skills/shenko-dev/SKILL.md` 的说明预取依赖。
+首次源码构建需要能取到 `cordis-core` Git 依赖与 crates.io 索引；离线环境预取与 `--offline --locked` 复现步骤见 [docs/development/build-provenance.md](docs/development/build-provenance.md)。具名 WASI 工具（例如 `ssh-wasi`）不打包在宿主二进制中，需按 `crates/shenko-wasm/ports/ssh-wasi/build.py` 另行构建并用 `shenko tool install` 安装。
 
-产物是单个可执行文件 `target/release/shenko`：
+产物是单个可执行文件 `target/release/shenko`（或预编译包中的 `bin/shenko`）：
 
 ```bash
-./target/release/shenko check     # 校验数据目录、Store 与引导视图
 ./target/release/shenko version
+./target/release/shenko --data-dir /tmp/shenko-trial check   # 校验数据目录、Store 与引导视图
+./target/release/shenko --data-dir /tmp/shenko-trial start --port 7860
+# 另起终端核对本机状态（无需模型也可打开确定性恢复面与 WebUI）：
+curl -s http://127.0.0.1:7860/api/self
 ```
 
-数据目录默认取用户数据目录下的 `shenko/`，可用 `--data-dir` 或 `SHENKO_DATA_DIR` 覆盖。首次 `shenko start` 会在该目录建立 SQLite WAL 库、CAS 对象目录和 WASM 家园。
+数据目录默认取用户数据目录下的 `shenko/`，可用 `--data-dir` 或 `SHENKO_DATA_DIR` 覆盖。首次 `shenko start` 会在该目录建立 SQLite WAL 库、CAS 对象目录和 WASM 家园；按 `Ctrl+C`（`SIGINT`）可优雅停机并在同一数据目录重开续接。
 
 ## 使用
 
@@ -79,6 +96,8 @@ Web 界面默认在 `http://127.0.0.1:<port>/`，提供同一条主体时间线�
 
 Clippy 比较前会绑定同一个编译器，按 workspace edition 枚举默认 warning lint ID，并对这些 ID 和 `clippy::all`、`clippy::unwrap_used`、`clippy::expect_used` 使用 `--force-warn`，使源码中的 `allow` / `expect` 不能隐藏这些诊断。基线与候选的 production、all-targets 使用同一组 flags，分别按 package、lint 身份比较数量；编译器的默认 deny 不降级。编译器身份、原始 lint 列表与共享 flags 随诊断工件保留。
 
+发布流水线定义在 [release.yml](.github/workflows/release.yml)（`v*` 标签与 `workflow_dispatch`），只做锁定构建、解压后 `version`/`check` 烟测、校验和与来源清单打包，不替代或削弱 `ci.yml` 的六项门禁。夜间流水线 [nightly.yml](.github/workflows/nightly.yml) 中的 `nightly-compiler-full` 故意在固定上游 Proto-UI（`710a90df`）上原样运行完整的上游 `packages/compiler` 套件以暴露上游编译器欠账（`shenko#335`），不做跳过或放宽；按 [决策 0010](docs/decisions/0010-proto-ui-adapter-and-compiler-source-compatibility-2026-11-25.md)，Shenko 已采用的 16 个 shadcn 组件族继续经 `adapter-react` 运行，自有 2 个 Prototype 经编译产物嵌入，由 `ci.yml` 的 `web` 门禁独立复建核对。
+
 ## 文档导航
 
 从 [INDEX.md](docs/INDEX.md) 开始，按问题进入具体合同及其 Why。根 SPEC/WHY 不再是正文来源；引用行为时直接链接领域文档的相应段落。历史原文与用户来源仍保留，迁移不缩减产品范围，也不代表新增运行验收。
@@ -97,6 +116,7 @@ Clippy 比较前会绑定同一个编译器，按 workspace edition 枚举默认
 | [docs/history/](docs/history) | 历史来源：原规格快照、46 份旧稿、已归档的任务入口与任务卡 |
 | [设计理由索引](docs/INDEX.md) | 旧理由入口，仅导航；Why 与对应领域合同一起维护 |
 | [迁移映射](docs/contract-migration.json) | 旧章节到当前文档与锚点的完整去向、原件哈希与迁移块 |
+| [CHANGELOG.md](CHANGELOG.md) | 发行变更日志、已实现能力边界、证据状态与已知限制 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 贡献与协作约定 |
 | [CONTRIBUTORS.md](CONTRIBUTORS.md) | 贡献来源与署名归属 |
 
