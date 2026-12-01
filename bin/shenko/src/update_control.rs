@@ -218,7 +218,15 @@ pub async fn complete_handoff(path: PathBuf, digest: String, data_dir: PathBuf) 
                 // A reported error is not proof the candidate CAS failed.
                 // Complete any committed publication before choosing whom
                 // to restart, and never restore an old selector/epoch.
-                service.finish_committed_handoff(agent)?;
+                // The original command failure must survive a separate
+                // failure while completing any already committed selector.
+                private_write(&data_dir.join(format!("update-handoff-{}-error-{}.json", request.request_id, EntityId::new())),
+                    &serde_json::to_vec(&serde_json::json!({"request_digest": digest,
+                        "stage": "execute_failed_before_completion", "error": format!("{error:#}"),
+                        "source_selector": request.source_selector}))?)
+                    .with_context(|| format!("handoff command failed: {error:#}; retaining its primary error failed"))?;
+                service.finish_committed_handoff(agent)
+                    .with_context(|| format!("handoff command failed: {error:#}; committed completion also failed"))?;
                 let current_store = crate::runtime_bootstrap::open_installation_store(&data_dir)?;
                 let current = current_store.activation_selector(agent)?.context("recovery selector missing")?;
                 private_write(&data_dir.join(format!("update-handoff-{}-error-{}.json", request.request_id, EntityId::new())),

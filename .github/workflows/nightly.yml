@@ -57,6 +57,11 @@ jobs:
         # Continue through later targets and doctests; pipefail keeps failure.
         run: |
           cargo test --workspace --all-features --locked --no-fail-fast -j2 2>&1 | tee .ci/evidence/workspace-test.log
+      - name: Retire the owned tmux SSH fixture and retain its observations
+        if: always()
+        run: >-
+          python3 scripts/ci/remote_tmux_ssh.py stop
+          --evidence-root "$GITHUB_WORKSPACE/.ci/evidence/remote-tmux"
       # Existing ignored OS-process fixtures require explicit fresh roots or
       # fixed local helper execution. Provision them here; never add ignores to
       # make the per-PR gate green. Hardware-only /dev/uinput proofs still need

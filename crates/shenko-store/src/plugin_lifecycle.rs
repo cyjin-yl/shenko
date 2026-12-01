@@ -900,6 +900,25 @@ impl Store {
             .collect()
     }
 
+    /// A retained, non-retired lifecycle of this exact Node unit. Installers
+    /// use this original fact to refuse blind reinstallation after a restart
+    /// or partial publication; a missing in-memory fiber is not non-dispatch.
+    pub fn active_plugin_root_for_unit(&self, unit_id: &str) -> Result<Option<PluginRootRecord>> {
+        let conn = self.ledger.conn.lock();
+        ensure_plugin_root_schema(&conn)?;
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM plugin_root_installations
+             WHERE json_extract(data, '$.identity.unit_id')=?1 AND phase!='retired'
+             ORDER BY updated_commit_seq DESC, installation_id LIMIT 1",
+                params![unit_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        data.map(|data| serde_json::from_str(&data).map_err(Into::into))
+            .transpose()
+    }
+
     /// The append-only phase admissions of one installation.
     pub fn plugin_root_admissions(
         &self,

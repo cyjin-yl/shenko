@@ -18,6 +18,7 @@ use shenko_types::{
         AttemptDispatchStage, AttemptRecord, EffectStatus, OperationOutcome, OperationRecord,
         OperationState,
     },
+    subject::SubjectStep,
     task::TaskRecord,
 };
 
@@ -583,7 +584,7 @@ impl Store {
         let original = self.verify_native_arm_fact(conn, &fact.arm)?;
         fact.validate(&original)?;
         if envelope.is_some() {
-            self.verify_anchored_native_predecessors(conn, &fact)?;
+            self.verify_anchored_native_source_applications(conn, &fact)?;
             self.native_evidence_closure(reference, envelope.as_ref())?;
         }
         if let (Some(source), Some(current)) = (&fact.source, current_source) {
@@ -592,13 +593,15 @@ impl Store {
         Ok((fact, original))
     }
 
+    /// Return the creator authenticated by this E1 read as a preparation input.
+    /// Preparation and application still validate their own current dependencies.
     pub(crate) fn native_completion_evidence(
         &self,
         conn: &Connection,
         task: &TaskRecord,
         operation: &OperationRecord,
         attempt: &AttemptRecord,
-    ) -> Result<Option<ObjectRef>, ShenkoError> {
+    ) -> Result<Option<(ObjectRef, SubjectStep)>, ShenkoError> {
         let blocked: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM native_evidence_seal_debts WHERE operation_id=?1)",
@@ -652,12 +655,12 @@ impl Store {
                 "original definite E1 has no sealed source application; reconciliation required",
             )
         })?;
-        let (fact, _) = self.read_native_evidence_fact(conn, &marker.evidence_ref)?;
+        let (fact, original) = self.read_native_evidence_fact(conn, &marker.evidence_ref)?;
         verify_materialization(conn, &marker, &fact)?;
         if !same(operation, &fact.operation)? || !same(attempt, &fact.attempt)? {
             return Err(conflict("original E1 projection changed before T2"));
         }
-        Ok(Some(marker.evidence_ref))
+        Ok(Some((marker.evidence_ref, original.creator)))
     }
 
     /// Add the source E1 and its exact fold inside the consuming T2 transaction.

@@ -1805,10 +1805,10 @@ impl UpdateService {
                 "schema_version": 1,
                 "steps": [
                     "create a new activation record back to the previous generation",
-                    "import the current generation's new facts into the previous slot",
+                    "copy the current generation's facts into a fresh state incarnation for the retained program",
                     "swap the selector back with the next epoch",
                     "fence the current generation's head",
-                    "publish the route back to the previous slot"
+                    "publish the retained program route to the fresh state copy"
                 ],
                 "retains_new_facts": true,
             }),
@@ -2105,7 +2105,7 @@ impl UpdateService {
     /// Roll the control authority back to the previous generation.
     ///
     /// This is a new activation, not a phase. The current generation's new
-    /// facts are imported into the previous slot first; then the selector
+    /// facts are copied into a fresh state incarnation first; then the selector
     /// swaps back with the next epoch.
     pub async fn rollback(
         &self,
@@ -2121,9 +2121,23 @@ impl UpdateService {
         let result = self.rollback_inner(activation_id, expected_selector_revision, request_id, publication).await;
         if result.is_err() {
             if let Some(record) = self.store.activation_record(activation_id)? {
-                let target = self.state_slot(&record.from_state_ref)?;
-                if let Err(cleanup) = self.abort_before_selection(&record, request_id, expected_selector_revision, &target, publication).await {
-                    bail!("rollback failed: {}; compensation incomplete: {cleanup}", result.as_ref().unwrap_err());
+                let target = self.layout().rollback_slot_dir(&record.from_generation, request_id);
+                // Preserve the primary failure before any recovery/compensation
+                // can fail independently and obscure the actual refusal.
+                let original = result.as_ref().unwrap_err();
+                let context = shenko_store::raw_session::RuntimeErrorContext {
+                    kind: "update_rollback".into(), source_module: module_path!().into(),
+                    message: format!("{original:#}"),
+                    extra: serde_json::json!({"activation_id": activation_id,
+                        "request_id": request_id, "candidate_slot": target}),
+                    ..Default::default()
+                };
+                let evidence_error = self.store.record_runtime_error_under(
+                    record.agent_id, context, publication, None).err();
+                let cleanup_error = self.abort_before_selection(
+                    &record, request_id, expected_selector_revision, &target, publication).await.err();
+                if evidence_error.is_some() || cleanup_error.is_some() {
+                    bail!("rollback failed: {original:#}; primary error evidence={evidence_error:?}; compensation={cleanup_error:?}");
                 }
             }
         }
@@ -2158,11 +2172,11 @@ impl UpdateService {
         ensure!(current.generation == record.to_generation, "rollback source is not the currently selected generation");
         let from_slot = self.live_slot.join(SLOT_DB_FILENAME);
         let previous_slot = self.state_slot(&record.from_state_ref)?;
-        let to_slot = previous_slot.join(SLOT_DB_FILENAME);
         // Verify the retained rollback closure and binary BEFORE quiescing the
         // live generation so tampering or missing custody never stops the
         // working runtime.
-        let (retained_executable, _, mut recovery) = self.verified_rollback_program(&record, &previous_slot)?;
+        let (retained_executable, retained_digest, retained_recovery) =
+            self.verified_rollback_program(&record, &previous_slot)?;
 
         // 1. Fence the newer writer: it must not produce more facts while we
         //    take its state.
@@ -2175,8 +2189,38 @@ impl UpdateService {
 
         // 2. Use the declared typed recovery/conflict units. Never overwrite
         // a conflicting task/effect closure as a generic row merge.
-        // Bring the retained copy current for its smoke. The final snapshot is
+        // Bring the fresh current-state copy through the retained program's smoke. The final snapshot is
         // taken again under the cutover permit after that subprocess exits.
+        // Never graft B's current facts onto retired A: its planned rows and
+        // exact historical selector/head are still evidence for A -> B recovery.
+        // A fresh, re-keyed consistent B copy has those facts already and grants
+        // no authority until this rollback's own selector CAS commits.
+        let candidate = slots::copy_rollback_slot_under(
+            &self.live_slot_handle(&current.generation), &self.layout(),
+            &record.from_generation, request_id, publication).map_err(anyhow::Error::from)?;
+        let to_slot = candidate.db_path.clone();
+        let artifact_dir = candidate.slot_dir.join("artifact");
+        std::fs::create_dir(&artifact_dir)?;
+        let candidate_executable = artifact_dir.join("shenko");
+        let program_bytes = std::fs::read(&retained_executable)?;
+        ensure!(Digest::blake3(&program_bytes) == retained_digest,
+            "retained rollback program changed while copied");
+        let mut program_file = std::fs::OpenOptions::new().create_new(true)
+            .write(true).open(&candidate_executable)?;
+        program_file.set_permissions(std::fs::metadata(&retained_executable)?.permissions())?;
+        std::io::Write::write_all(&mut program_file, &program_bytes)?;
+        program_file.sync_all()?;
+        drop(program_file);
+        drop(program_bytes);
+        std::fs::File::open(&artifact_dir)?.sync_all()?;
+        let mut descriptor = slots::read_slot_manifest(&candidate.slot_dir).map_err(anyhow::Error::from)?;
+        descriptor.artifact_path = Some(candidate_executable.to_string_lossy().into_owned());
+        descriptor.artifact_digest = Some(retained_digest.clone());
+        {
+            let permit = self.store.acquire_installation_permit()?;
+            slots::write_slot_manifest_under(&candidate.slot_dir, &descriptor,
+                publication, permit.as_ref()).map_err(anyhow::Error::from)?;
+        }
         let initial_import = migration::import_rollback_delta_under(&from_slot, &to_slot, &self.cas_dir, publication, None)
             .map_err(anyhow::Error::from)?;
         if !initial_import.blocked_units.is_empty() {
@@ -2184,17 +2228,38 @@ impl UpdateService {
         }
         ensure!(self.authority_snapshot()? == rollback_authority,
             "rollback authority changed during catchup");
-        recovery["authority"] = rollback_authority.clone();
-        recovery["rollback_of"] = serde_json::to_value(record.activation_id).map_err(anyhow::Error::from)?;
+        let mut recovery = serde_json::json!({
+            "schema_version": 1, "authority": rollback_authority,
+            "rollback_of": record.activation_id,
+            "retained_program_closure_ref": record.recovery_closure_ref,
+            "retained_program_state_ref": record.from_state_ref,
+            "from_slot": self.live_slot, "to_slot": candidate.slot_dir,
+            "from_artifact": current.route_authority_ref,
+            "to_artifact": {"path": candidate_executable, "digest": retained_digest},
+            "shared_cas_dir": self.cas_dir, "importer": delta_migrator_ref(),
+        });
+        // Retain the exact frozen live-helper request from the integrity-checked
+        // source closure. Offline rollback does not synthesize a request.
+        if let Some(request_ref) = retained_recovery.get("process_handoff_request_ref") {
+            recovery["process_handoff_request_ref"] = request_ref.clone();
+        }
         let rollback_recovery = self.seal_json(&recovery, "activation", "recovery-closure")?;
+        let rollback_state = self.seal_json(&serde_json::json!({
+            "schema_version": 1, "generation": record.from_generation,
+            "slot_dir": candidate.slot_dir, "db_path": candidate.db_path,
+            "watermark": initial_import.watermark,
+            "source_state_ref": current.state_ref,
+            "source_ledger_id": self.store.ledger.ledger_id(),
+        }), "activation", "state-copy")?;
 
-        // 3. Smoke the verified retained executable against the older copy
+        // 3. Smoke the verified retained executable against the new state copy
         //    exactly like a forward candidate: a failed or absent report is an
         //    error and no rollback record is created for it. The working
         //    runtime stays selected and its quiesced writers are resumed.
         let rollback_smoke = smoke::launch_smoke(
-            &retained_executable,
-            &previous_slot, &record.from_generation,
+            &candidate_executable,
+            &candidate.slot_dir,
+            &record.from_generation,
         ).await.map_err(|error| UpdateError::SmokeFailed(error.to_string()))?;
 
         let permit = InstallationDomain::open(&self.data_dir).map_err(anyhow::Error::from)?
@@ -2204,7 +2269,11 @@ impl UpdateService {
             "rollback authority changed before final selection");
         // Re-verify the retained executable bytes and sealed custody under the
         // cutover permit immediately before committing the rollback selector.
-        let (verified_executable, verified_digest, _) = self.verified_rollback_program(&record, &previous_slot)?;
+        let (_, verified_digest, _) = self.verified_rollback_program(&record, &previous_slot)?;
+        ensure!(verified_digest == retained_digest
+            && slots::read_slot_manifest(&candidate.slot_dir).map_err(anyhow::Error::from)? == descriptor
+            && Digest::blake3(&std::fs::read(&candidate_executable)?) == verified_digest,
+            "rollback candidate changed after its bounded smoke");
         let import = migration::import_rollback_delta_under(&from_slot, &to_slot, &self.cas_dir, publication, Some(&permit))
             .map_err(anyhow::Error::from)?;
         if !import.blocked_units.is_empty() {
@@ -2215,8 +2284,8 @@ impl UpdateService {
             agent_id: record.agent_id,
             from_generation: current.generation.clone(),
             to_generation: record.from_generation.clone(),
-            from_state_ref: record.to_state_ref.clone(),
-            to_state_ref: record.from_state_ref.clone(),
+            from_state_ref: current.state_ref.clone(),
+            to_state_ref: rollback_state,
             migrator_ref: delta_migrator_ref(),
             recovery_closure_ref: rollback_recovery,
             contract_revision: record.contract_revision.clone(),
@@ -2241,20 +2310,20 @@ impl UpdateService {
         };
         let rollback_record = self.store.create_activation_record_under(&rollback_record, publication, Some(&permit))?;
 
-        // 4. Swap the selector back in the older copy — its authority.
+        // 4. Grant authority to the fresh state copy running the older program.
         let old_store = Store::open_under(
-            previous_slot.join(SLOT_DB_FILENAME),
+            candidate.db_path.clone(),
             publication,
             Some(&permit),
         )
         .map_err(UpdateError::Other)?;
-        let verified_executable_str = verified_executable.to_string_lossy().into_owned();
+        let verified_executable_str = candidate_executable.to_string_lossy().into_owned();
         let rollback_route = RouteAuthority {
             schema_version: RouteAuthority::SCHEMA_VERSION,
             agent_id: record.agent_id, generation: record.from_generation.clone(),
             active_epoch: rollback_record.target_epoch, selector_revision: current.selector_revision + 1,
             data_dir: self.data_dir.to_string_lossy().into_owned(),
-            slot_dir: previous_slot.to_string_lossy().into_owned(),
+            slot_dir: candidate.slot_dir.to_string_lossy().into_owned(),
             artifact_path: verified_executable_str.clone(),
             artifact_digest: verified_digest,
             launch_command: vec![verified_executable_str, "--data-dir".into(),
@@ -2269,7 +2338,7 @@ impl UpdateService {
             selector_revision: current.selector_revision + 1,
             active_epoch: rollback_record.target_epoch,
             generation: record.from_generation.clone(),
-            state_ref: record.from_state_ref.clone(),
+            state_ref: rollback_record.to_state_ref.clone(),
             origin: ActivationOrigin::Activation {
                 activation_id: rollback_record.activation_id,
             },
@@ -2313,8 +2382,8 @@ impl UpdateService {
             .fence_head_for_handoff_under(&head, head_revision, &reason, publication, Some(&permit))
             .map_err(UpdateError::CandidateStore)?;
 
-        // 6. The route publication back to the old slot.
-        slots::publish_current_slot_under(&self.data_dir, &previous_slot, publication, &permit)
+        // 6. Publish the new state slot running the retained program.
+        slots::publish_current_slot_under(&self.data_dir, &candidate.slot_dir, publication, &permit)
             .map_err(anyhow::Error::from)?;
 
         // 7. Converge the same Activated -> Observing projection as a forward
@@ -2419,9 +2488,26 @@ impl UpdateService {
         let Some(request) = self.store.subject_quiesce(request_id)? else { return Ok(()); };
         let permit = InstallationDomain::open(&self.data_dir).map_err(anyhow::Error::from)?
             .acquire().map_err(anyhow::Error::from)?;
-        let conn = rusqlite::Connection::open_with_flags(target_slot.join(SLOT_DB_FILENAME),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(anyhow::Error::from)?;
-        let selected = shenko_store::activation::read_selector(&conn, record.agent_id)?;
+        let target_db = target_slot.join(SLOT_DB_FILENAME);
+        let selected = match std::fs::metadata(&target_db) {
+            Ok(metadata) => {
+                ensure!(metadata.is_file(), "handoff target database is not a regular file");
+                let conn = rusqlite::Connection::open_with_flags(&target_db,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(anyhow::Error::from)?;
+                shenko_store::activation::read_selector(&conn, record.agent_id)?
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                && target_slot == self.layout().rollback_slot_dir(&record.from_generation, request_id) => {
+                // This fresh rollback copy may fail before publication. Once
+                // any record names it, absence is no longer proof of no CAS.
+                for known in self.store.activation_records(record.agent_id)? {
+                    ensure!(self.state_slot(&known.to_state_ref)? != target_slot,
+                        "rollback candidate disappeared after its activation record was created");
+                }
+                None
+            }
+            Err(error) => return Err(error.into()),
+        };
         if selected.as_ref().is_some_and(|selector| selector.selector_revision > expected) {
             // The CAS already committed: old admissions MUST stay closed.
             // Deterministic completion reconciles mirror/fence/pointer.

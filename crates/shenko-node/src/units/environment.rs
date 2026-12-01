@@ -13,7 +13,7 @@ use std::cmp::Ordering;
 use super::capabilities::{
     HostRequirement, PackageDeclaration, declaration_document, declared_package_capabilities,
 };
-use super::installation::{InstalledUnit, bump_unit_selection_revision, now};
+use super::installation::{InstalledUnit, bump_unit_selection_revision, now, read_unit_selection_revision};
 use super::resolution::{
     DependencyStrength, EdgeStatus, ResolvedDependency, compare_versions, edge_matches_spec,
     selection_matches, selection_of,
@@ -161,6 +161,26 @@ pub struct EnvironmentSelector {
     pub revision: u64,
     pub previous_generation: Option<u64>,
     pub updated_at: String,
+}
+
+/// Original selection observed before runtime teardown. This is a read
+/// receipt over existing Node facts, not a new installation registry.
+#[derive(Clone, Debug)]
+pub struct UnitRetirementGuard {
+    unit_id: String,
+    revision: String,
+    artifact_digest: Digest,
+    enabled: bool,
+    selection_revision: u64,
+    environment_revision: u64,
+    environment: Option<EnvironmentSelector>,
+}
+
+impl UnitRetirementGuard {
+    pub fn unit_id(&self) -> &str { &self.unit_id }
+    pub fn revision(&self) -> &str { &self.revision }
+    pub fn artifact_digest(&self) -> &Digest { &self.artifact_digest }
+    pub fn environment(&self) -> Option<&EnvironmentSelector> { self.environment.as_ref() }
 }
 
 /// Where one unit version stands relative to the active environment.
@@ -317,6 +337,95 @@ fn environment_problems(mut problems: Vec<String>) -> String {
     problems.join("; ")
 }
 
+// Caller owns one existing installation write transaction. Validation of
+// immutable closure bytes is performed before entering this bounded write.
+fn activate_environment_in_transaction(
+    tx: &rusqlite::Transaction<'_>, record: &EnvironmentGeneration, expected_revision: u64,
+) -> Result<EnvironmentSelector> {
+    let updated_at = now();
+    let actual_revision = read_environment_revision(tx)?;
+    ensure!(actual_revision == expected_revision,
+        "UNIT_ENVIRONMENT_CONFLICT: selector revision is {actual_revision}, caller expected {expected_revision}");
+    let next_revision = expected_revision.checked_add(1).context("environment revision exhausted")?;
+    // The selector document is rewritten only when it still carries the
+    // revision the caller read: read and write happen in one immediate
+    // transaction, so a concurrent activation either wins the whole
+    // transaction or is refused here. The activation log entry lands in
+    // the same transaction as the selector it describes.
+    let (previous, revision) = match read_environment_selector(tx)? {
+        Some(selector) => {
+            ensure!(
+                selector.revision == expected_revision,
+                "UNIT_ENVIRONMENT_CONFLICT: the environment selector changed while activating (now revision {}, caller expected {expected_revision})",
+                selector.revision
+            );
+            ensure!(
+                selector.generation != record.generation,
+                "UNIT_ENVIRONMENT_ALREADY_ACTIVE: generation {} is the current environment; nothing was changed", record.generation
+            );
+            (Some(selector.generation), next_revision)
+        }
+        None => {
+            ensure!(
+                expected_revision == 0,
+                "UNIT_ENVIRONMENT_CONFLICT: this installation has no environment selector; the expected revision must be 0"
+            );
+            (None, next_revision)
+        }
+    };
+    let selector = EnvironmentSelector {
+        schema: UNIT_ENVIRONMENT_SCHEMA,
+        generation: record.generation,
+        generation_digest: record.digest.clone(),
+        revision,
+        previous_generation: previous,
+        updated_at: updated_at.clone(),
+    };
+    crate::set(tx, ENVIRONMENT_SELECTOR_KEY, &selector)?;
+    crate::set(tx, ENVIRONMENT_SELECTOR_REVISION_KEY, &revision)?;
+    crate::set(
+        tx,
+        &environment_activation_key(revision),
+        &json!({
+            "revision": revision,
+            "generation": record.generation,
+            "generation_digest": &record.digest.0,
+            "previous_generation": previous,
+            "activated_at": updated_at,
+        }),
+    )?;
+    // Publishing the environment publishes which version each unit id
+    // currently names, in the same transaction: the selector and the
+    // per-unit current pointers cannot disagree after an activation.
+    // `enabled` stays an independent installation fact, so publishing a
+    // selection never enables or disables anything.
+    for member in &record.members {
+        let enabled: Option<i64> = tx
+            .query_row(
+                "SELECT enabled FROM unit_current WHERE unit_id=?1",
+                [&member.unit_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        tx.execute(
+            "INSERT INTO unit_current(unit_id,revision,artifact_digest,enabled,updated_at) \
+             VALUES(?1,?2,?3,?4,?5) ON CONFLICT(unit_id) DO UPDATE SET \
+             revision=excluded.revision,artifact_digest=excluded.artifact_digest,\
+             updated_at=excluded.updated_at",
+            params![
+                &member.unit_id,
+                &member.revision,
+                &member.artifact_digest.0,
+                enabled.unwrap_or(1),
+                &updated_at
+            ],
+        )?;
+        bump_unit_selection_revision(tx, &member.unit_id)?;
+    }
+
+    Ok(selector)
+}
+
 impl Node {
     // ---------------------------------------------------- environment -----
 
@@ -412,7 +521,7 @@ impl Node {
 
     /// Publish a prepared generation as the current environment through one
     /// conditional update of the selector revision.
-    pub(super) fn activate_environment(&mut self, generation: u64, expected_revision: u64) -> Result<Value> {
+    fn checked_environment_generation(&self, generation: u64) -> Result<EnvironmentGeneration> {
         let record = self.environment_generation(generation)?.with_context(|| {
             format!("UNIT_ENVIRONMENT_UNKNOWN: generation {generation} was never prepared on this node")
         })?;
@@ -435,97 +544,71 @@ impl Node {
         for member in &record.members {
             self.ensure_environment_member_bytes(member)?;
         }
-        // Retained versions, resolved selections and stored unit bytes are
-        // append-only facts, so the verification above cannot be invalidated
-        // by a concurrent import before this write. The compare-and-swap is
-        // the linearization point of the activation itself.
+        Ok(record)
+    }
+
+    pub(super) fn activate_environment(&mut self, generation: u64, expected_revision: u64) -> Result<Value> {
+        let record = self.checked_environment_generation(generation)?;
         let tx = crate::installation::begin_write(&mut self.conn, self.installation.as_ref())?;
-        let updated_at = now();
-        let actual_revision = read_environment_revision(&tx)?;
-        ensure!(actual_revision == expected_revision,
-            "UNIT_ENVIRONMENT_CONFLICT: selector revision is {actual_revision}, caller expected {expected_revision}");
-        let next_revision = expected_revision.checked_add(1).context("environment revision exhausted")?;
-        // The selector document is rewritten only when it still carries the
-        // revision the caller read: read and write happen in one immediate
-        // transaction, so a concurrent activation either wins the whole
-        // transaction or is refused here. The activation log entry lands in
-        // the same transaction as the selector it describes.
-        let (previous, revision) = match read_environment_selector(&tx)? {
-            Some(selector) => {
-                ensure!(
-                    selector.revision == expected_revision,
-                    "UNIT_ENVIRONMENT_CONFLICT: the environment selector changed while activating (now revision {}, caller expected {expected_revision})",
-                    selector.revision
-                );
-                ensure!(
-                    selector.generation != generation,
-                    "UNIT_ENVIRONMENT_ALREADY_ACTIVE: generation {generation} is the current environment; nothing was changed"
-                );
-                (Some(selector.generation), next_revision)
-            }
-            None => {
-                ensure!(
-                    expected_revision == 0,
-                    "UNIT_ENVIRONMENT_CONFLICT: this installation has no environment selector; the expected revision must be 0"
-                );
-                (None, next_revision)
-            }
-        };
-        let selector = EnvironmentSelector {
-            schema: UNIT_ENVIRONMENT_SCHEMA,
-            generation,
-            generation_digest: record.digest.clone(),
-            revision,
-            previous_generation: previous,
-            updated_at: updated_at.clone(),
-        };
-        crate::set(&tx, ENVIRONMENT_SELECTOR_KEY, &selector)?;
-        crate::set(&tx, ENVIRONMENT_SELECTOR_REVISION_KEY, &revision)?;
-        crate::set(
-            &tx,
-            &environment_activation_key(revision),
-            &json!({
-                "revision": revision,
-                "generation": generation,
-                "generation_digest": &record.digest.0,
-                "previous_generation": previous,
-                "activated_at": updated_at,
-            }),
-        )?;
-        // Publishing the environment publishes which version each unit id
-        // currently names, in the same transaction: the selector and the
-        // per-unit current pointers cannot disagree after an activation.
-        // `enabled` stays an independent installation fact, so publishing a
-        // selection never enables or disables anything.
-        for member in &record.members {
-            let enabled: Option<i64> = tx
-                .query_row(
-                    "SELECT enabled FROM unit_current WHERE unit_id=?1",
-                    [&member.unit_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            tx.execute(
-                "INSERT INTO unit_current(unit_id,revision,artifact_digest,enabled,updated_at) \
-                 VALUES(?1,?2,?3,?4,?5) ON CONFLICT(unit_id) DO UPDATE SET \
-                 revision=excluded.revision,artifact_digest=excluded.artifact_digest,\
-                 updated_at=excluded.updated_at",
-                params![
-                    &member.unit_id,
-                    &member.revision,
-                    &member.artifact_digest.0,
-                    enabled.unwrap_or(1),
-                    &updated_at
-                ],
-            )?;
-            bump_unit_selection_revision(&tx, &member.unit_id)?;
-        }
+        let selector = activate_environment_in_transaction(&tx, &record, expected_revision)?;
         tx.commit()?;
-        Ok(json!({
-            "selector": selector,
-            "generation": record,
-            "activated": true,
-        }))
+        Ok(json!({"selector": selector, "generation": record, "activated": true}))
+    }
+
+    /// Freeze one unit selection and its environment in the same SQLite
+    /// read snapshot before an asynchronous runtime cleanup begins.
+    pub fn prepare_unit_retirement(&mut self, unit_id: &str) -> Result<UnitRetirementGuard> {
+        ensure!(!self.failed, "Node is in failed state");
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        let (revision, digest, enabled): (String, String, bool) = tx.query_row(
+            "SELECT revision,artifact_digest,enabled FROM unit_current WHERE unit_id=?1",
+            [unit_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional()?.context("UNIT_RETIRE_MISSING: unit is not installed")?;
+        let guard = UnitRetirementGuard {
+            unit_id: unit_id.to_owned(), revision, artifact_digest: Digest(digest), enabled,
+            selection_revision: read_unit_selection_revision(&tx, unit_id)?,
+            environment_revision: read_environment_revision(&tx)?,
+            environment: read_environment_selector(&tx)?,
+        };
+        tx.commit()?;
+        Ok(guard)
+    }
+
+    /// Compare the original unit and environment fences, optionally roll the
+    /// environment back, and disable the unit in one installation transaction.
+    /// A later writer invalidates the whole operation before either mutation.
+    pub fn retire_unit_if_current(
+        &mut self, expected: &UnitRetirementGuard, rollback_generation: Option<u64>,
+    ) -> Result<Value> {
+        ensure!(!self.failed, "Node is in failed state");
+        let rollback = rollback_generation
+            .filter(|generation| expected.environment.as_ref().map(|e| e.generation) != Some(*generation))
+            .map(|generation| self.checked_environment_generation(generation)).transpose()?;
+        let tx = crate::installation::begin_write(&mut self.conn, self.installation.as_ref())?;
+        ensure!(read_environment_revision(&tx)? == expected.environment_revision
+            && read_environment_selector(&tx)? == expected.environment,
+            "UNIT_RETIRE_ENVIRONMENT_CHANGED: original environment selection no longer matches");
+        let current: Option<(String, String, bool)> = tx.query_row(
+            "SELECT revision,artifact_digest,enabled FROM unit_current WHERE unit_id=?1",
+            [&expected.unit_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional()?;
+        ensure!(current.as_ref().is_some_and(|(revision, digest, enabled)|
+            revision == &expected.revision && digest == &expected.artifact_digest.0 && enabled == &expected.enabled)
+            && read_unit_selection_revision(&tx, &expected.unit_id)? == expected.selection_revision,
+            "UNIT_RETIRE_SELECTION_CHANGED: original unit revision, artifact or enablement no longer matches");
+        let selector = match rollback.as_ref() {
+            Some(record) => Some(activate_environment_in_transaction(&tx, record, expected.environment_revision)?),
+            None => expected.environment.clone(),
+        };
+        // The optional rollback and this disable share the same writer
+        // permit/transaction. No intervening import can replace this unit.
+        let changed = tx.execute("UPDATE unit_current SET enabled=0,updated_at=?2 WHERE unit_id=?1",
+            params![&expected.unit_id, now()])?;
+        ensure!(changed == 1, "UNIT_RETIRE_MISSING: unit disappeared during retirement");
+        bump_unit_selection_revision(&tx, &expected.unit_id)?;
+        tx.commit()?;
+        Ok(json!({"unit_id":expected.unit_id,"enabled":false,"selector":selector,
+            "retired_selection_revision":expected.selection_revision,"rolled_back":rollback.is_some()}))
     }
 
     /// Select the previous generation of the current environment through the

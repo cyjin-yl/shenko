@@ -2,8 +2,8 @@
 //! preview1 self-plugins.
 //!
 //! This closes the gap between a built WASI artifact and the live runtime:
-//! 1. Streams the artifact file once to derive both blake3 identity and sha256
-//!    provenance, verifying optional caller expectations.
+//! 1. Reads a bounded regular-file descriptor once and derives both blake3
+//!    identity and sha256 provenance from those exact bytes.
 //! 2. Inspects the actual binary WASM bytes via [`inspect_module`] so only
 //!    real runnable `wasi_snapshot_preview1` modules are admitted, and checks
 //!    declared capability requirements against actual observed imports.
@@ -17,25 +17,57 @@
 //!    recording `previous_environment_generation` so fault retirement can roll
 //!    back cleanly without deleting historical CAS/unit evidence.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use shenko_node::{
     EnvironmentRoot, Node, PackageDeclaration, UNIT_SCHEMA, UnitDescriptor, UnitExport, UnitKind,
-    UnitPackage, UnitRequest,
+    UnitPackage, UnitRequest, UnitRetirementGuard,
 };
 use shenko_store::Store;
 use shenko_types::object::{Digest, ObjectRef};
 
 use crate::artifact::{
-    ARTIFACT_STREAM_BUFFER, ArtifactPointer, CasToolContentStore, ToolArtifactKind,
-    ToolArtifactRef, stage_artifact_file, stream_identity, validate_provenance,
+    ArtifactPointer, CasToolContentStore, ToolArtifactKind,
+    ToolArtifactRef, stage_artifact_reader, stream_identity, validate_provenance,
 };
 use crate::tool::{
     TOOL_UNIT_PREFIX, ToolAbi, ToolDescriptor, ToolSource, declaration_import_problems,
     inspect_module, validate_tool_name,
 };
+
+/// The live native surface reads one finite regular module, never a device,
+/// pipe or growing stream. Chunk storage still handles modules above Node's
+/// inline limit; this cap bounds inspection and CAS verification memory.
+pub const MAX_WASI_PLUGIN_BYTES: u64 = 256 * 1024 * 1024;
+
+fn read_plugin_artifact(path: &Path) -> Result<Vec<u8>> {
+    let before = std::fs::metadata(path)
+        .with_context(|| format!("inspect WASI artifact path {}", path.display()))?;
+    ensure!(before.is_file(), "TOOL_ARTIFACT_NOT_REGULAR: artifact must be a regular file");
+    ensure!(before.len() <= MAX_WASI_PLUGIN_BYTES, "TOOL_ARTIFACT_TOO_LARGE: module exceeds {MAX_WASI_PLUGIN_BYTES} bytes");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A path can be replaced with a FIFO between metadata and open.
+        // Open without waiting, then check the actual descriptor's type.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path)
+        .with_context(|| format!("open WASI artifact {}", path.display()))?;
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file(), "TOOL_ARTIFACT_NOT_REGULAR: opened artifact is not a regular file");
+    ensure!(metadata.len() <= MAX_WASI_PLUGIN_BYTES, "TOOL_ARTIFACT_TOO_LARGE: module exceeds {MAX_WASI_PLUGIN_BYTES} bytes");
+    let mut bytes = Vec::new();
+    (&mut file).take(metadata.len() + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 == metadata.len() && file.metadata()?.len() == metadata.len(),
+        "TOOL_ARTIFACT_CHANGED: module length changed during bounded read");
+    Ok(bytes)
+}
 
 /// One verified WASI preview1 plugin installation request.
 #[derive(Debug, Clone)]
@@ -64,6 +96,8 @@ pub struct InstalledWasiPlugin {
     pub name: String,
     pub version: String,
     pub unit_id: String,
+    /// Exact Node unit identity (a chunk pointer for large modules).
+    pub unit_artifact_digest: Digest,
     pub digest: Digest,
     pub sha256: String,
     pub bytes: u64,
@@ -102,13 +136,8 @@ pub fn install_wasi_plugin(
         capabilities.validate()?;
     }
 
-    let (identity, sha256, length) = {
-        let mut file = std::fs::File::open(&request.artifact_path).with_context(|| {
-            format!("open WASI artifact {}", request.artifact_path.display())
-        })?;
-        let mut reader = std::io::BufReader::with_capacity(ARTIFACT_STREAM_BUFFER, &mut file);
-        stream_identity(&mut reader)?
-    };
+    let bytes = read_plugin_artifact(&request.artifact_path)?;
+    let (identity, sha256, length) = stream_identity(&mut bytes.as_slice())?;
     if let Some(expected) = &request.expected_digest {
         ensure!(
             expected == &identity,
@@ -125,15 +154,6 @@ pub fn install_wasi_plugin(
             request.name
         );
     }
-
-    let bytes = std::fs::read(&request.artifact_path).with_context(|| {
-        format!("read WASI artifact {}", request.artifact_path.display())
-    })?;
-    ensure!(
-        bytes.len() as u64 == length && Digest::blake3(&bytes) == identity,
-        "TOOL_ARTIFACT_DIGEST_MISMATCH:{}: artifact changed during verification",
-        request.name
-    );
 
     let inspection = inspect_module(&bytes).with_context(|| {
         format!("inspect WASI artifact {}", request.artifact_path.display())
@@ -188,7 +208,7 @@ pub fn install_wasi_plugin(
                 None,
             )
         } else {
-            let staged = stage_artifact_file(&content, &request.artifact_path, Some(sha256.clone()))?;
+            let staged = stage_artifact_reader(&content, &mut bytes.as_slice(), Some(sha256.clone()))?;
             ensure!(
                 staged.digest == identity && staged.bytes == length,
                 "TOOL_ARTIFACT_DIGEST_MISMATCH: staged chunked artifact disagrees with verified bytes"
@@ -311,6 +331,7 @@ pub fn install_wasi_plugin(
         name: request.name.clone(),
         version: request.version.clone(),
         unit_id,
+        unit_artifact_digest: unit_digest,
         digest: identity,
         sha256,
         bytes: length,
@@ -325,33 +346,18 @@ pub fn install_wasi_plugin(
     })
 }
 
-/// Disable a retired WASI tool unit and optionally roll the Node environment
-/// selector back to `rollback_environment_generation`.
+/// Atomically retire the original unit selection and optionally roll its
+/// original environment back. `expected` must be captured before any await;
+/// neither a later selector revision nor a later unit selection is adopted.
 ///
 /// The unit's historical artifact bytes and metadata stay retained in Node and
 /// CAS so prior receipts remain readable and verifiable.
 pub fn retire_wasi_tool_unit(
     node: &mut Node,
-    unit_id: &str,
+    expected: &UnitRetirementGuard,
     rollback_environment_generation: Option<u64>,
 ) -> Result<()> {
-    if let Some(target_generation) = rollback_environment_generation {
-        let Some(selector) = node.environment_selector()? else {
-            bail!(
-                "TOOL_ROLLBACK_ENVIRONMENT_MISSING: cannot restore generation {target_generation} without an active selector"
-            );
-        };
-        if selector.generation != target_generation {
-            node.handle_unit_request(UnitRequest::ActivateEnvironment {
-                generation: target_generation,
-                expected_revision: selector.revision,
-            })?;
-        }
-    }
-    node.handle_unit_request(UnitRequest::SetEnabled {
-        unit_id: unit_id.to_owned(),
-        enabled: false,
-    })?;
+    node.retire_unit_if_current(expected, rollback_environment_generation)?;
     Ok(())
 }
 
@@ -457,6 +463,22 @@ mod tests {
             let mut node = Node::open(&dir.join("node"))?;
             let tools_root = dir.join("tools");
 
+            // A native caller cannot hand the installer an unbounded device,
+            // FIFO or oversized sparse file while the lifecycle worker joins.
+            let oversized = dir.join("oversized.wasm");
+            std::fs::File::create(&oversized)?.set_len(MAX_WASI_PLUGIN_BYTES + 1)?;
+            ensure!(read_plugin_artifact(&oversized).unwrap_err().to_string().contains("TOOL_ARTIFACT_TOO_LARGE"));
+            #[cfg(unix)]
+            {
+                ensure!(read_plugin_artifact(Path::new("/dev/zero")).unwrap_err().to_string().contains("TOOL_ARTIFACT_NOT_REGULAR"));
+                let fifo = dir.join("artifact.fifo");
+                let fifo_name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes())?;
+                // SAFETY: CString owns a terminated path for this one call.
+                ensure!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) } == 0);
+                ensure!(read_plugin_artifact(&fifo).unwrap_err().to_string().contains("TOOL_ARTIFACT_NOT_REGULAR"));
+            }
+
+
             let v1_bytes = minimal_wasi_wasm(0);
             let v1_path = dir.join("calc-v1.wasm");
             std::fs::write(&v1_path, &v1_bytes)?;
@@ -547,8 +569,47 @@ mod tests {
             let (loaded_bytes, _) = tool_module(&node, &resolved)?;
             ensure!(loaded_bytes == bad_bytes);
 
+            // A separate Node writer changes this unit without moving the
+            // environment selector. The old retirement must not disable the
+            // newly installed version or roll the original environment back.
+            let stale = node.prepare_unit_retirement(&v2.unit_id)?;
+            let mut other_node = Node::open(&dir.join("node"))?;
+            install_wasi_plugin(
+                &mut other_node, &store, &tools_root,
+                &WasiPluginInstallRequest {
+                    name: "self-calc".into(), version: "0.3.0".into(),
+                    entrypoint: "/tools/self-calc".into(),
+                    source: ToolSource { uri: "local://concurrent-writer".into(),
+                        release: "0.3.0".into(), provenance: "controlled concurrent unit selection".into() },
+                    license: None, expected_digest: Some(v1_digest.clone()), expected_sha256: None,
+                    artifact_path: dir.join("calc-v1.wasm"),
+                    capabilities: PackageDeclaration::unrecorded(), sync_environment: false,
+                },
+            )?;
+            let stale_error = retire_wasi_tool_unit(&mut node, &stale, v2.previous_environment_generation)
+                .expect_err("old selection must not retire a new current version");
+            ensure!(stale_error.to_string().contains("UNIT_RETIRE_SELECTION_CHANGED"));
+            let current = node.installed_unit_fact(&v2.unit_id)?.context("new version missing")?;
+            ensure!(current.revision == "0.3.0" && current.enabled);
+            ensure!(node.environment_selector()?.context("selector missing")?.generation == 2);
+
+            // Explicitly restore the fixture's v2 environment, then prove an
+            // enablement ABA also invalidates the monotonic unit fence.
+            for generation in [1, 2] {
+                let expected_revision = other_node.environment_selector()?.context("selector missing")?.revision;
+                other_node.handle_unit_request(UnitRequest::ActivateEnvironment { generation, expected_revision })?;
+            }
+            let aba = node.prepare_unit_retirement(&v2.unit_id)?;
+            for enabled in [false, true] {
+                other_node.handle_unit_request(UnitRequest::SetEnabled { unit_id: v2.unit_id.clone(), enabled })?;
+            }
+            ensure!(retire_wasi_tool_unit(&mut node, &aba, v2.previous_environment_generation)
+                .unwrap_err().to_string().contains("UNIT_RETIRE_SELECTION_CHANGED"));
+            ensure!(node.installed_unit_fact(&v2.unit_id)?.context("restored unit missing")?.enabled);
+
             // Roll back to environment generation 1 and disable the faulted unit.
-            retire_wasi_tool_unit(&mut node, &v2.unit_id, v2.previous_environment_generation)?;
+            let retirement = node.prepare_unit_retirement(&v2.unit_id)?;
+            retire_wasi_tool_unit(&mut node, &retirement, v2.previous_environment_generation)?;
             let selector = node.environment_selector()?.context("environment selector missing")?;
             ensure!(selector.generation == 1);
             // Both CAS objects remain readable for historical receipt inspection.

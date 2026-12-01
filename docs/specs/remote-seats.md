@@ -568,7 +568,47 @@ AnswerDecision 允许 allow、deny、选项、文本、修改后的参数等适�
 
 ### tmux 窗格记录
 
-本地和 SSH 路径在读取 tmux 窗格记录时使用可打印分隔符，并将 tmux 转义后的名称和路径作为数据解码。发现和输入前检查保留原窗格、命令和进程身份。不能完整解析的本地身份记录不得用于输入。
+本地和 SSH 路径在读取 tmux 窗格记录时使用可打印分隔符，并将 tmux 转义后的名称和路径作为数据解码。发现和输入前检查保留原窗格、命令和进程身份。不能完整解析的本地或 SSH 身份记录不得用于输入。
+
+### SSH tmux 原绑定身份与重开
+
+SSH 接管在原始 `SeatLocation::Tmux` 中持久保存 `remote_identity`：显式
+`known_hosts` 文件的内容摘要，以及远端 Linux boot id、pane 与 tmux server
+各自的 PID / `/proc/<pid>/stat` start ticks、实际 socket 路径。`host` 保留
+原 user / host / port。公钥信任摘要不包含客户端私钥。原 `local_identity`
+磁盘形状不变；两条路径共用 `TmuxProcessIdentity` 进程实例结构。
+
+远端 `foreground` token 另行记录控制终端的前台进程组 leader PID / start ticks、
+session 与 tty 编号。pane 根可能是长期存活的交互 shell，不能用它的存活推断
+前台 agent 未重启。观察由远端 `/proc` 的 tpgid 定位 leader，并核对相同终端、
+session 与进程组结构；直接 exec 在 pane 根的前台进程同样允许。实例依据是
+内核身份，不以进程名名单判断，也不固定可能随正常工具执行变化的组成员全集。
+
+重开须显式提供 SSH 凭据，先核对原目标与信任摘要，再通过 SSH 读取远端的
+原 pane / server 实例和完整定位。完整匹配后沿用原 seat、原 incarnation
+与原 writer lease，并固定到原实际 socket；不以相同命令、工作目录或 pane id
+代替进程实例核验。观察和输入前再次复核原身份，证据缺失、信任变化或实例被
+替换均拒绝接管。没有原 `remote_identity`，或只记录 pane/server 而没有原
+`foreground` token 的历史条目继续可读，保持
+`durable_only`，不能将今天观察到的进程补写成过去的身份。
+
+这个核验仍是离散观察，保留上述 `check_and_input=best_effort` 与 Unknown
+边界。`remote_tmux_reopen` 集成测试以显式 `SHENKO_TMUX_SSH_TARGET=user@host:port`、
+`SHENKO_TMUX_SSH_KNOWN_HOSTS` 和 `SHENKO_TMUX_SSH_KEY` 启用，在自建 UUID socket
+上验证真实 SSH / Store 重开，以及交互 shell 保持存活时同命令前台进程重启
+后的拒绝；目标另需 bash，未配置时明确跳过。
+它不构成真实 Claude / OMP 完整问答或编码结果验收。
+
+普通 Rust CI 与 Nightly 的 `native-fixtures` 自动用
+`scripts/ci/remote_tmux_ssh.py start` 启动并真实认证一个独立 loopback OpenSSH。
+每次生成的主机/客户端密钥仅保存在 `RUNNER_TEMP` 的私有目录，不写系统
+`authorized_keys` 或 sshd 配置，也不上传私钥。认证失败直接使配置步骤失败。
+工作流始终运行 `stop`，核对原 listener 的 PID、start ticks、boot id、可执行文件
+与私有配置后，通过 pidfd 收尾该进程。原始文件和私钥目录均保留；私钥仍在
+上传范围外的 `0700` 目录中，以 `0600` 权限保存，不由该 helper 删除。
+`SHENKO_TMUX_EVIDENCE_ROOT` 将原有测试的 UUID 目录绑定到
+`.ci/evidence/remote-tmux`；成功与失败均保留 Store、CAS、原命令回执和收尾记录。
+设定该目录而没有 SSH 目标时测试拒绝跳过；本地不设时仍使用 `TMPDIR`。
 
 <a id="tmux-takeover-fencing-reconciliation-20261129"></a>
 ## 已有 tmux 座席接管与围栏边界澄清（2026-11-29）

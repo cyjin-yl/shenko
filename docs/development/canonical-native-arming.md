@@ -1,11 +1,116 @@
 # Canonical native operation arming
 
-Current reader update (2026-11-22): the direct claim-proven paired path now
-writes codec 3 with the
-[creator-key and current-successor witness](canonical-capture-budget.md#direct-native-subject-witness-2026-11-22).
-Ordinary arming still writes codec 1; retained codec 1 and 2 keep their original
-subject-step witnesses. The original arming design and verification record
-below retain their stated scope and execution-permit rules.
+Current reader update (2026-11-30): an exact original first claim scopes
+both public T1 entry points. Fresh paired T1/dispatch writes codec 6; fresh
+arm-only `arm_external_operation` writes codec 7. Both use row schema 6 with
+the [creator-key and current-successor witness](canonical-capture-budget.md#direct-native-subject-witness-2026-11-22),
+the existing typed operation/attempt predicates and the same head-progress
+predicate already used by direct T2. Arming without that verified first
+claim still writes codec 1. Retained codecs 1–5 keep their original
+interpretation, exact-head requirements and execution-permit rules.
+
+## Direct T1 and ordinary S1 progress
+
+A later real 27B observation on `65526b4` exposed a separate race in paired
+T1. The original `workspace.create` preparation retained head revision 7
+and committed step 1. Before that T1 materialized, a real S1 advanced the
+same subject to head revision 8 and committed step 2. Node chose the
+original arm as control 20, but its codec-4 row witness still required the
+old complete head. The original error journal records
+`direct native subject predecessor differs`. The apply transaction
+refused before its writes, and the chosen action had no local applied marker;
+the runtime then fenced. A concurrent `repl.list_kernels` T2 reported a
+fresh preparation head change, but that T2 was never prepared or chosen.
+The failed stores and both original action histories remain unchanged.
+
+Codecs 6 and 7 add one exact `DirectCompletionHead` selector alongside the
+original operation and attempt selectors. The sealed input still contains
+the complete original head and the independently verified first claim,
+root owner and authoring S1. At materialization the existing schema-6
+predicate permits only ordinary forward S1 progress on the same subject,
+branch, root, epoch, generation, mode and genesis. It proves the retained
+original committed step and checks the current successor through
+`read_subject`. T1 writes no head row and its postcondition preserves the
+live head. Target/root ownership, cancellation, invocation, dispatcher,
+operation/logical-key absence and attempt absence remain exact checks.
+
+Prepared recovery recognizes this head-progress rule only for new arm
+codecs 6/7. It still applies the frozen result without evaluating a handler
+or issuing a fresh execution permit. Learned recovery and duplicates
+remain factual reads. Old prepared or chosen codecs 1–5 are never upgraded,
+re-evaluated or retried as a newly authorized external effect.
+
+The existing production-authority first-claim regression now commits the
+next real S1 inside its original paused arm window, after the independent
+sibling claim. On `65526b4` plus the test-only change it must fail while
+applying that stale-head T1, before any new-codec assertions. The changed
+reader must retain the later live head, original task/operation identities,
+one chosen and locally applied T1, the duplicate's lack of a new permit,
+and the existing target-cancellation fence. This extension has not yet
+been executed at this source commit; its before/after result belongs to
+the parent integration evidence.
+
+## Arm-only first claim and independent sibling progress
+
+A real 27B journey on `0f8ebd8` stopped before its first native operation.
+The first `self.knowledge.query` called `arm_external_operation`, so its
+sealed plan had `native_dispatch=false`. The first-claim proof was previously
+selected only by the paired entry point. The ordinary call therefore froze
+all four task rows in codec 1. While its plan was prepared, an independent
+`repl.session` first claim changed a sibling from Pending/revision 0 to
+Running/revision 1. That claim applied at local commit 115 after the arm's
+preparation at 114. The arm was then chosen as control 12, but its complete
+task-table witness no longer matched. The original runtime error journal
+records `predecessor/schema differs for tasks`; the chosen-but-unapplied
+guard subsequently fenced the runtime. The other five captured tables still
+matched, and no operation, attempt or E1 existed. The failed source ledger
+and its original sealed plan must retain that history.
+
+Retained codec 5 covers only continuation of the locally applied, original
+direct-root first claim with its original operation ID. Fresh arm-only T1 now
+writes codec 7 with row schema 6 as described above; codec 5 retains its original
+exact-head semantics. It reuses the same verified claim,
+source root, authoring step, active head and current invocation as paired T1.
+The task witness contains the exact target row. `ArmOperation` still checks
+both operation ID and the target task/logical-key collision predicate;
+`ArmAttempt` still checks attempt ID and the original operation's attempts,
+including absence. Trigger/view reads outside those proofs still refuse.
+Independent sibling claims may progress without becoming artificial read
+dependencies. Target or root cancellation, changed authoring facts or authority and
+matching operation/attempt collisions remain fences.
+
+The new reader does not add a dispatch marker to arm-only T1. A current fresh
+call still receives its existing single execution permit, a duplicate returns
+only the original fact, and a separate dispatch must win its own admission.
+Prepared/learned recovery does not obtain a fresh permit. An existing codec-1
+preparation is returned unchanged, including a chosen plan that can no longer
+materialize; the new reader does not re-evaluate or repair that old result.
+Codec 5 requires `native_dispatch=false`, while retained codecs 2–4 continue
+to require their original paired dispatch marker.
+
+One focused regression extends the existing production `RuntimeAuthority`
+fixture with an exact pause after Store preparation but before Node ordering.
+It commits an actual canonical S1 with sibling delegations, claims the first,
+freezes its ordinary T1, then commits the sibling claim before releasing the
+first arm. It checks original identities, one locally applied chosen arm,
+no paired marker, a factual duplicate and the later dispatch's single win.
+A second window cancels the target at that same pause and checks that no T1
+can overwrite the cancellation. The fixture uses real Store/Node authority
+and OS threads; its model endpoint serves metadata GETs only and its arming
+helper executes no external effect.
+
+Run only this regression from the current checkout:
+
+```sh
+cargo test --offline --locked -p shenko --lib \
+  runtime_authority::tests::arm_only_first_claim_survives_sibling_claim_before_ordering \
+  -- --exact --nocapture
+```
+
+This test is a bounded concurrency/authority check. At this source commit,
+the new regression and a real-model rerun have not yet been executed. The
+parent integration run must record their results before either is called
+passed.
 
 ## Scope and reason
 
@@ -25,7 +130,9 @@ excluded. Other trusted executors keep their existing T1. Task creation,
 claim, S0 request arming, inference quota and publication transactions are not
 made canonical here.
 
-The action is `native.arm`; its codec is `store-native-arm-transition/1`.
+The action is `native.arm`; its codec family is `store-native-arm-transition`.
+The current writer emits major 6 for paired T1 and major 7 for arm-only T1
+when the original first claim is verified; otherwise it emits major 1.
 Existing `external.arm` descriptors retain their original interpretation and
 reconciliation debt. The stable action position remains the existing task
 ID plus operation logical-key digest, so a new descriptor cannot choose an
@@ -111,8 +218,8 @@ create an authoritative imported Running task, remove its import marker or
 prove foreign execution takeover. Canonical native claim and the matching
 authoritative predecessor remain separate work.
 
-The shared capture still uses conservative complete read tables and a bounded
-image budget. Unrelated progress may conflict. A formerly prepared action can
+Arming without a verified original first claim still uses conservative complete
+read tables and a bounded image budget. Unrelated progress may conflict. A formerly prepared action can
 therefore require reconciliation without having sent anything; absence of a
 dispatch marker still does not prove an armed operation had no external
 effect. Unknown results retain their existing semantics.
