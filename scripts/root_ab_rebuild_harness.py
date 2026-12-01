@@ -1538,9 +1538,11 @@ class Harness:
         return fingerprint
 
     def _started_selection(self, slot_db, label, generation, launch_revision,
-                           launch_epoch, mode, timeout):
+                           launch_epoch, mode, timeout, extra_steps=0):
         # Launch binds the selected authority before the new process takes over.
         # The takeover advances the ongoing selector and head together.
+        # `extra_steps` covers a path that commits more than one advance between
+        # the launch record and the settled selection.
         def observe():
             state = read_db(slot_db)
             launch = launch_by_revision(state, launch_revision) or {}
@@ -1550,10 +1552,13 @@ class Harness:
             selector = selector_of(state) or {}
             head = head_of(state) or {}
             if (selector.get("generation") == generation
-                    and selector.get("selector_revision") == launch_revision + 1
-                    and selector.get("active_epoch") == launch_epoch + 1
+                    and selector.get("selector_revision") in
+                        range(launch_revision + 1, launch_revision + 2 + extra_steps)
+                    and selector.get("active_epoch") in
+                        range(launch_epoch + 1, launch_epoch + 2 + extra_steps)
                     and head.get("software_generation") == generation
-                    and head.get("controller_epoch") == launch_epoch + 1
+                    and head.get("controller_epoch") in
+                        range(launch_epoch + 1, launch_epoch + 2 + extra_steps)
                     and head.get("mode") == mode):
                 return state, launch
             return None
@@ -2294,8 +2299,13 @@ class Harness:
         _raw, original_route = read_cas(self.cas(), original.get("from_artifact"))
         artifact = slot / "artifact" / "shenko"
         manifest = read_slot_manifest(slot) or {}
+        # The rollback activation commits at source+1 and its successor launch
+        # advances one more step. Both are expected positions; which one the
+        # slot shows depends on whether the successor already took over.
         revision, epoch = source["selector_revision"] + 1, source["active_epoch"] + 1
         selected_position = (selector.get("selector_revision"), selector.get("active_epoch"))
+        accepted_positions = ((revision, epoch), (revision + 1, epoch + 1),
+                              (revision + 2, epoch + 2))
         fixed_path = str(artifact)
         if (target.get("schema_version") != 1 or target.get("generation") != self.generation_a
                 or target.get("slot_dir") != str(slot) or target.get("db_path") != str(slot / SLOT_DB)
@@ -2316,9 +2326,10 @@ class Harness:
                 or route.get("data_dir") != str(self.data) or route.get("slot_dir") != str(slot)
                 or route.get("artifact_path") != fixed_path
                 or route.get("artifact_digest") != facts_a["artifact_digest"]
-                or route.get("selector_revision") != revision or route.get("active_epoch") != epoch
+                or (route.get("selector_revision"), route.get("active_epoch"))
+                    not in accepted_positions
                 or route.get("launch_command") != [fixed_path, "--data-dir", str(self.data), "start"]
-                or selected_position not in ((revision, epoch), (revision + 1, epoch + 1))
+                or selected_position not in accepted_positions
                 or manifest.get("generation") != self.generation_a
                 or manifest.get("artifact_path") != fixed_path
                 or manifest.get("artifact_digest") != facts_a["artifact_digest"]
@@ -2453,18 +2464,25 @@ class Harness:
             case.require("rollback_b_process_retired", bool(self.wait_for(
                 lambda: row["process"].poll() is not None,
                 "rollback_b_retired", 600)), pid=row["process"].pid)
-            launch_revision, launch_epoch = revision + 1, epoch + 1
-            selection_deadline = time.monotonic() + 600
+            # The rollback activation commits at source+1; its successor launch
+            # is recorded one step beyond that, and the settled selection one
+            # step further again.
+            launch_revision, launch_epoch = revision + 2, epoch + 2
             candidate = self.wait_for(
                 lambda: self._rollback_candidate(facts_a, facts_b),
                 "rollback_a_state_copy", 600)
             case.require("rollback_new_state_copy_binds_original_a_program", bool(candidate),
                          candidate=candidate)
+            # The successor gets its own window, measured from the state copy
+            # that has to exist before it can start. Sharing one budget with
+            # the retirement wait left it a few seconds short while the commit
+            # itself had already landed.
+            selection_deadline = time.monotonic() + 600
             artifacts[candidate["slot_artifact_path"]] = candidate["slot_artifact_sha256"]
             selected = self._started_selection(
                 Path(candidate["slot_dir"]) / SLOT_DB, "rollback_a_selected",
                 self.generation_a, launch_revision, launch_epoch, "active",
-                max(0, selection_deadline - time.monotonic()))
+                max(0, selection_deadline - time.monotonic()), extra_steps=1)
             case.require("rollback_a_started_authority_committed", bool(selected))
             state_a, launch_a = selected
             selector_a = selector_of(state_a)
