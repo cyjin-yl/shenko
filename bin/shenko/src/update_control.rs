@@ -269,7 +269,14 @@ fn exec_selected(data_dir: &Path, selector: &shenko_types::activation::Activatio
         let error = std::process::Command::new(&route.artifact_path).arg("--data-dir").arg(data_dir).arg("start")
             .env("SHENKO_INHERITED_RUNTIME_OWNER", fd.to_string())
             .env("SHENKO_SELECTED_LAUNCH_REVISION", selector.selector_revision.to_string()).exec();
-        return Err(error).context("selected successor exec failed; committed selector remains recoverable");
+        // This process is the only witness: a committed selector with no
+        // successor is otherwise indistinguishable from a crash.
+        let failure = format!("selected successor exec failed: {error}");
+        let _ = private_write(&data_dir.join(format!("update-handoff-exec-failed-{}.json", EntityId::new())),
+            serde_json::to_string(&serde_json::json!({"generation":selector.generation,
+                "selector_revision":selector.selector_revision,"active_epoch":selector.active_epoch,
+                "artifact_path":route.artifact_path,"error":failure.clone()}))?.as_bytes());
+        return Err(anyhow::anyhow!(failure)).context("committed selector remains recoverable");
     }
     #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))] {
         let _ = owner;
