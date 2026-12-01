@@ -5,6 +5,7 @@
 //! the acceptance predicate of a send. The durable intent, attempt and
 //! receipt live in the shared Store, so every channel uses one ledger.
 pub mod attachments;
+pub mod backfill;
 pub mod channel;
 pub mod client;
 pub mod config;
@@ -14,6 +15,7 @@ pub mod outbound;
 pub mod spool;
 
 pub use attachments::ParsedMessage;
+pub use backfill::BackfillSummary;
 pub use doctor::{NapCatDoctorReport, probe_napcat};
 pub use shenko_types::channel::{AttachmentError, ResolvedAttachment, MAX_ATTACHMENT_BYTES};
 pub use channel::{

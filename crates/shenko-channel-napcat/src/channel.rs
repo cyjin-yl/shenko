@@ -251,7 +251,7 @@ impl ChannelPlugin for NapCatChannel {
             notes: vec![
                 "this plugin calls only send_group_msg and send_private_msg: it offers neither editing nor retracting, because it cannot produce either".to_string(),
                 "there is no typing action in the OneBot actions this plugin calls, and one reply is one effect".to_string(),
-                "QQ renders no markup: the body is plain text and Markdown markers are downgraded before the send; a mention and a quote travel as their own segments".to_string(),
+                "QQ renders no markup: the body is plain text and Markdown markers are downgraded before the send; write @<QQ号> (leading or inline) for a real QQ mention segment and [quote:<message_id>] to quote a message".to_string(),
                 "the account scope is this bot's own QQ number: the platform addresses messages by number, and the plugin only ever acts as itself".to_string(),
                 "QQ groups and private chats are the two scopes; there are no threads and no guild channels here".to_string(),
                 "proactive reachability is declared but unverified against a live platform: no real NapCat/QQ account has run an unsolicited send through this plugin, and the passive reply window and the rate limit of this route are not measured; the QQ-official route records its window and its rate limit as variable platform facts, so this route is in the same unknown state".to_string(),

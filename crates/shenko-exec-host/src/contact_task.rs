@@ -602,7 +602,7 @@ impl NapCatContactsHandler {
         let input_ref = self.seal(&frozen, "napcat-contacts-frozen-input")?;
         let (mut operation, mut attempt) =
             self.operation_parts(&invocation, input_ref)?;
-        if let Some(existing) = self.store.arm_external_operation(
+        if let Some(existing) = self.store.arm_native_operation_for_dispatch(
             &invocation.task_invocation,
             &mut operation,
             &mut attempt,
@@ -1003,6 +1003,11 @@ mod tests {
         // 2. A frame answering for a different login identity — even with no
         // top-level self_id — is a real observation, never this bot's data.
         let (task2, inv2, op2) = make_task(&handler)?;
+        let root_task2 = match &task2.owner {
+            TaskOwner::Task { id } => *id,
+            _ => unreachable!("contacts task owner is always a task"),
+        };
+        install_subject_head(&store, task2.agent_id, root_task2);
         let mut batch = WriteBatch::new();
         batch.task_upserts.push(task2.clone());
         store.commit(batch).unwrap();
@@ -1038,6 +1043,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("shenko-contacts-fail-{}", EntityId::new()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap());
+        store.start_subject_dispatcher().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = NapCatConfig {
             ws_url: format!("ws://{}", listener.local_addr().unwrap()),
@@ -1110,6 +1116,11 @@ mod tests {
         input: serde_json::Value,
     ) -> Result<serde_json::Value> {
         let (task, inv, op) = make_task(handler)?;
+        let root_task = match &task.owner {
+            TaskOwner::Task { id } => *id,
+            _ => unreachable!("contacts task owner is always a task"),
+        };
+        install_subject_head(store, task.agent_id, root_task);
         let mut batch = WriteBatch::new();
         batch.task_upserts.push(task.clone());
         store.commit(batch).unwrap();
@@ -1135,6 +1146,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (db, cas) = (dir.join("shenko.db"), dir.join("cas"));
         let store = Arc::new(Store::open(db.clone(), cas.clone()).unwrap());
+        store.start_subject_dispatcher().unwrap();
         let (client, _events, _actions) = NapCatClient::new(NapCatConfig {
             bot_qq: 9,
             ..Default::default()
@@ -1142,6 +1154,11 @@ mod tests {
         let handler = NapCatContactsHandler::new(store.clone(), Arc::new(client));
         let input = json!({"op":"groups","limit":10});
         let (task, task_invocation, operation_id) = make_task(&handler)?;
+        let root_task = match &task.owner {
+            TaskOwner::Task { id } => *id,
+            _ => unreachable!("contacts task owner is always a task"),
+        };
+        install_subject_head(&store, task.agent_id, root_task);
         let mut batch = WriteBatch::new();
         batch.task_upserts.push(task.clone());
         store.commit(batch).unwrap();
@@ -1151,7 +1168,7 @@ mod tests {
         let (mut operation, mut attempt) = handler.operation_parts(&inv, input_ref).unwrap();
         assert!(
             store
-                .arm_external_operation(&task_invocation, &mut operation, &mut attempt)
+                .arm_native_operation_for_dispatch(&task_invocation, &mut operation, &mut attempt)
                 .unwrap()
                 .is_none()
         );

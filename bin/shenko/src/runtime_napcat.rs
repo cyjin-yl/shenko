@@ -61,6 +61,7 @@ pub(super) async fn install(input: NapCatInstall<'_>) -> Result<Option<cordis_co
             admin_qq: napcat_admin_qq.clone(),
             file_root: napcat_file_root.clone(),
             file_host: napcat_file_host.clone(),
+            backfill_on_reconnect: true,
             ..Default::default()
         };
         // 独立接收域先落盘；打开失败停止启动，绝不降级到内存。

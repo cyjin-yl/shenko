@@ -539,13 +539,23 @@ impl IngressSpool {
     }
 
     pub fn record_disconnect(&self) -> Result<()> {
+        self.record_disconnect_at(Utc::now())
+    }
+
+    /// Record an uncovered ingress interval starting at `disconnected_at`.
+    ///
+    /// A clean shutdown stamps the disconnect time when it stops; an abrupt
+    /// crash recovery can anchor the startup gap to the last durably observed
+    /// event or connectivity heartbeat so reconnect backfill covers the true
+    /// offline window.
+    pub fn record_disconnect_at(&self, disconnected_at: DateTime<Utc>) -> Result<()> {
         self.mutate(|tx| {
             let mut cursor = read_cursor(tx)?;
             let gap = IngressGap {
                 gap_id: EntityId::new(),
                 provider: cursor.provider.clone(),
                 account: cursor.account,
-                disconnected_at: Utc::now(),
+                disconnected_at,
                 reconnected_at: None,
                 status: GapStatus::Open,
             };
@@ -571,6 +581,83 @@ impl IngressSpool {
                 }
             }
             Ok(())
+        })
+    }
+
+    /// The latest timestamp this spool durably observed either an inbound
+    /// event or a connectivity frame, or `None` for a brand-new spool.
+    pub fn last_observed_at(&self) -> Result<Option<DateTime<Utc>>> {
+        let backend = self.backend.lock();
+        ensure!(!backend.failed, "接收库 handle 已失效，必须重开");
+        let last_event_at: Option<DateTime<Utc>> = backend
+            .connection
+            .query_row(
+                "SELECT body FROM ingress_events ORDER BY seq DESC LIMIT 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|body| -> Result<DateTime<Utc>> {
+                Ok(serde_json::from_str::<SpooledEvent>(&body)?.received_at)
+            })
+            .transpose()?;
+        let last_meta_at: Option<DateTime<Utc>> = backend
+            .connection
+            .query_row(
+                "SELECT body FROM ingress_meta ORDER BY seq DESC LIMIT 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|body| -> Result<DateTime<Utc>> {
+                Ok(serde_json::from_str::<MetaObservation>(&body)?.observed_at)
+            })
+            .transpose()?;
+        Ok(match (last_event_at, last_meta_at) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        })
+    }
+
+    /// Gaps currently awaiting reconciliation after a reconnect.
+    pub fn reconciling_gaps(&self) -> Result<Vec<IngressGap>> {
+        Ok(self
+            .gaps()?
+            .into_iter()
+            .filter(|gap| gap.status == GapStatus::Reconciling)
+            .collect())
+    }
+
+    /// Transition the listed `Reconciling` gaps to their settled status
+    /// (`Acknowledged` when history reconciliation covered the window cleanly,
+    /// or `FilledPartially` when coverage was incomplete or an error occurred).
+    pub fn settle_reconciling_gaps(
+        &self,
+        gap_ids: &[EntityId],
+        status: GapStatus,
+    ) -> Result<usize> {
+        ensure!(
+            matches!(status, GapStatus::Acknowledged | GapStatus::FilledPartially),
+            "gap 结算状态必须是 Acknowledged 或 FilledPartially"
+        );
+        if gap_ids.is_empty() {
+            return Ok(0);
+        }
+        self.mutate(|tx| {
+            let mut updated = 0usize;
+            for mut gap in read_gaps(tx)? {
+                if gap.status == GapStatus::Reconciling && gap_ids.contains(&gap.gap_id) {
+                    gap.status = status;
+                    tx.execute(
+                        "UPDATE ingress_gaps SET body=?1 WHERE gap_id=?2",
+                        params![serde_json::to_string(&gap)?, gap.gap_id.to_string()],
+                    )?;
+                    updated += 1;
+                }
+            }
+            Ok(updated)
         })
     }
 
