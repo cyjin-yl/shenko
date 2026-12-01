@@ -189,6 +189,27 @@ def seal_file(root: Path, relative: str, value) -> dict:
     return {"path": relative, "sha256": file_sha256(path)}
 
 
+def owner_is_free(data: Path) -> bool:
+    """Whether a new runtime could take ownership of this installation now.
+
+    Mirrors the product's own admission: try the same non-blocking exclusive
+    lock on the data directory and release it immediately. A held lock is the
+    only thing that turns a fresh start into EAGAIN.
+    """
+    import fcntl
+    try:
+        fd = os.open(str(data), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
 def binding_of(path: Path, base: Path) -> dict:
     try:
         shown = str(path.resolve().relative_to(base.resolve()))
@@ -1991,6 +2012,11 @@ class Harness:
         case.require("launcher_artifact_exists", launcher_artifact.is_file(),
                      artifact=str(launcher_artifact))
 
+        # SIGKILL ends the process, not necessarily its flock release or the
+        # runtime owner's directory descriptor. A relaunch that arrives before
+        # the kernel finishes that teardown fails with EAGAIN from
+        # RuntimeOwner::try_acquire, so wait for the owner to be free first.
+        self.wait_for(lambda: owner_is_free(self.data), "relaunch_owner_free", 120)
         row = self.spawn_runtime("relaunch", artifact=launcher_artifact)
         launch_revision = facts_b["selector_revision"]
         launch_epoch = facts_b["selector_epoch"]
