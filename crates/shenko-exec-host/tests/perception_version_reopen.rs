@@ -24,7 +24,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};
 use parking_lot::Mutex;
 use shenko_awareness_core::{
-    ArchivedPerceptionSource, CognitionCatalog, INSTALLATION_UNITS, INSTALLATION_UNITS_SOURCE, INSTALLATION_UNITS_TARGET,
+    ArchivedPerceptionSource, CognitionCatalog, HOST_CLOCK, INSTALLATION_UNITS, INSTALLATION_UNITS_SOURCE, INSTALLATION_UNITS_TARGET,
     PerceptionBinding, PerceptionFact, PerceptionObserver, PerceptionRegistry, PerceptionStatus,
     PerceptionPerspective, bind_builtin_perception_sources, cognition_package_root,
     parse_cognition_entry, reconcile_builtin_perception_sources, seed_packages,
@@ -190,9 +190,15 @@ const STATE_CHANGING_UNIT: &str = "---\nid: awareness.consumer.state-change\nver
 fn distinct_installation_observations_keep_their_own_lineage() -> Result<()> {
     let sandbox = Sandbox::open("lineage")?;
     let bound = bind_builtin_perception_sources(Arc::clone(&sandbox.node), sandbox.catalog.perception())?;
-    ensure!(
-        bound.len() == 1 && bound[0] == format!("{INSTALLATION_UNITS}@0.1.0"),
-        "the shipped perception source binds exactly its installed revision: {bound:?}"
+    // Each shipped unit has its own source and binds its own installed
+    // revision; the set is not required to be a single unit.
+    let mut expected = vec![format!("{INSTALLATION_UNITS}@0.1.0"),
+                            format!("{HOST_CLOCK}@0.1.0")];
+    expected.sort();
+    let mut actual = bound.clone();
+    actual.sort();
+    ensure!(actual == expected,
+        "every shipped perception source binds its installed revision: {bound:?}"
     );
     let binding = sandbox.binding(INSTALLATION_UNITS)?;
     ensure!(binding.unit_id == INSTALLATION_UNITS, "unexpected binding {binding:?}");
@@ -434,7 +440,7 @@ fn an_expired_observation_is_never_upgraded_to_current() -> Result<()> {
 fn an_updated_installation_units_version_retires_the_old_source() -> Result<()> {
     let sandbox = Sandbox::open("retire")?;
     let bound = bind_builtin_perception_sources(Arc::clone(&sandbox.node), sandbox.catalog.perception())?;
-    ensure!(bound == vec![format!("{INSTALLATION_UNITS}@0.1.0")], "seed revision bound: {bound:?}");
+    ensure!(bound.contains(&format!("{INSTALLATION_UNITS}@0.1.0")), "seed revision bound: {bound:?}");
     let old = sandbox.binding(INSTALLATION_UNITS)?;
     let old_status = sandbox.catalog.perception().observe(&old);
     ensure!(
@@ -630,7 +636,7 @@ fn a_fresh_process_is_unbound_until_it_rebinds() -> Result<()> {
     let sandbox = Sandbox::open("reopen")?;
     let node_id = sandbox.node.lock().local_node_id()?.context("the parent node is initialized")?;
     let bound = bind_builtin_perception_sources(Arc::clone(&sandbox.node), sandbox.catalog.perception())?;
-    ensure!(bound == vec![format!("{INSTALLATION_UNITS}@0.1.0")], "seed revision bound: {bound:?}");
+    ensure!(bound.contains(&format!("{INSTALLATION_UNITS}@0.1.0")), "seed revision bound: {bound:?}");
     let binding = sandbox.binding(INSTALLATION_UNITS)?;
     let status = sandbox.catalog.perception().observe(&binding);
     let PerceptionStatus::Observed { fact } = &status else {
