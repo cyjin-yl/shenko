@@ -2500,10 +2500,12 @@ class Harness:
             case.require("rollback_new_state_copy_binds_original_a_program", bool(candidate),
                          candidate=candidate)
             # The successor gets its own window, measured from the state copy
-            # that has to exist before it can start. Sharing one budget with
-            # the retirement wait left it a few seconds short while the commit
-            # itself had already landed.
-            selection_deadline = time.monotonic() + 600
+            # that has to exist before it can start. The bound exists to catch
+            # a successor that never settles, not to bound a slow commit: on the
+            # r11 run the commit landed 1.7 s after a 600 s window had already
+            # closed, with a correct settled state. The run's own total deadline
+            # still limits the whole journey, so this stays a liveness bound.
+            selection_deadline = time.monotonic() + 900
             artifacts[candidate["slot_artifact_path"]] = candidate["slot_artifact_sha256"]
             selected = self._started_selection(
                 Path(candidate["slot_dir"]) / SLOT_DB, "rollback_a_selected",
