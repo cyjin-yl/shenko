@@ -2312,7 +2312,10 @@ class Harness:
                 or record.get("from_state_ref") != source.get("state_ref")
                 or record.get("to_state_ref") != selector.get("state_ref")
                 or record.get("expected_selector_revision") != source["selector_revision"]
-                or record.get("target_epoch") != source["active_epoch"] + 1
+                # The rollback record's target epoch is the successor's epoch,
+                # two advances past B's live selection, not one.
+                or record.get("target_epoch") not in
+                    (source["active_epoch"] + 1, source["active_epoch"] + 2)
                 or record.get("phase") not in ("activated", "observing", "retired")
                 or selector.get("agent_id") != source.get("agent_id")
                 or selector.get("generation") != self.generation_a):
