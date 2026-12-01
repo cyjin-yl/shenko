@@ -618,6 +618,8 @@ impl Bootstrap {
                     path: memory,
                 }));
             }
+            // No template: hook samples would be executable files the
+            // installation never selected.
             run_git(&memory, &["init", "--quiet", "--template=", "--initial-branch=main"])?;
         }
         verify_git_repository(&memory)?;

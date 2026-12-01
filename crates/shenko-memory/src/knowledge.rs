@@ -35,6 +35,9 @@ impl GitKnowledgeStore {
             .with_context(|| format!("create memory knowledge root {}", root.display()))?;
         let store = Self { root, projection: std::sync::Mutex::new(()) };
         if !store.root.join(".git").exists() {
+            // No template: `git init` otherwise copies executable hook samples
+            // into `.git/hooks`, which then look like programs the installation
+            // never selected.
             store.run_git(&["init", "--quiet", "--template=", "--initial-branch=main"])?;
         }
         store.run_git(&["rev-parse", "--show-toplevel"])?;
@@ -289,6 +292,25 @@ mod tests {
         }
         builder.create(&dir).unwrap();
         dir
+    }
+
+    /// Initializing the memory repository must not seed executable programs.
+    ///
+    /// `git init` copies hook samples from the system template unless the
+    /// template is disabled, and those samples arrive executable. The
+    /// installation then holds programs it never selected, which the matched
+    /// A/B rebuild refuses in the B slot (AB-07).
+    #[test]
+    fn open_leaves_no_executable_hook_samples() {
+        let root=native_root("hooks");
+        let knowledge=root.join("knowledge");
+        GitKnowledgeStore::open(knowledge.clone()).unwrap();
+        let hooks=knowledge.join(".git").join("hooks");
+        let seeded:Vec<String>=std::fs::read_dir(&hooks).map(|entries|entries
+            .filter_map(|entry|entry.ok())
+            .map(|entry|entry.file_name().to_string_lossy().into_owned())
+            .collect()).unwrap_or_default();
+        assert!(seeded.is_empty(),"git init seeded hook samples: {seeded:?}");
     }
 
     #[test]

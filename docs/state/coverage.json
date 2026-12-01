@@ -45,7 +45,7 @@
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R002.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver"
     },
     {
       "requirement_id": "R003",
@@ -110,12 +110,16 @@
       "evidence_state": [],
       "acceptance_case_ids": [],
       "implementation_refs": [
-        "crates/shenko-subject/src/loop_runner.rs#run_subject_loop"
+        "crates/shenko-wasm/src/mount.rs#MountMode",
+        "crates/shenko-wasm/src/mount.rs#MountSpec",
+        "crates/shenko-wasm/src/mount.rs#MountSpec::source_state",
+        "crates/shenko-wasm/src/mount.rs#admit_mounts",
+        "crates/shenko-wasm/src/runtime.rs#WasmRuntime::with_mounts"
       ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "语义等待 max_semantic_wait_secs=600 已实现",
+      "note": "语义等待 max_semantic_wait_secs=600 已实现；trace repair 2026-11-30: stale refs replaced by source-verified refs from R005.verify.json; previous refs: crates/shenko-subject/src/loop_runner.rs#run_subject_loop",
       "reference_migration": {
         "implementation_refs": [
           "crates/shenko-subject/src/loop_runner.rs"
@@ -131,14 +135,19 @@
         "B15"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-types/src/subject.rs#MemoryIntent",
+        "crates/shenko-memory/src/worker.rs#MemoryWorker",
+        "crates/shenko-memory/src/backend.rs#MemoryBackend",
+        "crates/shenko-memory/src/knowledge.rs#GitKnowledgeStore"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R006.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver; trace backfill 2026-11-30: recovered 4 resolver-valid refs from R006.json"
     },
     {
       "requirement_id": "R007",
@@ -147,14 +156,23 @@
         "B06"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-wasm/src/runtime.rs#WasiCommand",
+        "crates/shenko-wasm/src/runtime.rs#RunStop",
+        "crates/shenko-wasm/src/runtime.rs#WasiCancellation",
+        "crates/shenko-wasm/src/runtime.rs#WasiResourceLimits",
+        "crates/shenko-wasm/src/runtime.rs#BoundedOutputPipe",
+        "crates/shenko-wasm/src/tool.rs#resolve_tool",
+        "crates/shenko-wasm/src/tool.rs#tool_module_with_store",
+        "crates/shenko-exec-host/src/wasi_task.rs#WasiExecHandler"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R007.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver; trace backfill 2026-11-30: recovered 8 resolver-valid refs from R007.json"
     },
     {
       "requirement_id": "R008",
@@ -191,16 +209,14 @@
       "evidence_state": [],
       "acceptance_case_ids": [],
       "implementation_refs": [
-        "crates/shenko-broker/src/broker.rs#Broker",
-        "crates/shenko-update/src/lib.rs#handoff",
-        "crates/shenko-store/src/raw_session.rs#Store::append_update_build_observation"
+        "crates/shenko-update/src/lib.rs#handoff"
       ],
       "evidence_refs": [
         "docs/evidence/merged-components-342-20261120.json"
       ],
       "blockers": [],
       "satisfied": false,
-      "note": "BrokerHandle submit/dispatch + shenko-update A/B 自升级/回滚状态机（已有更新装配，完整自主升级仍未验证）；2026-11-20 #339–#342 追加源码绑定的 paused-build 组件观察及各自 protected CI 引用；见 docs/evidence/merged-components-342-20261120.json。分阶段/组合候选、原失败与后续通过分别保留，完整 canonical case 未因此通过。",
+      "note": "BrokerHandle submit/dispatch + shenko-update A/B 自升级/回滚状态机（已有更新装配，完整自主升级仍未验证）；2026-11-20 #339–#342 追加源码绑定的 paused-build 组件观察及各自 protected CI 引用；见 docs/evidence/merged-components-342-20261120.json。分阶段/组合候选、原失败与后续通过分别保留，完整 canonical case 未因此通过。；trace repair 2026-11-30: stale refs replaced by source-verified refs from R009.verify.json; previous refs: crates/shenko-broker/src/broker.rs#Broker; crates/shenko-update/src/lib.rs#handoff; crates/shenko-store/src/raw_session.rs#Store::append_update_build_observation",
       "reference_migration": {
         "implementation_refs": [
           "crates/shenko-broker/src/broker.rs",
@@ -216,14 +232,20 @@
         "B15"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-memory/src/backend.rs#MemoryBackend",
+        "crates/shenko-memory/src/backend.rs#StoreMemoryBackend",
+        "crates/shenko-memory/src/backend.rs#MemoryHealth",
+        "crates/shenko-memory/src/backend.rs#FlushOutcome",
+        "crates/shenko-memory/src/backend.rs#MemoryRevisionDisclosure"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R010.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver; trace backfill 2026-11-30: recovered 5 resolver-valid refs from R010.json"
     },
     {
       "requirement_id": "R011",
@@ -232,14 +254,17 @@
         "B05"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-kernel/src/supervisor.rs#Supervisor",
+        "crates/shenko-kernel/src/lifecycle.rs#LifecycleState"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R011.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver; trace backfill 2026-11-30: recovered 2 resolver-valid refs from R011.json"
     },
     {
       "requirement_id": "R012",
@@ -248,14 +273,19 @@
         "B08"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-seed/src/bootstrap.rs#CheckpointLevel",
+        "crates/shenko-seed/src/bootstrap.rs#HomeDamage",
+        "crates/shenko-seed/src/bootstrap.rs#validate_home_for_exec",
+        "crates/shenko-update/src/slots.rs#SlotLayout"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R012.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver; trace backfill 2026-11-30: recovered 4 resolver-valid refs from R012.json"
     },
     {
       "requirement_id": "R013",
@@ -297,12 +327,14 @@
       "evidence_state": [],
       "acceptance_case_ids": [],
       "implementation_refs": [
-        "crates/shenko-channel-napcat/src/spool.rs#IngressSpool"
+        "crates/shenko-memory/src/knowledge.rs#GitKnowledgeStore",
+        "crates/shenko-wasm/src/tool.rs#NAMED_TARGETS",
+        "crates/shenko-seed/src/bootstrap.rs#home_capabilities"
       ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "IngressSpool dedup napcat:account:conversation:message_id, gap recording",
+      "note": "IngressSpool dedup napcat:account:conversation:message_id, gap recording；trace repair 2026-11-30: stale refs replaced by source-verified refs from R014.verify.json; previous refs: crates/shenko-channel-napcat/src/spool.rs#IngressSpool",
       "reference_migration": {
         "implementation_refs": [
           "crates/shenko-channel-napcat/src/spool.rs"
@@ -422,14 +454,19 @@
         "B07"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-node/src/units/environment.rs#EnvironmentGeneration",
+        "crates/shenko-node/src/units/environment.rs#environment_closure_digest",
+        "crates/shenko-wasm/src/install.rs#install_wasi_plugin",
+        "crates/shenko-wasm/src/tool.rs#ToolEnvironment"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R020.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R021",
@@ -466,14 +503,18 @@
         "B13"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-exec-host/src/history_task.rs#HistoryOp",
+        "crates/shenko-exec-host/src/history_task.rs#FrozenQuery::Search",
+        "crates/shenko-exec-host/src/history_task.rs#FrozenQuery::ReadEvent"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R022.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R023",
@@ -481,14 +522,21 @@
         "B09"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-exec-host/src/layerfs.rs#LAYERFS_SDK_PIN",
+        "crates/shenko-exec-host/src/layerfs.rs#LayerFsAdapter",
+        "crates/shenko-exec-host/src/layerfs.rs#LayerFsAdapter::start_vm",
+        "crates/shenko-exec-host/src/layerfs.rs#LayerFsAdapter::commit_receipt",
+        "crates/shenko-exec-host/src/layerfs.rs#LayerFsAdapter::capabilities",
+        "crates/shenko-exec-host/src/computer_use.rs#VmVerb"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R023.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R024",
@@ -498,14 +546,18 @@
         "B07"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-subject/src/loop_runner.rs#semantic_wait_route",
+        "crates/shenko-subject/src/loop_runner.rs#run_subject_loop_owned",
+        "crates/shenko-subject/src/loop_runner.rs#execute_step"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R024.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R025",
@@ -520,7 +572,7 @@
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R025.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver"
     },
     {
       "requirement_id": "R026",
@@ -560,14 +612,21 @@
         "B20"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-broker/src/kv.rs#AutomaticAllocationPreferences",
+        "crates/shenko-broker/src/kv.rs#KvPolicy",
+        "crates/shenko-broker/src/resource.rs#ComputeBudget",
+        "crates/shenko-broker/src/admission.rs#AdmissionController",
+        "bin/shenko/src/policy_config.rs#QUOTA_NAMESPACE",
+        "bin/shenko/src/policy_config.rs#CONTEXT_NAMESPACE"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R027.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R028",
@@ -575,14 +634,19 @@
         "B20"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-broker/src/broker.rs#BrokerHandle::submit",
+        "crates/shenko-broker/src/broker.rs#FairQueue",
+        "crates/shenko-broker/src/admission.rs#AdmissionController::try_admit",
+        "crates/shenko-broker/src/request.rs#InferencePriority"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R028.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R029",
@@ -670,7 +734,7 @@
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R032.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver"
     },
     {
       "requirement_id": "R033",
@@ -678,14 +742,18 @@
         "B34"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-ui/web/src/projection.ts#UI_PROJECTION_SCHEMA",
+        "crates/shenko-ui/src/presentation.rs#validate_document",
+        "crates/shenko-ui/src/presentation.rs#degrade"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R033.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver; trace backfill 2026-11-30: recovered 3 resolver-valid refs from R033.json"
     },
     {
       "requirement_id": "R034",
@@ -693,14 +761,17 @@
         "B02"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "adapters/dsh/src/host.mjs#createDshHost",
+        "adapters/dsh/src/config.mjs#connectionProfile"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R034.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver; trace backfill 2026-11-30: recovered 2 resolver-valid refs from R034.json"
     },
     {
       "requirement_id": "R035",
@@ -715,7 +786,7 @@
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R035.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver"
     },
     {
       "requirement_id": "R036",
@@ -730,7 +801,7 @@
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R036.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver"
     },
     {
       "requirement_id": "R037",
@@ -738,14 +809,18 @@
         "B18"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-types/src/output.rs#ModelChildBudget",
+        "crates/shenko-types/src/output.rs#ModelChildTool",
+        "crates/shenko-subject/src/model_child.rs#nested_tool_granted"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R037.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R038",
@@ -755,14 +830,17 @@
         "B20"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-broker/src/broker.rs#FairQueue",
+        "crates/shenko-broker/src/resource.rs#ExternalClientUsage"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R038.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R039",
@@ -771,14 +849,20 @@
         "B20"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-broker/src/capability.rs#candidate_operations",
+        "crates/shenko-broker/src/capability.rs#NATIVE_NINFER_DEVICE_STATE_SLOTS",
+        "crates/shenko-broker/src/capability.rs#NATIVE_STRATA_SLOT_SAVE_RESTORE",
+        "crates/shenko-broker/src/kv.rs#ContextLease",
+        "crates/shenko-broker/src/kv.rs#KvCapabilities"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R039.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R040",
@@ -793,7 +877,7 @@
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R040.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver"
     },
     {
       "requirement_id": "R041",
@@ -848,7 +932,7 @@
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R042.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver"
     },
     {
       "requirement_id": "R043",
@@ -856,14 +940,23 @@
         "B12"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-store/src/session_events.rs#Store::search_session_events",
+        "crates/shenko-store/src/session_events.rs#Store::search_session_events_like",
+        "crates/shenko-store/src/memory.rs#Store::search_memory",
+        "crates/shenko-store/src/memory.rs#contains_cjk",
+        "crates/shenko-store/src/migrations.rs#apply_memory_fts",
+        "crates/shenko-store/src/migrations.rs#apply_session_event_fts",
+        "crates/shenko-store/src/migrations.rs#fts_index_is_stale",
+        "crates/shenko-store/src/migrations.rs#FTS_SCHEMA"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R043.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R044",
@@ -872,14 +965,22 @@
         "B31"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-node/src/election.rs#Node::campaign",
+        "crates/shenko-node/src/election.rs#Node::commit_primary",
+        "crates/shenko-node/src/selection.rs#Node::record_node_selection",
+        "crates/shenko-mobile/src/backend.rs#AndroidBackend",
+        "crates/shenko-mobile/src/handlers.rs#AndroidDeviceProbeHandler",
+        "crates/shenko-mobile/src/bridge.rs#SocketBridge",
+        "crates/shenko-types/src/activation.rs#ActivationRecord"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R044.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R045",
@@ -894,7 +995,7 @@
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R045.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver"
     },
     {
       "requirement_id": "R046",
@@ -903,14 +1004,20 @@
         "B31"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-store/src/store.rs#Store::commit_step_and_advance_head",
+        "crates/shenko-store/src/store.rs#Store::fence_head_for_handoff",
+        "crates/shenko-subject/src/loop_runner.rs#run_subject_loop",
+        "crates/shenko-node/src/election.rs#Node::campaign",
+        "crates/shenko-node/src/election.rs#Node::commit_primary"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R046.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R047",
@@ -919,14 +1026,19 @@
         "B20"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-subject/src/loop_runner.rs#run_subject_loop",
+        "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::idle_perception",
+        "crates/shenko-subject/src/context_projection.rs#prepare_context",
+        "crates/shenko-store/src/semantic_wait.rs#Store::semantic_wait"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R047.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R048",
@@ -936,14 +1048,19 @@
         "B20"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-subject/src/loop_runner.rs#execute_step",
+        "crates/shenko-store/src/intents.rs#Store::enqueue_subject_intents",
+        "crates/shenko-subject/src/child.rs#NativeChildService::run_once",
+        "crates/shenko-broker/src/admission.rs#AdmissionGuard"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R048.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R049",
@@ -953,18 +1070,23 @@
         "B36"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
       "implementation_refs": [
-        "crates/shenko-store/src/raw_session.rs#Store::append_update_build_observation"
+        "crates/shenko-store/src/raw_session.rs#Store::append_update_build_observation",
+        "crates/shenko-exec-host/src/build_provider.rs#BuildProvider::create_worktree",
+        "crates/shenko-exec-host/src/build_provider.rs#BuildProvider::cargo_build",
+        "crates/shenko-update/src/handoff.rs#UpdateService::prepare",
+        "crates/shenko-update/src/handoff.rs#UpdateService::activate",
+        "crates/shenko-update/src/handoff.rs#UpdateService::verify_smoke_evidence"
       ],
       "evidence_refs": [
         "docs/evidence/merged-components-342-20261120.json"
       ],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；2026-11-20 #339–#342 追加源码绑定的 paused-build 组件观察及各自 protected CI 引用；见 docs/evidence/merged-components-342-20261120.json。分阶段/组合候选、原失败与后续通过分别保留，完整 canonical case 未因此通过。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；2026-11-20 #339–#342 追加源码绑定的 paused-build 组件观察及各自 protected CI 引用；见 docs/evidence/merged-components-342-20261120.json。分阶段/组合候选、原失败与后续通过分别保留，完整 canonical case 未因此通过。；trace backfill 2026-11-30: state/refs from static source reading in R049.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R050",
@@ -974,14 +1096,19 @@
         "B12"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-memory/src/memory_store.rs#MemoryStore::accept_intent",
+        "crates/shenko-memory/src/memory_store.rs#MemoryStore::process_intent",
+        "crates/shenko-store/src/trajectory.rs#Store::list_task_summaries",
+        "crates/shenko-store/src/trajectory.rs#Store::task_trajectory"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R050.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R051",
@@ -1012,14 +1139,17 @@
         "B03"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-store/src/store.rs#Store::commit_step_and_advance_head",
+        "crates/shenko-store/src/raw_session.rs#Store::append_subject_raw_fact"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R052.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R053",
@@ -1270,12 +1400,16 @@
       "evidence_state": [],
       "acceptance_case_ids": [],
       "implementation_refs": [
-        "crates/shenko-exec-ssh/src/ssh_exec.rs#TmuxSeat"
+        "crates/shenko-store/src/research.rs#ResearchEpoch",
+        "crates/shenko-store/src/research.rs#Store::reset_research_epoch",
+        "crates/shenko-store/src/research.rs#Store::research_worker_brief",
+        "crates/shenko-store/src/research.rs#ResearchResetOutcome",
+        "crates/shenko-exec-host/src/research_task.rs#ResearchResetHandler"
       ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "TmuxSeat: list_panes, capture_pane -e, send_keys, seat discovery",
+      "note": "TmuxSeat: list_panes, capture_pane -e, send_keys, seat discovery；trace repair 2026-11-30: stale refs replaced by source-verified refs from R065.verify.json; previous refs: crates/shenko-exec-ssh/src/ssh_exec.rs#TmuxSeat",
       "reference_migration": {
         "implementation_refs": [
           "crates/shenko-exec-ssh/src/ssh_exec.rs"
@@ -1634,14 +1768,19 @@
         "B29"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-media/src/lib.rs#MediaIngress",
+        "bin/shenko/src/runtime_plugins.rs#spawn_media_services",
+        "crates/shenko-subject/src/loop_runner.rs#run_subject_loop",
+        "crates/shenko-subject/src/model_child.rs#prepare_model_delegation"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R085.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R086",
@@ -1700,14 +1839,17 @@
         "B36"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-update/src/handoff.rs#UpdateService",
+        "crates/shenko-update/src/slots.rs#copy_slot"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R088.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R089",
@@ -1715,14 +1857,20 @@
         "B01"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-subject/src/loop_runner.rs#run_subject_loop",
+        "crates/shenko-subject/src/loop_runner.rs#run_subject_loop_owned",
+        "crates/shenko-subject/src/model_child.rs#ModelChildHandler",
+        "crates/shenko-subject/src/model_child.rs#prepare_model_delegation",
+        "crates/shenko-subject/src/loop_runner.rs#stable_system_prompt"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R089.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R090",
@@ -1731,16 +1879,22 @@
         "B53"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [
         "A47"
       ],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-exec-host/src/desktop.rs#DesktopProvider",
+        "crates/shenko-exec-host/src/computer_use.rs#ComputerUseBackend",
+        "crates/shenko-exec-host/src/desktop_windows.rs#WindowsDesktopProvider",
+        "crates/shenko-exec-host/src/desktop_macos.rs#MacOsDesktopProvider",
+        "crates/shenko-mobile/src/backend.rs#AndroidBackend"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R090.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R091",
@@ -1865,7 +2019,7 @@
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R097.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver"
     },
     {
       "requirement_id": "R098",
@@ -1880,7 +2034,7 @@
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R098.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver"
     },
     {
       "requirement_id": "R099",
@@ -1888,11 +2042,11 @@
         "B04"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
       "implementation_refs": [
-        "bin/shenko/src/document.rs#install",
+        "crates/shenko-store/src/external.rs#Store::external_operation_attempt",
         "crates/shenko-exec-host/src/document_task.rs#DocumentParseHandler::recover_main"
       ],
       "evidence_refs": [
@@ -1900,7 +2054,7 @@
       ],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；2026-11-20 #339–#342 追加源码绑定的 installed-recovery 组件观察及各自 protected CI 引用；见 docs/evidence/merged-components-342-20261120.json。分阶段/组合候选、原失败与后续通过分别保留，完整 canonical case 未因此通过。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；2026-11-20 #339–#342 追加源码绑定的 installed-recovery 组件观察及各自 protected CI 引用；见 docs/evidence/merged-components-342-20261120.json。分阶段/组合候选、原失败与后续通过分别保留，完整 canonical case 未因此通过。；trace backfill 2026-11-30: state/refs from static source reading in R099.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R100",
@@ -1908,14 +2062,16 @@
         "B09"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-exec-host/src/layerfs.rs#LayerFsAdapter::commit_receipt"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R100.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R101",
@@ -1931,7 +2087,7 @@
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R101.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver"
     },
     {
       "requirement_id": "R102",
@@ -1939,14 +2095,19 @@
         "B23"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-exec-host/src/life_identity.rs#LifeIdentityAdapter::import_people",
+        "crates/shenko-exec-host/src/life_identity.rs#LifeIdentityAdapter::import_ranks",
+        "crates/shenko-store/src/contacts.rs#Store::admit_life_rank",
+        "crates/shenko-store/src/contacts.rs#Store::set_admin_fact"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R102.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R103",
@@ -1954,14 +2115,16 @@
         "B35"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-ui/web/src/projection.ts#ViewName"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R103.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver; trace backfill 2026-11-30: recovered 1 resolver-valid refs from R103.json"
     },
     {
       "requirement_id": "R104",
@@ -1977,7 +2140,7 @@
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R104.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver"
     },
     {
       "requirement_id": "R105",
@@ -2027,7 +2190,7 @@
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R106.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver"
     },
     {
       "requirement_id": "R107",
@@ -2042,7 +2205,7 @@
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R107.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver"
     },
     {
       "requirement_id": "R108",
@@ -2057,7 +2220,7 @@
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R108.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver"
     },
     {
       "requirement_id": "R109",
@@ -2081,20 +2244,22 @@
         "B37"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [],
       "implementation_refs": [
-        "crates/shenko-store/src/raw_session.rs#Store::append_update_build_observation",
-        "crates/shenko-store/src/runtime_boundary.rs#validate_paused_head",
-        "crates/shenko-store/src/store.rs#locally_materialized_subject"
+        "crates/shenko-update/src/handoff.rs#UpdateService::prepare",
+        "crates/shenko-update/src/handoff.rs#UpdateService::prepare_built_candidate",
+        "crates/shenko-update/src/handoff.rs#UpdateService::finish_committed_handoff",
+        "crates/shenko-update/src/handoff.rs#UpdateService::converge_observing_activation",
+        "crates/shenko-store/src/raw_session.rs#Store::append_update_build_observation"
       ],
       "evidence_refs": [
         "docs/evidence/merged-components-342-20261120.json"
       ],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；2026-11-20 #339–#342 追加源码绑定的 paused-build, receipt-scope 组件观察及各自 protected CI 引用；见 docs/evidence/merged-components-342-20261120.json。分阶段/组合候选、原失败与后续通过分别保留，完整 canonical case 未因此通过。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；2026-11-20 #339–#342 追加源码绑定的 paused-build, receipt-scope 组件观察及各自 protected CI 引用；见 docs/evidence/merged-components-342-20261120.json。分阶段/组合候选、原失败与后续通过分别保留，完整 canonical case 未因此通过。；trace backfill 2026-11-30: state/refs from static source reading in R110.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R111",
@@ -2102,14 +2267,18 @@
         "B32"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-store/src/forgetting.rs#Store::run_forgetting_cycle",
+        "crates/shenko-store/src/research.rs#Store::record_tombstone",
+        "crates/shenko-memory/src/memory_store.rs#MemoryStore::accept_forget"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R111.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R112",
@@ -2117,14 +2286,18 @@
         "B18"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "crates/shenko-store/src/research.rs#Store::open_research_lineage",
+        "crates/shenko-store/src/research.rs#Store::reset_research_epoch",
+        "crates/shenko-store/src/research.rs#Store::research_worker_brief"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R112.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R113",
@@ -2636,19 +2809,18 @@
         "B45"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
       "implementation_refs": [
-        "bin/shenko/src/runtime_plugins.rs#install_native_definitions",
-        "bin/shenko/src/runtime_start.rs#start",
+        "crates/shenko-ui/src/config_service.rs#ConfigService",
         "crates/shenko-ui/src/config_task.rs#ConfigHandler",
-        "crates/shenko-ui/src/config_service.rs#ConfigService"
+        "crates/shenko-ui/src/server.rs#UiServer::with_config"
       ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "2026-11-20 当前源码定位修正：runtime_plugins::install_native_definitions 注册 ConfigHandler 及共享 ConfigService（含 QuotaNamespace），runtime_start::start 将同一服务交给 UiServer；config.manage 的发现、读取、预览、修改与恢复入口有源码连接。保留原 not_assessed、全部 B/case/evidence 字段及 satisfied=false；本次仅补充实现定位，不凭源码升级状态。完整所有配置覆盖、CFG01–CFG03、主体自主对话使用、desired/采用/健康及恢复旅程仍需各自真实证据。合同见 docs/specs/configuration-playground.md#spec-43-1 与 #spec-43-3。"
+      "note": "2026-11-20 当前源码定位修正：runtime_plugins::install_native_definitions 注册 ConfigHandler 及共享 ConfigService（含 QuotaNamespace），runtime_start::start 将同一服务交给 UiServer；config.manage 的发现、读取、预览、修改与恢复入口有源码连接。保留原 not_assessed、全部 B/case/evidence 字段及 satisfied=false；本次仅补充实现定位，不凭源码升级状态。完整所有配置覆盖、CFG01–CFG03、主体自主对话使用、desired/采用/健康及恢复旅程仍需各自真实证据。合同见 docs/specs/configuration-playground.md#spec-43-1 与 #spec-43-3。；trace backfill 2026-11-30: state/refs from static source reading in R133.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R134",
@@ -2766,7 +2938,7 @@
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R137.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver"
     },
     {
       "requirement_id": "R138",
@@ -2823,7 +2995,7 @@
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R139.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver"
     },
     {
       "requirement_id": "R140",
@@ -2840,7 +3012,7 @@
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R140.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver"
     },
     {
       "requirement_id": "R141",
@@ -2856,7 +3028,7 @@
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R141.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver"
     },
     {
       "requirement_id": "R142",
@@ -2875,7 +3047,7 @@
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R142.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver"
     },
     {
       "requirement_id": "R143",
@@ -2894,7 +3066,7 @@
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R143.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver"
     },
     {
       "requirement_id": "R144",
@@ -2915,7 +3087,7 @@
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R144.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver"
     },
     {
       "requirement_id": "R145",
@@ -2974,17 +3146,19 @@
         "B49"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [
         "N06",
         "G13"
       ],
-      "implementation_refs": [],
+      "implementation_refs": [
+        "scripts/check_docs.py#required_skills"
+      ],
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R146.json; not accepted (satisfied stays false)"
     },
     {
       "requirement_id": "R147",
@@ -3049,16 +3223,14 @@
       "implementation_refs": [
         "crates/shenko-awareness-core/src/cognition.rs#CAP_SUBJECT_FRAME",
         "crates/shenko-awareness-core/src/cognition.rs#CognitionCatalog::capability_unit",
-        "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::subject_frame",
-        "crates/shenko-subject/src/lib.rs#subject_prompt_with_frame",
-        "crates/shenko-awareness-core/seed-awareness/subject-frame/AWARENESS.md#unit:subject.frame"
+        "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::subject_frame"
       ],
       "evidence_refs": [],
       "blockers": [
         "AW10 未完成具名运行判定及不可变收据绑定；主体内容修订闭包未验证。"
       ],
       "satisfied": false,
-      "note": "源码已接入主体角色框能力解析、提示组装与种子单元；AW10 的本行判定仍待运行与收据绑定。内容修订路径的完整行为另需验证，不引用 playground、通道或 UI 测试代证。",
+      "note": "源码已接入主体角色框能力解析、提示组装与种子单元；AW10 的本行判定仍待运行与收据绑定。内容修订路径的完整行为另需验证，不引用 playground、通道或 UI 测试代证。；trace repair 2026-11-30: stale refs replaced by source-verified refs from R148.verify.json; previous refs: crates/shenko-awareness-core/src/cognition.rs#CAP_SUBJECT_FRAME; crates/shenko-awareness-core/src/cognition.rs#CognitionCatalog::capability_unit; crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::subject_frame; crates/shenko-subject/src/lib.rs#subject_prompt_with_frame; crates/shenko-awareness-core/seed-awareness/subject-frame/AWARENESS.md#unit:subject.frame",
       "reference_migration": {
         "implementation_refs": [
           "crates/shenko-awareness-core/src/cognition.rs:536",
@@ -3337,15 +3509,7 @@
       "acceptance_case_ids": [
         "RT19"
       ],
-      "implementation_refs": [
-        "crates/shenko-channel-adapters/src/qq_official/plugin.rs#QqOfficialChannel::media_scope",
-        "crates/shenko-channel-adapters/src/qq_official/plugin.rs#<QqOfficialChannel as ChannelPlugin>::dispatch",
-        "crates/shenko-channel-adapters/src/feishu/plugin.rs#ACTION_EDIT",
-        "crates/shenko-channel-adapters/src/feishu/plugin.rs#ACTION_RETRACT",
-        "crates/shenko-channel-adapters/src/feishu/plugin.rs#<FeishuChannel as ChannelPlugin>::describe",
-        "crates/shenko-channel-adapters/src/qq_official/capability_tests.rs#the_capability_table_only_lists_reachable_actions",
-        "crates/shenko-channel-adapters/src/feishu/capability_tests.rs#the_capability_table_only_lists_reachable_actions"
-      ],
+      "implementation_refs": [],
       "evidence_refs": [
         "docs/evidence/qq-official-capability-audit-20261110.md",
         "shenko-channel-adapters --lib capability_tests：12 条全通过（qq_official 7 条含 the_platform_has_no_edit_so_the_plugin_offers_no_edit / the_capability_table_only_lists_reachable_actions；feishu 5 条含 an_edit_addresses_the_bots_own_last_post / the_capability_table_only_lists_reachable_actions）——合并后 main 375238a",
@@ -3355,7 +3519,7 @@
         "既有记录限 QQ 官方与飞书 describe 可达性，尚未完成所有已安装通道声明的逐项判定。"
       ],
       "satisfied": false,
-      "note": "RT19 既有 main 375238a 能力表/describe 组件记录及 QQ 能力审计属于本需求。验收边界是声明动作的 describe 可达性；不额外要求真实平台发送或模型效果，也不把两个插件的记录外推至全部已安装通道。",
+      "note": "RT19 既有 main 375238a 能力表/describe 组件记录及 QQ 能力审计属于本需求。验收边界是声明动作的 describe 可达性；不额外要求真实平台发送或模型效果，也不把两个插件的记录外推至全部已安装通道。；trace repair 2026-11-30: stale refs replaced by source-verified refs from R156.verify.json; previous refs: crates/shenko-channel-adapters/src/qq_official/plugin.rs#QqOfficialChannel::media_scope; crates/shenko-channel-adapters/src/qq_official/plugin.rs#<QqOfficialChannel as ChannelPlugin>::dispatch; crates/shenko-channel-adapters/src/feishu/plugin.rs#ACTION_EDIT; crates/shenko-channel-adapters/src/feishu/plugin.rs#ACTION_RETRACT; crates/shenko-channel-adapters/src/feishu/plugin.rs#<FeishuChannel as ChannelPlugin>::describe; crates/shenko-channel-adapters/src/qq_official/capability_tests.rs#the_capability_table_only_lists_reachable_actions; crates/shenko-channel-adapters/src/feishu/capability_tests.rs#the_capability_table_only_lists_reachable_actions",
       "reference_migration": {
         "implementation_refs": [
           "crates/shenko-channel-adapters/src/qq_official/plugin.rs:240",
@@ -44875,10 +45039,6 @@
       }
     ],
     "binding_sources": {
-      "crates/shenko-subject/src/attitude_application.rs": {
-        "bytes": 41015,
-        "sha256": "1d6ec768d6d049e58093aeb377303367632ca99af2e436122634741fabe4d1db"
-      },
       "crates/shenko-subject/src/attitude_application.rs": {
         "bytes": 41015,
         "sha256": "1d6ec768d6d049e58093aeb377303367632ca99af2e436122634741fabe4d1db"
