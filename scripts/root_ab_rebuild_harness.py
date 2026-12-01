@@ -2493,10 +2493,11 @@ class Harness:
             case.require("rollback_b_process_retired", bool(self.wait_for(
                 lambda: row["process"].poll() is not None,
                 "rollback_b_retired", 600)), pid=row["process"].pid)
-            # The rollback activation commits at source+1; its successor launch
-            # is recorded one step beyond that, and the settled selection one
-            # step further again.
-            launch_revision, launch_epoch = revision + 2, epoch + 2
+            # Rollback commits the new activation record at source+1 (matching
+            # rollback_route, retired_b's mirrored selector, and the successor's
+            # launch receipt); the started successor then advances the settled
+            # active selector to source+2.
+            launch_revision, launch_epoch = revision + 1, epoch + 1
             candidate = self.wait_for(
                 lambda: self._rollback_candidate(facts_a, facts_b),
                 "rollback_a_state_copy", 600)
