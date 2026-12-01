@@ -1166,9 +1166,12 @@ impl PerceptionObserver for HostClockSource {
 ///
 /// Kept as one row per unit so "this build has a source for X" and "here is
 /// that source" can never disagree. Adding a shipped unit is one row.
+type BuiltinSourceBuilder =
+    fn(&Arc<Mutex<Node>>, &PerceptionBinding) -> Result<Arc<dyn PerceptionObserver>>;
+
 struct BuiltinSource {
     unit_id: &'static str,
-    build: fn(&Arc<Mutex<Node>>, &PerceptionBinding) -> Result<Arc<dyn PerceptionObserver>>,
+    build: BuiltinSourceBuilder,
 }
 
 fn build_installation_facts(
