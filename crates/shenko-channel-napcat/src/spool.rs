@@ -11,6 +11,8 @@ use rusqlite::{
 use serde::{Deserialize, Serialize};
 use shenko_types::ids::EntityId;
 
+use crate::channel::platform_id;
+
 const APPLICATION_ID: i64 = 0x534e4947;
 const UNSIGNED_WIRE_INDEX: &str = "CREATE INDEX ingress_unsigned_wire_id ON ingress_events ((body -> '$.raw.message_id'), seq) WHERE json_type(body, '$.raw.message_id') = 'integer'";
 
@@ -659,6 +661,7 @@ enum OwnConversation {
 
 fn source_identity(account: u64, raw: &serde_json::Value) -> Option<String> {
     conversation_identity(account, raw, OwnConversation::Target)
+        .or_else(|| notice_identity(account, raw))
 }
 
 /// The identity this spool computed before the own-private conversation fix.
@@ -724,6 +727,47 @@ fn conversation_identity(
     // OneBot message_id accepts string or integer wire representations.
     let message_id = message_id.as_str().map(str::to_owned).unwrap_or_else(|| message_id.to_string());
     Some(serde_json::json!(["napcat", account.to_string(), "onebot_v11", conversation, message_id]).to_string())
+}
+
+/// Recognized notices share one identity across redeliveries, so a replay is
+/// an observation of the first event rather than a second event.
+fn notice_identity(account: u64, raw: &serde_json::Value) -> Option<String> {
+    if raw["post_type"].as_str() != Some("notice") {
+        return None;
+    }
+    let notice_type = raw.get("notice_type").and_then(serde_json::Value::as_str)?;
+    let recalled = match notice_type {
+        "group_recall" | "friend_recall" => raw.get("message_id").and_then(platform_id),
+        "group_increase" | "group_decrease" | "poke_notice" => None,
+        _ => return None,
+    };
+    let actor = raw
+        .get("user_id")
+        .and_then(platform_id)
+        .or_else(|| raw.get("operator_id").and_then(platform_id))?;
+    let conversation = raw
+        .get("group_id")
+        .and_then(platform_id)
+        .or_else(|| raw.get("user_id").and_then(platform_id))?;
+    let stamp = raw
+        .get("time")
+        .and_then(serde_json::Value::as_i64)
+        .map(|seconds| seconds.to_string())
+        .unwrap_or_default();
+    Some(
+        serde_json::json!([
+            "napcat",
+            account.to_string(),
+            "onebot_v11",
+            "notice",
+            notice_type,
+            actor,
+            conversation,
+            recalled,
+            stamp
+        ])
+        .to_string(),
+    )
 }
 
 // The v1 -> v2 migration must retain the predecessor's signed-only grouping.
@@ -1013,6 +1057,51 @@ mod tests {
             first.dedup_key
         );
         assert_eq!(spool.ingest(message()).unwrap().event().map(|e| e.spool_id), None);
+    }
+
+    #[test]
+    fn a_redelivered_notice_is_one_event() {
+        let scratch = Scratch::new();
+        let spool = IngressSpool::open(scratch.db(), 9).unwrap();
+        let recall = json!({
+            "post_type": "notice",
+            "notice_type": "group_recall",
+            "group_id": 7,
+            "user_id": 20001,
+            "message_id": 901,
+            "time": 1_700_000_000
+        });
+        let first = spool
+            .ingest(recall.clone())
+            .unwrap()
+            .event()
+            .expect("the first recall is an event");
+        assert!(!first.weak_dedup, "a recognized notice has a strong identity");
+        assert!(
+            spool.ingest(recall).unwrap().event().is_none(),
+            "a redelivery is not a second event"
+        );
+        assert_eq!(
+            spool.observations(first.spool_id).unwrap().len(),
+            1,
+            "the redelivery is the same raw observation, not a second one"
+        );
+        let other = json!({
+            "post_type": "notice",
+            "notice_type": "group_recall",
+            "group_id": 7,
+            "user_id": 20001,
+            "message_id": 902,
+            "time": 1_700_000_000
+        });
+        assert!(
+            spool.ingest(other.clone()).unwrap().event().is_some(),
+            "another recall in the same second is distinct"
+        );
+        assert!(
+            spool.ingest(other).unwrap().event().is_none(),
+            "the second recall dedups too"
+        );
     }
 
     /// A real NapCat connection sends lifecycle and heartbeat frames on the

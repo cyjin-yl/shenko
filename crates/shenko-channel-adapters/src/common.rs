@@ -225,9 +225,15 @@ pub struct PlatformHttp {
 impl PlatformHttp {
     /// Build a client with the default timeouts of the platform adapters.
     pub fn new() -> Result<Self, String> {
+        Self::with_timeout(Duration::from_secs(60))
+    }
+
+    /// Build a client with an explicit overall request timeout.
+    pub fn with_timeout(timeout: Duration) -> Result<Self, String> {
+        let connect = timeout.min(Duration::from_secs(10));
         let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(60))
+            .connect_timeout(connect)
+            .timeout(timeout)
             .user_agent("shenko-channel-adapters/1")
             .build()
             .map_err(|error| format!("http client build failed: {error}"))?;

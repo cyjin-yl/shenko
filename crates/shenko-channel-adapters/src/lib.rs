@@ -37,6 +37,7 @@
 pub mod aes;
 pub mod common;
 pub mod discord_live;
+pub mod doctor;
 pub mod feishu;
 pub mod ilink;
 pub mod ingress;
@@ -46,6 +47,9 @@ pub mod runtime;
 pub use common::{
     ChannelHealth, HealthState, PlatformAnswer, PlatformHttp, ReplyContext, ReplyContextCache,
     redact_transport_error,
+};
+pub use doctor::{
+    ChannelDoctorReport, DoctorCheck, DoctorOptions, DoctorStatus, diagnose_adapters,
 };
 pub use ingress::{AdapterIngress, Recorded, SharedAdapterIngress, StoredAdapterEvent};
 pub use runtime::{

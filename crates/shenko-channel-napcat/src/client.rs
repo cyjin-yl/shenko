@@ -51,7 +51,7 @@ pub fn endpoint_provenance(ws_url: &str) -> String {
 /// header and marked sensitive, so it never travels in a URL, a log line or
 /// an error message. A token the operator left in the URL query is moved
 /// into the same header and removed from the query.
-fn build_request(
+pub(crate) fn build_request(
     config: &NapCatConfig,
 ) -> anyhow::Result<tokio_tungstenite::tungstenite::handshake::client::Request> {
     let mut url = Url::parse(&config.ws_url)
