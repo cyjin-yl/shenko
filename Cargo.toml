@@ -48,7 +48,9 @@ version = "0.1.0"
 authors = ["Shenko Contributors"]
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/cyjin-yl/shenko"
-rust-version = "1.93"
+# Pinned and CI-verified toolchain (matches rust-toolchain.toml and rust:1.98.1-bookworm).
+# Locked wasmtime/wiggle 45.0.3 crates declare a 1.93.0 floor, but 1.93-1.97 are not CI-tested.
+rust-version = "1.98.1"
 
 [workspace.dependencies]
 # Async runtime

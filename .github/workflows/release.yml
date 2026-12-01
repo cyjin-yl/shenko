@@ -1,0 +1,572 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional tag/label for packaging (defaults to v<Cargo.toml version>-dispatch-<short-sha>)
+        required: false
+        type: string
+        default: ''
+      publish_release:
+        description: Create/update a GitHub Release (requires a real v* tag; leave false for dry-run packaging)
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -e -o pipefail {0}
+
+env:
+  CARGO_BUILD_JOBS: '2'
+  CARGO_INCREMENTAL: '0'
+
+# Release packaging does not replace or weaken the six required PR CI checks in
+# .github/workflows/ci.yml. Releases build inside the exact pinned Rust
+# container matching rust-toolchain.toml, run post-packaging artifact smoke
+# checks (version + fresh-data-dir check), and emit SHA256SUMS plus JSON
+# provenance manifests.
+jobs:
+  build:
+    name: build (${{ matrix.variant }})
+    runs-on: ubuntu-24.04
+    container: rust:1.98.1-bookworm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: default
+            target: x86_64-unknown-linux-gnu
+            cargo_features: ''
+            feature_list: 'compat-mcp,compat-skill'
+            archive_suffix: ''
+          - variant: compat-poppy
+            target: x86_64-unknown-linux-gnu
+            cargo_features: '--features compat-poppy'
+            feature_list: 'compat-mcp,compat-skill,compat-poppy'
+            archive_suffix: '-compat-poppy'
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/.ci/target/release-${{ matrix.variant }}
+      RELEASE_VARIANT: ${{ matrix.variant }}
+      RELEASE_TARGET: ${{ matrix.target }}
+      CARGO_EXTRA_FEATURES: ${{ matrix.cargo_features }}
+      FEATURE_LIST: ${{ matrix.feature_list }}
+      ARCHIVE_SUFFIX: ${{ matrix.archive_suffix }}
+      INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+      INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+      EVENT_NAME: ${{ github.event_name }}
+      REF_TYPE: ${{ github.ref_type }}
+      REF_NAME: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Trust the checked-out workspace in the container shell
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Install native build prerequisites
+        run: |
+          apt-get update
+          apt-get install --yes --no-install-recommends python3 cmake clang libclang-dev pkg-config libssl-dev ca-certificates
+
+      - name: Validate pinned toolchain and release version metadata
+        id: meta
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          cargo_toml = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          toolchain_toml = tomllib.loads(Path("rust-toolchain.toml").read_text(encoding="utf-8"))
+
+          pkg_version = cargo_toml["workspace"]["package"]["version"]
+          declared_msrv = cargo_toml["workspace"]["package"].get("rust-version", "")
+          pinned_channel = toolchain_toml["toolchain"]["channel"]
+
+          rustc_out = subprocess.check_output(["rustc", "--version"], text=True).strip()
+          cargo_out = subprocess.check_output(["cargo", "--version"], text=True).strip()
+          if not rustc_out.startswith(f"rustc {pinned_channel} "):
+              raise SystemExit(
+                  f"Toolchain mismatch: rust-toolchain.toml pins {pinned_channel}, got {rustc_out}"
+              )
+          if declared_msrv and declared_msrv != pinned_channel:
+              raise SystemExit(
+                  f"MSRV mismatch: Cargo.toml declares rust-version={declared_msrv!r}, "
+                  f"rust-toolchain.toml pins {pinned_channel!r}"
+              )
+
+          event_name = os.environ["EVENT_NAME"]
+          ref_type = os.environ["REF_TYPE"]
+          ref_name = os.environ["REF_NAME"]
+          input_tag = os.environ.get("INPUT_RELEASE_TAG", "").strip()
+          publish_req = os.environ.get("INPUT_PUBLISH_RELEASE", "false").lower() == "true"
+          sha = os.environ["GITHUB_SHA"]
+
+          if event_name == "push" and ref_type == "tag":
+              release_tag = ref_name
+              if release_tag != f"v{pkg_version}" and not release_tag.startswith(f"v{pkg_version}-"):
+                  raise SystemExit(
+                      f"Tag {release_tag!r} does not match Cargo.toml workspace version {pkg_version!r}"
+                  )
+          elif input_tag:
+              if not re.fullmatch(r"[A-Za-z0-9._-]+", input_tag):
+                  raise SystemExit(f"Invalid release_tag input: {input_tag!r}")
+              if publish_req and not (
+                  input_tag == f"v{pkg_version}" or input_tag.startswith(f"v{pkg_version}-")
+              ):
+                  raise SystemExit(
+                      f"publish_release=true requires release_tag matching v{pkg_version} (got {input_tag!r})"
+                  )
+              release_tag = input_tag
+          else:
+              if publish_req:
+                  raise SystemExit("publish_release=true requires an explicit v* release_tag")
+              release_tag = f"v{pkg_version}-dispatch-{sha[:12]}"
+
+          commit_epoch = subprocess.check_output(
+              ["git", "show", "-s", "--format=%ct", "HEAD"], text=True
+          ).strip()
+          archive_stem = f"shenko-{release_tag}-{os.environ['RELEASE_TARGET']}{os.environ['ARCHIVE_SUFFIX']}"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"pkg_version={pkg_version}\n")
+              out.write(f"pinned_channel={pinned_channel}\n")
+              out.write(f"release_tag={release_tag}\n")
+              out.write(f"commit_epoch={commit_epoch}\n")
+              out.write(f"archive_stem={archive_stem}\n")
+              out.write(f"rustc_version={rustc_out}\n")
+              out.write(f"cargo_version={cargo_out}\n")
+          print(f"Validated version={pkg_version} tag={release_tag} toolchain={rustc_out}")
+          PY
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> .ci/target/release-${{ matrix.variant }}
+          shared-key: rust-1.98.1-release-${{ matrix.variant }}
+
+      - name: Build locked release binary
+        run: |
+          mkdir -p .ci/release
+          if [[ -n "$CARGO_EXTRA_FEATURES" ]]; then
+            # shellcheck disable=SC2086
+            cargo build --release --locked -p shenko $CARGO_EXTRA_FEATURES -j2
+          else
+            cargo build --release --locked -p shenko -j2
+          fi
+          test -x "$CARGO_TARGET_DIR/release/shenko"
+
+      - name: Package tarball and run post-extraction artifact smoke
+        env:
+          PKG_VERSION: ${{ steps.meta.outputs.pkg_version }}
+          PINNED_CHANNEL: ${{ steps.meta.outputs.pinned_channel }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          COMMIT_EPOCH: ${{ steps.meta.outputs.commit_epoch }}
+          ARCHIVE_STEM: ${{ steps.meta.outputs.archive_stem }}
+          RUSTC_VERSION: ${{ steps.meta.outputs.rustc_version }}
+          CARGO_VERSION: ${{ steps.meta.outputs.cargo_version }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import shutil
+          import subprocess
+          import tempfile
+          import tomllib
+          from pathlib import Path
+
+          def sha256_file(path: Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          ws = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          target_dir = Path(os.environ["CARGO_TARGET_DIR"]).resolve()
+          built_bin = target_dir / "release" / "shenko"
+          if not built_bin.is_file():
+              raise SystemExit(f"Missing release binary: {built_bin}")
+
+          archive_stem = os.environ["ARCHIVE_STEM"]
+          release_dir = ws / ".ci" / "release"
+          stage_root = release_dir / "stage" / archive_stem
+          if stage_root.exists():
+              shutil.rmtree(stage_root)
+          (stage_root / "bin").mkdir(parents=True)
+          (stage_root / "licenses").mkdir(parents=True)
+
+          staged_bin = stage_root / "bin" / "shenko"
+          shutil.copy2(built_bin, staged_bin)
+          staged_bin.chmod(0o755)
+
+          for root_file in ("LICENSE", "README.md", "CHANGELOG.md"):
+              shutil.copy2(ws / root_file, stage_root / root_file)
+
+          ui_licenses = ws / "crates" / "shenko-ui" / "src" / "static" / "licenses"
+          for name in ("PROTO-UI-LICENSE", "SHADCN-NOTICES.md", "REACT-LICENSE", "REACT-DOM-LICENSE"):
+              shutil.copy2(ui_licenses / name, stage_root / "licenses" / name)
+          shutil.copy2(
+              ws / "third-party" / "russh-duplex" / "LICENSE.txt",
+              stage_root / "licenses" / "RUSSH-LICENSE.txt",
+          )
+          shutil.copy2(
+              ws / "third-party" / "russh-duplex" / "SHENKO-PATCH.md",
+              stage_root / "licenses" / "RUSSH-SHENKO-PATCH.md",
+          )
+
+          cargo_toml_data = tomllib.loads((ws / "Cargo.toml").read_text(encoding="utf-8"))
+          cordis_spec = cargo_toml_data["workspace"]["dependencies"]["cordis-core"]
+          russh_patch = cargo_toml_data["patch"]["crates-io"]["russh"]["path"]
+          ui_manifest_path = ws / "crates" / "shenko-ui" / "src" / "static" / "build-manifest.json"
+          ui_manifest = json.loads(ui_manifest_path.read_text(encoding="utf-8"))
+
+          binary_sha256 = sha256_file(staged_bin)
+          binary_bytes = staged_bin.stat().st_size
+          features = [f for f in os.environ["FEATURE_LIST"].split(",") if f]
+          extra = os.environ.get("CARGO_EXTRA_FEATURES", "").strip()
+          cargo_cmd = f"cargo build --release --locked -p shenko {extra} -j2".strip()
+
+          build_info = {
+              "schema_version": 1,
+              "product": "shenko",
+              "package_version": os.environ["PKG_VERSION"],
+              "release_tag": os.environ["RELEASE_TAG"],
+              "variant": os.environ["RELEASE_VARIANT"],
+              "target": os.environ["RELEASE_TARGET"],
+              "git_commit": os.environ["GITHUB_SHA"],
+              "git_ref": os.environ["GITHUB_REF"],
+              "workflow_run": {
+                  "repository": os.environ["REPOSITORY"],
+                  "workflow": os.environ["WORKFLOW_NAME"],
+                  "run_id": os.environ["RUN_ID"],
+                  "run_attempt": os.environ["RUN_ATTEMPT"],
+                  "run_url": f"{os.environ['SERVER_URL']}/{os.environ['REPOSITORY']}/actions/runs/{os.environ['RUN_ID']}",
+              },
+              "toolchain": {
+                  "container": f"rust:{os.environ['PINNED_CHANNEL']}-bookworm",
+                  "rust_toolchain_channel": os.environ["PINNED_CHANNEL"],
+                  "rustc_version": os.environ["RUSTC_VERSION"],
+                  "cargo_version": os.environ["CARGO_VERSION"],
+              },
+              "inputs": {
+                  "cargo_toml_sha256": sha256_file(ws / "Cargo.toml"),
+                  "cargo_lock_sha256": sha256_file(ws / "Cargo.lock"),
+                  "rust_toolchain_toml_sha256": sha256_file(ws / "rust-toolchain.toml"),
+                  "cordis_core_git": cordis_spec.get("git"),
+                  "cordis_core_rev": cordis_spec.get("rev"),
+                  "russh_patch_path": russh_patch,
+                  "ui_build_manifest_sha256": sha256_file(ui_manifest_path),
+                  "ui_proto_ui_commit": ui_manifest["upstream"]["commit"],
+              },
+              "build": {
+                  "profile": "release",
+                  "features": features,
+                  "cargo_command": cargo_cmd,
+                  "binary_path_in_archive": f"{archive_stem}/bin/shenko",
+                  "binary_sha256": binary_sha256,
+                  "binary_bytes": binary_bytes,
+              },
+          }
+          (stage_root / "build-info.json").write_text(
+              json.dumps(build_info, indent=2, ensure_ascii=False) + "\n",
+              encoding="utf-8",
+          )
+
+          tarball_name = f"{archive_stem}.tar.gz"
+          tarball_path = release_dir / tarball_name
+          tar_bytes = subprocess.check_output(
+              [
+                  "tar",
+                  "--sort=name",
+                  f"--mtime=@{os.environ['COMMIT_EPOCH']}",
+                  "--owner=0",
+                  "--group=0",
+                  "--numeric-owner",
+                  "-cf",
+                  "-",
+                  "-C",
+                  str(stage_root.parent),
+                  archive_stem,
+              ]
+          )
+          gz = subprocess.run(["gzip", "-n", "-9"], input=tar_bytes, capture_output=True, check=True)
+          tarball_path.write_bytes(gz.stdout)
+          tarball_sha256 = sha256_file(tarball_path)
+          tarball_size = tarball_path.stat().st_size
+
+          # Smoke-test the actual extracted release tarball in an isolated temp directory.
+          with tempfile.TemporaryDirectory(prefix="shenko-release-smoke-") as tmp:
+              tmp_path = Path(tmp)
+              extract_dir = tmp_path / "extract"
+              extract_dir.mkdir()
+              subprocess.run(
+                  ["tar", "-xzf", str(tarball_path), "-C", str(extract_dir)],
+                  check=True,
+              )
+              extracted_root = extract_dir / archive_stem
+              extracted_bin = extracted_root / "bin" / "shenko"
+              if sha256_file(extracted_bin) != binary_sha256:
+                  raise SystemExit("Extracted binary SHA-256 mismatch")
+              for required in (
+                  "LICENSE",
+                  "README.md",
+                  "CHANGELOG.md",
+                  "build-info.json",
+                  "licenses/PROTO-UI-LICENSE",
+                  "licenses/SHADCN-NOTICES.md",
+                  "licenses/REACT-LICENSE",
+                  "licenses/REACT-DOM-LICENSE",
+                  "licenses/RUSSH-LICENSE.txt",
+                  "licenses/RUSSH-SHENKO-PATCH.md",
+              ):
+                  if not (extracted_root / required).is_file():
+                      raise SystemExit(f"Missing expected archive member: {required}")
+
+              smoke_env = {
+                  "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                  "HOME": str(tmp_path / "home"),
+                  "RUST_LOG": "warn",
+              }
+              Path(smoke_env["HOME"]).mkdir()
+
+              ver_proc = subprocess.run(
+                  [str(extracted_bin), "version"],
+                  capture_output=True,
+                  text=True,
+                  env=smoke_env,
+                  timeout=30,
+                  check=True,
+              )
+              if os.environ["PKG_VERSION"] not in ver_proc.stdout:
+                  raise SystemExit(
+                      f"`shenko version` stdout did not contain {os.environ['PKG_VERSION']!r}: {ver_proc.stdout!r}"
+                  )
+
+              smoke_data_dir = tmp_path / "data"
+              check_proc = subprocess.run(
+                  [str(extracted_bin), "--data-dir", str(smoke_data_dir), "check"],
+                  capture_output=True,
+                  text=True,
+                  env=smoke_env,
+                  timeout=60,
+                  check=True,
+              )
+              if "Store: OK" not in check_proc.stdout or "\nOK\n" not in (check_proc.stdout + "\n"):
+                  raise SystemExit(
+                      f"`shenko check` output missing expected OK markers:\n{check_proc.stdout}\n{check_proc.stderr}"
+                  )
+
+          provenance = dict(build_info)
+          provenance["archive"] = {
+              "filename": tarball_name,
+              "bytes": tarball_size,
+              "sha256": tarball_sha256,
+          }
+          provenance["smoke"] = {
+              "executed_from_extracted_tarball": True,
+              "version": {
+                  "command": ["shenko", "version"],
+                  "exit_code": ver_proc.returncode,
+                  "stdout": ver_proc.stdout,
+              },
+              "check": {
+                  "command": ["shenko", "--data-dir", "<ephemeral-tmp>", "check"],
+                  "exit_code": check_proc.returncode,
+                  "store_ok": "Store: OK" in check_proc.stdout,
+                  "overall_ok": check_proc.stdout.rstrip().endswith("OK"),
+                  "stdout_lines": len(check_proc.stdout.splitlines()),
+              },
+          }
+          provenance["honesty_boundaries"] = [
+              "Release packaging and smoke verify locked compilation, tarball integrity, binary checksums, `shenko version`, and fresh-data-dir `shenko check` (SQLite/WAL/FTS5 store + WASM home bootstrap) only.",
+              "This receipt does not prove S1-S5 completion, live LLM behavior, live IM channel delivery, real coding seat interaction, or A/B self-update acceptance (see docs/governance/COMPLETION.md and CHANGELOG.md).",
+          ]
+
+          prov_name = f"{archive_stem}-provenance.json"
+          prov_path = release_dir / prov_name
+          prov_path.write_text(
+              json.dumps(provenance, indent=2, ensure_ascii=False) + "\n",
+              encoding="utf-8",
+          )
+          print(f"Packaged {tarball_name} ({tarball_size} bytes, sha256={tarball_sha256})")
+          print(f"Smoke OK: version={ver_proc.stdout.splitlines()[0]!r}")
+          PY
+
+      - name: Upload variant release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.variant }}
+          path: |
+            .ci/release/*.tar.gz
+            .ci/release/*-provenance.json
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    needs: [build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      EVENT_NAME: ${{ github.event_name }}
+      REF_TYPE: ${{ github.ref_type }}
+      REF_NAME: ${{ github.ref_name }}
+      INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+      INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download built variant artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate and verify combined SHA256SUMS
+        run: |
+          cd dist
+          find . -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*-provenance.json' \) -printf '%f\n' \
+            | LC_ALL=C sort \
+            | xargs -r sha256sum > SHA256SUMS
+          test -s SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Retain complete release bundle as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: shenko-release-bundle
+          path: dist
+          if-no-files-found: error
+
+      - name: Prepare GitHub Release notes and publish
+        if: >-
+          (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+          (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          cargo_toml = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          pkg_version = cargo_toml["workspace"]["package"]["version"]
+
+          if os.environ["EVENT_NAME"] == "push" and os.environ["REF_TYPE"] == "tag":
+              tag = os.environ["REF_NAME"]
+          else:
+              tag = os.environ["INPUT_RELEASE_TAG"].strip()
+
+          if not (tag == f"v{pkg_version}" or tag.startswith(f"v{pkg_version}-")):
+              raise SystemExit(f"Refusing to publish mismatched tag {tag!r} for version {pkg_version!r}")
+
+          tag_commit = subprocess.check_output(
+              ["git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"],
+              text=True,
+          ).strip()
+          if tag_commit != os.environ["GITHUB_SHA"]:
+              raise SystemExit(
+                  f"Refusing to publish: tag {tag!r} points to {tag_commit}, "
+                  f"but built artifacts come from {os.environ['GITHUB_SHA']}"
+              )
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8") if Path("CHANGELOG.md").is_file() else ""
+          section = ""
+          pattern = re.compile(
+              rf"^## \[{re.escape(pkg_version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          match = pattern.search(changelog)
+          if match:
+              section = match.group(1).strip()
+          else:
+              section = (
+                  f"Shenko {tag} (package version `{pkg_version}`, commit `{os.environ['GITHUB_SHA']}`).\n\n"
+                  "See `CHANGELOG.md` and `docs/governance/COMPLETION.md` for full scope and acceptance boundaries."
+              )
+
+          sums = Path("dist/SHA256SUMS").read_text(encoding="utf-8").strip()
+          notes = (
+              f"{section}\n\n"
+              "### Verification & Checksums (`SHA256SUMS`)\n\n"
+              "```text\n"
+              f"{sums}\n"
+              "```\n\n"
+              "Verify downloaded archives with `sha256sum --check SHA256SUMS`.\n"
+          )
+          notes_path = Path("dist/RELEASE_NOTES.md")
+          notes_path.write_text(notes, encoding="utf-8")
+
+          assets = sorted(
+              str(p) for p in Path("dist").iterdir()
+              if p.is_file() and p.name != "RELEASE_NOTES.md"
+          )
+
+          exists = subprocess.run(
+              ["gh", "release", "view", tag, "--repo", repo],
+              capture_output=True,
+              text=True,
+          ).returncode == 0
+
+          if exists:
+              subprocess.run(
+                  ["gh", "release", "upload", tag, "--repo", repo, "--clobber", *assets],
+                  check=True,
+              )
+              subprocess.run(
+                  ["gh", "release", "edit", tag, "--repo", repo, "--notes-file", str(notes_path)],
+                  check=True,
+              )
+          else:
+              cmd = [
+                  "gh",
+                  "release",
+                  "create",
+                  tag,
+                  "--repo",
+                  repo,
+                  "--title",
+                  f"Shenko {tag}",
+                  "--notes-file",
+                  str(notes_path),
+                  "--verify-tag",
+              ]
+              if "-" in tag:
+                  cmd.append("--prerelease")
+              cmd.extend(assets)
+              subprocess.run(cmd, check=True)
+          PY
