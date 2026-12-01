@@ -1,9 +1,10 @@
 //! LAN multicast encounters: each subject periodically sends its signed card
 //! to a link-local multicast group and verifies the cards it receives.
 
-use crate::card::{Card, CardError, MAX_DATAGRAM_BYTES, SignedCard};
+use crate::card::{Card, CardError, MAX_DATAGRAM_BYTES, SignedCard, VerifiedCard};
 use crate::key::PublicIdentity;
 use socket2::{Domain, Protocol, Socket, Type};
+use std::collections::BTreeSet;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::time::Duration;
@@ -19,17 +20,23 @@ pub struct Encounter {
     pub transport: &'static str,
     pub peer: PublicIdentity,
     pub card: Card,
+    /// The exact signed card, so the signature can be checked again later.
+    pub signed: SignedCard,
     /// SHA-256 of the exact signed card text.
     pub card_digest: String,
+    /// The exact bytes of the datagram this card arrived in.
+    pub datagram: Vec<u8>,
     pub source: SocketAddr,
+    /// Local Unix seconds when the datagram was verified: our observation,
+    /// not the peer's own `issued_at` claim.
     pub observed_at: i64,
 }
 
 /// What one received datagram turned out to be.
 #[derive(Debug)]
 pub enum Received {
-    Encounter(Encounter),
-    /// Our own beacon looped back.
+    Encounter(Box<Encounter>),
+    /// A beacon from one of our own identities, looped back.
     Own,
     /// A datagram on the group that is not a valid fresh card.
     Rejected {
@@ -41,14 +48,17 @@ pub enum Received {
 pub struct LanBeacon {
     socket: UdpSocket,
     group: SocketAddrV4,
-    own: PublicIdentity,
+    own: BTreeSet<PublicIdentity>,
 }
 
 impl LanBeacon {
     /// Join the encounter group on `port`. Several processes on one host may
     /// join the same port (SO_REUSEADDR/SO_REUSEPORT), as two subjects on one
     /// machine legitimately can.
-    pub fn bind(own: PublicIdentity, port: u16) -> io::Result<Self> {
+    ///
+    /// `own` are the identities whose looped-back beacons are ours, not
+    /// encounters. An empty set listens without any identity of its own.
+    pub fn bind(own: BTreeSet<PublicIdentity>, port: u16) -> io::Result<Self> {
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
         socket.set_reuse_address(true)?;
         socket.set_reuse_port(true)?;
@@ -78,7 +88,15 @@ impl LanBeacon {
     }
 
     /// Wait up to `timeout` for one datagram. `Ok(None)` means nothing arrived.
-    pub fn receive(&self, timeout: Duration, now: i64) -> io::Result<Option<Received>> {
+    ///
+    /// `now` (Unix seconds) is read once, after the datagram arrived, and is
+    /// used both for the freshness check and as the encounter's local
+    /// observation time.
+    pub fn receive(
+        &self,
+        timeout: Duration,
+        now: impl Fn() -> i64,
+    ) -> io::Result<Option<Received>> {
         self.socket
             .set_read_timeout(Some(timeout.max(Duration::from_millis(1))))?;
         let mut buffer = [0u8; MAX_DATAGRAM_BYTES + 1];
@@ -94,16 +112,24 @@ impl LanBeacon {
             }
             Err(error) => return Err(error),
         };
-        Ok(Some(match SignedCard::verify(&buffer[..length], now) {
-            Ok((card, _)) if card.identity == self.own => Received::Own,
-            Ok((card, card_digest)) => Received::Encounter(Encounter {
+        let observed_at = now();
+        let datagram = &buffer[..length];
+        Ok(Some(match SignedCard::verify(datagram, observed_at) {
+            Ok(VerifiedCard { card, .. }) if self.own.contains(&card.identity) => Received::Own,
+            Ok(VerifiedCard {
+                card,
+                signed,
+                digest,
+            }) => Received::Encounter(Box::new(Encounter {
                 transport: LAN_TRANSPORT,
                 peer: card.identity.clone(),
                 card,
-                card_digest,
+                signed,
+                card_digest: digest,
+                datagram: datagram.to_vec(),
                 source,
-                observed_at: now,
-            }),
+                observed_at,
+            })),
             Err(error) => Received::Rejected { source, error },
         }))
     }
@@ -137,8 +163,8 @@ mod tests {
     /// Drain until `want` or timeout, so stray datagrams do not fail the test.
     fn next_encounter(beacon: &LanBeacon, now: i64) -> Option<Encounter> {
         for _ in 0..20 {
-            match beacon.receive(Duration::from_millis(200), now).unwrap() {
-                Some(Received::Encounter(encounter)) => return Some(encounter),
+            match beacon.receive(Duration::from_millis(200), || now).unwrap() {
+                Some(Received::Encounter(encounter)) => return Some(*encounter),
                 Some(_) => continue,
                 None => return None,
             }
@@ -148,17 +174,23 @@ mod tests {
 
     #[test]
     fn two_subjects_on_one_link_meet_and_ignore_their_own_beacon() {
-        let port = 47077 + (std::process::id() % 1000) as u16;
+        // Never the product port: a running Shenko must not hear this test.
+        let port = LAN_PORT + 1 + (std::process::id() % 1000) as u16;
         let now = 1_800_000_000;
         let (alice, bob) = (key("alice"), key("bob"));
-        let a = LanBeacon::bind(alice.identity().clone(), port).unwrap();
-        let b = LanBeacon::bind(bob.identity().clone(), port).unwrap();
+        let a = LanBeacon::bind(BTreeSet::from([alice.identity().clone()]), port).unwrap();
+        let b = LanBeacon::bind(BTreeSet::from([bob.identity().clone()]), port).unwrap();
 
-        a.announce(&card(&alice, "alice", now)).unwrap();
+        let sent = card(&alice, "alice", now);
+        a.announce(&sent).unwrap();
         let met = next_encounter(&b, now).expect("bob receives alice's card");
         assert_eq!(met.peer, *alice.identity());
         assert_eq!(met.card.display_name, "alice");
         assert_eq!(met.transport, LAN_TRANSPORT);
+        assert_eq!(met.observed_at, now);
+        assert_eq!(met.datagram, sent.to_bytes().unwrap());
+        assert_eq!(met.signed, sent);
+        assert_eq!(serde_json::from_slice::<SignedCard>(&met.datagram).unwrap(), met.signed);
 
         // Alice hears her own looped-back beacon but does not "meet" herself.
         assert!(next_encounter(&a, now).is_none());
@@ -174,7 +206,7 @@ mod tests {
             .send_to(b"{\"card\":\"x\",\"signature\":\"00\"}", a.group)
             .unwrap();
         let mut rejected = false;
-        while let Some(received) = b.receive(Duration::from_millis(200), now).unwrap() {
+        while let Some(received) = b.receive(Duration::from_millis(200), || now).unwrap() {
             if let Received::Rejected { .. } = received {
                 rejected = true;
                 break;

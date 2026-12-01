@@ -49,7 +49,7 @@ pub use common::{
 };
 pub use ingress::{AdapterIngress, Recorded, SharedAdapterIngress, StoredAdapterEvent};
 pub use runtime::{
-    AdapterConfigFile, AdapterDeps, AdapterObservation, Adapters, register_adapters,
+    AdapterConfigFile, AdapterDeps, AdapterObservation, Adapters, open_ledger, register_adapters,
 };
 // The capability table is part of the plugin contract, so it is re-exported
 // from there rather than owned by this adapter family: the QQ plugin declares

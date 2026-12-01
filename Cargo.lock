@@ -4591,13 +4591,19 @@ dependencies = [
 name = "shenko-encounter"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "cordis-core",
  "hex",
  "libc",
  "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "shenko-kernel",
+ "shenko-types",
  "socket2",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

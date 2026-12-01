@@ -42,6 +42,18 @@ pub struct SignedCard {
     pub signature: String,
 }
 
+/// A card whose signature verified under the key it names, at a time when
+/// it was fresh. `signed` keeps the exact signed text, so the signature can be
+/// checked again later with [`PublicIdentity::verify`]; freshness cannot be,
+/// because it depends on the time of verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedCard {
+    pub card: Card,
+    pub signed: SignedCard,
+    /// SHA-256 (lowercase hex) of the exact signed card text.
+    pub digest: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CardError {
     Malformed,
@@ -121,7 +133,7 @@ impl SignedCard {
 
     /// Parse and verify a received card at time `now` (Unix seconds).
     /// Only a card whose signature verifies under the key it names is accepted.
-    pub fn verify(bytes: &[u8], now: i64) -> Result<(Card, String), CardError> {
+    pub fn verify(bytes: &[u8], now: i64) -> Result<VerifiedCard, CardError> {
         if bytes.len() > MAX_DATAGRAM_BYTES {
             return Err(CardError::OutOfBounds("datagram"));
         }
@@ -139,7 +151,11 @@ impl SignedCard {
             return Err(CardError::FromFuture);
         }
         let digest = hex::encode(Sha256::digest(signed.card.as_bytes()));
-        Ok((card, digest))
+        Ok(VerifiedCard {
+            card,
+            signed,
+            digest,
+        })
     }
 }
 
@@ -171,9 +187,13 @@ mod tests {
         let other = key("other");
         let now = 1_800_000_000;
         let signed = card(&me, now).sign(&me).unwrap();
-        let (verified, digest) = SignedCard::verify(&signed.to_bytes().unwrap(), now + 5).unwrap();
-        assert_eq!(verified, card(&me, now));
-        assert_eq!(digest.len(), 64);
+        let verified = SignedCard::verify(&signed.to_bytes().unwrap(), now + 5).unwrap();
+        assert_eq!(verified.card, card(&me, now));
+        assert_eq!(verified.signed, signed);
+        assert_eq!(verified.digest.len(), 64);
+        // The kept signed text re-verifies later without the freshness window.
+        let signature = hex::decode(&verified.signed.signature).unwrap();
+        assert!(me.identity().verify(verified.signed.card.as_bytes(), &signature));
 
         // A card naming someone else's identity cannot be signed with my key.
         assert_eq!(card(&other, now).sign(&me), Err(CardError::BadSignature));
