@@ -3,8 +3,8 @@
   "journey_passed": true,
   "model": "loopback stub; proves the wire, not model behavior",
   "observations": {
-    "lan_port": 48330,
-    "peer_identity": "ed25519:df7254a5f99588d3022b8b4f6783e509cf46b9d0c28f598bcb582053e396d589",
+    "lan_port": 48740,
+    "peer_identity": "ed25519:c46028fb8ffe6a3be9dce7060e511f097b28a1fa5f311c23b204bd04e43094c8",
     "phase_a": {
       "acked": false,
       "channel_facts": [
@@ -13,10 +13,10 @@
       ],
       "delivered": true,
       "encounter_key_dir_exists": false,
-      "event_id": "aeaf1ee0-c53d-511a-9ccd-581da2a278c2",
+      "event_id": "4817f79b-8ff5-5d5a-9833-46871cefaf41",
       "inbox_originals": 1,
       "ledger_rows": 1,
-      "message_id": "ed25519:df7254a5f99588d3022b8b4f6783e509cf46b9d0c28f598bcb582053e396d589/7f295fd974bcc0b7b5eb003f6c5eeb321982f74f3000395a01c73856935eec71/1796171489",
+      "message_id": "ed25519:c46028fb8ffe6a3be9dce7060e511f097b28a1fa5f311c23b204bd04e43094c8/6df2d772e7197e4f3681c3af4fbac781c454917e61bca812953815ec8fab6007/1796171719",
       "sent": [
         "tampered",
         "garbage",
@@ -28,26 +28,26 @@
     "phase_b": {
       "conversation": [
         {
-          "at": "2026-12-02T00:31:29.000000000Z",
+          "at": "2026-12-02T00:35:19.000000000Z",
           "channel": "encounter",
           "direction": "inbound",
-          "message_id": "aeaf1ee0-c53d-511a-9ccd-581da2a278c2",
+          "message_id": "4817f79b-8ff5-5d5a-9833-46871cefaf41",
           "sender_admin": false,
-          "sender_id": "ed25519:df7254a5f99588d3022b8b4f6783e509cf46b9d0c28f598bcb582053e396d589",
+          "sender_id": "ed25519:c46028fb8ffe6a3be9dce7060e511f097b28a1fa5f311c23b204bd04e43094c8",
           "sender_name": "Mika",
           "state": null,
           "text": "相遇名片 · 展示名 \"Mika\" · 自报能力 [] · 自报接收端点 无",
-          "thread_key": "encounter:504ead3b-9ec8-4dcc-93ef-b1234f81806b|encounter|ed25519:df7254a5f99588d3022b8b4f6783e509cf46b9d0c28f598bcb582053e396d589",
+          "thread_key": "encounter:5da65d73-085b-443e-a294-131cb3384ad1|encounter|ed25519:c46028fb8ffe6a3be9dce7060e511f097b28a1fa5f311c23b204bd04e43094c8",
           "thread_kind": "encounter",
-          "thread_label": "相遇 · ed25519:df7254a5…d589",
+          "thread_label": "相遇 · ed25519:c46028fb…94c8",
           "thread_shape": "one_to_one"
         }
       ],
       "inbox_originals": 1,
-      "ledger_disposition_ref": "decb8e20-d684-447b-9b51-e8aaeb691b36/25",
+      "ledger_disposition_ref": "c3772c90-431d-4dda-863d-c2c372e8ab40/25",
       "model_requests_seen": 2,
       "paused_at": {
-        "ledger_id": "decb8e20-d684-447b-9b51-e8aaeb691b36",
+        "ledger_id": "c3772c90-431d-4dda-863d-c2c372e8ab40",
         "seq": 41
       },
       "s0_request_index": 0
