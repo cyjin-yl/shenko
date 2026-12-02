@@ -508,11 +508,13 @@ bind no socket.
   `deferred` disposition is not an acknowledgement.
 - **Health.** `health` channel facts (`listening`, `off`, `unavailable`,
   `degraded`) are written on transitions only, with detail `{transport, group,
-  port, error, over_budget, rejected}`. A ledger that cannot be opened or a
-  group that cannot be joined becomes `unavailable` plus an
-  `encounter_lan_unavailable` runtime-error journal entry; a listener that
-  stops becomes `unavailable` plus `encounter_listener_stopped`. The runtime
-  keeps running, and the capability notes state the real bind result.
+  port, error, over_budget, rejected}`. With listening on, a ledger that cannot
+  be opened or a group that cannot be joined becomes `unavailable` plus an
+  `encounter_lan_unavailable` runtime-error journal entry; with listening off,
+  a ledger that cannot be opened is journaled as `encounter_ledger_unavailable`.
+  A listener that stops becomes `unavailable` plus `encounter_listener_stopped`.
+  The runtime keeps running, and the capability notes state the real bind
+  result.
 - **Operator knob.** `shenko start --encounter-lan <PORT|off>`
   (`SHENKO_ENCOUNTER_LAN`, default 47077) controls listening only; the channel
   and its recorded encounters stay. It is configuration, not an approval gate.

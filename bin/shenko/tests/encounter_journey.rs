@@ -9,8 +9,12 @@
 //!   the subject's real S0 request carries the encounter line, the IM read
 //!   model shows one one-to-one thread, and the ledger row is acknowledged
 //!   only after the subject's disposition commit.
-//! - Phase C, reopen: the subject's first turn does not stage the encounter
-//!   again, and there is still one thread and one inbox original.
+//! - Phase C, reopen: the delivery loop replays nothing, the resumed subject
+//!   never stages the acknowledged encounter again, and there is still one
+//!   thread and one inbox original.
+//!
+//! Each runtime is stopped at a durable subject pause (`shenko runtime
+//! pause`), so shutdown never interrupts a step's commit.
 //!
 //! The stub proves the wire and the durable path, never a model's behavior:
 //! its `[dispose]` line is scripted, because the shipped contract keeps an
@@ -36,7 +40,7 @@ use std::{
     process::Command,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -247,14 +251,12 @@ fn journey(root: &Path, observations: &mut Value) -> Result<()> {
     observations["phase_b"]["conversation"] = Value::Array(conversation.clone());
     observations["phase_b"]["ledger_disposition_ref"] = json!(acked[0].disposition);
     observations["phase_b"]["inbox_originals"] = json!(originals);
-    // From now on the stub holds every turn without an event. Stop only once
-    // the subject waits in such a turn, so shutdown never races a step's
-    // commit; the held request is closed by the runtime's own cancellation.
-    model.hold_idle.store(true, Ordering::Release);
-    model
-        .wait_until_held(model.held() + 1)
-        .with_context(|| log_tail(root, "phase-b"))?;
+    // Stop at a durable subject boundary, so shutdown never interrupts a
+    // step's commit. The pause also holds across the reopen below.
+    let pause = EntityId::new();
+    let paused = pause_subject(root, &data, pause).with_context(|| log_tail(root, "phase-b"))?;
     observations["phase_b"]["model_requests_seen"] = json!(model.bodies().len());
+    observations["phase_b"]["paused_at"] = paused["boundary_at"].clone();
     stop(&mut runtime, root, "phase-b")?;
 
     // Phase C: reopen. Nothing is re-admitted or duplicated.
@@ -268,20 +270,9 @@ fn journey(root: &Path, observations: &mut Value) -> Result<()> {
         "phase-c",
     )?;
     ready(&mut runtime, root, ui_port, "phase-c")?;
-    // The reopened subject's first turn is held: by then the ledger loop
-    // and startup admission have run over the reopened installation.
-    model
-        .wait_until_held(model.held() + 1)
-        .with_context(|| log_tail(root, "phase-c"))?;
-    let event_tag = format!("[event {}]", row.event_id);
-    let restaged = model.bodies()[before..]
-        .iter()
-        .filter(|body| newest_user_text(body).contains(&event_tag))
-        .count();
-    ensure!(
-        restaged == 0,
-        "the reopened subject staged the encounter again"
-    );
+    // The subject stays paused; the ingress delivery loop (a 250 ms tick)
+    // replays the reopened ledger. Read back after several of its passes.
+    thread::sleep(Duration::from_secs(2));
     let reopened = encounter_messages(ui_port)?;
     ensure!(
         reopened == conversation,
@@ -301,11 +292,40 @@ fn journey(root: &Path, observations: &mut Value) -> Result<()> {
         !data.join("encounter").exists(),
         "reopen created an encounter key directory"
     );
+    let while_paused = model.bodies().len() - before;
+    ensure!(
+        while_paused == 0,
+        "the paused subject called the model {while_paused} time(s) after reopen"
+    );
+    // Resume, let the reopened subject take turns, then pause it again.
+    control(root, &data, &["resume", &pause.to_string()], "resume")?;
+    wait_for(
+        Duration::from_secs(60),
+        "a turn of the resumed subject",
+        || Ok((model.bodies().len() > before).then_some(())),
+    )
+    .with_context(|| log_tail(root, "phase-c"))?;
+    pause_subject(root, &data, EntityId::new()).with_context(|| log_tail(root, "phase-c"))?;
+    let event_tag = format!("[event {}]", row.event_id);
+    let turns = model.bodies()[before..].to_vec();
+    let restaged = turns
+        .iter()
+        .filter(|body| newest_user_text(body).contains(&event_tag))
+        .count();
+    ensure!(
+        restaged == 0,
+        "the resumed subject staged the acknowledged encounter again"
+    );
+    ensure!(
+        encounter_messages(ui_port)? == conversation && inbox_originals(&data)? == 1,
+        "the resumed subject changed the encounter thread or its original"
+    );
     observations["phase_c"]["conversation_unchanged"] = json!(true);
     observations["phase_c"]["ledger_rows"] = json!(rows.len());
     observations["phase_c"]["inbox_originals"] = json!(originals);
-    observations["phase_c"]["model_requests_during_phase"] = json!(model.bodies().len() - before);
-    observations["phase_c"]["requests_restaging_the_encounter"] = json!(restaged);
+    observations["phase_c"]["model_requests_while_paused"] = json!(while_paused);
+    observations["phase_c"]["turns_after_resume"] = json!(turns.len());
+    observations["phase_c"]["turns_restaging_the_encounter"] = json!(restaged);
     stop(&mut runtime, root, "phase-c")?;
     model.finish()
 }
@@ -387,6 +407,38 @@ fn ready(runtime: &mut OwnedProcess, root: &Path, port: u16, label: &str) -> Res
         "{label} UI readiness deadline exceeded: {}",
         log_tail(root, label)
     )
+}
+
+/// Ask the running subject to pause after its current step and wait until
+/// the durable boundary is recorded.
+fn pause_subject(root: &Path, data: &Path, request: EntityId) -> Result<Value> {
+    let request = request.to_string();
+    control(root, data, &["pause", "--request-id", &request], "pause")?;
+    wait_for(Duration::from_secs(60), "the durable subject pause", || {
+        let status = control(root, data, &["status", &request], "pause-status")?;
+        Ok((status["state"] == "paused" && status["boundary_at"].is_object()).then_some(status))
+    })
+}
+
+/// One `shenko runtime` control call against the running installation.
+fn control(root: &Path, data: &Path, arguments: &[&str], label: &str) -> Result<Value> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_shenko"));
+    command
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .arg("--data-dir")
+        .arg(data)
+        .args(["--log", "warn", "runtime"])
+        .args(arguments);
+    let status = OwnedProcess::spawn(&mut command, root, label)?.finish(Duration::from_secs(30))?;
+    let stderr = fs::read_to_string(root.join(format!("{label}.stderr"))).unwrap_or_default();
+    ensure!(
+        status.success(),
+        "runtime {arguments:?} failed ({status}): {stderr}"
+    );
+    Ok(serde_json::from_slice(&fs::read(
+        root.join(format!("{label}.stdout")),
+    )?)?)
 }
 
 fn stop(runtime: &mut OwnedProcess, root: &Path, label: &str) -> Result<()> {
@@ -588,13 +640,10 @@ fn scripted_reply(events: &BTreeSet<EntityId>) -> String {
 }
 
 /// A loopback OpenAI-compatible stub. It answers model discovery, records
-/// every chat request body and answers a turn that stages events with a
-/// scripted thought. Once `hold_idle` is set, a turn without events is held
-/// open and never answered, so the subject waits in it until the runtime's
-/// own shutdown closes the request.
+/// every chat request body and answers each turn with a scripted thought
+/// that disposes of the events the turn staged.
 struct StubModel {
     address: SocketAddr,
-    hold_idle: Arc<AtomicBool>,
     state: Arc<StubState>,
     worker: Option<thread::JoinHandle<Result<()>>>,
 }
@@ -602,7 +651,6 @@ struct StubModel {
 struct StubState {
     root: PathBuf,
     bodies: Mutex<Vec<Vec<u8>>>,
-    held: AtomicUsize,
     stop: AtomicBool,
 }
 
@@ -611,22 +659,20 @@ impl StubModel {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let address = listener.local_addr()?;
         listener.set_nonblocking(true)?;
-        let hold_idle = Arc::new(AtomicBool::new(false));
         let state = Arc::new(StubState {
             root: root.to_path_buf(),
             bodies: Mutex::new(Vec::new()),
-            held: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
         });
-        let (holding, shared) = (Arc::clone(&hold_idle), Arc::clone(&state));
+        let shared = Arc::clone(&state);
         let worker = thread::spawn(move || -> Result<()> {
             while !shared.stop.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let (holding, shared) = (Arc::clone(&holding), Arc::clone(&shared));
-                        // A held turn must not block discovery probes.
+                        let shared = Arc::clone(&shared);
+                        // A slow turn must not block discovery probes.
                         thread::spawn(move || {
-                            if let Err(error) = serve(stream, &shared, &holding) {
+                            if let Err(error) = serve(stream, &shared) {
                                 eprintln!("stub model connection failed: {error:#}");
                             }
                         });
@@ -641,7 +687,6 @@ impl StubModel {
         });
         Ok(Self {
             address,
-            hold_idle,
             state,
             worker: Some(worker),
         })
@@ -653,17 +698,6 @@ impl StubModel {
             .lock()
             .map(|bodies| bodies.clone())
             .unwrap_or_default()
-    }
-
-    /// How many turns have been held so far.
-    fn held(&self) -> usize {
-        self.state.held.load(Ordering::Acquire)
-    }
-
-    fn wait_until_held(&self, count: usize) -> Result<()> {
-        wait_for(Duration::from_secs(60), "a held subject turn", || {
-            Ok((self.held() >= count).then_some(()))
-        })
     }
 
     fn finish(mut self) -> Result<()> {
@@ -686,7 +720,7 @@ impl Drop for StubModel {
     }
 }
 
-fn serve(mut stream: TcpStream, state: &StubState, hold_idle: &AtomicBool) -> Result<()> {
+fn serve(mut stream: TcpStream, state: &StubState) -> Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut wire = Vec::new();
@@ -733,14 +767,6 @@ fn serve(mut stream: TcpStream, state: &StubState, hold_idle: &AtomicBool) -> Re
             &body,
         )?;
         let events = staged_events(&body);
-        if events.is_empty() && hold_idle.load(Ordering::Acquire) {
-            let ending = hold(&mut stream, state)?;
-            fs::write(
-                state.root.join(format!("model-{number:03}.held-ending")),
-                ending,
-            )?;
-            return Ok(());
-        }
         // Keep the subject's idle turns from spinning the host.
         thread::sleep(Duration::from_millis(200));
         let thought = scripted_reply(&events);
@@ -782,31 +808,6 @@ fn serve(mut stream: TcpStream, state: &StubState, hold_idle: &AtomicBool) -> Re
     // A client that already gave up (shutdown, deadline) only loses its answer.
     let _ = stream.write_all(response.as_bytes());
     Ok(())
-}
-
-/// Hold one turn open without answering until the client closes it.
-fn hold(stream: &mut TcpStream, state: &StubState) -> Result<&'static str> {
-    state.held.fetch_add(1, Ordering::AcqRel);
-    stream.set_read_timeout(Some(Duration::from_millis(100)))?;
-    let mut buffer = [0_u8; 1024];
-    loop {
-        if state.stop.load(Ordering::Acquire) {
-            return Ok("stub_stopped");
-        }
-        match stream.read(&mut buffer) {
-            Ok(0) => return Ok("client_eof"),
-            Ok(_) => anyhow::bail!("unexpected bytes after a held chat request"),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
-                return Ok("client_reset");
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
 }
 
 /// Keep what this journey observed: logs, request bodies and the result,

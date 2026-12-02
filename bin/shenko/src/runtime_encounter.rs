@@ -77,8 +77,19 @@ pub(super) async fn install(input: EncounterInstall<'_>) -> Result<Option<cordis
             serde_json::json!({ "port": lan_port }),
         );
     }
-    let Ok(ledger) = ledger else {
-        return Ok(None);
+    let ledger = match ledger {
+        Ok(ledger) => ledger,
+        Err(error) => {
+            // With listening on, the error above already names this failure.
+            if lan_port.is_none() {
+                tracing::warn!(%error, "the encounter ingress ledger is unavailable; recorded encounters stay undelivered");
+                journal_channel_error(
+                    store, agent_id, "encounter_ledger_unavailable", JOURNAL_SOURCE, error,
+                    serde_json::json!({}),
+                );
+            }
+            return Ok(None);
+        }
     };
     spawn_ledger_delivery(
         Arc::clone(&ledger), registry.clone(), store, agent_id,
