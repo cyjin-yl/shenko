@@ -10,6 +10,7 @@ use crate::Command;
 use crate::cli::{AdminCommand, ContactsCommand, RuntimeCommand};
 use crate::{compat, context_policy, node_sync, obelisk, runtime_channels, runtime_lifecycle, runtime_napcat, runtime_start, update_control};
 use crate::cli_browser::browser_batch;
+use crate::cli_channels::channels_command;
 use crate::cli_root::root_command;
 use crate::cli_tools::tool_command;
 use crate::runtime_bootstrap::{create_data_directory_async, open_installation_store};
@@ -37,6 +38,7 @@ pub(crate) async fn dispatch(
         Command::CompleteUpdate { request, digest } => {
             update_control::complete_handoff(request, digest, data_dir.clone()).await?;
         }
+        Command::Channels { command } => channels_command(command).await?,
         Command::Node => node_sync::node_command(&data_dir)?,
         Command::Tool { command } => tool_command(&data_dir, command)?,
         Command::Capabilities => {

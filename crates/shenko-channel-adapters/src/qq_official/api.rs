@@ -9,11 +9,12 @@
 //! | gateway | `GET {api_base}/gateway` |
 //! | single chat send | `POST /v2/users/{user_openid}/messages` |
 //! | group send | `POST /v2/groups/{group_openid}/messages` |
-//! | channel send | `POST /v2/channels/{channel_id}/messages` |
+//! | channel send | `POST /channels/{channel_id}/messages` |
 //! | edit | `PUT /v2/messages/{message_id}` |
 //! | retract | `DELETE /v2/{users\|groups}/{openid}/messages/{message_id}` |
-//! | typing | `POST /v2/channels/{channel_id}/typing` |
+//! | typing | `POST /channels/{channel_id}/typing` |
 //! | media upload | `POST /v2/{users\|groups}/{openid}/files` |
+//! | media send | `POST /v2/{users\|groups}/{openid}/messages` |
 //! | media pre-upload | `POST /v2/{users\|groups}/{openid}/upload_prepare` |
 //! | media part finish | `POST /v2/{users\|groups}/{openid}/upload_part_finish` |
 //!
@@ -219,7 +220,7 @@ impl QqOfficialApi {
         reply_to: Option<&str>,
     ) -> Result<Value, QqApiError> {
         let url = format!(
-            "{}/v2/channels/{channel_id}/messages",
+            "{}/channels/{channel_id}/messages",
             self.config.api_base()
         );
         self.send_message(&url, outbound, reply_to, 1, None).await
@@ -234,7 +235,7 @@ impl QqOfficialApi {
         reply_to: Option<&str>,
         msg_seq: u32,
     ) -> Result<Value, QqApiError> {
-        let url = scope.files_url(self.config.api_base());
+        let url = scope.messages_url(self.config.api_base());
         let mut body = json!({
             "msg_type": 7,
             "media": { "file_info": file_info },
@@ -304,7 +305,7 @@ impl QqOfficialApi {
     /// has no typing endpoint, and this adapter does not pretend otherwise.
     pub async fn typing(&self, channel_id: &str) -> Result<Value, QqApiError> {
         let url = format!(
-            "{}/v2/channels/{channel_id}/typing",
+            "{}/channels/{channel_id}/typing",
             self.config.api_base()
         );
         self.post_authorized(&url, &json!({})).await
@@ -491,6 +492,13 @@ impl MediaScope {
         match self {
             MediaScope::User(openid) => format!("{base}/v2/users/{openid}/files"),
             MediaScope::Group(openid) => format!("{base}/v2/groups/{openid}/files"),
+        }
+    }
+
+    fn messages_url(&self, base: &str) -> String {
+        match self {
+            MediaScope::User(openid) => format!("{base}/v2/users/{openid}/messages"),
+            MediaScope::Group(openid) => format!("{base}/v2/groups/{openid}/messages"),
         }
     }
 

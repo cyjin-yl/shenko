@@ -16,8 +16,9 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{error, info, warn};
 use url::Url;
 
+use crate::backfill::{self, BackfillOutcome};
 use crate::config::NapCatConfig;
-use crate::spool::{IngressSpool, SpooledEvent};
+use crate::spool::{GapStatus, IngressSpool, SpooledEvent};
 use shenko_types::ids::EntityId;
 
 /// How long an outbound action waits for its `echo` response before the
@@ -51,7 +52,7 @@ pub fn endpoint_provenance(ws_url: &str) -> String {
 /// header and marked sensitive, so it never travels in a URL, a log line or
 /// an error message. A token the operator left in the URL query is moved
 /// into the same header and removed from the query.
-fn build_request(
+pub(crate) fn build_request(
     config: &NapCatConfig,
 ) -> anyhow::Result<tokio_tungstenite::tungstenite::handshake::client::Request> {
     let mut url = Url::parse(&config.ws_url)
@@ -589,8 +590,14 @@ impl NapCatClient {
         spool: Arc<IngressSpool>,
         cancel: tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<()> {
+        let existing_gaps = spool.gaps()?;
+        let last_observed = spool.last_observed_at()?;
+        let had_prior_state = last_observed.is_some() || !existing_gaps.is_empty();
+        let startup_disconnected_at =
+            backfill::startup_disconnect_anchor(&existing_gaps, last_observed, chrono::Utc::now());
         // A process reopen is itself an uncovered interval.
-        spool.record_disconnect()?;
+        spool.record_disconnect_at(startup_disconnected_at)?;
+        let mut ever_connected = false;
         loop {
             if cancel.is_cancelled() {
                 break;
@@ -613,73 +620,118 @@ impl NapCatClient {
                     }
                     continue;
                 }
-                Ok((ws_stream, _)) => {
+                Ok((mut ws_stream, _)) => {
                     info!("NapCat: connected");
                     spool.record_reconnect()?;
-                    let (mut write, mut read) = ws_stream.split();
 
-                    loop {
-                        tokio::select! {
-                            msg = read.next() => {
-                                match msg {
-                                    Some(Ok(Message::Text(text))) => {
-                                        let value: serde_json::Value = match serde_json::from_str(&text) {
-                                            Ok(v) => v,
-                                            Err(e) => {
-                                                warn!(err=%e, "NapCat: non-JSON message");
-                                                continue;
-                                            }
-                                        };
-
-                                        if value.get("post_type").is_some() {
-                                            // 原文先落盘，再解析和交付。解析失败仍可从接收库恢复。
-                                            // Connectivity frames stay out of the
-                                            // subject inbox: a heartbeat is
-                                            // evidence the socket is alive, not a
-                                            // message a person wrote.
-                                            spool.ingest(value)?;
-                                        } else if let Some(echo) = value.get("echo").and_then(|v| v.as_str()) {
-                                            // Action response — route to its waiter.
-                                            let waiter = pending_actions.lock().remove(echo);
-                                            match waiter {
-                                                Some(tx) => { let _ = tx.send(value); }
-                                                None => {
-                                                    // E.g. a response that arrived after our timeout.
-                                                    // The ledger marks it unknown and reconciles later.
-                                                    tracing::debug!(echo, "NapCat: unmatched action response");
-                                                }
-                                            }
-                                        } else {
-                                            tracing::debug!("NapCat: unrecognized message");
-                                        }
+                    let mut enter_steady_state = true;
+                    if config.backfill_on_reconnect {
+                        let reconciling = spool.reconciling_gaps()?;
+                        if !reconciling.is_empty() {
+                            if ever_connected || had_prior_state {
+                                match backfill::reconcile_reconnecting_gaps(
+                                    &mut ws_stream,
+                                    &spool,
+                                    config.bot_qq,
+                                    &reconciling,
+                                    &cancel,
+                                )
+                                .await?
+                                {
+                                    BackfillOutcome::Completed(summary) => {
+                                        info!(
+                                            status = ?summary.status,
+                                            chats_checked = summary.chats_checked,
+                                            messages_fetched = summary.messages_fetched,
+                                            messages_ingested = summary.messages_ingested,
+                                            live_buffered = summary.live_buffered,
+                                            "NapCat: gap backfill finished"
+                                        );
                                     }
-                                    Some(Ok(Message::Close(_))) | None => {
-                                        warn!("NapCat: connection closed");
+                                    BackfillOutcome::Disconnected | BackfillOutcome::Cancelled => {
                                         spool.record_disconnect()?;
-                                        break;
+                                        enter_steady_state = false;
                                     }
-                                    Some(Err(e)) => {
-                                        warn!(err=%e, "NapCat: WS error");
-                                        spool.record_disconnect()?;
-                                        break;
-                                    }
-                                    _ => {}
                                 }
+                            } else {
+                                // First connection of a brand-new spool has no
+                                // prior offline interval to backfill; settle
+                                // the startup marker so future reconnect
+                                // windows start at the actual disconnect.
+                                let ids: Vec<EntityId> =
+                                    reconciling.iter().map(|gap| gap.gap_id).collect();
+                                spool.settle_reconciling_gaps(&ids, GapStatus::Acknowledged)?;
                             }
-                            action = action_rx.recv() => {
-                                match action {
-                                    Some(a) => {
-                                        let json = serde_json::to_string(&a)?;
-                                        if let Err(e) = write.send(Message::Text(json.into())).await {
-                                            warn!(err=%e, "NapCat: send failed");
+                        }
+                    }
+                    ever_connected = true;
+
+                    if enter_steady_state {
+                        let (mut write, mut read) = ws_stream.split();
+
+                        loop {
+                            tokio::select! {
+                                msg = read.next() => {
+                                    match msg {
+                                        Some(Ok(Message::Text(text))) => {
+                                            let value: serde_json::Value = match serde_json::from_str(&text) {
+                                                Ok(v) => v,
+                                                Err(e) => {
+                                                    warn!(err=%e, "NapCat: non-JSON message");
+                                                    continue;
+                                                }
+                                            };
+
+                                            if value.get("post_type").is_some() {
+                                                // 原文先落盘，再解析和交付。解析失败仍可从接收库恢复。
+                                                // Connectivity frames stay out of the
+                                                // subject inbox: a heartbeat is
+                                                // evidence the socket is alive, not a
+                                                // message a person wrote.
+                                                spool.ingest(value)?;
+                                            } else if let Some(echo) = value.get("echo").and_then(|v| v.as_str()) {
+                                                // Action response — route to its waiter.
+                                                let waiter = pending_actions.lock().remove(echo);
+                                                match waiter {
+                                                    Some(tx) => { let _ = tx.send(value); }
+                                                    None => {
+                                                        // E.g. a response that arrived after our timeout.
+                                                        // The ledger marks it unknown and reconciles later.
+                                                        tracing::debug!(echo, "NapCat: unmatched action response");
+                                                    }
+                                                }
+                                            } else {
+                                                tracing::debug!("NapCat: unrecognized message");
+                                            }
+                                        }
+                                        Some(Ok(Message::Close(_))) | None => {
+                                            warn!("NapCat: connection closed");
                                             spool.record_disconnect()?;
                                             break;
                                         }
+                                        Some(Err(e)) => {
+                                            warn!(err=%e, "NapCat: WS error");
+                                            spool.record_disconnect()?;
+                                            break;
+                                        }
+                                        _ => {}
                                     }
-                                    None => break,
                                 }
+                                action = action_rx.recv() => {
+                                    match action {
+                                        Some(a) => {
+                                            let json = serde_json::to_string(&a)?;
+                                            if let Err(e) = write.send(Message::Text(json.into())).await {
+                                                warn!(err=%e, "NapCat: send failed");
+                                                spool.record_disconnect()?;
+                                                break;
+                                            }
+                                        }
+                                        None => break,
+                                    }
+                                }
+                                _ = cancel.cancelled() => { spool.record_disconnect()?; break; }
                             }
-                            _ = cancel.cancelled() => { spool.record_disconnect()?; break; }
                         }
                     }
 

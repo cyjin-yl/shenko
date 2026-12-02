@@ -10,6 +10,7 @@ pub mod node_sync;
 pub mod obelisk;
 pub mod cli;
 mod cli_browser;
+mod cli_channels;
 mod cli_dispatch;
 mod cli_root;
 mod cli_tools;
@@ -190,6 +191,12 @@ pub enum Command {
     Contacts {
         #[command(subcommand)]
         command: cli::ContactsCommand,
+    },
+    /// Read-only diagnostics for configured IM channels (`qq_official`,
+    /// `ilink`, `feishu`, and NapCat). Never sends messages or logs secrets.
+    Channels {
+        #[command(subcommand)]
+        command: cli::ChannelsCommand,
     },
     /// Validate configuration, or audit an existing Store's retained objects.
     Check {
