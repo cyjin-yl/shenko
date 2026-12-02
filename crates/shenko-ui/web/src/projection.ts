@@ -162,6 +162,10 @@ export interface StepInspectItemDto {
   content?: string;
   text?: string;
   role?: string;
+  inserted_by?: string | null;
+  reason?: string | null;
+  self_modified?: boolean;
+  kv_cache_note?: string | null;
   raw?: unknown;
   payload?: unknown;
 }
