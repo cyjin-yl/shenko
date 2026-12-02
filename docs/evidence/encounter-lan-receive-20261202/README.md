@@ -6,7 +6,7 @@
 - **candidate**：`4229f5cbc9da426cb1ee624956f52d6a390f1d58`，即分支 `claude/shenko-ui-redesign-qqgizc` 合并 `origin/main` 后的头。合并基是 `764c1fec`。
   - 下文所有命令都在这个提交上运行，运行前工作树干净（`git status --short` 为空）。
   - 运行之后，本记录、决定 0008 的状态条目和 `docs/evidence/README.md` 索引行才改写，并加入两个 `verify-run-*-result.json`。这些都是文档，不改变被测源码。
-- **复核之后的修正**：复核指出的两处缺陷在 `f59065d5`（本记录的上一版提交）之上用源码改动修正，改动在运行时尚未提交。在那个工作树上重跑了一次旅程，见下文“复核之后的修正”。`4229f5cb` 上的运行不覆盖这些改动。
+- **复核之后的修正**：复核指出的两处缺陷，以及一处摘要不一致，已提交为 `55ac9a79`。旅程在这个提交上、工作树干净时又运行了一次并通过，见下文“最终源码上的运行”。`4229f5cb` 上的两次运行与修正前工作树上的一次运行都不覆盖全部修正。
 - **本次验证之前**：第二阶段先由两次实现运行完成，提交为 WIP 快照 `52d6323e`、`887dd98b`、`cf09b327`、`df3a3f71`、`8346dc57`。两次实现运行都在最终验证和复核之前中断，一次因为容器重启，一次因为用量上限。之后 owner 合并了 main（`4229f5cb`）。所以那些运行的观察只作历史记录保留在下面，没有一条被当作本次的证据。
 - **environment**：项目 devcontainer，Linux 6.18.44，rustc/cargo 1.98.1，单机，单一网络命名空间。构建参数为 `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0`。组播走本机回环投递（`IP_MULTICAST_LOOP`，TTL 1）。
 - **不含密钥材料**：测试对方的私钥文件加载后立即删除；保留的 JSON 只含公开身份。
@@ -102,6 +102,22 @@
 | 在 `git diff HEAD` 里查找新增的 `#[allow(`、`#[expect(`、`#[ignore` | 没有。 |
 | `python3 scripts/check_kernel_boundary.py --baseline-ref origin/main` | `new_violations: []`，基线违例数不变。 |
 | `python3 scripts/check_docs.py --verify-migration` | `errors: []`，在本节写好之后运行。 |
+
+## 最终源码上的运行（2026-12-02，`55ac9a79`）
+
+`55ac9a79` 在上一节的工作树改动之外，还改了名片摘要：验签后把签名统一重编码为小写十六进制，摘要覆盖名片原文与该签名。之前摘要只覆盖名片原文，而信封带着发送方写法的签名，所以同一个消息 id 可能对应不同的内容。`card` 测试加了一段：签名改成大写十六进制后，验签结果与摘要都和原来相同。
+
+在这个提交上，工作树干净（`git status --short` 为空）时运行：
+
+| 命令 | 结果 |
+| --- | --- |
+| `cargo test -p shenko-encounter` | `10 passed`（1.08 s）。 |
+| `cargo clippy -p shenko-encounter --all-targets --no-deps -- --force-warn clippy::all`；`--lib --no-deps -- -W clippy::unwrap_used -W clippy::expect_used` | 本 crate 0 条。输出里另有两条 `shenko-kernel` 原有的 dead_code 警告（`hooks.rs:1720`、`plugin.rs:88`），与本改动无关。 |
+| `SHENKO_SOURCE_REVISION=55ac9a79… cargo test -p shenko --test encounter_journey`，运行一次（06:09:43–06:11:00 UTC，含编译） | `1 passed`（22.50 s），测试组播端口 48708。阶段 A：账本 1 行，已投递、未确认，原件 1 条，渠道事实 `capabilities:declared` 与 `health:listening`，没有密钥目录。阶段 B：`GET /api/conversations` 中 1 条一对一会话，`sender_name=Mika`，`sender_admin=false`。阶段 C：暂停期间模型请求 0 次，恢复后 1 轮，没有重新暂存该事件，会话不变，原件与账本行仍各 1 条。结果 JSON：[final-run-result.json](final-run-result.json)。 |
+| `python3 scripts/check_kernel_boundary.py --baseline-ref origin/main` | `new_violations: []`。 |
+| `python3 scripts/check_docs.py --verify-migration`；`python3 scripts/check_docs.py` | 都是 `errors: []`。 |
+
+仍未覆盖：两个节点之间的复制。`inbox_events.created_at` 是各节点自己的写入时间，跨节点导入会比较它，所以两个节点在不同的秒写入同一相遇时，现在会记一条复制冲突。这是 Store 层的后续修复。
 
 ## 早先被中断的 WIP 运行（历史记录，不是本次证据）
 
