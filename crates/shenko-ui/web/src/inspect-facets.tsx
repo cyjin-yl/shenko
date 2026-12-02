@@ -298,6 +298,11 @@ export function classifyStepRuntimeEvents<T extends Record<string, unknown> | st
   return { errors, recoveries };
 }
 
+// /api/self 的运行日志按提交顺序从新到旧排列。
+export function latestRuntimeError<T extends Record<string, unknown> | string>(events: readonly T[]): T | undefined {
+  return events.find((event) => !isRecoveryAuditEvent(event));
+}
+
 function RuntimeErrorsFacet({ step }: { step?: StepInspectDto }) {
   const rawEvents = Array.isArray(step?.runtime_errors) ? step.runtime_errors : [];
   if (rawEvents.length === 0) return null;

@@ -304,8 +304,13 @@ async fn pending_backlog_larger_than_inbox_reaches_bounded_s0() {
     for index in 0..1025 {
         admit_web_event(&store, agent, &format!("backlog-{index}"), &message("待接续"));
     }
-    let subject = state(store.clone(), agent).unwrap(); // Only 8 live slots.
+    let mut subject = state(store.clone(), agent).unwrap(); // Only 8 live slots.
+    let first: Vec<shenko_types::inbox::InboxEvent> = store.pending_inbox_events(agent, 4).unwrap()
+        .into_iter().map(|(_, data)| serde_json::from_str(&data).unwrap()).collect();
+    crate::context_projection::prepare_context(&mut subject, &first).unwrap().unwrap();
     let step_id = subject.step.step_id;
+    drop(subject);
+    let subject = state(store.clone(), agent).unwrap();
     let result = tokio::time::timeout(std::time::Duration::from_secs(5),
         super::run_subject_loop(subject, tokio_util::sync::CancellationToken::new()),
     ).await.expect("recovery must not await its own full channel");
@@ -315,6 +320,7 @@ async fn pending_backlog_larger_than_inbox_reaches_bounded_s0() {
     assert_eq!(step.state, SubjectStepState::Preparing);
     let sealed = super::frozen_input(&store, &step).unwrap();
     assert_eq!(sealed.events.len(), 64);
+    assert_eq!(sealed.events[..4], first);
     assert_eq!(sealed.step_id, step_id);
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
@@ -369,6 +375,14 @@ async fn interactive_input_precedes_background_backlog_and_survives_a_blocked_su
     // work and the latter rotates by its last presentation commit.
     let rotated = store.pending_inbox_events(agent, 100).unwrap();
     assert_eq!(rotated[1].0, background[63].event_id);
+    let group: Vec<_> = (0..70).map(|_| shenko_types::inbox::InboxEvent {
+        source: "napcat".into(), ..message("同一渠道的群聊消息")
+    }).collect();
+    for event in &group { store.retain_inbox_event(agent, event).unwrap(); }
+    let web = shenko_types::inbox::InboxEvent { source: "web_ui".into(), ..message("另一来源的消息") };
+    store.retain_inbox_event(agent, &web).unwrap();
+    let first: Vec<_> = store.pending_inbox_events(agent, 4).unwrap().into_iter().map(|row| row.0).collect();
+    assert_eq!(first, [next.event_id, group[0].event_id, group[1].event_id, web.event_id]);
 }
 
 #[tokio::test]
@@ -1646,6 +1660,102 @@ impl shenko_context_policy::ContextPolicy for WindowOverheadPolicy {
     }
 }
 
+/// 策略账目与最终渲染的 pointer 成本故意不同：首个窗口能通过策略容量
+/// 检查，却使完整 S0 载荷超限；后续窗口按主体给出的缩减容量重新准备。
+struct MispricedPointerPolicy {
+    initial_rendered_tokens: u32,
+    recompaction_ratio: u32,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    context_caps: Arc<std::sync::Mutex<Vec<u32>>>,
+}
+
+impl MispricedPointerPolicy {
+    fn with_recompaction(initial_rendered_tokens: u32, recompaction_ratio: u32) -> Self {
+        Self {
+            initial_rendered_tokens,
+            recompaction_ratio,
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            context_caps: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    fn observations(
+        &self,
+    ) -> (
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::Mutex<Vec<u32>>>,
+    ) {
+        (Arc::clone(&self.calls), Arc::clone(&self.context_caps))
+    }
+}
+
+impl shenko_context_policy::ContextPolicy for MispricedPointerPolicy {
+    fn manifest(&self) -> shenko_context_policy::PolicyManifest {
+        shenko_compact_budget::BudgetCompact::new(shenko_compact_budget::BudgetConfig {
+            trigger_ratio: 0.1,
+            recent_ratio: 0.01,
+        })
+        .manifest()
+    }
+
+    fn availability(
+        &self,
+        _: &shenko_context_policy::ModelCaps,
+    ) -> shenko_context_policy::Availability {
+        shenko_context_policy::Availability::Available
+    }
+
+    fn should_compact(
+        &self,
+        _: &shenko_context_policy::TriggerInput<'_>,
+    ) -> bool {
+        true
+    }
+
+    fn prepare(
+        &self,
+        input: &shenko_context_policy::ContextInput<'_>,
+    ) -> Result<shenko_context_policy::PreparedWindow, shenko_context_policy::PolicyError> {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.context_caps
+            .lock()
+            .unwrap()
+            .push(input.caps.max_context);
+        // 固定账目成本模拟策略漏计最终 pointer envelope 与正文；实际渲染
+        // 成本仍由完整 S0 估算发现，不能靠伪造容量检查通过。
+        let (note, tokens) = if call == 0 {
+            let note = "m".repeat(usize::try_from(self.initial_rendered_tokens.saturating_mul(4)).unwrap());
+            (note, 1)
+        } else {
+            let note = "r".repeat(usize::try_from(
+                input.caps.max_context.saturating_mul(self.recompaction_ratio) / 100,
+            ).unwrap());
+            (note, 1)
+        };
+        let entries = vec![
+            shenko_context_policy::WindowEntry::Pointer {
+                from: 0,
+                to: input.base.leaf_seq,
+                note,
+                tokens,
+            },
+        ];
+        let cost = shenko_context_policy::CostReport {
+            source_tokens: input.items.iter().map(|item| item.tokens).sum(),
+            window_tokens: entries.iter().map(shenko_context_policy::WindowEntry::tokens).sum(),
+            ..Default::default()
+        };
+        Ok(shenko_context_policy::PreparedWindow {
+            base: input.base,
+            policy: self.manifest(),
+            entries,
+            carried_calls: Vec::new(),
+            derivatives: Vec::new(),
+            cost,
+        })
+    }
+}
+
 impl shenko_context_policy::ContextPolicy for GatedContextPolicy {
     fn manifest(&self) -> shenko_context_policy::PolicyManifest {
         self.budget.manifest()
@@ -1753,6 +1863,101 @@ async fn context_preparer_waits_before_s0_and_seals_same_step_after_completion()
     assert!(matches!(sealed.context.selection, crate::context_projection::ContextSelection::Compacted { .. }));
     assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(store.load_subject(agent).unwrap().0.committed_step_no, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn recompaction_reserves_immutable_input_and_seals_after_second_preparation() -> anyhow::Result<()> {
+    let (mut subject, _gate, _release) = gated_context_subject(16384, false)?;
+    let policy = MispricedPointerPolicy::with_recompaction(9000, 60);
+    let (calls, context_caps) = policy.observations();
+    subject.context_registry.install(Arc::new(policy)).unwrap();
+    let store = subject.store.clone();
+    let event = message("fresh input remains exact through re-compaction");
+    let cancel = tokio_util::sync::CancellationToken::new();
+    tokio::time::timeout(std::time::Duration::from_secs(45), async {
+        while subject.step.input_plan_ref.is_none() {
+            match execute_step(1, std::slice::from_ref(&event), &mut subject, &cancel).await {
+                Ok(None) => {},
+                Err(_) if subject.step.input_plan_ref.is_some() => break,
+                other => anyhow::bail!("unexpected step outcome: {other:?}"),
+            }
+        }
+        anyhow::Ok(())
+    }).await??;
+    let projected = super::frozen_input(&store, &subject.step)?;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let observed_caps = context_caps.lock().unwrap();
+    assert_eq!(observed_caps.len(), 2);
+    assert_eq!(observed_caps[0], 8192 - 64);
+    assert!(
+        observed_caps[1] < observed_caps[0],
+        "re-compaction must shrink history capacity after immutable reservation: {observed_caps:?}"
+    );
+    drop(observed_caps);
+    assert_eq!(store.subject_context_recompactions(
+        &subject.head.branch_id, subject.step.step_id, 0,
+    )?, 1);
+    assert!(projected.context.budget_input_tokens.unwrap() <= 8192 - 64);
+    assert!(projected.payload.messages.iter().flat_map(|message| &message.parts).any(|part|
+        matches!(part, shenko_broker::request::InferencePart::Text { text }
+            if text.contains("fresh input remains exact through re-compaction"))));
+    assert_eq!(projected.events, vec![event]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn recompaction_bound_survives_reopen_without_a_third_worker_or_s0() -> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    let (offline, handle) = shenko_broker::broker::Broker::offline()?;
+    let capabilities = shenko_broker::request::ProviderCapabilities {
+        binding: handle.binding().clone(), max_context_tokens: Some(8192), vision: None,
+    };
+    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle)
+        .with_model_capabilities(Some(capabilities.clone()));
+    subject.max_tokens = Some(64);
+    for index in 0..4 {
+        store.append_subject_raw_fact(&subject.head, EntityId::new(), "user",
+            &serde_json::json!({"v":1,"text":format!("old-{index}-{}", "x".repeat(16384))})).unwrap();
+    }
+    let step_id = subject.step.step_id;
+    let policy = MispricedPointerPolicy::with_recompaction(9000, 1000);
+    let (initial_calls, _context_caps) = policy.observations();
+    subject.context_registry.install(Arc::new(policy)).unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    assert!(crate::context_projection::prepare_context(&mut subject, &[])?.is_none());
+    crate::context_projection::wait_for_context_preparer(&mut subject, &cancel).await;
+    assert!(crate::context_projection::prepare_context(&mut subject, &[])?.is_none());
+    crate::context_projection::wait_for_context_preparer(&mut subject, &cancel).await;
+    assert_eq!(initial_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(store.subject_context_recompactions(&subject.head.branch_id, step_id, 0)?, 1);
+    drop((subject, offline, store));
+
+    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
+    let (offline, handle) = shenko_broker::broker::Broker::offline()?;
+    let capabilities = shenko_broker::request::ProviderCapabilities {
+        binding: handle.binding().clone(), max_context_tokens: Some(8192), vision: None,
+    };
+    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle)
+        .with_model_capabilities(Some(capabilities));
+    subject.max_tokens = Some(64);
+    let policy = MispricedPointerPolicy::with_recompaction(9000, 1000);
+    let (calls, _) = policy.observations();
+    subject.context_registry.install(Arc::new(policy))?;
+    assert!(crate::context_projection::prepare_context(&mut subject, &[])?.is_none());
+    crate::context_projection::wait_for_context_preparer(&mut subject, &cancel).await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(store.subject_context_recompactions(&subject.head.branch_id, step_id, 0)?, 2);
+    let error = crate::context_projection::prepare_context(&mut subject, &[]).err()
+        .context("exhausted re-compaction bound must refuse before S0")?;
+    assert!(error.to_string().contains("after 2 bounded re-compactions"), "{error}");
+    assert!(subject.context_preparer.is_none());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(store.subject_context_recompactions(&subject.head.branch_id, step_id, 0)?, 2);
+    let (_, pending) = store.load_subject(agent).unwrap();
+    assert_eq!(pending.state, SubjectStepState::Planned);
+    assert!(pending.input_plan_ref.is_none());
+    drop(offline);
     Ok(())
 }
 
@@ -1935,13 +2140,18 @@ fn correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail()
         subject = subject.with_model_capabilities(Some(shenko_broker::request::ProviderCapabilities {
             binding: handle.binding().clone(), max_context_tokens: Some(limit), vision: None,
         }));
-        let close = tokio_util::sync::CancellationToken::new();
-        close.cancel();
-        anyhow::ensure!(execute_step(1, std::slice::from_ref(&event), &mut subject, &close).await?.is_none());
-        anyhow::ensure!(subject.step.state == SubjectStepState::Preparing);
-        let parent = super::frozen_input(&store, &subject.step)?;
-        let parent_ref = subject.step.input_plan_ref.clone().context("parent seal")?;
-        let parent_bytes = super::read_sealed(&store, &parent_ref)?;
+        // 用旧格式生成这个 Planned step 的第一份 S0。已提交的 seal 不可替换。
+        let mut step = sealed_preparing_step(&mut subject);
+        let parent = super::frozen_input(&store, &step)?;
+        let mut legacy_parent = serde_json::to_value(&parent)?;
+        legacy_parent["context"]["payload_layout"].as_object_mut().unwrap().remove("fresh_input_tokens");
+        let legacy_bytes = serde_json::to_vec(&legacy_parent)?;
+        let legacy_ref = super::seal_step_object(&store, step.step_no,
+            &legacy_bytes, "application/json", "input_plans", "subject_step_input", parent.schema_version)?;
+        step.input_plan_ref = Some(legacy_ref.clone());
+        let parent = super::frozen_input(&store, &step)?;
+        super::commit_s0(&mut subject, step, &parent)?;
+        let legacy_sealed = super::read_sealed(&store, &legacy_ref)?;
         record_result(&store, &mut subject, "[delegate]");
         let original = subject.step.clone();
         let gate = Arc::new(PreparationGate::default());
@@ -1976,24 +2186,33 @@ fn correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail()
         release.release();
         tokio::time::timeout(std::time::Duration::from_secs(5), gate.finished.notified()).await?;
         anyhow::ensure!(registry.candidate().is_none() && registry.ledger().current()?.id == window_before);
-        anyhow::ensure!(super::read_sealed(&store, &parent_ref)? == parent_bytes);
+        anyhow::ensure!(super::read_sealed(&store, &legacy_ref)? == legacy_sealed);
         drop((subject, registry, offline, store));
 
         let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
         let mut subject = state(Arc::clone(&store), agent)?;
         anyhow::ensure!(serde_json::to_vec(&subject.step)? == serde_json::to_vec(&original)?);
-        subject.context_registry.install(Arc::new(shenko_compact_budget::BudgetCompact::new(
-            shenko_compact_budget::BudgetConfig { trigger_ratio: 0.1, recent_ratio: 0.01 })))?;
+        let policy = Arc::new(MispricedPointerPolicy::with_recompaction(limit, 50));
+        let (calls, context_caps) = policy.observations();
+        subject.context_registry.install(policy)?;
         let cancel = tokio_util::sync::CancellationToken::new();
-        anyhow::ensure!(execute_step(1, &[], &mut subject, &cancel).await?.is_none());
-        anyhow::ensure!(subject.step.state == SubjectStepState::ResultRecorded
-            && subject.step.model_outcome_ref == original.model_outcome_ref);
-        anyhow::ensure!(execute_step(1, &[], &mut subject, &cancel).await?.is_none());
-        anyhow::ensure!(subject.step.state == SubjectStepState::Preparing && subject.step.step_id != original.step_id);
-        let corrected = super::frozen_input(&store, &subject.step)?;
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while subject.step.step_id == original.step_id {
+                anyhow::ensure!(execute_step(1, &[], &mut subject, &cancel).await?.is_none());
+            }
+            anyhow::Ok(())
+        }).await??;
+        let corrected_step = subject.step.clone();
+        anyhow::ensure!(corrected_step.state == SubjectStepState::Preparing);
+        anyhow::ensure!(calls.load(std::sync::atomic::Ordering::SeqCst) == 2);
+        let caps = context_caps.lock().unwrap().clone();
+        anyhow::ensure!(caps.len() == 2 && caps[1] < caps[0], "{caps:?}");
+        anyhow::ensure!(store.subject_context_recompactions(&subject.head.branch_id,
+            original.step_id, corrected_step.context_revision.context("corrected revision")?)? == 1);
+        let corrected = super::frozen_input(&store, &corrected_step)?;
         let observation = corrected.context.correction_observation.as_ref().context("correction provenance")?;
         let current = observation.new_execution_projection.as_ref().context("new policy observation")?;
-        anyhow::ensure!(observation.parent_input_ref == parent_ref && observation.parent_source == parent.context.source);
+        anyhow::ensure!(observation.parent_input_ref == legacy_ref && observation.parent_source == parent.context.source);
         anyhow::ensure!(current.scope_id == parent.context.source.scope_id
             && current.leaf_seq == parent.context.source.leaf_seq
             && current.input_raw_event_ids == parent.context.source.input_raw_event_ids
@@ -2031,7 +2250,7 @@ fn correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail()
         anyhow::ensure!(failure.to_string().contains("correction immutable input budget"), "{failure}");
         anyhow::ensure!(serde_json::to_vec(&store.load_subject(agent)?.1)? == serde_json::to_vec(&blocked)?);
         anyhow::ensure!(store.event_disposition_commit(agent, event.event_id)?.is_none());
-        anyhow::ensure!(super::read_sealed(&store, &parent_ref)? == parent_bytes);
+        anyhow::ensure!(super::read_sealed(&store, &legacy_ref)? == legacy_sealed);
         drop((subject, store));
         let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
         anyhow::ensure!(serde_json::to_vec(&state(Arc::clone(&store), agent)?.step)? == serde_json::to_vec(&blocked)?);

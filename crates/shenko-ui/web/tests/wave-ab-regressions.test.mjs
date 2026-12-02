@@ -14,7 +14,7 @@ const compiled = await build({
     contents: [
       "export { TimelineReducer } from './src/timeline-reducer.ts';",
       "export { resolveFilePreviewPlugin, registerFilePreviewPlugin, listFilePreviewPlugins } from './src/file-preview.tsx';",
-      "export { splitRuntimeToolBlocks, registerInspectFacet, resolveInspectFacets, isRecoveryAuditEvent, classifyStepRuntimeEvents, formatRuntimeErrorRow } from './src/inspect-facets.tsx';",
+      "export { splitRuntimeToolBlocks, registerInspectFacet, resolveInspectFacets, isRecoveryAuditEvent, classifyStepRuntimeEvents, latestRuntimeError, formatRuntimeErrorRow } from './src/inspect-facets.tsx';",
       "export { collectThreads, formatLocalTimestamp, isAttentionTask, taskDisplayState, taskDisplayStateLabel, taskRoleLabel } from './src/threads.ts';",
       "export { findSupersededRootIds, registerTaskDetailRenderer, resolveTaskDetailRenderer } from './src/inspector-trees.tsx';",
       "export { buildProjection } from './src/projection.ts';",
@@ -270,6 +270,11 @@ test('recovery audit events separate cleanly from runtime errors and committed s
   assert.equal(mod.isRecoveryAuditEvent(reconciled), true);
   assert.equal(mod.isRecoveryAuditEvent(httpErr), false);
   assert.equal(mod.isRecoveryAuditEvent(debtErr), false);
+
+  const budgetError = { kind: 'subject_incarnation_blocked', message: 'step 16 exceeds available context' };
+  assert.equal(mod.latestRuntimeError([budgetError, reconciled, debtErr]), budgetError);
+  assert.equal(mod.latestRuntimeError([reconciled, budgetError, debtErr]), budgetError);
+  assert.equal(mod.latestRuntimeError([reconciled]), undefined);
 
   const { errors, recoveries } = mod.classifyStepRuntimeEvents([reconciled, httpErr, debtErr]);
   assert.equal(recoveries.length, 1);

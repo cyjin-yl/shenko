@@ -777,6 +777,7 @@ pub struct SubjectLoopState {
     pub(super) previous_input_tokens: Option<u32>,
     /// Heuristic projection count, never confused with provider usage.
     pub(super) previous_estimated_input_tokens: Option<u32>,
+    pub(super) previous_window_id: Option<EntityId>,
     pub(super) previous_input_binding: Option<shenko_broker::request::ProviderBinding>,
     pub(super) model_capabilities: Option<Arc<shenko_broker::request::ProviderCapabilities>>,
     prepared_model: Option<PreparedSubjectModel>,
@@ -847,7 +848,7 @@ impl SubjectLoopState {
                 "IDENTITY_PROVIDER_REVISION_MISMATCH: migrate/reconcile the sealed request before resuming",
             ));
         }
-        let (previous_input_tokens, previous_input_binding, previous_estimated_input_tokens) = if let Some(id) = head.committed_step_id {
+        let (previous_input_tokens, previous_input_binding, previous_estimated_input_tokens, previous_window_id) = if let Some(id) = head.committed_step_id {
             let previous = store
                 .get_step(&head.branch_id, id)?
                 .ok_or_else(|| ShenkoError::not_found("committed subject step"))?;
@@ -857,11 +858,11 @@ impl SubjectLoopState {
                 return Err(ShenkoError::conflict("committed head/step mismatch"));
             }
             store.require_subject_raw_coverage(&head, &previous)?;
-            let (binding, estimated) = sealed_previous_projection(&store, &previous)?;
+            let (binding, estimated, window) = sealed_previous_projection(&store, &previous)?;
             let observed = observed_input_tokens(&store.recorded_model_outcome(&previous)?, binding.as_ref());
-            (observed, binding, estimated)
+            (observed, binding, estimated, window)
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
         let identity = if step.state == SubjectStepState::Planned {
             store.latest_identity(agent_id)?
@@ -896,6 +897,7 @@ impl SubjectLoopState {
             previous_input_tokens,
             previous_input_binding,
             previous_estimated_input_tokens,
+            previous_window_id,
             model_capabilities: None,
             context_registry,
             context_preparer: None,
@@ -1349,7 +1351,7 @@ async fn run_subject_loop_owned(
                     Err(primary) => {
                         // A failed recovery read supplements the original
                         // error; it cannot replace its type or its details.
-                        retry_state_error = Some(unreadable);
+                        retry_state_error = Some(("durable retry state unreadable", unreadable));
                         primary
                     }
                     Ok(_) => unreadable,
@@ -1364,7 +1366,7 @@ async fn run_subject_loop_owned(
             RetryDecision::Stopped(fault) => {
                 break Err(match outcome {
                     Err(primary) => {
-                        retry_state_error = Some(fault);
+                        retry_state_error = Some(("retry stopped by sealed evidence", fault));
                         primary
                     }
                     Ok(_) => fault,
@@ -1450,7 +1452,7 @@ async fn run_subject_loop_owned(
 fn journal_subject_loop_error(
     state: &SubjectLoopState,
     error: &ShenkoError,
-    retry_state_error: Option<&ShenkoError>,
+    retry_state_error: Option<&(&str, ShenkoError)>,
 ) {
     let (mut message, mut extra) = match error {
         ShenkoError::Protocol(protocol) => {
@@ -1467,9 +1469,9 @@ fn journal_subject_loop_error(
         }
         _ => (format!("subject loop stopped on error: {error}"), serde_json::json!({})),
     };
-    if let Some(secondary) = retry_state_error {
+    if let Some((reason, secondary)) = retry_state_error {
         let secondary_message = secondary.to_string();
-        message.push_str("; durable retry state unreadable: ");
+        message.push_str(&format!("; {reason}: "));
         message.push_str(&secondary_message);
         extra["retry_state_error"] = match secondary {
             ShenkoError::Protocol(protocol) => serde_json::json!({
@@ -1745,8 +1747,8 @@ fn observed_input_tokens(
 fn sealed_previous_projection(
     store: &shenko_store::store::Store,
     step: &SubjectStep,
-) -> Result<(Option<shenko_broker::request::ProviderBinding>, Option<u32>), ShenkoError> {
-    let Some(object) = &step.input_plan_ref else { return Ok((None, None)) };
+) -> Result<(Option<shenko_broker::request::ProviderBinding>, Option<u32>, Option<EntityId>), ShenkoError> {
+    let Some(object) = &step.input_plan_ref else { return Ok((None, None, None)) };
     let input: serde_json::Value = serde_json::from_slice(&read_sealed(store, object)?)?;
     if !matches!(
         input.get("schema_version").and_then(serde_json::Value::as_u64),
@@ -1754,7 +1756,7 @@ fn sealed_previous_projection(
     ) {
         // Older committed history can still be read, but its prior usage is
         // not silently bound to this new projection.
-        return Ok((None, None));
+        return Ok((None, None, None));
     }
     let binding = input.get("provider_binding").cloned()
         .ok_or_else(|| ShenkoError::conflict("sealed provider binding missing"))
@@ -1767,7 +1769,8 @@ fn sealed_previous_projection(
             estimate_payload_tokens(&serde_json::from_value(payload)?, 0)
         }
     };
-    Ok((binding, estimated))
+    let window = input.pointer("/context/source/window_id").cloned().map(serde_json::from_value).transpose()?;
+    Ok((binding, estimated, window))
 }
 
 
@@ -2951,6 +2954,7 @@ async fn execute_step(
             state.previous_input_tokens = observed_input_tokens(&store.recorded_model_outcome(&step)?, input.provider_binding.as_ref());
             state.previous_input_binding = input.provider_binding.clone();
             state.previous_estimated_input_tokens = input.context.estimated_input_tokens;
+            state.previous_window_id = Some(input.context.source.window_id);
             state.semantic_wait = store.semantic_wait(state.agent_id)?;
             state.semantic_wait_receipt = store.semantic_wait_receipt(step_id)?;
 
@@ -3057,6 +3061,7 @@ async fn replace_rejected_output(
             .ok_or_else(|| ShenkoError::conflict("rejection missing original input seal"))?;
         let observed = observed_input_tokens(&store.recorded_model_outcome(&retired)?, input.provider_binding.as_ref());
         let prepared = match prepare_corrected_context(state, CorrectionInput {
+            parent_step_id: retired.step_id,
             parent_ref, parent_payload: &input.payload, parent_context: &input.context,
             contribution_tokens: input.contribution_tokens, observed_input_tokens: observed,
             raw_output, feedback: shenko_store::control_rejection_feedback(&rejection),

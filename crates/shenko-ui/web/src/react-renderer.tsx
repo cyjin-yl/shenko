@@ -32,7 +32,7 @@ import { Composer } from './composer';
 import { SubmissionHistory } from './submission-history';
 import { InspectorLayout } from './inspector-layout';
 import { useConversations } from './conversation-data';
-import { classifyStepRuntimeEvents, formatRuntimeErrorRow } from './inspect-facets';
+import { latestRuntimeError, formatRuntimeErrorRow } from './inspect-facets';
 
 export interface ProjectionRenderer {
   render(projection: UiProjection, dispatch: Dispatch): void;
@@ -174,12 +174,7 @@ function ProjectionView({ projection, dispatch, demoData }: { projection: UiProj
   );
   const selfInfo = projection.self;
   const recentSelfErrors = Array.isArray(selfInfo?.recent_runtime_errors) ? selfInfo.recent_runtime_errors : [];
-  const { errors: actualSelfErrors } = classifyStepRuntimeEvents(
-    recentSelfErrors as Array<Record<string, unknown> | string>,
-  );
-  const latestSelfError = actualSelfErrors.length > 0
-    ? actualSelfErrors[actualSelfErrors.length - 1]
-    : (recentSelfErrors.length > 0 ? recentSelfErrors[recentSelfErrors.length - 1] : undefined);
+  const latestSelfError = latestRuntimeError(recentSelfErrors as Array<Record<string, unknown> | string>);
   const latestSelfErrorText = latestSelfError !== undefined
     ? formatRuntimeErrorRow(latestSelfError as Record<string, unknown> | string)
     : undefined;

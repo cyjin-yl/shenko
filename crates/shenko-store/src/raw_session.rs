@@ -980,7 +980,9 @@ impl Store {
     /// disposition before LIMIT so acknowledged observations cannot starve
     /// newer input.
     ///
-    /// Fresh interactive input comes first. Deferred input rotates by its last
+    /// Fresh interactive sources share the page in rounds, oldest first within each
+    /// source. A busy group feed cannot fill every slot ahead of another source.
+    /// Deferred input rotates by its last
     /// presentation commit, so an undecided old message cannot monopolize S0.
     /// A source pause and an explicit review time are filtered before LIMIT;
     /// their originals stay durable and become visible when the pause ends.
@@ -1016,9 +1018,11 @@ impl Store {
              attention AS (
                  SELECT state,sources,review_after FROM subject_attention_policies
                  WHERE agent_id=?1 ORDER BY created_seq DESC,intent_id DESC LIMIT 1
-             )
-             SELECT i.event_id, i.kind, i.source, i.data FROM inbox_events i
-             LEFT JOIN effective_disp d ON d.event_id=i.event_id
+             ), eligible AS (
+                 SELECT i.event_id, i.rowid AS queued, i.source, d.commit_seq,
+                        CASE WHEN i.kind IN ('message','media_priority') AND d.disposition IS NULL
+                             THEN 0 ELSE 1 END AS priority
+                 FROM inbox_events i LEFT JOIN effective_disp d ON d.event_id=i.event_id
              WHERE i.agent_id=?1
                AND (i.kind<>'system_event' OR i.source<>'commit-authority')
                AND NOT EXISTS (
@@ -1038,8 +1042,14 @@ impl Store {
                          SELECT 1 FROM json_each(a.sources) s WHERE s.value=i.source
                      ))
                )
-             ORDER BY CASE WHEN i.kind IN ('message','media_priority') AND d.disposition IS NULL THEN 0 ELSE 1 END,
-                      COALESCE(d.commit_seq,0), i.rowid LIMIT ?2",
+             ), ranked AS (
+                 SELECT *, CASE WHEN priority=0 THEN
+                     ROW_NUMBER() OVER (PARTITION BY priority,source ORDER BY queued)
+                 ELSE 0 END AS source_round FROM eligible
+             )
+             SELECT i.event_id, i.kind, i.source, i.data
+             FROM ranked r JOIN inbox_events i ON i.rowid=r.queued
+             ORDER BY r.priority, r.source_round, COALESCE(r.commit_seq,0), r.queued LIMIT ?2",
         ).map_err(storage_error)?;
         let rows = stmt.query_map(params![agent_id.to_string(), limit, chrono::Utc::now().to_rfc3339()],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,

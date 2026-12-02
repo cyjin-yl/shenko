@@ -96,16 +96,21 @@ pub(crate) async fn supervise(
             last_original_recovery = Some(before);
             continue;
         }
+        let (head, step) = store.load_subject(agent)?;
+        let round = store.cumulative_committed_step_no(agent)?
+            .saturating_sub(head.committed_step_no).saturating_add(step.step_no);
         store.journal_runtime_error(agent, shenko_store::RuntimeErrorContext {
             kind: "subject_incarnation_blocked".into(),
             source_module: module_path!().into(),
             message: error.to_string(),
-            extra: serde_json::json!({"ingress_available":true,"automatic_replay":false}),
+            step_no: Some(step.step_no),
+            extra: serde_json::json!({"ingress_available":true,"automatic_replay":false,
+                "step_id": step.step_id, "branch_id": step.branch_id, "cumulative_step_no": round}),
             ..Default::default()
         });
-        live.set_subject_blocked(Some(
-            "主体推理等待原请求对账或配置修复；消息已持久接收，查询与恢复服务继续运行".into()
-        ));
+        live.set_subject_blocked(Some(format!(
+            "第 {round} 轮（分支步骤 {}）已暂停。新消息会持久接收，查询与恢复服务仍可用。", step.step_no
+        )));
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),
