@@ -988,7 +988,7 @@ async fn child_authored_budget_is_not_capped_by_defaults() {
     let (_, handle) = Broker::with_local_provider(LocalModelProvider::new("http://127.0.0.1:1".into(), "subject-model".into()), 1).unwrap();
     let output_budget = handle.binding().default_max_tokens().checked_add(1).unwrap();
     let mut subject = state(store.clone(), agent).unwrap().with_broker(handle);
-    subject.max_tokens = 32;
+    subject.max_tokens = Some(32);
     let stop = tokio_util::sync::CancellationToken::new(); stop.cancel();
     execute_step(1, &[], &mut subject, &stop).await.unwrap();
     let authored = format!("[delegate] {}", serde_json::json!({

@@ -253,10 +253,17 @@ fn frozen_input(
         && (selection.policy_id == EntityId::nil() || selection.decision_id == EntityId::nil()
             || selection.profile_id.trim().is_empty()
             || input.provider_selection.binding != input.provider_binding
-            || input.payload.max_tokens != Some(u64::from(input.context.reserved_output_tokens))
-            || selection.max_output_tokens.is_some_and(|limit| {
-                input.context.reserved_output_tokens == 0 || input.context.reserved_output_tokens > limit.get()
-            })
+            || match (selection.max_output_tokens, input.payload.max_tokens) {
+                (Some(limit), payload_max) => {
+                    payload_max != Some(u64::from(input.context.reserved_output_tokens))
+                        || input.context.reserved_output_tokens == 0
+                        || input.context.reserved_output_tokens > limit.get()
+                }
+                (None, Some(payload_max)) => {
+                    payload_max != u64::from(input.context.reserved_output_tokens)
+                }
+                (None, None) => false,
+            }
             || selection.effort.as_ref().is_some_and(|effort|
                 effort.requested.trim().is_empty() || !effort.native.matches_native_options(&input.payload.native_options)))
     {
@@ -358,22 +365,16 @@ pub fn restore_inference_accounting(store: &Arc<shenko_store::Store>, agent_id: 
 /// Every event the step selected is disposed, so the disposition index shows
 /// what the subject did with each input — and what it did NOT do.
 ///
-/// An event the model did not mention is recorded as NOT ACTED ON, not as
-/// acknowledged: the harness does not claim the subject handled an input it
-/// never spoke about. The input is still settled (the subject saw it; the
-/// queue advances), and the record says exactly what happened.
+/// Record the disposition of every selected event (Issue #325 / Decision 0011 §4).
 ///
-/// A DEFERRED disposition is the SUBJECT's own choice — it keeps that input
-/// pending until the subject acts, which is a different thing from the
-/// harness noticing silence. The two are not the same, and the store keeps
-/// them apart: a deferred disposition is not a settlement.
-///
-/// An authored disposition always wins: the model's own words about an event
-/// are the decision, and only the events it stayed silent about are recorded
-/// as not acted on.
+/// An event the model did not mention is recorded as `Deferred` with an
+/// explicit system no-decision reason: the harness never presumes the subject
+/// acknowledged or ignored an input it never spoke about, and the input stays
+/// pending for review. An authored disposition always wins.
 fn dispositions_for_events(
     events: &[InboxEvent],
     authored: &mut std::collections::HashMap<EntityId, EventDisposition>,
+    auto_defer_review_after: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Vec<EventDisposition> {
     events
         .iter()
@@ -385,7 +386,7 @@ fn dispositions_for_events(
                     disposition: Disposition::Deferred,
                     reason: Some("本轮未明确处置；系统保留待复查，未推定主体决定忽略".to_string()),
                     priority: None,
-                    review_after: None,
+                    review_after: auto_defer_review_after,
                 })
         })
         .collect()
@@ -517,7 +518,10 @@ fn retry_continuation(
     let provider_resource_wait = matches!(
         evidence.fact,
         InferenceRetryFact::NeverDispatched
-            | InferenceRetryFact::ProviderRejected { http_status: 429 }
+            | InferenceRetryFact::ProviderRejected {
+                http_status: 429 | 502 | 503 | 504
+            }
+            | InferenceRetryFact::OperatorReconciled { .. }
     );
     if !provider_resource_wait {
         // A lost dispatch or a refused admission is unknown debt, not a
@@ -543,7 +547,7 @@ fn retry_continuation(
     Ok(RetryDecision::Continue(Some((pacing, attempts))))
 }
 
-pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 4096;
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 8192;
 
 /// A fresh S0's model view. The configured broker remains the registry and
 /// recovery owner; context preparation reads the selected binding and only
@@ -552,7 +556,7 @@ struct PreparedSubjectModel {
     broker: shenko_broker::broker::BrokerHandle,
     capabilities: Option<Arc<shenko_broker::request::ProviderCapabilities>>,
     effort: Option<shenko_broker::effort::ProviderEffort>,
-    max_tokens: u64,
+    max_tokens: Option<u64>,
 }
 
 pub struct SubjectLoopState {
@@ -568,7 +572,11 @@ pub struct SubjectLoopState {
     pub store: Arc<shenko_store::store::Store>,
     pub broker: Option<shenko_broker::broker::BrokerHandle>,
     pub hooks: Option<Arc<HookRegistry>>,
-    pub max_tokens: u64,
+    /// Explicit per-request output token ceiling. `None` (default) omits
+    /// `max_tokens` on OpenAI-compatible wire payloads so reasoning models
+    /// use the backend's full context window; protocols that require a numeric
+    /// cap (e.g. Anthropic Messages) still supply their profile default.
+    pub max_tokens: Option<u64>,
     /// Only provider-reported input usage of the previous committed result.
     pub(super) previous_input_tokens: Option<u32>,
     /// Heuristic projection count, never confused with provider usage.
@@ -688,7 +696,7 @@ impl SubjectLoopState {
             broker: None,
             prepared_model: None,
             hooks: None,
-            max_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            max_tokens: None,
             previous_input_tokens,
             previous_input_binding,
             previous_estimated_input_tokens,
@@ -757,7 +765,13 @@ impl SubjectLoopState {
         self.prepared_model.as_ref().and_then(|model| model.effort)
     }
 
-    pub(super) fn context_output_budget(&self) -> u64 {
+    pub fn with_max_tokens(mut self, max_tokens: Option<u64>) -> Self {
+        self.max_tokens = max_tokens;
+        self.prepared_model = None;
+        self
+    }
+
+    pub(super) fn context_output_budget(&self) -> Option<u64> {
         self.prepared_model.as_ref().map_or(self.max_tokens, |model| model.max_tokens)
     }
 
@@ -1113,6 +1127,15 @@ async fn run_subject_loop_owned(
             Ok(events) => events,
             Err(error) => break Err(error),
         };
+        // A step already holding unreconciled DispatchLost debt must stay halted
+        // across restarts until explicitly reconciled to OperatorReconciled.
+        if state.step.state == SubjectStepState::RetryPending {
+            match retry_continuation(&mut state, None) {
+                Ok(RetryDecision::Continue(_)) => {}
+                Ok(RetryDecision::Stopped(fault)) => break Err(fault),
+                Err(error) => break Err(error),
+            }
+        }
         // Execute one subject step (S0 → AwaitingModel → Committed)
         let retry_seal_at_entry = state.step.retry_reason_ref.clone();
         let outcome = execute_step(seq, &events, &mut state, &cancel).await;
@@ -1647,7 +1670,7 @@ async fn execute_step(
         let effort = route.selection.as_ref()
             .and_then(|selection| selection.effort.as_ref().map(|effort| effort.native));
         let max_tokens = route.selection.as_ref().map_or(state.max_tokens,
-            |selection| selection.output_budget(state.max_tokens));
+            |selection| selection.output_budget_opt(state.max_tokens));
         let selected = route.broker.or_else(|| {
             state.broker.as_ref().filter(|_| effort.is_some() || max_tokens != state.max_tokens).cloned()
         });
@@ -2129,10 +2152,10 @@ async fn execute_step(
             input.semantic_wait.as_ref().map(|wait| wait.wait_id),
         )
     } else {
-        Err(ShenkoError::Protocol(shenko_types::error::ProtocolError::new(
-            "MODEL_RESULT_INCOMPLETE", shenko_types::error::ErrorScope::Request,
-            shenko_types::error::RetryStrategy::NewRevision,
-        ).with_details(serde_json::json!({"stop_reason":stop_reason,"reason":"partial/refused/unknown result is not an action decision"}))))
+        Err(ShenkoError::Protocol(incomplete_model_result_error(
+            &stop_reason,
+            input.payload.max_tokens,
+        )))
     };
     // Bind authored model selections to THIS S0, before any S1 action can be
     // accepted. Invalid budget/transport selections use the same sourced R0
@@ -2160,21 +2183,53 @@ async fn execute_step(
             }
         }
         // Dispositions and obligation origins may only name events this step
-        // actually selected.
-        // The model naming an event it was never given is an invalid
-        // control, not a broken runtime: it travels the same sourced
-        // correction path as any other invalid control, so the subject is
-        // told and can correct it instead of the whole loop stopping and
-        // waiting for a reopen.
+        // actually selected, except that a redundant `[dispose]` targeting a
+        // real historical inbox event that is ALREADY settled on this agent is
+        // tolerated as a no-op instead of rejecting the entire step.
+        let mut pending_ids_cache: Option<std::collections::HashSet<EntityId>> = None;
+        let selected_event_ids: Vec<String> = input
+            .events
+            .iter()
+            .map(|event| event.event_id.to_string())
+            .collect();
         for control in &output.controls {
-            // The correction names the event the subject named: a subject
-            // that is told only THAT it named an unselected event still has
-            // to guess which one.
+            // The correction names the event the subject named AND the exact
+            // selectable IDs of this step so the subject never has to guess.
             let (reason, named_key, named) = match &control.action {
                 OutputAction::Dispose { spec }
                     if !input.events.iter().any(|event| event.event_id == spec.event_id) =>
-                    ("disposition names an event that was not selected into this step",
-                     "event_id", serde_json::json!(spec.event_id)),
+                {
+                    let is_real_event = state
+                        .store
+                        .inbox_event_original(state.agent_id, spec.event_id)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    if is_real_event {
+                        let pending_ids = pending_ids_cache.get_or_insert_with(|| {
+                            state
+                                .store
+                                .pending_inbox_events(state.agent_id, MAX_STEP_EVENTS * 16)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|(id, _)| id)
+                                .collect()
+                        });
+                        if !pending_ids.contains(&spec.event_id) {
+                            info!(
+                                seq,
+                                event_id = %spec.event_id,
+                                "ignoring redundant [dispose] for already-settled historical event"
+                            );
+                            continue;
+                        }
+                    }
+                    (
+                        "disposition names an event that was not selected into this step",
+                        "event_id",
+                        serde_json::json!(spec.event_id),
+                    )
+                }
                 OutputAction::Obligation { spec }
                     if spec.origin_event_id.is_some_and(|origin|
                         !input.events.iter().any(|event| event.event_id == origin)) =>
@@ -2186,6 +2241,7 @@ async fn execute_step(
             details.insert("line".into(), serde_json::json!(control.spans.first().map(|span| span.line)));
             details.insert("reason".into(), serde_json::json!(reason));
             details.insert(named_key.into(), named);
+            details.insert("selected_event_ids".into(), serde_json::json!(selected_event_ids));
             return Err(ShenkoError::Protocol(
                 shenko_types::error::ProtocolError::new(
                     "CONTROL_PROTOCOL_INVALID",
@@ -2507,8 +2563,14 @@ async fn execute_step(
             },
         );
     }
+    // When this step issued outbound publications (`[reply]`), give external
+    // channels a short settlement window (20s) before system-auto-deferred
+    // unmentioned events rotate back, preventing 0s double-reply races while
+    // preserving Decision 0011 §4 (`Deferred`, never silently ignored).
+    let auto_defer_review_after = (!publication_intents.is_empty())
+        .then(|| chrono::Utc::now() + chrono::Duration::seconds(20));
     let event_dispositions: Vec<EventDisposition> =
-        dispositions_for_events(&events, &mut authored);
+        dispositions_for_events(events, &mut authored, auto_defer_review_after);
 
     // The live steers this result actually adopted. Each one is sealed on
     // its own, bound to the admitted submission and to the event that
@@ -2865,9 +2927,13 @@ fn admit_model_result(
             record_retry(state, InferenceRetryFact::NeverDispatched)?;
             return Err(ShenkoError::other("broker capacity rejection; never_dispatched persisted"));
         }
-        InferenceStatus::Rejected { http_status: 429 } => {
-            record_retry(state, InferenceRetryFact::ProviderRejected { http_status: 429 })?;
-            return Err(ShenkoError::other("provider rejection persisted; same frozen request may resume"));
+        InferenceStatus::Rejected {
+            http_status: status @ (429 | 502 | 503 | 504),
+        } => {
+            record_retry(state, InferenceRetryFact::ProviderRejected { http_status: status })?;
+            return Err(ShenkoError::other(
+                "provider rejection persisted; same frozen request may resume",
+            ));
         }
         InferenceStatus::Rejected { http_status } => {
             return Err(ShenkoError::Protocol(shenko_types::error::ProtocolError::new(
@@ -3102,6 +3168,31 @@ fn recover_awaiting_model(
     Ok(AwaitingRecovery::RetryRecorded)
 }
 
+fn incomplete_model_result_error(
+    stop_reason: &str,
+    max_tokens: Option<u64>,
+) -> shenko_types::error::ProtocolError {
+    let reason = if matches!(stop_reason, "length" | "max_tokens") {
+        if max_tokens.is_some() {
+            "output (including reasoning) reached max_tokens ceiling before completion; keep reasoning concise and split multi-step work across turns"
+        } else {
+            "output (including reasoning) reached backend context/output limit before completion; keep reasoning concise and split multi-step work across turns"
+        }
+    } else {
+        "partial/refused/unknown result is not an action decision"
+    };
+    shenko_types::error::ProtocolError::new(
+        "MODEL_RESULT_INCOMPLETE",
+        shenko_types::error::ErrorScope::Request,
+        shenko_types::error::RetryStrategy::NewRevision,
+    )
+    .with_details(serde_json::json!({
+        "stop_reason": stop_reason,
+        "max_tokens": max_tokens,
+        "reason": reason,
+    }))
+}
+
 #[cfg(test)]
 #[path = "recovery_tests.rs"]
 mod recovery_tests;
@@ -3109,3 +3200,68 @@ mod recovery_tests;
 #[cfg(test)]
 #[path = "frame_tests.rs"]
 mod frame_tests;
+
+#[cfg(test)]
+mod output_budget_tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_length_diagnostic_reports_max_tokens_and_reasoning_ceiling() {
+        assert_eq!(DEFAULT_MAX_OUTPUT_TOKENS, 8192);
+        let length_err = incomplete_model_result_error("length", Some(DEFAULT_MAX_OUTPUT_TOKENS));
+        assert_eq!(length_err.code, "MODEL_RESULT_INCOMPLETE");
+        assert_eq!(length_err.details["stop_reason"], "length");
+        assert_eq!(length_err.details["max_tokens"], 8192);
+        assert!(
+            length_err.details["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("reasoning") && r.contains("max_tokens"))
+        );
+
+        let unbounded_err = incomplete_model_result_error("length", None);
+        assert!(unbounded_err.details["max_tokens"].is_null());
+        assert!(
+            unbounded_err.details["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("backend context/output limit"))
+        );
+
+        let other_err = incomplete_model_result_error("content_filter", Some(8192));
+        assert_eq!(other_err.details["stop_reason"], "content_filter");
+        assert_eq!(
+            other_err.details["reason"],
+            "partial/refused/unknown result is not an action decision"
+        );
+    }
+
+    #[test]
+    fn dispositions_for_events_sets_review_after_only_on_auto_deferred() {
+        let e1 = InboxEvent {
+            event_id: EntityId::new(),
+            kind: shenko_types::inbox::InboxEventKind::Message,
+            payload: serde_json::json!({"text": "a"}),
+            source: "napcat".into(),
+            created_at: chrono::Utc::now(),
+        };
+        let e2 = InboxEvent { event_id: EntityId::new(), ..e1.clone() };
+        let mut authored = std::collections::HashMap::new();
+        authored.insert(
+            e2.event_id,
+            EventDisposition {
+                event_id: e2.event_id,
+                disposition: Disposition::Acknowledged,
+                reason: None,
+                priority: None,
+                review_after: None,
+            },
+        );
+        let review_at = chrono::Utc::now() + chrono::Duration::seconds(20);
+        let out = dispositions_for_events(&[e1.clone(), e2.clone()], &mut authored, Some(review_at));
+        let auto = out.iter().find(|d| d.event_id == e1.event_id).unwrap();
+        let explicit = out.iter().find(|d| d.event_id == e2.event_id).unwrap();
+        assert_eq!(auto.disposition, Disposition::Deferred);
+        assert_eq!(auto.review_after, Some(review_at));
+        assert_eq!(explicit.disposition, Disposition::Acknowledged);
+        assert_eq!(explicit.review_after, None);
+    }
+}

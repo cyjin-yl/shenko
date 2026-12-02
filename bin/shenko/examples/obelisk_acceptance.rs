@@ -995,7 +995,10 @@ impl SandboxRuntime for Runtime<'_> {
             let scope = EntityId(state.head.branch_id.0);
             let history =
                 StoreHistory::new(sandbox.store().clone(), scope, Arc::new(estimate_tokens));
-            let caps = input_model_caps(&self.capabilities, u32::try_from(state.max_tokens)?)
+            let reserved_output = state
+                .max_tokens
+                .unwrap_or(shenko_subject::loop_runner::DEFAULT_MAX_OUTPUT_TOKENS);
+            let caps = input_model_caps(&self.capabilities, u32::try_from(reserved_output)?)
                 .context(
                     "deployment context must leave room after the subject output reservation",
                 )?;

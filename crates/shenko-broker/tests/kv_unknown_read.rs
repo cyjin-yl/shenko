@@ -342,7 +342,7 @@ fn terminal_evidence(
             profile_id: binding.profile_id().to_string(),
             profile_revision: binding.profile_revision(),
             api_version: binding.api_version().map(str::to_owned),
-            max_tokens,
+            max_tokens: Some(max_tokens),
             native_options: payload.native_options.clone(),
         },
         termination: TerminationEvidence {

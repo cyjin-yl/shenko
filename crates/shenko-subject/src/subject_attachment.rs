@@ -40,11 +40,11 @@ impl<'a> AttachmentProjection<'a> {
         let Ok(data) = serde_json::from_str::<serde_json::Value>(&record.data) else {
             return Ok((Vec::new(), 0));
         };
-        // Ordinary history and other ingress never become attachment inputs.
+        // Ordinary history and non-message ingress never become attachment inputs.
         let Some(original) = data.get("inbox_event") else { return Ok((Vec::new(), 0)); };
         let event: shenko_types::inbox::InboxEvent = serde_json::from_value(original.clone())?;
         if event.source != shenko_store::web_input::WEB_INPUT_SOURCE {
-            return Ok((Vec::new(), 0));
+            return self.project_channel_attachments(&event);
         }
         let references = match event.payload.get("attachment_refs") {
             None => return Ok((Vec::new(), 0)),
@@ -122,6 +122,196 @@ impl<'a> AttachmentProjection<'a> {
         }
         Ok((parts, tokens))
     }
+
+    /// Project CAS-sealed channel image attachments (`ChannelEnvelope::attachments`)
+    /// through the same bounded CAS-integrity, static-raster and vision-budget
+    /// boundary as browser attachments. Unresolved locators (`object: None`) are
+    /// never fetched from S0.
+    fn project_channel_attachments(
+        &mut self,
+        event: &shenko_types::inbox::InboxEvent,
+    ) -> Result<(Vec<InferencePart>, u32), ShenkoError> {
+        let Ok(envelope) = serde_json::from_value::<shenko_types::channel::ChannelEnvelope>(
+            event.payload.clone(),
+        ) else {
+            return Ok((Vec::new(), 0));
+        };
+        if envelope.attachments.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let mut parts = Vec::new();
+        let mut tokens = 0_u32;
+        for attachment in envelope.attachments.iter().take(shenko_store::web_attachment::MAX_WEB_ATTACHMENTS) {
+            let Some(object) = attachment.object.as_ref() else {
+                continue;
+            };
+            let declared_mime = attachment
+                .mime
+                .as_deref()
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or(object.media_type.as_str())
+                .to_ascii_lowercase();
+            let is_image = attachment.kind.eq_ignore_ascii_case("image")
+                || declared_mime.starts_with("image/");
+            if !is_image {
+                continue;
+            }
+            let Some(vision) = self
+                .caps
+                .and_then(|caps| caps.vision)
+                .filter(|vision| vision.patch_px > 0 && vision.max_image_context > 0)
+            else {
+                parts.push(InferencePart::Text {
+                    text: format!(
+                        "[本轮频道附件 {}] 未观察到可用的视觉能力/图像预算；只提供原始附件文字信息，看不到画面。",
+                        object.digest.0
+                    ),
+                });
+                continue;
+            };
+            if object.bytes == 0 || object.bytes > shenko_store::web_attachment::MAX_WEB_ATTACHMENT_BYTES {
+                parts.push(InferencePart::Text {
+                    text: format!(
+                        "[本轮频道附件 {}] 图像字节大小超出允许范围（{} 字节）；未传递画面。",
+                        object.digest.0, object.bytes
+                    ),
+                });
+                continue;
+            }
+            if !self.images.contains_key(&object.digest) {
+                let bytes = self.store.web_attachment_bytes(&object.digest)?;
+                if bytes.len() as u64 != object.bytes || Digest::blake3(&bytes) != object.digest {
+                    return Err(ShenkoError::conflict(
+                        "channel attachment bytes differ from sealed digest/length",
+                    ));
+                }
+                let validated = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                    validated_png(&bytes).map(|(width, height)| ValidatedImage {
+                        bytes: Arc::from(bytes),
+                        width,
+                        height,
+                    })
+                } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                    validated_jpeg(&bytes).map(|(width, height)| ValidatedImage {
+                        bytes: Arc::from(bytes),
+                        width,
+                        height,
+                    })
+                } else {
+                    None
+                };
+                self.images.insert(object.digest.clone(), validated);
+            }
+            let Some(ValidatedImage { bytes, width, height }) = self.images[&object.digest].as_ref()
+            else {
+                parts.push(InferencePart::Text {
+                    text: format!(
+                        "[本轮频道附件 {}] {} 未通过有界 PNG/JPEG 静态栅格验证；未传递画面，看不到画面。",
+                        object.digest.0, declared_mime
+                    ),
+                });
+                continue;
+            };
+            if !self.supplied.insert(object.digest.clone()) {
+                parts.push(InferencePart::Text {
+                    text: format!(
+                        "[本轮频道附件 {}] 同一原始图像已在本请求中提供；此引用不重复发送或计费。",
+                        object.digest.0
+                    ),
+                });
+                continue;
+            }
+            let wire_mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                "image/png".to_string()
+            } else {
+                "image/jpeg".to_string()
+            };
+            let charge = width
+                .div_ceil(vision.patch_px)
+                .checked_mul(height.div_ceil(vision.patch_px))
+                .ok_or_else(|| ShenkoError::conflict("channel attachment image charge overflow"))?;
+            tokens = tokens
+                .checked_add(charge)
+                .ok_or_else(|| ShenkoError::conflict("channel attachment total image charge overflow"))?;
+            parts.push(InferencePart::Text {
+                text: format!(
+                    "[本轮频道附件 {}] 原始 {} 图像 {}×{}，图像输入如下。",
+                    object.digest.0, wire_mime, width, height
+                ),
+            });
+            parts.push(InferencePart::Image {
+                media_type: wire_mime,
+                bytes: Arc::clone(bytes),
+            });
+        }
+        Ok((parts, tokens))
+    }
+}
+
+/// Bounded static JPEG structural validator: verifies SOI (`FF D8`), a valid
+/// SOF frame header with non-zero dimensions fitting within the decoded raster
+/// byte cap, and EOI (`FF D9`) without allocating decoded pixels.
+fn validated_jpeg(bytes: &[u8]) -> Option<(u32, u32)> {
+    let limit = shenko_store::web_attachment::MAX_WEB_ATTACHMENT_BYTES;
+    if bytes.len() < 4 || bytes.len() as u64 > limit || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2_usize;
+    let mut dims: Option<(u32, u32)> = None;
+    let mut saw_eoi = false;
+    while i + 1 < bytes.len() {
+        if bytes[i] != 0xFF {
+            return None;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i];
+        i += 1;
+        if marker == 0xD9 {
+            saw_eoi = true;
+            break;
+        }
+        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        if marker == 0xDA {
+            // Start of Scan: verify EOI marker appears at the tail of entropy data.
+            if bytes.windows(2).rev().take(64).any(|w| w == [0xFF, 0xD9]) {
+                saw_eoi = true;
+            }
+            break;
+        }
+        if i + 2 > bytes.len() {
+            return None;
+        }
+        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            return None;
+        }
+        // SOF0/1/2/3/5/6/7/9/10/11/13/14/15 carry frame height/width.
+        if matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        ) && seg_len >= 7
+        {
+            let height = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+            let width = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+            if width == 0 || height == 0 {
+                return None;
+            }
+            let decoded_bytes = u64::from(width).checked_mul(u64::from(height))?.checked_mul(4)?;
+            if decoded_bytes > limit.saturating_mul(4) {
+                return None;
+            }
+            dims = Some((width, height));
+        }
+        i += seg_len;
+    }
+    saw_eoi.then_some(dims).flatten()
 }
 
 fn validated_png(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -322,5 +512,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn validated_jpeg_accepts_bounded_sof_and_rejects_malformed_bytes() {
+        let mut jpeg = Vec::new();
+        jpeg.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        jpeg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x10, 0x00, 0x20, 0x01, 0x01, 0x11, 0x00]); // SOF0 32x16
+        jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]); // SOS
+        jpeg.extend_from_slice(&[0x00, 0xFF, 0xD9]); // EOI
+        assert_eq!(super::validated_jpeg(&jpeg), Some((32, 16)));
+        assert_eq!(super::validated_jpeg(b"declared jpeg"), None);
+        assert_eq!(super::validated_jpeg(&jpeg[..jpeg.len() - 2]), None);
     }
 }

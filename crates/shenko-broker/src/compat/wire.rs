@@ -174,7 +174,7 @@ pub fn project_transcript(
     transform_opts: &TranscriptTransformOptions,
 ) -> Result<ProjectedRequest> {
     let normalized = transform_transcript(transcript, compat, transform_opts);
-    let max_tokens = normalized.max_tokens.unwrap_or(profile.default_max_tokens);
+    let max_tokens = normalized.max_tokens;
     let endpoint_path = compat.protocol().endpoint_path(model, stream);
 
     match compat {
@@ -214,7 +214,7 @@ pub fn project_transcript(
                 api_version,
                 &normalized,
                 model,
-                max_tokens,
+                max_tokens.unwrap_or(profile.default_max_tokens),
                 stream,
                 options,
             )?;
@@ -242,7 +242,7 @@ fn project_openai_completions(
     compat: &ResolvedOpenAiCompletionsCompat,
     transcript: &NormalizedTranscript,
     model: &str,
-    max_tokens: u64,
+    max_tokens: Option<u64>,
     stream: bool,
     options: &ReasoningRequestOptions,
 ) -> Result<(serde_json::Value, Vec<(String, String)>)> {
@@ -277,7 +277,9 @@ fn project_openai_completions(
         "model": model,
         "messages": messages,
     });
-    body[compat.max_tokens_field.value.as_str()] = serde_json::Value::from(max_tokens);
+    if let Some(max_tokens) = max_tokens {
+        body[compat.max_tokens_field.value.as_str()] = serde_json::Value::from(max_tokens);
+    }
 
     if compat.supports_store.value {
         body["store"] = serde_json::Value::Bool(false);
@@ -501,7 +503,7 @@ fn render_openai_completions_message(
 fn apply_openai_completions_thinking(
     body: &mut serde_json::Value,
     compat: &ResolvedOpenAiCompletionsCompat,
-    max_tokens: u64,
+    max_tokens: Option<u64>,
     options: &ReasoningRequestOptions,
 ) {
     let Some(level) = options.reasoning_level else {
@@ -510,7 +512,10 @@ fn apply_openai_completions_thinking(
         if let Some(budget_field) = compat.thinking_token_budget_field.value
             && let Some(explicit_budget) = options.explicit_thinking_budget
         {
-            let clamped = clamp_thinking_budget_to_answer_room(explicit_budget, max_tokens);
+            let clamped = match max_tokens {
+                Some(cap) => clamp_thinking_budget_to_answer_room(explicit_budget, cap),
+                None => explicit_budget,
+            };
             if clamped > 0 {
                 body[budget_field.as_str()] = serde_json::Value::from(clamped);
             }
@@ -525,7 +530,10 @@ fn apply_openai_completions_thinking(
         .or_else(|| options.thinking_budgets.budget_for(level));
     let clamped_budget = if enabled {
         raw_budget
-            .map(|b| clamp_thinking_budget_to_answer_room(b, max_tokens))
+            .map(|b| match max_tokens {
+                Some(cap) => clamp_thinking_budget_to_answer_room(b, cap),
+                None => b,
+            })
             .filter(|b| *b > 0)
     } else {
         None
@@ -713,7 +721,7 @@ fn project_openai_responses(
     compat: &ResolvedOpenAiResponsesCompat,
     transcript: &NormalizedTranscript,
     model: &str,
-    max_tokens: u64,
+    max_tokens: Option<u64>,
     stream: bool,
     options: &ReasoningRequestOptions,
 ) -> Result<(serde_json::Value, Vec<(String, String)>)> {
@@ -831,7 +839,9 @@ fn project_openai_responses(
     if !transcript.system_prompt.is_empty() {
         body["instructions"] = serde_json::Value::String(transcript.system_prompt.clone());
     }
-    if compat.supports_max_output_tokens.value {
+    if compat.supports_max_output_tokens.value
+        && let Some(max_tokens) = max_tokens
+    {
         body["max_output_tokens"] = serde_json::Value::from(max_tokens);
     }
     if !transcript.tools.is_empty() {
@@ -1052,7 +1062,7 @@ fn project_anthropic_messages(
 fn project_google_generative_ai(
     compat: &ResolvedGoogleGenerativeAiCompat,
     transcript: &NormalizedTranscript,
-    max_tokens: u64,
+    max_tokens: Option<u64>,
     options: &ReasoningRequestOptions,
 ) -> Result<serde_json::Value> {
     let mut contents = Vec::with_capacity(transcript.messages.len());
@@ -1119,9 +1129,10 @@ fn project_google_generative_ai(
         }));
     }
 
-    let mut generation_config = serde_json::json!({
-        "maxOutputTokens": max_tokens,
-    });
+    let mut generation_config = serde_json::json!({});
+    if let Some(max_tokens) = max_tokens {
+        generation_config["maxOutputTokens"] = serde_json::Value::from(max_tokens);
+    }
     if compat.supports_thinking_config.value
         && let Some(level) = options.reasoning_level
     {
@@ -1448,4 +1459,46 @@ fn merge_native_options_for_protocol(
         object.insert(key.clone(), value.clone());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod unbounded_max_tokens_tests {
+    use super::*;
+    use crate::compat::ProviderAdapter;
+    use crate::local_provider::LocalModelProvider;
+    use crate::provider::AnthropicProvider;
+    use crate::request::{InferenceMessage, InferencePayload};
+
+    fn sample_payload(max_tokens: Option<u64>) -> InferencePayload {
+        InferencePayload {
+            system_prompt: "sys".into(),
+            messages: vec![InferenceMessage::text("user", "hi")],
+            max_tokens,
+            tools: vec![],
+            native_options: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn none_max_tokens_omits_openai_field_but_supplies_anthropic_fallback() {
+        let local = LocalModelProvider::new("http://127.0.0.1:8000".into(), "m".into());
+        let local_adapter = ProviderAdapter::for_profile(local.profile());
+        let proj = local_adapter
+            .project_request(&sample_payload(None), "m", false)
+            .unwrap();
+        assert!(proj.body.get("max_tokens").is_none());
+        assert!(proj.body.get("max_completion_tokens").is_none());
+
+        let proj_some = local_adapter
+            .project_request(&sample_payload(Some(512)), "m", false)
+            .unwrap();
+        assert_eq!(proj_some.body["max_tokens"], 512);
+
+        let anth = AnthropicProvider::new("test-key".into());
+        let anth_adapter = ProviderAdapter::for_profile(anth.profile());
+        let anth_proj = anth_adapter
+            .project_request(&sample_payload(None), "claude", false)
+            .unwrap();
+        assert_eq!(anth_proj.body["max_tokens"], anth.profile().default_max_tokens);
+    }
 }

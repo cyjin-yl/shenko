@@ -263,6 +263,20 @@ impl ControlGate {
             self.in_fence = true;
             return Some(line.to_string());
         }
+        // `[reply:kind:id] body` contributes `body` to committed `result.text`
+        // (`shenko-subject/src/output.rs`), so stream its public body here too
+        // while keeping the control prefix hidden.
+        if let Some(after_reply) = trimmed.strip_prefix("[reply:")
+            && let Some((target, rest)) = after_reply.split_once(']')
+            && target.contains(':')
+        {
+            let value = rest.strip_prefix(' ').unwrap_or(rest);
+            return if value.is_empty() {
+                None
+            } else {
+                Some(format!("{value}{}", &line[trimmed.len()..]))
+            };
+        }
         if is_control_line(trimmed) {
             return None;
         }
@@ -612,4 +626,30 @@ pub fn parse_anthropic_frame(frame: &SseFrame) -> Result<Vec<StreamEvent>, Strea
 /// Interpret one OpenAI-compatible stream frame.
 pub fn parse_openai_frame(frame: &SseFrame) -> Result<Vec<StreamEvent>, StreamParseError> {
     crate::compat::response::parse_openai_completions_frame(frame)
+}
+
+#[cfg(test)]
+mod reply_gate_tests {
+    use super::ControlGate;
+
+    #[test]
+    fn control_gate_streams_reply_body_and_hides_other_controls() {
+        let mut gate = ControlGate::default();
+        let mut out = String::new();
+        for piece in [
+            "思考一下。\n",
+            "[reply:private:12345] 你好呀！\n",
+            "[dispose] {\"event_id\":\"e1\",\"disposition\":\"acknowledged\"}\n",
+            "[reply:group:99]\n",
+            "继续正文",
+        ] {
+            for chunk in gate.push(piece) {
+                out.push_str(&chunk);
+            }
+        }
+        for chunk in gate.finish() {
+            out.push_str(&chunk);
+        }
+        assert_eq!(out, "思考一下。\n你好呀！\n继续正文");
+    }
 }

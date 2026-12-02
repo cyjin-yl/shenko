@@ -908,8 +908,31 @@ pub(super) fn estimate_payload_tokens(payload: &InferencePayload, vision_tokens:
 
 pub(super) struct PayloadProjectionOptions<'a> {
     pub(super) caps: Option<&'a ModelCaps>,
-    pub(super) max_tokens: u64,
+    pub(super) max_tokens: Option<u64>,
     pub(super) idle_text: Option<&'a str>,
+}
+
+/// Reserve context headroom for model output. When `max_tokens` is explicitly
+/// capped (`Some`), the reservation equals that cap; when unbounded (`None`,
+/// omitted on OpenAI-compatible wire payloads), reserve `DEFAULT_MAX_OUTPUT_TOKENS`
+/// (clamped below `max_context / 4` on tiny test contexts so input space never
+/// underflows).
+pub(super) fn reserved_output_tokens_for(
+    max_tokens: Option<u64>,
+    capabilities: Option<&shenko_broker::request::ProviderCapabilities>,
+) -> Result<u32, ShenkoError> {
+    match max_tokens {
+        Some(limit) => u32::try_from(limit)
+            .map_err(|_| ShenkoError::conflict("output reservation exceeds token budget type")),
+        None => {
+            let default_reserve = u32::try_from(crate::loop_runner::DEFAULT_MAX_OUTPUT_TOKENS)
+                .unwrap_or(8192);
+            Ok(match capabilities.and_then(|c| c.max_context_tokens) {
+                Some(ctx) if ctx <= default_reserve => (ctx / 4).max(1),
+                _ => default_reserve,
+            })
+        }
+    }
 }
 
 struct ProjectedPayload {
@@ -1040,7 +1063,7 @@ fn project_payload(
         messages.push(InferenceMessage::text("user", idle_text));
     }
     let idle_message_count = messages.len() as u64 - history_message_count;
-    let payload = InferencePayload { system_prompt, messages, max_tokens: Some(max_tokens),
+    let payload = InferencePayload { system_prompt, messages, max_tokens,
         tools: Vec::new(), native_options: Default::default() };
     let image_charge = frame_tokens.checked_add(attachment_tokens)
         .ok_or_else(|| ShenkoError::conflict("combined image charge overflow"))?;
@@ -1410,9 +1433,7 @@ fn project_correction(
         &parent_context.source.input_raw_event_ids,
         PayloadProjectionOptions {
             caps,
-            max_tokens: parent_payload.max_tokens.ok_or_else(|| {
-                ShenkoError::conflict("correction has no explicit frozen output reservation")
-            })?,
+            max_tokens: parent_payload.max_tokens,
             idle_text: None,
         },
     )?;
@@ -1472,7 +1493,9 @@ pub(super) fn prepare_corrected_context(
         raw_output,
         feedback,
     } = correction;
-    if parent_payload.max_tokens != Some(u64::from(parent_context.reserved_output_tokens)) {
+    if let Some(max_tokens) = parent_payload.max_tokens
+        && max_tokens != u64::from(parent_context.reserved_output_tokens)
+    {
         return Err(ShenkoError::conflict(
             "correction output reservation differs from its frozen payload; no dispatch",
         ));
@@ -1844,9 +1867,12 @@ pub(super) fn prepare_context(
     // recovery controls and working history. The normal final budget check
     // still accounts for the whole payload, including this frontier.
     let max_tokens = state.context_output_budget();
+    let reserved_output_tokens = reserved_output_tokens_for(
+        max_tokens,
+        state.context_model_capabilities().as_deref(),
+    )?;
     let frontier_tokens = state.context_model_capabilities().as_deref()
-        .and_then(|capabilities| u32::try_from(max_tokens).ok()
-            .and_then(|reserved| input_model_caps(capabilities, reserved)))
+        .and_then(|capabilities| input_model_caps(capabilities, reserved_output_tokens))
         .map(|caps| caps.max_context.saturating_sub(estimate_tokens(&system_prompt)) / 4);
     let mut obligation_text = obligation_frontier_text(&frontier)?;
     while frontier_tokens.is_some_and(|budget| estimate_tokens(&obligation_text) > budget)
@@ -1859,6 +1885,17 @@ pub(super) fn prepare_context(
     }
     let obligations = frontier.obligations;
     system_prompt.push_str(&obligation_text);
+    // Unmistakable S0 selectable-event boundary: prevents models from guessing
+    // historical event IDs in `[dispose]` and triggering CONTROL_PROTOCOL_INVALID.
+    if recovered.is_empty() {
+        system_prompt.push_str("\n[本轮待处置事件] 无（切勿输出 [dispose]）。\n");
+    } else {
+        let ids: Vec<String> = recovered.iter().map(|e| e.event_id.to_string()).collect();
+        system_prompt.push_str(&format!(
+            "\n[本轮待处置事件] 仅以下 event_id 属于本轮（仅可对这些 ID 使用 [dispose]）：{}\n",
+            ids.join(", ")
+        ));
+    }
     let registry = Arc::clone(&state.context_registry);
     let binding = state.context_binding();
     let profile_digest = bind_context_profile(state, &system_prompt[..stable_prefix_len])?;
@@ -1867,8 +1904,6 @@ pub(super) fn prepare_context(
     let source = StoreHistory::with_cache(Arc::clone(&state.store), scope_id, Arc::new(estimate_tokens),
         Arc::clone(&state.context_history_cache));
     let history = BoundedHistory { leaf: source.leaf_seq().map_err(storage)?, history: &source };
-    let reserved_output_tokens = u32::try_from(max_tokens)
-        .map_err(|_| ShenkoError::conflict("output reservation exceeds token budget type"))?;
     let caps = state.context_model_capabilities().as_deref()
         .and_then(|caps| input_model_caps(caps, reserved_output_tokens));
     if caps.as_ref().is_some_and(|caps| caps.max_context == 0) {

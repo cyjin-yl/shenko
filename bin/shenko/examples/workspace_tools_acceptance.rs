@@ -272,7 +272,7 @@ impl SandboxRuntime for Runtime {
         _sandbox: &PreparedSandbox,
         mut state: SubjectLoopState,
     ) -> Result<SubjectLoopState> {
-        state.max_tokens = self.max_output_tokens;
+        state.max_tokens = Some(self.max_output_tokens);
         if let Some(context_tokens) = self.context_tokens {
             state = state.with_model_capabilities(Some(ProviderCapabilities {
                 binding: self.broker.binding().clone(),
