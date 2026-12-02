@@ -417,7 +417,7 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
                 <SubmissionHistory node={node} emit={emit} />
                 {entries.length === 0
                   ? <EmptyTimeline connection={projection.connection} demo={projection.source === 'demo'} name={name} />
-                  : <TimelineEntries entries={entries} emit={emit} name={name} onOpenWork={this.props.onOpenWork} />}
+                  : <TimelineEntries entries={entries} emit={emit} name={name} onOpenWork={this.props.onOpenWork} stepsInspect={this.props.projection.steps_inspect} liveSource={this.props.projection.source === 'live'} />}
               </div>
             </ReadingViewport>
             <ScrollScrollbar orientation="vertical" className="timeline-scrollbar">

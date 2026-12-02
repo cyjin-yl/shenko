@@ -157,6 +157,20 @@ function demoState(): UiState {
       ],
     },
     tasks_error: false,
+    conversations_revision: 0,
+    steps_inspect: {
+      'demo-step-44': {
+        step_id: 'demo-step-44',
+        step_no: 44,
+        cumulative_step_no: 44,
+        state: 'committed',
+        stop_reason: 'stop',
+        has_reasoning: true,
+        reasoning: '先核对两次启动耗时的差异，确认重试次数归零后再决定是否写入长期记忆。',
+        inputs: [{ kind: 'web_input', source: 'owner', content: '昨天留下的那条线索值得继续，先查配置同步的时序。' }],
+        system_prompts: [{ kind: 'subject_frame', label: 'subject.frame@0.1.0', content: '持续思考循环边界与诚实报告约定。' }],
+      },
+    },
     memory: {
       items: [
         { id: 'demo-mem-1', kind: 'observation', content: '服务启动时数据目录在首次请求之后才解析，导致重试读到默认值。', created_at: new Date(Date.now() - 9 * 60_000).toISOString() },

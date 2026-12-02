@@ -91,9 +91,11 @@ class LiveController implements ProjectionController {
     this.cached = buildProjection(this.state, ++this.revision);
     this.transport.connect();
     void this.readModels.loadConfig();
+    void this.readModels.loadConfigEntries();
     void this.readModels.loadSelf();
     void this.readModels.loadTasks();
     void this.readModels.loadMemory();
+    void this.readModels.loadStepsInspect();
     // Works can be lenses beside the stream, so they are known from the start.
     void this.readModels.loadPlayground();
     void this.readModels.loadHealth();
@@ -801,6 +803,17 @@ class LiveController implements ProjectionController {
       }
       if (data.type === 'stream_part') {
         this.timeline.handleStreamPart(data);
+        return;
+      }
+      if (data.type === 'stream_retired') {
+        this.timeline.handleStreamRetired(data);
+        return;
+      }
+      if (data.type === 'tasks_changed') {
+        this.state.conversations_revision += 1;
+        this.emit();
+        void this.readModels.loadTasks();
+        void this.readModels.loadSelf();
       }
     } catch {
       // One malformed DTO or projection is contained; transport stays alive.
@@ -886,8 +899,17 @@ class LiveController implements ProjectionController {
     const entry = this.state.config_entries?.find(
       (row) => row.namespace === namespace && row.logical_key === logicalKey,
     );
+    const baseline = entry?.desired_value !== undefined && entry?.desired_value !== null
+      ? entry.desired_value
+      : entry?.effective_value !== undefined
+        ? entry.effective_value
+        : entry?.current_value !== undefined
+          ? entry.current_value
+          : entry?.schema?.default_value !== undefined
+            ? entry.schema.default_value
+            : entry?.desired_value;
     const text = this.state.config_drafts?.[key]
-      ?? (entry?.desired_value === undefined ? '' : JSON.stringify(entry.desired_value));
+      ?? (baseline === undefined ? '' : JSON.stringify(baseline));
     let desired: unknown;
     try {
       desired = JSON.parse(text);
