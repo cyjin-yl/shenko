@@ -310,6 +310,180 @@ impl SubjectModelOutcome {
             && matches!(self.stop_reason.as_str(), "stop" | "end_turn" | "stop_sequence"
                 | "length" | "max_tokens" | "content_filter" | "refusal" | "tool_use")
     }
+
+    /// Extract verbatim provider-native reasoning text from `raw_response`,
+    /// keeping reasoning strictly separate from user-facing prose.
+    ///
+    /// Returns `None` when the provider emitted no reasoning field; never
+    /// fabricates or infers reasoning.
+    pub fn extract_reasoning(&self) -> Option<String> {
+        extract_reasoning_from_raw_response(&self.raw_response)
+    }
+}
+
+/// Extract verbatim native reasoning text from a provider's raw HTTP response
+/// body (JSON or newline-delimited SSE frames). Supports OpenAI Chat
+/// Completions (`reasoning_content` / `reasoning` / `reasoning_text` /
+/// `reasoning_details`), OpenAI Responses (`output[].type == "reasoning"`),
+/// Anthropic Messages (`content[].type == "thinking"` and `thinking_delta` SSE),
+/// and Google Gemini (`parts[].thought == true`).
+pub fn extract_reasoning_from_raw_response(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return extract_reasoning_from_json(&value);
+    }
+    // Streaming SSE response (`data: {...}` frames joined by newline).
+    let mut out = String::new();
+    for line in trimmed.lines() {
+        let Some(data) = line.trim().strip_prefix("data:") else {
+            continue;
+        };
+        let payload = data.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            continue;
+        }
+        let Ok(frame) = serde_json::from_str::<serde_json::Value>(payload) else {
+            continue;
+        };
+        // OpenAI Chat Completions SSE: choices[].delta.{reasoning_content, reasoning, reasoning_text}
+        if let Some(choices) = frame.get("choices").and_then(serde_json::Value::as_array) {
+            for choice in choices {
+                if let Some(delta) = choice.get("delta") {
+                    for key in ["reasoning_content", "reasoning", "reasoning_text"] {
+                        if let Some(text) = delta.get(key).and_then(serde_json::Value::as_str) {
+                            out.push_str(text);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // Anthropic Messages SSE: content_block_delta / thinking_delta
+        if frame.get("type").and_then(serde_json::Value::as_str) == Some("content_block_delta")
+            && let Some(delta) = frame.get("delta")
+            && delta.get("type").and_then(serde_json::Value::as_str) == Some("thinking_delta")
+            && let Some(text) = delta.get("thinking").and_then(serde_json::Value::as_str)
+        {
+            out.push_str(text);
+        }
+        // OpenAI Responses SSE: response.reasoning_summary_text.delta / response.reasoning_text.delta
+        if matches!(
+            frame.get("type").and_then(serde_json::Value::as_str),
+            Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta")
+        ) && let Some(text) = frame.get("delta").and_then(serde_json::Value::as_str)
+        {
+            out.push_str(text);
+        }
+    }
+    (!out.trim().is_empty()).then_some(out)
+}
+
+fn extract_reasoning_from_json(value: &serde_json::Value) -> Option<String> {
+    // 1. Direct top-level reasoning string (e.g. fixture or explicit projection).
+    if let Some(text) = value.get("reasoning").and_then(serde_json::Value::as_str)
+        && !text.trim().is_empty()
+    {
+        return Some(text.to_string());
+    }
+    // 2. OpenAI Chat Completions: choices[0].message.{reasoning_content, reasoning, reasoning_text, reasoning_details}
+    if let Some(message) = value
+        .pointer("/choices/0/message")
+        .or_else(|| value.get("message"))
+    {
+        for key in ["reasoning_content", "reasoning", "reasoning_text"] {
+            if let Some(text) = message.get(key).and_then(serde_json::Value::as_str)
+                && !text.trim().is_empty()
+            {
+                return Some(text.to_string());
+            }
+        }
+        if let Some(details) = message
+            .get("reasoning_details")
+            .and_then(serde_json::Value::as_array)
+        {
+            let mut buf = String::new();
+            for item in details {
+                if let Some(text) = item
+                    .get("text")
+                    .or_else(|| item.get("summary"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    if !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(text);
+                }
+            }
+            if !buf.trim().is_empty() {
+                return Some(buf);
+            }
+        }
+    }
+    // 3. OpenAI Responses API: output[].{type: "reasoning", summary/content}
+    if let Some(outputs) = value.get("output").and_then(serde_json::Value::as_array) {
+        let mut buf = String::new();
+        for item in outputs {
+            if item.get("type").and_then(serde_json::Value::as_str) != Some("reasoning") {
+                continue;
+            }
+            for field in ["content", "summary"] {
+                if let Some(parts) = item.get(field).and_then(serde_json::Value::as_array) {
+                    for part in parts {
+                        if let Some(text) = part.get("text").and_then(serde_json::Value::as_str) {
+                            if !buf.is_empty() {
+                                buf.push('\n');
+                            }
+                            buf.push_str(text);
+                        }
+                    }
+                }
+            }
+        }
+        if !buf.trim().is_empty() {
+            return Some(buf);
+        }
+    }
+    // 4. Anthropic Messages API: content[].{type: "thinking", thinking}
+    if let Some(blocks) = value.get("content").and_then(serde_json::Value::as_array) {
+        let mut buf = String::new();
+        for block in blocks {
+            if block.get("type").and_then(serde_json::Value::as_str) == Some("thinking")
+                && let Some(text) = block.get("thinking").and_then(serde_json::Value::as_str)
+            {
+                if !buf.is_empty() {
+                    buf.push('\n');
+                }
+                buf.push_str(text);
+            }
+        }
+        if !buf.trim().is_empty() {
+            return Some(buf);
+        }
+    }
+    // 5. Google Gemini: candidates[0].content.parts[].{thought: true, text}
+    if let Some(parts) = value
+        .pointer("/candidates/0/content/parts")
+        .and_then(serde_json::Value::as_array)
+    {
+        let mut buf = String::new();
+        for part in parts {
+            if part.get("thought").and_then(serde_json::Value::as_bool) == Some(true)
+                && let Some(text) = part.get("text").and_then(serde_json::Value::as_str)
+            {
+                if !buf.is_empty() {
+                    buf.push('\n');
+                }
+                buf.push_str(text);
+            }
+        }
+        if !buf.trim().is_empty() {
+            return Some(buf);
+        }
+    }
+    None
 }
 
 /// A complete result rejected before any S1 action admission. R0 retains its
@@ -386,7 +560,9 @@ impl SubjectRetryEvidence {
             && matches!(
                 self.fact,
                 InferenceRetryFact::NeverDispatched
-                    | InferenceRetryFact::ProviderRejected { http_status: 429 }
+                    | InferenceRetryFact::ProviderRejected {
+                        http_status: 429 | 502 | 503 | 504
+                    }
                     | InferenceRetryFact::DispatchLost { .. }
             )
     }
@@ -584,4 +760,50 @@ pub struct PendingObligation {
     /// this is never a scheduler that wakes the subject by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[cfg(test)]
+mod reasoning_tests {
+    use super::*;
+
+    #[test]
+    fn extract_reasoning_reads_openai_sse_json_anthropic_and_absent() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"先检查\"}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"上下文\",\"content\":\"你好\"}}]}\n",
+            "data: [DONE]\n"
+        );
+        assert_eq!(
+            extract_reasoning_from_raw_response(sse).as_deref(),
+            Some("先检查上下文")
+        );
+        let openai_json = r#"{"choices":[{"message":{"content":"ok","reasoning_content":"step 1 -> step 2"}}]}"#;
+        assert_eq!(
+            extract_reasoning_from_raw_response(openai_json).as_deref(),
+            Some("step 1 -> step 2")
+        );
+        let anthropic = r#"{"content":[{"type":"thinking","thinking":"verify facts"},{"type":"text","text":"answer"}]}"#;
+        assert_eq!(
+            extract_reasoning_from_raw_response(anthropic).as_deref(),
+            Some("verify facts")
+        );
+        let plain = r#"{"choices":[{"message":{"content":"plain prose only"}}]}"#;
+        assert_eq!(extract_reasoning_from_raw_response(plain), None);
+
+        let req = EntityId::new();
+        for status in [429u16, 502, 503, 504] {
+            let ev = SubjectRetryEvidence {
+                request_id: req,
+                fact: InferenceRetryFact::ProviderRejected { http_status: status },
+            };
+            assert!(ev.permits_retry(Some(req)));
+        }
+        for status in [400u16, 500] {
+            let ev = SubjectRetryEvidence {
+                request_id: req,
+                fact: InferenceRetryFact::ProviderRejected { http_status: status },
+            };
+            assert!(!ev.permits_retry(Some(req)));
+        }
+    }
 }

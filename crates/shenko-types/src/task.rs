@@ -54,8 +54,13 @@ pub enum TaskRole {
     SubjectRoot,
     Delegation,
     Tool,
+    Publication,
     Unknown,
 }
+
+/// Memo key carrying an optional explicit human-readable task title inside
+/// `TaskRecord::memos`, mirrored into the additive `tasks.title` SQLite column.
+pub const TASK_TITLE_MEMO_KEY: &str = "title";
 
 /// 任务实现引用
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +236,36 @@ impl TaskRecord {
 
     pub fn is_running(&self) -> bool {
         matches!(self.state, TaskState::Running { .. })
+    }
+
+    /// Optional explicit human-readable title set on this task.
+    pub fn title(&self) -> Option<&str> {
+        self.memos
+            .get(TASK_TITLE_MEMO_KEY)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+    }
+
+    /// Attach or clear an explicit human-readable title on this task.
+    pub fn set_title(&mut self, title: Option<impl Into<String>>) {
+        match title.map(Into::into) {
+            Some(text) if !text.trim().is_empty() => {
+                self.memos.insert(
+                    TASK_TITLE_MEMO_KEY.to_string(),
+                    serde_json::Value::String(text.trim().to_string()),
+                );
+            }
+            _ => {
+                self.memos.remove(TASK_TITLE_MEMO_KEY);
+            }
+        }
+    }
+
+    /// Builder-style helper to attach an explicit human-readable title.
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.set_title(Some(title));
+        self
     }
 }
 

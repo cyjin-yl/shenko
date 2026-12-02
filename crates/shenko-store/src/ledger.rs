@@ -219,13 +219,14 @@ impl Ledger {
             match stored {
                 None => {
                     tx.execute(
-                        "INSERT INTO tasks (task_id, record_revision, data, updated_commit_seq)
-                         VALUES (?1, ?2, ?3, ?4)",
+                        "INSERT INTO tasks (task_id, record_revision, data, updated_commit_seq, title)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
                         params![
                             task.task_id.to_string(),
                             task.record_revision.0 as i64,
                             json,
                             seq.0 as i64,
+                            task.title(),
                         ],
                     )
                     .map_err(|e| ShenkoError::storage(e.to_string()))?;
@@ -255,7 +256,7 @@ impl Ledger {
                         )));
                     }
                     tx.execute(
-                        "UPDATE tasks SET record_revision=?2, data=?3, updated_commit_seq=?4
+                        "UPDATE tasks SET record_revision=?2, data=?3, updated_commit_seq=?4, title=?6
                          WHERE task_id=?1 AND record_revision=?5",
                         params![
                             task.task_id.to_string(),
@@ -263,6 +264,7 @@ impl Ledger {
                             json,
                             seq.0 as i64,
                             stored_revision,
+                            task.title(),
                         ],
                     )
                     .map_err(|e| ShenkoError::storage(e.to_string()))?;

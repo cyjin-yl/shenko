@@ -526,7 +526,7 @@ impl ConfigHandler {
         let frozen = self.freeze(std::mem::take(&mut invocation.input), &invocation)?;
         let input_ref = self.seal(&frozen, "config-frozen-input")?;
         let (mut operation, mut attempt) = self.operation_parts(&invocation, input_ref)?;
-        if let Some(existing) = self.store.arm_external_operation(
+        if let Some(existing) = self.store.arm_native_operation_for_dispatch(
             &invocation.task_invocation,
             &mut operation,
             &mut attempt,

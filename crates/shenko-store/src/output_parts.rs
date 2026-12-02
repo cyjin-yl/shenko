@@ -105,6 +105,8 @@ pub struct StoredOutputPart {
     /// share this sequence and chunk number; the full part key breaks ties.
     pub commit_seq: u64,
     pub commit: CommitRef,
+    /// Persisted creation timestamp (RFC 3339 UTC) from `subject_output_parts.created_at`.
+    pub created_at: String,
     stream_key: String,
     message_key: String,
 }
@@ -264,7 +266,8 @@ impl Store {
         let mut stmt = conn
             .prepare_cached(
                 "SELECT stream_id, request_id, attempt_id, message_id, part_id,
-                        part_revision, chunk_seq, terminal, content, content_kind, commit_seq
+                        part_revision, chunk_seq, terminal, content, content_kind, commit_seq,
+                        created_at
                  FROM subject_output_parts
                  WHERE agent_id=?1 AND commit_seq>=?2
                    AND (commit_seq, stream_id, message_id, part_id, chunk_seq)
@@ -291,9 +294,10 @@ impl Store {
                     let content: String = row.get(8)?;
                     let kind: String = row.get(9)?;
                     let commit_seq: i64 = row.get(10)?;
+                    let created_at: String = row.get(11)?;
                     Ok((
                         stream_id, request_id, attempt_id, message_id, part_id, part_revision,
-                        chunk_seq, terminal, content, kind, commit_seq,
+                        chunk_seq, terminal, content, kind, commit_seq, created_at,
                     ))
                 },
             )
@@ -314,10 +318,13 @@ impl Store {
                     content,
                     kind,
                     commit_seq,
+                    created_at,
                 )| {
                     let seq = u64::try_from(commit_seq).map_err(|error| {
                         ShenkoError::storage(format!("bad commit seq {commit_seq}: {error}"))
                     })?;
+                    let created_at = crate::trajectory::utc_timestamp(&created_at)
+                        .unwrap_or(created_at);
                     Ok(StoredOutputPart {
                         part: OutputPart {
                             stream_id: stream_id.parse().map_err(|e| {
@@ -343,6 +350,7 @@ impl Store {
                         },
                         commit_seq: seq,
                         commit: CommitRef::new(self.ledger.ledger_id(), LedgerSeq(seq)),
+                        created_at,
                         stream_key: stream_id,
                         message_key: message_id,
                     })

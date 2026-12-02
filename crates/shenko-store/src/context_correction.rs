@@ -99,14 +99,24 @@ impl Store {
         // Respect the same source pause and settled-event boundary as S0;
         // message text itself never gets to claim interactive priority.
         let fresh: Option<String> = conn.query_row(
-            "WITH attention AS (
+            "WITH RECURSIVE
+             lineage(branch_id, depth) AS (
+                 SELECT ?2, 0
+                 UNION ALL
+                 SELECT f.parent_branch_id, l.depth + 1
+                 FROM subject_branch_forks f
+                 JOIN lineage l ON f.branch_id = l.branch_id
+                 WHERE l.depth < 64
+             ),
+             attention AS (
                  SELECT state,sources,review_after FROM subject_attention_policies
                  WHERE agent_id=?1 ORDER BY created_seq DESC,intent_id DESC LIMIT 1
              )
              SELECT i.event_id FROM inbox_events i
              WHERE i.agent_id=?1 AND i.consumed=0 AND i.kind IN ('message','media_priority')
                AND NOT EXISTS (SELECT 1 FROM subject_event_dispositions d
-                   WHERE d.branch_id=?2 AND d.event_id=i.event_id)
+                   JOIN lineage l ON l.branch_id = d.branch_id
+                   WHERE d.event_id=i.event_id)
                AND NOT EXISTS (SELECT 1 FROM json_each(?3) selected WHERE selected.value=i.event_id)
                AND NOT EXISTS (SELECT 1 FROM attention a WHERE a.state='\"off\"'
                    AND (a.review_after IS NULL OR julianday(a.review_after)>julianday(?4))
@@ -137,11 +147,20 @@ impl Store {
         // Staging's consumed flag is only a delivery checkpoint, never an
         // acknowledgement. Re-open it atomically when its owner is retired;
         // already terminal dispositions remain terminal and raw is unchanged.
-        tx.execute("UPDATE inbox_events SET consumed=0
+        tx.execute("WITH RECURSIVE lineage(branch_id, depth) AS (
+                SELECT ?2, 0
+                UNION ALL
+                SELECT f.parent_branch_id, l.depth + 1
+                FROM subject_branch_forks f
+                JOIN lineage l ON f.branch_id = l.branch_id
+                WHERE l.depth < 64
+            )
+            UPDATE inbox_events SET consumed=0
             WHERE agent_id=?1 AND event_id IN (
                 SELECT json_extract(value,'$.event_id') FROM json_each(?3))
               AND NOT EXISTS (SELECT 1 FROM subject_event_dispositions d
-                WHERE d.branch_id=?2 AND d.event_id=inbox_events.event_id
+                JOIN lineage l ON l.branch_id = d.branch_id
+                WHERE d.event_id=inbox_events.event_id
                   AND d.disposition!='\"deferred\"'
                   AND COALESCE(json_extract(d.disposition,'$.disposition'),'')!='deferred')",
             params![head.agent_id.to_string(), head.branch_id.0.to_string(), serde_json::to_string(selected)?])
