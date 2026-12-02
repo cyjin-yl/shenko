@@ -725,7 +725,8 @@ impl Store {
             || step.record_revision.0 != expected_revision.0 + 1
             || step.created_by_step_id != previous.created_by_step_id
             || (previous.state != Planned
-                && (step.input_plan_ref != previous.input_plan_ref
+                && ((step.input_plan_ref != previous.input_plan_ref
+                    && !self.retry_may_rebind_input_plan(&previous, step)?)
                     || step.context_revision != previous.context_revision))
             || (previous.active_request_id.is_some()
                 && step.active_request_id != previous.active_request_id
@@ -1449,6 +1450,41 @@ impl Store {
         let evidence: shenko_types::subject::SubjectRetryEvidence =
             serde_json::from_slice(&bytes)?;
         Ok(evidence.permits_retry(previous.active_request_id))
+    }
+
+    /// Re-binding a sealed S0 `input_plan_ref` across a retry is strictly limited
+    /// to `(RetryPending, AwaitingModel)` when `previous.retry_reason_ref` is
+    /// verified `OperatorReconciled` evidence matching `previous.active_request_id`.
+    /// Historical `subject_request_attempts` rows and their old CAS plans stay
+    /// immutable, and `context_revision` remains strictly unchanged.
+    fn retry_may_rebind_input_plan(
+        &self,
+        previous: &SubjectStep,
+        step: &SubjectStep,
+    ) -> Result<bool, ShenkoError> {
+        if previous.state != SubjectStepState::RetryPending
+            || step.state != SubjectStepState::AwaitingModel
+        {
+            return Ok(false);
+        }
+        let Some(original_request_id) = previous.active_request_id else {
+            return Ok(false);
+        };
+        let Some(object) = previous.retry_reason_ref.as_ref() else {
+            return Ok(false);
+        };
+        let bytes = self.cas.read_object(&object.digest)?;
+        if bytes.len() as u64 != object.bytes || Digest::blake3(&bytes) != object.digest {
+            return Err(ShenkoError::ObjectClosureIncomplete { missing_count: 1 });
+        }
+        let evidence: shenko_types::subject::SubjectRetryEvidence =
+            serde_json::from_slice(&bytes)?;
+        Ok(evidence.request_id == original_request_id
+            && matches!(
+                &evidence.fact,
+                shenko_types::subject::InferenceRetryFact::OperatorReconciled { reason }
+                    if !reason.trim().is_empty()
+            ))
     }
 
     /// Validate the authored S1 controls before the decision is durable:

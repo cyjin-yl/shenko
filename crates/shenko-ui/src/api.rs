@@ -953,9 +953,216 @@ async fn memory_handler(
     }
 }
 
+fn load_step_frozen_s0(store: &Store, step: &shenko_store::trajectory::StepInspect) -> Option<Value> {
+    let branch_id = step.branch_id.parse::<shenko_types::ids::EntityId>().ok()?;
+    let step_id = step.step_id.parse::<shenko_types::ids::EntityId>().ok()?;
+    let row = store
+        .get_step(&shenko_types::ids::BranchId(branch_id.0), step_id)
+        .ok()??;
+    let plan_ref = row.input_plan_ref?;
+    let bytes = store.cas.read_object(&plan_ref.digest).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn find_matching_contribution<'a>(
+    frozen: Option<&'a Value>,
+    label: &str,
+    text: &str,
+) -> Option<&'a Value> {
+    let contribs = frozen?.get("contributions")?.as_array()?;
+    let producer_hint = label.strip_prefix("Contribution · ").map(str::trim);
+    contribs.iter().find(|entry| {
+        if let Some(hint) = producer_hint {
+            let candidate = entry
+                .get("producer")
+                .or_else(|| entry.get("id"))
+                .and_then(Value::as_str);
+            if candidate == Some(hint) {
+                return true;
+            }
+        }
+        entry
+            .get("text")
+            .or_else(|| entry.get("content"))
+            .and_then(Value::as_str)
+            .is_some_and(|body| !body.is_empty() && text.starts_with(&body.chars().take(64).collect::<String>()))
+    })
+}
+
+fn enrich_system_prompt_provenance(
+    prompt: &shenko_store::trajectory::StepSystemPrompt,
+    frozen: Option<&Value>,
+) -> Value {
+    let identity_rev = frozen
+        .and_then(|f| f.get("identity_provider_revision"))
+        .and_then(Value::as_str);
+    let identity_self_authored = frozen
+        .and_then(|f| f.pointer("/identity/source"))
+        .is_some_and(|src| {
+            src.is_object() && (src.get("subject").is_some() || src.get("Subject").is_some())
+                || src
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("subject"))
+        });
+
+    let (inserted_by, reason, self_modified, kv_cache_note): (String, String, bool, Option<String>) =
+        match prompt.kind.as_str() {
+            "system_prompt" => {
+                let text_has_self_units = prompt.text.contains("awareness")
+                    || prompt.text.contains("认知单元")
+                    || prompt.text.contains("主体自")
+                    || prompt.text.contains("self-authored");
+                let self_mod = identity_self_authored || text_has_self_units;
+                let source = match (identity_rev, identity_self_authored) {
+                    (Some(rev), true) => format!("shenko-subject · {rev}（含主体自修改身份/认知单元）"),
+                    (Some(rev), false) => format!("shenko-subject · {rev}"),
+                    (None, true) => "shenko-subject（含主体自修改内容）".into(),
+                    (None, false) => "shenko-subject · stable_system_prompt + awareness".into(),
+                };
+                let reason = if self_mod {
+                    "每轮 S0 封口时注入的主体系统框架、能力目录与动态认知/身份后缀（包含主体可自修改的认知或身份状态）。".into()
+                } else {
+                    "每轮 S0 封口时由上下文投影器注入的主体系统框架、能力目录与本轮待处置事件边界。".into()
+                };
+                let kv_note = if self_mod {
+                    Some(
+                        "主体自行修改系统提示、身份或认知单元会改变前缀字节，触发推理引擎 KV Cache 失效（首字延迟增加）。"
+                            .into(),
+                    )
+                } else {
+                    None
+                };
+                (source, reason, self_mod, kv_note)
+            }
+            "step_context" => {
+                let events_empty = frozen
+                    .and_then(|f| f.get("events"))
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty);
+                let idle_hint = events_empty
+                    || prompt.text.contains("没有新的外部")
+                    || prompt.text.contains("空闲")
+                    || prompt.text.to_ascii_lowercase().contains("idle");
+                if idle_hint {
+                    (
+                        "shenko-subject · cap.idle-perception".into(),
+                        "本轮无新外部扰动时，由空闲感知认知单元（cap.idle-perception）生成的空闲续推上下文提示。".into(),
+                        false,
+                        None,
+                    )
+                } else {
+                    (
+                        "shenko-subject · context_projection".into(),
+                        "封口 S0 时由上下文投影器汇总的本轮外部事件与活动状态提示。".into(),
+                        false,
+                        None,
+                    )
+                }
+            }
+            "semantic_wait" => (
+                "shenko-subject · semantic_wait（主体自设）".into(),
+                "主体在先前步骤主动设定的语义等待条件快照，回注本轮用于决定继续等待或解除等待。".into(),
+                true,
+                None,
+            ),
+            "contribution" => {
+                let matched = find_matching_contribution(frozen, &prompt.label, &prompt.text);
+                let producer = matched
+                    .and_then(|c| {
+                        c.get("producer")
+                            .or_else(|| c.get("unit_id"))
+                            .or_else(|| c.get("source"))
+                            .or_else(|| c.get("id"))
+                            .and_then(Value::as_str)
+                    })
+                    .or_else(|| prompt.label.strip_prefix("Contribution · ").map(str::trim))
+                    .unwrap_or("shenko-context-policy");
+                let author = matched.and_then(|c| c.get("author").and_then(Value::as_str));
+                let self_mod = author.is_some_and(|a| a.eq_ignore_ascii_case("subject"))
+                    || matched
+                        .and_then(|c| c.get("self_modified"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                let explicit_reason = matched
+                    .and_then(|c| {
+                        c.get("reason")
+                            .or_else(|| c.get("purpose"))
+                            .and_then(Value::as_str)
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let inserted_by = match author {
+                    Some(a) if !a.is_empty() && a != producer => format!("{producer} ({a})"),
+                    _ => producer.to_string(),
+                };
+                let reason = explicit_reason
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        format!(
+                            "由上下文贡献提供方 {producer} 在 S0 封口前注入的瞬态提示（仅作用于本轮）。"
+                        )
+                    });
+                let kv_note = if self_mod {
+                    Some(
+                        "该贡献由主体自修改或动态生成，若位于前缀区域可能引起推理引擎 KV Cache 未命中。"
+                            .into(),
+                    )
+                } else {
+                    None
+                };
+                (inserted_by, reason, self_mod, kv_note)
+            }
+            other => {
+                let source = if !prompt.label.trim().is_empty() {
+                    prompt.label.clone()
+                } else {
+                    other.to_string()
+                };
+                (
+                    source,
+                    "由运行时模块或已安装插件在 S0 封口时注入的系统提示。".into(),
+                    false,
+                    None,
+                )
+            }
+        };
+
+    let mut obj = json!({
+        "kind": prompt.kind,
+        "label": prompt.label,
+        "text": prompt.text,
+        "inserted_by": inserted_by,
+        "reason": reason,
+        "self_modified": self_modified,
+    });
+    if let (Some(map), Some(note)) = (obj.as_object_mut(), kv_cache_note) {
+        map.insert("kv_cache_note".into(), Value::String(note));
+    }
+    obj
+}
+
+fn project_step_inspect(store: &Store, step: shenko_store::trajectory::StepInspect) -> Value {
+    let frozen = if step.system_prompts.is_empty() {
+        None
+    } else {
+        load_step_frozen_s0(store, &step)
+    };
+    let enriched_prompts: Vec<Value> = step
+        .system_prompts
+        .iter()
+        .map(|prompt| enrich_system_prompt_provenance(prompt, frozen.as_ref()))
+        .collect();
+    let mut projected = serde_json::to_value(&step).unwrap_or_else(|_| json!({}));
+    if let Some(map) = projected.as_object_mut() {
+        map.insert("system_prompts".into(), Value::Array(enriched_prompts));
+    }
+    projected
+}
+
 /// `GET /api/steps` — recent subject steps across active branch lineage with
 /// persisted timestamps, verbatim reasoning (separate from prose), S0 inputs /
-/// system prompts, structured controls, and runtime errors.
+/// system prompts (with `inserted_by`/`reason` provenance), structured controls,
+/// and runtime errors.
 async fn steps_handler(
     State(state): State<ApiState>,
     Query(query): Query<StepsQuery>,
@@ -986,13 +1193,19 @@ async fn steps_handler(
     let cumulative_step_no = store.cumulative_committed_step_no(agent_id).unwrap_or(0);
     let runtime_errors = store.recent_runtime_errors(agent_id, 30).unwrap_or_default();
     match store.list_step_inspects(agent_id, limit) {
-        Ok(items) => Json(json!({
-            "available": true,
-            "agent_id": agent_id.to_string(),
-            "cumulative_step_no": cumulative_step_no,
-            "items": items,
-            "runtime_errors": runtime_errors,
-        })),
+        Ok(items) => {
+            let projected: Vec<Value> = items
+                .into_iter()
+                .map(|step| project_step_inspect(store, step))
+                .collect();
+            Json(json!({
+                "available": true,
+                "agent_id": agent_id.to_string(),
+                "cumulative_step_no": cumulative_step_no,
+                "items": projected,
+                "runtime_errors": runtime_errors,
+            }))
+        }
         Err(error) => Json(json!({
             "available": false,
             "items": [],
@@ -1023,7 +1236,10 @@ async fn step_detail_handler(
             .into_response();
     };
     match local_subject_id(store).and_then(|agent| store.step_inspect(agent, step_id)) {
-        Ok(Some(step)) => Json(json!({ "available": true, "step": step })).into_response(),
+        Ok(Some(step)) => {
+            let projected = project_step_inspect(store, step);
+            Json(json!({ "available": true, "step": projected })).into_response()
+        }
         Ok(None) => (
             axum::http::StatusCode::NOT_FOUND,
             Json(json!({ "available": true, "error": "step not found" })),
@@ -1422,9 +1638,12 @@ async fn context_handler(
             .last()
             .filter(|_| page.has_older)
             .map(|meta| meta.window.generation);
-        let recent_steps = store
+        let recent_steps: Vec<Value> = store
             .list_step_inspects(agent_id, (limit as usize).min(50))
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .map(|step| project_step_inspect(store, step))
+            .collect();
         let runtime_errors = store
             .recent_runtime_errors(agent_id, 20)
             .unwrap_or_default();
@@ -2071,6 +2290,112 @@ mod file_boundary_tests {
             )
             .await;
             ensure!(status == StatusCode::CONFLICT && again["ok"] == false);
+
+            drop(store);
+            std::fs::remove_dir_all(dir)?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn steps_endpoint_attaches_system_prompt_provenance_and_kv_cache_note() -> anyhow::Result<()> {
+        use anyhow::{Context as _, ensure};
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "shenko-api-provenance-{}",
+                shenko_types::ids::EntityId::new()
+            ));
+            std::fs::create_dir_all(&dir)?;
+            let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+            let agent = init_test_subject(&store)?;
+            let (_head, mut step) = store.load_subject(agent)?;
+            let frozen_s0 = json!({
+                "schema_version": 15,
+                "step_id": step.step_id,
+                "step_no": 1,
+                "events": [],
+                "identity_provider_revision": "shenko.identity/default@1",
+                "identity": {
+                    "revision": 2,
+                    "source": { "subject": { "step_no": 1 } }
+                },
+                "payload": {
+                    "system_prompt": "Core frame + 主体自修改认知单元",
+                    "messages": [{ "role": "user", "parts": [{ "text": "没有新的外部输入，继续观察" }] }]
+                },
+                "contributions": [{
+                    "producer": "pma.memory-intervention",
+                    "author": "subject",
+                    "reason": "在 S0 前注入高相关历史记忆提醒",
+                    "text": "请留意先前的偏好约定"
+                }]
+            });
+            let plan_ref = store
+                .cas
+                .seal_object(
+                    &serde_json::to_vec(&frozen_s0)?,
+                    "application/json",
+                    "input_plans",
+                    "subject_step_input",
+                    15,
+                )?
+                .object;
+            step.input_plan_ref = Some(plan_ref);
+            {
+                let conn = rusqlite::Connection::open(dir.join("shenko.db"))?;
+                conn.execute(
+                    "UPDATE subject_steps SET data = ?1 WHERE step_id = ?2",
+                    rusqlite::params![serde_json::to_string(&step)?, step.step_id.to_string()],
+                )?;
+            }
+
+            let state = ApiState::new().with_store(Arc::clone(&store));
+            let Json(steps) = steps_handler(State(state), Query(StepsQuery::default())).await;
+            ensure!(steps["available"] == true);
+            let prompts = steps["items"][0]["system_prompts"]
+                .as_array()
+                .context("system_prompts array")?;
+            let sys = prompts
+                .iter()
+                .find(|p| p["kind"] == "system_prompt")
+                .context("system_prompt entry")?;
+            ensure!(
+                sys["inserted_by"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("shenko.identity/default@1"))
+            );
+            ensure!(sys["reason"].as_str().is_some_and(|s| !s.is_empty()));
+            ensure!(sys["self_modified"] == true);
+            ensure!(
+                sys["kv_cache_note"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("KV Cache"))
+            );
+
+            let ctx = prompts
+                .iter()
+                .find(|p| p["kind"] == "step_context")
+                .context("step_context entry")?;
+            ensure!(
+                ctx["inserted_by"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("idle-perception"))
+            );
+
+            let contrib = prompts
+                .iter()
+                .find(|p| p["kind"] == "contribution")
+                .context("contribution entry")?;
+            ensure!(
+                contrib["inserted_by"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("pma.memory-intervention"))
+            );
+            ensure!(contrib["reason"] == "在 S0 前注入高相关历史记忆提醒");
+            ensure!(contrib["self_modified"] == true);
 
             drop(store);
             std::fs::remove_dir_all(dir)?;

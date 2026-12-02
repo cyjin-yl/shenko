@@ -334,6 +334,570 @@ async fn operator_reconciliation_unblocks_dispatch_lost_and_keeps_original_unkno
 }
 
 #[tokio::test]
+async fn operator_reconciled_retry_rebinds_s0_across_local_timeout_and_max_tokens_upgrade() {
+    let (dir, store, agent) = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (wires_tx, mut wires_rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(serve(listener, vec![("200 OK", observing_body())], wires_tx));
+
+    // Pre-upgrade Local binding (request_timeout_ms: None, serializer_revision: 3)
+    // with bounded max_tokens = Some(8192) and live-probed capabilities (as on doesagent).
+    let old_provider = LocalModelProvider::new(endpoint.clone(), "reconcile-upgrade".into());
+    let old_binding = old_provider.binding();
+    let (_old_broker, old_handle) = Broker::with_local_provider(old_provider, 1).unwrap();
+    let mut subject = state(store.clone(), agent).unwrap().with_broker(old_handle);
+    subject.max_tokens = Some(8192);
+    subject.model_capabilities = Some(Arc::new(ProviderCapabilities {
+        binding: old_binding.clone(),
+        max_context_tokens: Some(409_600),
+        vision: None,
+    }));
+    let attempt = arm(&mut subject).await;
+    let old_plan_ref = attempt.input_plan_ref.clone();
+    let old_plan_bytes = store.cas.read_object(&old_plan_ref.digest).unwrap();
+    let old_context_revision = subject.step.context_revision;
+    let old_input = super::super::frozen_input(&store, &subject.step).unwrap();
+    assert_eq!(old_input.payload.max_tokens, Some(8192));
+    assert_eq!(
+        old_input.context.capabilities.as_ref().map(|c| &c.binding),
+        Some(&old_binding)
+    );
+    store.mark_subject_request_dispatched(attempt.request_id).unwrap();
+    receipt(&subject, &attempt, InferenceStatus::Failed, TerminationKind::Unknown);
+    drop(subject);
+    drop(store);
+
+    // Reopen transitions AwaitingModel -> RetryPending(DispatchLost) and halts.
+    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
+    let (_b1, h1) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint.clone(), "reconcile-upgrade".into()),
+        1,
+    )
+    .unwrap();
+    let subject = state(store.clone(), agent).unwrap().with_broker(h1);
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        super::super::run_subject_loop(subject, CancellationToken::new()),
+    )
+    .await
+    .expect("reopen halts on dispatch_lost")
+    .expect_err("unreconciled dispatch_lost must halt");
+    assert!(err.to_string().contains("unreconciled dispatch debt"), "err={err}");
+
+    // Operator explicitly reconciles the DispatchLost step.
+    let reconciled = store
+        .reconcile_subject_dispatch_debt(agent, "upgraded timeout to 600000ms and unbounded max_tokens")
+        .unwrap();
+    assert_eq!(reconciled.state, SubjectStepState::RetryPending);
+    assert_eq!(reconciled.input_plan_ref.as_ref(), Some(&old_plan_ref));
+
+    // Upgraded Local binding (request_timeout_ms: Some(600000), serializer_revision: 4)
+    // and unbounded subject max_tokens = None.
+    let upgraded_provider = LocalModelProvider::new(endpoint, "reconcile-upgrade".into())
+        .with_request_timeout_ms(600_000)
+        .unwrap();
+    let upgraded_binding = upgraded_provider.binding();
+    assert_ne!(Some(&upgraded_binding), old_input.provider_binding.as_ref());
+    let (broker, handle) = Broker::with_local_provider(upgraded_provider, 2).unwrap();
+    let broker_task = tokio::spawn(broker.run());
+    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle);
+    subject.max_tokens = None;
+    let cancel = CancellationToken::new();
+    let loop_task = tokio::spawn(super::super::run_subject_loop(subject, cancel.clone()));
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let (head, _) = store.load_subject(agent).unwrap();
+            if head.committed_step_no >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("operator-reconciled step must re-bind S0 and commit");
+    cancel.cancel();
+    let stopped = tokio::time::timeout(Duration::from_secs(10), loop_task)
+        .await
+        .expect("loop settles cleanly after cancel");
+    assert!(matches!(&stopped, Ok(Ok(()))), "unexpected stop: {stopped:?}");
+    server.abort();
+    broker_task.abort();
+
+    let wire = wires_rx.try_recv().expect("rebound retry must reach upgraded provider");
+    assert!(
+        wire.get("max_tokens").is_none(),
+        "upgraded unbounded max_tokens must take effect on wire: {wire}"
+    );
+    let attempts = store.subject_request_attempts_for_step(agent, attempt.step_id).unwrap();
+    assert_eq!(attempts.len(), 2, "must preserve original attempt and arm rebound attempt");
+    assert_eq!(attempts[0].request_id, attempt.request_id);
+    assert_eq!(attempts[0].input_plan_ref, old_plan_ref, "original attempt input_plan_ref stays immutable");
+    assert_eq!(store.cas.read_object(&old_plan_ref.digest).unwrap(), old_plan_bytes);
+
+    let rebound_attempt = &attempts[1];
+    assert_ne!(rebound_attempt.request_id, attempt.request_id);
+    assert_ne!(rebound_attempt.input_plan_ref, old_plan_ref);
+    let (head, _) = store.load_subject(agent).unwrap();
+    let committed = store.get_step(&head.branch_id, attempt.step_id).unwrap().unwrap();
+    assert_eq!(committed.state, SubjectStepState::Committed);
+    assert_eq!(committed.input_plan_ref.as_ref(), Some(&rebound_attempt.input_plan_ref));
+    assert_eq!(committed.context_revision, old_context_revision);
+    let rebound_input = super::super::frozen_input(&store, &committed).unwrap();
+    assert_eq!(rebound_input.provider_binding.as_ref(), Some(&upgraded_binding));
+    assert_eq!(rebound_input.provider_selection.binding.as_ref(), Some(&upgraded_binding));
+    assert_eq!(
+        rebound_input
+            .context
+            .capabilities
+            .as_ref()
+            .map(|c| (&c.binding, c.max_context_tokens)),
+        Some((&upgraded_binding, Some(409_600))),
+        "same physical endpoint+model upgrade must refresh capabilities.binding so frozen_input succeeds on reopen"
+    );
+    assert_eq!(rebound_input.payload.max_tokens, None);
+
+    // Rebinding onto a different model must drop stale capabilities rather than misattributing them.
+    let mut diff_model_input = rebound_input;
+    let other_binding =
+        LocalModelProvider::new("http://127.0.0.1:1".into(), "other-model".into()).binding();
+    super::super::rebind_operator_reconciled_input(&mut diff_model_input, &other_binding, None);
+    assert_eq!(diff_model_input.provider_binding.as_ref(), Some(&other_binding));
+    assert_eq!(diff_model_input.provider_selection.binding.as_ref(), Some(&other_binding));
+    assert!(diff_model_input.context.capabilities.is_none());
+}
+
+#[tokio::test]
+async fn non_reconciled_binding_mismatch_fails_closed_and_store_refuses_mutated_input_plan() {
+    use shenko_types::error::ShenkoError;
+
+    // Part A: Preparing step with mismatched upgraded binding fails closed.
+    let (_dir_a, store_a, agent_a) = fixture();
+    let (_old_b_a, old_h_a) = Broker::with_local_provider(
+        LocalModelProvider::new("http://127.0.0.1:1".into(), "mismatch-prep".into()),
+        1,
+    )
+    .unwrap();
+    let mut subject_a = state(store_a.clone(), agent_a).unwrap().with_broker(old_h_a);
+    let cancel_a = CancellationToken::new();
+    cancel_a.cancel();
+    execute_step(1, &[], &mut subject_a, &cancel_a).await.unwrap();
+    assert_eq!(subject_a.step.state, SubjectStepState::Preparing);
+    let prep_plan_ref = subject_a.step.input_plan_ref.clone().unwrap();
+
+    let upgraded_a = LocalModelProvider::new("http://127.0.0.1:1".into(), "mismatch-prep".into())
+        .with_request_timeout_ms(600_000)
+        .unwrap();
+    let (_upg_b_a, upg_h_a) = Broker::with_local_provider(upgraded_a, 1).unwrap();
+    let mut subject_a = state(store_a.clone(), agent_a).unwrap().with_broker(upg_h_a);
+    let err_a = execute_step(1, &[], &mut subject_a, &CancellationToken::new())
+        .await
+        .unwrap_err();
+    match err_a {
+        ShenkoError::Protocol(p) => assert_eq!(p.code, "MODEL_PROVIDER_BINDING_MISMATCH"),
+        other => panic!("expected MODEL_PROVIDER_BINDING_MISMATCH for Preparing, got {other:?}"),
+    }
+    assert_eq!(subject_a.step.state, SubjectStepState::Preparing);
+    assert_eq!(subject_a.step.input_plan_ref.as_ref(), Some(&prep_plan_ref));
+    assert!(store_a.subject_request_attempts_for_step(agent_a, subject_a.step.step_id).unwrap().is_empty());
+
+    // Part B: RetryPending(NeverDispatched) fails closed on mismatch AND store
+    // refuses mutated input_plan_ref without OperatorReconciled evidence.
+    let (dir_b, store_b, agent_b) = fixture();
+    let (_old_b_b, old_h_b) = Broker::with_local_provider(
+        LocalModelProvider::new("http://127.0.0.1:1".into(), "mismatch-retry".into()),
+        1,
+    )
+    .unwrap();
+    let mut subject_b = state(store_b.clone(), agent_b).unwrap().with_broker(old_h_b);
+    let attempt_b = arm(&mut subject_b).await;
+    let orig_plan_ref = attempt_b.input_plan_ref.clone();
+    drop(subject_b);
+    drop(store_b);
+
+    let store_b = Arc::new(Store::open(dir_b.join("store.db"), dir_b.join("cas")).unwrap());
+    let (_reopen_b, reopen_h) = Broker::with_local_provider(
+        LocalModelProvider::new("http://127.0.0.1:1".into(), "mismatch-retry".into()),
+        1,
+    )
+    .unwrap();
+    let mut subject_b = state(store_b.clone(), agent_b).unwrap().with_broker(reopen_h);
+    execute_step(1, &[], &mut subject_b, &CancellationToken::new()).await.unwrap();
+    assert_eq!(subject_b.step.state, SubjectStepState::RetryPending);
+    assert_eq!(subject_b.step.input_plan_ref.as_ref(), Some(&orig_plan_ref));
+
+    let upgraded_b = LocalModelProvider::new("http://127.0.0.1:1".into(), "mismatch-retry".into())
+        .with_request_timeout_ms(600_000)
+        .unwrap();
+    let upgraded_binding_b = upgraded_b.binding();
+    let (_upg_b_b, upg_h_b) = Broker::with_local_provider(upgraded_b, 1).unwrap();
+    let mut subject_b = state(store_b.clone(), agent_b).unwrap().with_broker(upg_h_b);
+    let err_b = execute_step(1, &[], &mut subject_b, &CancellationToken::new())
+        .await
+        .unwrap_err();
+    match err_b {
+        ShenkoError::Protocol(p) => assert_eq!(p.code, "MODEL_PROVIDER_BINDING_MISMATCH"),
+        other => panic!("expected MODEL_PROVIDER_BINDING_MISMATCH for NeverDispatched, got {other:?}"),
+    }
+    assert_eq!(subject_b.step.input_plan_ref.as_ref(), Some(&orig_plan_ref));
+    assert_eq!(store_b.subject_request_attempts_for_step(agent_b, attempt_b.step_id).unwrap().len(), 1);
+
+    // Store layer must also refuse direct input_plan_ref mutation on RetryPending(NeverDispatched).
+    let (head_b, mut mutated_step) = store_b.load_subject(agent_b).unwrap();
+    let mut mutated_input = super::super::frozen_input(&store_b, &mutated_step).unwrap();
+    mutated_input.provider_binding = Some(upgraded_binding_b);
+    let mutated_ref = store_b
+        .cas
+        .seal_object(
+            &serde_json::to_vec(&mutated_input).unwrap(),
+            "application/json",
+            "input_plans",
+            "subject_step_input",
+            mutated_input.schema_version,
+        )
+        .unwrap()
+        .object;
+    assert_ne!(mutated_ref, orig_plan_ref);
+    let expected_rev = mutated_step.record_revision;
+    let new_req_id = EntityId::new();
+    mutated_step.state = SubjectStepState::AwaitingModel;
+    mutated_step.active_request_id = Some(new_req_id);
+    mutated_step.input_plan_ref = Some(mutated_ref.clone());
+    mutated_step.record_revision = RecordRevision(expected_rev.0 + 1);
+    let mutated_attempt = SubjectRequestAttempt {
+        schema_version: 1,
+        request_id: new_req_id,
+        attempt_id: EntityId::new(),
+        agent_id: agent_b,
+        step_id: mutated_step.step_id,
+        send_id: None,
+        state: SubjectRequestState::Armed,
+        input_plan_ref: mutated_ref,
+        payload_digest: Digest::blake3(&serde_json::to_vec(&mutated_input.payload).unwrap()),
+        provider_binding_digest: Digest::blake3(&serde_json::to_vec(&mutated_input.provider_binding).unwrap()),
+        terminal: None,
+        created_commit: CommitRef::new(EntityId::nil(), LedgerSeq::ZERO),
+    };
+    let store_err = store_b
+        .upsert_step_arming_request(&mutated_step, &head_b, expected_rev, None, &mutated_attempt)
+        .unwrap_err();
+    assert!(
+        matches!(store_err, ShenkoError::Conflict(_)),
+        "store must refuse mutated input_plan_ref without OperatorReconciled, got {store_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn s1_commit_skips_already_terminally_disposed_lineage_events_in_frozen_s0() {
+    use shenko_types::{
+        error::ShenkoError,
+        inbox::{InboxEvent, InboxEventKind},
+    };
+
+    let (_dir, store, agent) = fixture();
+    let ev_terminal = InboxEvent {
+        event_id: EntityId::new(),
+        kind: InboxEventKind::Message,
+        payload: serde_json::json!({"v": 1, "text": "ancestor terminal event"}),
+        source: "web_ui".into(),
+        created_at: chrono::Utc::now(),
+    };
+    let ev_deferred = InboxEvent {
+        event_id: EntityId::new(),
+        kind: InboxEventKind::Message,
+        payload: serde_json::json!({"v": 1, "text": "ancestor deferred event"}),
+        source: "web_ui".into(),
+        created_at: chrono::Utc::now(),
+    };
+    let ev_fresh = InboxEvent {
+        event_id: EntityId::new(),
+        kind: InboxEventKind::Message,
+        payload: serde_json::json!({"v": 1, "text": "fresh child branch event"}),
+        source: "web_ui".into(),
+        created_at: chrono::Utc::now(),
+    };
+    store.retain_inbox_event(agent, &ev_terminal).unwrap();
+    store.retain_inbox_event(agent, &ev_deferred).unwrap();
+    store.retain_inbox_event(agent, &ev_fresh).unwrap();
+
+    // Parent branch step 1: terminally dispose ev_terminal and defer ev_deferred.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let parent_text = format!(
+        "[dispose] {{\"event_id\":\"{}\",\"disposition\":\"acknowledged\",\"reason\":\"handled on ancestor\"}}\n\
+         [dispose] {{\"event_id\":\"{}\",\"disposition\":\"deferred\",\"reason\":\"revisit later\"}}\n\
+         Ancestor step done.",
+        ev_terminal.event_id, ev_deferred.event_id
+    );
+    let parent_body = serde_json::json!({
+        "id": "ancestor-step",
+        "choices": [{
+            "message": {"role": "assistant", "content": parent_text},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 12, "completion_tokens": 16}
+    })
+    .to_string();
+    let (wires_tx, _wires_rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(serve(listener, vec![("200 OK", parent_body)], wires_tx));
+    let (broker_runner, handle) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint, "s1-skip-disposed".into()),
+        1,
+    )
+    .unwrap();
+    let broker_task = tokio::spawn(broker_runner.run());
+    let mut parent_subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
+    execute_step(
+        1,
+        &[ev_terminal.clone(), ev_deferred.clone()],
+        &mut parent_subject,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    server.abort();
+    broker_task.abort();
+
+    let ancestor_commit = store
+        .event_disposition_commit(agent, ev_terminal.event_id)
+        .unwrap()
+        .expect("ev_terminal must be terminally disposed on ancestor branch");
+    assert!(
+        store
+            .event_disposition_commit(agent, ev_deferred.event_id)
+            .unwrap()
+            .is_none(),
+        "deferred event must remain undisposed for lineage terminal lookup"
+    );
+
+    // Fork a child branch, simulating a pre-PR-#449 frozen S0 that carried
+    // ev_terminal + ev_deferred + ev_fresh and already reached ResultRecorded.
+    let (parent_head, _) = store.load_subject(agent).unwrap();
+    store
+        .fork_subject_branch(&parent_head, BranchId(EntityId::new().0), "pre-449 lineage")
+        .unwrap();
+    let mut child_subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
+    let child_step_no = child_subject.step.step_no;
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    execute_step(
+        child_step_no,
+        &[ev_terminal.clone(), ev_deferred.clone(), ev_fresh.clone()],
+        &mut child_subject,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert_eq!(child_subject.step.state, SubjectStepState::Preparing);
+
+    let child_input = super::super::frozen_input(&store, &child_subject.step).unwrap();
+    let req_id = child_input.request_id;
+    let mut step = child_subject.step.clone();
+    let prev_rev = step.record_revision;
+    step.state = SubjectStepState::AwaitingModel;
+    step.active_request_id = Some(req_id);
+    step.record_revision = RecordRevision(prev_rev.0 + 1);
+    store.upsert_step(&step, &child_subject.head, prev_rev).unwrap();
+
+    let child_raw = format!(
+        "[dispose] {{\"event_id\":\"{}\",\"disposition\":\"acknowledged\",\"reason\":\"stale duplicate\"}}\n\
+         [dispose] {{\"event_id\":\"{}\",\"disposition\":\"acknowledged\",\"reason\":\"now resolved\"}}\n\
+         [dispose] {{\"event_id\":\"{}\",\"disposition\":\"acknowledged\",\"reason\":\"fresh handled\"}}\n\
+         Child branch reply.",
+        ev_terminal.event_id, ev_deferred.event_id, ev_fresh.event_id
+    );
+    let raw_ref = store
+        .cas
+        .seal_object(child_raw.as_bytes(), "text/plain", "model_results", "text", 1)
+        .unwrap()
+        .object;
+    let outcome_ref = store
+        .cas
+        .seal_object(
+            &serde_json::to_vec(&SubjectModelOutcome {
+                schema_version: 2,
+                request_id: req_id,
+                result_ref: raw_ref.clone(),
+                stop_reason: "stop".into(),
+                raw_response: r#"{"stop_reason":"stop"}"#.into(),
+                usage: None,
+            })
+            .unwrap(),
+            "application/json",
+            "model_outcomes",
+            "SubjectModelOutcome",
+            2,
+        )
+        .unwrap()
+        .object;
+    let awaiting_rev = step.record_revision;
+    step.state = SubjectStepState::ResultRecorded;
+    step.model_result_ref = Some(raw_ref);
+    step.model_outcome_ref = Some(outcome_ref);
+    step.record_revision = RecordRevision(awaiting_rev.0 + 1);
+    store.upsert_step(&step, &child_subject.head, awaiting_rev).unwrap();
+
+    // Resuming from ResultRecorded must commit S1 cleanly without re-running inference,
+    // skipping ev_terminal while disposing ev_deferred and ev_fresh.
+    let mut resumed_child = state(store.clone(), agent).unwrap().with_broker(handle.clone());
+    assert_eq!(resumed_child.step.state, SubjectStepState::ResultRecorded);
+    let committed_step_id = resumed_child.step.step_id;
+    let result = execute_step(
+        child_step_no,
+        &[],
+        &mut resumed_child,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(result.is_some(), "ResultRecorded step must commit S1 cleanly");
+
+    let (head_after, next_step) = store.load_subject(agent).unwrap();
+    let committed = store
+        .get_step(&head_after.branch_id, committed_step_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(committed.state, SubjectStepState::Committed);
+    let decision: StepDecision = serde_json::from_slice(
+        &store
+            .cas
+            .read_object(&committed.decision_ref.as_ref().unwrap().digest)
+            .unwrap(),
+    )
+    .unwrap();
+    let disposed_ids: Vec<EntityId> = decision
+        .event_dispositions
+        .iter()
+        .map(|d| d.event_id)
+        .collect();
+    assert_eq!(disposed_ids, vec![ev_deferred.event_id, ev_fresh.event_id]);
+    assert_eq!(
+        store.event_disposition_commit(agent, ev_deferred.event_id).unwrap(),
+        committed.commit_ref
+    );
+    assert_eq!(
+        store.event_disposition_commit(agent, ev_fresh.event_id).unwrap(),
+        committed.commit_ref
+    );
+    assert_eq!(
+        store.event_disposition_commit(agent, ev_terminal.event_id).unwrap(),
+        Some(ancestor_commit),
+        "ancestor terminal disposition must remain immutable"
+    );
+
+    // Direct store commit with a duplicate ancestor-disposed event must remain strictly rejected.
+    let mut strict_subject = state(store.clone(), agent).unwrap().with_broker(handle);
+    let strict_cancel = CancellationToken::new();
+    strict_cancel.cancel();
+    execute_step(
+        next_step.step_no,
+        std::slice::from_ref(&ev_terminal),
+        &mut strict_subject,
+        &strict_cancel,
+    )
+    .await
+    .unwrap();
+    let strict_input = super::super::frozen_input(&store, &strict_subject.step).unwrap();
+    let mut strict_step = strict_subject.step.clone();
+    let r0 = strict_step.record_revision;
+    strict_step.state = SubjectStepState::AwaitingModel;
+    strict_step.active_request_id = Some(strict_input.request_id);
+    strict_step.record_revision = RecordRevision(r0.0 + 1);
+    store.upsert_step(&strict_step, &strict_subject.head, r0).unwrap();
+
+    let strict_raw_ref = store
+        .cas
+        .seal_object(b"dup", "text/plain", "model_results", "text", 1)
+        .unwrap()
+        .object;
+    let strict_outcome_ref = store
+        .cas
+        .seal_object(
+            &serde_json::to_vec(&SubjectModelOutcome {
+                schema_version: 2,
+                request_id: strict_input.request_id,
+                result_ref: strict_raw_ref.clone(),
+                stop_reason: "stop".into(),
+                raw_response: r#"{"stop_reason":"stop"}"#.into(),
+                usage: None,
+            })
+            .unwrap(),
+            "application/json",
+            "model_outcomes",
+            "SubjectModelOutcome",
+            2,
+        )
+        .unwrap()
+        .object;
+    let r1 = strict_step.record_revision;
+    strict_step.state = SubjectStepState::ResultRecorded;
+    strict_step.model_result_ref = Some(strict_raw_ref.clone());
+    strict_step.model_outcome_ref = Some(strict_outcome_ref);
+    strict_step.record_revision = RecordRevision(r1.0 + 1);
+    store.upsert_step(&strict_step, &strict_subject.head, r1).unwrap();
+
+    let strict_output = crate::output::parse_output(
+        strict_step.step_id,
+        strict_raw_ref,
+        "dup",
+        &strict_subject.identity_service,
+        &strict_subject.channels,
+        None,
+    )
+    .unwrap();
+    let successor = EntityId::new();
+    let dup_decision = StepDecision {
+        schema_version: 8,
+        step_id: strict_step.step_id,
+        output: strict_output,
+        identity_intent: None,
+        input_plan_ref: strict_step.input_plan_ref.clone().unwrap(),
+        model_result_ref: strict_step.model_result_ref.clone(),
+        applied_steering_refs: vec![],
+        event_dispositions: vec![EventDisposition {
+            event_id: ev_terminal.event_id,
+            disposition: Disposition::Acknowledged,
+            reason: Some("duplicate".into()),
+            priority: None,
+            review_after: None,
+        }],
+        delegated_task_intents: vec![],
+        child_dialogue_intents: vec![],
+        memory_intents: vec![],
+        publication_intents: vec![],
+        pending_obligations: vec![],
+        attention_policy: None,
+        policy_intents: vec![],
+        evidence_refs: vec![],
+        unknown_acknowledgements: vec![],
+        successor_step_id: successor,
+    };
+    strict_step.state = SubjectStepState::Committed;
+    strict_step.record_revision = RecordRevision(strict_step.record_revision.0 + 1);
+    strict_step.decision_ref = Some(
+        store
+            .cas
+            .seal_object(
+                &serde_json::to_vec(&dup_decision).unwrap(),
+                "application/json",
+                "decisions",
+                "StepDecision",
+                8,
+            )
+            .unwrap()
+            .object,
+    );
+    let dup_err = store
+        .commit_step_and_advance_head(&strict_step, &strict_subject.head, successor)
+        .unwrap_err();
+    assert!(
+        matches!(&dup_err, ShenkoError::Conflict(msg) if msg.contains("event already disposed by a committed step")),
+        "store.commit_step_and_advance_head must stay strict on duplicate ancestor disposition, got {dup_err:?}"
+    );
+}
+
+#[tokio::test]
 async fn broker_admission_rejection_stops_with_durable_primary_cause() {
     use shenko_types::error::{ErrorScope, RetryStrategy, ShenkoError};
 

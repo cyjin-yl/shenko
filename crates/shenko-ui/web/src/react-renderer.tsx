@@ -32,6 +32,7 @@ import { Composer } from './composer';
 import { SubmissionHistory } from './submission-history';
 import { InspectorLayout } from './inspector-layout';
 import { useConversations } from './conversation-data';
+import { classifyStepRuntimeEvents, formatRuntimeErrorRow } from './inspect-facets';
 
 export interface ProjectionRenderer {
   render(projection: UiProjection, dispatch: Dispatch): void;
@@ -173,12 +174,21 @@ function ProjectionView({ projection, dispatch, demoData }: { projection: UiProj
   );
   const selfInfo = projection.self;
   const recentSelfErrors = Array.isArray(selfInfo?.recent_runtime_errors) ? selfInfo.recent_runtime_errors : [];
-  const latestSelfError = recentSelfErrors.length > 0 ? recentSelfErrors[recentSelfErrors.length - 1] : undefined;
-  const latestSelfErrorText = typeof latestSelfError === 'string'
-    ? latestSelfError
-    : latestSelfError && typeof latestSelfError === 'object' && typeof (latestSelfError as Record<string, unknown>).message === 'string'
-      ? String((latestSelfError as Record<string, unknown>).message)
-      : undefined;
+  const { errors: actualSelfErrors } = classifyStepRuntimeEvents(
+    recentSelfErrors as Array<Record<string, unknown> | string>,
+  );
+  const latestSelfError = actualSelfErrors.length > 0
+    ? actualSelfErrors[actualSelfErrors.length - 1]
+    : (recentSelfErrors.length > 0 ? recentSelfErrors[recentSelfErrors.length - 1] : undefined);
+  const latestSelfErrorText = latestSelfError !== undefined
+    ? formatRuntimeErrorRow(latestSelfError as Record<string, unknown> | string)
+    : undefined;
+  const blockedSummary = selfInfo?.blocked_reason || latestSelfErrorText || t('inspect.blockedDefault');
+  const blockedLatestErrorDetail = (
+    latestSelfErrorText
+    && latestSelfErrorText.trim() !== ''
+    && latestSelfErrorText.trim() !== blockedSummary.trim()
+  ) ? latestSelfErrorText : undefined;
   const isBlocked = !demo && (
     selfInfo?.status === 'blocked'
     || Boolean(selfInfo?.blocked_reason)
@@ -406,8 +416,14 @@ function ProjectionView({ projection, dispatch, demoData }: { projection: UiProj
                 )}
               </div>
               <p className="blocked-banner-body">
-                {selfInfo?.blocked_reason || latestSelfErrorText || t('inspect.blockedDefault')}
+                {blockedSummary}
               </p>
+              {blockedLatestErrorDetail && (
+                <p className="blocked-banner-detail">
+                  <span className="blocked-banner-detail-label">{t('inspect.latestError')}</span>
+                  <span className="is-mono">{blockedLatestErrorDetail}</span>
+                </p>
+              )}
             </div>
           )}
           {tab === 'files'
