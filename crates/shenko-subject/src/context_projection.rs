@@ -34,6 +34,7 @@ pub fn input_model_caps(
         vision: capabilities.vision.map(|vision| VisionCaps {
             max_image_context: vision.max_image_context.saturating_sub(reserved_output_tokens),
             patch_px: vision.patch_px,
+            max_images_per_request: vision.max_images_per_request,
         }),
     })
 }
@@ -959,6 +960,7 @@ fn project_payload(
     let mut attachments = subject_attachment::AttachmentProjection::new(store, scope, caps);
     let mut attachment_tokens = 0_u32;
     let mut frame_tokens = 0_u32;
+    let mut emitted_images: Vec<(usize, usize, bool, u32)> = Vec::new();
     // Policy derivatives may summarize old experience, but never constitute
     // first presentation of a pending input. Keep the derivative's provenance
     // and follow it with the pending raw bodies in their original order.
@@ -991,9 +993,13 @@ fn project_payload(
     for projected in projection {
         match projected {
             Projected::Event(item) => {
-                let (attachment_parts, image_tokens) = if matches!(&item.kind, ItemKind::User) {
+                let (attachment_parts, image_charges) = if matches!(&item.kind, ItemKind::User) {
                     attachments.project(item.at)?
-                } else { (Vec::new(), 0) };
+                } else { (Vec::new(), Vec::new()) };
+                let image_tokens = image_charges
+                    .iter()
+                    .try_fold(0_u32, |acc, &c| acc.checked_add(c))
+                    .ok_or_else(|| ShenkoError::conflict("projected attachment charge overflow"))?;
                 attachment_tokens = attachment_tokens.checked_add(image_tokens)
                     .ok_or_else(|| ShenkoError::conflict("projected attachment charge overflow"))?;
                 match &item.kind {
@@ -1020,8 +1026,17 @@ fn project_payload(
                         (native_role, format!("[raw event {} kind={event_type} original_role={role}]\n{}", item.at.event_id, item.text))
                     }
                 };
+                let msg_idx = messages.len();
                 let mut message = InferenceMessage::text(role, text);
-                message.parts.extend(attachment_parts);
+                let mut charge_iter = image_charges.into_iter();
+                for part in attachment_parts {
+                    let part_idx = message.parts.len();
+                    if part.is_image() {
+                        let charge = charge_iter.next().unwrap_or(0);
+                        emitted_images.push((msg_idx, part_idx, false, charge));
+                    }
+                    message.parts.push(part);
+                }
                 messages.push(message);
             }
             Projected::Note { from, to, text } => {
@@ -1045,13 +1060,31 @@ fn project_payload(
                 if window.cost.vision_tokens_estimate == 0 {
                     return Err(ShenkoError::conflict("image window has no trustworthy frozen image charge"));
                 }
-                frame_tokens = window.cost.vision_tokens_estimate;
+                frame_tokens = frame_tokens
+                    .checked_add(window.cost.vision_tokens_estimate)
+                    .ok_or_else(|| ShenkoError::conflict("frame image charge overflow"))?;
+                let msg_idx = messages.len();
                 messages.push(InferenceMessage { role: "user".into(), parts: vec![
                     InferencePart::Text { text: format!("[lossy context frame of raw seq {from}..{to}; retain its raw pointer]") },
                     InferencePart::Image { media_type, bytes },
                 ] });
+                emitted_images.push((msg_idx, 1, true, window.cost.vision_tokens_estimate));
             }
         }
+    }
+    if let Some(max_images) = caps
+        .as_ref()
+        .and_then(|caps| caps.vision)
+        .and_then(|vision| vision.max_images_per_request)
+        .filter(|limit| *limit > 0)
+    {
+        enforce_max_images_per_request(
+            &mut messages,
+            max_images,
+            &emitted_images,
+            &mut frame_tokens,
+            &mut attachment_tokens,
+        );
     }
     // A completed assistant turn is history, not an assistant prefill. Fresh
     // user inputs and tool results already end in a user-role turn; historical
@@ -1074,6 +1107,85 @@ fn project_payload(
         system_prefix_bytes, history_message_count, idle_message_count,
         contribution_message_count: 0, vision_tokens,
     } })
+}
+
+fn omitted_image_notice(max_images: u32, omitted: usize) -> String {
+    format!(
+        "[历史图片未内联] 目标推理引擎单次请求最多允许 {max_images} 张图片，本轮已保留最新 {max_images} 张，共省略较早的 {omitted} 张图片以防超限报错；原始附件摘要见相邻文字标注，如需查看旧图请带具体问题调用视觉工具/子代理读图。"
+    )
+}
+
+/// Enforce `max_images_per_request` across all projected messages, keeping the
+/// newest `max_images` `InferencePart::Image` parts and replacing older image
+/// parts in-place with an explicit omission notice while subtracting their
+/// exact frozen vision token charges.
+fn enforce_max_images_per_request(
+    messages: &mut [InferenceMessage],
+    max_images: u32,
+    emitted_images: &[(usize, usize, bool, u32)],
+    frame_tokens: &mut u32,
+    attachment_tokens: &mut u32,
+) {
+    let cap = max_images as usize;
+    if cap == 0 || emitted_images.len() <= cap {
+        return;
+    }
+    let omitted = emitted_images.len() - cap;
+    let notice = omitted_image_notice(max_images, omitted);
+    for &(msg_idx, part_idx, is_frame, charge) in &emitted_images[..omitted] {
+        if let Some(part) = messages
+            .get_mut(msg_idx)
+            .and_then(|message| message.parts.get_mut(part_idx))
+            && part.is_image()
+        {
+            *part = InferencePart::Text { text: notice.clone() };
+            if is_frame {
+                *frame_tokens = frame_tokens.saturating_sub(charge);
+            } else {
+                *attachment_tokens = attachment_tokens.saturating_sub(charge);
+            }
+        }
+    }
+}
+
+/// Enforce `max_images_per_request` directly on an existing sealed payload's
+/// messages (used when an operator-reconciled step re-seals S0 under updated
+/// image limits). Keeps the newest `max_images` images, replaces older images
+/// in-place with the omission notice, and returns how many images were omitted.
+pub(super) fn enforce_max_images_on_messages(
+    messages: &mut [InferenceMessage],
+    max_images: u32,
+) -> usize {
+    let cap = max_images as usize;
+    if cap == 0 {
+        return 0;
+    }
+    let positions: Vec<(usize, usize)> = messages
+        .iter()
+        .enumerate()
+        .flat_map(|(msg_idx, message)| {
+            message
+                .parts
+                .iter()
+                .enumerate()
+                .filter(|(_, part)| part.is_image())
+                .map(move |(part_idx, _)| (msg_idx, part_idx))
+        })
+        .collect();
+    if positions.len() <= cap {
+        return 0;
+    }
+    let omitted = positions.len() - cap;
+    let notice = omitted_image_notice(max_images, omitted);
+    for &(msg_idx, part_idx) in &positions[..omitted] {
+        if let Some(part) = messages
+            .get_mut(msg_idx)
+            .and_then(|message| message.parts.get_mut(part_idx))
+        {
+            *part = InferencePart::Text { text: notice.clone() };
+        }
+    }
+    omitted
 }
 
 fn budget_tokens(current: u32, previous: Option<(u32, u32)>) -> u32 {

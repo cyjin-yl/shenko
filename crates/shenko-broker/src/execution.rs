@@ -363,7 +363,30 @@ fn journal_provider_error(
             "provider HTTP request timed out{limit}; remote termination is unconfirmed and the original request must be reconciled"
         ))
     } else if let Some(rejection) = error.downcast_ref::<ProviderRejection>() {
-        ("INFERENCE_PROVIDER_REJECTED", format!("provider rejected the request with HTTP {}", rejection.http_status))
+        let excerpt = rejection
+            .raw_body
+            .as_deref()
+            .map(|body| sanitize_error_excerpt(body, 400))
+            .filter(|text| !text.is_empty());
+        let detail = match excerpt {
+            Some(excerpt) => format!(
+                "provider rejected the request with HTTP {}: {excerpt}",
+                rejection.http_status
+            ),
+            None => format!("provider rejected the request with HTTP {}", rejection.http_status),
+        };
+        ("INFERENCE_PROVIDER_REJECTED", detail)
+    } else if let Some(http_err) = error.downcast_ref::<crate::compat::ProviderHttpError>() {
+        // Keep status/provider visible without copying raw_body into RuntimeErrorSink.
+        ("INFERENCE_PROVIDER_FAILED", http_err.to_string())
+    } else if let Some(req_err) = error.downcast_ref::<reqwest::Error>() {
+        let summary = sanitize_error_excerpt(&req_err.to_string(), 400);
+        (
+            "INFERENCE_PROVIDER_FAILED",
+            format!(
+                "provider transport error ({summary}); remote outcome unknown, reconcile the original request"
+            ),
+        )
     } else if let Some(wire) = error.downcast_ref::<ProviderWireError>() {
         (wire.code().as_str(), "sealed provider request failed local wire validation".to_string())
     } else {
@@ -375,6 +398,94 @@ fn journal_provider_error(
         &crate::error_sink::report_for(request, purpose, code, &message),
     );
     true
+}
+
+/// Produce a single-line, secret-scrubbed, char-bounded excerpt suitable for
+/// `RuntimeErrorSink` without leaking credentials, bearer tokens, or URL queries.
+fn sanitize_error_excerpt(raw: &str, max_chars: usize) -> String {
+    let mut collapsed = String::with_capacity(raw.len().min(max_chars.saturating_mul(2)));
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            if !prev_space {
+                collapsed.push(' ');
+                prev_space = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let mut scrubbed = String::with_capacity(trimmed.len());
+    for (idx, token) in trimmed.split(' ').enumerate() {
+        if idx > 0 {
+            scrubbed.push(' ');
+        }
+        scrubbed.push_str(&scrub_token(token));
+    }
+    // Redact `Bearer <secret>` pairs across adjacent tokens.
+    let mut final_words: Vec<String> = Vec::new();
+    let mut redact_next = false;
+    for word in scrubbed.split(' ') {
+        if redact_next {
+            final_words.push("[redacted]".into());
+            redact_next = false;
+            continue;
+        }
+        let lower = word.to_ascii_lowercase();
+        if lower == "bearer" || lower == "authorization:" || lower == "x-api-key:" {
+            final_words.push(word.into());
+            redact_next = true;
+        } else {
+            final_words.push(word.into());
+        }
+    }
+    let joined = final_words.join(" ");
+    let mut chars = joined.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+fn scrub_token(token: &str) -> String {
+    // Strip URL userinfo (`://user:pass@host`) and query strings (`?foo=bar`).
+    if let Some(scheme_pos) = token.find("://") {
+        let mut s = token.to_string();
+        if let Some(q_pos) = s.find('?') {
+            let suffix_end = s[q_pos..]
+                .find([')', ']', '"', '\'', ',', ';'])
+                .map(|off| q_pos + off)
+                .unwrap_or(s.len());
+            s.replace_range(q_pos..suffix_end, "?[redacted]");
+        }
+        let after_scheme = scheme_pos + 3;
+        let auth_end = s[after_scheme..]
+            .find('/')
+            .map(|off| after_scheme + off)
+            .unwrap_or(s.len());
+        if let Some(at_rel) = s[after_scheme..auth_end].rfind('@') {
+            s.replace_range(after_scheme..after_scheme + at_rel, "[redacted]");
+        }
+        return s;
+    }
+    let lower = token.to_ascii_lowercase();
+    if lower.starts_with("sk-") || lower.starts_with("\"sk-") {
+        return "[redacted]".into();
+    }
+    for prefix in ["api_key=", "apikey=", "token=", "secret=", "password=", "key="] {
+        if let Some(pos) = lower.find(prefix) {
+            let value_start = pos + prefix.len();
+            return format!("{}[redacted]", &token[..value_start]);
+        }
+    }
+    token.to_string()
 }
 
 /// The owned HTTP future ended locally. This is deliberately not a
@@ -1391,5 +1502,22 @@ mod tests {
                 .contains("original legacy binding has no installed resource-domain mapping"));
             Ok(())
         })
+    }
+
+    #[test]
+    fn error_excerpt_sanitizes_secrets_and_urls_and_bounds_length() {
+        let raw = "Bad request:\nBearer sk-live-secret12345 url=https://user:pass@example.com/v1?api_key=abc123&x=1 key=topsecret";
+        let excerpt = sanitize_error_excerpt(raw, 400);
+        assert!(!excerpt.contains('\n'));
+        assert!(!excerpt.contains("sk-live-secret12345"));
+        assert!(!excerpt.contains("user:pass"));
+        assert!(!excerpt.contains("abc123"));
+        assert!(!excerpt.contains("topsecret"));
+        assert!(excerpt.contains("[redacted]"));
+
+        let long = "a".repeat(500);
+        let bounded = sanitize_error_excerpt(&long, 400);
+        assert_eq!(bounded.chars().count(), 403);
+        assert!(bounded.ends_with("..."));
     }
 }

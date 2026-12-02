@@ -21,7 +21,7 @@ fn png_bytes() -> Vec<u8> {
 
 fn caps(binding: ProviderBinding) -> ProviderCapabilities {
     ProviderCapabilities { binding, max_context_tokens: Some(32768),
-        vision: Some(ProviderVisionCaps { max_image_context: 32768, patch_px: 14 }) }
+        vision: Some(ProviderVisionCaps { max_image_context: 32768, patch_px: 14, max_images_per_request: None }) }
 }
 
 fn image_count(payload: &InferencePayload) -> usize {
@@ -143,7 +143,7 @@ fn subject_attachment_unknown_nonvision_unvalidated_and_other_ingress_stay_text(
     let mut subject = state(store.clone(), agent).unwrap().with_broker(handle);
     subject.max_tokens = Some(64);
     for capabilities in [None, Some(ProviderCapabilities { vision: None, ..caps(binding.clone()) }),
-        Some(ProviderCapabilities { vision: Some(ProviderVisionCaps { patch_px: 0, max_image_context: 32768 }), ..caps(binding.clone()) })] {
+        Some(ProviderCapabilities { vision: Some(ProviderVisionCaps { patch_px: 0, max_image_context: 32768, max_images_per_request: None }), ..caps(binding.clone()) })] {
         subject.model_capabilities = capabilities.map(Arc::new);
         let prepared = prepare_context(&mut subject, &[event.clone()]).unwrap().unwrap();
         assert_eq!(image_count(&prepared.payload), 0);
@@ -178,7 +178,7 @@ fn subject_attachment_image_budget_and_exact_provider_binding_reject_before_seal
     let prepared = prepare_context(&mut subject, &[event.clone()]).unwrap().unwrap();
     let charge = prepared.context.budget_input_tokens.unwrap();
     subject.model_capabilities = Some(Arc::new(ProviderCapabilities {
-        vision: Some(ProviderVisionCaps { max_image_context: charge + 63, patch_px: 14 }), ..caps(binding)
+        vision: Some(ProviderVisionCaps { max_image_context: charge + 63, patch_px: 14, max_images_per_request: None }), ..caps(binding)
     }));
     assert!(prepare_context(&mut subject, &[event.clone()]).is_err());
     assert!(store.load_subject(agent).unwrap().1.input_plan_ref.is_none());
@@ -372,4 +372,85 @@ fn subject_attachment_first_cas_length_and_existence_precede_every_image_fallbac
 #[test]
 fn subject_attachment_first_cas_length_and_existence_precede_every_image_fallback_vision_enabled_jpeg() {
     assert_first_cas_length_and_existence(true, "image/jpeg");
+}
+
+fn png_bytes_with_seed(seed: u8) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, 29, 15);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&vec![seed; 29 * 15 * 4]).unwrap();
+    }
+    bytes
+}
+
+#[test]
+fn subject_attachment_max_images_per_request_keeps_newest_and_replaces_older_with_notice() {
+    let (_dir, store, agent) = fixture();
+    let (_broker, handle) = Broker::offline().unwrap();
+    let mut pngs = Vec::new();
+    let mut events = Vec::new();
+    for idx in 0_u8..7 {
+        let bytes = png_bytes_with_seed(10 + idx);
+        let attachment = store
+            .seal_web_attachment(&bytes, &format!("img-{idx}.png"), "image/png")
+            .unwrap();
+        let mut event = message(&format!("第 {idx} 张图片"));
+        event.payload["attachment_refs"] = serde_json::json!([attachment]);
+        admit_web_event(&store, agent, &format!("img-cap-{idx}"), &event);
+        pngs.push(bytes);
+        events.push(event);
+    }
+
+    let mut capped_caps = caps(handle.binding().clone());
+    capped_caps.vision.as_mut().unwrap().max_images_per_request = Some(5);
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone())
+        .with_model_capabilities(Some(capped_caps));
+    subject.max_tokens = Some(64);
+    let prepared = prepare_context(&mut subject, &events).unwrap().unwrap();
+    assert_eq!(image_count(&prepared.payload), 5, "cap must retain newest 5 images");
+    let retained_images: Vec<Vec<u8>> = prepared
+        .payload
+        .messages
+        .iter()
+        .flat_map(|m| &m.parts)
+        .filter_map(|p| match p {
+            InferencePart::Image { bytes, .. } => Some(bytes.as_ref().to_vec()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(retained_images, pngs[2..7], "oldest 2 images must be omitted, newest 5 kept");
+    let expected_notice = "[历史图片未内联] 目标推理引擎单次请求最多允许 5 张图片，本轮已保留最新 5 张，共省略较早的 2 张图片以防超限报错；原始附件摘要见相邻文字标注，如需查看旧图请带具体问题调用视觉工具/子代理读图。";
+    let notice_hits = prepared
+        .payload
+        .messages
+        .iter()
+        .flat_map(|m| &m.parts)
+        .filter(|p| matches!(p, InferencePart::Text { text } if text == expected_notice))
+        .count();
+    assert_eq!(notice_hits, 2, "each omitted older image must be replaced with the exact notice");
+    assert_eq!(
+        prepared.context.payload_layout.as_ref().unwrap().vision_tokens,
+        5 * 6,
+        "omitted images must be subtracted from frozen vision_tokens"
+    );
+    assert_eq!(
+        prepared.context.estimated_input_tokens,
+        crate::context_projection::estimate_payload_tokens(&prepared.payload, 5 * 6)
+    );
+
+    // Unlimited (`None`) retains all 7 images with full vision token accounting.
+    let unlimited_caps = caps(handle.binding().clone());
+    let mut subject_unbounded = state(store, agent)
+        .unwrap()
+        .with_broker(handle)
+        .with_model_capabilities(Some(unlimited_caps));
+    subject_unbounded.max_tokens = Some(64);
+    let unbounded = prepare_context(&mut subject_unbounded, &[]).unwrap().unwrap();
+    assert_eq!(image_count(&unbounded.payload), 7);
+    assert_eq!(unbounded.context.payload_layout.as_ref().unwrap().vision_tokens, 7 * 6);
 }

@@ -48,6 +48,7 @@ struct ModelMetadata {
     context_length: Option<u32>,
     max_image_context: Option<u32>,
     patch_px: Option<u32>,
+    max_images_per_request: Option<u32>,
     meta: Option<ServedModelMetadata>,
 }
 
@@ -91,8 +92,15 @@ impl ProviderCapabilities {
         if let Some(patch) = metadata.patch_px {
             ensure!(patch > 0, "model metadata has an invalid vision patch size");
         }
+        if let Some(max_images) = metadata.max_images_per_request {
+            ensure!(max_images > 0, "model metadata has an invalid max_images_per_request");
+        }
         let vision = match (metadata.max_image_context, metadata.patch_px) {
-            (Some(max_image_context), Some(patch_px)) => Some(ProviderVisionCaps { max_image_context, patch_px }),
+            (Some(max_image_context), Some(patch_px)) => Some(ProviderVisionCaps {
+                max_image_context,
+                patch_px,
+                max_images_per_request: metadata.max_images_per_request,
+            }),
             _ => None,
         };
         Ok(Self { binding, max_context_tokens: limits.first().copied(), vision })
@@ -1403,15 +1411,33 @@ pub(crate) fn capabilities_from_snapshot(
         }
     }
     if let Some(mut capabilities) = capabilities {
-        if capabilities.vision.is_none() && matches!(binding, ProviderBinding::Local { .. }) {
-            let patch_env = std::env::var("SHENKO_LOCAL_MODEL_VISION_PATCH_PX").ok();
-            let max_img_env = std::env::var("SHENKO_LOCAL_MODEL_VISION_MAX_IMAGE_CONTEXT").ok();
-            capabilities.vision = parse_local_vision_caps_from(
-                patch_env.as_deref(),
-                max_img_env.as_deref(),
+        if matches!(binding, ProviderBinding::Local { .. }) {
+            let max_ctx_env = std::env::var("SHENKO_LOCAL_MODEL_MAX_CONTEXT_TOKENS").ok();
+            capabilities.max_context_tokens = clamp_local_max_context_from(
                 capabilities.max_context_tokens,
+                max_ctx_env.as_deref(),
             )
             .map_err(|error| InvalidModelMetadata(error.to_string()))?;
+
+            let max_images_env = std::env::var("SHENKO_LOCAL_MODEL_MAX_IMAGES_PER_REQUEST").ok();
+            if capabilities.vision.is_none() {
+                let patch_env = std::env::var("SHENKO_LOCAL_MODEL_VISION_PATCH_PX").ok();
+                let max_img_env =
+                    std::env::var("SHENKO_LOCAL_MODEL_VISION_MAX_IMAGE_CONTEXT").ok();
+                capabilities.vision = parse_local_vision_caps_from(
+                    patch_env.as_deref(),
+                    max_img_env.as_deref(),
+                    max_images_env.as_deref(),
+                    capabilities.max_context_tokens,
+                )
+                .map_err(|error| InvalidModelMetadata(error.to_string()))?;
+            } else if let Some(vision) = capabilities.vision.as_mut()
+                && vision.max_images_per_request.is_none()
+            {
+                vision.max_images_per_request =
+                    parse_local_max_images_per_request(max_images_env.as_deref())
+                        .map_err(|error| InvalidModelMetadata(error.to_string()))?;
+            }
         }
         return Ok(capabilities);
     }
@@ -1422,12 +1448,48 @@ pub(crate) fn capabilities_from_snapshot(
     ).with_details(serde_json::json!({ "model": binding.model(), "has_more": has_more })).into())
 }
 
+/// Conservative default per-request image ceiling for local OpenAI-compatible
+/// multimodal engines (e.g. vLLM) when vision is active and
+/// `SHENKO_LOCAL_MODEL_MAX_IMAGES_PER_REQUEST` is unset. Set to `0` for unlimited.
+const DEFAULT_LOCAL_MAX_IMAGES_PER_REQUEST: u32 = 5;
+
+fn parse_local_max_images_per_request(raw: Option<&str>) -> Result<Option<u32>> {
+    let raw = raw.map(str::trim).filter(|value| !value.is_empty());
+    match raw {
+        None => Ok(Some(DEFAULT_LOCAL_MAX_IMAGES_PER_REQUEST)),
+        Some(value) => {
+            let parsed: u32 = value.parse().map_err(|_| {
+                anyhow!("SHENKO_LOCAL_MODEL_MAX_IMAGES_PER_REQUEST must be a non-negative integer")
+            })?;
+            Ok((parsed > 0).then_some(parsed))
+        }
+    }
+}
+
+/// Optional effective local context ceiling (`SHENKO_LOCAL_MODEL_MAX_CONTEXT_TOKENS`).
+/// Clamps observed `max_context_tokens` down to `min(observed, cap)` so
+/// `budget-compact` compacts cleanly below the coherent serving ceiling.
+fn clamp_local_max_context_from(
+    observed: Option<u32>,
+    cap_raw: Option<&str>,
+) -> Result<Option<u32>> {
+    let Some(raw) = cap_raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(observed);
+    };
+    let cap: u32 = raw
+        .parse()
+        .map_err(|_| anyhow!("SHENKO_LOCAL_MODEL_MAX_CONTEXT_TOKENS must be a positive integer"))?;
+    ensure!(cap > 0, "SHENKO_LOCAL_MODEL_MAX_CONTEXT_TOKENS must be >= 1");
+    Ok(Some(observed.map_or(cap, |obs| obs.min(cap))))
+}
+
 /// Optional explicit operator-declared vision envelope for local OpenAI-compatible
 /// endpoints (e.g. vLLM) whose `/v1/models` omits `patch_px` / `max_image_context`.
 /// Never inferred from a model name: when unset, vision remains `None` (Decision 0008).
 fn parse_local_vision_caps_from(
     patch_px_raw: Option<&str>,
     max_image_context_raw: Option<&str>,
+    max_images_per_request_raw: Option<&str>,
     max_context_tokens: Option<u32>,
 ) -> Result<Option<ProviderVisionCaps>> {
     let patch_px_raw = patch_px_raw.map(str::trim).filter(|value| !value.is_empty());
@@ -1454,7 +1516,12 @@ fn parse_local_vision_caps_from(
             anyhow!("SHENKO_LOCAL_MODEL_VISION_MAX_IMAGE_CONTEXT is required when model metadata omits max_context_tokens")
         })?,
     };
-    Ok(Some(ProviderVisionCaps { max_image_context, patch_px }))
+    let max_images_per_request = parse_local_max_images_per_request(max_images_per_request_raw)?;
+    Ok(Some(ProviderVisionCaps {
+        max_image_context,
+        patch_px,
+        max_images_per_request,
+    }))
 }
 
 /// The provider runtime selected from the environment.
@@ -2910,16 +2977,43 @@ mod tests {
 
     #[test]
     fn parse_local_vision_caps_requires_explicit_positive_values() {
-        assert_eq!(parse_local_vision_caps_from(None, None, Some(409600)).unwrap(), None);
-        let fallback = parse_local_vision_caps_from(Some("28"), None, Some(409600))
+        assert_eq!(parse_local_vision_caps_from(None, None, None, Some(409600)).unwrap(), None);
+        let fallback = parse_local_vision_caps_from(Some("28"), None, None, Some(409600))
             .unwrap()
             .unwrap();
-        assert_eq!(fallback, ProviderVisionCaps { max_image_context: 409600, patch_px: 28 });
-        let explicit = parse_local_vision_caps_from(Some("28"), Some("65536"), Some(409600))
+        assert_eq!(
+            fallback,
+            ProviderVisionCaps {
+                max_image_context: 409600,
+                patch_px: 28,
+                max_images_per_request: Some(5),
+            }
+        );
+        let explicit = parse_local_vision_caps_from(Some("28"), Some("65536"), Some("3"), Some(409600))
             .unwrap()
             .unwrap();
-        assert_eq!(explicit, ProviderVisionCaps { max_image_context: 65536, patch_px: 28 });
-        assert!(parse_local_vision_caps_from(Some("0"), None, Some(409600)).is_err());
-        assert!(parse_local_vision_caps_from(None, Some("65536"), Some(409600)).is_err());
+        assert_eq!(
+            explicit,
+            ProviderVisionCaps {
+                max_image_context: 65536,
+                patch_px: 28,
+                max_images_per_request: Some(3),
+            }
+        );
+        let unlimited = parse_local_vision_caps_from(Some("28"), Some("65536"), Some("0"), Some(409600))
+            .unwrap()
+            .unwrap();
+        assert_eq!(unlimited.max_images_per_request, None);
+        assert!(parse_local_vision_caps_from(Some("0"), None, None, Some(409600)).is_err());
+        assert!(parse_local_vision_caps_from(None, Some("65536"), None, Some(409600)).is_err());
+        assert!(parse_local_vision_caps_from(Some("28"), Some("65536"), Some("-1"), Some(409600)).is_err());
+
+        // Effective local context ceiling clamps min(observed, cap).
+        assert_eq!(clamp_local_max_context_from(Some(409600), None).unwrap(), Some(409600));
+        assert_eq!(clamp_local_max_context_from(Some(409600), Some("131072")).unwrap(), Some(131072));
+        assert_eq!(clamp_local_max_context_from(Some(65536), Some("131072")).unwrap(), Some(65536));
+        assert_eq!(clamp_local_max_context_from(None, Some("131072")).unwrap(), Some(131072));
+        assert!(clamp_local_max_context_from(Some(409600), Some("0")).is_err());
+        assert!(clamp_local_max_context_from(Some(409600), Some("bad")).is_err());
     }
 }
