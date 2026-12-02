@@ -4,8 +4,9 @@
 //! The plugin crate maps verified cards into the channel boundary; this
 //! assembly decides where they become durable. A heard card is written to the
 //! plugin's own ingress ledger and reaches the subject through the same
-//! S1-gated delivery as every adapter ledger. Listening never sends a packet
-//! and needs no key of this subject's own.
+//! S1-gated delivery as every adapter ledger. Listening sends no card (the
+//! host's IGMP membership reports for the group are its only traffic) and
+//! needs no key of this subject's own.
 use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};

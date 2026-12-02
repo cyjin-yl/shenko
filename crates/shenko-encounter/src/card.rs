@@ -50,7 +50,9 @@ pub struct SignedCard {
 pub struct VerifiedCard {
     pub card: Card,
     pub signed: SignedCard,
-    /// SHA-256 (lowercase hex) of the exact signed card text.
+    /// SHA-256 (lowercase hex) of the canonical signed card: the exact card
+    /// text and its signature as lowercase hex, as [`SignedCard::to_bytes`]
+    /// writes them. An honest sender's datagram is already canonical.
     pub digest: String,
 }
 
@@ -150,7 +152,15 @@ impl SignedCard {
         if card.issued_at > now + MAX_SKEW_SECS {
             return Err(CardError::FromFuture);
         }
-        let digest = hex::encode(Sha256::digest(signed.card.as_bytes()));
+        // One verified card has one spelling: the signature is kept as
+        // lowercase hex and the digest covers card and signature, so an equal
+        // digest means an equal record, however the sender spelled the hex
+        // and whichever valid signature it sent.
+        let signed = SignedCard {
+            card: signed.card,
+            signature: hex::encode(&signature),
+        };
+        let digest = hex::encode(Sha256::digest(signed.to_bytes()?));
         Ok(VerifiedCard {
             card,
             signed,
@@ -185,7 +195,17 @@ mod tests {
         let verified = SignedCard::verify(&signed.to_bytes().unwrap(), now + 5).unwrap();
         assert_eq!(verified.card, card(&me, now));
         assert_eq!(verified.signed, signed);
-        assert_eq!(verified.digest.len(), 64);
+        assert_eq!(
+            verified.digest,
+            hex::encode(Sha256::digest(signed.to_bytes().unwrap()))
+        );
+        // Upper-case signature hex is the same card: same record, same digest.
+        let mut shouted = signed.clone();
+        shouted.signature = shouted.signature.to_uppercase();
+        assert_eq!(
+            SignedCard::verify(&shouted.to_bytes().unwrap(), now + 5),
+            Ok(verified.clone())
+        );
         // The kept signed text re-verifies later without the freshness window.
         let signature = hex::decode(&verified.signed.signature).unwrap();
         assert!(

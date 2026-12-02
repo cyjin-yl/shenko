@@ -120,7 +120,8 @@ pub enum Command {
         #[arg(long)]
         ssh_targets: Option<PathBuf>,
         /// Listen for signed Shenko cards on the LAN multicast group on this
-        /// port, or `off`. Listen-only: this runtime sends nothing.
+        /// port, or `off`. Listen-only: this runtime sends no card; joining
+        /// the group makes the host emit IGMP membership reports on the link.
         #[arg(long, env = "SHENKO_ENCOUNTER_LAN",
             default_value_t = EncounterLan(Some(shenko_encounter::LAN_PORT)))]
         encounter_lan: EncounterLan,

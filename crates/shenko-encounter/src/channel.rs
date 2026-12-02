@@ -100,11 +100,14 @@ pub struct EncounterChannel {
 
 impl EncounterChannel {
     /// `account` is [`account_scope`] of the subject; `listening` is the real
-    /// result of binding the LAN transport, stated in the capability notes.
+    /// result of binding the LAN transport at start, stated in the capability
+    /// notes.
     pub fn new(account: String, listening: LanListening) -> Self {
         let listening = match listening {
+            // Bound once at start; a later stop is a `health` fact, not a
+            // change to these static notes.
             LanListening::Listening { port } => format!(
-                "listening for signed Shenko cards on LAN multicast {LAN_GROUP}:{port} (TTL 1, this link only)"
+                "started listening for signed Shenko cards sent to LAN multicast {LAN_GROUP}:{port}; the latest encounter `health` fact says whether it still listens"
             ),
             LanListening::Off => {
                 "LAN listening is off by operator configuration; recorded encounters still show"
@@ -139,10 +142,11 @@ impl EncounterChannel {
 
     /// Map one verified encounter to its envelope.
     ///
-    /// The result is a pure function of (account, the exact signed card, the
-    /// observation second): two observers that derive the same event id
-    /// produce byte-identical envelopes, so a replicated original never
-    /// conflicts with another node's.
+    /// The result is a pure function of (account, the canonical signed card,
+    /// the observation second), and the message id names all three: two
+    /// observers that derive the same event id produce byte-identical
+    /// envelopes. Whether the rows holding them replicate without conflict is
+    /// the store's concern, not this plugin's.
     pub fn envelope(&self, encounter: &Encounter) -> Result<ChannelEnvelope, EnvelopeError> {
         let received_at = chrono::DateTime::from_timestamp(encounter.observed_at, 0)
             .ok_or(EnvelopeError::ObservedAt(encounter.observed_at))?;

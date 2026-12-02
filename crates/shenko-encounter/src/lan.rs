@@ -20,9 +20,10 @@ pub struct Encounter {
     pub transport: &'static str,
     pub peer: PublicIdentity,
     pub card: Card,
-    /// The exact signed card, so the signature can be checked again later.
+    /// The signed card in canonical form (lowercase signature hex), so the
+    /// signature can be checked again later.
     pub signed: SignedCard,
-    /// SHA-256 of the exact signed card text.
+    /// SHA-256 of the canonical signed card (see [`VerifiedCard::digest`]).
     pub card_digest: String,
     /// The exact bytes of the datagram this card arrived in.
     pub datagram: Vec<u8>,
@@ -56,13 +57,17 @@ impl LanBeacon {
     /// join the same port (SO_REUSEADDR/SO_REUSEPORT), as two subjects on one
     /// machine legitimately can.
     ///
+    /// The socket is bound to the group address, not `0.0.0.0`, so the host
+    /// delivers only datagrams addressed to the group: a unicast datagram to
+    /// this port, from anywhere routed, is never taken for a LAN encounter.
+    ///
     /// `own` are the identities whose looped-back beacons are ours, not
     /// encounters. An empty set listens without any identity of its own.
     pub fn bind(own: BTreeSet<PublicIdentity>, port: u16) -> io::Result<Self> {
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
         socket.set_reuse_address(true)?;
         socket.set_reuse_port(true)?;
-        socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into())?;
+        socket.bind(&SocketAddrV4::new(LAN_GROUP, port).into())?;
         socket.join_multicast_v4(&LAN_GROUP, &Ipv4Addr::UNSPECIFIED)?;
         socket.set_multicast_loop_v4(true)?;
         socket.set_multicast_ttl_v4(1)?;
@@ -214,5 +219,23 @@ mod tests {
             }
         }
         assert!(rejected);
+
+        // A signed card sent unicast to this port is not on the group, so it
+        // is no LAN encounter. Alice's card on the group, sent after it, is
+        // the next encounter Bob hears; Alice hears no encounter at all.
+        let carol = key("carol");
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .send_to(
+                &card(&carol, "carol", now).to_bytes().unwrap(),
+                (Ipv4Addr::LOCALHOST, port),
+            )
+            .unwrap();
+        a.announce(&card(&alice, "alice again", now)).unwrap();
+        assert_eq!(
+            next_encounter(&b, now).expect("bob hears the group").peer,
+            *alice.identity()
+        );
+        assert!(next_encounter(&a, now).is_none());
     }
 }

@@ -218,7 +218,7 @@
   - [§15.3](specs/channel-adapters.md#spec-15-3)、[§16](specs/channel-adapters.md#spec-16)
   - docs/specs/channel-adapters.md
 
-- **相遇渠道（局域网组播，只接收）** — 已接线（默认监听 239.255.77.77:47077，`--encounter-lan <PORT|off>`；验签名片 → 入口账本 → 主体输入 → IM 一对一会话；本主体不发送、不持有密钥；真实模型行为未观察）
+- **相遇渠道（局域网组播，只接收）** — 已接线（默认监听 239.255.77.77:47077，`--encounter-lan <PORT|off>`；验签名片 → 入口账本 → 主体输入 → IM 一对一会话；本主体不发送名片（加入组播组会让主机发出 IGMP 成员报告）、不持有密钥；真实模型行为未观察）
   - [决定 0008 §4](decisions/0008-files-encounters-attachments-2026-11-19.md)、[channels 附录](specs/channels.md#channel-encounter-receive-only)
   - docs/specs/channels.md
 

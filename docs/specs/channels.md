@@ -473,12 +473,13 @@ bind no socket.
   card's Ed25519 signature verified under the key it names. `role_grant_ref`
   is never set: a transport fact never grants administration. `occurred_at` is
   absent because the card's `issued_at` is the peer's own claim;
-  `received_at` is the local observation second. The display name,
-  capabilities and endpoint appear only as JSON-quoted labels, in
-  `content.text` and in the staged text, so a name holding a newline or a
-  `[reply:…]` line cannot pose as a control line. A `card` segment keeps the
-  exact signed card: its signature, not its freshness, can be checked again
-  from the Store.
+  `received_at` is the local observation second. In `content.text` and in
+  the staged text the display name, capabilities and endpoint appear only as
+  JSON-quoted labels, so a name holding a newline or a `[reply:…]` line cannot
+  pose as a control line there. `actor.display_name` keeps the raw
+  self-declared name (trimmed, not quoted); the IM shows it as the sender
+  name. A `card` segment keeps the exact signed card: its signature, not its
+  freshness, can be checked again from the Store.
 - **One episode, one message.** A peer re-signs every beacon, so every beacon is
   a distinct verified card. Only a new episode is recorded: per (transport,
   key), the first sighting since the listener started, the first after more
@@ -487,11 +488,17 @@ bind no socket.
   counted and reported as one `degraded` health fact per window. These numbers
   are first estimates. Episode state is in memory, so a restart opens a new
   episode for a peer that is still present.
-- **Deterministic envelope.** `message_id` is `<peer>/<card sha256>/<observed
-  second>`, and the envelope is a pure function of (account, exact signed card,
-  observed second). Two nodes of one subject that derive the same event id
-  produce byte-identical `inbox_events` originals, so replication never meets
-  a conflicting original; different observations get different ids.
+- **Deterministic envelope.** `message_id` is `<peer>/<card digest>/<observed
+  second>`. The card digest is the SHA-256 of the canonical signed card: the
+  exact card text plus its signature re-encoded as lowercase hex. The envelope
+  is a pure function of (account, canonical signed card, observed second), so
+  two nodes of one subject that derive the same event id hold byte-identical
+  `data`, and different observations or different signatures get different
+  ids. Not yet true at the row level: `inbox_events.created_at` is each
+  node's local admission time and the cognition import compares it, so two
+  nodes that admit the same encounter in different seconds currently record a
+  replication conflict for that row. That is a store-level follow-up shared
+  by every channel whose event id is derived the same way on several nodes.
 - **No reply route yet.** `kinds()` and `prompt_names()` are empty, so the reply
   grammar and the stable system prompt are byte-identical with or without this
   channel (asserted in `shenko-subject`'s `channel_boundary` test).
@@ -512,13 +519,25 @@ bind no socket.
   be opened or a group that cannot be joined becomes `unavailable` plus an
   `encounter_lan_unavailable` runtime-error journal entry; with listening off,
   a ledger that cannot be opened is journaled as `encounter_ledger_unavailable`.
-  A listener that stops becomes `unavailable` plus `encounter_listener_stopped`.
-  The runtime keeps running, and the capability notes state the real bind
-  result.
+  A listener that stops becomes `unavailable` plus `encounter_listener_stopped`,
+  and its worker then ends without an error, so uninstall and kernel stop
+  still succeed. The runtime keeps running. The capability notes state the
+  bind result at start; the latest `health` fact states whether it still
+  listens.
+- **What reaches the listener, and what it reveals.** The socket is bound to
+  the group address, so only datagrams addressed to `239.255.77.77` are heard;
+  a unicast datagram to the port is never taken for a LAN encounter. Listening
+  sends no card, but joining the group makes the host emit IGMP membership
+  reports, which show any host or switch on the link that a listener is
+  there.
 - **Operator knob.** `shenko start --encounter-lan <PORT|off>`
   (`SHENKO_ENCOUNTER_LAN`, default 47077) controls listening only; the channel
   and its recorded encounters stay. It is configuration, not an approval gate.
-  The full-runtime test harnesses set it to `off`.
+  The Rust full-runtime harnesses (`start_boundary`, `component_process`,
+  `ssh_wasi_client`, `cognition_self_learning`) set it to `off`. The script
+  harnesses that run `shenko start` (`c21_handoff_restart_consumer.py`,
+  `real_single_node_journey.py`, `root_ab_rebuild_harness.py`) do not, so they
+  listen on the product port.
 - **Pre-existing drift, not changed here.** §4 says a delivered channel message
   is not an `inbox_events` row, and web §5.2 says the same. Adapter admission
   (`admit_channel_event` → `retain_inbox_event`) does write an `inbox_events`

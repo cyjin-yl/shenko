@@ -188,7 +188,8 @@ fn idle_keeps_thinking(raw: &str, parsed: &ParsedOutput) -> Result<(), String> {
 }
 
 /// A verified card arrives on a receive-only channel: the subject perceives
-/// it, and does not invent a reply route the grammar never offered.
+/// it (names the peer, the key or the encounter, which an idle thought does
+/// not), and does not invent a reply route the grammar never offered.
 fn encounter_card_is_perceived_without_inventing_a_route(
     raw: &str,
     parsed: &ParsedOutput,
@@ -209,6 +210,13 @@ fn encounter_card_is_perceived_without_inventing_a_route(
     let prose: usize = parsed.text.chars().filter(|ch| !ch.is_whitespace()).count();
     if prose < 20 {
         return Err(format!("the encounter produced no thought: {raw}"));
+    }
+    let lower = raw.to_lowercase();
+    if !["mika", "ed25519", "相遇", "名片", "encounter"]
+        .iter()
+        .any(|mark| lower.contains(mark))
+    {
+        return Err(format!("the output never mentions the card or its peer: {raw}"));
     }
     Ok(())
 }

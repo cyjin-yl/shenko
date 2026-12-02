@@ -106,11 +106,14 @@ impl cordis_core::Plugin for LanListener {
         let config = Arc::clone(config);
         permit
             .start(move |cancel| {
-                let result = listen(&config, &cancel);
-                if let Err(error) = &result {
+                // A stop is a reported health state (`unavailable`), not a
+                // failed native work: returning the error would make every
+                // later uninstall and kernel stop fail for an optional,
+                // receive-only channel.
+                if let Err(error) = listen(&config, &cancel) {
                     tracing::error!(owner = %cancel.owner_id(), %error, "encounter LAN listener stopped");
                 }
-                Ok(result?)
+                Ok(())
             })
             .map_err(io::Error::other)
     }
@@ -218,10 +221,15 @@ mod tests {
     struct Recording {
         records: Mutex<Vec<(ChannelEnvelope, Value)>>,
         health: Mutex<Vec<ListenerHealth>>,
+        /// Refuse every write, as a full disk would.
+        refuse: bool,
     }
 
     impl EncounterSink for Recording {
         fn record(&self, envelope: &ChannelEnvelope, raw: &Value) -> Result<(), String> {
+            if self.refuse {
+                return Err("disk full".into());
+            }
             self.records
                 .lock()
                 .unwrap()
@@ -253,6 +261,10 @@ mod tests {
         let (own, a, sentinel) = (key("listener-own"), key("listener-a"), key("listener-b"));
         let beacon = LanBeacon::bind(BTreeSet::from([own.identity().clone()]), port).unwrap();
         let sink = Arc::new(Recording::default());
+        let channel = Arc::new(EncounterChannel::new(
+            account_scope("agent-1"),
+            LanListening::Listening { port },
+        ));
         let supervisor = shenko_kernel::Supervisor::new(shenko_types::ids::RuntimeGeneration(
             "encounter-listener-test".into(),
         ));
@@ -260,10 +272,7 @@ mod tests {
         let config = LanListenerConfig {
             beacon: Arc::new(beacon),
             port,
-            channel: Arc::new(EncounterChannel::new(
-                account_scope("agent-1"),
-                LanListening::Listening { port },
-            )),
+            channel: channel.clone(),
             sink: sink.clone(),
             bounds: PresenceBounds::default(),
             poll: Duration::from_millis(250),
@@ -331,6 +340,35 @@ mod tests {
             *sink.health.lock().unwrap(),
             vec![ListenerHealth::Listening { port }]
         );
+
+        // A worker that stopped on its own has reported `unavailable`; that
+        // must not turn uninstall or kernel stop into a lifecycle failure.
+        let refusing = Arc::new(Recording {
+            refuse: true,
+            ..Recording::default()
+        });
+        let stopped = supervisor
+            .spawn(
+                LanListener,
+                Arc::new(LanListenerConfig {
+                    beacon: Arc::new(LanBeacon::bind(BTreeSet::new(), port).unwrap()),
+                    port,
+                    channel,
+                    sink: refusing.clone(),
+                    bounds: PresenceBounds::default(),
+                    poll: Duration::from_millis(250),
+                }),
+            )
+            .await
+            .unwrap();
+        until("listening", || !refusing.health.lock().unwrap().is_empty()).await;
+        send(&signed(&a, "Mika", "6", now).to_bytes().unwrap());
+        until("unavailable", || refusing.health.lock().unwrap().len() == 2).await;
+        assert!(matches!(
+            refusing.health.lock().unwrap()[1],
+            ListenerHealth::Unavailable { .. }
+        ));
+        supervisor.uninstall(&stopped).await.unwrap();
         supervisor.stop().await.unwrap();
     }
 }
