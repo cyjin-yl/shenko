@@ -1,6 +1,5 @@
 import { text as t } from './messages';
 import * as React from 'react';
-import { CompiledMessageBubble } from '../generated/prototypes/message-bubble/Component';
 import { Icon } from './icons';
 import { Markdown } from './markdown';
 import type { Thread, ThreadMessage, Participant } from './threads';
@@ -8,7 +7,7 @@ import type { WebAttachmentRef } from './projection';
 import { formatBytes } from './composer';
 import {
   ToggleGroupItem, ToggleGroupRoot, MessageRoot, ReadingViewport, ScopeTabs,
-  ScrollBox, ScrollScrollbar, ScrollThumb, Button, dayLabel, formatTime,
+  ScrollBox, ScrollScrollbar, ScrollThumb, Button, MessageBubble, dayLabel, formatTime,
   type Emit, type ReadingViewportHandle,
 } from './ui-kit';
 
@@ -45,8 +44,8 @@ function matchesThread(thread: Thread, needle: string): boolean {
  * subagents folded away until expanded or searched.
  *
  * The list is the upstream toggle-group in vertical orientation (one
- * selection, roving focus, arrow keys); bubbles are Shenko's own compiled
- * `message-bubble` Prototype with the message content in its slot.
+ * selection, roving focus, arrow keys); bubbles are Shenko's own
+ * `message-bubble` Prototype, through the adapter, with the message content in its slot.
  */
 export function ImView({
   threads, selected, onSelect, revealRequest, onRevealComplete, composer, renderAttachment, emit, onOpenInspect, historyControl, demo,
@@ -418,7 +417,7 @@ interface MessageAnchor {
   scrollTop: number;
 }
 
-// Compiled bubbles publish their hosts after the parent React commit. Keep
+// Adapted bubbles publish their hosts after the parent React commit. Keep
 // the reading anchor through those content resizes, until the reader moves.
 class MessageViewport extends React.Component<{ children: React.ReactNode }, { paused: boolean; jumpFocused: boolean }> {
   state = { paused: false, jumpFocused: false };
@@ -679,14 +678,14 @@ export function Messages({ messages, viewer, group, renderAttachment, emit, onOp
         {(message.text || attachment || message.tone === 'pending' || !message.attachments?.length) && <div className="im-line">
           {!self && group && <span className="im-avatar-slot">{tail && <span className={`monogram role-${message.from.role}`}>{initials(message.from.name)}</span>}</span>}
           {attachment ?? (
-            <CompiledMessageBubble side={self ? 'self' : 'other'} tail={tail} tone={message.tone ?? 'plain'}>
+            <MessageBubble side={self ? 'self' : 'other'} tail={tail} tone={message.tone ?? 'plain'}>
               {message.tag && <span className="bubble-tag">{message.tone === 'steer' && <Icon name="steer" size={12} />}{message.tag}</span>}
               {message.tone === 'pending' && !message.text
                 ? <span className="typing" aria-label={t('timeline.streaming')}><i /><i /><i /></span>
                 : message.from.role === 'owner' || message.from.role === 'person'
                   ? <span className="bubble-text">{message.text}</span>
                   : <Markdown text={message.text} />}
-            </CompiledMessageBubble>
+            </MessageBubble>
           )}
         </div>}
         {(message.meta || actions.length > 0) && (

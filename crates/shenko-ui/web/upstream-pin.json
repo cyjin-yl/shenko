@@ -1,12 +1,12 @@
 {
   "repository": "https://github.com/Proto-UI/Proto-UI.git",
-  "commit": "710a90df2ea57d9f93d7d09e43ebfb2b7b8e5057",
-  "migrated_from": "6ca8f262a074ed19cb24b35d5cc199b5b0e23e08",
-  "lock_sha256": "eae18430bd967c94def36809b6d3305fa156a96548b08215a18dfe8a43923c07",
+  "commit": "206da75b4772e676dde10ac4f171ce66b628afcf",
+  "migrated_from": "710a90df2ea57d9f93d7d09e43ebfb2b7b8e5057",
+  "lock_sha256": "783eb0b2bf6ce16702aa10158825ae663902e8ff6a6d81ca6938a328cb6ef4e1",
   "packages": [
-    "@proto.ui/adapter-react@0.3.0",
-    "@proto.ui/prototypes-shadcn@0.3.0",
-    "@proto.ui/cli@0.3.0"
+    "@proto.ui/adapter-react@0.3.0-rc.1",
+    "@proto.ui/prototypes-shadcn@0.3.0-rc.1",
+    "@proto.ui/cli@0.3.0-rc.1"
   ],
   "adopted_families": [
     "button",
@@ -26,19 +26,12 @@
     "context-menu",
     "dropdown"
   ],
+  "own_prototypes": [
+    "transport-badge",
+    "message-bubble"
+  ],
   "compiler": {
-    "status": "build_time_compiled",
-    "runtime_imported": false,
-    "profile": "react-dom-source-v1",
-    "package": "packages/compiler/package.json",
-    "entry": "packages/compiler/src/index.ts",
-    "exports_source_only": true,
-    "public_package_selection": false,
-    "upstream_visibility": "private source package; default export ./src/index.ts; no dist, no published compiler profile, and outside scripts/build/public-packages.mjs",
-    "prototypes": [
-      "transport-badge",
-      "message-bubble"
-    ],
-    "note": "Shenko compiles its own Prototypes with this reviewed compiler at build time (web/compiler.mjs) and ships the generated React DOM source. The browser bundle never imports the compiler, so runtime_imported stays false."
+    "status": "not_used",
+    "note": "Upstream #1915 retired the compiler Shenko compiled its own Prototypes with. Per decision 0010 every adopted family and Shenko's own Prototypes (web/prototypes) run through adapter-react; they switch to compiled output only when the new compiler compiles these same source files unchanged and its output matches the adapter's behavior."
   }
 }

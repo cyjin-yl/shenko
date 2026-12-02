@@ -2,21 +2,21 @@
   "schema_version": 1,
   "upstream": {
     "repository": "https://github.com/Proto-UI/Proto-UI.git",
-    "commit": "710a90df2ea57d9f93d7d09e43ebfb2b7b8e5057",
-    "previous_reviewed_commit": "6ca8f262a074ed19cb24b35d5cc199b5b0e23e08",
-    "lock_sha256": "eae18430bd967c94def36809b6d3305fa156a96548b08215a18dfe8a43923c07",
-    "source_checkout": "/var/idw-target/swarm-010-ui-proto-ui/proto-ui",
+    "commit": "206da75b4772e676dde10ac4f171ce66b628afcf",
+    "previous_reviewed_commit": "710a90df2ea57d9f93d7d09e43ebfb2b7b8e5057",
+    "lock_sha256": "783eb0b2bf6ce16702aa10158825ae663902e8ff6a6d81ca6938a328cb6ef4e1",
+    "source_checkout": "/home/user/build-bump2/proto-ui",
     "build_receipt": {
       "script": "scripts/build/public-packages.mjs",
       "selected_package_count": 42,
-      "receipt_path": "/var/idw-target/swarm-010-ui-proto-ui/upstream-build.json",
-      "receipt_sha256": "c22cc32f14e4c7102e83846d2a6ee858ff29692f9c164449c9a985ef8904d8f2"
+      "receipt_path": "/home/user/build-bump2/upstream-build.json",
+      "receipt_sha256": "ecde098ea227c69c3ab99f9aa7224547925648153f96db47f87249320a9fb680"
     }
   },
   "packages": [
-    "@proto.ui/adapter-react@0.3.0",
-    "@proto.ui/prototypes-shadcn@0.3.0",
-    "@proto.ui/cli@0.3.0"
+    "@proto.ui/adapter-react@0.3.0-rc.1",
+    "@proto.ui/prototypes-shadcn@0.3.0-rc.1",
+    "@proto.ui/cli@0.3.0-rc.1"
   ],
   "adopted_families": [
     "button",
@@ -37,90 +37,81 @@
     "dropdown"
   ],
   "realisation": {
-    "compiled": [
-      "transport-badge",
-      "message-bubble"
-    ],
+    "compiled": [],
     "adapter": [
       {
+        "prototype": "transport-badge",
+        "owner": "shenko",
+        "mode": "adapter"
+      },
+      {
+        "prototype": "message-bubble",
+        "owner": "shenko",
+        "mode": "adapter"
+      },
+      {
         "family": "button",
-        "mode": "adapter",
-        "compiler_blocker": "shenko#335"
+        "mode": "adapter"
       },
       {
         "family": "textarea",
-        "mode": "adapter",
-        "compiler_blocker": "shenko#335"
+        "mode": "adapter"
       },
       {
         "family": "scroll-area",
-        "mode": "adapter",
-        "compiler_blocker": "shenko#335"
+        "mode": "adapter"
       },
       {
         "family": "message-scroller",
-        "mode": "adapter",
-        "compiler_blocker": "shenko#335"
+        "mode": "adapter"
       },
       {
         "family": "collapsible",
-        "mode": "adapter",
-        "compiler_blocker": "shenko#335"
+        "mode": "adapter"
       },
       {
         "family": "drawer",
-        "mode": "adapter",
-        "compiler_blocker": "shenko#335"
+        "mode": "adapter"
       },
       {
         "family": "toggle-group",
-        "mode": "adapter",
-        "compiler_blocker": "shenko#335"
+        "mode": "adapter"
       },
       {
         "family": "input",
-        "mode": "adapter",
-        "compiler_blocker": "shenko#335"
+        "mode": "adapter"
       },
       {
         "family": "separator",
-        "mode": "adapter",
-        "compiler_blocker": "shenko#335"
+        "mode": "adapter"
       },
       {
         "family": "toggle",
-        "mode": "adapter",
-        "compiler_blocker": "shenko#335"
+        "mode": "adapter"
       },
       {
         "family": "resizable",
-        "mode": "adapter",
-        "compiler_blocker": "shenko#335"
+        "mode": "adapter"
       },
       {
         "family": "tree",
-        "mode": "adapter",
-        "compiler_blocker": "shenko#335"
+        "mode": "adapter"
       },
       {
         "family": "card",
-        "mode": "adapter",
-        "compiler_blocker": "shenko#335"
+        "mode": "adapter"
       },
       {
         "family": "tabs",
-        "mode": "adapter",
-        "compiler_blocker": "shenko#335"
+        "mode": "adapter"
       },
       {
         "family": "context-menu",
-        "mode": "adapter",
-        "compiler_blocker": "shenko#335"
+        "mode": "adapter"
       },
       {
         "family": "dropdown",
-        "mode": "adapter",
-        "compiler_blocker": "shenko#335"
+        "mode": "adapter"
       }
     ]
   },
@@ -146,9 +137,7 @@
       "packages/prototypes/shadcn/dist/tabs/index.js",
       "packages/prototypes/shadcn/dist/context-menu/index.js",
       "packages/prototypes/shadcn/dist/dropdown/index.js",
-      "packages/cli/bin/proto-ui.js",
-      "packages/compiler/package.json",
-      "packages/compiler/src/index.ts"
+      "packages/cli/bin/proto-ui.js"
     ],
     "shadcn_provenance": {
       "rhea_luma": "shadcn-ui/ui@25af02b1b467fcd53b63e0c6d6d324c57c16ef18",
@@ -157,77 +146,9 @@
     }
   },
   "compiler": {
-    "status": "build_time_compiled",
+    "status": "not_used",
     "runtime_imported": false,
-    "profile": "react-dom-source-v1",
-    "package": "packages/compiler",
-    "package_sha256": "1664972b337d48996e9a40d32095ba0b65677d3a5ea7f1c2374ef00b546ed37b",
-    "entry": "packages/compiler/src/index.ts",
-    "entry_sha256": "f0597edb3c73641e3ab51a30c40a0611d30c5dd8b2f02fe88edc65abe47da6d0",
-    "source_tree_sha256": "b441f547eded28d7155908a786eeede3b9dd9aa1129c952e275355a6aaae910d",
-    "typescript": "5.9.3",
-    "bundle": {
-      "path": "generated/compiler/proto-ui-compiler.mjs",
-      "sha256": "0c41d8445837326d84a6dcfea530bd3a98ea4fcf81f7d33476a4e6f6ba7079f5",
-      "bytes": 4221880,
-      "format": "esm",
-      "entry": "packages/compiler/src/index.ts",
-      "external": [
-        "typescript"
-      ]
-    },
-    "resolutions": [
-      {
-        "specifier": "@floating-ui/dom",
-        "owner": "packages/modules/positioning",
-        "version": "1.8.0",
-        "package_sha256": "59643af1b1bfc5a80b172c21ccbe21ea56eaa0115378f6077d9934458db25ac1"
-      }
-    ],
-    "public_package_selection": {
-      "script": "scripts/build/public-packages.mjs",
-      "selected_package_count": 42,
-      "includes_compiler": false,
-      "note": "The compiler exports TypeScript source only and is private, so it is never one of the built public packages; Shenko compiles it at build time instead."
-    },
-    "prototypes": [
-      {
-        "name": "transport-badge",
-        "entry": "prototypes/transport-badge.proto.ts",
-        "entry_sha256": "2ee02ccc9ca4fdd8bb4d031d4d390ba4fe78113d290cd9f011735f77c1d272ae",
-        "profile": "react-dom-source-v1",
-        "component_name": "CompiledTransportBadge",
-        "output_directory": "generated/prototypes/transport-badge",
-        "generated_source": "generated/prototypes/transport-badge/Component.tsx",
-        "generated_sha256": "48216e577cf49c3dcf89e621bf489e71e42ab5adca7d1afe0c72469e58e19869",
-        "generated_imports": [
-          "react"
-        ],
-        "provenance": "generated/prototypes/transport-badge/provenance.json",
-        "provenance_sha256": "b93be98738c00bb6021ed8b5cc7e8b971509b2b73a57ac933118e259ff6ff98e",
-        "compiler_ir_version": 8,
-        "compiler_backend": "react-dom-source-v1",
-        "compiler_source_sha256": "d96e8c6034df472d348a6be97a150505405bd933c075230e31bf5b8d9b527009"
-      },
-      {
-        "name": "message-bubble",
-        "entry": "prototypes/message-bubble.proto.ts",
-        "entry_sha256": "50915675a5fb64b14bf4784594819ea64a76ceb2234e15f7db3321be03f61e8d",
-        "profile": "react-dom-source-v1",
-        "component_name": "CompiledMessageBubble",
-        "output_directory": "generated/prototypes/message-bubble",
-        "generated_source": "generated/prototypes/message-bubble/Component.tsx",
-        "generated_sha256": "28248ab69ab206f251b1b0f8295050d67cd08d69017f4f6144335f6d29f9f749",
-        "generated_imports": [
-          "react"
-        ],
-        "provenance": "generated/prototypes/message-bubble/provenance.json",
-        "provenance_sha256": "03d7439d41eec86d7be9cab795336142d9678ed161880c40d80e754126542ae5",
-        "compiler_ir_version": 8,
-        "compiler_backend": "react-dom-source-v1",
-        "compiler_source_sha256": "276686d95d44f9191bef18c29327a20e2b6aa9ec65ac3c61ec7a2c9941f40180"
-      }
-    ]
+    "note": "Upstream #1915 retired the compiler Shenko compiled its own Prototypes with. Per decision 0010 every adopted family and Shenko's own Prototypes (web/prototypes) run through adapter-react; they switch to compiled output only when the new compiler compiles these same source files unchanged and its output matches the adapter's behavior."
   },
   "toolchain": {
     "node": "v24.22.1",
@@ -236,24 +157,24 @@
     "react": "19.3.1",
     "react_dom": "19.3.1"
   },
-  "web_root": "/tmp/pr458-web-snap/crates/shenko-ui/web",
-  "built_at": "2026-12-02T15:27:41.040Z",
+  "web_root": "/home/user/shenko/crates/shenko-ui/web",
+  "built_at": "2026-12-02T16:37:16.288Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1440339,
-      "sha256": "8649029b6617c5aa3d574e7d2cf1d12d41d2f21ff70cae94d9f96a848983f2a0"
+      "bytes": 1416903,
+      "sha256": "2b8cde6deec8bbac6184d444db40b93fd3b1761015a03946714ecea9c9297fcb"
     },
-    "chunks/chunk-WTJXFHJC.js": {
-      "bytes": 85099,
-      "sha256": "ab61cabf6c871c8e46e0303834e014d0bcfed72f028ed76950864bd628d8b3ba"
+    "chunks/chunk-EYMVKSJF.js": {
+      "bytes": 84490,
+      "sha256": "863016a3649ba9d20f0573dc463320960652fed867ad767f298f7e89f612a193"
     },
-    "chunks/demo-controller-WCRWZIB6.js": {
+    "chunks/demo-controller-BB744AJB.js": {
       "bytes": 30612,
-      "sha256": "a0fb9fa5e372ad8b447b23fff2132cb575b1073da1bdf1a60731cacc4116b318"
+      "sha256": "4b478ac3d383bb20067c417b1bb3261245ef6d9b5b7358e4e308b6038b63d29b"
     },
     "app.css": {
       "bytes": 112970,
@@ -264,8 +185,8 @@
       "sha256": "446d2249e0672bdee7ddf77de55c7a8f2140adfb60c41d13ec0183d5f7199d88"
     },
     "proto-ui-tokens.generated.css": {
-      "bytes": 203205,
-      "sha256": "3adcc520f28d43bfc4dd47981f3ef74f69d76a60616b4ea66aa67ce821588ad6"
+      "bytes": 186775,
+      "sha256": "f1ad510ec6d375c6714e777a8b690b7d0f675c605bb941e04675702225f6a4d6"
     },
     "shadcn-theme.css": {
       "bytes": 6473,
@@ -276,8 +197,8 @@
       "sha256": "7b6e3e65736b51f976b8443bca2cc9796e010b1e8a4dfff7316240681e0ebf66"
     },
     "licenses/SHADCN-NOTICES.md": {
-      "bytes": 8853,
-      "sha256": "fd8f2d99a6cc9642d902d63e623cc25f27e90a53bbd494ee77b91b982f2ecfcd"
+      "bytes": 8903,
+      "sha256": "87af1a39227c8cc4cf1d465b57783e19b4e7e4e8d3a977326b22c6d8c77c606f"
     },
     "licenses/REACT-LICENSE": {
       "bytes": 1088,

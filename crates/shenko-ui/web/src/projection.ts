@@ -3,10 +3,10 @@ import { message as m, preferredLocale, text as t, type LocalizedText, type UiLo
 /**
  * Shenko's stable application-semantic UI boundary.
  *
- * This is deliberately not Proto-UI's private PrototypeIR and is not accepted
- * by upstream compilePrototype: the build-time compiler (web/compiler.mjs)
- * compiles Shenko's own Prototype *source* into React DOM source, while server
- * projections keep their own schema. Pages and service DTOs never expose IR.
+ * This is deliberately not Proto-UI's private PrototypeIR: Shenko's own
+ * Prototype *source* (web/prototypes) runs through the upstream React adapter,
+ * while server projections keep their own schema. Pages and service DTOs
+ * never expose IR.
  */
 export const UI_PROJECTION_SCHEMA = 'shenko.ui-projection/v2' as const;
 export const UI_INTENT_SCHEMA = 'shenko.ui-intent/v1' as const;
@@ -548,37 +548,15 @@ export interface BuildManifest {
 }
 
 /**
- * Compiler facts recorded by the build (`web/build.mjs` + `web/compiler.mjs`).
- * Every field is a measurement of that build; a missing field stays missing and
- * is never inferred. `runtime_imported` states whether the browser bundle
- * imports the compiler, not whether a compiler exists.
+ * Compiler facts recorded by the build (`web/build.mjs`). Every field is a
+ * measurement of that build; a missing field stays missing and is never
+ * inferred. `runtime_imported` states whether the browser bundle imports a
+ * compiler, not whether one exists.
  */
 export interface BuildCompilerFacts {
   status: string;
   runtime_imported: boolean;
-  profile?: string;
-  package?: string;
-  entry?: string;
-  entry_sha256?: string;
-  source_tree_sha256?: string;
-  typescript?: string;
-  bundle?: { path: string; sha256: string; bytes?: number };
-  public_package_selection?: {
-    script?: string;
-    selected_package_count?: number | null;
-    includes_compiler: boolean;
-    note?: string;
-  };
-  prototypes?: Array<{
-    name: string;
-    entry: string;
-    entry_sha256: string;
-    profile: string;
-    component_name: string;
-    generated_source: string;
-    generated_sha256: string;
-    generated_imports?: string[];
-  }>;
+  note?: string;
 }
 
 export interface DisplayState {
