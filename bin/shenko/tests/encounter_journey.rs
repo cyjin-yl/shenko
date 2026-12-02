@@ -24,10 +24,8 @@
 //! host cannot hear the test and the test cannot hear it.
 #![cfg(unix)]
 
-#[allow(dead_code)]
 #[path = "support/process_runtime.rs"]
 mod process_runtime;
-#[allow(dead_code)]
 #[path = "support/runtime_health.rs"]
 mod runtime_health;
 
@@ -48,7 +46,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use process_runtime::{OwnedProcess, append_json};
-use runtime_health::http_json;
+use runtime_health::{health, http_json};
 use serde_json::{Value, json};
 use shenko_encounter::{Card, LAN_GROUP, LAN_PORT, SignedCard, SubjectKey};
 use shenko_types::ids::EntityId;
@@ -386,7 +384,8 @@ fn start(
     OwnedProcess::spawn(&mut command, root, label)
 }
 
-/// Wait for the real UI and return the subject id it reports.
+/// Wait for the real UI (the same `/health` readiness as the other runtime
+/// journeys) and return the subject id it reports.
 fn ready(runtime: &mut OwnedProcess, root: &Path, port: u16, label: &str) -> Result<String> {
     let deadline = Instant::now() + Duration::from_secs(120);
     while Instant::now() < deadline {
@@ -396,7 +395,9 @@ fn ready(runtime: &mut OwnedProcess, root: &Path, port: u16, label: &str) -> Res
                 log_tail(root, label)
             );
         }
-        if let Ok(value) = http_json(port, "/api/self", None)
+        if let Ok(status) = health(port)
+            && status["status"] == "ok"
+            && let Ok(value) = http_json(port, "/api/self", None)
             && let Some(subject) = value["subject_id"].as_str()
         {
             return Ok(subject.to_string());
