@@ -482,11 +482,7 @@ function ContentRevisionDisclosureView({ revision }: { revision: ContentRevision
 function compilerLabel(compiler: BuildManifest['compiler'] | undefined): string {
   if (!compiler) return t('compiler.missing');
   const runtime = compiler.runtime_imported === true ? t('compiler.imported') : t('compiler.notImported');
-  if (compiler.status !== 'build_time_compiled') return t('compiler.status', { status: compiler.status, runtime });
-  const names = (compiler.prototypes ?? []).map((prototype) => prototype.name);
-  const profile = compiler.profile ?? t('compiler.profileUnknown');
-  if (names.length === 0) return t('compiler.noPrototypes', { profile, runtime });
-  return t('compiler.prototypes', { count: names.length, names: names.join(', '), profile, runtime });
+  return t('compiler.status', { status: compiler.status, runtime });
 }
 
 function Fact({ label, value, mono = false }: { label: string; value: string; mono?: boolean }) {

@@ -34,7 +34,7 @@ async function snapshot() {
   }
   await visit(path.join(web, 'src'));
   await visit(path.join(web, 'tests'));
-  for (const name of ['build.mjs', 'compiler.mjs', 'upstream-pin.json', 'package.json', 'pnpm-lock.yaml', 'tsconfig.json'])
+  for (const name of ['build.mjs', 'upstream-pin.json', 'package.json', 'pnpm-lock.yaml', 'tsconfig.json'])
     files.push(path.join(web, name));
   const result = {};
   for (const file of files.sort())
@@ -44,7 +44,6 @@ async function snapshot() {
 await mkdir(evidence, { recursive: true });
 const buildReceipt = await json(buildReceiptPath);
 const manifest = await json(path.join(assets, 'build-manifest.json'));
-const generation = await json(path.join(web, 'generated/prototypes/manifest.json'));
 const pin = await json(path.join(web, 'upstream-pin.json'));
 const sourceBefore = await snapshot();
 assert.equal(buildReceipt.passed, true, 'normal build must actually have completed');
@@ -54,9 +53,9 @@ assert.equal(pin.commit, buildReceipt.upstreamCandidate);
 assert.equal(pin.commit, manifest.upstream.commit);
 assert.equal(pin.lock_sha256, hash(await readFile(path.join(upstream, 'pnpm-lock.yaml'))));
 assert.equal(manifest.realisation.adapter.some((item) => item.family === 'tree'), true);
-assert.deepEqual(manifest.realisation.compiled, ['transport-badge', 'message-bubble']);
-assert.equal(generation.runtime_imported, false);
-assert.equal(generation.source_tree_sha256, manifest.compiler.source_tree_sha256);
+assert.deepEqual(manifest.realisation.compiled, []);
+assert.deepEqual(manifest.realisation.adapter.filter((item) => item.prototype).map((item) => item.prototype), pin.own_prototypes);
+assert.equal(manifest.compiler.runtime_imported, false);
 for (const [name, artifact] of Object.entries(manifest.artifacts))
   assert.equal(hash(await readFile(path.join(assets, name))), artifact.sha256, name);
 const manifestHash = hash(await readFile(path.join(assets, 'build-manifest.json')));

@@ -6465,7 +6465,7 @@
       "implementation_refs": [
         "crates/shenko-ui/src/index.html#id:theme-bootstrap",
         "crates/shenko-ui/src/static/app.css#selector::root::property:--radius",
-        "crates/shenko-ui/web/tests/prototypes.test.mjs#test::every declared Shenko prototype was compiled from the authored source bytes"
+        "crates/shenko-ui/web/tests/prototypes.test.mjs#test::every pinned Shenko Prototype is authored source adapted at runtime"
       ],
       "evidence": [
         "node --test crates/shenko-ui/web/tests/prototypes.test.mjs：4 条全通过（构建产物与源无偏差、编译器溯源）——同上真实构建",

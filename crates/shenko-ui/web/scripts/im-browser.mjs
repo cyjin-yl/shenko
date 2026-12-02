@@ -41,7 +41,7 @@ async function snapshot() {
   }
   await visit(path.join(web, 'src'));
   await visit(path.join(web, 'tests'));
-  for (const name of ['build.mjs', 'compiler.mjs', 'upstream-pin.json', 'package.json', 'pnpm-lock.yaml', 'tsconfig.json'])
+  for (const name of ['build.mjs', 'upstream-pin.json', 'package.json', 'pnpm-lock.yaml', 'tsconfig.json'])
     files.push(path.join(web, name));
   const result = {};
   for (const file of files.sort()) result[path.relative(application, file).split(path.sep).join('/')] = hash(await readFile(file));

@@ -35,11 +35,12 @@ if (!/^\d+\.\d+\.\d+$/.test(requiredNode)) {
 if (process.version !== `v${requiredNode}`) {
   throw new Error(`Node v${requiredNode} required by ${nodePinPath}; running ${process.version}`);
 }
-const prototypesOnly = process.argv.includes('--prototypes-only');
+// `--link-only` links the pinned packages so `tsc` can resolve them, and stops.
+const linkOnly = process.argv.includes('--link-only');
 // A full generation must carry its upstream build evidence. Refuse a missing
-// or incomplete receipt before replacing any compiler, chunks or static bytes.
+// or incomplete receipt before replacing any chunks or static bytes.
 let upstreamBuild = null;
-if (!prototypesOnly) {
+if (!linkOnly) {
   const receiptPath = process.env.PROTO_UI_BUILD_RECEIPT;
   if (!receiptPath) {
     throw new Error('PROTO_UI_BUILD_RECEIPT must name the real public-closure build receipt before publishing static assets');
@@ -57,7 +58,6 @@ if (!prototypesOnly) {
   };
 }
 const { build } = await import('esbuild');
-const { compileShenkoPrototypes, PROTOTYPE_OUTPUT_RELATIVE } = await import('./compiler.mjs');
 
 const crateRoot = resolve(webRoot, '..');
 const staticDir = join(crateRoot, 'src', 'static');
@@ -81,10 +81,6 @@ const sourceAssets = [
   'packages/adapters/react/dist/index.js',
   ...pin.adopted_families.map((family) => `packages/prototypes/shadcn/dist/${family}/index.js`),
   'packages/cli/bin/proto-ui.js',
-  // The compiler ships as reviewed TypeScript source only; ./compiler.mjs
-  // re-audits these same inputs before bundling them for the build.
-  'packages/compiler/package.json',
-  'packages/compiler/src/index.ts',
 ];
 for (const relative of sourceAssets) {
   if (!existsSync(join(sourceRoot, relative))) throw new Error(`Missing audited upstream artifact: ${relative}`);
@@ -142,16 +138,8 @@ for (const entry of pin.packages) {
   }
 }
 
-// Compile Shenko's own Prototypes with the reviewed compiler before the app
-// bundle runs: main.tsx imports the generated React DOM source, never the
-// compiler. `--prototypes-only` is the documented prerequisite for `tsc`.
-const compilerRecord = await compileShenkoPrototypes({ sourceRoot, webRoot, pin });
-console.log(
-  `Shenko prototypes compiled by Proto-UI ${pin.commit} (${compilerRecord.profile}): ` +
-    compilerRecord.prototypes.map((prototype) => prototype.name).join(', '),
-);
-if (prototypesOnly) {
-  console.log(`Prototype sources written under ${PROTOTYPE_OUTPUT_RELATIVE}/; skipped bundling`);
+if (linkOnly) {
+  console.log(`Linked Proto-UI ${pin.commit} packages; skipped bundling`);
   process.exit(0);
 }
 
@@ -254,13 +242,16 @@ const manifest = {
   },
   packages: pin.packages,
   adopted_families: pin.adopted_families,
-  // Which way each piece of the UI is realised, so "compiled" is never a
-  // blanket claim: Shenko's own Prototypes are compiler output; every adopted
-  // upstream family still runs through the runtime adapter until the pinned
-  // compiler accepts it (shenko#335 records the blockers per family).
+  // Which way each piece of the UI is realised. Nothing is compiled: upstream
+  // retired the compiler Shenko used, and decision 0010 keeps every family and
+  // Shenko's own Prototypes on the runtime adapter until the new compiler
+  // compiles these same source files unchanged.
   realisation: {
-    compiled: compilerRecord.prototypes.map((prototype) => prototype.name),
-    adapter: pin.adopted_families.map((family) => ({ family, mode: 'adapter', compiler_blocker: 'shenko#335' })),
+    compiled: [],
+    adapter: [
+      ...pin.own_prototypes.map((prototype) => ({ prototype, owner: 'shenko', mode: 'adapter' })),
+      ...pin.adopted_families.map((family) => ({ family, mode: 'adapter' })),
+    ],
   },
   adoption: {
     runtime: 'createReactAdapter({ ...React, createPortal })',
@@ -273,27 +264,10 @@ const manifest = {
       api_baseline: 'shadcn-ui/ui@f31ed81983653919dd4fe77aee4b4859f610f1dc',
     },
   },
-  // Facts, not intentions: the compiled set, exact inputs and generated
-  // digests above are what this build actually consumed.
   compiler: {
-    status: compilerRecord.status,
-    runtime_imported: compilerRecord.runtime_imported,
-    profile: compilerRecord.profile,
-    package: compilerRecord.package,
-    package_sha256: compilerRecord.package_sha256,
-    entry: compilerRecord.entry,
-    entry_sha256: compilerRecord.entry_sha256,
-    source_tree_sha256: compilerRecord.source_tree_sha256,
-    typescript: compilerRecord.typescript,
-    bundle: compilerRecord.bundle,
-    resolutions: compilerRecord.resolutions,
-    public_package_selection: {
-      script: 'scripts/build/public-packages.mjs',
-      selected_package_count: upstreamBuild?.selected_package_count ?? null,
-      includes_compiler: pin.compiler.public_package_selection === true,
-      note: 'The compiler exports TypeScript source only and is private, so it is never one of the built public packages; Shenko compiles it at build time instead.',
-    },
-    prototypes: compilerRecord.prototypes,
+    status: pin.compiler.status,
+    runtime_imported: false,
+    note: pin.compiler.note,
   },
   toolchain: {
     node: process.version,
