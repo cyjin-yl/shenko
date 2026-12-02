@@ -2713,8 +2713,26 @@ async fn execute_step(
     let events = input.events.as_slice();
     let auto_defer_review_after = (!publication_intents.is_empty())
         .then(|| chrono::Utc::now() + chrono::Duration::seconds(20));
-    let event_dispositions: Vec<EventDisposition> =
-        dispositions_for_events(events, &mut authored, auto_defer_review_after);
+    let mut event_dispositions = Vec::with_capacity(events.len());
+    let mut skipped_prior_dispositions = 0usize;
+    for disposition in dispositions_for_events(events, &mut authored, auto_defer_review_after) {
+        if store
+            .event_disposition_commit(state.agent_id, disposition.event_id)?
+            .is_some()
+        {
+            skipped_prior_dispositions += 1;
+            continue;
+        }
+        event_dispositions.push(disposition);
+    }
+    if skipped_prior_dispositions > 0 {
+        warn!(
+            seq,
+            skipped_prior_dispositions,
+            remaining_dispositions = event_dispositions.len(),
+            "skipping already terminally disposed lineage events carried in frozen S0"
+        );
+    }
 
     // The live steers this result actually adopted. Each one is sealed on
     // its own, bound to the admitted submission and to the event that
