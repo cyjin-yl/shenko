@@ -552,6 +552,11 @@ pub enum InferenceRetryFact {
     /// SAME sealed step may be armed. This is reconciliation, not a blind
     /// replay: the old request id is never re-used.
     DispatchLost { reason: String },
+    /// An operator explicitly confirmed the original uncertain request
+    /// terminated and authorized a new attempt of the same sealed step.
+    /// The original request attempt and its `Unknown` evidence remain
+    /// immutable; only a fresh request identity may be armed.
+    OperatorReconciled { reason: String },
 }
 
 impl SubjectRetryEvidence {
@@ -564,6 +569,7 @@ impl SubjectRetryEvidence {
                         http_status: 429 | 502 | 503 | 504
                     }
                     | InferenceRetryFact::DispatchLost { .. }
+                    | InferenceRetryFact::OperatorReconciled { .. }
             )
     }
 }

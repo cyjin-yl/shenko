@@ -56,7 +56,7 @@ fn receipt(subject: &SubjectLoopState, attempt: &SubjectRequestAttempt, status: 
             profile_id: binding.profile_id().into(),
             profile_revision: binding.profile_revision(),
             api_version: binding.api_version().map(str::to_owned),
-            max_tokens: input.payload.max_tokens.unwrap_or_else(|| binding.default_max_tokens()),
+            max_tokens: binding.effective_wire_max_tokens(input.payload.max_tokens),
             native_options: input.payload.native_options.clone(),
             provider_binding: binding.clone(),
         },
@@ -216,6 +216,121 @@ async fn the_live_loop_stops_on_unknown_dispatch_debt_without_a_second_request()
         assert_eq!(head.committed_step_no, 0, "the head advanced past unknown debt");
         assert_eq!(step.state, SubjectStepState::RetryPending);
     }
+}
+
+/// Explicit operator reconciliation (`DispatchLost -> OperatorReconciled`)
+/// unblocks the halted loop, keeps the original `Unknown` attempt immutable,
+/// and arms a brand-new request identity on the next pass while leaving
+/// unreconciled `DispatchLost` halted across restarts.
+#[tokio::test]
+async fn operator_reconciliation_unblocks_dispatch_lost_and_keeps_original_unknown_immutable() {
+    let (dir, store, agent) = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (wires_tx, mut wires_rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(serve(listener, vec![("200 OK", observing_body())], wires_tx));
+
+    let (_old_broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint.clone(), "reconcile-fixture".into()),
+        1,
+    )
+    .unwrap();
+    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle);
+    let attempt = arm(&mut subject).await;
+    store.mark_subject_request_dispatched(attempt.request_id).unwrap();
+    receipt(&subject, &attempt, InferenceStatus::Failed, TerminationKind::Unknown);
+    let prior = store.subject_request_attempt(attempt.request_id).unwrap().unwrap();
+    drop(subject);
+    drop(store);
+
+    // First reopen converts AwaitingModel -> RetryPending(DispatchLost) and halts.
+    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
+    let (_b1, h1) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint.clone(), "reconcile-fixture".into()),
+        1,
+    )
+    .unwrap();
+    let subject = state(store.clone(), agent).unwrap().with_broker(h1);
+    let err1 = tokio::time::timeout(
+        Duration::from_secs(10),
+        super::super::run_subject_loop(subject, CancellationToken::new()),
+    )
+    .await
+    .expect("first reopen halts on dispatch_lost")
+    .expect_err("dispatch_lost must halt the loop");
+    assert!(err1.to_string().contains("unreconciled dispatch debt"), "err1={err1}");
+
+    // Second reopen WITHOUT operator reconciliation still halts and never sends a second request.
+    let (_b2, h2) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint.clone(), "reconcile-fixture".into()),
+        1,
+    )
+    .unwrap();
+    let subject = state(store.clone(), agent).unwrap().with_broker(h2);
+    let err2 = tokio::time::timeout(
+        Duration::from_secs(10),
+        super::super::run_subject_loop(subject, CancellationToken::new()),
+    )
+    .await
+    .expect("second reopen still halts on unreconciled dispatch_lost")
+    .expect_err("unreconciled dispatch_lost must stay halted across restarts");
+    assert!(err2.to_string().contains("unreconciled dispatch debt"), "err2={err2}");
+    assert_eq!(store.subject_request_attempts_for_step(agent, attempt.step_id).unwrap().len(), 1);
+
+    // Explicit operator reconciliation transitions DispatchLost -> OperatorReconciled.
+    let reconciled = store
+        .reconcile_subject_dispatch_debt(agent, "operator confirmed local vLLM terminated")
+        .unwrap();
+    assert_eq!(reconciled.state, SubjectStepState::RetryPending);
+    assert_eq!(reconciled.active_request_id, Some(attempt.request_id));
+    let proof: SubjectRetryEvidence = serde_json::from_slice(
+        &store.cas.read_object(&reconciled.retry_reason_ref.as_ref().unwrap().digest).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(proof.request_id, attempt.request_id);
+    assert!(matches!(proof.fact, InferenceRetryFact::OperatorReconciled { .. }));
+
+    // Next loop pass resumes cleanly under a brand-new request id and commits step 1.
+    let (broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint, "reconcile-fixture".into()),
+        1,
+    )
+    .unwrap();
+    let broker_task = tokio::spawn(broker.run());
+    let subject = state(store.clone(), agent).unwrap().with_broker(handle);
+    let cancel = CancellationToken::new();
+    let loop_task = tokio::spawn(super::super::run_subject_loop(subject, cancel.clone()));
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let (head, _) = store.load_subject(agent).unwrap();
+            if head.committed_step_no >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("reconciled step must resume and commit");
+    cancel.cancel();
+    let stopped = tokio::time::timeout(Duration::from_secs(10), loop_task)
+        .await
+        .expect("loop settles cleanly after cancel");
+    assert!(matches!(&stopped, Ok(Ok(()))), "unexpected stop: {stopped:?}");
+    server.abort();
+    broker_task.abort();
+
+    assert!(wires_rx.try_recv().is_ok(), "reconciled retry reached provider");
+    let attempts = store.subject_request_attempts_for_step(agent, attempt.step_id).unwrap();
+    assert_eq!(attempts.len(), 2, "must preserve original attempt and arm one fresh attempt");
+    assert_eq!(attempts[0].request_id, attempt.request_id);
+    assert_ne!(attempts[1].request_id, attempt.request_id);
+    let retained = store.subject_request_attempt(attempt.request_id).unwrap().unwrap();
+    assert_eq!(retained.state, prior.state);
+    assert_eq!(retained.attempt_id, prior.attempt_id);
+    assert_eq!(
+        retained.terminal.as_ref().and_then(|t| t.result_ref.as_ref()),
+        prior.terminal.as_ref().and_then(|t| t.result_ref.as_ref()),
+    );
 }
 
 #[tokio::test]
@@ -884,7 +999,7 @@ async fn quota_selection_prepares_alternate_model_and_reopens_original_seal() {
         .with_model_capabilities(Some(ProviderCapabilities {
             binding: configured_binding.clone(), max_context_tokens: Some(1), vision: None,
         }));
-    subject.max_tokens = 73;
+    subject.max_tokens = Some(73);
     let step_id = subject.step.step_id;
     let cancel = CancellationToken::new();
     let mut execution = Box::pin(execute_step(1, &[], &mut subject, &cancel));
@@ -963,7 +1078,7 @@ async fn quota_selection_prepares_alternate_model_and_reopens_original_seal() {
         &terminal.result_ref.as_ref().unwrap().digest,
     ).unwrap()).unwrap();
     assert_eq!(result.effective.provider_binding, selected_binding);
-    assert_eq!(result.effective.max_tokens, 73);
+    assert_eq!(result.effective.max_tokens, Some(73));
     handle.request_stop();
     tokio::time::timeout(Duration::from_secs(5), broker_task).await.unwrap().unwrap();
     assert!(registry.uninstall(selected_binding.profile_id(), alternate_epoch));
@@ -977,7 +1092,7 @@ async fn quota_selection_prepares_alternate_model_and_reopens_original_seal() {
         .with_model_capabilities(Some(ProviderCapabilities {
             binding: configured_binding, max_context_tokens: Some(1), vision: None,
         }));
-    resumed.max_tokens = 999;
+    resumed.max_tokens = Some(999);
     assert!(tokio::time::timeout(Duration::from_secs(5),
         execute_step(1, &[], &mut resumed, &CancellationToken::new()),
     ).await.unwrap().unwrap().is_some());
@@ -1288,7 +1403,7 @@ async fn quota_anthropic_effort_matches_wire_and_preserves_original_resume() {
         .with_model_capabilities(Some(ProviderCapabilities {
             binding: binding.clone(), max_context_tokens: Some(32768), vision: None,
         })).with_hooks(hooks.clone());
-    subject.max_tokens = 73;
+    subject.max_tokens = Some(73);
     let implicit_profile = subject.bind_context_profile().unwrap();
     let stopped = tokio::time::timeout(Duration::from_secs(5),
         execute_step(1, &[], &mut subject, &CancellationToken::new()),
@@ -1345,7 +1460,7 @@ async fn quota_anthropic_effort_matches_wire_and_preserves_original_resume() {
     policy.revision += 1;
     policy.profiles[0].max_output_tokens = std::num::NonZeroU32::new(61);
     store.record_quota_policy(&policy, chrono::Utc::now()).unwrap();
-    subject.max_tokens = 901;
+    subject.max_tokens = Some(901);
     let cancel = CancellationToken::new();
     let mut execution = Box::pin(execute_step(1, &[], &mut subject, &cancel));
     let wire = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1385,7 +1500,7 @@ async fn quota_anthropic_effort_matches_wire_and_preserves_original_resume() {
         &terminal.result_ref.as_ref().unwrap().digest,
     ).unwrap()).unwrap();
     assert_eq!(result.effective.native_options, input.payload.native_options);
-    assert_eq!(result.effective.max_tokens, 61);
+    assert_eq!(result.effective.max_tokens, Some(61));
     handle.request_stop();
     tokio::time::timeout(Duration::from_secs(5), broker_task).await.unwrap().unwrap();
     drop((subject, handle, store));
@@ -1394,7 +1509,7 @@ async fn quota_anthropic_effort_matches_wire_and_preserves_original_resume() {
     let (_offline, handle) = Broker::offline().unwrap();
     super::super::restore_inference_accounting(&reopened, agent, &handle).unwrap();
     let mut resumed = state(reopened.clone(), agent).unwrap().with_broker(handle.clone()).with_hooks(hooks);
-    resumed.max_tokens = 999;
+    resumed.max_tokens = Some(999);
     assert!(tokio::time::timeout(Duration::from_secs(5),
         execute_step(1, &[], &mut resumed, &CancellationToken::new()),
     ).await.unwrap().unwrap().is_some());

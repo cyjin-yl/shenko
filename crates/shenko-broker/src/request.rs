@@ -141,6 +141,23 @@ impl ProviderBinding {
         }
     }
 
+    /// The exact output cap transmitted on the wire (`None` means omitted so
+    /// the backend governs output up to its context limit; Anthropic Messages
+    /// strictly requires a numeric `max_tokens` field).
+    pub fn effective_wire_max_tokens(&self, requested: Option<u64>) -> Option<u64> {
+        match self {
+            Self::Anthropic { default_max_tokens, .. } => {
+                Some(requested.unwrap_or(*default_max_tokens))
+            }
+            Self::Profile { profile, .. }
+                if profile.api_protocol() == crate::compat::ApiProtocol::AnthropicMessages =>
+            {
+                Some(requested.unwrap_or(profile.default_max_tokens))
+            }
+            Self::Stub { .. } | Self::Local { .. } | Self::Profile { .. } => requested,
+        }
+    }
+
     /// The local transport's total observation limit. Reaching it never
     /// proves that the remote generation stopped or permits a replay.
     pub fn local_request_timeout_ms(&self) -> Option<u64> {
@@ -495,7 +512,8 @@ pub struct EffectiveInference {
     pub profile_id: String,
     pub profile_revision: u32,
     pub api_version: Option<String>,
-    pub max_tokens: u64,
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
     pub native_options: BTreeMap<String, serde_json::Value>,
 }
 
@@ -505,10 +523,7 @@ impl EffectiveInference {
             && self.profile_id == binding.profile_id()
             && self.profile_revision == binding.profile_revision()
             && self.api_version.as_deref() == binding.api_version()
-            && self.max_tokens
-                == payload
-                    .max_tokens
-                    .unwrap_or_else(|| binding.default_max_tokens())
+            && self.max_tokens == binding.effective_wire_max_tokens(payload.max_tokens)
             && self.native_options == payload.native_options
     }
 
@@ -518,9 +533,8 @@ impl EffectiveInference {
             profile_revision: req.provider_binding.profile_revision(),
             api_version: req.provider_binding.api_version().map(str::to_owned),
             max_tokens: req
-                .payload
-                .max_tokens
-                .unwrap_or_else(|| req.provider_binding.default_max_tokens()),
+                .provider_binding
+                .effective_wire_max_tokens(req.payload.max_tokens),
             provider_binding: req.provider_binding.clone(),
             native_options: req.payload.native_options.clone(),
         }

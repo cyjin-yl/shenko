@@ -337,8 +337,11 @@ impl Store {
         let estimate = number(context, "estimated_input_tokens")?;
         let budget = number(context, "budget_input_tokens")?;
         let output = number(context, "reserved_output_tokens")?;
+        let next_max_tokens = next.pointer("/payload/max_tokens").and_then(Value::as_u64);
+        let parent_max_tokens = parent.pointer("/payload/max_tokens").and_then(Value::as_u64);
         if budget < estimate
-            || next.pointer("/payload/max_tokens").and_then(Value::as_u64) != Some(output)
+            || next_max_tokens != parent_max_tokens
+            || next_max_tokens.is_some_and(|max| max != output)
         {
             return Err(invalid(
                 "final estimate/charged budget/output reservation disagree",

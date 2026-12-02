@@ -55,7 +55,7 @@ async fn subject_attachment_png_original_survives_staging_reopen_seal_and_wire()
     retained_original(&store, &attachment.digest);
     let mut subject = state(store.clone(), agent).unwrap().with_broker(handle)
         .with_model_capabilities(Some(caps(binding.clone())));
-    subject.max_tokens = 64;
+    subject.max_tokens = Some(64);
     let prepared = prepare_context(&mut subject, &[event.clone()]).unwrap().unwrap();
     assert_eq!(image_count(&prepared.payload), 1, "same digest has one actual image input");
     assert_eq!(prepared.context.payload_layout.as_ref().unwrap().vision_tokens, 6);
@@ -70,7 +70,7 @@ async fn subject_attachment_png_original_survives_staging_reopen_seal_and_wire()
     let (_broker, handle) = Broker::with_anthropic_provider(provider.clone(), 1).unwrap();
     let mut subject = state(store.clone(), agent).unwrap().with_broker(handle)
         .with_model_capabilities(Some(caps(binding.clone())));
-    subject.max_tokens = 64;
+    subject.max_tokens = Some(64);
     let replay = prepare_context(&mut subject, &[]).unwrap().unwrap();
     assert_eq!(serde_json::to_value(&replay.payload).unwrap(), before);
     assert_eq!(replay.events, vec![event.clone()]);
@@ -141,7 +141,7 @@ fn subject_attachment_unknown_nonvision_unvalidated_and_other_ingress_stay_text(
     let mut event = message("附件事实");
     event.payload["attachment_refs"] = serde_json::json!([valid, bad, jpeg]);
     let mut subject = state(store.clone(), agent).unwrap().with_broker(handle);
-    subject.max_tokens = 64;
+    subject.max_tokens = Some(64);
     for capabilities in [None, Some(ProviderCapabilities { vision: None, ..caps(binding.clone()) }),
         Some(ProviderCapabilities { vision: Some(ProviderVisionCaps { patch_px: 0, max_image_context: 32768 }), ..caps(binding.clone()) })] {
         subject.model_capabilities = capabilities.map(Arc::new);
@@ -161,7 +161,7 @@ fn subject_attachment_unknown_nonvision_unvalidated_and_other_ingress_stay_text(
     let (_broker, handle) = Broker::offline().unwrap();
     let capabilities = caps(handle.binding().clone());
     let mut other = state(other_store, other_agent).unwrap().with_broker(handle).with_model_capabilities(Some(capabilities));
-    other.max_tokens = 64;
+    other.max_tokens = Some(64);
     assert_eq!(image_count(&prepare_context(&mut other, &[ordinary]).unwrap().unwrap().payload), 0);
 }
 
@@ -174,7 +174,7 @@ fn subject_attachment_image_budget_and_exact_provider_binding_reject_before_seal
     let mut event = message("图像预算");
     event.payload["attachment_refs"] = serde_json::json!([attachment]);
     let mut subject = state(store.clone(), agent).unwrap().with_broker(handle).with_model_capabilities(Some(caps(binding.clone())));
-    subject.max_tokens = 64;
+    subject.max_tokens = Some(64);
     let prepared = prepare_context(&mut subject, &[event.clone()]).unwrap().unwrap();
     let charge = prepared.context.budget_input_tokens.unwrap();
     subject.model_capabilities = Some(Arc::new(ProviderCapabilities {
@@ -222,7 +222,7 @@ fn subject_attachment_excess_idat_is_rejected_under_parent_process_deadline() {
     let mut event = message("过量压缩数据");
     event.payload["attachment_refs"] = serde_json::json!([attachment]);
     let mut subject = state(store, agent).unwrap().with_broker(handle).with_model_capabilities(Some(capabilities));
-    subject.max_tokens = 64;
+    subject.max_tokens = Some(64);
     let prepared = prepare_context(&mut subject, &[event]).unwrap().unwrap();
     assert_eq!(image_count(&prepared.payload), 0);
     assert!(serde_json::to_string(&prepared.payload).unwrap().contains("未通过有界静态栅格解码验证"));
@@ -250,7 +250,7 @@ fn subject_attachment_iend_and_ancillary_checksums_are_strict() {
     let mut event = message("完整结束块验证");
     event.payload["attachment_refs"] = serde_json::to_value(references).unwrap();
     let mut subject = state(store, agent).unwrap().with_broker(handle).with_model_capabilities(Some(capabilities));
-    subject.max_tokens = 64;
+    subject.max_tokens = Some(64);
     let prepared = prepare_context(&mut subject, &[event]).unwrap().unwrap();
     assert_eq!(image_count(&prepared.payload), 1, "valid ancillary control admits; bad critical/ancillary CRCs stay text");
     assert_eq!(prepared.context.payload_layout.unwrap().vision_tokens, 6);
@@ -263,7 +263,7 @@ async fn subject_attachment_plain_history_survives_with_typed_png_but_malformed_
     let (_broker, handle) = Broker::offline().unwrap();
     let capabilities = caps(handle.binding().clone());
     let mut subject = state(store.clone(), agent).unwrap().with_broker(handle).with_model_capabilities(Some(capabilities));
-    subject.max_tokens = 64;
+    subject.max_tokens = Some(64);
     let attachment = store.seal_web_attachment(&png_bytes(), "alongside.png", "image/png").unwrap();
     let mut event = message("普通历史与图片同时保留");
     event.payload["attachment_refs"] = serde_json::json!([attachment]);
@@ -313,7 +313,7 @@ fn subject_attachment_negative_cache_keeps_repeated_length_and_typed_array_stric
         let mut event = message("重复无效 PNG 的长度必须一致");
         event.payload["attachment_refs"] = serde_json::json!([bad, conflicting]);
         let mut subject = state(store, agent).unwrap().with_broker(handle).with_model_capabilities(Some(capabilities));
-        subject.max_tokens = 64;
+        subject.max_tokens = Some(64);
         let error = prepare_context(&mut subject, &[event]).err().expect("conflicting repeated length must reject even after failed decode");
         assert!(error.to_string().contains("conflicting admitted length"));
     }
@@ -346,7 +346,7 @@ fn assert_first_cas_length_and_existence(vision: bool, media_type: &str) {
         let mut event = message("一致但错误的声明不能成为已验证身份");
         event.payload["attachment_refs"] = serde_json::json!([attachment, attachment]);
         let mut subject = state(store, agent).unwrap().with_broker(handle).with_model_capabilities(Some(capabilities));
-        subject.max_tokens = 64;
+        subject.max_tokens = Some(64);
         let error = prepare_context(&mut subject, &[event]).err()
             .expect("the first alias must match existing CAS length before any fallback");
         assert!(error.to_string().contains("original missing or differs from admitted length"));

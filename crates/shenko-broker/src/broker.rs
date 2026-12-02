@@ -1350,7 +1350,17 @@ pub(crate) fn capabilities_from_snapshot(
             capabilities = Some(observed);
         }
     }
-    if let Some(capabilities) = capabilities {
+    if let Some(mut capabilities) = capabilities {
+        if capabilities.vision.is_none() && matches!(binding, ProviderBinding::Local { .. }) {
+            let patch_env = std::env::var("SHENKO_LOCAL_MODEL_VISION_PATCH_PX").ok();
+            let max_img_env = std::env::var("SHENKO_LOCAL_MODEL_VISION_MAX_IMAGE_CONTEXT").ok();
+            capabilities.vision = parse_local_vision_caps_from(
+                patch_env.as_deref(),
+                max_img_env.as_deref(),
+                capabilities.max_context_tokens,
+            )
+            .map_err(|error| InvalidModelMetadata(error.to_string()))?;
+        }
         return Ok(capabilities);
     }
     Err(ProtocolError::new(
@@ -1358,6 +1368,41 @@ pub(crate) fn capabilities_from_snapshot(
         ErrorScope::Request,
         RetryStrategy::NewRevision,
     ).with_details(serde_json::json!({ "model": binding.model(), "has_more": has_more })).into())
+}
+
+/// Optional explicit operator-declared vision envelope for local OpenAI-compatible
+/// endpoints (e.g. vLLM) whose `/v1/models` omits `patch_px` / `max_image_context`.
+/// Never inferred from a model name: when unset, vision remains `None` (Decision 0008).
+fn parse_local_vision_caps_from(
+    patch_px_raw: Option<&str>,
+    max_image_context_raw: Option<&str>,
+    max_context_tokens: Option<u32>,
+) -> Result<Option<ProviderVisionCaps>> {
+    let patch_px_raw = patch_px_raw.map(str::trim).filter(|value| !value.is_empty());
+    let max_image_context_raw = max_image_context_raw
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if patch_px_raw.is_none() && max_image_context_raw.is_none() {
+        return Ok(None);
+    }
+    let patch_px: u32 = patch_px_raw
+        .ok_or_else(|| anyhow!("SHENKO_LOCAL_MODEL_VISION_PATCH_PX is required when declaring local vision"))?
+        .parse()
+        .map_err(|_| anyhow!("SHENKO_LOCAL_MODEL_VISION_PATCH_PX must be a positive integer"))?;
+    ensure!(patch_px > 0, "SHENKO_LOCAL_MODEL_VISION_PATCH_PX must be >= 1");
+    let max_image_context = match max_image_context_raw {
+        Some(raw) => {
+            let parsed: u32 = raw
+                .parse()
+                .map_err(|_| anyhow!("SHENKO_LOCAL_MODEL_VISION_MAX_IMAGE_CONTEXT must be a positive integer"))?;
+            ensure!(parsed > 0, "SHENKO_LOCAL_MODEL_VISION_MAX_IMAGE_CONTEXT must be >= 1");
+            parsed
+        }
+        None => max_context_tokens.ok_or_else(|| {
+            anyhow!("SHENKO_LOCAL_MODEL_VISION_MAX_IMAGE_CONTEXT is required when model metadata omits max_context_tokens")
+        })?,
+    };
+    Ok(Some(ProviderVisionCaps { max_image_context, patch_px }))
 }
 
 /// The provider runtime selected from the environment.
@@ -2807,5 +2852,20 @@ mod tests {
         assert!(parse_broker_max_concurrent(Some("0")).is_err());
         assert!(parse_broker_max_concurrent(Some("")).is_err());
         assert!(parse_broker_max_concurrent(Some("abc")).is_err());
+    }
+
+    #[test]
+    fn parse_local_vision_caps_requires_explicit_positive_values() {
+        assert_eq!(parse_local_vision_caps_from(None, None, Some(409600)).unwrap(), None);
+        let fallback = parse_local_vision_caps_from(Some("28"), None, Some(409600))
+            .unwrap()
+            .unwrap();
+        assert_eq!(fallback, ProviderVisionCaps { max_image_context: 409600, patch_px: 28 });
+        let explicit = parse_local_vision_caps_from(Some("28"), Some("65536"), Some(409600))
+            .unwrap()
+            .unwrap();
+        assert_eq!(explicit, ProviderVisionCaps { max_image_context: 65536, patch_px: 28 });
+        assert!(parse_local_vision_caps_from(Some("0"), None, Some(409600)).is_err());
+        assert!(parse_local_vision_caps_from(None, Some("65536"), Some(409600)).is_err());
     }
 }

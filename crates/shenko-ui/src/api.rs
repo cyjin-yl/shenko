@@ -179,6 +179,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/steps/{id}", get(step_detail_handler))
         .route("/api/config", get(config_handler))
         .route("/api/self", get(self_status_handler))
+        .route("/api/subject/reconcile", post(subject_reconcile_handler))
         .route("/api/context", get(context_handler))
         .route("/api/config/namespaces", get(config_namespaces_handler))
         .route("/api/config/entries", get(config_entries_handler))
@@ -211,6 +212,133 @@ pub fn router(state: ApiState) -> Router {
 // route's. There is no routine approval gate: a durable change receipt is
 // the record, adoption by consumers is separately observed.
 // ---------------------------------------------------------------------------
+
+#[derive(Default, Deserialize)]
+struct SubjectReconcileRequest {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+const DEFAULT_OPERATOR_RECONCILE_REASON: &str = "operator confirmed original request terminated";
+
+/// `POST /api/subject/reconcile` → owner-authenticated operator reconciliation
+/// for a subject step blocked on `DispatchLost` debt. Seals
+/// `OperatorReconciled` evidence while keeping the original `Unknown` attempt
+/// immutable so the supervised loop may arm a fresh request identity.
+async fn subject_reconcile_handler(
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> (axum::http::StatusCode, Json<Value>) {
+    use axum::http::StatusCode;
+    let Some(owner) = state.owner.as_ref() else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "code": "OWNER_UNAVAILABLE",
+                "error": "ownership is not installed, so operator reconciliation cannot be authenticated",
+            })),
+        );
+    };
+    match owner.actor(&headers) {
+        Ok(crate::owner::AuthenticatedActor::Owner { .. }) => {}
+        Ok(crate::owner::AuthenticatedActor::Participant) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "ok": false,
+                    "code": "OWNER_REQUIRED",
+                    "error": "operator reconciliation requires owner authentication",
+                })),
+            );
+        }
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "ok": false,
+                    "code": "OWNER_UNAVAILABLE",
+                    "error": error.to_string(),
+                })),
+            );
+        }
+    }
+    let request: SubjectReconcileRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        SubjectReconcileRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "code": "INVALID_REQUEST",
+                        "error": format!("invalid reconcile payload: {error}"),
+                    })),
+                );
+            }
+        }
+    };
+    let reason = request
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_OPERATOR_RECONCILE_REASON);
+    let Some(store) = state.store.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "code": "STORE_UNAVAILABLE",
+                "error": "subject store is not installed",
+            })),
+        );
+    };
+    let agent_id = match local_subject_id(store) {
+        Ok(id) => id,
+        Err(error) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "code": "SUBJECT_UNAVAILABLE",
+                    "error": error.to_string(),
+                })),
+            );
+        }
+    };
+    match store.reconcile_subject_dispatch_debt(agent_id, reason) {
+        Ok(step) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "step_no": step.step_no,
+                "step_id": step.step_id,
+                "state": "retry_pending",
+                "original_request_id": step.active_request_id,
+            })),
+        ),
+        Err(shenko_types::error::ShenkoError::Conflict(error)) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "code": "NOT_RECONCILABLE",
+                "error": error,
+            })),
+        ),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "ok": false,
+                "code": "RECONCILE_FAILED",
+                "error": error.to_string(),
+            })),
+        ),
+    }
+}
 
 /// Publish an owner-authenticated request into the installed native task
 /// ledger. This route never probes a pane or owns a separate SeatRuntime.
@@ -1804,6 +1932,146 @@ mod file_boundary_tests {
             ensure!(steps["items"].as_array().context("steps items")?.len() == 1);
 
             drop(config);
+            drop(store);
+            std::fs::remove_dir_all(dir)?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn subject_reconcile_endpoint_requires_owner_unblocks_dispatch_lost_and_rejects_non_debt()
+    -> anyhow::Result<()> {
+        use anyhow::{Context as _, ensure};
+        use axum::http::{HeaderMap, HeaderValue, StatusCode};
+        use shenko_types::{
+            ids::EntityId,
+            subject::{InferenceRetryFact, SubjectRetryEvidence, SubjectStepState},
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "shenko-api-reconcile-{}",
+                EntityId::new()
+            ));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            }
+            #[cfg(not(unix))]
+            std::fs::create_dir_all(&dir)?;
+
+            let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+            let agent = init_test_subject(&store)?;
+            let installation_id = store.ledger.ledger_id();
+            let delivery_path = crate::owner::prepare_owner_claim(&store, &dir, installation_id)?
+                .context("expected claim delivery file")?;
+            let delivery: Value = serde_json::from_slice(&std::fs::read(&delivery_path)?)?;
+            let cap = delivery["capability"].as_str().context("claim capability")?;
+            let claimed = crate::owner::claim_installation(&store, &dir, installation_id, cap)?;
+            let bearer = claimed.admin_bearer.context("owner admin bearer")?;
+
+            let state = ApiState::new()
+                .with_store(Arc::clone(&store))
+                .with_owner(OwnerState {
+                    store: Arc::clone(&store),
+                    installation_id,
+                    data_dir: dir.clone(),
+                });
+
+            // 1. Unauthenticated caller is refused (403).
+            let (status, Json(unauth)) = subject_reconcile_handler(
+                State(state.clone()),
+                HeaderMap::new(),
+                axum::body::Bytes::new(),
+            )
+            .await;
+            ensure!(status == StatusCode::FORBIDDEN && unauth["code"] == "OWNER_REQUIRED");
+
+            let mut owner_headers = HeaderMap::new();
+            owner_headers.insert("x-shenko-admin", HeaderValue::from_str(&bearer)?);
+
+            // 2. Authenticated owner on non-DispatchLost Planned step gets 409 Conflict.
+            let (status, Json(conflict)) = subject_reconcile_handler(
+                State(state.clone()),
+                owner_headers.clone(),
+                axum::body::Bytes::new(),
+            )
+            .await;
+            ensure!(status == StatusCode::CONFLICT && conflict["ok"] == false);
+
+            // 3. Stage a real RetryPending(DispatchLost) step and reconcile via POST handler.
+            let (_head, mut step) = store.load_subject(agent)?;
+            let original_req = EntityId::new();
+            let plan_ref = store
+                .cas
+                .seal_object(b"{}", "application/json", "input_plans", "subject_step_input", 15)?
+                .object;
+            let dl_bytes = serde_json::to_vec(&SubjectRetryEvidence {
+                request_id: original_req,
+                fact: InferenceRetryFact::DispatchLost {
+                    reason: "simulated transport timeout".into(),
+                },
+            })?;
+            let dl_ref = store
+                .cas
+                .seal_object(&dl_bytes, "application/json", "retry_evidence", "subject_retry_evidence", 1)?
+                .object;
+            step.state = SubjectStepState::RetryPending;
+            step.input_plan_ref = Some(plan_ref);
+            step.context_revision = Some(step.step_no);
+            step.active_request_id = Some(original_req);
+            step.retry_reason_ref = Some(dl_ref);
+            {
+                let conn = rusqlite::Connection::open(dir.join("shenko.db"))?;
+                conn.execute(
+                    "UPDATE subject_steps SET state = 'retry_pending', data = ?1 WHERE step_id = ?2",
+                    rusqlite::params![serde_json::to_string(&step)?, step.step_id.to_string()],
+                )?;
+            }
+
+            let (status, Json(ok_body)) = subject_reconcile_handler(
+                State(state.clone()),
+                owner_headers.clone(),
+                axum::body::Bytes::from_static(br#"{"reason":"operator verified vLLM stopped"}"#),
+            )
+            .await;
+            ensure!(
+                status == StatusCode::OK
+                    && ok_body["ok"] == true
+                    && ok_body["step_no"] == 1
+                    && ok_body["state"] == "retry_pending"
+                    && ok_body["original_request_id"] == original_req.to_string(),
+                "unexpected reconcile response: {status} {ok_body}"
+            );
+
+            let (_, updated) = store.load_subject(agent)?;
+            let evidence: SubjectRetryEvidence = serde_json::from_slice(
+                &store
+                    .cas
+                    .read_object(&updated.retry_reason_ref.context("reconciled evidence")?.digest)?,
+            )?;
+            ensure!(
+                evidence.request_id == original_req
+                    && matches!(
+                        evidence.fact,
+                        InferenceRetryFact::OperatorReconciled { ref reason }
+                            if reason == "operator verified vLLM stopped"
+                    )
+            );
+
+            // 4. Re-calling once already reconciled returns 409 Conflict.
+            let (status, Json(again)) = subject_reconcile_handler(
+                State(state),
+                owner_headers,
+                axum::body::Bytes::new(),
+            )
+            .await;
+            ensure!(status == StatusCode::CONFLICT && again["ok"] == false);
+
             drop(store);
             std::fs::remove_dir_all(dir)?;
             Ok(())

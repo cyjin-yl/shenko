@@ -1001,7 +1001,7 @@ async fn contribution_final_budget_rejects_underreported_body_before_s0() -> any
     drop(offline);
     let mut subject = state(store.clone(), agent).unwrap().with_broker(handle)
         .with_model_capabilities(Some(capabilities)).with_hooks(Arc::new(HookRegistry::new()));
-    subject.max_tokens = 64;
+    subject.max_tokens = Some(64);
     let step_id = subject.step.step_id;
     let (registry, scope, item) = prepared_contribution_text(&mut subject, &"界".repeat(8192));
     let result = super::run_subject_loop(subject, tokio_util::sync::CancellationToken::new()).await;
@@ -1046,7 +1046,7 @@ fn contribution_final_budget_keeps_image_estimate() -> anyhow::Result<()> {
     };
     let mut subject = state(store.clone(), agent).unwrap().with_broker(handle)
         .with_model_capabilities(Some(capabilities));
-    subject.max_tokens = 64;
+    subject.max_tokens = Some(64);
     store.append_subject_raw_fact(&subject.head, EntityId::new(), "user",
         &serde_json::json!({"v":1,"text":"source represented by the fixture frame"})).unwrap();
     crate::context_projection::prepare_context(&mut subject, &[]).unwrap().expect("fixture projection must fit");
@@ -1229,12 +1229,12 @@ async fn budget_projection_commits_window_and_keeps_unknown_call_verbatim() -> a
     };
     let mut subject = state(store.clone(), agent).unwrap().with_broker(handle)
         .with_model_capabilities(Some(capabilities.clone()));
-    subject.max_tokens = 10;
+    subject.max_tokens = Some(10);
     // Reserve 400 tokens for compacted history in addition to the actual
     // mandatory prefix. The test does not pin the prompt's incidental size.
     let prefix = crate::context_projection::prepare_context(&mut subject, &[]).unwrap().expect("fixture projection must fit")
         .context.estimated_input_tokens.unwrap();
-    capabilities.max_context_tokens = Some(prefix + 400 + subject.max_tokens as u32);
+    capabilities.max_context_tokens = Some(prefix + 400 + subject.max_tokens.unwrap() as u32);
     subject = subject.with_model_capabilities(Some(capabilities.clone()));
     // Establish the final binding before the preparer captures its generation.
     crate::context_projection::prepare_context(&mut subject, &[]).unwrap().expect("fixture projection must fit");
@@ -1262,7 +1262,7 @@ async fn budget_projection_commits_window_and_keeps_unknown_call_verbatim() -> a
         EntityId(subject.head.branch_id.0), Arc::new(shenko_context_policy::estimate_tokens));
     subject.context_registry.prepare_and_publish(&history, &shenko_context_policy::ModelCaps {
         model_id: capabilities.binding.model().into(),
-        max_context: capabilities.max_context_tokens.unwrap() - subject.max_tokens as u32, vision: None,
+        max_context: capabilities.max_context_tokens.unwrap() - subject.max_tokens.unwrap() as u32, vision: None,
     }, subject.previous_input_tokens.unwrap()).unwrap();
     let prepared = crate::context_projection::prepare_context(&mut subject, &[]).unwrap().expect("fixture projection must fit");
     assert!(prepared.context.trigger_budget_input_tokens.unwrap() > 700);
@@ -1292,7 +1292,7 @@ async fn budget_projection_commits_window_and_keeps_unknown_call_verbatim() -> a
     let (offline, handle) = shenko_broker::broker::Broker::offline()?;
     let mut reopened = state(store.clone(), agent).unwrap().with_broker(handle)
         .with_model_capabilities(Some(capabilities));
-    reopened.max_tokens = 10;
+    reopened.max_tokens = Some(10);
     let resumed = crate::context_projection::prepare_context(&mut reopened, &[]).unwrap().expect("fixture projection must fit");
     assert_eq!(resumed.context.profile_digest, profile);
     assert_eq!(resumed.context.source.window_id, window_id);
@@ -1311,7 +1311,7 @@ fn retained_calibrated_budget_over_limit_blocks_dispatch() -> anyhow::Result<()>
         .with_model_capabilities(Some(shenko_broker::request::ProviderCapabilities {
             binding: binding.clone(), max_context_tokens: Some(1000), vision: None,
         }));
-    subject.max_tokens = 10;
+    subject.max_tokens = Some(10);
     subject.previous_input_binding = Some(binding);
     subject.previous_input_tokens = Some(1000);
     subject.previous_estimated_input_tokens = Some(1);
@@ -1333,7 +1333,7 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
     };
     let mut subject = state(store.clone(), agent).unwrap().with_broker(handle)
         .with_model_capabilities(Some(capabilities.clone()));
-    subject.max_tokens = 10;
+    subject.max_tokens = Some(10);
     // The fixture's history must fit the window TOGETHER WITH the subject's
     // own prompt: this test is about a fresh batch surviving a reopen, not
     // about a particular amount of history. The count is a fixture
@@ -1355,7 +1355,7 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
         EntityId(subject.head.branch_id.0), Arc::new(shenko_context_policy::estimate_tokens));
     subject.context_registry.prepare_and_publish(&history, &shenko_context_policy::ModelCaps {
         model_id: capabilities.binding.model().into(),
-        max_context: capabilities.max_context_tokens.unwrap() - subject.max_tokens as u32, vision: None,
+        max_context: capabilities.max_context_tokens.unwrap() - subject.max_tokens.unwrap() as u32, vision: None,
     }, initial.context.budget_input_tokens.unwrap()).unwrap();
     // Interrupt after S0. No input may be disposed just because the window
     // has committed a compact derivative.
@@ -1460,7 +1460,7 @@ fn execution_commit_during_projection_is_rejected() {
     let error = crate::context_projection::project_payload_stable(
         &store, scope, &window, &history, "fixture".into(), &[],
         crate::context_projection::PayloadProjectionOptions {
-            caps: None, max_tokens: 10,
+            caps: None, max_tokens: Some(10),
             idle_text: Some(crate::context_projection::IDLE_CONTINUATION_PROMPT),
         },
     ).err().expect("a mutation during execution reads must invalidate the projection");
@@ -1477,7 +1477,7 @@ async fn oversized_fresh_batch_stays_pending_across_reopen() -> anyhow::Result<(
     };
     let mut subject = state(store.clone(), agent).unwrap().with_broker(handle)
         .with_model_capabilities(Some(capabilities.clone()));
-    subject.max_tokens = 10;
+    subject.max_tokens = Some(10);
     subject.context_registry.install(Arc::new(shenko_compact_budget::BudgetCompact::new(
         shenko_compact_budget::BudgetConfig { trigger_ratio: 0.1, recent_ratio: 0.01 },
     ))).expect("install budget compact");
@@ -1501,7 +1501,7 @@ async fn oversized_fresh_batch_stays_pending_across_reopen() -> anyhow::Result<(
     let (offline, handle) = shenko_broker::broker::Broker::offline()?;
     let mut subject = state(store.clone(), agent).unwrap().with_broker(handle)
         .with_model_capabilities(Some(capabilities));
-    subject.max_tokens = 10;
+    subject.max_tokens = Some(10);
     let pending = store.stage_subject_inputs(&subject.head, &subject.step, &[]).unwrap();
     assert_eq!(pending.iter().map(|record| (record.event_id, record.data.clone())).collect::<Vec<_>>(), original);
     assert!(crate::context_projection::prepare_context(&mut subject, &[]).is_err());
@@ -1689,7 +1689,7 @@ fn gated_context_subject(history_bytes: usize, fail: bool)
     drop(offline);
     let mut subject = state(store.clone(), agent).unwrap().with_broker(handle)
         .with_model_capabilities(Some(caps));
-    subject.max_tokens = 64;
+    subject.max_tokens = Some(64);
     for index in 0..4 {
         store.append_subject_raw_fact(&subject.head, EntityId::new(), "user",
             &serde_json::json!({"v":1,"text":format!("old-{index}-{}", "x".repeat(history_bytes))})).unwrap();
@@ -1922,7 +1922,7 @@ fn correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail()
         let (dir, store, agent) = fixture();
         let (offline, handle) = shenko_broker::broker::Broker::offline()?;
         let mut subject = state(Arc::clone(&store), agent)?.with_broker(handle.clone());
-        subject.max_tokens = 64;
+        subject.max_tokens = Some(64);
         for index in 0..4 {
             store.append_subject_raw_fact(&subject.head, EntityId::new(), "user",
                 &serde_json::json!({"v":1,"text":format!("older-{index}-{}", "x".repeat(4096))}))?;
@@ -4784,7 +4784,7 @@ fn an_unmentioned_input_is_recorded_as_not_acted_on() {
             review_after: None,
         },
     );
-    let dispositions = crate::loop_runner::dispositions_for_events(&[event.clone(), other.clone()], &mut authored);
+    let dispositions = crate::loop_runner::dispositions_for_events(&[event.clone(), other.clone()], &mut authored, None);
     assert_eq!(dispositions.len(), 2);
     let undecided = dispositions
         .iter()

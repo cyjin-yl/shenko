@@ -525,6 +525,92 @@ impl Store {
     }
 
 
+    /// Explicitly reconcile a `RetryPending` step blocked on `DispatchLost`
+    /// debt by sealing `OperatorReconciled` evidence for the exact same
+    /// `active_request_id`. The original attempt row and its `Unknown`
+    /// evidence stay immutable; the next loop pass may arm a fresh request id.
+    pub fn reconcile_subject_dispatch_debt(
+        &self,
+        agent_id: EntityId,
+        reason: &str,
+    ) -> Result<SubjectStep, ShenkoError> {
+        let trimmed = reason.trim();
+        if trimmed.is_empty() {
+            return Err(ShenkoError::conflict(
+                "reconciliation reason must not be empty",
+            ));
+        }
+        let (head, step) = self.load_subject(agent_id)?;
+        if step.state != SubjectStepState::RetryPending || step.active_attempt_id.is_some() {
+            return Err(ShenkoError::conflict(
+                "subject step is not blocked on unreconciled dispatch debt",
+            ));
+        }
+        let original_request_id = step.active_request_id.ok_or_else(|| {
+            ShenkoError::conflict("subject step holds no original request id to reconcile")
+        })?;
+        let prev_obj = step.retry_reason_ref.as_ref().ok_or_else(|| {
+            ShenkoError::conflict("subject step holds no retry evidence to reconcile")
+        })?;
+        let prev_bytes = self.cas.read_object(&prev_obj.digest)?;
+        let prev_evidence: shenko_types::subject::SubjectRetryEvidence =
+            serde_json::from_slice(&prev_bytes)?;
+        if prev_bytes.len() as u64 != prev_obj.bytes
+            || Digest::blake3(&prev_bytes) != prev_obj.digest
+            || prev_evidence.request_id != original_request_id
+            || !matches!(
+                prev_evidence.fact,
+                shenko_types::subject::InferenceRetryFact::DispatchLost { .. }
+            )
+        {
+            return Err(ShenkoError::conflict(
+                "subject step retry evidence is not dispatch_lost",
+            ));
+        }
+        let new_evidence = shenko_types::subject::SubjectRetryEvidence {
+            request_id: original_request_id,
+            fact: shenko_types::subject::InferenceRetryFact::OperatorReconciled {
+                reason: trimmed.to_string(),
+            },
+        };
+        let bytes = serde_json::to_vec(&new_evidence)?;
+        let evidence_ref = self
+            .cas
+            .seal_object(
+                &bytes,
+                "application/json",
+                "retry_evidence",
+                "subject_retry_evidence",
+                1,
+            )
+            .map_err(|error| ShenkoError::storage(error.to_string()))?
+            .object;
+        let expected_revision = step.record_revision;
+        let mut next = step;
+        next.retry_reason_ref = Some(evidence_ref);
+        next.record_revision = RecordRevision(expected_revision.0 + 1);
+        self.upsert_step(&next, &head, expected_revision)?;
+        self.journal_runtime_error(
+            agent_id,
+            crate::RuntimeErrorContext {
+                kind: "subject_dispatch_reconciled".into(),
+                source_module: module_path!().into(),
+                message: format!(
+                    "operator reconciled dispatch debt for step {} ({original_request_id}): {trimmed}",
+                    next.step_no
+                ),
+                step_no: Some(next.step_no),
+                task_id: None,
+                extra: serde_json::json!({
+                    "step_id": next.step_id,
+                    "original_request_id": original_request_id,
+                    "reason": trimmed,
+                }),
+            },
+        );
+        Ok(next)
+    }
+
     /// S0 与结果落账只更新已登记步骤，不允许插入随机新步骤。
     pub fn upsert_step(
         &self,
@@ -631,6 +717,7 @@ impl Store {
                 | (Preparing, AwaitingModel)
                 | (AwaitingModel, ResultRecorded)
                 | (AwaitingModel, RetryPending)
+                | (RetryPending, RetryPending)
                 | (RetryPending, AwaitingModel)
         );
         if !legal
@@ -651,6 +738,60 @@ impl Store {
                 && (step.model_result_ref.is_none() || step.model_outcome_ref.is_none()))
         {
             return Err(ShenkoError::conflict("stale or invalid subject transition"));
+        }
+        if previous.state == RetryPending && step.state == RetryPending {
+            let original_request_id = previous.active_request_id.ok_or_else(|| {
+                ShenkoError::conflict("retry reconciliation requires an original request id")
+            })?;
+            if step.active_request_id != Some(original_request_id)
+                || previous.active_attempt_id.is_some()
+                || step.active_attempt_id.is_some()
+                || step.model_result_ref.is_some()
+                || step.model_outcome_ref.is_some()
+                || step.decision_ref.is_some()
+                || step.commit_ref.is_some()
+            {
+                return Err(ShenkoError::conflict(
+                    "retry reconciliation must preserve the original request identity and empty outputs",
+                ));
+            }
+            let prev_obj = previous.retry_reason_ref.as_ref().ok_or_else(|| {
+                ShenkoError::conflict("retry reconciliation requires prior dispatch_lost evidence")
+            })?;
+            let prev_bytes = self.cas.read_object(&prev_obj.digest)?;
+            let prev_evidence: shenko_types::subject::SubjectRetryEvidence =
+                serde_json::from_slice(&prev_bytes)?;
+            let prev_is_dispatch_lost = prev_bytes.len() as u64 == prev_obj.bytes
+                && shenko_types::object::Digest::blake3(&prev_bytes) == prev_obj.digest
+                && prev_evidence.request_id == original_request_id
+                && matches!(
+                    prev_evidence.fact,
+                    shenko_types::subject::InferenceRetryFact::DispatchLost { .. }
+                );
+            if !prev_is_dispatch_lost {
+                return Err(ShenkoError::conflict(
+                    "retry_pending self-transition is only legal from dispatch_lost evidence",
+                ));
+            }
+            let next_obj = step.retry_reason_ref.as_ref().ok_or_else(|| {
+                ShenkoError::conflict("retry reconciliation requires operator_reconciled evidence")
+            })?;
+            let next_bytes = self.cas.read_object(&next_obj.digest)?;
+            let next_evidence: shenko_types::subject::SubjectRetryEvidence =
+                serde_json::from_slice(&next_bytes)?;
+            let next_is_operator_reconciled = next_bytes.len() as u64 == next_obj.bytes
+                && shenko_types::object::Digest::blake3(&next_bytes) == next_obj.digest
+                && next_evidence.request_id == original_request_id
+                && matches!(
+                    &next_evidence.fact,
+                    shenko_types::subject::InferenceRetryFact::OperatorReconciled { reason }
+                        if !reason.trim().is_empty()
+                );
+            if !next_is_operator_reconciled {
+                return Err(ShenkoError::conflict(
+                    "retry_pending self-transition requires non-empty operator_reconciled evidence for the same request",
+                ));
+            }
         }
         if step.state == RetryPending || previous.state == RetryPending {
             let evidence_ref = if step.state == RetryPending {

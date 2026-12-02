@@ -304,7 +304,7 @@ async fn obligation_projection_keeps_full_bodies_and_charges_the_normal_context_
     let caps=shenko_broker::request::ProviderCapabilities {
         binding:handle.binding().clone(),max_context_tokens:Some(projected_tokens/2),vision:None,
     };
-    subject=subject.with_broker(handle).with_model_capabilities(Some(caps));subject.max_tokens=10;
+    subject=subject.with_broker(handle).with_model_capabilities(Some(caps));subject.max_tokens=Some(10);
     assert!(crate::context_projection::prepare_context(&mut subject,&[]).is_err());
     assert_eq!(subject.step.state,SubjectStepState::Planned);
     assert_eq!(store.open_subject_obligations(agent).unwrap()[0].description,description);
@@ -319,7 +319,7 @@ async fn obligation_projection_survives_real_history_compaction() -> anyhow::Res
         binding:handle.binding().clone(),max_context_tokens:Some(8000),vision:None,
     };
     let mut subject=state(store.clone(),agent).unwrap().with_broker(handle)
-        .with_model_capabilities(Some(capabilities.clone()));subject.max_tokens=10;
+        .with_model_capabilities(Some(capabilities.clone()));subject.max_tokens=Some(10);
     commit_output(&store,&mut subject,1,&[],"[obligation] {\"description\":\"this exact promise must survive compaction\",\"resume_condition\":\"my later judgment\"}").await;
     let open=store.open_subject_obligations(agent).unwrap();
     for index in 0..24 {

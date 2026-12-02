@@ -29,7 +29,10 @@ fn original_ready(store: &Store, agent: EntityId) -> Result<bool, ShenkoError> {
         return Ok(matches!(
             evidence.fact,
             InferenceRetryFact::NeverDispatched
-                | InferenceRetryFact::ProviderRejected { http_status: 429 }
+                | InferenceRetryFact::ProviderRejected {
+                    http_status: 429 | 502 | 503 | 504
+                }
+                | InferenceRetryFact::OperatorReconciled { .. }
         ));
     }
     let Some(request) = step.active_request_id else { return Ok(false); };

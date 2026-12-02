@@ -36,6 +36,14 @@ impl FrozenQuotaSelection {
     pub(crate) fn output_budget(&self, requested: u64) -> u64 {
         self.max_output_tokens.map_or(requested, |limit| requested.min(u64::from(limit.get())))
     }
+
+    pub(crate) fn output_budget_opt(&self, requested: Option<u64>) -> Option<u64> {
+        match (requested, self.max_output_tokens) {
+            (Some(req), Some(limit)) => Some(req.min(u64::from(limit.get()))),
+            (None, Some(limit)) => Some(u64::from(limit.get())),
+            (req, None) => req,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
