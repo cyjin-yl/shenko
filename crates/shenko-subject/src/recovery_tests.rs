@@ -196,6 +196,14 @@ fn legacy_zero_without_a_bound_raw_input_count_is_not_observed() {
         request_timeout_ms: None,
     };
     assert_eq!(super::observed_input_tokens(&outcome, Some(&binding)), None);
+    let mut streamed = outcome;
+    streamed.raw_response = concat!(
+        r#"{"choices":[{"delta":{"content":"你好"}}]}"#, "\n",
+        r#"{"choices":[],"usage":{"prompt_tokens":35,"completion_tokens":7}}"#, "\n[DONE]"
+    ).into();
+    assert_eq!(super::observed_input_tokens(&streamed, Some(&binding)), None);
+    streamed.usage = Some(serde_json::json!({"input_tokens":35,"output_tokens":7}));
+    assert_eq!(super::observed_input_tokens(&streamed, Some(&binding)), Some(35));
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }

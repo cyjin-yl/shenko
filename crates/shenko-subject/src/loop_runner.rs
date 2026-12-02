@@ -858,7 +858,7 @@ impl SubjectLoopState {
                 return Err(ShenkoError::conflict("committed head/step mismatch"));
             }
             store.require_subject_raw_coverage(&head, &previous)?;
-            let (binding, estimated, window) = sealed_previous_projection(&store, &previous)?;
+            let PreviousProjection { binding, estimated, window } = sealed_previous_projection(&store, &previous)?;
             let observed = observed_input_tokens(&store.recorded_model_outcome(&previous)?, binding.as_ref());
             (observed, binding, estimated, window)
         } else {
@@ -1730,8 +1730,15 @@ fn observed_input_tokens(
     // Older normalized outcomes may contain a fabricated zero. Only the raw
     // field selected by the sealed S0 provider binding can substantiate it.
     let raw = match binding? {
-        ProviderBinding::Local { .. } => serde_json::from_str::<Response<LocalUsage>>(&outcome.raw_response)
-            .ok()?.usage?.prompt_tokens?,
+        ProviderBinding::Local { .. } => {
+            let prompt_tokens = |json: &str| {
+                serde_json::from_str::<Response<LocalUsage>>(json).ok()?.usage?.prompt_tokens
+            };
+            prompt_tokens(&outcome.raw_response).or_else(|| {
+                shenko_types::subject::raw_response_frames(&outcome.raw_response)
+                    .rev().find_map(prompt_tokens)
+            })?
+        }
         ProviderBinding::Anthropic { .. } => serde_json::from_str::<Response<AnthropicUsage>>(&outcome.raw_response)
             .ok()?.usage?.input_tokens?,
         ProviderBinding::Stub { .. } => return None,
@@ -1744,11 +1751,18 @@ fn observed_input_tokens(
     u32::try_from(raw).ok()
 }
 
+#[derive(Default)]
+struct PreviousProjection {
+    binding: Option<shenko_broker::request::ProviderBinding>,
+    estimated: Option<u32>,
+    window: Option<EntityId>,
+}
+
 fn sealed_previous_projection(
     store: &shenko_store::store::Store,
     step: &SubjectStep,
-) -> Result<(Option<shenko_broker::request::ProviderBinding>, Option<u32>, Option<EntityId>), ShenkoError> {
-    let Some(object) = &step.input_plan_ref else { return Ok((None, None, None)) };
+) -> Result<PreviousProjection, ShenkoError> {
+    let Some(object) = &step.input_plan_ref else { return Ok(PreviousProjection::default()) };
     let input: serde_json::Value = serde_json::from_slice(&read_sealed(store, object)?)?;
     if !matches!(
         input.get("schema_version").and_then(serde_json::Value::as_u64),
@@ -1756,7 +1770,7 @@ fn sealed_previous_projection(
     ) {
         // Older committed history can still be read, but its prior usage is
         // not silently bound to this new projection.
-        return Ok((None, None, None));
+        return Ok(PreviousProjection::default());
     }
     let binding = input.get("provider_binding").cloned()
         .ok_or_else(|| ShenkoError::conflict("sealed provider binding missing"))
@@ -1770,7 +1784,7 @@ fn sealed_previous_projection(
         }
     };
     let window = input.pointer("/context/source/window_id").cloned().map(serde_json::from_value).transpose()?;
-    Ok((binding, estimated, window))
+    Ok(PreviousProjection { binding, estimated, window })
 }
 
 

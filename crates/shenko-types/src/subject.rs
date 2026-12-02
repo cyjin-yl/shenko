@@ -332,19 +332,14 @@ pub fn extract_reasoning_from_raw_response(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        return extract_reasoning_from_json(&value);
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(text) = extract_reasoning_from_json(&value)
+    {
+        return Some(text);
     }
-    // Streaming SSE response (`data: {...}` frames joined by newline).
+    // 兼容 HTTP SSE 和 broker 在 CAS 中保存的逐行 frame.data。
     let mut out = String::new();
-    for line in trimmed.lines() {
-        let Some(data) = line.trim().strip_prefix("data:") else {
-            continue;
-        };
-        let payload = data.trim();
-        if payload.is_empty() || payload == "[DONE]" {
-            continue;
-        }
+    for payload in raw_response_frames(trimmed) {
         let Ok(frame) = serde_json::from_str::<serde_json::Value>(payload) else {
             continue;
         };
@@ -379,6 +374,13 @@ pub fn extract_reasoning_from_raw_response(raw: &str) -> Option<String> {
         }
     }
     (!out.trim().is_empty()).then_some(out)
+}
+
+/// 返回逐行封存的 JSON 帧，同时接受带 HTTP SSE `data:` 前缀的历史记录。
+pub fn raw_response_frames(raw: &str) -> impl DoubleEndedIterator<Item = &str> {
+    raw.lines().map(str::trim).map(|line| {
+        line.strip_prefix("data:").map_or(line, str::trim)
+    }).filter(|line| line.starts_with('{'))
 }
 
 fn extract_reasoning_from_json(value: &serde_json::Value) -> Option<String> {
@@ -783,6 +785,12 @@ mod reasoning_tests {
             extract_reasoning_from_raw_response(sse).as_deref(),
             Some("先检查上下文")
         );
+        let stored = concat!(
+            r#"{"choices":[{"delta":{"reasoning":"先","reasoning_content":"先"}}]}"#, "\n",
+            r#"{"choices":[{"delta":{"reasoning":"想","content":"答复"}}]}"#, "\n",
+            r#"{"choices":[],"usage":{"prompt_tokens":18}}"#, "\n[DONE]"
+        );
+        assert_eq!(extract_reasoning_from_raw_response(stored).as_deref(), Some("先想"));
         let openai_json = r#"{"choices":[{"message":{"content":"ok","reasoning_content":"step 1 -> step 2"}}]}"#;
         assert_eq!(
             extract_reasoning_from_raw_response(openai_json).as_deref(),

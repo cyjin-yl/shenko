@@ -1750,7 +1750,7 @@ pub(super) fn prepare_corrected_context(
             input_model_caps(capabilities, parent_context.reserved_output_tokens)
         });
     let mut payload = parent_payload.clone();
-    if parent_context.payload_layout.is_none() {
+    let Some(parent_layout) = parent_context.payload_layout.as_ref() else {
         // Old plans have no trustworthy boundary for their image/contribution
         // charge or policy projection. Plain text can be fully recounted;
         // never extrapolate the stale estimate produced by the old bug.
@@ -1783,12 +1783,8 @@ pub(super) fn prepare_corrected_context(
         };
         context.correction_observation = None;
         return Ok(Some((payload, context)));
-    }
-    let parent_layout = parent_context
-        .payload_layout
-        .as_ref()
-        .expect("legacy correction returned above");
-    let (_, contribution_start, tail_start) = parent_layout.partitions(parent_payload)?;
+    };
+    let (history_end, contribution_start, tail_start) = parent_layout.partitions(parent_payload)?;
     let mut legacy_fresh_input_tokens = None;
     // Older sealed layouts predate the explicit fresh-input charge. Rebuild
     // from the immutable raw scope and the exact sealed source window, not a
@@ -1829,14 +1825,11 @@ pub(super) fn prepare_corrected_context(
                 idle_text: None,
             },
         )?;
-        let (history_end, _, _) = parent_layout.partitions(parent_payload)?;
         if projected.payload.system_prompt != parent_payload.system_prompt
             || projected.payload_layout.history_message_count
                 != parent_layout.history_message_count
             || projected.payload_layout.vision_tokens != parent_layout.vision_tokens
-            || projected.payload.messages
-                != parent_payload.messages[..usize::try_from(history_end)
-                    .map_err(|_| ShenkoError::conflict("frozen history boundary overflow"))?]
+            || projected.payload.messages != parent_payload.messages[..history_end]
         {
             return Err(ShenkoError::conflict(
                 "legacy correction fresh-input charge requires a changed projection; explicit reconciliation required; no dispatch",
@@ -2236,12 +2229,11 @@ pub(super) fn prepare_context(
         let trigger = budget;
         trigger_at_entry.get_or_insert(trigger);
         let limit = correction_limit(caps.as_ref(), &payload);
-        let oversized = limit.is_some_and(|limit| budget > limit);
-        let additional = oversized && (adopted || recompactions > 0);
+        let overflow = caps.as_ref().zip(limit).filter(|(_, limit)| budget > *limit);
+        let oversized = overflow.is_some();
         if !adopted || oversized {
-            let preparation_caps = if additional {
-                let (mut tighter, immutable) = preparation_reservation(caps.as_ref().unwrap(), &payload, &payload_layout, declared)?;
-                let limit = limit.unwrap();
+            let preparation_caps = if let Some((caps, limit)) = overflow.filter(|_| adopted || recompactions > 0) {
+                let (mut tighter, immutable) = preparation_reservation(caps, &payload, &payload_layout, declared)?;
                 if immutable >= limit {
                     return Err(ShenkoError::conflict(format!("immutable input budget {immutable} exhausts available context {limit}; no dispatch")));
                 }
@@ -2249,7 +2241,7 @@ pub(super) fn prepare_context(
                 Some(tighter)
             } else { None };
             let selected = select_context_window(state, &history, &mut window, WindowRequest {
-                boundary, caps: caps.as_ref(), preparation_caps: preparation_caps.as_ref(), trigger, additional,
+                boundary, caps: caps.as_ref(), preparation_caps: preparation_caps.as_ref(), trigger, additional: preparation_caps.is_some(),
             }, recompactions)?;
             selection = selected.selection;
             recompactions = selected.recompactions;
