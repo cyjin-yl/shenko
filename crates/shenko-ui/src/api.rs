@@ -3,11 +3,10 @@
 //!
 //! These handlers only report state that actually exists on this node. When the
 //! store handle has not been wired (main.rs still calls `UiServer::new`), the
-//! task endpoint answers `available: false` instead of inventing rows. Memory
-//! intents are not persisted to the store yet, so that endpoint says so.
+//! store-backed endpoints answer `available: false` instead of inventing rows.
 //!
-//! No secrets are ever returned: `/api/config` reports only
-//! `api_key_configured: true|false`.
+//! No secrets are ever returned: `/api/config` reports only boolean key
+//! presence and `auth_mode`, never secret values.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,7 +22,7 @@ use serde_json::{Value, json};
 use shenko_store::store::Store;
 
 use crate::playground::PlaygroundState;
-use crate::config_service::{ConfigApplyRequest, ConfigService};
+use crate::config_service::{ConfigApplyRequest, ConfigService, MemoryViewProvider, MemoryViewQuery};
 use crate::owner::{OwnerState, claim_installation};
 use crate::ws::LiveStatus;
 
@@ -96,6 +95,10 @@ pub struct ApiState {
     /// Other nodes this node syncs with, as the runtime knows them, for the
     /// file view. None means the runtime supplied no node facts.
     pub file_peers: Option<Vec<crate::files::FilePeer>>,
+    /// Pluggable memory UI view provider registered by the installed memory
+    /// plugin (if any). `None` falls back to `config.memory_view()`, and if
+    /// still absent reports `provider: null` honestly.
+    pub memory_view: Option<Arc<dyn MemoryViewProvider>>,
 }
 
 impl ApiState {
@@ -156,6 +159,11 @@ impl ApiState {
         self.file_mounts = Some(mounts);
         self
     }
+
+    pub fn with_memory_view(mut self, provider: Arc<dyn MemoryViewProvider>) -> Self {
+        self.memory_view = Some(provider);
+        self
+    }
 }
 
 /// Mount the JSON API. Registered from [`crate::server::UiServer::run`] so
@@ -167,6 +175,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/conversations", get(conversations_handler))
         .route("/api/submissions", get(submissions_handler))
         .route("/api/memory", get(memory_handler))
+        .route("/api/steps", get(steps_handler))
+        .route("/api/steps/{id}", get(step_detail_handler))
         .route("/api/config", get(config_handler))
         .route("/api/self", get(self_status_handler))
         .route("/api/context", get(context_handler))
@@ -239,8 +249,86 @@ async fn config_namespaces_handler(State(state): State<ApiState>) -> Json<Value>
     }
 }
 
+fn compute_adoption_status(
+    view: &crate::config_service::ConfigValueView,
+) -> &'static str {
+    if view.current_value_error.is_some() {
+        return "unreadable";
+    }
+    let Some(entry) = view.entry.as_ref() else {
+        return "default";
+    };
+    if entry.desired_revision == 0 {
+        return "default";
+    }
+    if view.adoptions.is_empty() {
+        return "pending";
+    }
+    if view
+        .adoptions
+        .iter()
+        .all(|adoption| adoption.adopted_revision == entry.desired_revision)
+    {
+        "adopted"
+    } else {
+        "diverged"
+    }
+}
+
+fn build_config_entries(config: &ConfigService) -> Vec<Value> {
+    let mut entries = Vec::new();
+    for namespace in config.discover() {
+        for key in &namespace.logical_keys {
+            let key_schema = namespace.keys.iter().find(|k| k.key == *key);
+            let application = key_schema
+                .and_then(|k| k.application)
+                .unwrap_or(namespace.application);
+            let consumers = config.consumers_for(&namespace.namespace, key);
+            match config.read(&namespace.namespace, key) {
+                Ok(view) => {
+                    let adoption_status = compute_adoption_status(&view);
+                    let effective_value = view.current_value.clone();
+                    entries.push(json!({
+                        "namespace": &namespace.namespace,
+                        "logical_key": key,
+                        "category": &namespace.category,
+                        "namespace_title": &namespace.title,
+                        "namespace_description": &namespace.description,
+                        "application": application,
+                        "schema": key_schema,
+                        "consumers": consumers,
+                        "entry": view.entry,
+                        "desired_value": view.desired_value,
+                        "current_value": view.current_value,
+                        "effective_value": effective_value,
+                        "current_value_error": view.current_value_error,
+                        "adoptions": view.adoptions,
+                        "adoption_status": adoption_status,
+                        "interrupted_change": view.interrupted_change,
+                    }));
+                }
+                Err(error) => entries.push(json!({
+                    "namespace": &namespace.namespace,
+                    "logical_key": key,
+                    "category": &namespace.category,
+                    "namespace_title": &namespace.title,
+                    "namespace_description": &namespace.description,
+                    "application": application,
+                    "schema": key_schema,
+                    "consumers": consumers,
+                    "adoption_status": "unreadable",
+                    "code": error.code(),
+                    "error": error.to_string(),
+                })),
+            }
+        }
+    }
+    entries
+}
+
 /// `GET /api/config/entries` — every registered key with its saved desired
-/// revision, the value each consumer actually runs, and its adoption rows.
+/// revision, the value each consumer actually runs, its plugin-declared schema,
+/// and its adoption rows.
 ///
 /// The panel reads this projection; it holds the same facts the conversation
 /// path gets from `config.manage`, not a second configuration source. A
@@ -249,32 +337,7 @@ async fn config_entries_handler(State(state): State<ApiState>) -> Json<Value> {
     let Some(config) = state.config.as_ref() else {
         return Json(json!({ "available": false, "entries": [] }));
     };
-    let mut entries = Vec::new();
-    for namespace in config.discover() {
-        for key in &namespace.logical_keys {
-            match config.read(&namespace.namespace, key) {
-                Ok(view) => entries.push(json!({
-                    "namespace": &namespace.namespace,
-                    "logical_key": key,
-                    "application": namespace.application,
-                    "entry": view.entry,
-                    "desired_value": view.desired_value,
-                    "current_value": view.current_value,
-                    "current_value_error": view.current_value_error,
-                    "adoptions": view.adoptions,
-                    "interrupted_change": view.interrupted_change,
-                })),
-                Err(error) => entries.push(json!({
-                    "namespace": &namespace.namespace,
-                    "logical_key": key,
-                    "application": namespace.application,
-                    "code": error.code(),
-                    "error": error.to_string(),
-                })),
-            }
-        }
-    }
-    Json(json!({ "available": true, "entries": entries }))
+    Json(json!({ "available": true, "entries": build_config_entries(config) }))
 }
 
 async fn config_entry_handler(
@@ -284,8 +347,25 @@ async fn config_entry_handler(
     let Some(config) = state.config.as_ref() else {
         return Json(json!({ "available": false, "error": "CONFIG_INTERNAL: configuration service not installed" }));
     };
+    let descriptor = config
+        .discover()
+        .into_iter()
+        .find(|ns| ns.namespace == namespace);
+    let schema = descriptor
+        .as_ref()
+        .and_then(|ns| ns.keys.iter().find(|k| k.key == key).cloned());
+    let consumers = config.consumers_for(&namespace, &key);
     match config.read(&namespace, &key) {
-        Ok(view) => Json(json!({ "available": true, "entry": view })),
+        Ok(view) => {
+            let adoption_status = compute_adoption_status(&view);
+            Json(json!({
+                "available": true,
+                "schema": schema,
+                "consumers": consumers,
+                "adoption_status": adoption_status,
+                "entry": view,
+            }))
+        }
         Err(error) => Json(json!({ "available": true, "accepted": false, "code": error.code(), "error": error.to_string() })),
     }
 }
@@ -604,14 +684,229 @@ async fn conversations_handler(State(state): State<ApiState>) -> Json<Value> {
     }
 }
 
-/// `GET /api/memory` → honest empty result: memory intents are not persisted
-/// into `memory_entries` yet, so there is no real data to show.
-async fn memory_handler() -> Json<Value> {
-    Json(json!({
-        "items": [],
-        "intents": [],
-        "note": "memory intents 尚未持久化",
-    }))
+#[derive(Debug, Default, Deserialize)]
+struct MemoryQuery {
+    q: Option<String>,
+    query: Option<String>,
+    scope: Option<String>,
+    kind: Option<String>,
+    state: Option<String>,
+    include_retired: Option<bool>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct StepsQuery {
+    limit: Option<usize>,
+}
+
+fn split_csv(input: Option<&str>) -> Vec<String> {
+    input
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `GET /api/memory` — plugin-agnostic memory projection.
+///
+/// Entries come strictly from the registered [`MemoryViewProvider`] plugin
+/// (never hardcoding Git or any concrete memory backend inside `shenko-ui`),
+/// alongside the subject ledger's durable `memory_intents`. When no memory
+/// plugin is installed, `provider` is `null` and `note` says so honestly.
+async fn memory_handler(
+    State(state): State<ApiState>,
+    Query(query): Query<MemoryQuery>,
+) -> Json<Value> {
+    let Some(store) = state.store.as_ref() else {
+        return Json(json!({
+            "available": false,
+            "provider": Value::Null,
+            "counts": Value::Null,
+            "items": [],
+            "intents": [],
+            "note": "store 尚未接入 UI server (UiServer::with_store)",
+        }));
+    };
+    let agent_id = match local_subject_id(store) {
+        Ok(id) => id,
+        Err(error) => {
+            return Json(json!({
+                "available": false,
+                "provider": Value::Null,
+                "counts": Value::Null,
+                "items": [],
+                "intents": [],
+                "note": format!("记忆读取失败: {error}"),
+            }));
+        }
+    };
+    let limit = query
+        .limit
+        .unwrap_or_else(|| crate::config_namespaces::page_limit(state.config.as_ref()))
+        .clamp(1, crate::config_namespaces::MAX_PAGE_LIMIT);
+    let scopes = split_csv(query.scope.as_deref());
+    let kinds = split_csv(query.kind.as_deref());
+    let intent_states = split_csv(query.state.as_deref());
+    let intents = match store.list_memory_intents(agent_id, &intent_states, &scopes, limit) {
+        Ok(intents) => intents,
+        Err(error) => {
+            return Json(json!({
+                "available": false,
+                "provider": Value::Null,
+                "counts": Value::Null,
+                "items": [],
+                "intents": [],
+                "note": format!("记忆意图读取失败: {error}"),
+            }));
+        }
+    };
+    let ledger_counts = store.memory_summary_counts(agent_id).unwrap_or_default();
+    let provider = state
+        .memory_view
+        .clone()
+        .or_else(|| state.config.as_ref().and_then(|config| config.memory_view()));
+    let Some(provider) = provider else {
+        return Json(json!({
+            "available": true,
+            "agent_id": agent_id.to_string(),
+            "provider": Value::Null,
+            "counts": {
+                "live_entries": 0,
+                "retired_entries": 0,
+                "intents_accepted": ledger_counts.intents_accepted,
+                "intents_committed": ledger_counts.intents_committed,
+                "intents_conflicted": ledger_counts.intents_conflicted,
+                "intents_failed": ledger_counts.intents_failed,
+            },
+            "items": [],
+            "intents": intents,
+            "note": "未安装记忆插件",
+        }));
+    };
+    let descriptor = provider.descriptor();
+    let view_query = MemoryViewQuery {
+        text: query.q.or(query.query).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        scopes,
+        kinds,
+        include_retired: query.include_retired.unwrap_or(false),
+        limit,
+    };
+    match provider.query(agent_id, &view_query) {
+        Ok(result) => Json(json!({
+            "available": true,
+            "agent_id": agent_id.to_string(),
+            "provider": descriptor,
+            "counts": {
+                "live_entries": result.counts.live_entries,
+                "retired_entries": result.counts.retired_entries,
+                "intents_accepted": ledger_counts.intents_accepted,
+                "intents_committed": ledger_counts.intents_committed,
+                "intents_conflicted": ledger_counts.intents_conflicted,
+                "intents_failed": ledger_counts.intents_failed,
+            },
+            "items": result.items,
+            "intents": intents,
+            "note": Value::Null,
+        })),
+        Err(error) => Json(json!({
+            "available": false,
+            "agent_id": agent_id.to_string(),
+            "provider": descriptor,
+            "counts": Value::Null,
+            "items": [],
+            "intents": intents,
+            "note": format!("记忆插件读取失败: {error}"),
+        })),
+    }
+}
+
+/// `GET /api/steps` — recent subject steps across active branch lineage with
+/// persisted timestamps, verbatim reasoning (separate from prose), S0 inputs /
+/// system prompts, structured controls, and runtime errors.
+async fn steps_handler(
+    State(state): State<ApiState>,
+    Query(query): Query<StepsQuery>,
+) -> Json<Value> {
+    let Some(store) = state.store.as_ref() else {
+        return Json(json!({
+            "available": false,
+            "items": [],
+            "runtime_errors": [],
+            "note": "store 尚未接入 UI server",
+        }));
+    };
+    let limit = query
+        .limit
+        .unwrap_or_else(|| crate::config_namespaces::page_limit(state.config.as_ref()))
+        .clamp(1, crate::config_namespaces::MAX_PAGE_LIMIT);
+    let agent_id = match local_subject_id(store) {
+        Ok(id) => id,
+        Err(error) => {
+            return Json(json!({
+                "available": false,
+                "items": [],
+                "runtime_errors": [],
+                "note": format!("步骤读取失败: {error}"),
+            }));
+        }
+    };
+    let cumulative_step_no = store.cumulative_committed_step_no(agent_id).unwrap_or(0);
+    let runtime_errors = store.recent_runtime_errors(agent_id, 30).unwrap_or_default();
+    match store.list_step_inspects(agent_id, limit) {
+        Ok(items) => Json(json!({
+            "available": true,
+            "agent_id": agent_id.to_string(),
+            "cumulative_step_no": cumulative_step_no,
+            "items": items,
+            "runtime_errors": runtime_errors,
+        })),
+        Err(error) => Json(json!({
+            "available": false,
+            "items": [],
+            "runtime_errors": runtime_errors,
+            "note": format!("步骤检查读取失败: {error}"),
+        })),
+    }
+}
+
+/// `GET /api/steps/{id}` — detailed inspect projection for a single subject step.
+async fn step_detail_handler(
+    State(state): State<ApiState>,
+    AxumPath(id): AxumPath<String>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Some(store) = state.store.as_ref() else {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "available": false, "error": "store 尚未接入 UI server" })),
+        )
+            .into_response();
+    };
+    let Ok(step_id) = id.parse::<shenko_types::ids::EntityId>() else {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(json!({ "available": false, "error": "invalid step id" })),
+        )
+            .into_response();
+    };
+    match local_subject_id(store).and_then(|agent| store.step_inspect(agent, step_id)) {
+        Ok(Some(step)) => Json(json!({ "available": true, "step": step })).into_response(),
+        Ok(None) => (
+            axum::http::StatusCode::NOT_FOUND,
+            Json(json!({ "available": true, "error": "step not found" })),
+        )
+            .into_response(),
+        Err(error) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "available": false, "error": error.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 /// Resolved configuration shared by `/api/config` and `/api/self`.
@@ -619,17 +914,43 @@ struct ConfigValues {
     model: String,
     data_dir: Option<String>,
     api_key_configured: bool,
+    auth_mode: &'static str,
     generation: String,
     model_configured: Option<bool>,
     inference_capacity: &'static str,
 }
 
 fn config_values(state: &ApiState) -> ConfigValues {
-    // Only presence is reported; the key value is never read into a response.
-    let api_key_configured = std::env::var("ANTHROPIC_API_KEY").is_ok();
+    // Only presence is reported; key values are never read into a response.
+    let api_key_configured = [
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "SHENKO_API_KEY",
+        "GEMINI_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "OPENROUTER_API_KEY",
+    ]
+    .iter()
+    .any(|var| std::env::var(var).ok().is_some_and(|v| !v.trim().is_empty()));
+    let local_model_env = std::env::var("SHENKO_USE_LOCAL_MODEL")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+        || std::env::var("SHENKO_LOCAL_MODEL_URL")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
     // Only an explicit binding is evidence. An API key's presence does not
     // prove a model, provider, online state, or effective sampling profile.
     let inference = state.inference.as_ref();
+    let model_configured = inference.map(|binding| binding.configured);
+    let auth_mode = if local_model_env {
+        "local_model"
+    } else if api_key_configured {
+        "api_key"
+    } else if model_configured == Some(false) {
+        "unconfigured"
+    } else {
+        "unknown"
+    };
     let data_dir = state
         .data_dir
         .clone()
@@ -640,23 +961,33 @@ fn config_values(state: &ApiState) -> ConfigValues {
         model: inference.map(InferenceStatus::model_label).unwrap_or("unknown").into(),
         data_dir,
         api_key_configured,
+        auth_mode,
         generation,
-        model_configured: inference.map(|binding| binding.configured),
+        model_configured,
         inference_capacity: inference.map(InferenceStatus::capacity).unwrap_or("unknown"),
     }
 }
 
-/// `GET /api/config` reports the actual binding and distinguishes blocked from
-/// configured-but-unprobed capacity. Secrets are reduced to a boolean.
+/// `GET /api/config` reports the actual binding, plugin-declared namespaces
+/// with typed JSON Schemas, and current/desired/adopted entries. Secrets are
+/// reduced to a boolean and `auth_mode`.
 async fn config_handler(State(state): State<ApiState>) -> Json<Value> {
     let values = config_values(&state);
+    let (available, namespaces, entries) = match state.config.as_ref() {
+        Some(config) => (true, config.discover(), build_config_entries(config)),
+        None => (false, Vec::new(), Vec::new()),
+    };
     Json(json!({
+        "available": available,
         "model": values.model,
         "data_dir": values.data_dir,
         "generation": values.generation,
         "api_key_configured": values.api_key_configured,
+        "auth_mode": values.auth_mode,
         "model_configured": values.model_configured,
         "inference_capacity": values.inference_capacity,
+        "namespaces": namespaces,
+        "entries": entries,
     }))
 }
 
@@ -713,6 +1044,23 @@ async fn self_status_handler(State(state): State<ApiState>) -> Json<Value> {
         },
         _ => (None, None),
     };
+    let persisted_step = match (&state.store, subject_id) {
+        (Some(store), Some(agent_id)) => store
+            .cumulative_committed_step_no(agent_id)
+            .ok()
+            .filter(|n| *n > 0),
+        _ => None,
+    };
+    let step = match (step, persisted_step) {
+        (Some(live_step), Some(db_step)) => Some(live_step.max(db_step)),
+        (Some(live_step), None) => Some(live_step),
+        (None, Some(db_step)) => Some(db_step),
+        (None, None) => None,
+    };
+    let recent_runtime_errors = match (&state.store, subject_id) {
+        (Some(store), Some(agent_id)) => store.recent_runtime_errors(agent_id, 5).unwrap_or_default(),
+        _ => Vec::new(),
+    };
 
     Json(json!({
         "control_reconciliations": control_reconciliations,
@@ -720,6 +1068,7 @@ async fn self_status_handler(State(state): State<ApiState>) -> Json<Value> {
         "status": status,
         "status_source": if blocked_reason.is_some() { "subject supervisor" } else { "recent outbox is not a thinking signal" },
         "blocked_reason": blocked_reason,
+        "recent_runtime_errors": recent_runtime_errors,
         "subject_id": subject_id.map(|id| id.to_string()),
         "outbox_wired": outbox_wired,
         "last_outbox_observed_at": last_outbox_observed_at,
@@ -733,6 +1082,7 @@ async fn self_status_handler(State(state): State<ApiState>) -> Json<Value> {
         "connected_clients": connected_clients,
         "step": step,
         "model": values.model,
+        "auth_mode": values.auth_mode,
         "model_configured": values.model_configured,
         "inference_capacity": values.inference_capacity,
         "data_dir": values.data_dir,
@@ -823,6 +1173,11 @@ async fn context_handler(
         .limit
         .unwrap_or_else(|| crate::config_namespaces::page_limit(state.config.as_ref()))
         .clamp(1, crate::config_namespaces::MAX_PAGE_LIMIT) as u64;
+    let max_output_tokens = state
+        .config
+        .as_ref()
+        .and_then(|config| config.current_value("shenko.subject", "max_output_tokens"))
+        .unwrap_or(Value::Null);
     let mut report = json!({
         "scope": Value::Null,
         "plugins_wired": false,
@@ -831,6 +1186,9 @@ async fn context_handler(
         "capabilities": Value::Null,
         "availability": [],
         "windows": [],
+        "max_output_tokens": max_output_tokens,
+        "recent_steps": [],
+        "runtime_errors": [],
     });
     if let Some(context) = &state.context {
         report["capabilities"] = context
@@ -936,6 +1294,12 @@ async fn context_handler(
             .last()
             .filter(|_| page.has_older)
             .map(|meta| meta.window.generation);
+        let recent_steps = store
+            .list_step_inspects(agent_id, (limit as usize).min(50))
+            .unwrap_or_default();
+        let runtime_errors = store
+            .recent_runtime_errors(agent_id, 20)
+            .unwrap_or_default();
         Ok(json!({
             "model_generation": store.context_model_generation(scope_id).map_err(|e| e.to_string())?,
             "profile_digest": store.context_profile(scope_id).map_err(|e| e.to_string())?.map(|(_, digest)| digest),
@@ -947,6 +1311,8 @@ async fn context_handler(
                 .iter()
                 .map(context_window_json)
                 .collect::<Vec<_>>(),
+            "recent_steps": recent_steps,
+            "runtime_errors": runtime_errors,
         }))
     })();
     match scope_facts {
@@ -1165,5 +1531,282 @@ mod file_boundary_tests {
         assert_eq!(listing["available"], false);
         assert!(listing["error"].is_string());
         assert_eq!(listing["truncated"], false);
+    }
+
+    fn init_test_subject(store: &Store) -> anyhow::Result<shenko_types::ids::EntityId> {
+        use shenko_types::{
+            commit::CommitRef,
+            ids::{BranchId, ControllerEpoch, EntityId, LedgerSeq, RecordRevision, RuntimeGeneration},
+            subject::{GenesisRef, SubjectBranchHead, SubjectGenesis, SubjectMode, SubjectStep, SubjectStepState},
+            task::TaskRecord,
+        };
+        let agent = EntityId::new();
+        let branch = BranchId(EntityId::new().0);
+        let first = EntityId::new();
+        let root_task_id = EntityId::new();
+        let zero = CommitRef::new(store.ledger.ledger_id(), LedgerSeq::ZERO);
+        let seed_ref = store.cas.seal_object(b"{}", "application/json", "test", "seed", 1)?.object;
+        let genesis = SubjectGenesis {
+            genesis_id: EntityId::new(),
+            subject_id: agent,
+            bootstrap_id: EntityId::new(),
+            launch_id: EntityId::new(),
+            seed_manifest_ref: seed_ref.clone(),
+            initial_profile_ref: seed_ref.clone(),
+            home_manifest_ref: seed_ref.clone(),
+            bootstrap_event_ref: seed_ref,
+            created_commit: zero,
+        };
+        let head = SubjectBranchHead {
+            branch_origin: None,
+            agent_id: agent,
+            branch_id: branch.clone(),
+            subject_root_task_id: root_task_id,
+            controller_epoch: ControllerEpoch(1),
+            software_generation: RuntimeGeneration::default(),
+            genesis_ref: GenesisRef { ledger_id: store.ledger.ledger_id(), genesis_id: genesis.genesis_id },
+            committed_step_no: 0,
+            committed_step_id: None,
+            committed_at: zero,
+            next_step_id: first,
+            mode: SubjectMode::Active,
+            mode_reason_ref: None,
+            record_revision: RecordRevision(0),
+        };
+        let step = SubjectStep {
+            step_id: first,
+            branch_id: branch,
+            step_no: 1,
+            expected_parent_commit: zero,
+            controller_epoch: ControllerEpoch(1),
+            software_generation: RuntimeGeneration::default(),
+            state: SubjectStepState::Planned,
+            input_plan_ref: None,
+            context_revision: None,
+            active_request_id: None,
+            active_attempt_id: None,
+            model_result_ref: None,
+            model_outcome_ref: None,
+            decision_ref: None,
+            commit_ref: None,
+            retry_reason_ref: None,
+            record_revision: RecordRevision(0),
+            created_by_step_id: None,
+        };
+        let root_task = TaskRecord::subject_root(root_task_id, agent, genesis.seed_manifest_ref.clone(), zero);
+        store.initialize_genesis(&genesis, &head, &step, &root_task)?;
+        Ok(agent)
+    }
+
+    #[test]
+    fn memory_endpoint_returns_real_persisted_entries_intents_and_filters() -> anyhow::Result<()> {
+        use anyhow::{Context as _, ensure};
+        use crate::config_service::{
+            MemoryBackingLink, MemoryProviderDescriptor, MemoryViewEntryCounts, MemoryViewFacet,
+            MemoryViewItem, MemoryViewResult,
+        };
+
+        struct TestMemoryPlugin(Arc<Store>);
+        impl MemoryViewProvider for TestMemoryPlugin {
+            fn descriptor(&self) -> MemoryProviderDescriptor {
+                MemoryProviderDescriptor {
+                    id: "test.plugin.memory".into(),
+                    title: "Test Pluggable Memory".into(),
+                    capabilities: vec!["search".into(), "backing_link".into()],
+                }
+            }
+            fn query(
+                &self,
+                agent_id: shenko_types::ids::EntityId,
+                query: &MemoryViewQuery,
+            ) -> anyhow::Result<MemoryViewResult> {
+                let filter = shenko_store::memory::MemoryQueryFilter {
+                    agent_id: Some(agent_id),
+                    knowledge_kinds: &query.kinds,
+                    scopes: &query.scopes,
+                    include_retired: query.include_retired,
+                };
+                let rows = self.0.query_memory(query.text.as_deref(), &filter, query.limit)?;
+                let counts = self.0.memory_summary_counts(agent_id)?;
+                let items = rows
+                    .into_iter()
+                    .map(|e| MemoryViewItem {
+                        id: e.entry_id.to_string(),
+                        kind: e.kind,
+                        scope: e.scope,
+                        content: e.content,
+                        status: if e.deleted { "forgotten" } else if e.superseded_by.is_some() { "superseded" } else { "current" }.into(),
+                        confidence: e.confidence,
+                        applicability: e.applicability,
+                        source: e.source,
+                        source_ref: e.source_ref,
+                        record_revision: e.record_revision,
+                        created_at_ms: e.created_at_ms,
+                        superseded_by: e.superseded_by.map(|id| id.to_string()),
+                        supersedes: e.supersedes.map(|id| id.to_string()),
+                        facets: vec![MemoryViewFacet { label: "Backend".into(), value: "custom".into() }],
+                        backing_link: Some(MemoryBackingLink {
+                            kind: "opaque".into(),
+                            label: "Custom Ref".into(),
+                            mount_id: None,
+                            relative_path: None,
+                            ref_id: Some("custom:1".into()),
+                        }),
+                    })
+                    .collect();
+                Ok(MemoryViewResult {
+                    items,
+                    counts: MemoryViewEntryCounts {
+                        live_entries: counts.live_entries,
+                        retired_entries: counts.retired_entries,
+                    },
+                })
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("shenko-api-mem-{}", shenko_types::ids::EntityId::new()));
+            std::fs::create_dir_all(&dir)?;
+            let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+            let agent = init_test_subject(&store)?;
+
+            let committed_id = shenko_types::ids::EntityId::new();
+            let accepted_id = shenko_types::ids::EntityId::new();
+            let content_obj = store.cas.seal_object("用户喜欢深色主题".as_bytes(), "text/plain", "memory", "text", 1)?.object;
+            let req1 = shenko_store::memory::MemoryIntentRequest {
+                intent_id: committed_id,
+                agent_id: agent,
+                operation: shenko_store::memory::MEMORY_OP_SAVE.into(),
+                knowledge_kind: "preference".into(),
+                scope: "personal".into(),
+                content: "用户喜欢深色主题".into(),
+                content_ref: Some(content_obj),
+                entry_id: Some(committed_id),
+                supersedes_entry_id: None,
+                applicability: Some("WebUI".into()),
+                confidence: Some(0.9),
+                base_revision: None,
+                idempotency_key: Some("pref-dark".into()),
+                sources: vec!["session/1".into()],
+            };
+            let rec1 = shenko_store::memory::MemoryIntentRecord::from_request(&req1);
+            store.admit_memory_intent(&rec1, req1.content_ref.as_ref())?;
+            let mut entry = shenko_store::memory::MemoryEntry::new(agent, "用户喜欢深色主题");
+            entry.entry_id = committed_id;
+            entry.kind = "preference".into();
+            entry.scope = "personal".into();
+            entry.applicability = Some("WebUI".into());
+            entry.confidence = Some(0.9);
+            store.commit_memory_intent(&entry, committed_id)?;
+
+            let pending_obj = store.cas.seal_object("待落盘的提醒".as_bytes(), "text/plain", "memory", "text", 1)?.object;
+            let req2 = shenko_store::memory::MemoryIntentRequest {
+                intent_id: accepted_id,
+                agent_id: agent,
+                operation: shenko_store::memory::MEMORY_OP_SAVE.into(),
+                knowledge_kind: "note".into(),
+                scope: "work".into(),
+                content: "待落盘的提醒".into(),
+                content_ref: Some(pending_obj),
+                entry_id: Some(accepted_id),
+                supersedes_entry_id: None,
+                applicability: None,
+                confidence: None,
+                base_revision: None,
+                idempotency_key: Some("pending-1".into()),
+                sources: vec![],
+            };
+            let rec2 = shenko_store::memory::MemoryIntentRecord::from_request(&req2);
+            store.admit_memory_intent(&rec2, req2.content_ref.as_ref())?;
+
+            // 1. Without any registered memory plugin -> honest provider: null, core intents still visible.
+            let bare = ApiState::new().with_store(Arc::clone(&store));
+            let Json(no_plugin) = memory_handler(State(bare), Query(MemoryQuery::default())).await;
+            ensure!(no_plugin["available"] == true);
+            ensure!(no_plugin["provider"].is_null());
+            ensure!(no_plugin["note"] == "未安装记忆插件");
+            ensure!(no_plugin["items"].as_array().context("items array")?.is_empty());
+            ensure!(no_plugin["intents"].as_array().context("intents array")?.len() == 2);
+
+            // 2. With a pluggable MemoryViewProvider registered -> plugin items, facets, backing_link & filters.
+            let state = ApiState::new()
+                .with_store(Arc::clone(&store))
+                .with_memory_view(Arc::new(TestMemoryPlugin(Arc::clone(&store))));
+            let Json(all) = memory_handler(State(state.clone()), Query(MemoryQuery::default())).await;
+            ensure!(all["available"] == true && all["note"].is_null());
+            ensure!(all["provider"]["id"] == "test.plugin.memory");
+            ensure!(all["items"].as_array().context("all items")?.len() == 1);
+            ensure!(all["items"][0]["status"] == "current");
+            ensure!(all["items"][0]["kind"] == "preference");
+            ensure!(all["items"][0]["backing_link"]["kind"] == "opaque");
+            ensure!(all["intents"].as_array().context("all intents")?.len() == 2);
+            ensure!(all["counts"]["live_entries"] == 1);
+            ensure!(all["counts"]["intents_committed"] == 1);
+            ensure!(all["counts"]["intents_accepted"] == 1);
+
+            let Json(filtered) = memory_handler(State(state), Query(MemoryQuery {
+                q: Some("深色".into()),
+                state: Some("accepted".into()),
+                ..MemoryQuery::default()
+            })).await;
+            ensure!(filtered["items"].as_array().context("filtered items")?.len() == 1);
+            ensure!(filtered["intents"].as_array().context("filtered intents")?.len() == 1);
+            ensure!(filtered["intents"][0]["state"] == "accepted");
+
+            drop(store);
+            std::fs::remove_dir_all(dir)?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn config_and_steps_endpoints_expose_plugin_schemas_and_step_projection() -> anyhow::Result<()> {
+        use anyhow::{Context as _, ensure};
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("shenko-api-cfg-{}", shenko_types::ids::EntityId::new()));
+            std::fs::create_dir_all(&dir)?;
+            let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+            let _agent = init_test_subject(&store)?;
+
+            let config = Arc::new(ConfigService::new(Arc::clone(&store)));
+            let state = ApiState::new()
+                .with_store(Arc::clone(&store))
+                .with_config(Arc::clone(&config))
+                .with_inference(InferenceStatus::new(Some("swift-qwen3.8-27b-nvfp4".into()), true));
+
+            let Json(cfg) = config_handler(State(state.clone())).await;
+            ensure!(cfg["available"] == true);
+            ensure!(cfg["model"] == "swift-qwen3.8-27b-nvfp4");
+            let ns = cfg["namespaces"].as_array().context("namespaces array")?;
+            ensure!(ns.iter().any(|n| {
+                n["namespace"] == "shenko.ui"
+                    && n["category"] == "interface"
+                    && n["keys"].as_array().is_some_and(|keys| !keys.is_empty())
+            }));
+            let entries = cfg["entries"].as_array().context("entries array")?;
+            let ui_entry = entries
+                .iter()
+                .find(|e| e["namespace"] == "shenko.ui" && e["logical_key"] == "page_limit")
+                .context("shenko.ui/page_limit entry")?;
+            ensure!(ui_entry["schema"]["control"] == "number");
+            ensure!(ui_entry["effective_value"] == 50);
+            ensure!(ui_entry["adoption_status"] == "default");
+
+            let Json(steps) = steps_handler(State(state), Query(StepsQuery::default())).await;
+            ensure!(steps["available"] == true);
+            ensure!(steps["cumulative_step_no"] == 0);
+            ensure!(steps["items"].as_array().context("steps items")?.len() == 1);
+
+            drop(config);
+            drop(store);
+            std::fs::remove_dir_all(dir)?;
+            Ok(())
+        })
     }
 }

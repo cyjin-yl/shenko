@@ -77,6 +77,9 @@ impl ConfigNamespaceHandler for CountingNamespace {
             effect_contract_ref: builtin_contract("test.counting.effect", b"test.counting/v1"),
             logical_keys: vec!["value".into()],
             description: "counting fixture namespace".into(),
+            category: "test".into(),
+            title: "Test Counting".into(),
+            keys: Vec::new(),
         }
     }
 

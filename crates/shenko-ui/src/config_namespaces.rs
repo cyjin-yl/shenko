@@ -23,8 +23,8 @@ use shenko_store::store::Store;
 use shenko_types::object::{Digest, SchemaRef};
 
 use crate::config_service::{
-    ConfigApplication, ConfigApplyOutcome, ConfigApplyRefusal, ConfigNamespace, ConfigNamespaceHandler, ConfigService,
-    builtin_contract,
+    ConfigApplication, ConfigApplyOutcome, ConfigApplyRefusal, ConfigKeySchema, ConfigNamespace,
+    ConfigNamespaceHandler, ConfigService, builtin_contract,
 };
 
 /// The namespace the served UI publishes its own settings under.
@@ -103,7 +103,12 @@ impl UiPageLimitNamespace {
 }
 
 /// The consumers that read this value.
-const CONSUMERS: [&str; 2] = ["shenko-ui.api/tasks", "shenko-ui.api/context"];
+const CONSUMERS: [&str; 4] = [
+    "shenko-ui.api/tasks",
+    "shenko-ui.api/context",
+    "shenko-ui.api/memory",
+    "shenko-ui.api/submissions",
+];
 
 impl ConfigNamespaceHandler for UiPageLimitNamespace {
     fn descriptor(&self) -> ConfigNamespace {
@@ -122,8 +127,30 @@ impl ConfigNamespaceHandler for UiPageLimitNamespace {
             effect_contract_ref: builtin_contract("shenko.ui.effect", UI_CONTRACT),
             logical_keys: vec![PAGE_LIMIT_KEY.to_string()],
             description:
-                "Served UI settings. page_limit is the default page bound of the timeline and context listing endpoints; the consumer reports the value it actually runs."
+                "Served UI settings. page_limit is the default page bound of the timeline, memory, task and context listing endpoints; the consumer reports the value it actually runs."
                     .into(),
+            category: "interface".into(),
+            title: "Web Interface".into(),
+            keys: vec![ConfigKeySchema {
+                key: PAGE_LIMIT_KEY.to_string(),
+                title: "Default Page Limit".into(),
+                description: format!(
+                    "Default item bound returned by /api/tasks, /api/context, /api/memory and /api/submissions (1..={MAX_PAGE_LIMIT}). Hot-reloads immediately."
+                ),
+                value_schema: json!({
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_PAGE_LIMIT,
+                    "default": DEFAULT_PAGE_LIMIT,
+                }),
+                control: "number".into(),
+                default_value: json!(DEFAULT_PAGE_LIMIT),
+                unit: Some("items".into()),
+                options: Vec::new(),
+                application: Some(ConfigApplication::HotReload),
+                read_only: false,
+                subject_writable: true,
+            }],
         }
     }
 

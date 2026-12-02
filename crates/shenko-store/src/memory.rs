@@ -42,6 +42,17 @@ pub struct MemoryQueryFilter<'a> {
     pub include_retired: bool,
 }
 
+/// Exact durable counts of entries and intents for one subject.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemorySummaryCounts {
+    pub live_entries: usize,
+    pub retired_entries: usize,
+    pub intents_accepted: usize,
+    pub intents_committed: usize,
+    pub intents_conflicted: usize,
+    pub intents_failed: usize,
+}
+
 /// A persisted memory record.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryEntry {
@@ -1028,6 +1039,179 @@ impl Store {
     pub fn memory_intent(&self, id: EntityId) -> Result<Option<StoredMemoryIntent>, ShenkoError> {
         let conn = self.ledger.conn.lock();
         read_memory_intent(&conn, id)
+    }
+
+    /// List durable memory intents for one subject, newest updated first.
+    /// Optional `states` and `scopes` predicates are applied in SQL before LIMIT.
+    pub fn list_memory_intents(
+        &self,
+        agent_id: EntityId,
+        states: &[String],
+        scopes: &[String],
+        limit: usize,
+    ) -> Result<Vec<MemoryIntentRecord>, ShenkoError> {
+        let mut predicates = vec!["agent_id = ?".to_string()];
+        let mut values: Vec<Value> = vec![agent_id.to_string().into()];
+        for (column, selected) in [("state", states), ("scope", scopes)] {
+            if !selected.is_empty() {
+                let placeholders = vec!["?"; selected.len()].join(",");
+                predicates.push(format!("{column} IN ({placeholders})"));
+                values.extend(selected.iter().cloned().map(Value::from));
+            }
+        }
+        let limit = i64::try_from(limit.clamp(1, 500)).unwrap_or(500);
+        values.push(limit.into());
+        let sql = format!(
+            "SELECT intent_id, agent_id, kind, scope, content, content_ref, entry_id, state, reason,
+                    created_at_ms, updated_at_ms, knowledge_kind, applicability, confidence,
+                    base_revision, idempotency_key, sources, supersedes_entry_id
+             FROM memory_intents
+             WHERE {}
+             ORDER BY updated_at_ms DESC, created_at_ms DESC, intent_id DESC
+             LIMIT ?",
+            predicates.join(" AND ")
+        );
+        let conn = self.ledger.conn.lock();
+        let mut stmt = conn.prepare(&sql).map_err(|e| ShenkoError::storage(e.to_string()))?;
+        let raw_rows = stmt
+            .query_map(params_from_iter(values), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, i64>(10)?,
+                    r.get::<_, Option<String>>(11)?,
+                    r.get::<_, Option<String>>(12)?,
+                    r.get::<_, Option<f64>>(13)?,
+                    r.get::<_, Option<i64>>(14)?,
+                    r.get::<_, Option<String>>(15)?,
+                    r.get::<_, Option<String>>(16)?,
+                    r.get::<_, Option<String>>(17)?,
+                ))
+            })
+            .map_err(|e| ShenkoError::storage(e.to_string()))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| ShenkoError::storage(e.to_string()))?;
+        raw_rows
+            .into_iter()
+            .map(
+                |(
+                    intent_id,
+                    agent,
+                    kind,
+                    scope,
+                    content,
+                    content_ref,
+                    entry_id,
+                    state,
+                    reason,
+                    created_at_ms,
+                    updated_at_ms,
+                    knowledge_kind,
+                    applicability,
+                    confidence,
+                    base_revision,
+                    idempotency_key,
+                    sources,
+                    supersedes_entry_id,
+                )| {
+                    Ok(MemoryIntentRecord {
+                        intent_id: intent_id.parse().map_err(|e| {
+                            ShenkoError::storage(format!("invalid memory intent id: {e}"))
+                        })?,
+                        agent_id: agent.parse().map_err(|e| {
+                            ShenkoError::storage(format!("invalid memory agent id: {e}"))
+                        })?,
+                        kind,
+                        knowledge_kind: knowledge_kind.unwrap_or_else(default_knowledge_kind),
+                        scope,
+                        content,
+                        content_ref,
+                        entry_id: entry_id
+                            .map(|id| {
+                                id.parse().map_err(|e| {
+                                    ShenkoError::storage(format!("invalid memory entry id: {e}"))
+                                })
+                            })
+                            .transpose()?,
+                        supersedes_entry_id: supersedes_entry_id
+                            .map(|id| {
+                                id.parse().map_err(|e| {
+                                    ShenkoError::storage(format!(
+                                        "invalid memory supersedes id: {e}"
+                                    ))
+                                })
+                            })
+                            .transpose()?,
+                        applicability,
+                        confidence,
+                        base_revision: base_revision.map(|v| v.max(0) as u64),
+                        idempotency_key,
+                        sources: sources
+                            .map(|raw| serde_json::from_str::<Vec<String>>(&raw))
+                            .transpose()
+                            .map_err(|e| {
+                                ShenkoError::storage(format!("invalid memory intent sources: {e}"))
+                            })?
+                            .unwrap_or_default(),
+                        state,
+                        reason,
+                        created_at_ms,
+                        updated_at_ms,
+                    })
+                },
+            )
+            .collect()
+    }
+
+    /// Exact durable counts of memory entries and intent lifecycle states for one subject.
+    pub fn memory_summary_counts(
+        &self,
+        agent_id: EntityId,
+    ) -> Result<MemorySummaryCounts, ShenkoError> {
+        let conn = self.ledger.conn.lock();
+        let agent = agent_id.to_string();
+        let (live_entries, retired_entries): (i64, i64) = conn
+            .query_row(
+                "SELECT
+                     COALESCE(SUM(CASE WHEN deleted = 0 AND superseded_by IS NULL THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN deleted != 0 OR superseded_by IS NOT NULL THEN 1 ELSE 0 END), 0)
+                 FROM memory_entries
+                 WHERE agent_id = ?1",
+                [&agent],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| ShenkoError::storage(e.to_string()))?;
+        let mut counts = MemorySummaryCounts {
+            live_entries: usize::try_from(live_entries.max(0)).unwrap_or(0),
+            retired_entries: usize::try_from(retired_entries.max(0)).unwrap_or(0),
+            ..MemorySummaryCounts::default()
+        };
+        let mut stmt = conn
+            .prepare("SELECT state, COUNT(*) FROM memory_intents WHERE agent_id = ?1 GROUP BY state")
+            .map_err(|e| ShenkoError::storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([&agent], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|e| ShenkoError::storage(e.to_string()))?;
+        for row in rows {
+            let (state, count) = row.map_err(|e| ShenkoError::storage(e.to_string()))?;
+            let n = usize::try_from(count.max(0)).unwrap_or(0);
+            match state.as_str() {
+                "accepted" => counts.intents_accepted += n,
+                "committed" => counts.intents_committed += n,
+                "conflicted" => counts.intents_conflicted += n,
+                "failed" => counts.intents_failed += n,
+                _ => {}
+            }
+        }
+        Ok(counts)
     }
 
     /// Enumerate this consumer's accepted library intents, including older

@@ -4960,3 +4960,387 @@ fn s1_dialogue_inbox_decode_failure_rolls_back_ordinary_and_captured_writes() ->
     }
     Ok(())
 }
+
+#[test]
+fn branch_fork_preserves_committed_lineage_monotonic_steps_dispositions_and_inspect() -> Result<()> {
+    use shenko_store::output_parts::{OutputPart, OutputPartKind};
+    use shenko_types::{
+        ids::{BranchId, EntityId, RecordRevision},
+        inbox::{InboxEvent, InboxEventKind},
+        object::{Digest, ObjectRef},
+        output::ParsedOutput,
+        subject::{Disposition, EventDisposition, StepDecision, SubjectModelOutcome, SubjectStepState},
+    };
+
+    let (_dir, store, agent) = initialized_subject();
+    let staged_event = EntityId::new();
+    let acked_event = EntityId::new();
+    let deferred_event = EntityId::new();
+    for (id, text) in [(acked_event, "已确认无需重入"), (deferred_event, "稍后提醒我")] {
+        let ev = InboxEvent {
+            event_id: id,
+            kind: InboxEventKind::Message,
+            source: "napcat".into(),
+            payload: serde_json::json!({ "text": text }),
+            created_at: chrono::Utc::now(),
+        };
+        store.admit_inbox_event(id, agent, "message", "napcat", &serde_json::to_value(&ev)?)?;
+    }
+
+    // Step 1 on parent branch: transition Planned -> Preparing -> AwaitingModel -> ResultRecorded -> Committed
+    // with sealed S0 input plan + SSE reasoning outcome, acknowledging one unconsumed event and deferring one.
+    let (head, mut step1) = store.load_subject(agent)?;
+    let initial_rev = step1.record_revision.0;
+    let ledger = shenko_context_policy::WindowLedger::new(Arc::new(
+        shenko_context_policy::StoreWindowLog::new(Arc::clone(&store), EntityId(head.branch_id.0)),
+    ));
+    let profile = Digest::blake3(b"fork-lineage-test-profile");
+    ledger.rebind_model(1, &profile.0).map_err(anyhow::Error::msg)?;
+    let window = ledger.current().map_err(anyhow::Error::msg)?;
+    let staged_inbox_ev = InboxEvent {
+        event_id: staged_event,
+        kind: InboxEventKind::Message,
+        source: "napcat".into(),
+        payload: serde_json::json!({ "content": { "text": "你好.." } }),
+        created_at: chrono::Utc::now(),
+    };
+    let staged = store.stage_subject_inputs(
+        &head,
+        &step1,
+        &[shenko_store::raw_session::SubjectHistoryInput {
+            event_id: staged_event,
+            event_type: "user".into(),
+            data: serde_json::json!({ "v": 1, "inbox_event": staged_inbox_ev, "text": "你好.." }),
+        }],
+    )?;
+    let input_raw_event_ids: Vec<_> = staged.iter().map(|r| r.event_id).collect();
+    let staged_events = staged
+        .iter()
+        .map(|record| {
+            serde_json::from_str::<serde_json::Value>(&record.data)
+                .map(|data| data["inbox_event"].clone())
+        })
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    let frozen_s0 = serde_json::json!({
+        "schema_version": 12,
+        "reconciliation_docket": [],
+        "step_id": step1.step_id,
+        "step_no": step1.step_no,
+        "events": staged_events,
+        "provider_selection": {
+            "schema_version": 1, "binding": null, "model": null, "profile_id": null,
+            "profile_revision": null, "credential_fingerprint": null,
+            "resource_domain_id": null, "serializer_revision": null
+        },
+        "request_id": "00000000-0000-0000-0000-000000000000",
+        "provider_binding": null,
+        "semantic_wait": null,
+        "identity": null,
+        "identity_provider_revision": "shenko.identity/default@1",
+        "context": {
+            "source": {
+                "scope_id": EntityId(head.branch_id.0),
+                "source_commit_seq": store.current_commit_seq()?,
+                "leaf_seq": store.session_leaf_seq(EntityId(head.branch_id.0))?,
+                "input_raw_event_ids": input_raw_event_ids,
+                "window_id": window.id,
+                "window_generation": window.generation,
+                "model_generation": 1
+            },
+            "profile_digest": profile,
+            "estimated_input_tokens": null,
+            "budget_input_tokens": null,
+            "trigger_budget_input_tokens": null,
+            "budget_provenance": "store fixture",
+            "reserved_output_tokens": 4096,
+            "unfinished_call_ids": [],
+            "capabilities": null,
+            "observed_input_tokens": null,
+            "token_counter": "heuristic:cjk-1-other-4@1",
+            "policy_contract": shenko_context_policy::CONTRACT_VERSION,
+            "selection": { "outcome": "unavailable", "reason": "store_fixture" }
+        },
+        "payload": {
+            "system_prompt": "SYSTEM FRAME TEST",
+            "messages": [{"role": "user", "parts": [{"text": "S0 CONTEXT PROMPT"}]}],
+            "max_tokens": 4096,
+            "tools": []
+        }
+    });
+    let s0_ref = store.cas.seal_object(
+        &serde_json::to_vec(&frozen_s0)?, "application/json", "input_plans", "subject_step_input", 12,
+    )?.object;
+    step1.state = SubjectStepState::Preparing;
+    step1.record_revision = RecordRevision(initial_rev + 1);
+    step1.input_plan_ref = Some(s0_ref.clone());
+    store.upsert_step(&step1, &head, RecordRevision(initial_rev))?;
+
+    let req_id = EntityId::new();
+    step1.state = SubjectStepState::AwaitingModel;
+    step1.record_revision = RecordRevision(initial_rev + 2);
+    step1.active_request_id = Some(req_id);
+    store.upsert_step(&step1, &head, RecordRevision(initial_rev + 1))?;
+
+    let out_text = "收到啦";
+    let res_ref = store.cas.seal_object(out_text.as_bytes(), "text/plain", "test", "raw", 1)?.object;
+    let sse_raw = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"思考过程A\"}}]}\ndata: [DONE]\n";
+    let outcome = SubjectModelOutcome {
+        schema_version: 2,
+        request_id: req_id,
+        result_ref: res_ref.clone(),
+        stop_reason: "stop".into(),
+        raw_response: sse_raw.into(),
+        usage: Some(serde_json::json!({"prompt_tokens": 10, "completion_tokens": 5})),
+    };
+    let outcome_ref = store.cas.seal_object(
+        &serde_json::to_vec(&outcome)?, "application/json", "model_outcomes", "SubjectModelOutcome", 2,
+    )?.object;
+    step1.state = SubjectStepState::ResultRecorded;
+    step1.record_revision = RecordRevision(initial_rev + 3);
+    step1.model_result_ref = Some(res_ref.clone());
+    step1.model_outcome_ref = Some(outcome_ref);
+    store.upsert_step(&step1, &head, RecordRevision(initial_rev + 2))?;
+
+    // Persist an output part so we verify StoredOutputPart.created_at is populated.
+    store.append_output_part(agent, &OutputPart {
+        stream_id: EntityId::new(),
+        request_id: req_id,
+        attempt_id: EntityId::new(),
+        message_id: step1.step_id,
+        part_id: "text/0".into(),
+        part_revision: "1".into(),
+        chunk_seq: 0,
+        content: out_text.into(),
+        kind: OutputPartKind::PublicText,
+        terminal: false,
+    })?;
+    let parts = store.output_parts_after(agent, None, 10)?;
+    assert_eq!(parts.len(), 1);
+    assert!(!parts[0].created_at.is_empty(), "StoredOutputPart must carry persisted created_at");
+
+    let step2_id = EntityId::new();
+    let decision1 = StepDecision {
+        schema_version: shenko_store::channel::DECISION_SCHEMA_VERSION,
+        step_id: step1.step_id,
+        output: ParsedOutput {
+            schema_version: shenko_store::channel::OUTPUT_SCHEMA_VERSION,
+            step_id: step1.step_id,
+            raw_ref: res_ref.clone(),
+            text: out_text.into(),
+            controls: vec![],
+        },
+        identity_intent: None,
+        input_plan_ref: s0_ref,
+        model_result_ref: Some(res_ref),
+        applied_steering_refs: vec![],
+        event_dispositions: vec![
+            EventDisposition {
+                event_id: acked_event,
+                disposition: Disposition::Acknowledged,
+                reason: None,
+                priority: None,
+                review_after: None,
+            },
+            EventDisposition {
+                event_id: deferred_event,
+                disposition: Disposition::Deferred,
+                reason: Some("recheck".into()),
+                priority: None,
+                review_after: None,
+            },
+        ],
+        delegated_task_intents: vec![],
+        child_dialogue_intents: vec![],
+        memory_intents: vec![],
+        policy_intents: vec![],
+        publication_intents: vec![],
+        pending_obligations: vec![],
+        unknown_acknowledgements: vec![],
+        attention_policy: None,
+        evidence_refs: vec![],
+        successor_step_id: step2_id,
+    };
+    let dec1_ref: ObjectRef = store.cas.seal_object(
+        &serde_json::to_vec(&decision1)?, "application/json", "test", "StepDecision", 9,
+    )?.object;
+    step1.decision_ref = Some(dec1_ref);
+    step1.state = SubjectStepState::Committed;
+    step1.record_revision = RecordRevision(initial_rev + 4);
+    store.commit_step_and_advance_head(&step1, &head, step2_id)?;
+
+    // Fork a new branch from parent head!
+    let (parent_head, _) = store.load_subject(agent)?;
+    let child_branch = BranchId(EntityId::new().0);
+    store.fork_subject_branch(&parent_head, child_branch, "test restart fork")?;
+
+    // Ancestor-acked event must NEVER re-enter pending_inbox_events even if consumed=0!
+    let pending = store.pending_inbox_events(agent, 20)?;
+    let pending_ids: Vec<EntityId> = pending.iter().map(|(id, _)| *id).collect();
+    assert!(!pending_ids.contains(&acked_event), "ancestor-acked event must stay suppressed after fork");
+    assert!(pending_ids.contains(&deferred_event), "ancestor-deferred event must remain selectable");
+
+    // Commit Step 1 on the child branch -> must project as cumulative step_no == 2!
+    let (child_head, mut child_step1) = store.load_subject(agent)?;
+    let child_next = EntityId::new();
+    let child_rev = child_step1.record_revision.0;
+    let child_scope = EntityId(child_head.branch_id.0);
+    let child_ledger = shenko_context_policy::WindowLedger::new(Arc::new(
+        shenko_context_policy::StoreWindowLog::new(Arc::clone(&store), child_scope),
+    ));
+    let child_profile = Digest::blake3(b"fork-child-profile");
+    child_ledger.rebind_model(1, &child_profile.0).map_err(anyhow::Error::msg)?;
+    let child_window = child_ledger.current().map_err(anyhow::Error::msg)?;
+    let child_staged = store.stage_subject_inputs(&child_head, &child_step1, &[])?;
+    let child_leaf = store.branch_history_range(child_scope, 0, i64::MAX)?.last().map(|e| e.seq);
+    let child_s0 = serde_json::json!({
+        "schema_version": 12,
+        "reconciliation_docket": [],
+        "step_id": child_step1.step_id,
+        "step_no": child_step1.step_no,
+        "events": [],
+        "provider_selection": {
+            "schema_version": 1, "binding": null, "model": null, "profile_id": null,
+            "profile_revision": null, "credential_fingerprint": null,
+            "resource_domain_id": null, "serializer_revision": null
+        },
+        "request_id": "00000000-0000-0000-0000-000000000000",
+        "provider_binding": null,
+        "semantic_wait": null,
+        "identity": null,
+        "identity_provider_revision": "shenko.identity/default@1",
+        "context": {
+            "source": {
+                "scope_id": child_scope,
+                "source_commit_seq": store.current_commit_seq()?,
+                "leaf_seq": child_leaf,
+                "input_raw_event_ids": child_staged.iter().map(|r| r.event_id).collect::<Vec<_>>(),
+                "window_id": child_window.id,
+                "window_generation": child_window.generation,
+                "model_generation": 1
+            },
+            "profile_digest": child_profile,
+            "estimated_input_tokens": null,
+            "budget_input_tokens": null,
+            "trigger_budget_input_tokens": null,
+            "budget_provenance": "store fixture",
+            "reserved_output_tokens": 4096,
+            "unfinished_call_ids": [],
+            "capabilities": null,
+            "observed_input_tokens": null,
+            "token_counter": "heuristic:cjk-1-other-4@1",
+            "policy_contract": shenko_context_policy::CONTRACT_VERSION,
+            "selection": { "outcome": "unavailable", "reason": "store_fixture" }
+        },
+        "payload": { "system_prompt": "child frame", "messages": [], "max_tokens": 4096, "tools": [] }
+    });
+    let child_s0_ref = store.cas.seal_object(
+        &serde_json::to_vec(&child_s0)?, "application/json", "input_plans", "subject_step_input", 12,
+    )?.object;
+    child_step1.state = SubjectStepState::Preparing;
+    child_step1.record_revision = RecordRevision(child_rev + 1);
+    child_step1.input_plan_ref = Some(child_s0_ref);
+    store.upsert_step(&child_step1, &child_head, RecordRevision(child_rev))?;
+    let child_req = EntityId::new();
+    child_step1.state = SubjectStepState::AwaitingModel;
+    child_step1.record_revision = RecordRevision(child_rev + 2);
+    child_step1.active_request_id = Some(child_req);
+    store.upsert_step(&child_step1, &child_head, RecordRevision(child_rev + 1))?;
+    let child_res_ref = store.cas.seal_object("继续先前关注".as_bytes(), "text/plain", "test", "raw", 1)?.object;
+    let child_out_ref = store.cas.seal_object(
+        &serde_json::to_vec(&SubjectModelOutcome {
+            schema_version: 2,
+            request_id: child_req,
+            result_ref: child_res_ref.clone(),
+            stop_reason: "end_turn".into(),
+            raw_response: r#"{"stop_reason":"end_turn"}"#.into(),
+            usage: None,
+        })?,
+        "application/json", "model_outcomes", "SubjectModelOutcome", 2,
+    )?.object;
+    child_step1.state = SubjectStepState::ResultRecorded;
+    child_step1.record_revision = RecordRevision(child_rev + 3);
+    child_step1.model_result_ref = Some(child_res_ref);
+    child_step1.model_outcome_ref = Some(child_out_ref);
+    store.upsert_step(&child_step1, &child_head, RecordRevision(child_rev + 2))?;
+    let child_committed = committed_candidate(&store, child_step1, child_next);
+    store.commit_step_and_advance_head(&child_committed, &child_head, child_next)?;
+
+    let replayed = store.committed_decisions_after(agent, 0, None, 64)?;
+    assert_eq!(replayed.len(), 2, "must include ancestor + child committed steps across fork");
+    assert_eq!(replayed[0].1.step_no, 1);
+    assert_eq!(replayed[1].1.step_no, 2, "child step must continue monotonically across fork");
+    assert_eq!(store.cumulative_committed_step_no(agent)?, 2);
+
+    // Inspect projection for step1 must surface reasoning, S0 inputs/system prompts & persisted timestamps!
+    let inspect = store.step_inspect(agent, step1.step_id)?.context("step1 inspect")?;
+    assert_eq!(inspect.cumulative_step_no, 1);
+    assert_eq!(inspect.reasoning.as_deref(), Some("思考过程A"));
+    assert_eq!(inspect.visible_output.as_deref(), Some(out_text));
+    assert_eq!(inspect.inputs.len(), 1);
+    assert_eq!(inspect.inputs[0].preview, "你好..");
+    assert!(inspect.system_prompts.iter().any(|p| p.kind == "system_prompt" && p.text == "SYSTEM FRAME TEST"));
+    assert!(inspect.system_prompts.iter().any(|p| p.kind == "step_context" && p.text == "S0 CONTEXT PROMPT"));
+    assert!(inspect.committed_at.is_some());
+    assert!(store.step_timestamps(step1.step_id)?.and_then(|(_, c)| c).is_some());
+    Ok(())
+}
+
+#[test]
+fn task_summary_projects_title_publication_role_and_superseded_root() -> Result<()> {
+    use shenko_types::{
+        ids::{BranchId, EntityId, RecordRevision},
+        output::PublicationTarget,
+        subject::PublicationIntent,
+        task::TaskRole,
+    };
+
+    let (_dir, store, agent) = initialized_subject();
+    let (head, step1) = store.load_subject(agent)?;
+    let old_root_id = head.subject_root_task_id;
+    let pub_id = EntityId::new();
+    let next_id = EntityId::new();
+    let rec = recorded_result(&store, &head, step1)?;
+    let publication = PublicationIntent {
+        intent_id: pub_id,
+        target: PublicationTarget::new("napcat", "group", "1050866499", "3914024488"),
+        content: "大家好，测试标题投影".into(),
+        reply_grant_id: None,
+    };
+    let commit_step = committed_candidate_with(&store, rec, next_id, vec![publication]);
+    store.commit_step_and_advance_head(&commit_step, &head, next_id)?;
+
+    // Fork so old_root_id becomes a superseded ancestor subject_root.
+    let (after_head, _) = store.load_subject(agent)?;
+    store.fork_subject_branch(&after_head, BranchId(EntityId::new().0), "root archive check")?;
+
+    // Also persist an explicit authored title on a custom task via TaskRecord::set_title.
+    let custom_input = store.cas.seal_object(b"{}", "application/json", "test", "input", 1)?.object;
+    let mut custom = shenko_types::task::TaskRecord::subject_root(
+        EntityId::new(),
+        agent,
+        custom_input,
+        after_head.committed_at,
+    );
+    custom.kind = "custom.task".into();
+    custom.owner = shenko_types::task::TaskOwner::Task { id: after_head.subject_root_task_id };
+    custom.set_title(Some("整理知识库索引"));
+    custom.record_revision = RecordRevision(0);
+    let mut batch = WriteBatch::new();
+    batch.task_upserts.push(custom.clone());
+    store.commit(batch)?;
+
+    let items = store.list_task_summaries(agent, 50)?;
+    let pub_row = items.iter().find(|t| t.task_id == pub_id.to_string()).context("publication task")?;
+    assert_eq!(pub_row.role, TaskRole::Publication);
+    assert!(pub_row.title.contains("napcat/group:1050866499"));
+    assert_eq!(pub_row.summary.as_deref(), Some("大家好，测试标题投影"));
+
+    let old_root = items.iter().find(|t| t.task_id == old_root_id.to_string()).context("old root")?;
+    assert_eq!(old_root.role, TaskRole::SubjectRoot);
+    assert!(old_root.superseded, "ancestor root must be marked superseded after fork");
+
+    let custom_row = items.iter().find(|t| t.task_id == custom.task_id.to_string()).context("custom task")?;
+    assert_eq!(custom_row.title, "整理知识库索引");
+    assert_eq!(custom_row.title_source, "authored");
+    Ok(())
+}

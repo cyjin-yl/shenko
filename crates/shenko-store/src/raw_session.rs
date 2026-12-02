@@ -993,14 +993,32 @@ impl Store {
             .map_err(|_| ShenkoError::conflict("pending input limit is too large"))?;
         let conn = self.ledger.conn.lock();
         let mut stmt = conn.prepare_cached(
-            "WITH attention AS (
+            "WITH RECURSIVE
+             lineage(branch_id, depth) AS (
+                 SELECT h.branch_id, 0 FROM subject_branch_heads h WHERE h.agent_id=?1
+                 UNION ALL
+                 SELECT f.parent_branch_id, l.depth + 1
+                 FROM subject_branch_forks f
+                 JOIN lineage l ON f.branch_id = l.branch_id
+                 WHERE l.depth < 64
+             ),
+             effective_disp AS (
+                 SELECT d.event_id, d.disposition, d.commit_seq
+                 FROM subject_event_dispositions d
+                 JOIN lineage l ON l.branch_id = d.branch_id
+                 WHERE l.depth = (
+                     SELECT MIN(l2.depth)
+                     FROM subject_event_dispositions d2
+                     JOIN lineage l2 ON l2.branch_id = d2.branch_id
+                     WHERE d2.event_id = d.event_id
+                 )
+             ),
+             attention AS (
                  SELECT state,sources,review_after FROM subject_attention_policies
                  WHERE agent_id=?1 ORDER BY created_seq DESC,intent_id DESC LIMIT 1
              )
              SELECT i.event_id, i.kind, i.source, i.data FROM inbox_events i
-             LEFT JOIN subject_branch_heads h ON h.agent_id=i.agent_id
-             LEFT JOIN subject_event_dispositions d
-               ON d.branch_id=h.branch_id AND d.event_id=i.event_id
+             LEFT JOIN effective_disp d ON d.event_id=i.event_id
              WHERE i.agent_id=?1
                AND (i.kind<>'system_event' OR i.source<>'commit-authority')
                AND NOT EXISTS (

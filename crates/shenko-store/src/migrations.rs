@@ -54,6 +54,8 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     // Committed context windows: additive, own tables only.
     conn.execute_batch(crate::context_windows::CONTEXT_WINDOWS_SCHEMA)?;
     ensure_column(conn, "context_window_scopes", "profile_digest", "TEXT")?;
+    // Additive human-readable task title column preserving all existing task rows.
+    ensure_column(conn, "tasks", "title", "TEXT")?;
     // Branch-journaled working notes: additive revision log.
     // Clearing is a revision, never a delete, so a reset stays recorded.
     conn.execute_batch(crate::context_notes::CONTEXT_NOTES_SCHEMA)?;

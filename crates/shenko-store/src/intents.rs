@@ -248,6 +248,16 @@ impl Store {
                         "native_input".into(),
                         serde_json::Value::String("subject_decision".into()),
                     );
+                    if let Some(explicit_title) = definition
+                        .input
+                        .get("title")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| definition.input.pointer("/spec/title").and_then(serde_json::Value::as_str))
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                    {
+                        task.set_title(Some(explicit_title));
+                    }
                 }
                 insert_task(tx, &task, commit)?;
                 tx.execute(
@@ -1113,28 +1123,79 @@ impl Store {
     ) -> Result<Vec<(u64, SubjectStep, StepDecision)>> {
         let rows = {
             let c = self.ledger.conn.lock();
-            let mut q=c.prepare(
-                "SELECT s.updated_commit_seq,s.data FROM subject_steps s
-                 JOIN subject_branch_heads h ON h.branch_id=s.branch_id
-                 WHERE h.agent_id=?1 AND s.state='committed'
-                   AND (s.updated_commit_seq>?2
-                        OR (?3 IS NOT NULL AND s.updated_commit_seq=?2
-                            AND (s.step_no,s.step_id)>(
-                                SELECT p.step_no,p.step_id FROM subject_steps p
-                                JOIN subject_branch_heads ph ON ph.branch_id=p.branch_id
-                                WHERE ph.agent_id=?1 AND p.step_id=?3)))
-                 ORDER BY s.updated_commit_seq,s.step_no,s.step_id LIMIT ?4",
-            )?;
-            q.query_map(
-                params![agent_id.to_string(), seq as i64, after_step_id.map(|id| id.to_string()), limit as i64],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?
+            let head_branch: Option<String> = c
+                .query_row(
+                    "SELECT branch_id FROM subject_branch_heads WHERE agent_id=?1",
+                    [agent_id.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(head_branch) = head_branch else {
+                return Ok(Vec::new());
+            };
+            let head_branch: EntityId = head_branch.parse()?;
+            let lineage = crate::subject_branches::branch_lineage(&c, head_branch)?;
+            let mut candidates: Vec<(u64, u64, String, String)> = Vec::new();
+            let mut after_key: Option<(u64, u64, String)> = None;
+            let after_str = after_step_id.map(|id| id.to_string());
+            for segment in &lineage {
+                let mut q = c.prepare_cached(
+                    "SELECT updated_commit_seq, step_no, step_id, data
+                     FROM subject_steps
+                     WHERE branch_id=?1 AND state='committed'
+                     ORDER BY updated_commit_seq, step_no, step_id",
+                )?;
+                let step_rows = q
+                    .query_map([segment.branch_id.to_string()], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for (replay_seq, step_no, step_id, data) in step_rows {
+                    let replay_seq = u64::try_from(replay_seq)?;
+                    let step_no = u64::try_from(step_no)?;
+                    if let Some(max_step) = segment.max_step_no
+                        && step_no > max_step
+                    {
+                        continue;
+                    }
+                    let cumulative_step_no = segment.cumulative_step_offset.saturating_add(step_no);
+                    if after_str.as_deref() == Some(step_id.as_str()) {
+                        after_key = Some((replay_seq, cumulative_step_no, step_id.clone()));
+                    }
+                    candidates.push((replay_seq, cumulative_step_no, step_id, data));
+                }
+            }
+            candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+            candidates
+                .into_iter()
+                .filter(|(replay_seq, cumulative_step_no, step_id, _)| {
+                    if *replay_seq > seq {
+                        true
+                    } else if *replay_seq == seq {
+                        match &after_key {
+                            Some((_, after_cum, after_id)) => {
+                                (*cumulative_step_no, step_id.as_str()) > (*after_cum, after_id.as_str())
+                            }
+                            None => false,
+                        }
+                    } else {
+                        false
+                    }
+                })
+                .take(limit)
+                .collect::<Vec<_>>()
         };
         rows.into_iter()
-            .map(|(replay_seq, data)| {
-                let replay_seq = u64::try_from(replay_seq)?;
-                let step: SubjectStep = serde_json::from_str(&data)?;
+            .map(|(replay_seq, cumulative_step_no, _step_id, data)| {
+                let mut step: SubjectStep = serde_json::from_str(&data)?;
+                // Project monotonic step number across branch forks without
+                // altering the immutable persisted row on disk.
+                step.step_no = cumulative_step_no;
                 let object = step
                     .decision_ref
                     .as_ref()
@@ -1195,12 +1256,13 @@ pub(crate) fn insert_task(
     commit: CommitRef,
 ) -> Result<(), shenko_types::error::ShenkoError> {
     tx.execute(
-        "INSERT INTO tasks(task_id,record_revision,data,updated_commit_seq) VALUES(?1,?2,?3,?4)",
+        "INSERT INTO tasks(task_id,record_revision,data,updated_commit_seq,title) VALUES(?1,?2,?3,?4,?5)",
         params![
             task.task_id.to_string(),
             task.record_revision.0 as i64,
             serde_json::to_string(task)?,
-            commit.seq.0 as i64
+            commit.seq.0 as i64,
+            task.title(),
         ],
     )
     .map_err(|e| shenko_types::error::ShenkoError::storage(e.to_string()))?;

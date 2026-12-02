@@ -42,6 +42,80 @@ pub struct TaskSummary {
     pub team: Option<String>,
     /// The first line of a delegated task's goal, from its frozen input.
     pub goal: Option<String>,
+    /// Human-readable title: explicitly authored on the task, taken from the
+    /// delegation name/goal, or synthesized cleanly at projection time.
+    pub title: String,
+    /// Where `title` came from: `"authored" | "goal" | "synthesized"`.
+    pub title_source: String,
+    /// Concise task target / brief summary preview.
+    pub summary: Option<String>,
+    /// Settled outcome when known: `"succeeded" | "failed" | "cancelled" | "interrupted"`.
+    pub outcome: Option<String>,
+    /// Failure or rejection reason when `outcome` is `"failed"`.
+    pub outcome_reason: Option<String>,
+    /// Bounded preview of the settled task result or latest operation receipt.
+    pub result_preview: Option<String>,
+    /// Total durable operations recorded under this task.
+    pub operation_count: u64,
+    /// True for an ancestor branch's `subject_root` superseded by a branch fork.
+    pub superseded: bool,
+}
+
+/// One external perturbation / inbox event selected into a subject step's S0.
+#[derive(Debug, Clone, Serialize)]
+pub struct StepPerturbation {
+    pub event_id: String,
+    pub kind: String,
+    pub source: String,
+    pub timestamp: Option<String>,
+    pub preview: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw: Option<Value>,
+}
+
+/// One system-injected prompt or context block sealed into a subject step's S0.
+#[derive(Debug, Clone, Serialize)]
+pub struct StepSystemPrompt {
+    /// `"system_prompt" | "step_context" | "contribution" | "semantic_wait"`
+    pub kind: String,
+    pub label: String,
+    pub text: String,
+}
+
+/// One durable `runtime_error` fact recorded on the subject's raw session.
+#[derive(Debug, Clone, Serialize)]
+pub struct StepRuntimeError {
+    pub event_id: String,
+    pub at: Option<String>,
+    pub kind: Option<String>,
+    pub source_module: Option<String>,
+    pub step_no: Option<u64>,
+    pub task_id: Option<String>,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra: Option<Value>,
+}
+
+/// Full inspect projection for one subject step, assembled strictly from durable
+/// ledger rows and CAS objects (zero fabrication; reasoning kept separate from prose).
+#[derive(Debug, Clone, Serialize)]
+pub struct StepInspect {
+    pub step_id: String,
+    pub branch_id: String,
+    pub step_no: u64,
+    pub cumulative_step_no: u64,
+    pub state: String,
+    pub stop_reason: Option<String>,
+    pub has_reasoning: bool,
+    pub reasoning: Option<String>,
+    pub visible_output: Option<String>,
+    pub usage: Option<Value>,
+    pub inputs: Vec<StepPerturbation>,
+    pub system_prompts: Vec<StepSystemPrompt>,
+    pub controls: Vec<Value>,
+    pub runtime_errors: Vec<StepRuntimeError>,
+    pub created_at: String,
+    pub committed_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -150,15 +224,61 @@ pub(crate) fn utc_timestamp(value: &str) -> Result<String> {
     Ok(time.to_rfc3339_opts(SecondsFormat::Nanos, true))
 }
 
-fn summary(
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn compact_json_preview(value: &Value, max_chars: usize) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| truncate_chars(trimmed, max_chars))
+        }
+        Value::Object(map) => {
+            for key in ["summary", "message", "status", "detail", "reason", "error", "text"] {
+                if let Some(s) = map.get(key).and_then(Value::as_str)
+                    && !s.trim().is_empty()
+                {
+                    return Some(truncate_chars(s, max_chars));
+                }
+            }
+            let raw = serde_json::to_string(value).ok()?;
+            Some(truncate_chars(&raw, max_chars))
+        }
+        other => {
+            let raw = serde_json::to_string(other).ok()?;
+            Some(truncate_chars(&raw, max_chars))
+        }
+    }
+}
+
+struct TaskRowExtras {
+    db_title: Option<String>,
+    intent_payload: Option<String>,
+    intent_state: Option<String>,
+    intent_result_ref: Option<String>,
+    task_result_data: Option<String>,
+    operation_count: u64,
+}
+
+fn summary_with_extras(
     task_id: String,
     data: &str,
     created_at: String,
     subject_root: Option<String>,
     intent_kind: Option<String>,
+    extras: Option<TaskRowExtras>,
 ) -> Result<TaskSummary> {
     let value: Value = serde_json::from_str(data)?;
     let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
+    let kind = text(value.get("kind")).unwrap_or_else(|| "unknown".into());
     let owner: Option<TaskOwner> = value.get("owner")
         .and_then(|owner| TaskOwner::deserialize(owner).ok());
     // The subject root owns itself; a self-owner is not a parent.
@@ -169,14 +289,21 @@ fn summary(
     let self_owned = matches!(&owner, Some(TaskOwner::Task { .. })) && parent_task_id.is_none();
     let known_record = value.get("record_schema_version").and_then(Value::as_u64) == Some(1)
         && value.get("task_id").and_then(Value::as_str) == Some(task_id.as_str());
+    let mut superseded = false;
     let role = if !known_record {
         TaskRole::Unknown
-    } else if subject_root.as_deref() == Some(task_id.as_str())
-        && self_owned
-    {
+    } else if subject_root.as_deref() == Some(task_id.as_str()) && self_owned {
+        TaskRole::SubjectRoot
+    } else if kind == "subject_root" && self_owned {
+        // An ancestor branch's subject_root superseded by a branch fork stays
+        // immutable on disk; project it honestly as a superseded SubjectRoot
+        // instead of `unknown` or a second active root.
+        superseded = true;
         TaskRole::SubjectRoot
     } else if owner.is_some() && intent_kind.as_deref() == Some("delegation") {
         TaskRole::Delegation
+    } else if owner.is_some() && intent_kind.as_deref() == Some("publication") {
+        TaskRole::Publication
     } else if parent_task_id.as_deref().is_some_and(|parent| {
         value.pointer("/memos/child_tool_parent").and_then(Value::as_str) == Some(parent)
     }) {
@@ -184,9 +311,99 @@ fn summary(
     } else {
         TaskRole::Unknown
     };
+    let explicit_title = extras
+        .as_ref()
+        .and_then(|e| e.db_title.as_deref())
+        .or_else(|| value.get("title").and_then(Value::as_str))
+        .or_else(|| value.pointer("/memos/title").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned);
+    let (mut title, mut title_source) = match explicit_title {
+        Some(t) => (t, "authored".to_string()),
+        None if role == TaskRole::SubjectRoot => (
+            if superseded {
+                "旧分支主体根任务（已归档）".to_string()
+            } else {
+                "主体主循环".to_string()
+            },
+            "synthesized".to_string(),
+        ),
+        None => (kind.clone(), "synthesized".to_string()),
+    };
+    let mut task_summary: Option<String> = None;
+    let mut outcome: Option<String> = None;
+    let mut outcome_reason: Option<String> = None;
+    let mut result_preview: Option<String> = None;
+    let operation_count = extras.as_ref().map(|e| e.operation_count).unwrap_or(0);
+
+    if let Some(extras) = extras.as_ref() {
+        // Publication projection from durable PublicationIntent payload.
+        if role == TaskRole::Publication
+            && let Some(payload_raw) = extras.intent_payload.as_deref()
+            && let Ok(pub_intent) =
+                serde_json::from_str::<shenko_types::subject::PublicationIntent>(payload_raw)
+        {
+            if title_source != "authored" {
+                let target = &pub_intent.target;
+                title = format!("发送消息 · {}/{}:{}", target.channel, target.kind, target.id);
+                title_source = "synthesized".to_string();
+            }
+            let snippet = truncate_chars(&pub_intent.content, 120);
+            if !snippet.is_empty() {
+                task_summary = Some(snippet);
+            }
+        }
+        // Durable TaskResult projection (outcome + bounded result preview).
+        if let Some(res_raw) = extras.task_result_data.as_deref()
+            && let Ok(res) = serde_json::from_str::<shenko_types::task::TaskResult>(res_raw)
+        {
+            match res.outcome {
+                shenko_types::task::TaskOutcome::Succeeded => {
+                    outcome = Some("succeeded".to_string());
+                    if let Some(val) = &res.result {
+                        result_preview = compact_json_preview(val, 220);
+                    }
+                }
+                shenko_types::task::TaskOutcome::Failed { reason } => {
+                    outcome = Some("failed".to_string());
+                    outcome_reason = Some(reason.clone());
+                    result_preview = Some(truncate_chars(&reason, 220));
+                }
+                shenko_types::task::TaskOutcome::Cancelled => {
+                    outcome = Some("cancelled".to_string());
+                }
+                shenko_types::task::TaskOutcome::Interrupted => {
+                    outcome = Some("interrupted".to_string());
+                }
+            }
+        } else if let Some(intent_state) = extras.intent_state.as_deref() {
+            match intent_state {
+                "settled" if role == TaskRole::Publication => {
+                    outcome = Some("succeeded".to_string());
+                    if let Some(ref r) = extras.intent_result_ref
+                        && !r.trim().is_empty()
+                    {
+                        result_preview = Some(truncate_chars(r, 200));
+                    }
+                }
+                "failed" | "blocked" => {
+                    outcome = Some("failed".to_string());
+                    if let Some(ref r) = extras.intent_result_ref
+                        && !r.trim().is_empty()
+                    {
+                        outcome_reason = Some(r.clone());
+                        result_preview = Some(truncate_chars(r, 200));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     Ok(TaskSummary {
         task_id,
-        kind: text(value.get("kind")).unwrap_or_else(|| "unknown".into()),
+        kind,
         role,
         state: text(value.pointer("/state/status")).unwrap_or_else(|| "unknown".into()),
         parent_task_id,
@@ -196,14 +413,22 @@ fn summary(
         name: None,
         team: None,
         goal: None,
+        title,
+        title_source,
+        summary: task_summary,
+        outcome,
+        outcome_reason,
+        result_preview,
+        operation_count,
+        superseded,
     })
 }
 
 impl Store {
-    /// The name, team and goal line a delegation's frozen input gives it, read the way
-    /// its runtime reads that input. Anything else has neither.
+    /// Enrich task labels, titles and concise brief summaries from frozen input
+    /// strictly via structural JSON fields (never hardcoding plugin registries).
     fn delegate_labels(&self, summary: &mut TaskSummary, data: &str) {
-        if summary.role != TaskRole::Delegation {
+        if !matches!(summary.role, TaskRole::Delegation | TaskRole::Tool) {
             return;
         }
         let Ok(task) = serde_json::from_str::<shenko_types::task::TaskRecord>(data) else {
@@ -212,37 +437,106 @@ impl Store {
         let Ok(input) = self.native_task_input(&task) else {
             return;
         };
-        let Some(spec) = input
+        if let Some(spec) = input
             .get("spec")
             .cloned()
             .and_then(|spec| serde_json::from_value::<shenko_types::output::ModelChildSpec>(spec).ok())
-        else {
+        {
+            let goal_line = spec.goal_summary();
+            summary.goal = Some(goal_line.clone());
+            summary.name = spec.name.clone();
+            summary.team = spec.team;
+            if summary.title_source != "authored" {
+                if let Some(name) = spec.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                    summary.title = name.to_string();
+                    summary.title_source = "authored".to_string();
+                } else if !goal_line.trim().is_empty() {
+                    summary.title = truncate_chars(&goal_line, 72);
+                    summary.title_source = "goal".to_string();
+                }
+            }
+            if summary.summary.is_none() && !goal_line.trim().is_empty() {
+                summary.summary = Some(truncate_chars(&goal_line, 160));
+            }
             return;
-        };
-        summary.goal = Some(spec.goal_summary());
-        summary.name = spec.name;
-        summary.team = spec.team;
+        }
+        // Generic native task / tool input projection (structural keys only).
+        if summary.title_source != "authored" {
+            if let Some(explicit) = input
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            {
+                summary.title = explicit.to_string();
+                summary.title_source = "authored".to_string();
+            } else if let Some(op) = input
+                .get("op")
+                .or_else(|| input.get("action"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                summary.title = format!("{} · {}", summary.kind, op);
+                summary.title_source = "synthesized".to_string();
+            }
+        }
+        if summary.summary.is_none() {
+            let detail = [
+                "goal", "prompt", "task", "instruction", "query", "unit_id", "namespace",
+                "logical_key", "path", "entry_id", "target", "artifact_id",
+            ]
+            .into_iter()
+            .filter_map(|key| {
+                input
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|val| format!("{key}: {}", truncate_chars(val, 100)))
+            })
+            .next();
+            summary.summary = detail;
+        }
     }
 
     /// Recent tasks with their parent and creating step, newest first.
     pub fn list_task_summaries(&self, agent_id: EntityId, limit: usize) -> Result<Vec<TaskSummary>> {
-        let conn = self.ledger.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT t.task_id, t.data, t.created_at, json_extract(h.data,'$.subject_root_task_id'), i.kind \
-             FROM tasks t \
-             LEFT JOIN subject_branch_heads h ON h.agent_id=json_extract(t.data,'$.agent_id') \
-             LEFT JOIN subject_intents i ON i.intent_id=t.task_id AND i.agent_id=json_extract(t.data,'$.agent_id') \
-             WHERE json_extract(t.data,'$.agent_id')=?1 \
-             ORDER BY t.created_at DESC, t.task_id DESC LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(rusqlite::params![agent_id.to_string(), limit.clamp(1, 500) as i64], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (id, data, created_at, root, intent) = row?;
-            let mut row = summary(id, &data, created_at, root, intent)?;
+        let rows = {
+            let conn = self.ledger.conn.lock();
+            let mut stmt = conn.prepare(
+                "SELECT t.task_id, t.data, t.created_at, json_extract(h.data,'$.subject_root_task_id'), \
+                        i.kind, t.title, i.payload, i.state, i.result_ref, tr.data, \
+                        (SELECT COUNT(*) FROM operations o WHERE json_extract(o.data,'$.task_id')=t.task_id) \
+                 FROM tasks t \
+                 LEFT JOIN subject_branch_heads h ON h.agent_id=json_extract(t.data,'$.agent_id') \
+                 LEFT JOIN subject_intents i ON i.intent_id=t.task_id AND i.agent_id=json_extract(t.data,'$.agent_id') \
+                 LEFT JOIN task_results tr ON tr.task_id=t.task_id \
+                 WHERE json_extract(t.data,'$.agent_id')=?1 \
+                 ORDER BY t.created_at DESC, t.task_id DESC LIMIT ?2",
+            )?;
+            let mapped = stmt.query_map(rusqlite::params![agent_id.to_string(), limit.clamp(1, 500) as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    TaskRowExtras {
+                        db_title: r.get::<_, Option<String>>(5)?,
+                        intent_payload: r.get::<_, Option<String>>(6)?,
+                        intent_state: r.get::<_, Option<String>>(7)?,
+                        intent_result_ref: r.get::<_, Option<String>>(8)?,
+                        task_result_data: r.get::<_, Option<String>>(9)?,
+                        operation_count: u64::try_from(r.get::<_, i64>(10)?.max(0)).unwrap_or(0),
+                    },
+                ))
+            })?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, data, created_at, root, intent, extras) in rows {
+            let mut row = summary_with_extras(id, &data, created_at, root, intent, Some(extras))?;
             self.delegate_labels(&mut row, &data);
             out.push(row);
         }
@@ -257,15 +551,34 @@ impl Store {
             let conn = self.ledger.conn.lock();
             let Some(task) = conn
                 .query_row(
-                    "SELECT t.task_id, t.data, t.created_at, json_extract(h.data,'$.subject_root_task_id'), i.kind, i.step_id, i.decision_ref \
+                    "SELECT t.task_id, t.data, t.created_at, json_extract(h.data,'$.subject_root_task_id'), \
+                            i.kind, i.step_id, i.decision_ref, t.title, i.payload, i.state, i.result_ref, tr.data, \
+                            (SELECT COUNT(*) FROM operations o WHERE json_extract(o.data,'$.task_id')=t.task_id) \
                      FROM tasks t \
                      LEFT JOIN subject_branch_heads h ON h.agent_id=json_extract(t.data,'$.agent_id') \
                      LEFT JOIN subject_intents i ON i.intent_id=t.task_id AND i.agent_id=json_extract(t.data,'$.agent_id') \
+                     LEFT JOIN task_results tr ON tr.task_id=t.task_id \
                      WHERE t.task_id=?1 AND json_extract(t.data,'$.agent_id')=?2",
                     rusqlite::params![task_key, agent_key],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
-                        r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?,
-                        r.get::<_, Option<String>>(5)?, r.get::<_, Option<String>>(6)?)),
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, Option<String>>(6)?,
+                            TaskRowExtras {
+                                db_title: r.get::<_, Option<String>>(7)?,
+                                intent_payload: r.get::<_, Option<String>>(8)?,
+                                intent_state: r.get::<_, Option<String>>(9)?,
+                                intent_result_ref: r.get::<_, Option<String>>(10)?,
+                                task_result_data: r.get::<_, Option<String>>(11)?,
+                                operation_count: u64::try_from(r.get::<_, i64>(12)?.max(0)).unwrap_or(0),
+                            },
+                        ))
+                    },
                 )
                 .optional()?
             else {
@@ -274,29 +587,48 @@ impl Store {
             let record: Value = serde_json::from_str(&task.1)?;
             let input_ref = record.get("input_ref")
                 .and_then(|reference| ObjectRef::deserialize(reference).ok());
-            let mut task_summary = summary(task.0, &task.1, task.2, task.3, task.4)?;
+            let mut task_summary =
+                summary_with_extras(task.0, &task.1, task.2, task.3, task.4, Some(task.7))?;
             self.delegate_labels(&mut task_summary, &task.1);
             let source = input_source(&task_summary, &record, input_ref.as_ref(), task.5.as_deref(), task.6.as_deref());
             let task = (task_summary, input_ref, source);
             let mut stmt = conn.prepare(
-                "SELECT t.task_id, t.data, t.created_at, json_extract(h.data,'$.subject_root_task_id'), i.kind \
+                "SELECT t.task_id, t.data, t.created_at, json_extract(h.data,'$.subject_root_task_id'), \
+                        i.kind, t.title, i.payload, i.state, i.result_ref, tr.data, \
+                        (SELECT COUNT(*) FROM operations o WHERE json_extract(o.data,'$.task_id')=t.task_id) \
                  FROM tasks t \
                  LEFT JOIN subject_branch_heads h ON h.agent_id=json_extract(t.data,'$.agent_id') \
                  LEFT JOIN subject_intents i ON i.intent_id=t.task_id AND i.agent_id=json_extract(t.data,'$.agent_id') \
+                 LEFT JOIN task_results tr ON tr.task_id=t.task_id \
                  WHERE json_extract(t.data,'$.owner.kind')='task' AND json_extract(t.data,'$.owner.id')=?1 AND t.task_id<>?1 \
                  AND json_extract(t.data,'$.agent_id')=?2 \
                  ORDER BY t.created_at, t.rowid",
             )?;
-            let children = stmt
+            let children_raw = stmt
                 .query_map(rusqlite::params![task_key, agent_key], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
-                        r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?))
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        TaskRowExtras {
+                            db_title: r.get::<_, Option<String>>(5)?,
+                            intent_payload: r.get::<_, Option<String>>(6)?,
+                            intent_state: r.get::<_, Option<String>>(7)?,
+                            intent_result_ref: r.get::<_, Option<String>>(8)?,
+                            task_result_data: r.get::<_, Option<String>>(9)?,
+                            operation_count: u64::try_from(r.get::<_, i64>(10)?.max(0)).unwrap_or(0),
+                        },
+                    ))
                 })?
-                .map(|row| {
-                    let (id, data, at, root, intent) = row?;
-                    summary(id, &data, at, root, intent)
-                })
-                .collect::<Result<Vec<_>>>()?;
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut children = Vec::with_capacity(children_raw.len());
+            for (id, data, at, root, intent, extras) in children_raw {
+                let mut child = summary_with_extras(id, &data, at, root, intent, Some(extras))?;
+                self.delegate_labels(&mut child, &data);
+                children.push(child);
+            }
             let mut stmt = conn.prepare(
                 "SELECT data FROM operations WHERE json_extract(data,'$.task_id')=?1 ORDER BY rowid",
             )?;
@@ -320,6 +652,295 @@ impl Store {
             .map(|operation| self.trajectory_operation(operation))
             .collect();
         Ok(Some(TaskTrajectory { task, input, brief, children, operations }))
+    }
+
+    /// Real persisted `(created_at, committed_at)` RFC3339 timestamps for a step,
+    /// so UI replay never stamps `Utc::now()` onto historical committed steps.
+    pub fn step_timestamps(&self, step_id: EntityId) -> Result<Option<(String, Option<String>)>> {
+        let conn = self.ledger.conn.lock();
+        let row: Option<(String, String, Option<String>)> = conn
+            .query_row(
+                "SELECT s.created_at, s.state, \
+                    (SELECT cl.created_at FROM commit_log cl WHERE cl.seq = s.updated_commit_seq LIMIT 1) \
+                 FROM subject_steps s WHERE s.step_id = ?1",
+                [step_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        match row {
+            None => Ok(None),
+            Some((created_at, state, commit_at)) => {
+                let created = utc_timestamp(&created_at)?;
+                let committed = if state == "committed" {
+                    commit_at.as_deref().map(utc_timestamp).transpose()?.or_else(|| Some(created.clone()))
+                } else {
+                    None
+                };
+                Ok(Some((created, committed)))
+            }
+        }
+    }
+
+    /// Inspect projection for a single step (across active branch lineage).
+    pub fn step_inspect(&self, agent_id: EntityId, step_id: EntityId) -> Result<Option<StepInspect>> {
+        let (row, offset) = {
+            let conn = self.ledger.conn.lock();
+            let head_branch: Option<String> = conn
+                .query_row(
+                    "SELECT branch_id FROM subject_branch_heads WHERE agent_id=?1",
+                    [agent_id.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(head_branch) = head_branch else {
+                return Ok(None);
+            };
+            let lineage = crate::subject_branches::branch_lineage(&conn, head_branch.parse()?)?;
+            let Some(raw) = conn
+                .query_row(
+                    "SELECT s.branch_id, s.step_no, s.state, s.data, s.created_at, \
+                        (SELECT cl.created_at FROM commit_log cl WHERE cl.seq = s.updated_commit_seq LIMIT 1) \
+                     FROM subject_steps s WHERE s.step_id=?1",
+                    [step_id.to_string()],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                        ))
+                    },
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let branch_uuid: EntityId = raw.0.parse()?;
+            let Some(segment) = lineage.iter().find(|seg| seg.branch_id == branch_uuid) else {
+                return Ok(None);
+            };
+            (raw, segment.cumulative_step_offset)
+        };
+        Ok(Some(self.build_step_inspect(row, offset)?))
+    }
+
+    /// Recent subject steps across the active branch lineage, newest first,
+    /// carrying persisted timestamps, verbatim reasoning, S0 inputs/prompts,
+    /// and runtime errors.
+    pub fn list_step_inspects(&self, agent_id: EntityId, limit: usize) -> Result<Vec<StepInspect>> {
+        let limit = limit.clamp(1, 200);
+        let rows = {
+            let conn = self.ledger.conn.lock();
+            let head_branch: Option<String> = conn
+                .query_row(
+                    "SELECT branch_id FROM subject_branch_heads WHERE agent_id=?1",
+                    [agent_id.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(head_branch) = head_branch else {
+                return Ok(Vec::new());
+            };
+            let lineage = crate::subject_branches::branch_lineage(&conn, head_branch.parse()?)?;
+            let mut collected = Vec::new();
+            for segment in &lineage {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT s.branch_id, s.step_no, s.state, s.data, s.created_at, \
+                        (SELECT cl.created_at FROM commit_log cl WHERE cl.seq = s.updated_commit_seq LIMIT 1), \
+                        s.updated_commit_seq, s.step_id \
+                     FROM subject_steps s \
+                     WHERE s.branch_id=?1 \
+                     ORDER BY s.updated_commit_seq DESC, s.step_no DESC, s.step_id DESC",
+                )?;
+                let step_rows = stmt
+                    .query_map([segment.branch_id.to_string()], |r| {
+                        Ok((
+                            (
+                                r.get::<_, String>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, String>(4)?,
+                                r.get::<_, Option<String>>(5)?,
+                            ),
+                            r.get::<_, i64>(6)?,
+                            r.get::<_, String>(7)?,
+                            segment.cumulative_step_offset,
+                            segment.max_step_no,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for (row, commit_seq, step_id, offset, max_step) in step_rows {
+                    let step_no = u64::try_from(row.1.max(0)).unwrap_or(0);
+                    if let Some(bound) = max_step
+                        && row.2 == "committed"
+                        && step_no > bound
+                    {
+                        continue;
+                    }
+                    collected.push((commit_seq, offset.saturating_add(step_no), step_id, row, offset));
+                }
+            }
+            collected.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| b.2.cmp(&a.2)));
+            collected.truncate(limit);
+            collected
+        };
+        rows.into_iter()
+            .map(|(_, _, _, row, offset)| self.build_step_inspect(row, offset))
+            .collect()
+    }
+
+    /// Recent durable `runtime_error` events across the subject's active branch lineage.
+    pub fn recent_runtime_errors(&self, agent_id: EntityId, limit: usize) -> Result<Vec<StepRuntimeError>> {
+        let limit = limit.clamp(1, 200);
+        let conn = self.ledger.conn.lock();
+        let head_branch: Option<String> = conn
+            .query_row(
+                "SELECT branch_id FROM subject_branch_heads WHERE agent_id=?1",
+                [agent_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(head_branch) = head_branch else {
+            return Ok(Vec::new());
+        };
+        let lineage = crate::subject_branches::branch_lineage(&conn, head_branch.parse()?)?;
+        let mut out = Vec::new();
+        for segment in lineage.iter().rev() {
+            if out.len() >= limit {
+                break;
+            }
+            let remaining = (limit - out.len()) as i64;
+            let mut stmt = conn.prepare_cached(
+                "SELECT event_id, data, created_at FROM session_events \
+                 WHERE session_id=?1 AND event_type='runtime_error' \
+                 ORDER BY seq DESC, rowid DESC LIMIT ?2",
+            )?;
+            let rows = stmt
+                .query_map(rusqlite::params![segment.branch_id.to_string(), remaining], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (event_id, data, created_at) in rows {
+                out.push(parse_runtime_error(event_id, &data, &created_at));
+            }
+        }
+        Ok(out)
+    }
+
+    fn build_step_inspect(
+        &self,
+        row: (String, i64, String, String, String, Option<String>),
+        cumulative_offset: u64,
+    ) -> Result<StepInspect> {
+        let (branch_id, raw_step_no, state, data, created_at_raw, commit_at_raw) = row;
+        let step: shenko_types::subject::SubjectStep = serde_json::from_str(&data)?;
+        let step_no = u64::try_from(raw_step_no.max(0)).unwrap_or(step.step_no);
+        let cumulative_step_no = cumulative_offset.saturating_add(step_no);
+        let created_at = utc_timestamp(&created_at_raw)?;
+        let committed_at = if state == "committed" {
+            commit_at_raw
+                .as_deref()
+                .map(utc_timestamp)
+                .transpose()?
+                .or_else(|| Some(created_at.clone()))
+        } else {
+            None
+        };
+
+        // 1. Model outcome -> stop_reason, usage, verbatim reasoning (separate from prose).
+        let (stop_reason, usage, reasoning) = step
+            .model_outcome_ref
+            .as_ref()
+            .and_then(|reference| self.read_cas_verified(reference, 4 * 1024 * 1024))
+            .and_then(|bytes| serde_json::from_slice::<shenko_types::subject::SubjectModelOutcome>(&bytes).ok())
+            .map(|outcome| {
+                let reasoning = outcome.extract_reasoning();
+                (Some(outcome.stop_reason), outcome.usage, reasoning)
+            })
+            .unwrap_or((None, None, None));
+
+        // 2. Decision or model_result -> visible output & structured controls.
+        let (visible_output, controls) = if let Some(decision_ref) = step.decision_ref.as_ref()
+            && let Some(bytes) = self.read_cas_verified(decision_ref, 2 * 1024 * 1024)
+            && let Ok(decision) = serde_json::from_slice::<StepDecision>(&bytes)
+        {
+            let controls = decision
+                .output
+                .controls
+                .iter()
+                .filter_map(|c| serde_json::to_value(c).ok())
+                .collect::<Vec<_>>();
+            (Some(decision.output.text), controls)
+        } else if let Some(result_ref) = step.model_result_ref.as_ref()
+            && let Some(bytes) = self.read_cas_verified(result_ref, 2 * 1024 * 1024)
+            && let Ok(text) = String::from_utf8(bytes)
+        {
+            (Some(text), Vec::new())
+        } else {
+            (None, Vec::new())
+        };
+
+        // 3. Frozen S0 input -> external perturbations & system-injected prompts.
+        let (inputs, system_prompts) = step
+            .input_plan_ref
+            .as_ref()
+            .and_then(|reference| self.read_cas_verified(reference, 4 * 1024 * 1024))
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .map(|frozen| extract_step_s0_facts(&frozen))
+            .unwrap_or_default();
+
+        // 4. Runtime errors tied to this branch and step_no.
+        let runtime_errors = {
+            let conn = self.ledger.conn.lock();
+            let mut stmt = conn.prepare_cached(
+                "SELECT event_id, data, created_at FROM session_events \
+                 WHERE session_id=?1 AND event_type='runtime_error' \
+                   AND json_extract(data,'$.step_no')=?2 \
+                 ORDER BY seq ASC, rowid ASC LIMIT 32",
+            )?;
+            let rows = stmt
+                .query_map(rusqlite::params![&branch_id, step_no as i64], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.into_iter()
+                .map(|(event_id, data, created)| parse_runtime_error(event_id, &data, &created))
+                .collect()
+        };
+
+        Ok(StepInspect {
+            step_id: step.step_id.to_string(),
+            branch_id,
+            step_no,
+            cumulative_step_no,
+            state,
+            stop_reason,
+            has_reasoning: reasoning.is_some(),
+            reasoning,
+            visible_output,
+            usage,
+            inputs,
+            system_prompts,
+            controls,
+            runtime_errors,
+            created_at,
+            committed_at,
+        })
+    }
+
+    fn read_cas_verified(&self, object: &ObjectRef, max_bytes: u64) -> Option<Vec<u8>> {
+        if object.bytes > max_bytes {
+            return None;
+        }
+        let bytes = self.cas.read_object(&object.digest).ok()?;
+        if bytes.len() as u64 == object.bytes && Digest::blake3(&bytes) == object.digest {
+            Some(bytes)
+        } else {
+            None
+        }
     }
 
     fn trajectory_operation(&self, operation: OperationRecord) -> TrajectoryOperation {
@@ -369,6 +990,195 @@ impl Store {
             Err(error) => (None, format!("unreadable:{error}"), observed_at),
         }
     }
+}
+
+fn parse_runtime_error(event_id: String, data: &str, created_at: &str) -> StepRuntimeError {
+    if let Ok(value) = serde_json::from_str::<Value>(data) {
+        let at = value
+            .get("occurred_at")
+            .and_then(Value::as_str)
+            .and_then(|ts| utc_timestamp(ts).ok())
+            .or_else(|| utc_timestamp(created_at).ok());
+        let kind = value.get("kind").and_then(Value::as_str).map(str::to_owned);
+        let source_module = value.get("source_module").and_then(Value::as_str).map(str::to_owned);
+        let step_no = value.get("step_no").and_then(Value::as_u64);
+        let task_id = value.get("task_id").and_then(Value::as_str).map(str::to_owned);
+        let message = value
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| truncate_chars(data, 400));
+        let extra = value.get("extra").cloned().filter(|v| !v.is_null());
+        StepRuntimeError {
+            event_id,
+            at,
+            kind,
+            source_module,
+            step_no,
+            task_id,
+            message,
+            extra,
+        }
+    } else {
+        StepRuntimeError {
+            event_id,
+            at: utc_timestamp(created_at).ok(),
+            kind: None,
+            source_module: None,
+            step_no: None,
+            task_id: None,
+            message: truncate_chars(data, 400),
+            extra: None,
+        }
+    }
+}
+
+fn extract_step_s0_facts(frozen: &Value) -> (Vec<StepPerturbation>, Vec<StepSystemPrompt>) {
+    let mut inputs = Vec::new();
+    if let Some(events) = frozen.get("events").and_then(Value::as_array) {
+        for event in events {
+            let event_id = event
+                .get("event_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let kind = event
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let source = event
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let timestamp = event
+                .get("created_at")
+                .or_else(|| event.get("timestamp"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            // Extract human-readable preview from either JSON object or JSON string payload.
+            let payload_val = event.get("payload");
+            let (preview, raw) = match payload_val {
+                Some(Value::String(payload_str)) => {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(payload_str) {
+                        let text = parsed
+                            .pointer("/content/text")
+                            .and_then(Value::as_str)
+                            .or_else(|| parsed.get("content").and_then(Value::as_str))
+                            .or_else(|| parsed.get("message").and_then(Value::as_str))
+                            .or_else(|| parsed.get("text").and_then(Value::as_str))
+                            .or_else(|| parsed.get("reason").and_then(Value::as_str));
+                        let preview = match text {
+                            Some(t) if !t.trim().is_empty() => truncate_chars(t, 280),
+                            _ => compact_json_preview(&parsed, 280)
+                                .unwrap_or_else(|| truncate_chars(payload_str, 280)),
+                        };
+                        let bounded_raw = (payload_str.len() <= 8192).then_some(parsed);
+                        (preview, bounded_raw)
+                    } else {
+                        (truncate_chars(payload_str, 280), None)
+                    }
+                }
+                Some(parsed) => {
+                    let text = parsed
+                        .pointer("/content/text")
+                        .and_then(Value::as_str)
+                        .or_else(|| parsed.get("content").and_then(Value::as_str))
+                        .or_else(|| parsed.get("message").and_then(Value::as_str))
+                        .or_else(|| parsed.get("text").and_then(Value::as_str))
+                        .or_else(|| parsed.get("reason").and_then(Value::as_str));
+                    let serialized = serde_json::to_string(parsed).unwrap_or_default();
+                    let preview = match text {
+                        Some(t) if !t.trim().is_empty() => truncate_chars(t, 280),
+                        _ => compact_json_preview(parsed, 280)
+                            .unwrap_or_else(|| truncate_chars(&serialized, 280)),
+                    };
+                    let bounded_raw = (serialized.len() <= 8192).then(|| parsed.clone());
+                    (preview, bounded_raw)
+                }
+                None => (String::new(), None),
+            };
+            inputs.push(StepPerturbation {
+                event_id,
+                kind,
+                source,
+                timestamp,
+                preview,
+                raw,
+            });
+        }
+    }
+
+    let mut system_prompts = Vec::new();
+    if let Some(sys) = frozen.pointer("/payload/system_prompt").and_then(Value::as_str)
+        && !sys.trim().is_empty()
+    {
+        system_prompts.push(StepSystemPrompt {
+            kind: "system_prompt".into(),
+            label: "System Prompt".into(),
+            text: sys.to_string(),
+        });
+    }
+    if let Some(messages) = frozen.pointer("/payload/messages").and_then(Value::as_array) {
+        // The final user message carries the S0 step context / idle continuation prompt.
+        if let Some(last_user) = messages
+            .iter()
+            .rev()
+            .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+            && let Some(parts) = last_user.get("parts").and_then(Value::as_array)
+        {
+            let mut buf = String::new();
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    if !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(text);
+                }
+            }
+            if !buf.trim().is_empty() {
+                system_prompts.push(StepSystemPrompt {
+                    kind: "step_context".into(),
+                    label: "S0 Step Context".into(),
+                    text: buf,
+                });
+            }
+        }
+    }
+    if let Some(wait) = frozen.get("semantic_wait").filter(|v| !v.is_null())
+        && let Ok(pretty) = serde_json::to_string_pretty(wait)
+    {
+        system_prompts.push(StepSystemPrompt {
+            kind: "semantic_wait".into(),
+            label: "Semantic Wait".into(),
+            text: pretty,
+        });
+    }
+    if let Some(contribs) = frozen.get("contributions").and_then(Value::as_array) {
+        for (idx, contrib) in contribs.iter().enumerate() {
+            let label = contrib
+                .get("producer")
+                .or_else(|| contrib.get("id"))
+                .and_then(Value::as_str)
+                .map(|s| format!("Contribution · {s}"))
+                .unwrap_or_else(|| format!("Contribution #{}", idx + 1));
+            let text = contrib
+                .get("text")
+                .or_else(|| contrib.get("content"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| serde_json::to_string_pretty(contrib).unwrap_or_default());
+            if !text.trim().is_empty() {
+                system_prompts.push(StepSystemPrompt {
+                    kind: "contribution".into(),
+                    label,
+                    text: truncate_chars(&text, 4000),
+                });
+            }
+        }
+    }
+    (inputs, system_prompts)
 }
 
 /// One message of a channel conversation, from the subject's own records:
@@ -625,6 +1435,9 @@ mod tests {
             state: "running".into(), parent_task_id: None, created_by_step_id: Some(step_id.to_string()),
             created_at: "2026-11-13T00:00:00Z".into(), terminal_at: None,
             name: None, team: None, goal: None,
+            title: "future.plugin.observe".into(), title_source: "synthesized".into(),
+            summary: None, outcome: None, outcome_reason: None, result_preview: None,
+            operation_count: 0, superseded: false,
         }
     }
 
