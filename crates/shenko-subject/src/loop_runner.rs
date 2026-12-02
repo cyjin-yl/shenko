@@ -162,6 +162,118 @@ fn read_sealed(
     Ok(bytes)
 }
 
+fn same_physical_model_endpoint(
+    old: &shenko_broker::request::ProviderBinding,
+    new: &shenko_broker::request::ProviderBinding,
+) -> bool {
+    use shenko_broker::request::ProviderBinding;
+    match (old, new) {
+        (
+            ProviderBinding::Local {
+                base_url: a,
+                model: am,
+                allow_invalid_certs: ac,
+                ..
+            },
+            ProviderBinding::Local {
+                base_url: b,
+                model: bm,
+                allow_invalid_certs: bc,
+                ..
+            },
+        ) => a.trim_end_matches('/') == b.trim_end_matches('/') && am == bm && ac == bc,
+        (
+            ProviderBinding::Anthropic {
+                base_url: a,
+                model: am,
+                ..
+            },
+            ProviderBinding::Anthropic {
+                base_url: b,
+                model: bm,
+                ..
+            },
+        ) => a.trim_end_matches('/') == b.trim_end_matches('/') && am == bm,
+        (
+            ProviderBinding::Profile { profile: a, .. },
+            ProviderBinding::Profile { profile: b, .. },
+        ) => {
+            a.endpoint_origin.trim_end_matches('/') == b.endpoint_origin.trim_end_matches('/')
+                && a.model_id == b.model_id
+                && a.backend_family == b.backend_family
+        }
+        _ => false,
+    }
+}
+
+fn rebind_operator_reconciled_input(
+    input: &mut FrozenStepInput,
+    new_binding: &shenko_broker::request::ProviderBinding,
+    configured_max_tokens: Option<u64>,
+) {
+    input.provider_binding = Some(new_binding.clone());
+    if let Some(caps) = input.context.capabilities.as_mut() {
+        if same_physical_model_endpoint(&caps.binding, new_binding) {
+            Arc::make_mut(caps).binding = new_binding.clone();
+        } else {
+            input.context.capabilities = None;
+        }
+    }
+    let existing_quota = input.provider_selection.quota.take();
+    input.provider_selection = provider_selection(Some(new_binding));
+    input.provider_selection.quota = existing_quota;
+
+    let quota_has_output_limit = input
+        .provider_selection
+        .quota
+        .as_ref()
+        .is_some_and(|selection| selection.max_output_tokens.is_some());
+    if quota_has_output_limit {
+        input.payload.max_tokens = Some(u64::from(input.context.reserved_output_tokens));
+    } else {
+        match configured_max_tokens {
+            None => {
+                input.payload.max_tokens = None;
+            }
+            Some(cap) => {
+                if let Ok(cap_u32) = u32::try_from(cap)
+                    && cap_u32 > 0
+                    && cap_u32 <= input.context.reserved_output_tokens
+                {
+                    input.payload.max_tokens = Some(cap);
+                    input.context.reserved_output_tokens = cap_u32;
+                } else {
+                    input.payload.max_tokens =
+                        Some(u64::from(input.context.reserved_output_tokens));
+                }
+            }
+        }
+    }
+}
+
+fn step_retry_is_operator_reconciled(
+    store: &shenko_store::store::Store,
+    step: &SubjectStep,
+) -> Result<bool, ShenkoError> {
+    if step.state != SubjectStepState::RetryPending {
+        return Ok(false);
+    }
+    let Some(original_request_id) = step.active_request_id else {
+        return Ok(false);
+    };
+    let Some(object) = step.retry_reason_ref.as_ref() else {
+        return Ok(false);
+    };
+    let bytes = read_sealed(store, object)?;
+    let evidence: SubjectRetryEvidence = serde_json::from_slice(&bytes)?;
+    Ok(evidence.request_id == original_request_id
+        && matches!(
+            &evidence.fact,
+            InferenceRetryFact::OperatorReconciled { reason }
+                if !reason.trim().is_empty()
+        ))
+}
+
 /// An active semantic wait continues the exact model that started it. Its
 /// original S0 is the authority even after reopen with a different default or
 /// quota policy. This pins a route, not spending permission: dispatch still
@@ -1620,7 +1732,7 @@ async fn execute_step(
         ));
     }
     let resumed_input = validate_resume(&store, &step)?;
-    let input = if step.state == SubjectStepState::Planned {
+    let mut input = if step.state == SubjectStepState::Planned {
         let identity_service = state
             .plugin_context
             .try_service::<IdentityService>()
@@ -1786,7 +1898,6 @@ async fn execute_step(
     } else {
         resumed_input.ok_or_else(|| ShenkoError::conflict("missing validated S0"))?
     };
-    let events = input.events.as_slice();
     let in_semantic_wait = input.semantic_wait.as_ref().is_some_and(SemanticWait::is_active);
     let input_identity = input.identity.clone();
     // The graph that dispatches must be the graph the request was sealed
@@ -1917,7 +2028,7 @@ async fn execute_step(
             .broker
             .as_ref()
             .ok_or_else(|| ShenkoError::other("no broker; frozen preparation remains resumable"))?;
-        let binding = input.provider_binding.as_ref().ok_or_else(|| ShenkoError::Protocol(
+        let binding = input.provider_binding.clone().ok_or_else(|| ShenkoError::Protocol(
             shenko_types::error::ProtocolError::new(
                 "MODEL_PROVIDER_BINDING_MISMATCH", shenko_types::error::ErrorScope::Request,
                 shenko_types::error::RetryStrategy::NewRevision,
@@ -1925,18 +2036,50 @@ async fn execute_step(
         // Resolve this exact seal, including on reopen with another configured
         // default. Selection and capability discovery run only for Planned S0;
         // an original request is never routed through the current policy.
+        // Only an explicitly operator-reconciled RetryPending step may re-bind
+        // its new attempt's S0 to the currently installed broker (leaving all
+        // historical attempt rows and their sealed S0 plans immutable).
         let selected_broker;
-        let broker = if configured_broker.binding() == binding {
+        let broker = if configured_broker.binding() == &binding {
             configured_broker
         } else {
-            selected_broker = configured_broker.for_binding(binding).map_err(|error|
-                ShenkoError::Protocol(ProtocolError::new(
-                    "MODEL_PROVIDER_BINDING_MISMATCH", ErrorScope::Request, RetryStrategy::NewRevision,
-                ).with_details(serde_json::json!({
-                    "reason": "the installed runtime cannot honour the original S0 binding; no dispatch",
-                    "binding_error": format!("{error:#}"),
-                }))))?;
-            &selected_broker
+            match configured_broker.for_binding(&binding) {
+                Ok(bound) => {
+                    selected_broker = bound;
+                    &selected_broker
+                }
+                Err(error) => {
+                    if step_retry_is_operator_reconciled(&store, &step)? {
+                        rebind_operator_reconciled_input(
+                            &mut input,
+                            configured_broker.binding(),
+                            state.max_tokens,
+                        );
+                        let rebound_ref = seal_step_object(
+                            &store,
+                            step.step_no,
+                            &serde_json::to_vec(&input)?,
+                            "application/json",
+                            "input_plans",
+                            "subject_step_input",
+                            input.schema_version,
+                        )?;
+                        step.input_plan_ref = Some(rebound_ref);
+                        // Fail-closed self-check: guarantee the rebound S0 passes
+                        // validate_resume -> frozen_input on any subsequent reopen
+                        // before mutating SQLite or arming an attempt.
+                        let _ = frozen_input(&store, &step)?;
+                        configured_broker
+                    } else {
+                        return Err(ShenkoError::Protocol(ProtocolError::new(
+                            "MODEL_PROVIDER_BINDING_MISMATCH", ErrorScope::Request, RetryStrategy::NewRevision,
+                        ).with_details(serde_json::json!({
+                            "reason": "the installed runtime cannot honour the original S0 binding; no dispatch",
+                            "binding_error": format!("{error:#}"),
+                        }))));
+                    }
+                }
+            }
         };
         // A retry is a NEW attempt. The previous request identity is never
         // reused, so a spent, rejected or unknown request can never be
@@ -2567,6 +2710,7 @@ async fn execute_step(
     // channels a short settlement window (20s) before system-auto-deferred
     // unmentioned events rotate back, preventing 0s double-reply races while
     // preserving Decision 0011 §4 (`Deferred`, never silently ignored).
+    let events = input.events.as_slice();
     let auto_defer_review_after = (!publication_intents.is_empty())
         .then(|| chrono::Utc::now() + chrono::Duration::seconds(20));
     let event_dispositions: Vec<EventDisposition> =
