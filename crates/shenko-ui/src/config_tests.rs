@@ -292,7 +292,7 @@ fn stale_base_is_refused_without_overwrite() {
 
 /// (4) The built-in `shenko.ui/page_limit` key is a live consumer setting: it
 /// is discoverable, applied without any approval step, observable by the code
-/// that uses it, recorded as two consumer adoptions, and restored from the
+/// that uses it, recorded as one adoption per live listing consumer, and restored from the
 /// durable entry on reopen. A refused value never overwrites the running one,
 /// and a stored value that cannot be trusted is reported as unusable instead
 /// of being presented as the compiled default the consumer now runs.
@@ -330,8 +330,16 @@ fn builtin_page_limit_is_live_adopted_and_survives_reopen() {
     assert_eq!(applied.change.state, "applied");
     assert_eq!(crate::config_namespaces::page_limit(Some(&service)), 17);
     let adoptions = service.adoption_state(UI_NAMESPACE, PAGE_LIMIT_KEY).unwrap();
-    assert_eq!(adoptions.len(), 2, "both listing consumers adopted revision 1");
+    let consumers = service.consumers_for(UI_NAMESPACE, PAGE_LIMIT_KEY);
+    assert_eq!(
+        adoptions.len(),
+        consumers.len(),
+        "every listing consumer adopted revision 1"
+    );
     assert!(adoptions.iter().all(|adoption| adoption.adopted_revision == 1));
+    assert!(consumers
+        .iter()
+        .all(|consumer| adoptions.iter().any(|adoption| &adoption.consumer_id == consumer)));
 
     // Reopen against the same store: the saved revision is what the consumer
     // runs, so a restart does not silently fall back to the compiled default.
@@ -510,7 +518,10 @@ async fn config_manage_applies_through_the_native_ledger() {
     assert_eq!(view.entry.unwrap().desired_revision, 1);
     assert_eq!(view.current_value, Some(json!(23)));
     assert_eq!(crate::config_namespaces::page_limit(Some(&service)), 23);
-    assert_eq!(service.adoption_state(UI_NAMESPACE, PAGE_LIMIT_KEY).unwrap().len(), 2);
+    assert_eq!(
+        service.adoption_state(UI_NAMESPACE, PAGE_LIMIT_KEY).unwrap().len(),
+        service.consumers_for(UI_NAMESPACE, PAGE_LIMIT_KEY).len()
+    );
     // A real operation/attempt/evidence chain exists for the same task.
     let settled_task = store.get_task(task_id).unwrap().unwrap();
     let operation = store
