@@ -9,9 +9,13 @@
 //!   the subject's real S0 request carries the encounter line, the IM read
 //!   model shows one one-to-one thread, and the ledger row is acknowledged
 //!   only after the subject's disposition commit.
-//! - Phase C, reopen: still one thread and one inbox original.
+//! - Phase C, reopen: the subject's first turn does not stage the encounter
+//!   again, and there is still one thread and one inbox original.
 //!
-//! The stub proves the wire and the durable path, never a model's behavior.
+//! The stub proves the wire and the durable path, never a model's behavior:
+//! its `[dispose]` line is scripted, because the shipped contract keeps an
+//! input `deferred` (and its ledger row unacknowledged) until the subject
+//! disposes of it explicitly.
 //! The multicast port is never the product port, so a running Shenko on this
 //! host cannot hear the test and the test cannot hear it.
 #![cfg(unix)]
@@ -32,7 +36,7 @@ use std::{
     process::Command,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -472,13 +476,18 @@ fn ledger_rows(path: &Path) -> Result<Vec<LedgerRow>> {
     Ok(out)
 }
 
-/// How many durable `encounter` inbox originals the Store holds.
-fn inbox_originals(data: &Path) -> Result<i64> {
+/// The installation's live Store, opened read-only.
+fn store_db(data: &Path) -> Result<rusqlite::Connection> {
     let slot = shenko_update::slots::resolve_live_slot(data)?.unwrap_or_else(|| data.to_path_buf());
-    let connection = rusqlite::Connection::open_with_flags(
+    Ok(rusqlite::Connection::open_with_flags(
         slot.join(shenko_update::SLOT_DB_FILENAME),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
+    )?)
+}
+
+/// How many durable `encounter` inbox originals the Store holds.
+fn inbox_originals(data: &Path) -> Result<i64> {
+    let connection = store_db(data)?;
     Ok(connection.query_row(
         "SELECT count(*) FROM inbox_events WHERE source = 'encounter'",
         [],
@@ -488,11 +497,7 @@ fn inbox_originals(data: &Path) -> Result<i64> {
 
 /// The `encounter` channel facts the Store holds: (kind, state, detail).
 fn encounter_facts(data: &Path) -> Result<Vec<(String, String, Value)>> {
-    let slot = shenko_update::slots::resolve_live_slot(data)?.unwrap_or_else(|| data.to_path_buf());
-    let connection = rusqlite::Connection::open_with_flags(
-        slot.join(shenko_update::SLOT_DB_FILENAME),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
+    let connection = store_db(data)?;
     let mut statement = connection.prepare(
         "SELECT kind, state, detail FROM channel_runtime_facts WHERE channel = 'encounter' \
          ORDER BY created_seq, fact_id",
@@ -582,13 +587,23 @@ fn scripted_reply(events: &BTreeSet<EntityId>) -> String {
     reply
 }
 
-/// A loopback OpenAI-compatible stub: it answers model discovery, records
-/// every chat request body, and answers each with a scripted thought.
+/// A loopback OpenAI-compatible stub. It answers model discovery, records
+/// every chat request body and answers a turn that stages events with a
+/// scripted thought. Once `hold_idle` is set, a turn without events is held
+/// open and never answered, so the subject waits in it until the runtime's
+/// own shutdown closes the request.
 struct StubModel {
     address: SocketAddr,
-    bodies: Arc<Mutex<Vec<Vec<u8>>>>,
-    stop: Arc<AtomicBool>,
+    hold_idle: Arc<AtomicBool>,
+    state: Arc<StubState>,
     worker: Option<thread::JoinHandle<Result<()>>>,
+}
+
+struct StubState {
+    root: PathBuf,
+    bodies: Mutex<Vec<Vec<u8>>>,
+    held: AtomicUsize,
+    stop: AtomicBool,
 }
 
 impl StubModel {
@@ -596,14 +611,26 @@ impl StubModel {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let address = listener.local_addr()?;
         listener.set_nonblocking(true)?;
-        let bodies = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let (recorded, stopping, root) =
-            (Arc::clone(&bodies), Arc::clone(&stop), root.to_path_buf());
+        let hold_idle = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(StubState {
+            root: root.to_path_buf(),
+            bodies: Mutex::new(Vec::new()),
+            held: AtomicUsize::new(0),
+            stop: AtomicBool::new(false),
+        });
+        let (holding, shared) = (Arc::clone(&hold_idle), Arc::clone(&state));
         let worker = thread::spawn(move || -> Result<()> {
-            while !stopping.load(Ordering::Acquire) {
+            while !shared.stop.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((stream, _)) => serve(stream, &recorded, &root)?,
+                    Ok((stream, _)) => {
+                        let (holding, shared) = (Arc::clone(&holding), Arc::clone(&shared));
+                        // A held turn must not block discovery probes.
+                        thread::spawn(move || {
+                            if let Err(error) = serve(stream, &shared, &holding) {
+                                eprintln!("stub model connection failed: {error:#}");
+                            }
+                        });
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
                     }
@@ -614,21 +641,33 @@ impl StubModel {
         });
         Ok(Self {
             address,
-            bodies,
-            stop,
+            hold_idle,
+            state,
             worker: Some(worker),
         })
     }
 
     fn bodies(&self) -> Vec<Vec<u8>> {
-        self.bodies
+        self.state
+            .bodies
             .lock()
             .map(|bodies| bodies.clone())
             .unwrap_or_default()
     }
 
+    /// How many turns have been held so far.
+    fn held(&self) -> usize {
+        self.state.held.load(Ordering::Acquire)
+    }
+
+    fn wait_until_held(&self, count: usize) -> Result<()> {
+        wait_for(Duration::from_secs(60), "a held subject turn", || {
+            Ok((self.held() >= count).then_some(()))
+        })
+    }
+
     fn finish(mut self) -> Result<()> {
-        self.stop.store(true, Ordering::Release);
+        self.state.stop.store(true, Ordering::Release);
         match self.worker.take() {
             Some(worker) => worker
                 .join()
@@ -640,14 +679,14 @@ impl StubModel {
 
 impl Drop for StubModel {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.state.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
     }
 }
 
-fn serve(mut stream: TcpStream, bodies: &Mutex<Vec<Vec<u8>>>, root: &Path) -> Result<()> {
+fn serve(mut stream: TcpStream, state: &StubState, hold_idle: &AtomicBool) -> Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut wire = Vec::new();
@@ -682,20 +721,33 @@ fn serve(mut stream: TcpStream, bodies: &Mutex<Vec<Vec<u8>>>, root: &Path) -> Re
         ("application/json", models.to_string())
     } else if head.starts_with("POST /v1/chat/completions ") {
         let number = {
-            let mut recorded = bodies
+            let mut recorded = state
+                .bodies
                 .lock()
                 .map_err(|_| anyhow::anyhow!("stub body log poisoned"))?;
             recorded.push(body.clone());
             recorded.len() - 1
         };
-        fs::write(root.join(format!("model-{number:03}.request.json")), &body)?;
+        fs::write(
+            state.root.join(format!("model-{number:03}.request.json")),
+            &body,
+        )?;
+        let events = staged_events(&body);
+        if events.is_empty() && hold_idle.load(Ordering::Acquire) {
+            let ending = hold(&mut stream, state)?;
+            fs::write(
+                state.root.join(format!("model-{number:03}.held-ending")),
+                ending,
+            )?;
+            return Ok(());
+        }
         // Keep the subject's idle turns from spinning the host.
         thread::sleep(Duration::from_millis(200));
+        let thought = scripted_reply(&events);
         let streaming = serde_json::from_slice::<Value>(&body)
             .map(|request| request["stream"] == true)
             .unwrap_or(false);
         let usage = json!({"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2});
-        let thought = scripted_reply(&body);
         if streaming {
             let chunk = |delta: Value, finish: Value| {
                 json!({"id": "encounter-journey", "object": "chat.completion.chunk", "created": 0,
@@ -730,6 +782,31 @@ fn serve(mut stream: TcpStream, bodies: &Mutex<Vec<Vec<u8>>>, root: &Path) -> Re
     // A client that already gave up (shutdown, deadline) only loses its answer.
     let _ = stream.write_all(response.as_bytes());
     Ok(())
+}
+
+/// Hold one turn open without answering until the client closes it.
+fn hold(stream: &mut TcpStream, state: &StubState) -> Result<&'static str> {
+    state.held.fetch_add(1, Ordering::AcqRel);
+    stream.set_read_timeout(Some(Duration::from_millis(100)))?;
+    let mut buffer = [0_u8; 1024];
+    loop {
+        if state.stop.load(Ordering::Acquire) {
+            return Ok("stub_stopped");
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) => return Ok("client_eof"),
+            Ok(_) => anyhow::bail!("unexpected bytes after a held chat request"),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
+                return Ok("client_reset");
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 /// Keep what this journey observed: logs, request bodies and the result,
