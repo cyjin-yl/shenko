@@ -225,3 +225,130 @@ fn context_preference_is_live_and_restart_retains_unknown_strategy_requests() ->
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn subject_runtime_namespace_hot_reloads_max_output_tokens_and_persists_across_reopen() -> Result<()> {
+    let (root, store) = fixture()?;
+    let service = ConfigService::new(Arc::clone(&store));
+    service.register(Arc::new(SubjectRuntimeNamespace::open(Arc::clone(&store))));
+
+    // Default max_output_tokens is null (unlimited / backend-governed per #57).
+    let initial = service.read(SUBJECT_NAMESPACE, MAX_OUTPUT_TOKENS_KEY)?;
+    ensure!(initial.current_value == Some(Value::Null));
+
+    // Apply an explicit cap, then reject out-of-range values without mutating live adoption.
+    let capped = service.apply(request(SUBJECT_NAMESPACE, MAX_OUTPUT_TOKENS_KEY, json!(16384), 0))?;
+    ensure!(
+        capped.change.state == "applied"
+            && service.read(SUBJECT_NAMESPACE, MAX_OUTPUT_TOKENS_KEY)?.current_value
+                == Some(json!(16384))
+    );
+    let rejected = service.apply(request(SUBJECT_NAMESPACE, MAX_OUTPUT_TOKENS_KEY, json!(64), 1))?;
+    ensure!(
+        rejected.change.state == "failed"
+            && service.read(SUBJECT_NAMESPACE, MAX_OUTPUT_TOKENS_KEY)?.current_value
+                == Some(json!(16384))
+    );
+    let attention = service.apply(request(
+        SUBJECT_NAMESPACE,
+        ATTENTION_BUDGET_KEY,
+        json!({"max_events_per_step": 12, "idle_wait_ms": 250}),
+        0,
+    ))?;
+    ensure!(attention.change.state == "applied");
+
+    // Reopen after a failed desired revision (64) must retain the last adopted value (16384),
+    // never poisoning live readback with the rejected intent.
+    drop(service);
+    drop(store);
+
+    let reopened = Arc::new(Store::open(root.join("shenko.db"), root.join("cas"))?);
+    let service = ConfigService::new(Arc::clone(&reopened));
+    service.register(Arc::new(SubjectRuntimeNamespace::open(Arc::clone(&reopened))));
+    ensure!(
+        service.read(SUBJECT_NAMESPACE, MAX_OUTPUT_TOKENS_KEY)?.current_value == Some(json!(16384))
+    );
+    ensure!(
+        service.read(SUBJECT_NAMESPACE, ATTENTION_BUDGET_KEY)?.current_value
+            == Some(json!({"max_events_per_step": 12, "idle_wait_ms": 250}))
+    );
+    let reset = service.apply(request(SUBJECT_NAMESPACE, MAX_OUTPUT_TOKENS_KEY, Value::Null, 2))?;
+    ensure!(
+        reset.change.state == "applied"
+            && service.read(SUBJECT_NAMESPACE, MAX_OUTPUT_TOKENS_KEY)?.current_value
+                == Some(Value::Null)
+    );
+    drop(service);
+    drop(reopened);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn runtime_namespaces_publish_schemas_enforce_read_only_and_apply_workspace_profile() -> Result<()> {
+    let (root, store) = fixture()?;
+    let workspace_dir = root.join("ws");
+    std::fs::create_dir_all(&workspace_dir)?;
+    let service = ConfigService::new(Arc::clone(&store));
+    register_runtime_namespaces(&service, &store, &root);
+
+    let discovered = service.discover();
+    for expected in [
+        shenko_ui::config_namespaces::UI_NAMESPACE,
+        QUOTA_NAMESPACE,
+        SUBJECT_NAMESPACE,
+        WORKSPACE_NAMESPACE,
+        UPDATE_NAMESPACE,
+        CHANNELS_NAMESPACE,
+    ] {
+        let ns = discovered
+            .iter()
+            .find(|n| n.namespace == expected)
+            .with_context(|| format!("missing namespace {expected}"))?;
+        ensure!(!ns.category.is_empty() && !ns.title.is_empty() && !ns.keys.is_empty());
+    }
+
+    // Observational namespaces refuse mutation cleanly without creating a fake change.
+    let denied = service.apply(request(UPDATE_NAMESPACE, UPDATE_STATE_KEY, json!({"hack": true}), 0));
+    ensure!(denied.is_err());
+
+    // Workspace profile persists to Node unit record with honest restart_service semantics.
+    let ws_apply = service.apply(request(
+        WORKSPACE_NAMESPACE,
+        WORKSPACE_PROFILE_KEY,
+        json!({"enabled": true, "editor": "hashline", "root": workspace_dir.display().to_string()}),
+        0,
+    ))?;
+    ensure!(ws_apply.change.state == "applied");
+    ensure!(ws_apply.change.adopted.is_empty(), "restart_service must not claim live adoption");
+    let readback = service.read(WORKSPACE_NAMESPACE, WORKSPACE_PROFILE_KEY)?;
+    let current = readback.current_value.context("workspace profile readback")?;
+    ensure!(current["enabled"] == true && current["editor"] == "hashline");
+
+    // Pluggable MemoryViewProvider registered for the reference Store+Git memory plugin.
+    let provider = service.memory_view().context("reference memory view provider registered")?;
+    ensure!(provider.descriptor().id == "shenko.memory.store-git");
+    let agent = EntityId::new();
+    let mut entry = shenko_store::memory::MemoryEntry::new(agent, "偏好夜间深色模式");
+    entry.git_commit = Some("abcdef1234567890".into());
+    entry.git_path = Some("entries/pref.md".into());
+    store.insert_memory_entry(&entry)?;
+    let view = provider.query(agent, &shenko_ui::config_service::MemoryViewQuery {
+        text: Some("深色".into()),
+        limit: 10,
+        ..Default::default()
+    })?;
+    ensure!(view.items.len() == 1);
+    let link = view.items[0].backing_link.as_ref().context("file_mount backing_link")?;
+    ensure!(
+        link.kind == "file_mount"
+            && link.mount_id.as_deref() == Some("mount:/memory")
+            && link.relative_path.as_deref() == Some("entries/pref.md")
+    );
+    ensure!(view.items[0].facets.iter().any(|f| f.label == "Git Commit" && f.value == "abcdef123456"));
+
+    drop(service);
+    drop(store);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}

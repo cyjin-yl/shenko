@@ -1171,6 +1171,30 @@ impl Store {
         // readers can audit the authored control. The deferred-only upgrade
         // accepts both legacy bare-enum rows and the new object rows.
         for disposition in &decision.event_dispositions {
+            let ancestor_terminal: bool = tx.query_row(
+                "WITH RECURSIVE lineage(branch_id, depth) AS (
+                     SELECT ?1, 0
+                     UNION ALL
+                     SELECT f.parent_branch_id, l.depth + 1
+                     FROM subject_branch_forks f
+                     JOIN lineage l ON f.branch_id = l.branch_id
+                     WHERE l.depth < 64
+                 )
+                 SELECT EXISTS(
+                     SELECT 1 FROM subject_event_dispositions d
+                     JOIN lineage l ON l.branch_id = d.branch_id
+                     WHERE l.depth > 0 AND d.event_id = ?2
+                       AND d.disposition != '\"deferred\"'
+                       AND COALESCE(json_extract(d.disposition,'$.disposition'),'') != 'deferred'
+                 )",
+                params![head.branch_id.0.to_string(), disposition.event_id.to_string()],
+                |row| row.get(0),
+            ).map_err(storage_error)?;
+            if ancestor_terminal {
+                return Err(ShenkoError::conflict(
+                    "event already disposed by a committed step",
+                ));
+            }
             let stored = serde_json::to_string(&disposition)?;
             let changed = tx.execute(
                 "INSERT INTO subject_event_dispositions (branch_id,event_id,step_id,disposition,commit_seq)
@@ -1643,12 +1667,21 @@ impl Store {
         let conn = self.ledger.conn.lock();
         let commit: Option<Option<CommitRef>> = conn
             .query_row(
-                "SELECT s.data FROM subject_event_dispositions d
-             JOIN subject_branch_heads h ON h.branch_id=d.branch_id
+                "WITH RECURSIVE lineage(branch_id, depth) AS (
+                 SELECT h.branch_id, 0 FROM subject_branch_heads h WHERE h.agent_id=?1
+                 UNION ALL
+                 SELECT f.parent_branch_id, l.depth + 1
+                 FROM subject_branch_forks f
+                 JOIN lineage l ON f.branch_id = l.branch_id
+                 WHERE l.depth < 64
+             )
+             SELECT s.data FROM subject_event_dispositions d
+             JOIN lineage l ON l.branch_id=d.branch_id
              JOIN subject_steps s ON s.step_id=d.step_id
-             WHERE h.agent_id=?1 AND d.event_id=?2
+             WHERE d.event_id=?2
                AND NOT (d.disposition='\"deferred\"'
-                        OR json_extract(d.disposition,'$.disposition')='deferred')",
+                        OR json_extract(d.disposition,'$.disposition')='deferred')
+             ORDER BY l.depth ASC LIMIT 1",
                 params![agent_id.to_string(), event_id.to_string()],
                 |row| {
                     let data = row.get_ref(0)?.as_str().map_err(|error| {

@@ -53,6 +53,49 @@ impl ConfigApplication {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// One selectable option for enum/select-style configuration controls.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigSelectOption {
+    pub value: Value,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Typed JSON Schema and Settings UI metadata for one logical key in a
+/// registered configuration namespace. Every plugin declares its own schema
+/// so the Settings UI renders controls dynamically without hardcoding keys.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigKeySchema {
+    pub key: String,
+    pub title: String,
+    pub description: String,
+    /// JSON Schema (Draft 2020-12 subset) describing accepted values.
+    pub value_schema: Value,
+    /// Recommended Settings UI widget hint:
+    /// `"number" | "nullable_number" | "boolean" | "select" | "string" | "string_list" | "object" | "json"`.
+    pub control: String,
+    #[serde(default)]
+    pub default_value: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<ConfigSelectOption>,
+    /// Key-specific application mode override (defaults to namespace `application`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application: Option<ConfigApplication>,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default = "default_true")]
+    pub subject_writable: bool,
+}
+
 /// One registered configuration namespace.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,6 +115,16 @@ pub struct ConfigNamespace {
     /// The logical keys this namespace publishes.
     pub logical_keys: Vec<String>,
     pub description: String,
+    /// Plugin-declared sidebar category for Settings UI grouping (e.g.
+    /// `"interface"`, `"subject"`, `"context"`, `"quota"`, `"workspace"`, `"update"`, `"channels"`).
+    #[serde(default)]
+    pub category: String,
+    /// Human-readable display title for the namespace.
+    #[serde(default)]
+    pub title: String,
+    /// Typed per-key JSON Schema & Settings UI descriptors.
+    #[serde(default)]
+    pub keys: Vec<ConfigKeySchema>,
 }
 
 /// What a namespace's apply attempt actually did.
@@ -100,11 +153,22 @@ impl ConfigApplyRefusal {
 pub trait ConfigNamespaceHandler: Send + Sync {
     fn descriptor(&self) -> ConfigNamespace;
 
-    /// The value this consumer actually runs right now.
+    /// The value this consumer actually runs right now (for single-key namespaces).
     fn read(&self) -> Result<Value>;
+
+    /// The value a consumer runs for a specific logical key. Multi-key
+    /// namespaces override this; single-key namespaces inherit `read()`.
+    fn read_key(&self, _logical_key: &str) -> Result<Value> {
+        self.read()
+    }
 
     /// The consumers that must adopt a new revision of this namespace.
     fn consumers(&self) -> Vec<String>;
+
+    /// Consumers for a specific logical key. Multi-key namespaces may override.
+    fn consumers_for_key(&self, _logical_key: &str) -> Vec<String> {
+        self.consumers()
+    }
 
     /// Apply the desired value. The handler owns the real effect; the
     /// service records what it observed. Return `ConfigApplyRefusal` only when
@@ -326,10 +390,112 @@ impl From<anyhow::Error> for ConfigError {
     }
 }
 
+/// Descriptor published by an installed memory plugin for `/api/memory`.
+/// `shenko-ui` never hardcodes Git or any concrete memory backend schema.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryProviderDescriptor {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+/// One plugin-declared metadata facet rendered alongside a memory item.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryViewFacet {
+    pub label: String,
+    pub value: String,
+}
+
+/// Generic link to the backing storage representation of a memory item.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryBackingLink {
+    /// `"file_mount" | "opaque"`
+    pub kind: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_id: Option<String>,
+}
+
+/// Plugin-agnostic memory entry projected for `/api/memory`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryViewItem {
+    pub id: String,
+    pub kind: String,
+    pub scope: String,
+    pub content: String,
+    /// `"current" | "superseded" | "forgotten"`
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applicability: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ref: Option<String>,
+    pub record_revision: u64,
+    pub created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
+    #[serde(default)]
+    pub facets: Vec<MemoryViewFacet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backing_link: Option<MemoryBackingLink>,
+}
+
+/// Query parameters forwarded by `/api/memory` to the installed memory plugin.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryViewQuery {
+    pub text: Option<String>,
+    pub scopes: Vec<String>,
+    pub kinds: Vec<String>,
+    pub include_retired: bool,
+    pub limit: usize,
+}
+
+/// Entry counts reported by the installed memory plugin.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryViewEntryCounts {
+    pub live_entries: usize,
+    pub retired_entries: usize,
+}
+
+/// Read-only memory projection returned by an installed `MemoryViewProvider`.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryViewResult {
+    pub items: Vec<MemoryViewItem>,
+    pub counts: MemoryViewEntryCounts,
+}
+
+/// Pluggable read-only UI projection contract implemented by whichever memory
+/// plugin is installed (Store+Git, vector DB, graph DB, etc.).
+pub trait MemoryViewProvider: Send + Sync {
+    fn descriptor(&self) -> MemoryProviderDescriptor;
+
+    fn query(
+        &self,
+        agent_id: EntityId,
+        query: &MemoryViewQuery,
+    ) -> Result<MemoryViewResult>;
+}
+
 /// The one configuration service.
 pub struct ConfigService {
     store: Arc<Store>,
     namespaces: RwLock<BTreeMap<String, Arc<dyn ConfigNamespaceHandler>>>,
+    memory_view: RwLock<Option<Arc<dyn MemoryViewProvider>>>,
 }
 
 impl ConfigService {
@@ -343,6 +509,7 @@ impl ConfigService {
         let service = Self {
             store,
             namespaces: RwLock::new(BTreeMap::new()),
+            memory_view: RwLock::new(None),
         };
         for handler in crate::config_namespaces::builtin_namespaces(service.store()) {
             service.register(handler);
@@ -355,6 +522,16 @@ impl ConfigService {
     pub fn register(&self, handler: Arc<dyn ConfigNamespaceHandler>) {
         let namespace = handler.descriptor().namespace;
         self.namespaces.write().insert(namespace, handler);
+    }
+
+    /// Register the installed memory plugin's UI view provider.
+    pub fn register_memory_view(&self, provider: Arc<dyn MemoryViewProvider>) {
+        *self.memory_view.write() = Some(provider);
+    }
+
+    /// The currently registered memory view provider, if a memory plugin is installed.
+    pub fn memory_view(&self) -> Option<Arc<dyn MemoryViewProvider>> {
+        self.memory_view.read().clone()
     }
 
     pub fn store(&self) -> &Arc<Store> {
@@ -399,7 +576,7 @@ impl ConfigService {
             Some(reference) => Some(self.read_sealed(reference)?),
             None => None,
         };
-        let (current_value, current_value_error) = match handler.read() {
+        let (current_value, current_value_error) = match handler.read_key(logical_key) {
             Ok(value) => (Some(value), None),
             Err(error) => (None, Some(format!("{error:#}"))),
         };
@@ -445,7 +622,7 @@ impl ConfigService {
             Some(reference) => Some(self.read_sealed(reference)?),
             None => None,
         };
-        let current_value = handler.read().ok();
+        let current_value = handler.read_key(logical_key).ok();
         let candidate_value_ref = self.store.seal_config_object(&desired, "config-value")?;
         let diff = json!({
             "saved_value": saved_value,
@@ -460,7 +637,7 @@ impl ConfigService {
             current_value,
             candidate_value_ref,
             diff,
-            affected_consumers: handler.consumers(),
+            affected_consumers: handler.consumers_for_key(logical_key),
         })
     }
 
@@ -498,6 +675,17 @@ impl ConfigService {
         {
             return Err(ConfigError::UnknownKey(format!(
                 "{}/{}",
+                request.namespace, request.logical_key
+            )));
+        }
+        if descriptor
+            .keys
+            .iter()
+            .find(|k| k.key == request.logical_key)
+            .is_some_and(|schema| schema.read_only)
+        {
+            return Err(ConfigError::Denied(format!(
+                "{}/{} is observational (read-only) and cannot be mutated directly",
                 request.namespace, request.logical_key
             )));
         }
@@ -626,7 +814,14 @@ impl ConfigService {
     /// The current value a live consumer reports, or `None` when the
     /// namespace is not installed or its handler cannot answer.
     pub fn current_value(&self, namespace: &str, logical_key: &str) -> Option<Value> {
-        self.handler(namespace).ok()?.read().ok()
+        self.handler(namespace).ok()?.read_key(logical_key).ok()
+    }
+
+    /// Consumers declared by a namespace for one logical key.
+    pub fn consumers_for(&self, namespace: &str, logical_key: &str) -> Vec<String> {
+        self.handler(namespace)
+            .map(|handler| handler.consumers_for_key(logical_key))
+            .unwrap_or_default()
     }
 
     /// Read one sealed JSON value, refusing a reference whose bytes no longer
@@ -790,7 +985,7 @@ impl ConfigService {
                 ),
                 None,
             ),
-            (Some(owner), Some(handler)) => match handler.read() {
+            (Some(owner), Some(handler)) => match handler.read_key(&change.logical_key) {
                 Ok(current) => {
                     let equal = desired.as_ref() == Some(&current);
                     let (outcome, detail) = if equal {

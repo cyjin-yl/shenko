@@ -361,8 +361,17 @@ impl Store {
             Some(branch) => {
                 let count: i64 = tx
                     .query_row(
-                        "SELECT COUNT(*) FROM subject_event_dispositions
-                         WHERE branch_id=?1 AND event_id=?2",
+                        "WITH RECURSIVE lineage(branch_id, depth) AS (
+                             SELECT ?1, 0
+                             UNION ALL
+                             SELECT f.parent_branch_id, l.depth + 1
+                             FROM subject_branch_forks f
+                             JOIN lineage l ON f.branch_id = l.branch_id
+                             WHERE l.depth < 64
+                         )
+                         SELECT COUNT(*) FROM subject_event_dispositions d
+                         JOIN lineage l ON l.branch_id = d.branch_id
+                         WHERE d.event_id=?2",
                         params![branch, submission.event_id.to_string()],
                         |row| row.get(0),
                     )

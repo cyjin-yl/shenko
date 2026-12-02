@@ -136,6 +136,83 @@ pub(crate) fn read_fork(conn: &Connection, branch: EntityId)
     data.map(|data| serde_json::from_str(&data).map_err(Into::into)).transpose()
 }
 
+/// One branch in the active head's ancestry, oldest first.
+///
+/// `max_step_no` bounds ancestor branches to the exact committed step count
+/// frozen in the child's fork receipt so post-fork parent rows never leak into
+/// a child's projection. `cumulative_step_offset` is the sum of prior
+/// ancestors' committed step counts, giving a monotonic step number across
+/// forks without mutating immutable stored rows.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BranchLineageSegment {
+    pub(crate) branch_id: EntityId,
+    pub(crate) max_step_no: Option<u64>,
+    pub(crate) cumulative_step_offset: u64,
+}
+
+pub(crate) fn branch_lineage(conn: &Connection, branch: EntityId)
+    -> Result<Vec<BranchLineageSegment>, ShenkoError>
+{
+    let mut chain: Vec<(EntityId, Option<u64>)> = Vec::new();
+    let mut visited = HashSet::new();
+    let mut current = branch;
+    let mut max_step_no: Option<u64> = None;
+    loop {
+        if !visited.insert(current) {
+            return Err(ShenkoError::conflict("cyclic subject branch ancestry"));
+        }
+        chain.push((current, max_step_no));
+        match read_fork(conn, current)? {
+            Some(fork) => {
+                max_step_no = Some(fork.parent_head.committed_step_no);
+                current = EntityId(fork.parent_head.branch_id.0);
+            }
+            None => break,
+        }
+    }
+    chain.reverse();
+    let mut offset = 0u64;
+    let mut segments = Vec::with_capacity(chain.len());
+    for (branch_id, bound) in chain {
+        segments.push(BranchLineageSegment {
+            branch_id,
+            max_step_no: bound,
+            cumulative_step_offset: offset,
+        });
+        if let Some(committed) = bound {
+            offset = offset.saturating_add(committed);
+        }
+    }
+    Ok(segments)
+}
+
+impl Store {
+    /// Total committed steps along the subject's active branch lineage
+    /// (ancestor committed steps frozen at each fork plus the active branch's
+    /// committed steps).
+    pub fn cumulative_committed_step_no(&self, agent_id: EntityId) -> Result<u64, ShenkoError> {
+        let conn = self.ledger.conn.lock();
+        let head_row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT branch_id, committed_step_no FROM subject_branch_heads WHERE agent_id=?1",
+                [agent_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        let Some((branch_id, committed)) = head_row else {
+            return Ok(0);
+        };
+        let branch: EntityId = branch_id.parse().map_err(storage_error)?;
+        let lineage = branch_lineage(&conn, branch)?;
+        let base = lineage
+            .last()
+            .map(|segment| segment.cumulative_step_offset)
+            .unwrap_or(0);
+        Ok(base.saturating_add(u64::try_from(committed.max(0)).unwrap_or(0)))
+    }
+}
+
 pub(crate) fn history_digest(events: &[StoredSessionEvent]) -> Result<Digest, ShenkoError> {
     Ok(Digest::blake3(&serde_json::to_vec(events)?))
 }
