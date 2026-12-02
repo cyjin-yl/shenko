@@ -105,11 +105,13 @@
     - 已验签的数据报先写入插件自己的节点本地入口账本。账本保存原始数据报与来源地址，不复制，也不外发。随后经与渠道适配器相同的投递循环写成 `inbox_events` 原件，进入主体输入。账本行只在主体的处置提交之后确认；`deferred` 不算确认。IM 没有界面改动，每个对方显示为一条一对一会话，标题取名片上的名字。
     - 本主体不持有相遇密钥，也不发送任何报文。账本打不开或加入组播失败时，记为 `unavailable` 健康事实并写入运行时错误日志，运行时继续。
     - 该通道不提供回复种类，稳定的系统提示词逐字节不变。
-  - 证据：`cargo test -p shenko --test encounter_journey` 在本容器里用真实进程与真实组播通过了两次，记录见 [encounter-lan-receive-20261202](../evidence/encounter-lan-receive-20261202/README.md)。
-    - 只恢复阶段：一个对方发出 3 张新鲜名片、1 张篡改名片和 1 条乱码，结果是 1 条账本行、1 条 `inbox_events` 原件，没有创建密钥目录。
-    - 选定阶段：接本地 OpenAI 兼容桩端点。真实的 S0 请求含该相遇行；`GET /api/conversations` 显示 1 条一对一会话；处置提交后账本行被确认。
-    - 重开阶段：会话与原件都没有重复。
-    - 桩端点只证明线路与持久路径，不证明模型行为。第一次尝试中，桩只回一行普通想法，事件被记为 `deferred` 并在之后每一步重新暂存，账本行一直未确认；桩改为回复显式的 `[dispose]` 控制后才确认。
+  - 证据：本次验证在提交 `4229f5cb`（分支合并 main 之后的头，工作树干净）上运行，记录见 [encounter-lan-receive-20261202](../evidence/encounter-lan-receive-20261202/README.md)。此前两次实现运行都在最终验证与复核前中断（一次容器重启，一次用量上限），只留下 WIP 提交；它们的观察在记录里单列为历史，不算本次证据。
+    - `cargo test -p shenko --test encounter_journey` 在本容器里用真实进程与真实组播连续运行两次，都是 `1 passed`（37.93 s 与 24.54 s），两次计数相同：
+      - 只恢复阶段：stdout 出现 `Subject: capacity blocked`。一个对方发出 3 张新鲜名片、1 张篡改名片和 1 条乱码，结果是 1 条已投递、未确认的账本行，1 条 `inbox_events` 原件，渠道事实 `health:listening` 与 `capabilities:declared`，没有创建密钥目录。
+      - 选定阶段：接本地 OpenAI 兼容桩端点。第 0 个模型请求（S0）含该相遇行；`GET /api/conversations` 显示 1 条一对一会话（`sender_name=Mika`）；处置提交后账本行被确认；原件仍是 1 条。
+      - 重开阶段：暂停期间模型请求 0 次；会话、账本行与原件都没有重复；恢复后 1 轮，没有重新暂存该事件。
+    - 同一提交上：`shenko-encounter` 10 条测试通过；`channel_boundary` 8 条通过，含提示词逐字节不变的断言；`start_boundary` 运行一次，2 条通过。`local_model_behavior` 打印 SKIP，没有在模型上运行。clippy 在新增的行上 0 条；没有新增的 `#[allow`/`#[ignore`；内核边界 `new_violations: []`；`check_docs.py --verify-migration` 无错误。
+    - 桩端点只证明线路与持久路径，不证明模型行为。桩写好了显式的 `[dispose]` 控制。早先中断的运行里有一次尝试，桩只回一行普通想法：事件被记为 `deferred` 并在之后每一步重新暂存，账本行一直未确认。
   - 未实现：
     - 广播自己的名片。是否默认开启、作为哪种效果，待 owner 决定。在此之前，两个真实主体还不能相遇。
     - 主体相遇密钥与公开身份的绑定。
