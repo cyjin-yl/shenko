@@ -784,3 +784,30 @@ pub enum RuntimeCommand {
     /// Cancel an unaccepted request or resume the same controller.
     Resume { request_id: shenko_types::ids::EntityId },
 }
+
+#[derive(Subcommand, Debug)]
+pub enum ChannelsCommand {
+    /// Strictly read-only credential, endpoint, and gateway probe for IM
+    /// channels (`qq_official`, `feishu`, `ilink`, and/or `--napcat`). Never
+    /// sends messages, mutates Store/ingress spools, or prints tokens/secrets.
+    Doctor {
+        /// Path to channels JSON config (`qq_official`, `ilink`, `feishu`).
+        #[arg(long, alias = "channels-config", env = "SHENKO_CHANNELS_CONFIG")]
+        config: Option<PathBuf>,
+        /// NapCat OneBot v11 WebSocket URL to probe via read-only `get_login_info`.
+        #[arg(long, env = "NAPCAT_WS_URL")]
+        napcat: Option<String>,
+        /// Expected NapCat bot QQ number (verified against `get_login_info`).
+        #[arg(long, env = "NAPCAT_BOT_QQ")]
+        napcat_account: Option<u64>,
+        /// Sensitive NapCat transport token (sent in Authorization header, never printed).
+        #[arg(long, env = "NAPCAT_ACCESS_TOKEN")]
+        napcat_access_token: Option<String>,
+        /// Per-probe timeout in seconds (1..=60).
+        #[arg(long, default_value_t = 15, value_parser = clap::value_parser!(u64).range(1..=60))]
+        timeout_secs: u64,
+        /// Also open a read-only QQ Official gateway WebSocket and wait for Hello (op 10).
+        #[arg(long)]
+        probe_ws: bool,
+    },
+}

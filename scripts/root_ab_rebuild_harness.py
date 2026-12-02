@@ -2493,10 +2493,11 @@ class Harness:
             case.require("rollback_b_process_retired", bool(self.wait_for(
                 lambda: row["process"].poll() is not None,
                 "rollback_b_retired", 600)), pid=row["process"].pid)
-            # The rollback activation commits at source+1; its successor launch
-            # is recorded one step beyond that, and the settled selection one
-            # step further again.
-            launch_revision, launch_epoch = revision + 2, epoch + 2
+            # Rollback commits the new activation record at source+1 (matching
+            # rollback_route, retired_b's mirrored selector, and the successor's
+            # launch receipt); the started successor then advances the settled
+            # active selector to source+2.
+            launch_revision, launch_epoch = revision + 1, epoch + 1
             candidate = self.wait_for(
                 lambda: self._rollback_candidate(facts_a, facts_b),
                 "rollback_a_state_copy", 600)
@@ -2504,11 +2505,12 @@ class Harness:
                          candidate=candidate)
             # The successor gets its own window, measured from the state copy
             # that has to exist before it can start. The bound exists to catch
-            # a successor that never settles, not to bound a slow commit: on the
-            # r11 run the commit landed 1.7 s after a 600 s window had already
-            # closed, with a correct settled state. The run's own total deadline
-            # still limits the whole journey, so this stays a liveness bound.
-            selection_deadline = time.monotonic() + 900
+            # a successor that never settles, not to bound a slow one: the run's
+            # own total deadline still limits the journey. Measured here, the
+            # commit becomes durable in the WAL well after the main database
+            # file is touched, and on this HDD-backed dataset that lag was 15 s
+            # past a 900 s window on the r13 run.
+            selection_deadline = time.monotonic() + 1800
             artifacts[candidate["slot_artifact_path"]] = candidate["slot_artifact_sha256"]
             selected = self._started_selection(
                 Path(candidate["slot_dir"]) / SLOT_DB, "rollback_a_selected",

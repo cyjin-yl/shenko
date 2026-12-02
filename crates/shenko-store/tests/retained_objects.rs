@@ -116,3 +116,61 @@ fn source_descriptions_are_typed_only_in_attitude_reasons() -> Result<()> {
         gap.kind == "referenced_object_unreadable" && gap.digest.as_ref() == Some(&missing.digest)));
     Ok(())
 }
+
+#[test]
+fn non_json_strings_starting_with_brackets_in_cas_objects_are_not_gaps() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let database = directory.path().join("shenko.db");
+    let cas = directory.path().join("cas");
+    let store = Store::open(database.clone(), cas.clone())?;
+    let leaf = store.cas.seal_object(b"leaf payload", "text/plain", "retention-test", "raw", 1)?.object;
+    let prompt_carrier = store.cas.seal_object(
+        &serde_json::to_vec(&serde_json::json!({
+            "payload": {
+                "messages": [{"parts": [{"text": "[raw event 00000000-0000-0000-0000-000000000001 kind=update_build_observation]\n{\"ok\":true}"}]}]
+            },
+            "embedded_cell": serde_json::to_string(&leaf)?,
+        }))?,
+        "application/json", "retention-test", "FrozenStepInput", 15,
+    )?.object;
+    let sse_outcome = store.cas.seal_object(
+        &serde_json::to_vec(&serde_json::json!({
+            "raw_response": "{\"id\":\"chunk-1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n{\"id\":\"chunk-2\",\"choices\":[{\"finish_reason\":\"stop\"}]}\n[DONE]",
+        }))?,
+        "application/json", "retention-test", "SubjectModelOutcome", 2,
+    )?.object;
+    let session = EntityId::new();
+    let mut batch = WriteBatch::new();
+    batch.raw_session_upserts.push(RawSession {
+        session_id: session, agent_id: EntityId::new(), started_at: "2026-12-01T00:00:00Z".into(), data: "{}".into(),
+    });
+    batch.session_event_upserts.push(RawSessionEvent {
+        event_id: EntityId::new(), session_id: session, seq: 0, event_type: "sse_and_prompt".into(),
+        role: "system".into(),
+        data: serde_json::to_string(&serde_json::json!({
+            "prompt": &prompt_carrier,
+            "outcome": &sse_outcome,
+        }))?,
+    });
+    store.commit(batch)?;
+
+    let report = Store::inspect_retained_objects(&database, &cas, RetentionLimits::default())?;
+    assert!(report.complete, "unexpected gaps: {:?}", report.gaps);
+    assert!(report.gaps.is_empty());
+    assert!(report.verified_objects.contains(&prompt_carrier.digest));
+    assert!(report.verified_objects.contains(&sse_outcome.digest));
+    assert!(report.verified_objects.contains(&leaf.digest));
+
+    // Corrupting a top-level CAS JSON object itself must still report invalid_json_carrier.
+    let corrupt_json = store.cas.seal_object(b"{not valid json", "application/json", "retention-test", "broken", 1)?.object;
+    let mut bad_batch = WriteBatch::new();
+    bad_batch.session_event_upserts.push(RawSessionEvent {
+        event_id: EntityId::new(), session_id: session, seq: 1, event_type: "broken_json".into(),
+        role: "system".into(), data: serde_json::to_string(&serde_json::json!({"broken": &corrupt_json}))?,
+    });
+    store.commit(bad_batch)?;
+    let bad_report = Store::inspect_retained_objects(&database, &cas, RetentionLimits::default())?;
+    assert!(!bad_report.complete);
+    assert!(bad_report.gaps.iter().any(|gap| gap.kind == "invalid_json_carrier"));
+    Ok(())
+}

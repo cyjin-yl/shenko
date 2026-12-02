@@ -32,6 +32,7 @@ use shenko_types::ids::{EntityId, RecordRevision, SeatIncarnation, TaskRevision}
 use shenko_types::Digest;
 use std::hash::Hash;
 
+pub mod acp;
 pub mod claude_sdk;
 mod managed_process;
 pub use managed_process::{ManagedCloseReceipt, ManagedWriteError, ManagedWriteIdentity, ManagedWriteState};
@@ -52,13 +53,15 @@ pub enum SeatAdapterId {
     ClaudeSdk,
     /// A managed remote agent over a native SSH PTY channel.
     SshPty,
+    /// A managed coding agent speaking the Agent Client Protocol (ACP v2 / v1 negotiation).
+    Acp,
 }
 
 /// Honest observation/control ownership mode of a seat.
 ///
 /// An existing tmux foreground TUI running `claude` or `omp` is ALWAYS
 /// [`SeatControlMode::TmuxTui`] (`sdk_owned() == false`) — never misreported
-/// as [`SeatControlMode::ClaudeSdk`] or [`SeatControlMode::OmpRpc`].
+/// as [`SeatControlMode::ClaudeSdk`], [`SeatControlMode::OmpRpc`], or [`SeatControlMode::Acp`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SeatControlMode {
@@ -70,6 +73,8 @@ pub enum SeatControlMode {
     ClaudeSdk,
     /// Managed remote process over a live native SSH PTY channel.
     SshPty,
+    /// Managed coding agent process speaking Agent Client Protocol (ACP v2) over owned stdio.
+    Acp,
 }
 
 impl SeatControlMode {
@@ -79,12 +84,14 @@ impl SeatControlMode {
             Self::OmpRpc => "omp_rpc",
             Self::ClaudeSdk => "claude_sdk",
             Self::SshPty => "ssh_pty",
+            Self::Acp => "acp",
         }
     }
 
     /// True only when the adapter owns a structured SDK/RPC protocol channel.
+    /// Always `false` for attached existing tmux panes.
     pub fn is_sdk_owned(self) -> bool {
-        matches!(self, Self::OmpRpc | Self::ClaudeSdk)
+        matches!(self, Self::OmpRpc | Self::ClaudeSdk | Self::Acp)
     }
 }
 
@@ -96,6 +103,7 @@ impl SeatAdapterId {
             Self::OmpRpc => "omp_rpc",
             Self::ClaudeSdk => "claude_sdk",
             Self::SshPty => "ssh_pty",
+            Self::Acp => "acp",
         }
     }
 
@@ -106,6 +114,7 @@ impl SeatAdapterId {
             "omp_rpc" => Some(Self::OmpRpc),
             "claude_sdk" => Some(Self::ClaudeSdk),
             "ssh_pty" => Some(Self::SshPty),
+            "acp" => Some(Self::Acp),
             _ => None,
         }
     }
@@ -117,6 +126,7 @@ impl SeatAdapterId {
             Self::OmpRpc => SeatControlMode::OmpRpc,
             Self::ClaudeSdk => SeatControlMode::ClaudeSdk,
             Self::SshPty => SeatControlMode::SshPty,
+            Self::Acp => SeatControlMode::Acp,
         }
     }
 }

@@ -7,8 +7,8 @@ use shenko_subject::{NativeChildPlugin, NativeChildService};
 use shenko_types::ids::{EntityId, RuntimeGeneration};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
-const KINDS: [&str; 10] = [
-    "ssh.exec", "ssh.pty", "omp.seat", "claude.seat",
+const KINDS: [&str; 11] = [
+    "ssh.exec", "ssh.pty", "omp.seat", "claude.seat", "seat.acp",
     "seat.observe", "seat.respond", "seat.fleet", "seat.attach.local",
     "tmux.seat", "seat.submit",
 ];

@@ -70,7 +70,7 @@ pub struct TimelineMessage {
 /// sink: `message_id` is the step id, `part_id` names the part within it.
 pub use shenko_subject::outbox::TEXT_PART_ID;
 
-fn committed_timeline_message(out: OutboxMessage) -> TimelineMessage {
+fn committed_timeline_message(out: OutboxMessage, replayed: bool) -> TimelineMessage {
     let step_id = out.step_id.to_string();
     let commit_ref = out.commit_ref.to_string();
     TimelineMessage {
@@ -83,7 +83,9 @@ fn committed_timeline_message(out: OutboxMessage) -> TimelineMessage {
         part_revision: commit_ref.clone(),
         chunk_seq: 0,
         committed_only: true,
-        observed_at: Utc::now().to_rfc3339(),
+        // Never stamp `Utc::now()` onto replayed historical steps on reload;
+        // persisted step timestamps come from `/api/steps` (or future Outbox).
+        observed_at: if replayed { String::new() } else { Utc::now().to_rfc3339() },
         step: out.step,
         step_id,
         commit_ref,
@@ -109,8 +111,8 @@ fn committed_timeline_message(out: OutboxMessage) -> TimelineMessage {
 /// streamed prefix does not match the committed text, a corrected part under
 /// a distinct identity follows the base message so clients replace rather
 /// than append.
-fn committed_timeline_messages(state: &WsState, out: OutboxMessage) -> Vec<TimelineMessage> {
-    let mut base = committed_timeline_message(out.clone());
+fn committed_timeline_messages(state: &WsState, out: OutboxMessage, replayed: bool) -> Vec<TimelineMessage> {
+    let mut base = committed_timeline_message(out.clone(), replayed);
     let Some(store) = &state.store else {
         return vec![base];
     };
@@ -177,6 +179,122 @@ struct DocumentErrorMessage {
     reason: String,
 }
 
+/// Server notice that an uncommitted in-flight stream belongs to a step that
+/// retired, reset, or was superseded by a branch fork. Raw `subject_output_parts`
+/// rows stay intact on disk; the UI stops presenting them as live output.
+#[derive(Debug, Clone, Serialize)]
+struct StreamRetiredMessage {
+    schema_version: u32,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    message_id: String,
+    reason: &'static str,
+}
+
+/// Lightweight ledger-change notification so open browsers refresh `/api/tasks`
+/// and `/api/conversations` promptly when background tasks or publications
+/// settle, even when no new subject step commits.
+#[derive(Debug, Clone, Serialize)]
+struct TasksChangedMessage {
+    schema_version: u32,
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamStepDisposition {
+    /// No subject head exists (standalone stream fixture); preserve raw replay.
+    Emit,
+    /// Step is the current branch's actively in-flight step; stream live.
+    EmitLive,
+    /// Step is already committed, retired, retry-pending, or on an older branch;
+    /// suppress live `stream_part` replay (committed steps arrive via `recv_committed`).
+    Suppress,
+}
+
+pub(crate) fn stream_part_disposition(
+    store: &shenko_store::Store,
+    subject_id: EntityId,
+    message_id: EntityId,
+) -> StreamStepDisposition {
+    use shenko_types::subject::SubjectStepState;
+    let Ok((head, current_step)) = store.load_subject(subject_id) else {
+        return StreamStepDisposition::Emit;
+    };
+    if message_id == head.next_step_id
+        && matches!(
+            current_step.state,
+            SubjectStepState::Planned
+                | SubjectStepState::Preparing
+                | SubjectStepState::AwaitingModel
+                | SubjectStepState::ResultRecorded
+        )
+    {
+        StreamStepDisposition::EmitLive
+    } else {
+        StreamStepDisposition::Suppress
+    }
+}
+
+/// Whether a previously-live streamed step is now retired/superseded (not
+/// committed on the current branch) and therefore needs an explicit
+/// `stream_retired` notice to clear live browsers without reload.
+fn is_stream_retired_or_superseded(
+    store: &shenko_store::Store,
+    subject_id: EntityId,
+    step_id: EntityId,
+) -> Option<&'static str> {
+    use shenko_types::subject::SubjectStepState;
+    let Ok((head, current_step)) = store.load_subject(subject_id) else {
+        return None;
+    };
+    if step_id == head.next_step_id {
+        return match current_step.state {
+            SubjectStepState::Retired => Some("retired"),
+            SubjectStepState::RetryPending => Some("retry_pending"),
+            _ => None,
+        };
+    }
+    match store.get_step(&head.branch_id, step_id) {
+        Ok(Some(step)) if step.state == SubjectStepState::Committed => None,
+        Ok(Some(step)) if step.state == SubjectStepState::Retired => Some("retired"),
+        Ok(Some(_)) => Some("superseded"),
+        Ok(None) => Some("branch_superseded"),
+        Err(_) => None,
+    }
+}
+
+pub(crate) fn read_model_fingerprint(
+    store: &shenko_store::Store,
+    subject_id: EntityId,
+) -> Option<String> {
+    let tasks = store.list_task_summaries(subject_id, 64).ok()?;
+    let conversations = store
+        .channel_conversation_messages(subject_id, 64)
+        .unwrap_or_default();
+    let mut fp = String::new();
+    for task in &tasks {
+        fp.push_str(&task.task_id);
+        fp.push(':');
+        fp.push_str(&task.state);
+        fp.push(':');
+        if let Some(term) = &task.terminal_at {
+            fp.push_str(term);
+        }
+        fp.push(';');
+    }
+    fp.push('|');
+    for msg in &conversations {
+        fp.push_str(&msg.message_id);
+        fp.push(':');
+        if let Some(state) = &msg.state {
+            fp.push_str(state);
+        }
+        fp.push(';');
+    }
+    Some(fp)
+}
+
 /// Live facts shared by the WS layer and the read-only `/api/self` endpoint.
 #[derive(Debug)]
 pub struct LiveStatus {
@@ -231,6 +349,16 @@ impl LiveStatus {
     pub fn record_outbox(&self, step: u64) {
         self.last_step.store(step as i64, Ordering::Relaxed);
         self.last_outbox_unix.store(Utc::now().timestamp(), Ordering::Relaxed);
+    }
+
+    /// Seed the persisted committed step number on startup/reopen without
+    /// fabricating a live observation timestamp.
+    pub fn seed_committed_step(&self, step: u64) {
+        if step == 0 {
+            return;
+        }
+        let target = step as i64;
+        let _ = self.last_step.fetch_max(target, Ordering::Relaxed);
     }
 
     pub fn last_step(&self) -> Option<u64> {
@@ -427,19 +555,29 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
     let mut identity_revision: Option<u64> = None;
     let mut committed_cursor = (0u64, None);
     let mut committed_history = std::collections::VecDeque::new();
+    let mut committed_caught_up = false;
     // Newest committed output observed by this connection. A later
     // `client_hello` re-degrades its documents for the renegotiated surface,
     // so a richer client is not left holding the baseline fallback.
     let mut last_committed: Option<OutboxMessage> = None;
     let mut stream_cursor = None;
     let mut stream_history = std::collections::VecDeque::new();
+    let mut active_stream_messages = std::collections::HashSet::<EntityId>::new();
+    let mut last_read_model_fp = match (&state.store, state.subject_id) {
+        (Some(store), Some(subject_id)) => read_model_fingerprint(store, subject_id),
+        _ => None,
+    };
+    let mut state_poll = tokio::time::interval(std::time::Duration::from_millis(1000));
+    state_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             msg = rx.recv() => {
                 match msg {
                     Ok(m) => {
-                        if let Ok(json) = serde_json::to_string(&m) {
-                            if socket.send(Message::Text(json.into())).await.is_err() { break; }
+                        if let Ok(json) = serde_json::to_string(&m)
+                            && socket.send(Message::Text(json.into())).await.is_err()
+                        {
+                            break;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -449,15 +587,20 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
                     Err(_) => break,
                 }
             }
-            out = recv_committed(&state, &mut committed_cursor, &mut committed_history, &mut outbox_rx) => {
+            out = recv_committed(&state, &mut committed_cursor, &mut committed_history, &mut committed_caught_up, &mut outbox_rx) => {
                 match out {
-                    Some(out) => {
+                    Some((out, replayed)) => {
+                        active_stream_messages.remove(&out.step_id);
                         if out.identity_revision.is_some() && out.identity_revision != identity_revision {
                             identity_revision = out.identity_revision;
                             let note = serde_json::json!({ "type": "identity", "revision": identity_revision });
                             if socket.send(Message::Text(note.to_string().into())).await.is_err() { break; }
                         }
-                        state.live.record_outbox(out.step);
+                        if replayed {
+                            state.live.seed_committed_step(out.step);
+                        } else {
+                            state.live.record_outbox(out.step);
+                        }
                         // Documents derive from the same committed text and
                         // follow the part message; degradation uses this
                         // connection's current capability facts.
@@ -485,9 +628,11 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
                             }
                             None => Vec::new(),
                         };
-                        for message in committed_timeline_messages(&state, out) {
-                            if let Ok(json) = serde_json::to_string(&message) {
-                                if socket.send(Message::Text(json.into())).await.is_err() { break; }
+                        for message in committed_timeline_messages(&state, out, replayed) {
+                            if let Ok(json) = serde_json::to_string(&message)
+                                && socket.send(Message::Text(json.into())).await.is_err()
+                            {
+                                break;
                             }
                         }
                         for payload in document_payloads {
@@ -500,11 +645,62 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
             chunk = recv_stream(&state, &mut stream_cursor, &mut stream_history, &mut stream_rx) => {
                 match chunk {
                     Some(chunk) => {
-                        if let Ok(json) = serde_json::to_string(&crate::stream::StreamChunkDto::from(chunk)) {
-                            if socket.send(Message::Text(json.into())).await.is_err() { break; }
+                        let disposition = match (&state.store, state.subject_id) {
+                            (Some(store), Some(subject_id)) => {
+                                stream_part_disposition(store, subject_id, chunk.part.message_id)
+                            }
+                            _ => StreamStepDisposition::Emit,
+                        };
+                        if disposition == StreamStepDisposition::Suppress {
+                            continue;
+                        }
+                        if disposition == StreamStepDisposition::EmitLive {
+                            active_stream_messages.insert(chunk.part.message_id);
+                        }
+                        if let Ok(json) = serde_json::to_string(&crate::stream::StreamChunkDto::from(chunk))
+                            && socket.send(Message::Text(json.into())).await.is_err()
+                        {
+                            break;
                         }
                     }
                     None => break,
+                }
+            }
+            _ = state_poll.tick(), if state.store.is_some() && state.subject_id.is_some() => {
+                if let (Some(store), Some(subject_id)) = (&state.store, state.subject_id) {
+                    if !active_stream_messages.is_empty() {
+                        let retired: Vec<(EntityId, &'static str)> = active_stream_messages
+                            .iter()
+                            .filter_map(|step_id| {
+                                is_stream_retired_or_superseded(store, subject_id, *step_id)
+                                    .map(|reason| (*step_id, reason))
+                            })
+                            .collect();
+                        let mut failed = false;
+                        for (step_id, reason) in retired {
+                            active_stream_messages.remove(&step_id);
+                            let notice = StreamRetiredMessage {
+                                schema_version: 2,
+                                kind: "stream_retired",
+                                message_id: step_id.to_string(),
+                                reason,
+                            };
+                            if !send_json(&mut socket, &notice).await {
+                                failed = true;
+                                break;
+                            }
+                        }
+                        if failed { break; }
+                    }
+                    let next_fp = read_model_fingerprint(store, subject_id);
+                    if next_fp.is_some() && next_fp != last_read_model_fp {
+                        last_read_model_fp = next_fp;
+                        let notice = TasksChangedMessage {
+                            schema_version: 2,
+                            kind: "tasks_changed",
+                        };
+                        if !send_json(&mut socket, &notice).await { break; }
+                    }
                 }
             }
             msg = socket.recv() => {
@@ -665,10 +861,11 @@ async fn recv_committed(
     state: &WsState,
     cursor: &mut (u64, Option<EntityId>),
     history: &mut std::collections::VecDeque<OutboxMessage>,
+    caught_up: &mut bool,
     wake: &mut Option<broadcast::Receiver<OutboxMessage>>,
-) -> Option<OutboxMessage> {
+) -> Option<(OutboxMessage, bool)> {
     let Some(store) = &state.store else {
-        return recv_outbox(wake).await;
+        return recv_outbox(wake).await.map(|m| (m, false));
     };
     let Some(subject_id) = state.subject_id else {
         // Missing or ambiguous local identity never selects another subject.
@@ -677,7 +874,7 @@ async fn recv_committed(
     loop {
         if let Some(out) = history.pop_front() {
             *cursor = (out.replay_seq, Some(out.step_id));
-            return Some(out);
+            return Some((out, !*caught_up));
         }
         match shenko_subject::outbox::committed_after(store, subject_id, cursor.0, cursor.1, 64) {
             Ok(messages) => history.extend(messages),
@@ -687,6 +884,7 @@ async fn recv_committed(
             }
         }
         if history.is_empty() {
+            *caught_up = true;
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
     }
@@ -1124,9 +1322,10 @@ mod tests {
             identity_revision: None,
         };
         let state = WsState::new();
-        let messages = committed_timeline_messages(&state, out);
+        let messages = committed_timeline_messages(&state, out, true);
         assert_eq!(messages.len(), 1);
         let first = &messages[0];
+        assert!(first.observed_at.is_empty(), "replayed committed messages must not fabricate Utc::now()");
         assert_eq!(first.message_id, step_id.to_string());
         assert_eq!(first.commit_ref, commit_ref.to_string());
         assert_eq!(first.commit_seq, 7);
@@ -1136,5 +1335,207 @@ mod tests {
         assert!(first.committed_only);
         assert!(first.request_id.is_none());
         assert!(first.attempt_id.is_none());
+    }
+
+    #[test]
+    fn reopened_store_suppresses_committed_and_retired_streams_and_seeds_step() -> anyhow::Result<()> {
+        use shenko_store::output_parts::{OutputPart, OutputPartKind};
+        use shenko_types::ids::{BranchId, ControllerEpoch, RecordRevision, RuntimeGeneration};
+        use shenko_types::output::ParsedOutput;
+        use shenko_types::subject::{
+            GenesisRef, StepDecision, SubjectBranchHead, SubjectGenesis, SubjectMode,
+            SubjectStep, SubjectStepState,
+        };
+        use shenko_types::task::TaskRecord;
+
+        let dir = std::env::temp_dir().join(format!("shenko-ui-reopen-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let db = dir.join("store.db");
+        let cas = dir.join("cas");
+        let agent = EntityId::new();
+        let branch = BranchId::new();
+        let step1_id = EntityId::new();
+        let step2_retired_id = EntityId::new();
+        let step2_active_id = EntityId::new();
+
+        {
+            let store = shenko_store::Store::open(db.clone(), cas.clone())?;
+            let zero = CommitRef::new(store.ledger.ledger_id(), LedgerSeq::ZERO);
+            let seed = store.cas.seal_object(b"{}", "application/json", "seed", "seed", 1)?.object;
+            let genesis = SubjectGenesis {
+                genesis_id: EntityId::new(),
+                subject_id: agent,
+                bootstrap_id: EntityId::new(),
+                launch_id: EntityId::new(),
+                seed_manifest_ref: seed.clone(),
+                initial_profile_ref: seed.clone(),
+                home_manifest_ref: seed.clone(),
+                bootstrap_event_ref: seed.clone(),
+                created_commit: zero,
+            };
+            let head = SubjectBranchHead {
+                branch_origin: None,
+                agent_id: agent,
+                branch_id: branch.clone(),
+                subject_root_task_id: EntityId::new(),
+                controller_epoch: ControllerEpoch(1),
+                software_generation: RuntimeGeneration::default(),
+                genesis_ref: GenesisRef { ledger_id: store.ledger.ledger_id(), genesis_id: genesis.genesis_id },
+                committed_step_no: 0,
+                committed_step_id: None,
+                committed_at: zero,
+                next_step_id: step1_id,
+                mode: SubjectMode::Active,
+                mode_reason_ref: None,
+                record_revision: RecordRevision(0),
+            };
+            let step1 = SubjectStep {
+                step_id: step1_id,
+                branch_id: branch.clone(),
+                step_no: 1,
+                expected_parent_commit: zero,
+                controller_epoch: ControllerEpoch(1),
+                software_generation: RuntimeGeneration::default(),
+                state: SubjectStepState::Planned,
+                input_plan_ref: None,
+                context_revision: None,
+                active_request_id: None,
+                active_attempt_id: None,
+                model_result_ref: None,
+                model_outcome_ref: None,
+                decision_ref: None,
+                commit_ref: None,
+                retry_reason_ref: None,
+                record_revision: RecordRevision(0),
+                created_by_step_id: None,
+            };
+            let root = TaskRecord::subject_root(head.subject_root_task_id, agent, seed.clone(), zero);
+            store.initialize_genesis(&genesis, &head, &step1, &root)?;
+
+            // Append durable stream parts for committed, retired, and active steps.
+            for (msg_id, text) in [
+                (step1_id, "第一轮流式"),
+                (step2_retired_id, "被拒绝的草稿"),
+                (step2_active_id, "正在进行的第二轮"),
+            ] {
+                store.append_output_part(agent, &OutputPart {
+                    stream_id: EntityId::new(),
+                    request_id: EntityId::new(),
+                    attempt_id: EntityId::new(),
+                    message_id: msg_id,
+                    part_id: TEXT_PART_ID.into(),
+                    part_revision: "r1".into(),
+                    chunk_seq: 0,
+                    content: text.into(),
+                    kind: OutputPartKind::PublicText,
+                    terminal: false,
+                })?;
+            }
+
+            // Seal real Step 1 decision in CAS and persist committed/retired/active states.
+            let decision = StepDecision {
+                schema_version: 9,
+                step_id: step1_id,
+                output: ParsedOutput {
+                    schema_version: 1,
+                    step_id: step1_id,
+                    raw_ref: seed.clone(),
+                    text: "第一轮已提交".into(),
+                    controls: vec![],
+                },
+                identity_intent: None,
+                input_plan_ref: seed.clone(),
+                model_result_ref: Some(seed.clone()),
+                applied_steering_refs: vec![],
+                event_dispositions: vec![],
+                delegated_task_intents: vec![],
+                child_dialogue_intents: vec![],
+                memory_intents: vec![],
+                policy_intents: vec![],
+                publication_intents: vec![],
+                pending_obligations: vec![],
+                unknown_acknowledgements: vec![],
+                attention_policy: None,
+                evidence_refs: vec![],
+                successor_step_id: step2_retired_id,
+            };
+            let dec_ref = store.cas.seal_object(
+                &serde_json::to_vec(&decision)?, "application/json", "decisions", "StepDecision", 9,
+            )?.object;
+            let commit1 = CommitRef::new(store.ledger.ledger_id(), LedgerSeq(50));
+            let committed_step1 = SubjectStep {
+                state: SubjectStepState::Committed,
+                decision_ref: Some(dec_ref),
+                commit_ref: Some(commit1),
+                record_revision: RecordRevision(2),
+                ..step1.clone()
+            };
+            let retired_step2 = SubjectStep {
+                step_id: step2_retired_id,
+                step_no: 2,
+                state: SubjectStepState::Retired,
+                expected_parent_commit: commit1,
+                record_revision: RecordRevision(1),
+                ..step1.clone()
+            };
+            let active_step2 = SubjectStep {
+                step_id: step2_active_id,
+                step_no: 2,
+                state: SubjectStepState::AwaitingModel,
+                expected_parent_commit: commit1,
+                record_revision: RecordRevision(0),
+                ..step1.clone()
+            };
+            let advanced_head = SubjectBranchHead {
+                committed_step_no: 1,
+                committed_step_id: Some(step1_id),
+                committed_at: commit1,
+                next_step_id: step2_active_id,
+                record_revision: RecordRevision(2),
+                ..head
+            };
+            drop(store);
+
+            let conn = rusqlite::Connection::open(&db)?;
+            conn.execute(
+                "UPDATE subject_steps SET state='committed', record_revision=2, data=?1, updated_commit_seq=50 WHERE step_id=?2",
+                rusqlite::params![serde_json::to_string(&committed_step1)?, step1_id.to_string()],
+            )?;
+            conn.execute(
+                "INSERT INTO subject_steps (step_id, branch_id, step_no, state, record_revision, data, updated_commit_seq) VALUES (?1,?2,2,'retired',1,?3,60)",
+                rusqlite::params![step2_retired_id.to_string(), branch.0.to_string(), serde_json::to_string(&retired_step2)?],
+            )?;
+            conn.execute(
+                "INSERT INTO subject_steps (step_id, branch_id, step_no, state, record_revision, data, updated_commit_seq) VALUES (?1,?2,2,'awaiting_model',0,?3,70)",
+                rusqlite::params![step2_active_id.to_string(), branch.0.to_string(), serde_json::to_string(&active_step2)?],
+            )?;
+            conn.execute(
+                "UPDATE subject_branch_heads SET committed_step_no=1, committed_step_id=?1, next_step_id=?2, record_revision=2, data=?3, updated_commit_seq=70 WHERE agent_id=?4",
+                rusqlite::params![step1_id.to_string(), step2_active_id.to_string(), serde_json::to_string(&advanced_head)?, agent.to_string()],
+            )?;
+        }
+
+        // Reopen Store + UiServer from disk (simulating process restart).
+        let reopened = Arc::new(shenko_store::Store::open(db, cas)?);
+        assert!(reopened.load_subject(agent).is_ok(), "reopened fixture must load valid subject head");
+        let server = crate::server::UiServer::new(0).with_store(Arc::clone(&reopened));
+        assert_eq!(server.ws_state().live.last_step(), Some(1), "reopen must retain persisted step count");
+        assert!(server.ws_state().live.last_outbox_observed_at().is_none(), "reopen must not fabricate observed_at");
+        assert_eq!(stream_part_disposition(&reopened, agent, step1_id), StreamStepDisposition::Suppress);
+        assert_eq!(stream_part_disposition(&reopened, agent, step2_retired_id), StreamStepDisposition::Suppress);
+        assert_eq!(stream_part_disposition(&reopened, agent, step2_active_id), StreamStepDisposition::EmitLive);
+        assert_eq!(is_stream_retired_or_superseded(&reopened, agent, step2_retired_id), Some("retired"));
+        assert_eq!(is_stream_retired_or_superseded(&reopened, agent, step1_id), None);
+        assert_eq!(is_stream_retired_or_superseded(&reopened, agent, step2_active_id), None);
+        // Raw subject_output_parts facts remain intact on disk (never deleted).
+        assert_eq!(reopened.output_parts_after(agent, None, 10)?.len(), 3);
+        // Committed step still replays cleanly after reopen.
+        let committed = shenko_subject::outbox::committed_after(&reopened, agent, 0, None, 10)?;
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].step, 1);
+        assert_eq!(committed[0].text, "第一轮已提交");
+        assert!(read_model_fingerprint(&reopened, agent).is_some());
+        std::fs::remove_dir_all(&dir).ok();
+        Ok(())
     }
 }

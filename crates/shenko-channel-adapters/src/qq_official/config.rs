@@ -46,6 +46,11 @@ pub const INTENT_GUILD_MESSAGES: u32 = 1 << 9;
 pub const DEFAULT_INTENTS: u32 =
     INTENT_GUILDS | INTENT_DIRECT_MESSAGE | INTENT_GROUP_AND_C2C | INTENT_PUBLIC_GUILD_MESSAGES;
 
+/// Default passive reply context retention window (60 minutes), matching
+/// the official platform's 60-minute passive reply window for private and
+/// group conversations.
+pub const DEFAULT_REPLY_WINDOW_SECONDS: u64 = 3_600;
+
 /// One official QQ bot connector's configuration.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct QqOfficialConfig {
@@ -108,7 +113,7 @@ impl QqOfficialConfig {
             intents: DEFAULT_INTENTS,
             shard: [0, 1],
             admin_openids: vec![],
-            reply_window_seconds: 300,
+            reply_window_seconds: DEFAULT_REPLY_WINDOW_SECONDS,
             reply_context_capacity: 512,
         }
     }

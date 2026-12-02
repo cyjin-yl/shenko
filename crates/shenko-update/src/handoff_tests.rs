@@ -1350,6 +1350,85 @@ async fn live_rollback_request_preserves_completed_predecessor_recovery() {
     a.cleanup();
 }
 
+#[tokio::test]
+#[cfg(unix)]
+async fn finish_committed_handoff_skips_older_retired_slots_without_mutating_db_bytes() {
+    let boot = installation();
+    let (a, _boot_a, _) = commit_fixture_successor(&boot, &RuntimeGeneration::new("gen-a"));
+    boot.service.finish_committed_handoff(boot.agent_id).unwrap();
+    record_fixture_launch(&a, &a.live_slot);
+    let _ = activate_fixture_controller(&a);
+
+    let (b, _a_b, _) = commit_fixture_successor(&a, &RuntimeGeneration::new("gen-b"));
+    a.service.finish_committed_handoff(a.agent_id).unwrap();
+    record_fixture_launch(&b, &b.live_slot);
+    let _ = activate_fixture_controller(&b);
+
+    // Retired slot A is the immediate predecessor of active slot B (mirroring
+    // AB-10 when live rollback's complete_handoff calls finish_committed_handoff
+    // on B after B has already started). Capture A's exact SQLite file bytes and
+    // mtime, mark it read-only, and prove finish_committed_handoff on B verifies
+    // retired A read-only without mutating retired A's shenko.db bytes or mtime.
+    let retired_a_db = a.live_slot.join(SLOT_DB_FILENAME);
+    let retired_a_wal = a.live_slot.join("shenko.db-wal");
+    drop(a);
+    let before_db = fs::read(&retired_a_db).unwrap();
+    let before_mtime = fs::metadata(&retired_a_db).unwrap().modified().unwrap();
+    let original_a_mode = fs::metadata(&retired_a_db).unwrap().permissions();
+    let mut readonly_a_mode = original_a_mode.clone();
+    readonly_a_mode.set_readonly(true);
+    fs::set_permissions(&retired_a_db, readonly_a_mode.clone()).unwrap();
+
+    let b_recovery = b.service.finish_committed_handoff(b.agent_id);
+    fs::set_permissions(&retired_a_db, original_a_mode.clone()).unwrap();
+    b_recovery.unwrap();
+
+    assert_eq!(fs::read(&retired_a_db).unwrap(), before_db,
+        "finish_committed_handoff on B mutated settled retired A shenko.db bytes");
+    assert_eq!(fs::metadata(&retired_a_db).unwrap().modified().unwrap(), before_mtime,
+        "finish_committed_handoff on B touched settled retired A shenko.db mtime");
+
+    let (c, _b_c, _) = commit_fixture_successor(&b, &RuntimeGeneration::new("gen-c"));
+    b.service.finish_committed_handoff(b.agent_id).unwrap();
+    record_fixture_launch(&c, &c.live_slot);
+    let _ = activate_fixture_controller(&c);
+
+    // Retired slot A is now two hops behind active slot C (mirroring the real
+    // boot -> A -> B -> A-rollback chain), and retired slot B is C's settled
+    // immediate predecessor. Capture both DBs after dropping B's handle, mark
+    // both read-only, and prove finish_committed_handoff on C leaves both
+    // retired DBs completely untouched.
+    let retired_b_db = b.live_slot.join(SLOT_DB_FILENAME);
+    drop(b);
+    let before_a_wal = retired_a_wal.is_file().then(|| fs::read(&retired_a_wal).unwrap());
+    let before_b_db = fs::read(&retired_b_db).unwrap();
+    let before_b_mtime = fs::metadata(&retired_b_db).unwrap().modified().unwrap();
+    let original_b_mode = fs::metadata(&retired_b_db).unwrap().permissions();
+    let mut readonly_b_mode = original_b_mode.clone();
+    readonly_b_mode.set_readonly(true);
+
+    fs::set_permissions(&retired_a_db, readonly_a_mode).unwrap();
+    fs::set_permissions(&retired_b_db, readonly_b_mode).unwrap();
+    let recovery_result = c.service.finish_committed_handoff(c.agent_id);
+    fs::set_permissions(&retired_a_db, original_a_mode).unwrap();
+    fs::set_permissions(&retired_b_db, original_b_mode).unwrap();
+    recovery_result.unwrap();
+
+    assert_eq!(fs::read(&retired_a_db).unwrap(), before_db,
+        "finish_committed_handoff on C mutated historical retired A shenko.db bytes");
+    assert_eq!(fs::metadata(&retired_a_db).unwrap().modified().unwrap(), before_mtime,
+        "finish_committed_handoff on C touched historical retired A shenko.db mtime");
+    assert_eq!(retired_a_wal.is_file().then(|| fs::read(&retired_a_wal).unwrap()),
+        before_a_wal);
+    assert_eq!(fs::read(&retired_b_db).unwrap(), before_b_db,
+        "finish_committed_handoff on C mutated settled retired B shenko.db bytes");
+    assert_eq!(fs::metadata(&retired_b_db).unwrap().modified().unwrap(), before_b_mtime,
+        "finish_committed_handoff on C touched settled retired B shenko.db mtime");
+
+    drop(c);
+    boot.cleanup();
+}
+
 /// A selection that committed before its mirror/fence/publication completed is
 /// never undone: the retired writer is fenced, the mirrored selector is
 /// published, and the paused old boundary is left closed. Reviving it would

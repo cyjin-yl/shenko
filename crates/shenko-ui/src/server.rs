@@ -121,6 +121,16 @@ impl UiServer {
                 None
             }
         };
+        if let Some(subject_id) = self.state.subject_id {
+            if let Ok((head, _)) = store.load_subject(subject_id) {
+                self.state.live.seed_committed_step(head.committed_step_no);
+            }
+            if let Ok(committed) = shenko_subject::outbox::committed_after(&store, subject_id, 0, None, 500)
+                && let Some(last) = committed.last()
+            {
+                self.state.live.seed_committed_step(last.step);
+            }
+        }
         self.state.store = Some(Arc::clone(&store));
         self.store = Some(store);
         self
@@ -370,6 +380,7 @@ impl UiServer {
             .route("/ws", get(ws_handler))
             .merge(playground_routes)
             .merge(api::router(api_state))
+            .merge(crate::files::router(self.file_mounts.clone()))
             .merge(media::router(media_state))
             .layer(Extension(state));
         info!(addr=%self.bind, playground=%self.playground_root.display(), "UI server starting");

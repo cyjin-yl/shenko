@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
 use shenko_store::{Store, StorePublication};
@@ -46,7 +47,7 @@ use shenko_types::error::ShenkoError;
 use shenko_types::ids::{ControllerEpoch, EntityId, RecordRevision, RuntimeGeneration};
 use shenko_types::installation::{InstallationDomain, InstallationPermit};
 use shenko_types::object::{ArtifactRef, Digest, ObjectRef, SchemaRef, VersionRef};
-use shenko_types::subject::{SubjectBranchHead, SubjectMode};
+use shenko_types::subject::{SubjectBranchHead, SubjectMode, SubjectStep};
 
 use crate::build::{BuildOutcome, BuildProvider};
 use crate::migration::{self, ImportReport};
@@ -1415,7 +1416,19 @@ impl UpdateService {
         // B may still select A->B after C commits B->C. Finish committed
         // successors before following B's historical predecessor: returning
         // through A would hide C and could let reconciliation resume B.
+        // Skip historical records whose target selector revision is already
+        // strictly behind this ledger's current selector revision before
+        // opening any older retired slot's SQLite file read-write.
+        let current_revision = self
+            .store
+            .activation_selector(agent_id)?
+            .map(|selector| selector.selector_revision);
         for source_record in self.store.activation_records(agent_id)?.into_iter().rev() {
+            if let Some(current_revision) = current_revision
+                && source_record.expected_selector_revision.saturating_add(1) < current_revision
+            {
+                continue;
+            }
             let target_slot = self.state_slot(&source_record.to_state_ref)?;
             if target_slot == self.live_slot || !target_slot.join(SLOT_DB_FILENAME).is_file() { continue; }
             let candidate = Store::open_under(target_slot.join(SLOT_DB_FILENAME), publication, Some(permit))?;
@@ -1476,45 +1489,93 @@ impl UpdateService {
                 ensure!(same_slot_path(&source_slot, &self.data_dir)
                     || source_slot.parent().is_some_and(|parent| same_slot_path(parent, &versions)),
                     "SELECTED_RECOVERY_SOURCE_CONFLICT: retired slot is outside this installation");
-                ensure!(source_slot.join(SLOT_DB_FILENAME).is_file(),
+                let source_db = source_slot.join(SLOT_DB_FILENAME);
+                ensure!(source_db.is_file(),
                     "SELECTED_RECOVERY_SOURCE_MISSING: retired ledger is not available");
+                let pointer_published = slots::resolve_live_slot(&self.data_dir)
+                    .map_err(anyhow::Error::from)?
+                    .is_some_and(|slot| same_slot_path(&slot, &self.live_slot));
+                // Verify an already-settled predecessor slot strictly read-only
+                // before opening it read-write so normal restarts and live
+                // rollbacks never mutate a retired slot's SQLite file bytes.
+                if let Ok(retired) =
+                    read_retired_postconditions_ro(&source_db, agent_id, *activation_id)
+                {
+                    let verified = self.verify_retired_postconditions(
+                        &selected,
+                        &record,
+                        committed_revision,
+                        retired,
+                    );
+                    if verified.is_ok()
+                        && (pointer_published || selected.selector_revision != committed_revision)
+                    {
+                        return Ok(());
+                    }
+                    if selected.selector_revision != committed_revision {
+                        return verified;
+                    }
+                }
                 let source = Arc::new(Store::open_under(
-                    source_slot.join(SLOT_DB_FILENAME), publication, Some(permit))?);
+                    source_db, publication, Some(permit))?);
                 let retired = UpdateService::new(
                     self.data_dir.clone(), source_slot, source,
                     Arc::clone(&self.participants), Arc::clone(&self.builder));
                 if selected.selector_revision == committed_revision {
                     retired.finish_committed_handoff_under(agent_id, publication, permit)?;
                 }
-                let retired_selector = retired.store.activation_selector(agent_id)?
-                    .ok_or(UpdateError::SelectorMissing)?;
-                let selected_selector = self.store.activation_selector(agent_id)?
-                    .ok_or(UpdateError::SelectorMissing)?;
-                ensure!(selected_selector == selected
-                    && retired_selector.agent_id == selected.agent_id
-                    && retired_selector.origin == selected.origin
-                    && retired_selector.generation == selected.generation
-                    && retired_selector.state_ref == selected.state_ref
-                    && retired_selector.route_authority_ref == selected.route_authority_ref
-                    && retired_selector.selector_revision == committed_revision
-                    && retired_selector.active_epoch == record.target_epoch,
-                    "SELECTED_RECOVERY_SELECTOR_CONFLICT: retired ledger has not mirrored the committed selection");
-                let (retired_head, _) = retired.store.load_subject(agent_id)?;
-                ensure!(retired_head.mode == SubjectMode::Handoff
-                    && retired_head.software_generation == record.from_generation
-                    && retired_head.controller_epoch.0 == retired_selector.active_epoch,
-                    "SELECTED_RECOVERY_UNFENCED: retired writer still has an admissible head");
-                if retired_selector != selected {
-                    self.verify_started_selection(&selected, &retired_selector)?;
-                }
-                let retired_record = retired.store.activation_record(*activation_id)?
-                    .ok_or(UpdateError::ActivationNotFound(*activation_id))?;
-                let selected_record = self.store.activation_record(*activation_id)?
-                    .ok_or(UpdateError::ActivationNotFound(*activation_id))?;
-                self.verify_completed_observing_activation(&retired_record, &selected_record, &selected)?;
+                let retired_state = RetiredPostconditions {
+                    selector: retired.store.activation_selector(agent_id)?,
+                    head: Some(retired.store.load_subject(agent_id)?.0),
+                    record: retired.store.activation_record(*activation_id)?,
+                };
+                self.verify_retired_postconditions(
+                    &selected,
+                    &record,
+                    committed_revision,
+                    retired_state,
+                )?;
                 return Ok(());
             }
         }
+        Ok(())
+    }
+
+    fn verify_retired_postconditions(
+        &self,
+        selected: &ActivationSelector,
+        record: &ActivationRecord,
+        committed_revision: u64,
+        retired: RetiredPostconditions,
+    ) -> UpdateResult<()> {
+        let agent_id = record.agent_id;
+        let activation_id = record.activation_id;
+        let retired_selector = retired.selector.ok_or(UpdateError::SelectorMissing)?;
+        let selected_selector = self.store.activation_selector(agent_id)?
+            .ok_or(UpdateError::SelectorMissing)?;
+        ensure!(selected_selector == *selected
+            && retired_selector.agent_id == selected.agent_id
+            && retired_selector.origin == selected.origin
+            && retired_selector.generation == selected.generation
+            && retired_selector.state_ref == selected.state_ref
+            && retired_selector.route_authority_ref == selected.route_authority_ref
+            && retired_selector.selector_revision == committed_revision
+            && retired_selector.active_epoch == record.target_epoch,
+            "SELECTED_RECOVERY_SELECTOR_CONFLICT: retired ledger has not mirrored the committed selection");
+        let retired_head = retired.head
+            .ok_or_else(|| anyhow!("SELECTED_RECOVERY_UNFENCED: retired subject head is missing"))?;
+        ensure!(retired_head.mode == SubjectMode::Handoff
+            && retired_head.software_generation == record.from_generation
+            && retired_head.controller_epoch.0 == retired_selector.active_epoch,
+            "SELECTED_RECOVERY_UNFENCED: retired writer still has an admissible head");
+        if retired_selector != *selected {
+            self.verify_started_selection(selected, &retired_selector)?;
+        }
+        let retired_record = retired.record
+            .ok_or(UpdateError::ActivationNotFound(activation_id))?;
+        let selected_record = self.store.activation_record(activation_id)?
+            .ok_or(UpdateError::ActivationNotFound(activation_id))?;
+        self.verify_completed_observing_activation(&retired_record, &selected_record, selected)?;
         Ok(())
     }
 
@@ -2574,6 +2635,81 @@ impl UpdateService {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
+}
+
+struct RetiredPostconditions {
+    selector: Option<ActivationSelector>,
+    head: Option<SubjectBranchHead>,
+    record: Option<ActivationRecord>,
+}
+
+/// Read the retired predecessor's mirrored selector, fenced branch head, and
+/// activation record in one read-only SQLite snapshot without opening the
+/// retired database read-write.
+fn read_retired_postconditions_ro(
+    db_path: &Path,
+    agent_id: EntityId,
+    activation_id: EntityId,
+) -> UpdateResult<RetiredPostconditions> {
+    let mut conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(anyhow::Error::from)?;
+    conn.execute_batch("PRAGMA query_only=ON; PRAGMA busy_timeout=5000;")
+        .map_err(anyhow::Error::from)?;
+    let tx = conn.transaction().map_err(anyhow::Error::from)?;
+    let selector = shenko_store::activation::read_selector(&tx, agent_id)?;
+    let record = shenko_store::activation::read_activation_record(&tx, activation_id)?;
+    let head_row: Option<(String, i64, String)> = tx
+        .query_row(
+            "SELECT data, record_revision, next_step_id FROM subject_branch_heads WHERE agent_id=?1",
+            [agent_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(anyhow::Error::from)?;
+    let head = match head_row {
+        Some((json, revision, next_step_id)) => {
+            let head: SubjectBranchHead =
+                serde_json::from_str(&json).map_err(anyhow::Error::from)?;
+            ensure!(
+                head.agent_id == agent_id
+                    && u64::try_from(revision).ok() == Some(head.record_revision.0)
+                    && next_step_id == head.next_step_id.to_string(),
+                "retired branch head metadata mismatch"
+            );
+            let step_json: Option<String> = tx
+                .query_row(
+                    "SELECT data FROM subject_steps WHERE step_id=?1 AND branch_id=?2",
+                    rusqlite::params![head.next_step_id.to_string(), head.branch_id.0.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(anyhow::Error::from)?;
+            let step: SubjectStep = serde_json::from_str(
+                &step_json.context("retired branch head next_step_id has no stored step")?,
+            )
+            .map_err(anyhow::Error::from)?;
+            ensure!(
+                step.step_id == head.next_step_id
+                    && step.branch_id == head.branch_id
+                    && step.step_no == head.committed_step_no + 1
+                    && step.expected_parent_commit == head.committed_at
+                    && step.controller_epoch == head.controller_epoch
+                    && step.software_generation == head.software_generation,
+                "retired branch head step binding mismatch"
+            );
+            Some(head)
+        }
+        None => None,
+    };
+    tx.commit().map_err(anyhow::Error::from)?;
+    Ok(RetiredPostconditions {
+        selector,
+        head,
+        record,
+    })
 }
 
 /// Whether two slot paths name the same directory. Canonicalization tolerates

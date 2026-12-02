@@ -142,7 +142,7 @@ pub(super) async fn install_seat_sessions(
     Ok(())
 }
 
-/// The handler catalog (10 handlers: SSH exec/PTY, managed OMP/Claude seats,
+/// The handler catalog (11 handlers: SSH exec/PTY, managed OMP/Claude/ACP seats,
 /// existing-pane `tmux.seat` takeover, `seat.observe`/`seat.respond`/
 /// `seat.submit`/`seat.fleet`, and owner `seat.attach.local`) and its shared
 /// `SeatRuntime` share one Cordis generation and one teardown barrier.
@@ -180,7 +180,7 @@ impl shenko_kernel::Plugin for SeatSessionsPlugin {
                 panic!("seat generation teardown failed: {error:#}");
             }
         }).map_err(std::io::Error::other)?;
-        let seat_ssh_handlers: [Arc<dyn shenko_kernel::task::NativeTaskHandler>; 10] = [
+        let seat_ssh_handlers: [Arc<dyn shenko_kernel::task::NativeTaskHandler>; 11] = [
             Arc::new(shenko_exec_ssh::LocalSeatAttachHandler::new(
                 Arc::clone(store),
                 Arc::clone(&seat_runtime),
@@ -195,6 +195,10 @@ impl shenko_kernel::Plugin for SeatSessionsPlugin {
                 Arc::clone(&seat_runtime),
             )),
             Arc::new(shenko_exec_ssh::ClaudeSeatHandler::new(
+                Arc::clone(store),
+                Arc::clone(&seat_runtime),
+            )),
+            Arc::new(shenko_exec_ssh::SeatAcpHandler::new(
                 Arc::clone(store),
                 Arc::clone(&seat_runtime),
             )),

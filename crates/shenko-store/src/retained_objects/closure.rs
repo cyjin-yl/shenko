@@ -202,7 +202,13 @@ impl Reader<'_> {
                     // embed original SQL JSON in strings. This retention-only
                     // over-approximation grants no graph/execution authority to
                     // transport, a native receipt reader or opaque CAS content.
-                    self.json(text.as_bytes(), origin, true, depth + 1, None);
+                    // Free-text JSON string fields (e.g. `[raw event ...]`
+                    // prompts or multi-line SSE `raw_response` streams) may
+                    // legitimately begin with `{` or `[` without being a single
+                    // JSON document, so nested string descent is best-effort
+                    // (`required = false`); declared JSON SQL columns and
+                    // top-level CAS JSON objects remain `required = true`.
+                    self.json(text.as_bytes(), origin, false, depth + 1, None);
                 }
             }
             _ => {}

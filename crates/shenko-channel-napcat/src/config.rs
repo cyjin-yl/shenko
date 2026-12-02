@@ -42,6 +42,14 @@ pub struct NapCatConfig {
     /// not mistaken for a local path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_host: Option<String>,
+    /// Whether reconnecting after an `IngressGap` queries NapCat's read-only
+    /// history endpoints (`get_recent_contact`, `get_group_msg_history`,
+    /// `get_friend_msg_history`) to backfill missed incoming messages before
+    /// resuming the socket loop. Defaults to `false` so unit/mock transports
+    /// that do not implement history actions are unaffected; the live runtime
+    /// enables it.
+    #[serde(default)]
+    pub backfill_on_reconnect: bool,
 }
 
 impl Default for NapCatConfig {
@@ -54,6 +62,7 @@ impl Default for NapCatConfig {
             reconnect_interval_ms: 5000,
             file_root: None,
             file_host: None,
+            backfill_on_reconnect: false,
         }
     }
 }

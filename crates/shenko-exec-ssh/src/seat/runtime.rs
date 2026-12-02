@@ -516,6 +516,50 @@ impl SeatRuntime {
         Ok((adapter.adapter_id(), adapter.control_mode(), capability, attachment))
     }
 
+    /// Return the current structured OMP session lifecycle snapshot when
+    /// `location_id` is attached to a live managed [`OmpRpcSeat`].
+    pub async fn omp_session_lifecycle(
+        &self,
+        location_id: &str,
+    ) -> Option<crate::seat::omp_rpc::OmpSessionLifecycle> {
+        let adapter = {
+            let seats = self.seats.lock().await;
+            Arc::clone(&seats.get(location_id)?.adapter)
+        };
+        let any = adapter.as_ref() as &dyn std::any::Any;
+        let omp = any.downcast_ref::<crate::seat::omp_rpc::OmpRpcSeat>()?;
+        Some(omp.session_lifecycle().await)
+    }
+
+    /// Return the current structured ACP dialogue snapshot when `location_id`
+    /// is attached to a live managed [`crate::seat::acp::AcpSeat`].
+    pub async fn acp_dialogue_snapshot(
+        &self,
+        location_id: &str,
+    ) -> Option<crate::seat::acp::AcpDialogueSnapshot> {
+        let adapter = {
+            let seats = self.seats.lock().await;
+            Arc::clone(&seats.get(location_id)?.adapter)
+        };
+        let any = adapter.as_ref() as &dyn std::any::Any;
+        let acp = any.downcast_ref::<crate::seat::acp::AcpSeat>()?;
+        Some(acp.dialogue_snapshot().await)
+    }
+
+    /// Resolve a live managed [`crate::seat::acp::AcpSeat`] and its durable
+    /// attachment by `location_id`.
+    pub async fn acp_seat(
+        &self,
+        location_id: &str,
+    ) -> Result<(Arc<crate::seat::acp::AcpSeat>, SeatAttachment)> {
+        let (adapter, _handle, attachment) = self.live(location_id).await?;
+        let any: Arc<dyn std::any::Any + Send + Sync> = adapter;
+        let acp = any
+            .downcast::<crate::seat::acp::AcpSeat>()
+            .map_err(|_| anyhow::anyhow!("seat {location_id} is not an ACP seat"))?;
+        Ok((acp, attachment))
+    }
+
     /// Resolve durable question metadata (durable id, question revision,
     /// fingerprint, state, seat incarnation, lease epoch) for a set of
     /// observed semantic question candidates on an attached seat.
@@ -898,14 +942,15 @@ impl SeatRuntime {
             match &existing {
                 Some(record)
                     if record.question.fingerprint == fingerprint
+                        && record.question.selected_option == question.selected_option
                         && !record.state.is_closed() =>
                 {
-                    // The same question, unchanged: the durable record stays.
+                    // The same question with unchanged selection: the durable record stays.
                     continue;
                 }
                 Some(record) => {
-                    // The wording changed, or the question was closed and
-                    // appeared again: this is a new question identity.
+                    // The wording or observed selection changed, or the question
+                    // was closed and appeared again: this is a new question identity.
                     superseded = Some((record.question_id, record.record_revision));
                 }
                 None => {}
@@ -1474,6 +1519,8 @@ async fn close_adapter(adapter: &dyn SeatAdapter) -> Result<()> {
         omp.close().await?;
     } else if let Some(claude) = any.downcast_ref::<crate::seat::claude_sdk::ClaudeSdkSeat>() {
         claude.close().await?;
+    } else if let Some(acp) = any.downcast_ref::<crate::seat::acp::AcpSeat>() {
+        acp.close().await?;
     }
     Ok(())
 }

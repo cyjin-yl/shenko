@@ -514,29 +514,29 @@ pub async fn resolve(
     }
 
     let mut first_failure: Option<AttachmentError> = None;
+    let mut connector_url: Option<String> = None;
 
     // 1. The media root of this host.
-    if bytes_are_local(config) {
-        if let Some(path) = attachment
+    if bytes_are_local(config)
+        && let Some(path) = attachment
             .locator
             .path
             .as_deref()
             .map(str::trim)
             .filter(|path| !path.is_empty())
-        {
-            match read_local(config, Path::new(path), &attachment_id).await {
-                Ok(bytes) => return finish(attachment, bytes),
-                // An object the root does not expose may still be reachable
-                // through the connector; keep the answer and try it.
-                Err(error @ AttachmentError::Unavailable { .. }) => first_failure = Some(error),
-                Err(error) => return Err(error),
-            }
+    {
+        match read_local(config, Path::new(path), &attachment_id).await {
+            Ok(bytes) => return finish(attachment, bytes),
+            // An object the root does not expose may still be reachable
+            // through the connector or platform URL; keep the answer and try them.
+            Err(error @ AttachmentError::Unavailable { .. }) => first_failure = Some(error),
+            Err(error) => return Err(error),
         }
     }
 
     // 2. The installed account's connector.
     if let Some(handle) = media_handle(attachment) {
-        let echo = format!("shenko-attachment-{}", attachment_id);
+        let echo = format!("shenko-attachment-{}-{}", attachment_id, uuid::Uuid::new_v4());
         match client
             .send_action_with_echo(
                 media_action(&attachment.kind),
@@ -546,16 +546,33 @@ pub async fn resolve(
             .await
         {
             Ok(receipt) if receipt.retcode == 0 => {
-                if let Some(bytes) = media_answer_bytes(&receipt.data, config, &attachment_id).await? {
-                    return finish(attachment, bytes);
+                connector_url = receipt
+                    .data
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|url| !url.is_empty())
+                    .map(str::to_owned);
+                match media_answer_bytes(&receipt.data, config, &attachment_id).await {
+                    Ok(Some(bytes)) => return finish(attachment, bytes),
+                    Ok(None) => {
+                        first_failure.get_or_insert(AttachmentError::Unavailable {
+                            attachment_id: attachment_id.clone(),
+                            detail: format!(
+                                "connector answered {} without media bytes",
+                                media_action(&attachment.kind)
+                            ),
+                        });
+                    }
+                    // Hard size limits never fall through; an unreadable
+                    // container-internal path (e.g. `/app/.config/QQ/...` from
+                    // a containerized NapCat) falls through to the connector or
+                    // platform media URL below.
+                    Err(error @ AttachmentError::TooLarge { .. }) => return Err(error),
+                    Err(error) => {
+                        first_failure = Some(error);
+                    }
                 }
-                first_failure = Some(AttachmentError::Unavailable {
-                    attachment_id: attachment_id.clone(),
-                    detail: format!(
-                        "connector answered {} without media bytes",
-                        media_action(&attachment.kind)
-                    ),
-                });
             }
             Ok(receipt) => {
                 first_failure = Some(AttachmentError::Unavailable {
@@ -580,16 +597,29 @@ pub async fn resolve(
         }
     }
 
-    // 3. The platform's published URL.
+    // 3. The connector-refreshed or platform-published URL.
+    let mut candidate_urls: Vec<&str> = Vec::new();
+    if let Some(url) = connector_url.as_deref() {
+        candidate_urls.push(url);
+    }
     if let Some(url) = attachment
         .locator
         .url
         .as_deref()
         .map(str::trim)
         .filter(|url| !url.is_empty())
+        && !candidate_urls.contains(&url)
     {
-        if let Some(bytes) = fetch_url(config, url, &attachment_id).await? {
-            return finish(attachment, bytes);
+        candidate_urls.push(url);
+    }
+    for url in candidate_urls {
+        match fetch_url(config, url, &attachment_id).await {
+            Ok(Some(bytes)) => return finish(attachment, bytes),
+            Ok(None) => {}
+            Err(error @ AttachmentError::TooLarge { .. }) => return Err(error),
+            Err(error) => {
+                first_failure = Some(error);
+            }
         }
     }
 
@@ -745,7 +775,19 @@ async fn fetch_url(
             detail: format!("media transport unavailable: {error}"),
         })?;
     let mut request = client.get(url);
-    if let Some(token) = config.access_token.as_deref().filter(|token| !token.is_empty()) {
+    // Attach the NapCat transport token ONLY when fetching from the configured
+    // NapCat host itself — never leak the connector credential to third-party
+    // platform CDN hosts such as `multimedia.nt.qq.com.cn`.
+    let napcat_host = url::Url::parse(&config.ws_url)
+        .ok()
+        .and_then(|ws| ws.host_str().map(str::to_owned));
+    let same_napcat_host = match (parsed.host_str(), napcat_host.as_deref()) {
+        (Some(target_host), Some(ws_host)) => target_host.eq_ignore_ascii_case(ws_host),
+        _ => false,
+    };
+    if same_napcat_host
+        && let Some(token) = config.access_token.as_deref().filter(|token| !token.is_empty())
+    {
         request = request.bearer_auth(token);
     }
     let mut response = request.send().await.map_err(|error| AttachmentError::Unavailable {
@@ -912,6 +954,133 @@ mod tests {
             ..Default::default()
         };
         assert!(!bytes_are_local(&remote_config));
+    }
+
+    #[tokio::test]
+    async fn get_image_unreadable_container_path_falls_back_to_url_without_leaking_token() {
+        use futures::{SinkExt, StreamExt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\nfake-png-body";
+        // Bind HTTP CDN mock on `localhost` while WS listens on `127.0.0.1`
+        // (distinct host strings -> external CDN host must NOT receive the
+        // NapCat Bearer access_token).
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        let saw_auth = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_auth_server = std::sync::Arc::clone(&saw_auth);
+        let http_server = tokio::spawn(async move {
+            let (mut stream, _) = http_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.to_ascii_lowercase().contains("authorization:") {
+                saw_auth_server.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                png_bytes.len()
+            );
+            stream.write_all(header.as_bytes()).await.unwrap();
+            stream.write_all(png_bytes).await.unwrap();
+        });
+
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let cdn_url = format!("http://localhost:{http_port}/download?fileid=test");
+        let cdn_url_ws = cdn_url.clone();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let ws_server = tokio::spawn(async move {
+            let (stream, _) = ws_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let Some(Ok(Message::Text(text))) = ws.next().await else {
+                panic!("expected get_image request");
+            };
+            let req: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(req["action"].as_str(), Some("get_image"));
+            let echo = req["echo"].as_str().unwrap();
+            // Mirror real NapCat 4.18.28: returns a container-internal path
+            // that does not exist on the host, plus a fresh download URL.
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "status": "ok",
+                    "retcode": 0,
+                    "echo": echo,
+                    "data": {
+                        "file": "/app/.config/QQ/nonexistent-container-path.png",
+                        "url": cdn_url_ws,
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let _ = stop_rx.await;
+        });
+
+        let config = NapCatConfig {
+            ws_url: format!("ws://{ws_addr}"),
+            access_token: Some("SUPER-SECRET-NAPCAT-TOKEN".to_string()),
+            bot_qq: 3914024488,
+            file_root: Some(std::env::temp_dir()),
+            ..Default::default()
+        };
+        let (client, _events, actions) = NapCatClient::new(config.clone());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let connector = tokio::spawn(NapCatClient::run_connection_loop(
+            config.clone(),
+            client.event_sender(),
+            actions,
+            client.pending_actions.clone(),
+            client.spool.clone(),
+            cancel.clone(),
+        ));
+
+        let attachment = ChannelAttachment {
+            attachment_id: "attachment-0".to_string(),
+            kind: "image".to_string(),
+            name: Some("sample.png".to_string()),
+            mime: Some("image/png".to_string()),
+            bytes: None,
+            hash: None,
+            locator: AttachmentLocator {
+                kind: "remote_path".to_string(),
+                host: Some("local".to_string()),
+                path: Some(
+                    std::env::temp_dir()
+                        .join("missing-sample.png")
+                        .to_string_lossy()
+                        .to_string(),
+                ),
+                url: Some(cdn_url),
+                params: Some(serde_json::json!({ "file": "sample.png", "file_id": null })),
+            },
+            object: None,
+            expires_at: None,
+        };
+
+        let resolved = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            resolve(&attachment, &config, &client),
+        )
+        .await
+        .unwrap()
+        .expect("image should fall back to URL and resolve bytes");
+
+        assert_eq!(resolved.bytes, png_bytes);
+        assert_eq!(resolved.attachment.bytes, Some(png_bytes.len() as u64));
+        assert!(
+            !saw_auth.load(std::sync::atomic::Ordering::SeqCst),
+            "NapCat access_token must never be sent to an external CDN host"
+        );
+
+        cancel.cancel();
+        let _ = stop_tx.send(());
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), connector).await;
+        ws_server.await.unwrap();
+        http_server.await.unwrap();
     }
 }
 
