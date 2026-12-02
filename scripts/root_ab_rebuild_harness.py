@@ -2493,10 +2493,18 @@ class Harness:
             case.require("rollback_b_process_retired", bool(self.wait_for(
                 lambda: row["process"].poll() is not None,
                 "rollback_b_retired", 600)), pid=row["process"].pid)
-            # The rollback activation commits at source+1; its successor launch
-            # is recorded one step beyond that, and the settled selection one
-            # step further again.
-            launch_revision, launch_epoch = revision + 2, epoch + 2
+            # A rollback is not a fresh activation, so it records no launch of
+            # its own: the source already carries the receipt for this slot
+            # from the install that wrote it, and `activate_successor_under`
+            # CASes the selector exactly once — from `revision` to
+            # `revision+1` — advancing the head's controller epoch in the same
+            # transaction. The successor therefore binds to the receipt that
+            # already sits at `revision`/`epoch`. Waiting for a `revision+2`
+            # receipt made this check fail on every rollback that actually
+            # succeeded: in r14 and r15 the selector settled at 9/10 with the
+            # receipt at 8/9 the only A record, while the wait expired 1800 s
+            # later.
+            launch_revision, launch_epoch = revision, epoch
             candidate = self.wait_for(
                 lambda: self._rollback_candidate(facts_a, facts_b),
                 "rollback_a_state_copy", 600)
@@ -2513,7 +2521,7 @@ class Harness:
             artifacts[candidate["slot_artifact_path"]] = candidate["slot_artifact_sha256"]
             selected = self._started_selection(
                 Path(candidate["slot_dir"]) / SLOT_DB, "rollback_a_selected",
-                self.generation_a, launch_revision, launch_epoch, "active",
+                self.generation_a, launch_revision, launch_epoch, None,
                 max(0, selection_deadline - time.monotonic()), extra_steps=1)
             case.require("rollback_a_started_authority_committed", bool(selected))
             state_a, launch_a = selected
