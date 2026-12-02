@@ -30,7 +30,7 @@ shenko version
 
 ## 构建
 
-需要 Rust 1.93 或更高版本与 Cargo，使用 Rust 2024 edition。1.93 是当前锁定的 Wasmtime/Wiggle 依赖声明的最低工具链要求；具体已验证工具链以运行证据为准。
+需要 Cargo 与固定为 **Rust `1.98.1`** 的工具链，使用 Rust 2024 edition。版本要求见 [rust-toolchain.toml](rust-toolchain.toml)，并与 `Cargo.toml` 的 `rust-version = "1.98.1"` 及 CI 的 `rust:1.98.1-bookworm` 容器一致。`Cargo.lock` 中的 `wasmtime 45.0.3` / `wiggle 45.0.3` 虽声明最低 `1.93.0`，但 `1.93`–`1.97` 未经 CI 验证，请使用 `1.98.1`。
 
 原生构建还需要 C/C++ 编译器、CMake、pkg-config、OpenSSL 开发文件与 libclang。SQLite preupdate 捕获通过 bindgen 生成绑定。Debian/Ubuntu 可安装 `cmake clang libclang-dev pkg-config libssl-dev`；非标准 LLVM 路径用 `LIBCLANG_PATH` 指向 libclang 所在目录。
 
