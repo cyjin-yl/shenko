@@ -51,6 +51,9 @@ pub(super) enum ContextSelection {
     Compacted { attempts: Vec<Attempt> },
 }
 
+/// 已呈现的模型输入和运行时请求分成两条消息，群聊、工具输出和历史原文均保持原样。
+const FRESH_TURN_BOUNDARY: &str = "[运行时：本轮输入已呈现完毕] 现在轮到你完成这一轮。上面是收到的原始消息和此前的经历；无需抄录事件清单。请形成自己的完整判断，在可见正文写下本轮的结论和你选择的控制行。正文会进入本实例的 Inspect 时间线。";
+
 /// Exact partitions of the sealed payload. Counts describe rendered messages,
 /// never raw-history sequence numbers. Only the history partition may be
 /// replaced by a policy; the original idle/contribution text and correction
@@ -61,6 +64,9 @@ pub(super) struct FrozenPayloadLayout {
     pub history_message_count: u64,
     pub idle_message_count: u64,
     pub contribution_message_count: u64,
+    /// 新 S0 的末条运行时消息。旧 seal 没有该消息，纠错沿用原边界。
+    #[serde(default)]
+    pub fresh_turn_boundary: bool,
     pub vision_tokens: u32,
     #[serde(default)]
     pub fresh_input_tokens: Option<u32>,
@@ -80,14 +86,16 @@ impl FrozenPayloadLayout {
             .checked_add(self.idle_message_count)
             .and_then(|value| usize::try_from(value).ok())
             .ok_or_else(|| ShenkoError::conflict("frozen retained message count overflow"))?;
-        let tail_start = contribution_start
+        let contribution_end = contribution_start
             .checked_add(
                 usize::try_from(self.contribution_message_count).map_err(|_| {
                     ShenkoError::conflict("frozen contribution message count overflow")
                 })?,
             )
             .ok_or_else(|| ShenkoError::conflict("frozen correction tail offset overflow"))?;
-        if self.idle_message_count > 1
+        let tail_start = contribution_end.checked_add(usize::from(self.fresh_turn_boundary))
+            .ok_or_else(|| ShenkoError::conflict("frozen turn boundary offset overflow"))?;
+        if self.idle_message_count > 1 || (self.fresh_turn_boundary && self.idle_message_count != 0)
             || prefix > payload.system_prompt.len()
             || !payload.system_prompt.is_char_boundary(prefix)
             || tail_start > payload.messages.len()
@@ -344,9 +352,17 @@ pub(super) async fn wait_for_context_preparer(
     state: &mut SubjectLoopState,
     cancel: &tokio_util::sync::CancellationToken,
 ) {
+    if cancel.is_cancelled() {
+        state.context_preparer.take();
+        return;
+    }
     let Some(preparer) = state.context_preparer.as_mut() else {
         return;
     };
+    // 投影会消费存好的结果。重复等待同一个已完成的 JoinHandle 会 panic。
+    if preparer.completed.is_some() {
+        return;
+    }
     tokio::select! {
         biased;
         _ = cancel.cancelled() => { state.context_preparer.take(); }
@@ -1143,7 +1159,7 @@ fn project_payload(
         unfinished_call_ids: unfinished.into_iter().collect(),
         payload_layout: FrozenPayloadLayout {
             system_prefix_bytes, history_message_count, idle_message_count,
-            contribution_message_count: 0,
+            contribution_message_count: 0, fresh_turn_boundary: false,
             vision_tokens,
             fresh_input_tokens: Some(fresh_text_tokens.saturating_add(fresh_vision_tokens)),
         },
@@ -1351,9 +1367,8 @@ fn preparation_reservation(
     contribution_tokens: u32,
 ) -> Result<(ModelCaps, u32), ShenkoError> {
     let (history_end, contribution_start, tail_start) = layout.partitions(payload)?;
-    let rendered_contribution = text_message_tokens(
-        &payload.messages[contribution_start..tail_start],
-    );
+    let contribution_end = tail_start - usize::from(layout.fresh_turn_boundary);
+    let rendered_contribution = text_message_tokens(&payload.messages[contribution_start..contribution_end]);
     let immutable = layout
         .fresh_input_tokens
         .unwrap_or(0)
@@ -1361,7 +1376,7 @@ fn preparation_reservation(
             &payload.messages[history_end..contribution_start],
         ))
         .saturating_add(rendered_contribution.max(contribution_tokens))
-        .saturating_add(text_message_tokens(&payload.messages[tail_start..]))
+        .saturating_add(text_message_tokens(&payload.messages[contribution_end..]))
         .saturating_add(estimate_tokens(&payload.system_prompt));
     let mut preparation_caps = caps.clone();
     preparation_caps.max_context = preparation_caps.max_context.saturating_sub(immutable);
@@ -1690,6 +1705,7 @@ fn project_correction(
     payload.max_tokens = parent_payload.max_tokens;
     payload.tools = parent_payload.tools.clone();
     payload.native_options = parent_payload.native_options.clone();
+    layout.fresh_turn_boundary = parent_layout.fresh_turn_boundary;
     layout.idle_message_count = parent_layout.idle_message_count;
     layout.contribution_message_count = parent_layout.contribution_message_count;
     layout.partitions(&payload)?;
@@ -1784,59 +1800,7 @@ pub(super) fn prepare_corrected_context(
         context.correction_observation = None;
         return Ok(Some((payload, context)));
     };
-    let (history_end, contribution_start, tail_start) = parent_layout.partitions(parent_payload)?;
-    let mut legacy_fresh_input_tokens = None;
-    // Older sealed layouts predate the explicit fresh-input charge. Rebuild
-    // from the immutable raw scope and the exact sealed source window, not a
-    // newer window that may already have compacted the parent's history.
-    if parent_layout.fresh_input_tokens.is_none() {
-        let history = BoundedHistory {
-            history: &StoreHistory::new(
-                Arc::clone(&state.store),
-                parent_context.source.scope_id,
-                Arc::new(estimate_tokens),
-            ),
-            leaf: parent_context.source.leaf_seq,
-        };
-        let window = state
-            .context_registry
-            .ledger()
-            .all()
-            .map_err(storage)?
-            .into_iter()
-            .find(|window| window.id == parent_context.source.window_id)
-            .ok_or_else(|| {
-                ShenkoError::conflict(
-                    "legacy correction source window is missing; explicit reconciliation required; no dispatch",
-                )
-            })?;
-        let prefix_end = usize::try_from(parent_layout.system_prefix_bytes)
-            .map_err(|_| ShenkoError::conflict("frozen system prefix overflow"))?;
-        let projected = project_payload(
-            &state.store,
-            parent_context.source.scope_id,
-            &window,
-            &history,
-            parent_payload.system_prompt[..prefix_end].to_owned(),
-            &parent_context.source.input_raw_event_ids,
-            PayloadProjectionOptions {
-                caps: caps.as_ref(),
-                max_tokens: parent_payload.max_tokens,
-                idle_text: None,
-            },
-        )?;
-        if projected.payload.system_prompt != parent_payload.system_prompt
-            || projected.payload_layout.history_message_count
-                != parent_layout.history_message_count
-            || projected.payload_layout.vision_tokens != parent_layout.vision_tokens
-            || projected.payload.messages != parent_payload.messages[..history_end]
-        {
-            return Err(ShenkoError::conflict(
-                "legacy correction fresh-input charge requires a changed projection; explicit reconciliation required; no dispatch",
-            ));
-        }
-        legacy_fresh_input_tokens = projected.payload_layout.fresh_input_tokens;
-    }
+    let (_, contribution_start, tail_start) = parent_layout.partitions(parent_payload)?;
     payload
         .messages
         .push(InferenceMessage::text("assistant", raw_output));
@@ -1851,7 +1815,7 @@ pub(super) fn prepare_corrected_context(
     };
     let tail = payload.messages[tail_start..].to_vec();
     let contribution_estimate =
-        text_message_tokens(&parent_payload.messages[contribution_start..tail_start]);
+        text_message_tokens(&parent_payload.messages[contribution_start..tail_start - usize::from(parent_layout.fresh_turn_boundary)]);
     let declared = u32::try_from(contribution_tokens).map_err(|_| {
         ShenkoError::conflict("frozen contribution charge exceeds token budget type")
     })?;
@@ -1859,9 +1823,6 @@ pub(super) fn prepare_corrected_context(
     let parent_estimate = correction_estimate(parent_payload, parent_layout.vision_tokens)?;
     let parent_charged = parent_estimate.saturating_add(contribution_extra);
     let mut layout = parent_layout.clone();
-    if parent_layout.fresh_input_tokens.is_none() {
-        layout.fresh_input_tokens = legacy_fresh_input_tokens;
-    }
     let mut estimate = correction_estimate(&payload, layout.vision_tokens)?;
     let mut budget = budget_tokens(
         estimate.saturating_add(contribution_extra),
@@ -1925,6 +1886,29 @@ pub(super) fn prepare_corrected_context(
             let limit = correction_limit(Some(caps), &payload).unwrap_or(caps.max_context);
             let oversized = budget > limit;
             if reproject && !oversized { break selection; }
+            // 旧 seal 的冻结载荷能装下时直接沿用。只有策略需要准备时才重算
+            // fresh 预留；历史工具状态会随回执变化，不参与原始输入的身份核验。
+            if layout.fresh_input_tokens.is_none() {
+                if !oversized && !registry.needs_preparation(caps, budget) {
+                    registry.observe_pressure(caps, budget).map_err(storage)?;
+                    break selection;
+                }
+                let prefix_end = usize::try_from(parent_layout.system_prefix_bytes)
+                    .map_err(|_| ShenkoError::conflict("frozen system prefix overflow"))?;
+                let fresh = project_payload(
+                    &store, parent_context.source.scope_id, &window, &history,
+                    parent_payload.system_prompt[..prefix_end].to_owned(),
+                    &parent_context.source.input_raw_event_ids,
+                    PayloadProjectionOptions { caps: Some(caps), max_tokens: parent_payload.max_tokens, idle_text: None },
+                )?;
+                if fresh.payload.system_prompt != parent_payload.system_prompt
+                    || fresh.payload_layout.history_message_count != parent_layout.history_message_count
+                    || fresh.payload_layout.vision_tokens != parent_layout.vision_tokens
+                {
+                    return Err(ShenkoError::conflict("legacy correction fresh-input charge differs from sealed layout; explicit reconciliation required; no dispatch"));
+                }
+                layout.fresh_input_tokens = fresh.payload_layout.fresh_input_tokens;
+            }
             let (mut preparation_caps, immutable) = preparation_reservation(caps, &payload, &layout, declared)?;
             if oversized && immutable >= limit {
                 return Err(ShenkoError::conflict(format!("correction immutable input budget {immutable} exhausts available context {limit}; original result retained; no dispatch")));
@@ -2210,7 +2194,7 @@ pub(super) fn prepare_context(
         let StableProjection { mut payload, estimated_input_tokens, unfinished_call_ids,
             source_commit_seq, mut payload_layout } = project_payload_stable(
             &state.store, scope_id, &window, &history, system_prompt.clone(), &input_raw_event_ids,
-            PayloadProjectionOptions { caps: caps.as_ref(), max_tokens, idle_text: Some(&idle_text) },
+            PayloadProjectionOptions { caps: caps.as_ref(), max_tokens, idle_text: recovered.is_empty().then_some(idle_text.as_str()) },
         )?;
         let estimated = estimated_input_tokens.ok_or_else(|| ShenkoError::conflict("current projection has no trustworthy token estimate"))?;
         if let Some(effort) = state.context_effort() {
@@ -2222,6 +2206,12 @@ pub(super) fn prepare_context(
             payload_layout.contribution_message_count += 1;
         }
         let declared = u32::try_from(contribution_tokens).unwrap_or(u32::MAX);
+        let mut estimated = estimated;
+        if !recovered.is_empty() {
+            payload.messages.push(InferenceMessage::text("user", FRESH_TURN_BOUNDARY));
+            payload_layout.fresh_turn_boundary = true;
+            estimated = estimated.saturating_add(estimate_tokens(FRESH_TURN_BOUNDARY));
+        }
         let final_estimate = estimated.saturating_add(contribution_estimate);
         let charged = estimated.saturating_add(contribution_estimate.max(declared));
         let anchor = if adopted || switched { None } else { previous_anchor };

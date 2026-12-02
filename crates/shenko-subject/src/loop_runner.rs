@@ -3260,6 +3260,13 @@ fn admit_model_result(
         InferenceStatus::Success => {
             return Err(ShenkoError::conflict("successful model result lacks provider terminal evidence"));
         }
+        InferenceStatus::Failed if result.termination.kind == TerminationKind::Unknown => {
+            // 已结束本地观察，远端结果仍未知。同一笔请求只开放原有的显式对账入口。
+            record_retry(state, InferenceRetryFact::DispatchLost {
+                reason: "local observation ended without a conclusive provider outcome".into(),
+            })?;
+            return Err(ShenkoError::other("model outcome unknown; original dispatch requires reconciliation"));
+        }
         _ => {
             return Err(ShenkoError::other("model outcome not conclusive; preserve original awaiting_model for reconciliation"));
         }

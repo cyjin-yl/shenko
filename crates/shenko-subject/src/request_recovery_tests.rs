@@ -138,13 +138,29 @@ async fn terminal_refusals_reopen_with_live_policy_instead_of_model_text_adoptio
 
 #[tokio::test]
 async fn unknown_dispatch_recovery_keeps_capacity_and_original_evidence() {
-    for terminal_unknown in [false, true] {
+    for (terminal_unknown, live_delivery) in [(false, false), (true, false), (true, true)] {
         let (dir, store, agent) = fixture();
         let (_old_broker, handle) = broker();
         let mut subject = state(store.clone(), agent).unwrap().with_broker(handle);
         let attempt = arm(&mut subject).await;
         store.mark_subject_request_dispatched(attempt.request_id).unwrap();
-        if terminal_unknown { receipt(&subject, &attempt, InferenceStatus::Failed, TerminationKind::Unknown); }
+        if terminal_unknown {
+            receipt(&subject, &attempt, InferenceStatus::Failed, TerminationKind::Unknown);
+        }
+        if live_delivery {
+            let result = crate::subject_receipt::read_terminal_result(&store,
+                &store.subject_request_attempt(attempt.request_id).unwrap().unwrap()).unwrap().unwrap();
+            let input = super::super::frozen_input(&store, &subject.step).unwrap();
+            assert!(super::super::admit_model_result(&mut subject, &input, &result, None).is_err());
+            assert_eq!(subject.step.state, SubjectStepState::RetryPending);
+            let proof: SubjectRetryEvidence = serde_json::from_slice(&store.cas.read_object(
+                &subject.step.retry_reason_ref.as_ref().unwrap().digest).unwrap()).unwrap();
+            assert_eq!(proof.request_id, attempt.request_id);
+            assert!(matches!(proof.fact, InferenceRetryFact::DispatchLost { .. }));
+            assert!(subject.step.decision_ref.is_none());
+            assert_eq!(store.subject_request_attempts_for_step(agent, attempt.step_id).unwrap().len(), 1);
+            continue;
+        }
         let prior = store.subject_request_attempt(attempt.request_id).unwrap().unwrap();
         drop(subject);
         drop(store);

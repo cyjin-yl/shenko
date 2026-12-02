@@ -455,9 +455,13 @@ async fn idle_history_reopens_as_new_anthropic_turn_not_assistant_prefill() {
     let resumed = crate::context_projection::prepare_context(&mut subject, &[]).unwrap().expect("fixture projection must fit");
     assert_eq!(wire(resumed.payload).await, body);
     let fresh = crate::context_projection::prepare_context(&mut subject, &[message("new question")]).unwrap().expect("fixture projection must fit");
+    assert_eq!(fresh.context.estimated_input_tokens, crate::context_projection::estimate_payload_tokens(&fresh.payload, 0));
+    assert!(fresh.context.payload_layout.as_ref().unwrap().fresh_turn_boundary);
     let fresh_body = wire(fresh.payload).await;
-    assert_eq!(fresh_body["messages"].as_array().unwrap().len(), 3);
-    assert!(fresh_body["messages"][2]["content"].as_str().unwrap().contains("new question"));
+    let fresh_wire = fresh_body["messages"].as_array().unwrap();
+    let first = fresh_wire[2]["content"].as_str().unwrap();
+    assert!(first.contains("new question"));
+    assert!(fresh_wire.last().unwrap()["content"].as_str().unwrap().contains("本轮输入已呈现完毕"));
     reopened.append_subject_raw_fact(&subject.head, EntityId::new(), "tool_result", &serde_json::json!({
         "v":1,"text":"observed tool output","call_id":EntityId::new().to_string()
     })).unwrap();
@@ -465,8 +469,10 @@ async fn idle_history_reopens_as_new_anthropic_turn_not_assistant_prefill() {
     let tool_body = wire(tool.payload).await;
     let last = tool_body["messages"].as_array().unwrap().last().unwrap();
     assert_eq!(last["role"], "user");
-    assert!(last["content"].as_str().unwrap().contains("runtime tool_result"));
-    assert!(last["content"].as_str().unwrap().contains("observed tool output"));
+    assert!(last["content"].as_str().unwrap().contains("本轮输入已呈现完毕"));
+    let messages = tool_body["messages"].as_array().unwrap();
+    let tool_text = messages[messages.len() - 2]["content"].as_str().unwrap();
+    assert!(tool_text.contains("runtime tool_result") && tool_text.contains("observed tool output"));
 }
 
 fn sealed_preparing_step(subject: &mut SubjectLoopState) -> SubjectStep {
@@ -528,7 +534,10 @@ async fn staged_input_recovers_before_s0_without_duplication() {
     let sealed = super::frozen_input(&store, &reopened.step).unwrap();
     assert_eq!(sealed.events, vec![original]);
     assert_eq!(sealed.context.source.input_raw_event_ids.len(), 1);
-    assert_eq!(sealed.payload.messages.len(), 1, "staged input is neither lost nor duplicated");
+    let layout = sealed.context.payload_layout.as_ref().unwrap();
+    assert_eq!(layout.history_message_count, 1, "staged input is neither lost nor duplicated");
+    assert!(layout.fresh_turn_boundary);
+    assert_eq!(sealed.payload.messages.len(), 2);
     let shenko_broker::request::InferencePart::Text { text } = &sealed.payload.messages[0].parts[0] else {
         panic!("native text projection missing")
     };
@@ -1833,6 +1842,8 @@ async fn context_preparer_fitting_requests_share_worker_and_tolerate_failure() -
     release.release();
     crate::context_projection::wait_for_context_preparer(&mut subject,
         &tokio_util::sync::CancellationToken::new()).await;
+    crate::context_projection::wait_for_context_preparer(&mut subject,
+        &tokio_util::sync::CancellationToken::new()).await;
     let projected = crate::context_projection::prepare_context(&mut subject, &[])
         .unwrap().expect("background failure does not reject a fitting request");
     assert!(matches!(projected.context.selection,
@@ -2140,6 +2151,10 @@ fn correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail()
             store.append_subject_raw_fact(&subject.head, EntityId::new(), "user",
                 &serde_json::json!({"v":1,"text":format!("older-{index}-{}", "x".repeat(4096))}))?;
         }
+        let call = EntityId::new();
+        store.append_subject_raw_fact(&subject.head, EntityId::new(), "tool_call", &serde_json::json!({
+            "v":1,"text":"old call","call_id":call,"operation_id":call,"tool":"fixture","args_ref":"fixture"
+        }))?;
         let event = message("preserve this selected input through correction and reopen");
         let initial = crate::context_projection::prepare_context(&mut subject, std::slice::from_ref(&event))?
             .context("initial unbounded observation")?;
@@ -2160,6 +2175,31 @@ fn correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail()
         let parent = super::frozen_input(&store, &step)?;
         super::commit_s0(&mut subject, step, &parent)?;
         let legacy_sealed = super::read_sealed(&store, &legacy_ref)?;
+        // S0 后到达的操作终局改变历史工具的呈现，原始输入和冻结 seal 仍然相同。
+        let object = store.cas.seal_object(b"old call evidence", "text/plain", "fixture", "text", 1)?.object;
+        let contract = shenko_types::operation::OperationContractRef {
+            plugin_id: EntityId::new(), artifact_digest: object.digest.clone(), contract_digest: object.digest.clone(),
+            receipt_reader_ref: shenko_types::object::VersionRef {
+                artifact: shenko_types::object::ArtifactRef { digest: object.digest.clone(), locator: object.locator.clone() },
+                symbol: "fixture".into(), schema: object.codec.clone(),
+            },
+        };
+        let mut batch = shenko_types::store::WriteBatch::new();
+        batch.operation_upserts.push(OperationRecord {
+            record_schema_version: 1, operation_id: call, record_revision: RecordRevision(0),
+            task_id: EntityId::new(), logical_key: "old-call".into(), operation_name: "fixture".into(),
+            input_schema_version: 1, output_schema_version: 1, input_digest: object.digest.clone(),
+            final_input_ref: object.clone(), contract_ref: contract, resource_bindings_ref: object.clone(),
+            authority_ref: shenko_types::operation::AuthorityRef { delegation_id: EntityId::new(),
+                delegation_revision: RecordRevision(0), decision_ref: EntityId::new() },
+            acceptance_predicate_ref: object.clone(), retry_contract_ref: object, checkpoint_scope_ref: None,
+            state: shenko_types::operation::OperationState::Resolved, outcome: Some(shenko_types::operation::OperationOutcome::Succeeded),
+            outcome_conflict: false, effect_status: shenko_types::operation::EffectStatus::Complete,
+            retry_of: None, compensates: None, possible_duplicate_of: Vec::new(),
+            prepared_commit: subject.head.committed_at, evidence_through: None,
+        });
+        store.commit(batch)?;
+        anyhow::ensure!(parent.context.unfinished_call_ids.contains(&call.to_string()));
         record_result(&store, &mut subject, "[delegate]");
         let original = subject.step.clone();
         let gate = Arc::new(PreparationGate::default());
@@ -2424,12 +2464,13 @@ async fn frozen_input_survives_shutdown_rejection_and_recorded_result_reopen() -
             })
             .collect::<String>()
     };
-    assert_eq!(
-        correction_text(&correction.payload.messages[1]),
-        "[delegate]"
-    );
-    assert!(correction_text(&correction.payload.messages[2]).contains("CONTROL_PROTOCOL_INVALID"));
-    assert!(correction_text(&correction.payload.messages[2]).contains("same line"));
+    let original_messages = &parent_input.payload.messages;
+    let (retained, tail) = correction.payload.messages.split_at(original_messages.len());
+    assert_eq!(retained, original_messages);
+    assert_eq!(tail.len(), 2);
+    assert_eq!(correction_text(&tail[0]), "[delegate]");
+    assert!(correction_text(&tail[1]).contains("CONTROL_PROTOCOL_INVALID"));
+    assert!(correction_text(&tail[1]).contains("same line"));
     anyhow::ensure!(correction.schema_version == 15);
     let counted = crate::context_projection::estimate_payload_tokens(&correction.payload, 0)
         .context("complete plaintext correction must be countable")?;

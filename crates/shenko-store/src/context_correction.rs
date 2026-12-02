@@ -38,9 +38,14 @@ fn partitions(plan: &Value) -> Result<(usize, usize, usize), ShenkoError> {
     let history = number(layout, "history_message_count")?;
     let idle = number(layout, "idle_message_count")?;
     let contribution = number(layout, "contribution_message_count")?;
+    let fresh_boundary = match layout.get("fresh_turn_boundary") {
+        None => false,
+        Some(value) => value.as_bool().ok_or_else(|| invalid("invalid fresh turn boundary"))?,
+    };
     let tail = history
         .checked_add(idle)
         .and_then(|value| value.checked_add(contribution))
+        .and_then(|value| value.checked_add(u64::from(fresh_boundary)))
         .and_then(|value| usize::try_from(value).ok())
         .ok_or_else(|| invalid("message partition overflow"))?;
     let history = usize::try_from(history).map_err(|_| invalid("history count overflow"))?;
@@ -48,7 +53,7 @@ fn partitions(plan: &Value) -> Result<(usize, usize, usize), ShenkoError> {
         .pointer("/payload/system_prompt")
         .and_then(Value::as_str)
         .ok_or_else(|| invalid("frozen system material missing"))?;
-    if idle > 1 || !system.is_char_boundary(prefix) || tail > messages(plan)?.len() {
+    if idle > 1 || (fresh_boundary && idle != 0) || !system.is_char_boundary(prefix) || tail > messages(plan)?.len() {
         return Err(invalid("invalid UTF-8 prefix or message partitions"));
     }
     Ok((prefix, history, tail))
@@ -293,11 +298,14 @@ impl Store {
         let (next_prefix, next_history, next_tail) = partitions(&next)?;
         let parent_messages = messages(&parent)?;
         let next_messages = messages(&next)?;
-        if parent_prefix != next_prefix
+        let boundary = "/context/payload_layout/fresh_turn_boundary";
+        if parent.pointer(boundary).and_then(Value::as_bool).unwrap_or(false)
+            != next.pointer(boundary).and_then(Value::as_bool).unwrap_or(false)
+            || parent_prefix != next_prefix
             || parent_messages[parent_history..parent_tail]
                 != next_messages[next_history..next_tail]
         {
-            return Err(invalid("original idle/contribution material changed"));
+            return Err(invalid("original turn boundary or contribution material changed"));
         }
         for field in ["idle_message_count", "contribution_message_count"] {
             let pointer = format!("/context/payload_layout/{field}");

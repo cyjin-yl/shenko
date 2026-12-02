@@ -366,6 +366,8 @@ system/persona/provider, tools/options and `max_tokens`. The correction tail has
 message positions and a content digest; it is not assigned invented raw-event
 sequence numbers. The policy budget first reserves this immutable material.
 
+有本轮入选输入时，主体在原始消息、历史和 prepared contributions 之后封存一条运行时消息，标明输入已经呈现完毕。模型自行决定正文和控制行，正式 parser 仍只处理模型的原始输出。该边界计入输入预算，纠错沿用父请求中的原文。旧 seal 的 `fresh_turn_boundary` 缺省为 `false`。空闲续想沿用已有 `cap.idle-perception` 观察。
+
 A policy may reproject execution facts only within the parent's original raw
 scope and leaf. Its new observation names the adopted window and current
 execution projection separately from `parent_input_ref` and `parent_source`, which
