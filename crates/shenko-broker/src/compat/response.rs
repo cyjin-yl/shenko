@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::anthropic_rules::ProviderCitation;
 use crate::compat::schema::{ApiProtocol, ResolvedProviderCompat};
 use crate::profile::ProviderProfile;
-use crate::request::{InferenceResponse, TokenUsage};
+use crate::request::{InferenceResponse, ProviderToolCall, TokenUsage};
 use crate::stream::{
     BoundedStreamPublisher, SseFrame, StreamEvent, StreamOutcome, StreamParseError,
 };
@@ -208,7 +208,7 @@ pub fn parse_openai_completions_response(
         .unwrap_or_default()
         .to_string();
 
-    let tool_calls = message
+    let tool_calls: Vec<ParsedToolCall> = message
         .and_then(|m| m.get("tool_calls"))
         .and_then(serde_json::Value::as_array)
         .map(|calls| {
@@ -253,6 +253,7 @@ pub fn parse_openai_completions_response(
         .and_then(serde_json::Value::as_str)
         .map(str::to_string);
 
+    let response_tool_calls = parsed_tool_calls_to_provider(&tool_calls);
     Ok(ParsedResponse {
         response: InferenceResponse {
             content,
@@ -262,6 +263,7 @@ pub fn parse_openai_completions_response(
             usage,
             ratelimit_headers,
             citations: Vec::new(),
+            tool_calls: response_tool_calls,
         },
         normalized_stop_reason,
         provider_response_id,
@@ -484,6 +486,7 @@ pub fn parse_openai_responses_response(
         .and_then(serde_json::Value::as_str)
         .map(str::to_string);
 
+    let response_tool_calls = parsed_tool_calls_to_provider(&tool_calls);
     Ok(ParsedResponse {
         response: InferenceResponse {
             content,
@@ -493,6 +496,7 @@ pub fn parse_openai_responses_response(
             usage,
             ratelimit_headers,
             citations: Vec::new(),
+            tool_calls: response_tool_calls,
         },
         normalized_stop_reason,
         provider_response_id,
@@ -604,6 +608,7 @@ pub fn parse_anthropic_messages_response(
         .and_then(serde_json::Value::as_str)
         .map(str::to_string);
 
+    let response_tool_calls = parsed_tool_calls_to_provider(&tool_calls);
     Ok(ParsedResponse {
         response: InferenceResponse {
             content,
@@ -613,6 +618,7 @@ pub fn parse_anthropic_messages_response(
             usage,
             ratelimit_headers,
             citations,
+            tool_calls: response_tool_calls,
         },
         normalized_stop_reason,
         provider_response_id,
@@ -700,6 +706,7 @@ pub fn parse_google_generative_ai_response(
         .and_then(serde_json::Value::as_str)
         .map(str::to_string);
 
+    let response_tool_calls = parsed_tool_calls_to_provider(&tool_calls);
     Ok(ParsedResponse {
         response: InferenceResponse {
             content,
@@ -709,6 +716,7 @@ pub fn parse_google_generative_ai_response(
             usage,
             ratelimit_headers,
             citations: Vec::new(),
+            tool_calls: response_tool_calls,
         },
         normalized_stop_reason,
         provider_response_id,
@@ -1261,6 +1269,7 @@ pub struct StreamAccumulator {
     stop_reason: String,
     usage: Option<TokenUsage>,
     citations: Vec<ProviderCitation>,
+    tool_calls: std::collections::BTreeMap<u32, ProviderToolCall>,
     saw_tool_calls: bool,
     events: u64,
     batches: u64,
@@ -1289,6 +1298,7 @@ impl StreamAccumulator {
             stop_reason: String::new(),
             usage: None,
             citations: Vec::new(),
+            tool_calls: std::collections::BTreeMap::new(),
             saw_tool_calls: false,
             events: 0,
             batches: 0,
@@ -1310,7 +1320,32 @@ impl StreamAccumulator {
             match &event {
                 StreamEvent::TextDelta { text } => self.content.push_str(text),
                 StreamEvent::ReasoningDelta { text } => self.reasoning.push_str(text),
-                StreamEvent::ToolUseStart { .. } => self.saw_tool_calls = true,
+                StreamEvent::ToolUseStart { index, id, name } => {
+                    self.saw_tool_calls = true;
+                    let entry = self.tool_calls.entry(*index).or_insert_with(|| ProviderToolCall {
+                        id: String::new(),
+                        name: String::new(),
+                        arguments: String::new(),
+                    });
+                    if !id.is_empty() {
+                        entry.id = id.clone();
+                    }
+                    if !name.is_empty() {
+                        entry.name = name.clone();
+                    }
+                }
+                StreamEvent::ToolUseDelta {
+                    index,
+                    partial_json,
+                } => {
+                    self.saw_tool_calls = true;
+                    let entry = self.tool_calls.entry(*index).or_insert_with(|| ProviderToolCall {
+                        id: String::new(),
+                        name: String::new(),
+                        arguments: String::new(),
+                    });
+                    entry.arguments.push_str(partial_json);
+                }
                 StreamEvent::MessageStop { stop_reason } => {
                     if !stop_reason.is_empty() {
                         self.stop_reason = stop_reason.clone();
@@ -1381,11 +1416,27 @@ impl StreamAccumulator {
                 usage: self.usage,
                 ratelimit_headers,
                 citations: self.citations,
+                tool_calls: self.tool_calls.into_values().collect(),
             },
             events: self.events,
             batches: self.batches,
         }
     }
+}
+
+fn parsed_tool_calls_to_provider(calls: &[ParsedToolCall]) -> Vec<ProviderToolCall> {
+    calls
+        .iter()
+        .map(|call| ProviderToolCall {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            arguments: match &call.arguments {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Null => String::new(),
+                other => serde_json::to_string(other).unwrap_or_default(),
+            },
+        })
+        .collect()
 }
 
 fn merge_usage(previous: Option<&TokenUsage>, reported: &TokenUsage) -> TokenUsage {
@@ -1402,5 +1453,121 @@ fn merge_usage(previous: Option<&TokenUsage>, reported: &TokenUsage) -> TokenUsa
         cache_write_tokens: reported
             .cache_write_tokens
             .or_else(|| previous.and_then(|u| u.cache_write_tokens)),
+    }
+}
+
+#[cfg(test)]
+mod tool_call_accumulation_tests {
+    use super::*;
+    use crate::stream::StreamIdentity;
+    use shenko_types::ids::EntityId;
+
+    fn test_publisher() -> BoundedStreamPublisher {
+        BoundedStreamPublisher::new(
+            EntityId::new(),
+            StreamIdentity {
+                message_id: "msg-1".into(),
+                part_id: "text".into(),
+                stream_id: EntityId::new(),
+                attempt_id: EntityId::new(),
+            },
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn stream_accumulator_collects_multi_chunk_tool_calls_across_responses_and_chat() -> Result<()>
+    {
+        // 1. OpenAI Responses SSE streaming: output_item.added + multi-chunk arguments.delta
+        let responses_profile =
+            crate::local_provider::LocalModelProvider::new("https://api.openai.com".into(), "gpt-5".into())
+                .profile()
+                .clone()
+                .with_api_protocol(ApiProtocol::OpenAiResponses);
+        let responses_compat = crate::compat::schema::resolve_provider_compat(&responses_profile);
+        let publisher = test_publisher();
+        let mut acc = StreamAccumulator::new(&responses_compat);
+        let frames = [
+            SseFrame {
+                event: Some("response.output_item.added".into()),
+                data: r#"{"output_index":0,"item":{"type":"function_call","call_id":"call_r1","name":"search_docs"}}"#.into(),
+            },
+            SseFrame {
+                event: Some("response.function_call_arguments.delta".into()),
+                data: r#"{"output_index":0,"delta":"{\"query\":"}"#.into(),
+            },
+            SseFrame {
+                event: Some("response.function_call_arguments.delta".into()),
+                data: r#"{"output_index":0,"delta":"\"keepalive\"}"}"#.into(),
+            },
+            SseFrame {
+                event: Some("response.output_item.done".into()),
+                data: r#"{"output_index":0,"item":{"type":"function_call","call_id":"call_r1","name":"search_docs"}}"#.into(),
+            },
+            SseFrame {
+                event: Some("response.completed".into()),
+                data: r#"{"response":{"status":"completed"}}"#.into(),
+            },
+        ];
+        for (i, frame) in frames.iter().enumerate() {
+            acc.push_frame(frame, &publisher, i as i64)?;
+        }
+        let outcome = acc.finish(Vec::new());
+        assert_eq!(
+            outcome.response.tool_calls,
+            vec![ProviderToolCall {
+                id: "call_r1".into(),
+                name: "search_docs".into(),
+                arguments: r#"{"query":"keepalive"}"#.into(),
+            }]
+        );
+
+        // 2. OpenAI Chat Completions SSE streaming
+        let chat_profile =
+            crate::local_provider::LocalModelProvider::new("http://127.0.0.1:8000".into(), "qwen".into())
+                .profile()
+                .clone()
+                .with_api_protocol(ApiProtocol::OpenAiCompletions);
+        let chat_compat = crate::compat::schema::resolve_provider_compat(&chat_profile);
+        let publisher2 = test_publisher();
+        let mut chat_acc = StreamAccumulator::new(&chat_compat);
+        let chat_frames = [
+            SseFrame {
+                event: None,
+                data: r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_c1","function":{"name":"run","arguments":"{\"x\":"}}]}}]}"#.into(),
+            },
+            SseFrame {
+                event: None,
+                data: r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"42}"}}]},"finish_reason":"tool_calls"}]}"#.into(),
+            },
+        ];
+        for (i, frame) in chat_frames.iter().enumerate() {
+            chat_acc.push_frame(frame, &publisher2, i as i64)?;
+        }
+        let chat_outcome = chat_acc.finish(Vec::new());
+        assert_eq!(
+            chat_outcome.response.tool_calls,
+            vec![ProviderToolCall {
+                id: "call_c1".into(),
+                name: "run".into(),
+                arguments: r#"{"x":42}"#.into(),
+            }]
+        );
+
+        // 3. Non-streaming OpenAI Responses populates InferenceResponse.tool_calls too
+        let parsed = parse_openai_responses_response(
+            r#"{"status":"completed","output":[{"type":"function_call","call_id":"call_ns","name":"ping","arguments":"{\"ok\":true}"}]}"#.into(),
+            Vec::new(),
+        )?;
+        assert_eq!(
+            parsed.response.tool_calls,
+            vec![ProviderToolCall {
+                id: "call_ns".into(),
+                name: "ping".into(),
+                arguments: r#"{"ok":true}"#.into(),
+            }]
+        );
+        Ok(())
     }
 }

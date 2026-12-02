@@ -793,6 +793,7 @@ mod tests {
                 }),
                 ratelimit_headers: Vec::new(),
                 citations: Vec::new(),
+                tool_calls: vec![],
             })
         }
 
@@ -822,6 +823,7 @@ mod tests {
                     usage: None,
                     ratelimit_headers: Vec::new(),
                     citations: Vec::new(),
+                    tool_calls: vec![],
                 },
                 events: 1,
                 batches: 1,

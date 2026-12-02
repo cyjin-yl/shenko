@@ -223,6 +223,22 @@ pub(crate) struct HttpTransport<'a> {
     pub provider_label: &'static str,
 }
 
+/// TCP keep-alive probe interval for provider HTTP connections so idle
+/// intermediate proxies or dead peers are detected promptly.
+pub const HTTP_TCP_KEEPALIVE_SECS: u64 = 30;
+/// Bounded TCP/TLS connect timeout for provider HTTP connections.
+pub const HTTP_CONNECT_TIMEOUT_SECS: u64 = 30;
+
+pub(crate) fn http_client_transport_settings(
+    timeout_ms: u64,
+) -> (std::time::Duration, std::time::Duration, std::time::Duration) {
+    let request_timeout = std::time::Duration::from_millis(timeout_ms);
+    let connect_timeout =
+        request_timeout.min(std::time::Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS));
+    let keepalive = std::time::Duration::from_secs(HTTP_TCP_KEEPALIVE_SECS);
+    (request_timeout, connect_timeout, keepalive)
+}
+
 /// Build one redirect-disabled HTTP client bound to a sealed provider endpoint.
 /// Automatic 3xx redirects would replay frozen prompts/credentials on another
 /// host while attributing the receipt here, so redirects remain terminal unknown.
@@ -230,8 +246,11 @@ pub(crate) fn build_http_client(
     timeout_ms: u64,
     allow_invalid_certs: bool,
 ) -> Result<reqwest::Client> {
-    let mut builder =
-        reqwest::Client::builder().timeout(std::time::Duration::from_millis(timeout_ms));
+    let (request_timeout, connect_timeout, keepalive) = http_client_transport_settings(timeout_ms);
+    let mut builder = reqwest::Client::builder()
+        .timeout(request_timeout)
+        .connect_timeout(connect_timeout)
+        .tcp_keepalive(Some(keepalive));
     if allow_invalid_certs {
         builder = builder.danger_accept_invalid_certs(true);
     }
@@ -445,4 +464,29 @@ pub(crate) async fn drive_sse_stream(
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn http_client_builder_applies_keepalive_and_bounded_connect_timeout() -> Result<()> {
+        let (req_to, conn_to, keepalive) = http_client_transport_settings(600_000);
+        assert_eq!(req_to, Duration::from_secs(600));
+        assert_eq!(conn_to, Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS));
+        assert_eq!(keepalive, Duration::from_secs(HTTP_TCP_KEEPALIVE_SECS));
+
+        // Short probe timeouts cap connect_timeout to request_timeout.
+        let (short_req, short_conn, short_ka) = http_client_transport_settings(5_000);
+        assert_eq!(short_req, Duration::from_secs(5));
+        assert_eq!(short_conn, Duration::from_secs(5));
+        assert_eq!(short_ka, Duration::from_secs(30));
+
+        // Real reqwest::Client builds cleanly with keep-alive + connect timeout + no redirects.
+        let _client = build_http_client(120_000, false)?;
+        let _insecure = build_http_client(15_000, true)?;
+        Ok(())
+    }
 }
