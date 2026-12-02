@@ -11,6 +11,8 @@ use rusqlite::{
 use serde::{Deserialize, Serialize};
 use shenko_types::ids::EntityId;
 
+use crate::channel::platform_id;
+
 const APPLICATION_ID: i64 = 0x534e4947;
 const UNSIGNED_WIRE_INDEX: &str = "CREATE INDEX ingress_unsigned_wire_id ON ingress_events ((body -> '$.raw.message_id'), seq) WHERE json_type(body, '$.raw.message_id') = 'integer'";
 
@@ -537,13 +539,23 @@ impl IngressSpool {
     }
 
     pub fn record_disconnect(&self) -> Result<()> {
+        self.record_disconnect_at(Utc::now())
+    }
+
+    /// Record an uncovered ingress interval starting at `disconnected_at`.
+    ///
+    /// A clean shutdown stamps the disconnect time when it stops; an abrupt
+    /// crash recovery can anchor the startup gap to the last durably observed
+    /// event or connectivity heartbeat so reconnect backfill covers the true
+    /// offline window.
+    pub fn record_disconnect_at(&self, disconnected_at: DateTime<Utc>) -> Result<()> {
         self.mutate(|tx| {
             let mut cursor = read_cursor(tx)?;
             let gap = IngressGap {
                 gap_id: EntityId::new(),
                 provider: cursor.provider.clone(),
                 account: cursor.account,
-                disconnected_at: Utc::now(),
+                disconnected_at,
                 reconnected_at: None,
                 status: GapStatus::Open,
             };
@@ -569,6 +581,83 @@ impl IngressSpool {
                 }
             }
             Ok(())
+        })
+    }
+
+    /// The latest timestamp this spool durably observed either an inbound
+    /// event or a connectivity frame, or `None` for a brand-new spool.
+    pub fn last_observed_at(&self) -> Result<Option<DateTime<Utc>>> {
+        let backend = self.backend.lock();
+        ensure!(!backend.failed, "接收库 handle 已失效，必须重开");
+        let last_event_at: Option<DateTime<Utc>> = backend
+            .connection
+            .query_row(
+                "SELECT body FROM ingress_events ORDER BY seq DESC LIMIT 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|body| -> Result<DateTime<Utc>> {
+                Ok(serde_json::from_str::<SpooledEvent>(&body)?.received_at)
+            })
+            .transpose()?;
+        let last_meta_at: Option<DateTime<Utc>> = backend
+            .connection
+            .query_row(
+                "SELECT body FROM ingress_meta ORDER BY seq DESC LIMIT 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|body| -> Result<DateTime<Utc>> {
+                Ok(serde_json::from_str::<MetaObservation>(&body)?.observed_at)
+            })
+            .transpose()?;
+        Ok(match (last_event_at, last_meta_at) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        })
+    }
+
+    /// Gaps currently awaiting reconciliation after a reconnect.
+    pub fn reconciling_gaps(&self) -> Result<Vec<IngressGap>> {
+        Ok(self
+            .gaps()?
+            .into_iter()
+            .filter(|gap| gap.status == GapStatus::Reconciling)
+            .collect())
+    }
+
+    /// Transition the listed `Reconciling` gaps to their settled status
+    /// (`Acknowledged` when history reconciliation covered the window cleanly,
+    /// or `FilledPartially` when coverage was incomplete or an error occurred).
+    pub fn settle_reconciling_gaps(
+        &self,
+        gap_ids: &[EntityId],
+        status: GapStatus,
+    ) -> Result<usize> {
+        ensure!(
+            matches!(status, GapStatus::Acknowledged | GapStatus::FilledPartially),
+            "gap 结算状态必须是 Acknowledged 或 FilledPartially"
+        );
+        if gap_ids.is_empty() {
+            return Ok(0);
+        }
+        self.mutate(|tx| {
+            let mut updated = 0usize;
+            for mut gap in read_gaps(tx)? {
+                if gap.status == GapStatus::Reconciling && gap_ids.contains(&gap.gap_id) {
+                    gap.status = status;
+                    tx.execute(
+                        "UPDATE ingress_gaps SET body=?1 WHERE gap_id=?2",
+                        params![serde_json::to_string(&gap)?, gap.gap_id.to_string()],
+                    )?;
+                    updated += 1;
+                }
+            }
+            Ok(updated)
         })
     }
 
@@ -659,6 +748,7 @@ enum OwnConversation {
 
 fn source_identity(account: u64, raw: &serde_json::Value) -> Option<String> {
     conversation_identity(account, raw, OwnConversation::Target)
+        .or_else(|| notice_identity(account, raw))
 }
 
 /// The identity this spool computed before the own-private conversation fix.
@@ -724,6 +814,47 @@ fn conversation_identity(
     // OneBot message_id accepts string or integer wire representations.
     let message_id = message_id.as_str().map(str::to_owned).unwrap_or_else(|| message_id.to_string());
     Some(serde_json::json!(["napcat", account.to_string(), "onebot_v11", conversation, message_id]).to_string())
+}
+
+/// Recognized notices share one identity across redeliveries, so a replay is
+/// an observation of the first event rather than a second event.
+fn notice_identity(account: u64, raw: &serde_json::Value) -> Option<String> {
+    if raw["post_type"].as_str() != Some("notice") {
+        return None;
+    }
+    let notice_type = raw.get("notice_type").and_then(serde_json::Value::as_str)?;
+    let recalled = match notice_type {
+        "group_recall" | "friend_recall" => raw.get("message_id").and_then(platform_id),
+        "group_increase" | "group_decrease" | "poke_notice" => None,
+        _ => return None,
+    };
+    let actor = raw
+        .get("user_id")
+        .and_then(platform_id)
+        .or_else(|| raw.get("operator_id").and_then(platform_id))?;
+    let conversation = raw
+        .get("group_id")
+        .and_then(platform_id)
+        .or_else(|| raw.get("user_id").and_then(platform_id))?;
+    let stamp = raw
+        .get("time")
+        .and_then(serde_json::Value::as_i64)
+        .map(|seconds| seconds.to_string())
+        .unwrap_or_default();
+    Some(
+        serde_json::json!([
+            "napcat",
+            account.to_string(),
+            "onebot_v11",
+            "notice",
+            notice_type,
+            actor,
+            conversation,
+            recalled,
+            stamp
+        ])
+        .to_string(),
+    )
 }
 
 // The v1 -> v2 migration must retain the predecessor's signed-only grouping.
@@ -1013,6 +1144,51 @@ mod tests {
             first.dedup_key
         );
         assert_eq!(spool.ingest(message()).unwrap().event().map(|e| e.spool_id), None);
+    }
+
+    #[test]
+    fn a_redelivered_notice_is_one_event() {
+        let scratch = Scratch::new();
+        let spool = IngressSpool::open(scratch.db(), 9).unwrap();
+        let recall = json!({
+            "post_type": "notice",
+            "notice_type": "group_recall",
+            "group_id": 7,
+            "user_id": 20001,
+            "message_id": 901,
+            "time": 1_700_000_000
+        });
+        let first = spool
+            .ingest(recall.clone())
+            .unwrap()
+            .event()
+            .expect("the first recall is an event");
+        assert!(!first.weak_dedup, "a recognized notice has a strong identity");
+        assert!(
+            spool.ingest(recall).unwrap().event().is_none(),
+            "a redelivery is not a second event"
+        );
+        assert_eq!(
+            spool.observations(first.spool_id).unwrap().len(),
+            1,
+            "the redelivery is the same raw observation, not a second one"
+        );
+        let other = json!({
+            "post_type": "notice",
+            "notice_type": "group_recall",
+            "group_id": 7,
+            "user_id": 20001,
+            "message_id": 902,
+            "time": 1_700_000_000
+        });
+        assert!(
+            spool.ingest(other.clone()).unwrap().event().is_some(),
+            "another recall in the same second is distinct"
+        );
+        assert!(
+            spool.ingest(other).unwrap().event().is_none(),
+            "the second recall dedups too"
+        );
     }
 
     /// A real NapCat connection sends lifecycle and heartbeat frames on the

@@ -1,0 +1,230 @@
+// Focused Wave A + Wave B behavioral and microkernel-registry unit tests.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
+
+const webRoot = fileURLToPath(new URL('../', import.meta.url));
+const srcDir = join(webRoot, 'src');
+
+const compiled = await build({
+  stdin: {
+    contents: [
+      "export { TimelineReducer } from './src/timeline-reducer.ts';",
+      "export { resolveFilePreviewPlugin, registerFilePreviewPlugin, listFilePreviewPlugins } from './src/file-preview.tsx';",
+      "export { splitRuntimeToolBlocks, registerInspectFacet, resolveInspectFacets } from './src/inspect-facets.tsx';",
+      "export { collectThreads, formatLocalTimestamp, isAttentionTask, taskDisplayState, taskDisplayStateLabel, taskRoleLabel } from './src/threads.ts';",
+      "export { findSupersededRootIds, registerTaskDetailRenderer, resolveTaskDetailRenderer } from './src/inspector-trees.tsx';",
+      "export { buildProjection } from './src/projection.ts';",
+      "export { initialState } from './src/live-state.ts';",
+    ].join('\n'),
+    resolveDir: webRoot,
+    sourcefile: 'wave-ab-consumer.mjs',
+  },
+  bundle: true,
+  write: false,
+  format: 'esm',
+  platform: 'browser',
+});
+
+const mod = await import(
+  `data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString('base64')}`
+);
+
+function withBrowserLocation(t) {
+  const prev = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { value: { search: '' }, configurable: true });
+  t.after(() => {
+    if (prev) Object.defineProperty(globalThis, 'location', prev);
+    else delete globalThis.location;
+  });
+}
+
+test('stream_retired removes uncommitted retired streams while leaving committed rounds intact', (t) => {
+  withBrowserLocation(t);
+  const state = mod.initialState();
+  state.subject_id = 'agent-1';
+  state.streaming = true;
+  let emits = 0;
+  const reducer = new mod.TimelineReducer(state, () => { emits += 1; }, {
+    noteFreshlyCommitted() {},
+    scheduleTaskRefresh() {},
+  });
+  reducer.handleTimelinePart({
+    schema_version: 2,
+    type: 'timeline_part',
+    role: 'subject',
+    content: 'Committed round 1',
+    message_id: 'step-1',
+    part_id: 'text/0',
+    part_revision: 'r1',
+    chunk_seq: 0,
+    terminal: true,
+    committed_only: true,
+    step: 1,
+    step_id: 'step-1',
+    commit_ref: 'ledger/1',
+    observed_at: '',
+  });
+  reducer.handleStreamPart({
+    schema_version: 2,
+    type: 'stream_part',
+    role: 'subject',
+    content: 'Abandoned draft',
+    message_id: 'step-2-retired',
+    part_id: 'text/0',
+    part_revision: 'r1',
+    chunk_seq: 0,
+    terminal: false,
+    committed_only: true,
+    step: 1,
+    commit_ref: 'ledger/stream-2',
+    stream_id: 's-2',
+    request_id: 'req-2',
+    attempt_id: 'att-2',
+    observed_at: '',
+  });
+  assert.equal(state.timeline.length, 2);
+  const emitsBefore = emits;
+  reducer.handleStreamRetired({
+    schema_version: 2,
+    type: 'stream_retired',
+    message_id: 'step-2-retired',
+    reason: 'retired',
+  });
+  assert.equal(emits, emitsBefore + 1);
+  assert.equal(state.timeline.length, 1);
+  assert.equal(state.timeline[0].message_id, 'step-1');
+  assert.equal(state.timeline[0].committed, true);
+  // Retiring a committed message must never remove durable committed history.
+  reducer.handleStreamRetired({
+    schema_version: 2,
+    type: 'stream_retired',
+    message_id: 'step-1',
+    reason: 'retired',
+  });
+  assert.equal(emits, emitsBefore + 1);
+  assert.equal(state.timeline.length, 1);
+});
+
+test('FilePreviewPlugin registry resolves built-ins and honors higher-priority plugin overrides', () => {
+  const fileEntry = (name, bytes) => ({ id: name, name, kind: 'file', bytes, modified: null });
+  const pngPlugin = mod.resolveFilePreviewPlugin(fileEntry('photo.png', 120), 'image/png');
+  assert.equal(pngPlugin.id, 'builtin.image');
+  const mdPlugin = mod.resolveFilePreviewPlugin(fileEntry('notes.md', 80), 'text/markdown');
+  assert.equal(mdPlugin.id, 'builtin.text');
+  const binPlugin = mod.resolveFilePreviewPlugin(fileEntry('weights.gguf', 9999), 'application/octet-stream');
+  assert.equal(binPlugin.id, 'builtin.binary');
+
+  const unregister = mod.registerFilePreviewPlugin({
+    id: 'custom.gguf-inspector',
+    priority: 200,
+    supports: (entry) => entry.name.endsWith('.gguf'),
+    render: () => null,
+  });
+  try {
+    const custom = mod.resolveFilePreviewPlugin(fileEntry('weights.gguf', 9999), 'application/octet-stream');
+    assert.equal(custom.id, 'custom.gguf-inspector');
+    assert.ok(mod.listFilePreviewPlugins().some((p) => p.id === 'custom.gguf-inspector'));
+  } finally {
+    unregister();
+  }
+  const restored = mod.resolveFilePreviewPlugin(fileEntry('weights.gguf', 9999), 'application/octet-stream');
+  assert.equal(restored.id, 'builtin.binary');
+});
+
+test('splitRuntimeToolBlocks parses tool cards without altering prose or fenced examples and InspectFacetPlugin is pluggable', () => {
+  const content = [
+    'Before prose.',
+    '```text',
+    '[runtime tool_call call_id=literal tool=ignore]',
+    'inside code block',
+    '```',
+    '[runtime tool_call call_id=c1 tool=workspace.read]',
+    '{"path":"README.md"}',
+    '',
+    '[runtime tool_result call_id=c1 tool=workspace.read ledger_status=succeeded]',
+    'ok: 42 bytes',
+    '',
+    'After prose.',
+  ].join('\n');
+  const split = mod.splitRuntimeToolBlocks(content);
+  assert.equal(split.records.length, 2);
+  assert.equal(split.records[0].kind, 'tool_call');
+  assert.equal(split.records[0].callId, 'c1');
+  assert.equal(split.records[0].tool, 'workspace.read');
+  assert.equal(split.records[1].kind, 'tool_result');
+  assert.equal(split.records[1].status, 'succeeded');
+  assert.match(split.prose, /Before prose\./);
+  assert.match(split.prose, /\[runtime tool_call call_id=literal tool=ignore\]/);
+  assert.match(split.prose, /After prose\./);
+
+  const unregister = mod.registerInspectFacet({
+    id: 'custom.telemetry',
+    placement: 'after_body',
+    priority: 500,
+    render: () => null,
+  });
+  try {
+    const ordered = mod.resolveInspectFacets('after_body');
+    assert.equal(ordered[0].id, 'custom.telemetry');
+  } finally {
+    unregister();
+  }
+});
+
+test('direct chat isolates background streams, local timestamps format nanoseconds, and superseded roots are separated', (t) => {
+  withBrowserLocation(t);
+  const formatted = mod.formatLocalTimestamp('2026-12-01T13:12:36.123456789Z');
+  assert.match(formatted, /^\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}$/);
+  assert.doesNotMatch(formatted, /000000/);
+
+  const state = mod.initialState();
+  state.subject_id = 'agent-1';
+  state.timeline = [{
+    role: 'subject',
+    content: 'Background QQ task draft',
+    message_id: 'bg-step',
+    part_id: 'text/0',
+    part_revision: 'r1',
+    next_chunk_seq: 1,
+    committed: false,
+    step: 0,
+    step_id: '',
+    commit_ref: 'ledger/bg',
+    observed_at: '',
+    gap: false,
+  }];
+  const projection = mod.buildProjection(state, 1);
+  const direct = mod.collectThreads({ projection, tasks: [], conversations: [] }).find((item) => item.id === 'direct');
+  assert.ok(direct);
+  assert.equal(direct.messages.some((msg) => msg.text.includes('Background QQ task draft')), false);
+
+  const tasks = [
+    { task_id: 'root-old', kind: 'subject_root', role: 'subject_root', state: 'running', created_at: '2026-12-01T10:00:00Z' },
+    { task_id: 'root-new', kind: 'subject_root', role: 'subject_root', state: 'running', created_at: '2026-12-01T13:13:20Z' },
+  ];
+  const superseded = mod.findSupersededRootIds(tasks);
+  assert.equal(superseded.has('root-old'), true);
+  assert.equal(superseded.has('root-new'), false);
+  assert.equal(mod.isAttentionTask(tasks[1]), false);
+  assert.equal(mod.taskDisplayState(tasks[1], false), 'root');
+  assert.equal(mod.taskDisplayState(tasks[0], true), 'superseded_root');
+  assert.equal(mod.taskRoleLabel('publication').length > 0, true);
+});
+
+test('MemorySurface stays memory-plugin-agnostic, Playground omits namespaces, and CSS fixes hold', () => {
+  const surfaces = readFileSync(join(srcDir, 'surfaces.tsx'), 'utf8');
+  const css = readFileSync(join(srcDir, 'app.css'), 'utf8');
+  // Guardrail #73: WebUI must never hardcode GitKnowledgeStore or `/memory` paths in MemorySurface.
+  assert.doesNotMatch(surfaces, /git_path|git_commit|GitKnowledgeStore|\/memory\/knowledge/);
+  // #47: PlaygroundSurface no longer renders misplaced config namespaces.
+  assert.doesNotMatch(surfaces, /work\.namespaces/);
+  // #44: `.files-side` uses explicit minmax(0, 1fr) track to prevent clipping trailing badges.
+  assert.match(css, /\.files-side\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  // #52: IM bubble tail does not overlap avatar slot.
+  assert.match(css, /\.im-line\s*\{[^}]*gap:\s*11px/);
+  assert.match(css, /\.im-avatar-slot\s*\{[^}]*z-index:\s*2/);
+});

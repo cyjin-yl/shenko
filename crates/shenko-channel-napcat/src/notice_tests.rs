@@ -71,6 +71,23 @@ fn a_recall_is_classified_as_an_observation() {
     // The staged text is what the model reads.
     let staged = plugin.staged_text(&envelope);
     assert!(staged.contains("撤回了消息"), "staged text: {staged}");
+    assert!(
+        !staged.contains("是否本账号发出未记录"),
+        "a notice is not a sent line: {staged}"
+    );
+    assert!(
+        staged.contains("901"),
+        "the recalled message id stays readable: {staged}"
+    );
+    let mut other = notice.clone();
+    other["message_id"] = json!(902);
+    let other = plugin
+        .classify(QQ_SOURCE, &other)
+        .expect("a second recall classifies");
+    assert_ne!(
+        other.message_id, envelope.message_id,
+        "two recalls in one second are two events"
+    );
 }
 
 /// A member event is an observation too, and an unknown notice stays

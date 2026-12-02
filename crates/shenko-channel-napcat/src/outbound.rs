@@ -4,9 +4,9 @@
 //! channel plugin owns its own inline surface syntax and its platform
 //! rendering. On QQ that means three things the plain string could not do:
 //!
-//! * `@<qq>` at the start of a body addresses a person. The platform needs a
-//!   real `at` segment for that; a literal `@12345` in the text is not an
-//!   mention.
+//! * `@<qq>` (leading or inline, preceded by start-of-text or a non-word
+//!   boundary) addresses a person. The platform needs a real `at` segment for
+//!   that; a literal `@12345` in the text is not a mention.
 //! * `[quote:<message_id>]` answers a specific message. The platform needs a
 //!   `reply` segment; without it the answer floats in the group with no
 //!   visible referent.
@@ -62,16 +62,11 @@ pub fn build_outbound(body: &str) -> OutboundMessage {
     let mut segments: Vec<Value> = Vec::new();
     let mut text = body.trim().to_string();
 
-    // A leading `@<qq>` addresses one person. Only the first one becomes a
-    // mention; a later `@` stays in the text, because in prose it is usually
-    // part of a word or an address.
-    if let Some(rest) = text.strip_prefix('@') {
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if !digits.is_empty() {
-            let remainder = rest[digits.len()..].trim_start();
-            segments.push(json!({"type": "at", "data": {"qq": digits}}));
-            text = remainder.to_string();
-        }
+    // A leading `@<qq>` addresses one person at the very front (preserving
+    // ordering when combined with `[quote:<message_id>]` right after it).
+    if let Some((digits, remainder)) = take_leading_mention(&text) {
+        segments.push(json!({"type": "at", "data": {"qq": digits}}));
+        text = remainder.trim_start().to_string();
     }
 
     // `[quote:<message_id>]` answers one message. Only the first quote is a
@@ -90,9 +85,77 @@ pub fn build_outbound(body: &str) -> OutboundMessage {
 
     let plain_text = downgrade_markdown(&text);
     if !plain_text.is_empty() {
-        segments.push(json!({"type": "text", "data": {"text": plain_text}}));
+        push_text_with_inline_mentions(&plain_text, &mut segments);
     }
     OutboundMessage { segments, plain_text }
+}
+
+/// Minimum and maximum decimal digit length of a QQ number for mention syntax.
+const MIN_QQ_DIGITS: usize = 5;
+const MAX_QQ_DIGITS: usize = 15;
+
+fn take_leading_mention(text: &str) -> Option<(String, &str)> {
+    let rest = text.strip_prefix('@')?;
+    let digit_bytes = rest
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if !(MIN_QQ_DIGITS..=MAX_QQ_DIGITS).contains(&digit_bytes) {
+        return None;
+    }
+    let after = &rest[digit_bytes..];
+    if after
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '.')
+    {
+        return None;
+    }
+    Some((rest[..digit_bytes].to_string(), after))
+}
+
+/// Split `plain_text` into interleaved `text` and `at` segments for inline
+/// `@<qq>` mentions (e.g. `关于 @2738635606 的问题`), while leaving emails and
+/// non-numeric `@someone` untouched as plain text.
+fn push_text_with_inline_mentions(plain_text: &str, segments: &mut Vec<Value>) {
+    let mut cursor = 0usize;
+    let mut chunk_start = 0usize;
+    while cursor < plain_text.len() {
+        let Some(rel_at) = plain_text[cursor..].find('@') else {
+            break;
+        };
+        let at_idx = cursor + rel_at;
+        let preceded_by_word = plain_text[..at_idx].chars().next_back().is_some_and(|ch| {
+            ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '+')
+        });
+        if !preceded_by_word
+            && let Some((digits, after)) = take_leading_mention(&plain_text[at_idx..])
+        {
+            let before = &plain_text[chunk_start..at_idx];
+            if !before.is_empty() {
+                segments.push(json!({"type": "text", "data": {"text": before}}));
+            }
+            segments.push(json!({"type": "at", "data": {"qq": digits}}));
+            let consumed = 1 + digits.len();
+            let next_idx = at_idx + consumed;
+            // Trim a single space after a mention only when at start of
+            // the text segment with nothing before it (matching leading
+            // `@<qq> ...` after `[quote:...]`).
+            let next_idx = if chunk_start == 0 && before.is_empty() {
+                next_idx + (after.len() - after.trim_start().len())
+            } else {
+                next_idx
+            };
+            chunk_start = next_idx;
+            cursor = next_idx;
+            continue;
+        }
+        cursor = at_idx + 1;
+    }
+    let tail = &plain_text[chunk_start..];
+    if !tail.is_empty() {
+        segments.push(json!({"type": "text", "data": {"text": tail}}));
+    }
 }
 
 /// Downgrade Markdown to the plain text QQ can show.
@@ -210,6 +273,20 @@ mod tests {
         assert_eq!(segments[0]["data"]["qq"], "12345");
         assert_eq!(segments[1]["type"], "text");
         assert_eq!(segments[1]["data"]["text"], "你说的那件事，我查过了");
+
+        // Mid-sentence mentions become inline `at` segments, while email-like
+        // addresses remain literal text.
+        let inline = build_outbound("关于 @2738635606 的问题，联系 user@12345.com");
+        assert!(inline.has_structure());
+        let wire = inline.wire_message();
+        let segments = wire.as_array().expect("segments");
+        assert_eq!(segments.len(), 3);
+        assert_eq!(segments[0]["type"], "text");
+        assert_eq!(segments[0]["data"]["text"], "关于 ");
+        assert_eq!(segments[1]["type"], "at");
+        assert_eq!(segments[1]["data"]["qq"], "2738635606");
+        assert_eq!(segments[2]["type"], "text");
+        assert_eq!(segments[2]["data"]["text"], " 的问题，联系 user@12345.com");
     }
 
     #[test]

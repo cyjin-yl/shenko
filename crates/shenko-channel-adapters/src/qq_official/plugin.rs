@@ -296,7 +296,7 @@ impl ChannelPlugin for QqOfficialChannel {
                 "typing is a channel-only endpoint, and one reply is one effect: the indicator would arrive after the answer, so it is not offered as a capability".to_string(),
                 "the platform has no message-edit endpoint: a message that was sent cannot be changed, only retracted".to_string(),
                 "a retract only works within 2 minutes of the message, and only for the bot's own message".to_string(),
-                "the passive reply window belongs to the platform: 60 minutes and 4 replies in a private chat, 5 minutes and 5 replies in a group, 5 minutes in a guild channel".to_string(),
+                "the passive reply window belongs to the platform: 60 minutes and 4 replies in a private chat, 60 minutes and 5 replies in a group (50 for a group owner or admin), 5 minutes in a guild channel".to_string(),
                 "active messages are the platform's business: a user can switch off the bot's active messages, a group owner has to allow the bot to speak in the group first, and the rate limits are 60 per minute per bot (30 unverified), 20 per minute per conversation, 1000 per day per conversation".to_string(),
                 "full group traffic needs a platform-side permission; by default only messages that mention the bot arrive".to_string(),
                 "the official platform issues per-application OpenIDs; the numeric QQ number is not available here".to_string(),

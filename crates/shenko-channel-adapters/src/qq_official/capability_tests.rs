@@ -22,11 +22,12 @@ fn plugin() -> QqOfficialChannel {
     let config = Arc::new(QqOfficialConfig::new("app", "secret"));
     let http = PlatformHttp::new().expect("the platform client builds");
     let api = QqOfficialApi::new(Arc::clone(&config), http);
+    let reply_window = std::time::Duration::from_secs(config.reply_window_seconds);
     QqOfficialChannel::new(
         config,
         api,
         HealthState::disabled("qq-official", "app", "test fixture"),
-        ReplyContextCache::new(16, std::time::Duration::from_secs(300)),
+        ReplyContextCache::new(16, reply_window),
     )
 }
 
@@ -197,4 +198,148 @@ fn the_ordinary_reply_kinds_still_resolve() {
         assert_eq!(target.kind, kind);
         assert_eq!(target.id, id);
     }
+}
+
+/// L1 & L2: media send targets `/messages` (never `/files`), and guild channel
+/// send/typing omit `/v2` to match the official OpenAPI paths.
+#[tokio::test]
+async fn send_media_and_guild_channel_endpoints_match_official_paths() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock server");
+    let addr = listener.local_addr().expect("local addr");
+    let recorded = Arc::new(parking_lot::Mutex::new(Vec::<(String, String)>::new()));
+    let recorded_server = Arc::clone(&recorded);
+
+    let server = tokio::spawn(async move {
+        for _ in 0..6 {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.expect("read");
+            let raw = String::from_utf8_lossy(&buf[..n]);
+            let mut parts = raw.split("\r\n\r\n");
+            let head = parts.next().unwrap_or_default();
+            let first_line = head.lines().next().unwrap_or_default();
+            let mut req = first_line.split_whitespace();
+            let method = req.next().unwrap_or_default().to_string();
+            let path = req.next().unwrap_or_default().to_string();
+            recorded_server.lock().push((method, path.clone()));
+
+            let body = if path == "/app/getAppAccessToken" {
+                r#"{"code":0,"access_token":"mock-qq-token","expires_in":7200}"#
+            } else if path.ends_with("/files") {
+                r#"{"file_info":"fi-123","ttl":3600}"#
+            } else {
+                r#"{"id":"msg-ok","err_code":0}"#
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.expect("write");
+        }
+    });
+
+    let base = format!("http://{addr}");
+    let mut config = QqOfficialConfig::new("app-1", "secret-1");
+    config.api_base = base.clone();
+    config.token_base = base;
+    let api = QqOfficialApi::new(Arc::new(config), PlatformHttp::new().expect("http"));
+
+    let group_scope = crate::qq_official::api::MediaScope::Group("g1".to_string());
+    let uploaded = api
+        .upload_media(&group_scope, b"png-bytes", "shot.png", 1)
+        .await
+        .expect("upload_media");
+    assert_eq!(uploaded.file_info, "fi-123");
+
+    api.send_media(&group_scope, &uploaded.file_info, Some("in-1"), 1)
+        .await
+        .expect("send_media group");
+    let user_scope = crate::qq_official::api::MediaScope::User("u1".to_string());
+    api.send_media(&user_scope, &uploaded.file_info, None, 1)
+        .await
+        .expect("send_media user");
+
+    let outbound = crate::qq_official::outbound::build_outbound(
+        "hello guild",
+        crate::qq_official::outbound::OutboundScope::Channel,
+    );
+    api.send_channel("ch1", &outbound, Some("in-2"))
+        .await
+        .expect("send_channel");
+    api.typing("ch1").await.expect("typing");
+    server.await.expect("server done");
+
+    let paths: Vec<String> = recorded
+        .lock()
+        .iter()
+        .map(|(m, p)| format!("{m} {p}"))
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "POST /app/getAppAccessToken",
+            "POST /v2/groups/g1/files",
+            "POST /v2/groups/g1/messages",
+            "POST /v2/users/u1/messages",
+            "POST /channels/ch1/messages",
+            "POST /channels/ch1/typing",
+        ]
+    );
+}
+
+/// L3: default passive reply window is 60 minutes (3600s) and capability notes
+/// reflect the official 60-minute group window so a reply after 10 minutes
+/// still carries its passive `msg_id`.
+#[test]
+fn default_passive_reply_window_is_sixty_minutes_and_notes_match() {
+    let config = QqOfficialConfig::new("app", "secret");
+    assert_eq!(
+        config.reply_window_seconds,
+        crate::qq_official::config::DEFAULT_REPLY_WINDOW_SECONDS
+    );
+    assert_eq!(config.reply_window_seconds, 3_600);
+
+    let config = Arc::new(config);
+    let replies = ReplyContextCache::new(
+        config.reply_context_capacity,
+        std::time::Duration::from_secs(config.reply_window_seconds),
+    );
+    replies.record(
+        "group-openid-1",
+        crate::common::ReplyContext {
+            message_id: "inbound-10m-ago".to_string(),
+            context_token: None,
+            thread_id: None,
+            at: chrono::Utc::now() - chrono::Duration::minutes(10),
+        },
+    );
+    let api = QqOfficialApi::new(Arc::clone(&config), PlatformHttp::new().expect("http"));
+    let plugin = QqOfficialChannel::new(
+        config,
+        api,
+        HealthState::disabled("qq-official", "app", "test fixture"),
+        replies,
+    );
+
+    assert!(
+        plugin
+            .capabilities()
+            .notes
+            .iter()
+            .any(|note| note.contains("60 minutes and 5 replies in a group")),
+        "group passive reply window note must reflect 60 minutes: {:?}",
+        plugin.capabilities().notes
+    );
+    let target = conversation_target(&plugin, QQ_OFFICIAL_KIND_GROUP, "group-openid-1");
+    let dispatch = plugin.describe(&target).expect("describe group send");
+    assert_eq!(
+        dispatch.params.get("msg_id").and_then(|v| v.as_str()),
+        Some("inbound-10m-ago"),
+        "a 10-minute-old group inbound message must remain inside the 60-minute passive window"
+    );
 }

@@ -5,12 +5,12 @@
     "commit": "710a90df2ea57d9f93d7d09e43ebfb2b7b8e5057",
     "previous_reviewed_commit": "6ca8f262a074ed19cb24b35d5cc199b5b0e23e08",
     "lock_sha256": "eae18430bd967c94def36809b6d3305fa156a96548b08215a18dfe8a43923c07",
-    "source_checkout": "/home/user/build-bump/proto-ui",
+    "source_checkout": "/var/idw-target/swarm-010-ui-proto-ui/proto-ui",
     "build_receipt": {
       "script": "scripts/build/public-packages.mjs",
       "selected_package_count": 42,
-      "receipt_path": "/home/user/build-bump/upstream-build.json",
-      "receipt_sha256": "28c241ee673f63f033237d8fbbd618c1ed25b687383dd7041447d044c92205aa"
+      "receipt_path": "/var/idw-target/swarm-010-ui-proto-ui/upstream-build.json",
+      "receipt_sha256": "c22cc32f14e4c7102e83846d2a6ee858ff29692f9c164449c9a985ef8904d8f2"
     }
   },
   "packages": [
@@ -236,28 +236,28 @@
     "react": "19.3.1",
     "react_dom": "19.3.1"
   },
-  "web_root": "/home/user/shenko/crates/shenko-ui/web",
-  "built_at": "2026-11-29T08:45:24.876Z",
+  "web_root": "/var/idw-target/swarm-010-ui-web-build/source/web",
+  "built_at": "2026-12-01T16:31:06.445Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1400667,
-      "sha256": "774dd2044ab5cdd601116aeb27d31f4f2c0483230fb8816ca39ac0f94c78d3f8"
+      "bytes": 1437959,
+      "sha256": "11d0f6c31d60384051c916928d24e787d446ec089f4daf16433d405216b4f6cb"
     },
-    "chunks/chunk-47YHQVUX.js": {
-      "bytes": 75044,
-      "sha256": "7d476205e5adc7264ae367aa9a1c8c02078e03aa1a097a507688dad3d0b75020"
+    "chunks/chunk-LO7GPYU5.js": {
+      "bytes": 84270,
+      "sha256": "0939e8cc54fea94069bfb82f29d1e82086831b21767a9af60ce2f1cb652a922b"
     },
-    "chunks/demo-controller-K6AZKA42.js": {
-      "bytes": 28285,
-      "sha256": "216a4472594bd1c44adfbdb95e6ec8ecd858931fd9ff1f482744e893cf8c4bd2"
+    "chunks/demo-controller-EFDCGZLS.js": {
+      "bytes": 30612,
+      "sha256": "5d2ff3b86de594da83b5dcd017af9daad5b4c0bae5b79cfeb52521d804173dec"
     },
     "app.css": {
-      "bytes": 97620,
-      "sha256": "787ab40841de49eebef6746ffc371712874281b1eaccfb025812fc43d75600d3"
+      "bytes": 111067,
+      "sha256": "71dd64b5152649fdd32887fb812d4dd88dac828fab1d1eedc2efc602bde3eb9d"
     },
     "proto-ui-style.css": {
       "bytes": 294,

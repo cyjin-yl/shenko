@@ -55,6 +55,8 @@ export function initialState(): UiState {
     config_drafts: {},
     self_error: false,
     tasks_error: false,
+    conversations_revision: 0,
+    steps_inspect: {},
     memory_error: false,
     playground_error: false,
   /** The ownership facts. */

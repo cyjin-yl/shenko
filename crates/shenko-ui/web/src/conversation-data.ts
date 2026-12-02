@@ -2,28 +2,49 @@ import { text as t } from './messages';
 import * as React from 'react';
 import type { ConversationRow } from './threads';
 
-/// Channel conversations, re-read when a new step commits.
-export function useConversations(live: boolean, step: number | null): { rows: ConversationRow[]; error?: string } {
+const UNSETTLED_PUBLICATION_STATES = new Set(['ready', 'claimed', 'acknowledged']);
+
+/// Channel conversations, re-read on committed steps, WS task/publication
+/// notifications, and bounded convergence while any outbound message is unsettled.
+export function useConversations(
+  live: boolean,
+  step: number | null,
+  refreshKey = 0,
+): { rows: ConversationRow[]; error?: string } {
   const [rows, setRows] = React.useState<ConversationRow[]>([]);
   const [error, setError] = React.useState<string>();
   React.useEffect(() => {
     if (!live) return;
     let current = true;
-    fetch('/api/conversations', { cache: 'no-store' })
-      .then((response) => {
-        if (!response.ok) throw new Error(t('conversation.httpError', { status: response.status }));
-        return response.json();
-      })
-      .then((data) => {
-        if (!current) return;
-        if (!data || data.available !== true || !Array.isArray(data.messages)) {
-          throw new Error(typeof data?.note === 'string' ? data.note : t('conversation.unavailable'));
-        }
-        setRows(data.messages);
-        setError(undefined);
-      })
-      .catch((failure) => { if (current) setError(failure instanceof Error ? failure.message : t('conversation.unavailable')); });
-    return () => { current = false; };
-  }, [live, step]);
+    let pollTimer: number | undefined;
+    const load = () => {
+      fetch('/api/conversations', { cache: 'no-store' })
+        .then((response) => {
+          if (!response.ok) throw new Error(t('conversation.httpError', { status: response.status }));
+          return response.json();
+        })
+        .then((data) => {
+          if (!current) return;
+          if (!data || data.available !== true || !Array.isArray(data.messages)) {
+            throw new Error(typeof data?.note === 'string' ? data.note : t('conversation.unavailable'));
+          }
+          const messages = data.messages as ConversationRow[];
+          setRows(messages);
+          setError(undefined);
+          const hasUnsettled = messages.some(
+            (row) => row.direction === 'outbound' && typeof row.state === 'string' && UNSETTLED_PUBLICATION_STATES.has(row.state),
+          );
+          if (hasUnsettled) {
+            pollTimer = window.setTimeout(() => { if (current) load(); }, 2500);
+          }
+        })
+        .catch((failure) => { if (current) setError(failure instanceof Error ? failure.message : t('conversation.unavailable')); });
+    };
+    load();
+    return () => {
+      current = false;
+      if (pollTimer !== undefined) window.clearTimeout(pollTimer);
+    };
+  }, [live, step, refreshKey]);
   return { rows, error };
 }

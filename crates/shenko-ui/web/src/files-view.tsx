@@ -3,6 +3,7 @@ import * as React from 'react';
 import { Icon } from './icons';
 import { formatBytes } from './composer';
 import { Button, ScrollBox, formatTime } from './ui-kit';
+import { FilePreviewPane, type FileSliceResult } from './file-preview';
 
 /**
  * The Finder-like file view: a sidebar of every file system the subject can
@@ -50,6 +51,17 @@ export interface FileSource {
   roots(): Promise<FileRootsAnswer>;
   /** Slash-separated native component IDs; the empty path names the root. */
   list(root: string, path: string): Promise<FileListAnswer>;
+  /** Same-origin bounded content URL (optional; supports HTTP Range for media). */
+  contentUrl?(root: string, filePath: string): string;
+  /** Bounded read-only byte slice for preview plugins. */
+  readSlice?(root: string, filePath: string, maxBytes?: number): Promise<FileSliceResult>;
+}
+
+export interface FileOpenRequest {
+  requestId: number;
+  mountId?: string;
+  rootGuestPath?: string;
+  filter?: string;
 }
 
 export interface RecentFileHint {
@@ -76,6 +88,25 @@ export const liveFiles: FileSource = {
       throw new Error(t('files.invalidResponse'));
     }
     return body;
+  },
+  contentUrl(root, filePath) {
+    return `/api/files/content?root=${encodeURIComponent(root)}&path=${encodeURIComponent(filePath)}`;
+  },
+  async readSlice(root, filePath, maxBytes = 64 * 1024) {
+    const url = `/api/files/content?root=${encodeURIComponent(root)}&path=${encodeURIComponent(filePath)}&max_bytes=${encodeURIComponent(String(maxBytes))}`;
+    const response = await fetch(url, { cache: 'no-store' });
+    if (!response.ok) {
+      const msg = await response.text().catch(() => '');
+      throw new Error(msg || `HTTP ${response.status}`);
+    }
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const totalHeader = Number(response.headers.get('x-file-total-bytes'));
+    const totalBytes = Number.isFinite(totalHeader) ? totalHeader : bytes.length;
+    const truncated = response.headers.get('x-file-truncated') === 'true' || bytes.length < totalBytes;
+    const mime = response.headers.get('x-detected-mime')
+      || response.headers.get('content-type')?.split(';')[0]?.trim()
+      || 'application/octet-stream';
+    return { bytes, totalBytes, truncated, mime };
   },
 };
 
@@ -156,9 +187,10 @@ interface VisitedPlace {
   path: Array<{ id: string; name: string }>;
 }
 
-export function FilesView({ source, recentHints = [] }: {
+export function FilesView({ source, recentHints = [], openRequest }: {
   source: FileSource;
   recentHints?: readonly RecentFileHint[];
+  openRequest?: FileOpenRequest;
 }) {
   const [roots, setRoots] = React.useState<FileRoot[] | null>(null);
   const [rootsAvailable, setRootsAvailable] = React.useState(false);
@@ -170,6 +202,7 @@ export function FilesView({ source, recentHints = [] }: {
   const [error, setError] = React.useState<string | null>(null);
   const [truncated, setTruncated] = React.useState(false);
   const [selected, setSelected] = React.useState<string | null>(null);
+  const [previewDismissed, setPreviewDismissed] = React.useState(false);
   const [filter, setFilter] = React.useState('');
   const [collapsedGroups, setCollapsedGroups] = React.useState<Record<string, boolean>>({});
   const [visited, setVisited] = React.useState<VisitedPlace[]>([]);
@@ -219,6 +252,32 @@ export function FilesView({ source, recentHints = [] }: {
 
   const root = roots?.find((item) => item.id === rootId) ?? null;
   const pathId = path.map((segment) => segment.id).join('/');
+  React.useEffect(() => {
+    if (!openRequest || !roots) return;
+    const targetMount = openRequest.mountId;
+    const match = roots.find((item) => {
+      if (!item.browsable) return false;
+      if (targetMount) {
+        if (
+          item.id === targetMount
+          || item.id === `mount:/${targetMount.replace(/^\/+/, '')}`
+          || item.guest_path === targetMount
+          || item.guest_path === `/${targetMount.replace(/^\/+/, '')}`
+          || item.label === targetMount
+        ) return true;
+      }
+      if (openRequest.rootGuestPath && item.guest_path === openRequest.rootGuestPath) return true;
+      return false;
+    });
+    if (match) {
+      setRootId(match.id);
+      setPath([]);
+      setSelected(null);
+    }
+    if (openRequest.filter !== undefined) {
+      setFilter(openRequest.filter);
+    }
+  }, [openRequest?.requestId, roots]);
   React.useEffect(() => {
     if (typeAheadRef.current.timer !== null) window.clearTimeout(typeAheadRef.current.timer);
     typeAheadRef.current = { buffer: '', timer: null };
@@ -278,6 +337,16 @@ export function FilesView({ source, recentHints = [] }: {
   const visibleEntries = entries === null ? null
     : !query ? entries : entries.filter((entry) => entry.name.toLowerCase().includes(query) || kindLabel(entry).toLowerCase().includes(query));
   const selectedEntry = visibleEntries?.find((entry) => entry.id === selected) ?? null;
+  const selectedFilePath = selectedEntry ? (pathId ? `${pathId}/${selectedEntry.id}` : selectedEntry.id) : null;
+  const canPreviewSelected = Boolean(
+    root && selectedEntry && selectedEntry.kind === 'file' && selectedFilePath && !previewDismissed
+    && (source.readSlice || source.contentUrl),
+  );
+  const readSelectedSlice = React.useCallback(async (maxBytes?: number): Promise<FileSliceResult> => {
+    if (!root || !selectedFilePath) throw new Error(t('files.unavailable'));
+    if (source.readSlice) return source.readSlice(root.id, selectedFilePath, maxBytes);
+    throw new Error(t('files.unavailable'));
+  }, [source, root?.id, selectedFilePath]);
   const visibleVisited = visited.filter((place) => !query
     || place.path.some((seg) => seg.name.toLowerCase().includes(query))
     || place.rootLabel.toLowerCase().includes(query));
@@ -548,52 +617,64 @@ export function FilesView({ source, recentHints = [] }: {
         </div>
         {root?.browsable && rootsAvailable && (
           <>
-            <ScrollBox className="files-table-scroll" viewportClassName="files-table-viewport">
-              <div
-                ref={tableRef}
-                className="files-table"
-                role="grid"
-                tabIndex={visibleEntries?.length ? -1 : 0}
-                aria-label={t('files.contents')}
-                onKeyDown={onTableKeyDown}
-              >
-                <div className="files-row files-head" role="row">
-                  <span role="columnheader">{t('files.col.name')}</span>
-                  <span role="columnheader">{t('files.col.modified')}</span>
-                  <span role="columnheader" className="is-num">{t('files.col.size')}</span>
-                  <span role="columnheader">{t('files.col.kind')}</span>
-                </div>
-                {entries === null && !error && <p className="files-empty">{t('common.loading')}</p>}
-                {entries?.length === 0 && !error && !truncated && <p className="files-empty">{t('files.emptyFolder')}</p>}
-                {entries && entries.length > 0 && visibleEntries?.length === 0 && (
-                  <p className="files-empty">{t('files.noMatches')}</p>
-                )}
-                {visibleEntries?.map((entry, index) => (
-                  <div
-                    key={entry.id}
-                    role="row"
-                    tabIndex={selectedEntry ? (selectedEntry.id === entry.id ? 0 : -1) : (index === 0 ? 0 : -1)}
-                    aria-selected={selected === entry.id}
-                    data-row-id={entry.id}
-                    className="files-row"
-                    data-kind={entry.kind}
-                    data-selected={selected === entry.id ? '' : undefined}
-                    onClick={() => setSelected(entry.id)}
-                    onDoubleClick={() => enterFolder(entry)}
-                  >
-                    <span role="gridcell" className="files-name" aria-label={entry.name}>
-                      <span className="files-icon" aria-hidden="true">
-                        <Icon name={entry.kind === 'dir' ? 'folder' : 'file'} size={15} />
-                      </span>
-                      <span className="files-name-text">{entry.name}</span>
-                    </span>
-                    <span role="gridcell" className="files-dim">{when(entry.modified)}</span>
-                    <span role="gridcell" className="files-dim is-num">{entry.kind === 'file' ? formatBytes(entry.bytes) : '—'}</span>
-                    <span role="gridcell" className="files-dim">{kindLabel(entry)}</span>
+            <div className={`files-workspace${canPreviewSelected ? ' has-preview' : ''}`}>
+              <ScrollBox className="files-table-scroll" viewportClassName="files-table-viewport">
+                <div
+                  ref={tableRef}
+                  className="files-table"
+                  role="grid"
+                  tabIndex={visibleEntries?.length ? -1 : 0}
+                  aria-label={t('files.contents')}
+                  onKeyDown={onTableKeyDown}
+                >
+                  <div className="files-row files-head" role="row">
+                    <span role="columnheader">{t('files.col.name')}</span>
+                    <span role="columnheader">{t('files.col.modified')}</span>
+                    <span role="columnheader" className="is-num">{t('files.col.size')}</span>
+                    <span role="columnheader">{t('files.col.kind')}</span>
                   </div>
-                ))}
-              </div>
-            </ScrollBox>
+                  {entries === null && !error && <p className="files-empty">{t('common.loading')}</p>}
+                  {entries?.length === 0 && !error && !truncated && <p className="files-empty">{t('files.emptyFolder')}</p>}
+                  {entries && entries.length > 0 && visibleEntries?.length === 0 && (
+                    <p className="files-empty">{t('files.noMatches')}</p>
+                  )}
+                  {visibleEntries?.map((entry, index) => (
+                    <div
+                      key={entry.id}
+                      role="row"
+                      tabIndex={selectedEntry ? (selectedEntry.id === entry.id ? 0 : -1) : (index === 0 ? 0 : -1)}
+                      aria-selected={selected === entry.id}
+                      data-row-id={entry.id}
+                      className="files-row"
+                      data-kind={entry.kind}
+                      data-selected={selected === entry.id ? '' : undefined}
+                      onClick={() => { setSelected(entry.id); setPreviewDismissed(false); }}
+                      onDoubleClick={() => enterFolder(entry)}
+                    >
+                      <span role="gridcell" className="files-name" aria-label={entry.name}>
+                        <span className="files-icon" aria-hidden="true">
+                          <Icon name={entry.kind === 'dir' ? 'folder' : 'file'} size={15} />
+                        </span>
+                        <span className="files-name-text">{entry.name}</span>
+                      </span>
+                      <span role="gridcell" className="files-dim">{when(entry.modified)}</span>
+                      <span role="gridcell" className="files-dim is-num">{entry.kind === 'file' ? formatBytes(entry.bytes) : '—'}</span>
+                      <span role="gridcell" className="files-dim">{kindLabel(entry)}</span>
+                    </div>
+                  ))}
+                </div>
+              </ScrollBox>
+              {canPreviewSelected && root && selectedEntry && selectedFilePath && (
+                <FilePreviewPane
+                  root={root}
+                  filePath={selectedFilePath}
+                  entry={selectedEntry}
+                  contentUrl={source.contentUrl?.(root.id, selectedFilePath)}
+                  readSlice={readSelectedSlice}
+                  onClose={() => setPreviewDismissed(true)}
+                />
+              )}
+            </div>
             <footer className="files-statusbar">
               <span className="files-status-left">
                 {entries !== null && (
