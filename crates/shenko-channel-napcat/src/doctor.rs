@@ -305,7 +305,26 @@ fn scrub(text: &str, secrets: &[String]) -> String {
 mod tests {
     use super::*;
     use tokio_tungstenite::accept_hdr_async;
-    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+    use tokio_tungstenite::tungstenite::handshake::server::{
+        Callback, ErrorResponse, Request, Response,
+    };
+
+    type AuthLog = std::sync::Arc<parking_lot::Mutex<Vec<(String, Option<String>)>>>;
+
+    struct RecordAuth(AuthLog);
+
+    impl Callback for RecordAuth {
+        fn on_request(self, req: &Request, resp: Response) -> Result<Response, ErrorResponse> {
+            let uri = req.uri().to_string();
+            let header = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            self.0.lock().push((uri, header));
+            Ok(resp)
+        }
+    }
 
     #[tokio::test]
     async fn probe_napcat_uses_bearer_header_and_only_sends_get_login_info() {
@@ -322,18 +341,9 @@ mod tests {
             for _ in 0..2 {
                 let (stream, _) = listener.accept().await.expect("accept");
                 let auth_inner = std::sync::Arc::clone(&auth_srv);
-                let mut ws = accept_hdr_async(stream, move |req: &Request, resp: Response| {
-                    let uri = req.uri().to_string();
-                    let header = req
-                        .headers()
-                        .get("authorization")
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_owned);
-                    auth_inner.lock().push((uri, header));
-                    Ok(resp)
-                })
-                .await
-                .expect("accept ws");
+                let mut ws = accept_hdr_async(stream, RecordAuth(auth_inner))
+                    .await
+                    .expect("accept ws");
 
                 // Emit one lifecycle frame first to prove doctor ignores passive meta events.
                 ws.send(Message::Text(

@@ -390,10 +390,11 @@ where
             return Ok(QueryResult::TimedOut);
         }
         let remaining = query_deadline.saturating_duration_since(now);
-        let next = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Ok(QueryResult::Cancelled),
-            item = tokio::time::timeout(remaining, ws_stream.next()) => item,
+        let Some(next) = cancel
+            .run_until_cancelled(tokio::time::timeout(remaining, ws_stream.next()))
+            .await
+        else {
+            return Ok(QueryResult::Cancelled);
         };
         match next {
             Err(_) => return Ok(QueryResult::TimedOut),
