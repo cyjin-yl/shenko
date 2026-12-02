@@ -12,9 +12,18 @@
 //! The owner's view is read-only; writing is the subject's effect.
 
 use std::ffi::{OsStr, OsString};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
-use serde::Serialize;
+use axum::{
+    Router,
+    body::Body,
+    extract::{Query, State},
+    http::{HeaderMap, Response, StatusCode, header},
+    routing::get,
+};
+use serde::{Deserialize, Serialize};
 use shenko_wasm::mount::{MountMode, MountSpec, OwnedDir};
 
 /// What the runtime knows about another node this one syncs with.
@@ -308,6 +317,363 @@ pub fn list(authority: &FileMounts, root_id: &str, path: &str) -> Result<FileLis
     Ok(FileListing { entries, truncated })
 }
 
+/// Default bounded slice for quick previews (256 KiB).
+pub const DEFAULT_PREVIEW_BYTES: u64 = 256 * 1024;
+/// Hard per-response cap (4 MiB) so a single preview/range read stays bounded.
+pub const MAX_PREVIEW_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug)]
+pub struct FileContentSlice {
+    pub bytes: Vec<u8>,
+    pub total_bytes: u64,
+    pub start: u64,
+    pub end_inclusive: Option<u64>,
+    pub truncated: bool,
+    pub detected_mime: String,
+    pub serve_content_type: String,
+    pub inline: bool,
+}
+
+#[derive(Debug)]
+pub enum FileReadError {
+    NotFound(String),
+    Forbidden(String),
+    Invalid(String),
+    RangeNotSatisfiable { total: u64 },
+}
+
+fn split_parent_and_leaf(path: &str) -> Result<(PathBuf, OsString), &'static str> {
+    if path.is_empty() {
+        return Err("文件路径不能为空");
+    }
+    if path.len() > MAX_PATH_BYTES {
+        return Err("文件路径过长");
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    let (leaf_id, parent_ids) = parts.split_last().ok_or("文件路径不能为空")?;
+    let mut parent = PathBuf::new();
+    for component in parent_ids {
+        parent.push(native_name(component)?);
+    }
+    let leaf = native_name(leaf_id)?;
+    Ok((parent, leaf))
+}
+
+/// Sniff MIME conservatively from header bytes + filename extension.
+/// Never returns an active document MIME (HTML/SVG) as an inline browser type.
+pub fn detect_mime(name: &str, head: &[u8]) -> (String, String, bool) {
+    if head.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        return ("image/png".into(), "image/png".into(), true);
+    }
+    if head.starts_with(&[0xff, 0xd8, 0xff]) {
+        return ("image/jpeg".into(), "image/jpeg".into(), true);
+    }
+    if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        return ("image/gif".into(), "image/gif".into(), true);
+    }
+    if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        return ("image/webp".into(), "image/webp".into(), true);
+    }
+    if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+        return ("audio/wav".into(), "audio/wav".into(), true);
+    }
+    if head.starts_with(b"fLaC") {
+        return ("audio/flac".into(), "audio/flac".into(), true);
+    }
+    if head.starts_with(b"OggS") {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".ogv") {
+            return ("video/ogg".into(), "video/ogg".into(), true);
+        }
+        return ("audio/ogg".into(), "audio/ogg".into(), true);
+    }
+    if head.starts_with(b"ID3") || (head.len() >= 2 && head[0] == 0xff && (head[1] & 0xe0) == 0xe0) {
+        return ("audio/mpeg".into(), "audio/mpeg".into(), true);
+    }
+    if head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".weba") || lower.ends_with(".mka") {
+            return ("audio/webm".into(), "audio/webm".into(), true);
+        }
+        return ("video/webm".into(), "video/webm".into(), true);
+    }
+    if head.len() >= 12 && &head[4..8] == b"ftyp" {
+        let brand = &head[8..12];
+        if brand == b"avif" || brand == b"avis" {
+            return ("image/avif".into(), "image/avif".into(), true);
+        }
+        let lower = name.to_ascii_lowercase();
+        if brand == b"M4A " || lower.ends_with(".m4a") {
+            return ("audio/mp4".into(), "audio/mp4".into(), true);
+        }
+        return ("video/mp4".into(), "video/mp4".into(), true);
+    }
+    if head.starts_with(b"%PDF-") {
+        return ("application/pdf".into(), "application/octet-stream".into(), false);
+    }
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let ext_mime = match ext.as_deref() {
+        Some("md" | "markdown") => Some("text/markdown"),
+        Some("json") => Some("application/json"),
+        Some("toml") => Some("application/toml"),
+        Some("yaml" | "yml") => Some("application/yaml"),
+        Some("rs" | "ts" | "tsx" | "js" | "mjs" | "cjs" | "jsx" | "py" | "sh" | "bash"
+            | "zsh" | "c" | "h" | "cc" | "cpp" | "hpp" | "go" | "java" | "kt" | "css"
+            | "sql" | "xml" | "ini" | "cfg" | "conf" | "env" | "txt" | "log" | "csv"
+            | "html" | "htm" | "svg") => Some("text/plain"),
+        Some("mp3") => return ("audio/mpeg".into(), "audio/mpeg".into(), true),
+        Some("wav") => return ("audio/wav".into(), "audio/wav".into(), true),
+        Some("ogg" | "opus") => return ("audio/ogg".into(), "audio/ogg".into(), true),
+        Some("flac") => return ("audio/flac".into(), "audio/flac".into(), true),
+        Some("m4a") => return ("audio/mp4".into(), "audio/mp4".into(), true),
+        Some("mp4" | "m4v" | "mov") => return ("video/mp4".into(), "video/mp4".into(), true),
+        Some("webm") => return ("video/webm".into(), "video/webm".into(), true),
+        Some("png") => return ("image/png".into(), "image/png".into(), true),
+        Some("jpg" | "jpeg") => return ("image/jpeg".into(), "image/jpeg".into(), true),
+        Some("gif") => return ("image/gif".into(), "image/gif".into(), true),
+        Some("webp") => return ("image/webp".into(), "image/webp".into(), true),
+        Some("avif") => return ("image/avif".into(), "image/avif".into(), true),
+        _ => None,
+    };
+    let looks_text = !head.contains(&0)
+        && (head.is_empty() || std::str::from_utf8(head).is_ok() || {
+            // Trim trailing incomplete UTF-8 multi-byte sequence at sniff boundary.
+            let mut end = head.len();
+            while end > 0 && end + 4 > head.len() && (head[end - 1] & 0xc0) == 0x80 {
+                end -= 1;
+            }
+            end > 0 && std::str::from_utf8(&head[..end - 1]).is_ok()
+        });
+    if let Some(mime) = ext_mime
+        && looks_text
+    {
+        return (mime.into(), "text/plain; charset=utf-8".into(), true);
+    }
+    if looks_text {
+        return ("text/plain".into(), "text/plain; charset=utf-8".into(), true);
+    }
+    ("application/octet-stream".into(), "application/octet-stream".into(), false)
+}
+
+fn parse_single_byte_range(header_value: &str, total: u64) -> Result<(u64, u64), FileReadError> {
+    let spec = header_value
+        .strip_prefix("bytes=")
+        .ok_or_else(|| FileReadError::Invalid("unsupported Range unit".into()))?;
+    if spec.contains(',') {
+        return Err(FileReadError::Invalid("multi-range requests are not supported".into()));
+    }
+    let (start_s, end_s) = spec
+        .split_once('-')
+        .ok_or_else(|| FileReadError::Invalid("malformed Range header".into()))?;
+    if total == 0 {
+        return Err(FileReadError::RangeNotSatisfiable { total: 0 });
+    }
+    if start_s.is_empty() {
+        let suffix: u64 = end_s
+            .parse()
+            .map_err(|_| FileReadError::Invalid("invalid suffix Range".into()))?;
+        if suffix == 0 {
+            return Err(FileReadError::RangeNotSatisfiable { total });
+        }
+        let start = total.saturating_sub(suffix);
+        return Ok((start, total - 1));
+    }
+    let start: u64 = start_s
+        .parse()
+        .map_err(|_| FileReadError::Invalid("invalid Range start".into()))?;
+    if start >= total {
+        return Err(FileReadError::RangeNotSatisfiable { total });
+    }
+    let end = if end_s.is_empty() {
+        total - 1
+    } else {
+        let parsed: u64 = end_s
+            .parse()
+            .map_err(|_| FileReadError::Invalid("invalid Range end".into()))?;
+        if parsed < start {
+            return Err(FileReadError::RangeNotSatisfiable { total });
+        }
+        parsed.min(total - 1)
+    };
+    Ok((start, end))
+}
+
+/// Bounded read-only content slice from an admitted mount, never following symlinks.
+pub fn read_file_range(
+    authority: &FileMounts,
+    root_id: &str,
+    path: &str,
+    range_header: Option<&str>,
+    max_bytes: Option<u64>,
+) -> Result<FileContentSlice, FileReadError> {
+    let guest = root_id
+        .strip_prefix("mount:")
+        .ok_or_else(|| FileReadError::Forbidden("只能读取本节点的挂载".into()))?;
+    let mount = authority
+        .mounts
+        .iter()
+        .find(|mount| mount.spec.guest_path == guest)
+        .ok_or_else(|| FileReadError::NotFound("没有这个挂载".into()))?;
+    let (parent_rel, leaf) = split_parent_and_leaf(path).map_err(|e| FileReadError::Invalid(e.into()))?;
+    let parent_dir = OwnedDir::admit_relative(&mount.root, &parent_rel)
+        .map_err(|error| FileReadError::Forbidden(error.to_string()))?;
+    let sym_meta = parent_dir
+        .dir()
+        .symlink_metadata(&leaf)
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => FileReadError::NotFound("文件不存在".into()),
+            _ => FileReadError::Forbidden(error.to_string()),
+        })?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(FileReadError::Forbidden("不跟随符号链接".into()));
+    }
+    if !sym_meta.file_type().is_file() {
+        return Err(FileReadError::Invalid("只能预览普通文件".into()));
+    }
+    let mut opts = cap_std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = parent_dir
+        .dir()
+        .open_with(&leaf, &opts)
+        .map_err(|error| FileReadError::Forbidden(error.to_string()))?;
+    let meta = file
+        .metadata()
+        .map_err(|error| FileReadError::Forbidden(error.to_string()))?;
+    if !meta.is_file() {
+        return Err(FileReadError::Invalid("只能预览普通文件".into()));
+    }
+    let total_bytes = meta.len();
+    let mut sniff = [0u8; 512];
+    let sniff_n = file
+        .read(&mut sniff)
+        .map_err(|error| FileReadError::Forbidden(error.to_string()))?;
+    let display_name = leaf.to_string_lossy();
+    let (detected_mime, serve_content_type, inline) = detect_mime(&display_name, &sniff[..sniff_n]);
+
+    let (start, want_len) = if let Some(range) = range_header {
+        let (r_start, r_end) = parse_single_byte_range(range, total_bytes)?;
+        let span = (r_end - r_start).saturating_add(1).min(MAX_PREVIEW_CHUNK_BYTES);
+        (r_start, span)
+    } else {
+        let cap = max_bytes
+            .unwrap_or(DEFAULT_PREVIEW_BYTES)
+            .clamp(1, MAX_PREVIEW_CHUNK_BYTES);
+        (0u64, total_bytes.min(cap))
+    };
+
+    file.seek(SeekFrom::Start(start))
+        .map_err(|error| FileReadError::Forbidden(error.to_string()))?;
+    let mut buf = Vec::with_capacity(want_len as usize);
+    (&mut file)
+        .take(want_len)
+        .read_to_end(&mut buf)
+        .map_err(|error| FileReadError::Forbidden(error.to_string()))?;
+    let actual_len = buf.len() as u64;
+    let end_inclusive = (actual_len > 0).then(|| start + actual_len - 1);
+    let truncated = start.saturating_add(actual_len) < total_bytes;
+    Ok(FileContentSlice {
+        bytes: buf,
+        total_bytes,
+        start,
+        end_inclusive,
+        truncated,
+        detected_mime,
+        serve_content_type,
+        inline,
+    })
+}
+
+#[derive(Deserialize)]
+struct FileContentQuery {
+    root: String,
+    path: String,
+    max_bytes: Option<u64>,
+}
+
+/// Mount bounded read-only file preview route (`/api/files/content`) separately
+/// from `api::router` so file-preview endpoints stay self-contained in `files.rs`.
+pub fn router(mounts: Option<Arc<FileMounts>>) -> Router {
+    Router::new()
+        .route("/api/files/content", get(file_content_handler))
+        .with_state(mounts)
+}
+
+use axum::response::IntoResponse;
+
+fn plain_response(status: StatusCode, body: impl Into<Body>) -> Response<Body> {
+    (status, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], body.into()).into_response()
+}
+
+async fn file_content_handler(
+    State(mounts): State<Option<Arc<FileMounts>>>,
+    Query(query): Query<FileContentQuery>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    let Some(mounts) = mounts else {
+        return plain_response(StatusCode::SERVICE_UNAVAILABLE, "运行时未提供已准入的文件系统");
+    };
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .map(ToOwned::to_owned);
+    let is_range = range.is_some();
+    let result = tokio::task::spawn_blocking(move || {
+        read_file_range(&mounts, &query.root, &query.path, range.as_deref(), query.max_bytes)
+    })
+    .await;
+    match result {
+        Ok(Ok(slice)) => {
+            let status = if is_range && slice.end_inclusive.is_some() {
+                StatusCode::PARTIAL_CONTENT
+            } else {
+                StatusCode::OK
+            };
+            let mut builder = Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, slice.serve_content_type)
+                .header(header::CONTENT_LENGTH, slice.bytes.len().to_string())
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CACHE_CONTROL, "no-store")
+                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                .header(header::CONTENT_SECURITY_POLICY, "sandbox; default-src 'none'")
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    if slice.inline { "inline" } else { "attachment" },
+                )
+                .header("x-file-total-bytes", slice.total_bytes.to_string())
+                .header("x-file-truncated", if slice.truncated { "true" } else { "false" })
+                .header("x-detected-mime", slice.detected_mime);
+            if let (true, Some(end)) = (is_range, slice.end_inclusive) {
+                builder = builder.header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {}-{}/{}", slice.start, end, slice.total_bytes),
+                );
+            }
+            builder
+                .body(Body::from(slice.bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Ok(Err(FileReadError::NotFound(msg))) => plain_response(StatusCode::NOT_FOUND, msg),
+        Ok(Err(FileReadError::Forbidden(msg))) => plain_response(StatusCode::FORBIDDEN, msg),
+        Ok(Err(FileReadError::Invalid(msg))) => plain_response(StatusCode::BAD_REQUEST, msg),
+        Ok(Err(FileReadError::RangeNotSatisfiable { total })) => (
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            [(header::CONTENT_RANGE, format!("bytes */{total}"))],
+            Body::empty(),
+        )
+            .into_response(),
+        Err(error) => plain_response(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,6 +796,54 @@ mod tests {
             "available": true, "entries": budget.entries, "truncated": budget.truncated,
         })).unwrap();
         assert!(encoded.len() <= MAX_LIST_BYTES);
+        drop(admitted);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_file_range_enforces_mount_boundary_refuses_symlinks_and_supports_ranges() {
+        let dir = fixture();
+        let home = dir.join("home");
+        std::fs::create_dir_all(home.join("media")).unwrap();
+        std::fs::write(home.join("hello.md"), "# Shenko\nhello world\n").unwrap();
+        std::fs::write(home.join("media/page.html"), "<script>alert(1)</script>").unwrap();
+        std::fs::write(home.join("media/pic.png"), b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+        std::fs::write(dir.join("secret.txt"), "outside").unwrap();
+        std::os::unix::fs::symlink(dir.join("secret.txt"), home.join("link.txt")).unwrap();
+        let admitted = authority(&home);
+
+        // Bounded text read + truncation flag
+        let md_path = native_id(OsStr::new("hello.md"));
+        let slice = read_file_range(&admitted, "mount:/home", &md_path, None, Some(8)).unwrap();
+        assert_eq!(slice.bytes, b"# Shenko");
+        assert_eq!(slice.total_bytes, 21);
+        assert!(slice.truncated);
+        assert_eq!(slice.detected_mime, "text/markdown");
+        assert_eq!(slice.serve_content_type, "text/plain; charset=utf-8");
+
+        // HTTP Range read for media streaming
+        let ranged = read_file_range(&admitted, "mount:/home", &md_path, Some("bytes=9-13"), None).unwrap();
+        assert_eq!(ranged.bytes, b"hello");
+        assert_eq!(ranged.start, 9);
+        assert_eq!(ranged.end_inclusive, Some(13));
+        assert!(ranged.truncated);
+
+        // Active HTML is never served as text/html
+        let html_path = ["media", "page.html"].map(|s| native_id(OsStr::new(s))).join("/");
+        let html = read_file_range(&admitted, "mount:/home", &html_path, None, None).unwrap();
+        assert_eq!(html.serve_content_type, "text/plain; charset=utf-8");
+
+        // Raster image magic sniff
+        let png_path = ["media", "pic.png"].map(|s| native_id(OsStr::new(s))).join("/");
+        let png = read_file_range(&admitted, "mount:/home", &png_path, None, None).unwrap();
+        assert_eq!(png.detected_mime, "image/png");
+        assert!(png.inline);
+
+        // Symlink and directory reads refused
+        let link_path = native_id(OsStr::new("link.txt"));
+        assert!(matches!(read_file_range(&admitted, "mount:/home", &link_path, None, None), Err(FileReadError::Forbidden(_))));
+        let dir_path = native_id(OsStr::new("media"));
+        assert!(matches!(read_file_range(&admitted, "mount:/home", &dir_path, None, None), Err(FileReadError::Invalid(_))));
         drop(admitted);
         std::fs::remove_dir_all(&dir).unwrap();
     }

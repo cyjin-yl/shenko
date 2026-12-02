@@ -132,6 +132,7 @@ export class TimelineReducer {
           streamed.step = data.step;
           streamed.step_id = data.step_id;
           streamed.terminal = true;
+          if (typeof data.reasoning === 'string') streamed.reasoning = data.reasoning;
           if (!streamed.committed) this.effects.noteFreshlyCommitted();
           streamed.committed = true;
           streamed.gap = false;
@@ -149,6 +150,7 @@ export class TimelineReducer {
         streamed.step = data.step;
         streamed.step_id = data.step_id;
         streamed.terminal = true;
+        if (typeof data.reasoning === 'string') streamed.reasoning = data.reasoning;
         if (!streamed.committed) this.effects.noteFreshlyCommitted();
         streamed.committed = true;
         streamed.gap = false;
@@ -233,6 +235,7 @@ export class TimelineReducer {
         commit_ref: data.commit_ref,
         ...(validRevision(data.commit_seq) ? { commit_seq: data.commit_seq } : {}),
         observed_at: typeof data.observed_at === 'string' ? data.observed_at : '',
+        ...(typeof data.reasoning === 'string' ? { reasoning: data.reasoning } : {}),
         ...(typeof data.stream_id === 'string' ? { stream_id: data.stream_id } : {}),
         ...(typeof data.request_id === 'string' ? { request_id: data.request_id } : {}),
         ...(typeof data.attempt_id === 'string' ? { attempt_id: data.attempt_id } : {}),
@@ -316,6 +319,36 @@ export class TimelineReducer {
     this.applyChunk(data, true);
   }
 
+  /**
+   * Authoritative ledger notice that an uncommitted in-flight stream belongs
+   * to a retired or branch-superseded step. Drops only uncommitted live parts
+   * matching that `message_id` and any buffered chunks; committed steps are
+   * never touched.
+   */
+  handleStreamRetired(data: Record<string, unknown>): void {
+    if (data.schema_version !== 2 || typeof data.message_id !== 'string' || !data.message_id) return;
+    const messageId = data.message_id;
+    let changed = false;
+    const next = this.state.timeline.filter((part) => {
+      if (!part.committed && part.message_id === messageId) {
+        changed = true;
+        return false;
+      }
+      return true;
+    });
+    for (const [key, pending] of this.pendingChunks) {
+      for (const [seq, chunk] of pending) {
+        if (chunk.message_id === messageId && chunk.type === 'stream_part') {
+          pending.delete(seq);
+        }
+      }
+      if (pending.size === 0) this.pendingChunks.delete(key);
+    }
+    if (changed) {
+      this.state.timeline = next;
+      this.emit();
+    }
+  }
 
   dispose(): void { this.pendingChunks.clear(); }
 }

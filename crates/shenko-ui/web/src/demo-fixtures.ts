@@ -144,6 +144,29 @@ const DEMO_TREE: Record<string, Array<Omit<FileEntry, 'id'>>> = {
   'mount:/lab:': [{ name: 'runs', kind: 'dir', bytes: 0, modified: secondsAgo(5000) }],
   'mount:/mac:': [{ name: 'Desktop', kind: 'dir', bytes: 0, modified: secondsAgo(9000) }],
 };
+const DEMO_FILE_BODIES: Record<string, { mime: string; text?: string; bytes?: number[] }> = {
+  'mount:/home:737461727475702d6f726465722e6d64': {
+    mime: 'text/markdown',
+    text: '# 启动顺序观察\n\n- 目录解析提前到首请求之前，重试次数降为 `0`。\n- 第二次冷启动仍多 `300 ms`，暂记为冷缓存观察。\n',
+  },
+  'mount:/home:6d657267652d706c616e2e6a736f6e': {
+    mime: 'application/json',
+    text: JSON.stringify({ plan: 'merge-startup-observations', preserve_sources: true, tentative_cold_cache: 'keep-separate' }, null, 2),
+  },
+  'mount:/home:6e6f746573/323032362d31312d31322d6465706c6f792e6d64': {
+    mime: 'text/markdown',
+    text: '# 2026-11-12 部署日志\n\n首次冷启动在解析数据目录前触发了 3 次重试；调整顺序后恢复正常。\n',
+  },
+  'mount:/home:6e6f746573/636f6c642d63616368652e6d64': {
+    mime: 'text/markdown',
+    text: '# 冷缓存观察\n\n第二次冷启动多出的 300ms 尚未定位到具体阶段，保持暂定。\n',
+  },
+  'mount:/nas:7177656e332e382d3237622e67677566': {
+    mime: 'application/octet-stream',
+    bytes: [0x47, 0x47, 0x55, 0x46, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00],
+  },
+};
+
 const demoFiles: FileSource = {
   async roots() { return { available: true, roots: DEMO_ROOTS, nodes_known: true }; },
   async list(root, path) {
@@ -151,6 +174,16 @@ const demoFiles: FileSource = {
       ...entry, id: Array.from(new TextEncoder().encode(entry.name), (byte) => byte.toString(16).padStart(2, '0')).join(''),
     }));
     return { available: true, entries, truncated: false };
+  },
+  async readSlice(root, filePath) {
+    const sample = DEMO_FILE_BODIES[`${root}:${filePath}`];
+    if (sample?.bytes) {
+      const bytes = new Uint8Array(sample.bytes);
+      return { bytes, totalBytes: 17_400_000_000, truncated: true, mime: sample.mime };
+    }
+    const text = sample?.text ?? `# ${filePath}\n\n(demo preview content)\n`;
+    const bytes = new TextEncoder().encode(text);
+    return { bytes, totalBytes: bytes.length, truncated: false, mime: sample?.mime ?? 'text/plain' };
   },
 };
 
