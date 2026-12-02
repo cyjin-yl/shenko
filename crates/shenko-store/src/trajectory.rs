@@ -68,6 +68,8 @@ pub struct StepPerturbation {
     pub kind: String,
     pub source: String,
     pub timestamp: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<&'static str>,
     pub preview: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw: Option<Value>,
@@ -1052,11 +1054,14 @@ fn extract_step_s0_facts(frozen: &Value) -> (Vec<StepPerturbation>, Vec<StepSyst
                 .and_then(Value::as_str)
                 .unwrap_or("unknown")
                 .to_string();
-            let timestamp = event
+            let message_time = <shenko_types::inbox::InboxEvent as serde::Deserialize>::deserialize(event)
+                .ok().and_then(|e| e.message_time());
+            let timestamp = message_time.map(|(_, at)| at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+                .or_else(|| event
                 .get("created_at")
                 .or_else(|| event.get("timestamp"))
                 .and_then(Value::as_str)
-                .map(str::to_owned);
+                .map(str::to_owned));
             // Extract human-readable preview from either JSON object or JSON string payload.
             let payload_val = event.get("payload");
             let (preview, raw) = match payload_val {
@@ -1104,6 +1109,7 @@ fn extract_step_s0_facts(frozen: &Value) -> (Vec<StepPerturbation>, Vec<StepSyst
                 kind,
                 source,
                 timestamp,
+                label: message_time.map(|(label, _)| label),
                 preview,
                 raw,
             });

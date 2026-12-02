@@ -368,6 +368,8 @@ sequence numbers. The policy budget first reserves this immutable material.
 
 有本轮入选输入时，主体在原始消息、历史和 prepared contributions 之后封存一条运行时消息，标明输入已经呈现完毕。模型自行决定正文和控制行，正式 parser 仍只处理模型的原始输出。该边界计入输入预算，纠错沿用父请求中的原文。旧 seal 的 `fresh_turn_boundary` 缺省为 `false`。空闲续想沿用已有 `cap.idle-perception` 观察。
 
+消息进入新 S0 时从已持久化的原件读取时间。渠道消息优先显示平台发送时间，网页显示服务接受提交的时间，缺少来源时刻则标明接收时间。Inspect 的输入列表采用相同出处。积压、再次呈现和重启均沿用原时刻。时间标注计入消息预算，纠错继承父请求的 `message_timestamps` 设置；旧 seal 缺省为 `false`。
+
 A policy may reproject execution facts only within the parent's original raw
 scope and leaf. Its new observation names the adopted window and current
 execution projection separately from `parent_input_ref` and `parent_source`, which

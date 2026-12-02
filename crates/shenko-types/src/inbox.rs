@@ -27,7 +27,27 @@ pub struct InboxEvent {
     pub source: String,
 }
 
+/// 网页入站记录使用服务器实际接受提交的时间。
+pub const WEB_INPUT_SOURCE: &str = "web_ui";
+
 impl InboxEvent {
+    /// 从持久消息读取时刻和出处，供模型和 Inspect 使用同一事实。
+    pub fn message_time(&self) -> Option<(&'static str, chrono::DateTime<chrono::Utc>)> {
+        if self.kind != InboxEventKind::Message {
+            return None;
+        }
+        if self.source == WEB_INPUT_SOURCE {
+            return Some(("网页提交时间", self.created_at));
+        }
+        if let Ok(envelope) = crate::channel::ChannelEnvelope::deserialize(&self.payload) {
+            if let Some(at) = envelope.occurred_at {
+                return Some(("平台发送时间", at));
+            }
+            return Some(("接收时间（来源时间未知）", envelope.received_at));
+        }
+        Some(("接收时间（来源时间未知）", self.created_at))
+    }
+
     /// Classification supplied by the ingress owner, never by message text.
     /// Urgency changes attention only; it conveys no authority.
     pub fn is_interactive(&self) -> bool {

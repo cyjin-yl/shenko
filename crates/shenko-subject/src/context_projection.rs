@@ -67,6 +67,9 @@ pub(super) struct FrozenPayloadLayout {
     /// 新 S0 的末条运行时消息。旧 seal 没有该消息，纠错沿用原边界。
     #[serde(default)]
     pub fresh_turn_boundary: bool,
+    /// 纠错重投影沿用父请求的时间显示方式。
+    #[serde(default)]
+    pub message_timestamps: bool,
     pub vision_tokens: u32,
     #[serde(default)]
     pub fresh_input_tokens: Option<u32>,
@@ -937,6 +940,7 @@ pub(super) struct PayloadProjectionOptions<'a> {
     pub(super) caps: Option<&'a ModelCaps>,
     pub(super) max_tokens: Option<u64>,
     pub(super) idle_text: Option<&'a str>,
+    pub(super) message_timestamps: bool,
 }
 
 /// Reserve context headroom for model output. When `max_tokens` is explicitly
@@ -978,7 +982,7 @@ fn project_payload(
     fresh_ids: &[EntityId],
     options: PayloadProjectionOptions<'_>,
 ) -> Result<ProjectedPayload, ShenkoError> {
-    let PayloadProjectionOptions { caps, max_tokens, idle_text } = options;
+    let PayloadProjectionOptions { caps, max_tokens, idle_text, message_timestamps } = options;
     let system_prefix_bytes = base_system_prompt.len() as u64;
     let mut system_prompt = base_system_prompt;
     let mut messages = Vec::new();
@@ -1023,9 +1027,13 @@ fn project_payload(
         match projected {
             Projected::Event(item) => {
                 let fresh = fresh_items.get(&item.at.seq).is_some_and(|fresh| fresh.at.event_id == item.at.event_id);
-                let (attachment_parts, image_charges) = if matches!(&item.kind, ItemKind::User) {
-                    attachments.project(item.at)?
-                } else { (Vec::new(), Vec::new()) };
+                let original = if matches!(&item.kind, ItemKind::User) {
+                    attachments.original_input(item.at)?
+                } else { None };
+                let (attachment_parts, image_charges) = match &original {
+                    Some(event) => attachments.project(event)?,
+                    None => (Vec::new(), Vec::new()),
+                };
                 let image_tokens = image_charges
                     .iter()
                     .try_fold(0_u32, |acc, &c| acc.checked_add(c))
@@ -1047,7 +1055,14 @@ fn project_payload(
                         system_prompt.push_str(&item.text);
                         continue;
                     }
-                    ItemKind::User => ("user", item.text),
+                    ItemKind::User => {
+                        let mut text = item.text;
+                        if message_timestamps && let Some((label, at)) = original.as_ref().and_then(InboxEvent::message_time) {
+                            let at = at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+                            text = format!("[{label} {at}] {text}");
+                        }
+                        ("user", text)
+                    }
                     ItemKind::Assistant { cancelled: false } => ("assistant", item.text),
                     ItemKind::Assistant { cancelled: true } => ("assistant", format!(
                         "[cancelled assistant attempt; raw event {}]\n{}", item.at.event_id, item.text)),
@@ -1159,7 +1174,7 @@ fn project_payload(
         unfinished_call_ids: unfinished.into_iter().collect(),
         payload_layout: FrozenPayloadLayout {
             system_prefix_bytes, history_message_count, idle_message_count,
-            contribution_message_count: 0, fresh_turn_boundary: false,
+            contribution_message_count: 0, fresh_turn_boundary: false, message_timestamps,
             vision_tokens,
             fresh_input_tokens: Some(fresh_text_tokens.saturating_add(fresh_vision_tokens)),
         },
@@ -1691,6 +1706,7 @@ fn project_correction(
             caps,
             max_tokens: parent_payload.max_tokens,
             idle_text: None,
+            message_timestamps: parent_layout.message_timestamps,
         },
     )?;
     if payload.system_prompt != parent_payload.system_prompt {
@@ -1899,7 +1915,7 @@ pub(super) fn prepare_corrected_context(
                     &store, parent_context.source.scope_id, &window, &history,
                     parent_payload.system_prompt[..prefix_end].to_owned(),
                     &parent_context.source.input_raw_event_ids,
-                    PayloadProjectionOptions { caps: Some(caps), max_tokens: parent_payload.max_tokens, idle_text: None },
+                    PayloadProjectionOptions { caps: Some(caps), max_tokens: parent_payload.max_tokens, idle_text: None, message_timestamps: parent_layout.message_timestamps },
                 )?;
                 if fresh.payload.system_prompt != parent_payload.system_prompt
                     || fresh.payload_layout.history_message_count != parent_layout.history_message_count
@@ -2194,7 +2210,7 @@ pub(super) fn prepare_context(
         let StableProjection { mut payload, estimated_input_tokens, unfinished_call_ids,
             source_commit_seq, mut payload_layout } = project_payload_stable(
             &state.store, scope_id, &window, &history, system_prompt.clone(), &input_raw_event_ids,
-            PayloadProjectionOptions { caps: caps.as_ref(), max_tokens, idle_text: recovered.is_empty().then_some(idle_text.as_str()) },
+            PayloadProjectionOptions { caps: caps.as_ref(), max_tokens, idle_text: recovered.is_empty().then_some(idle_text.as_str()), message_timestamps: true },
         )?;
         let estimated = estimated_input_tokens.ok_or_else(|| ShenkoError::conflict("current projection has no trustworthy token estimate"))?;
         if let Some(effort) = state.context_effort() {

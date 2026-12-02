@@ -717,7 +717,7 @@ async fn deferred_channel_restage_preserves_first_projection() -> anyhow::Result
         payload: serde_json::json!({
             "schema_version":1,"provider":"qq","account":"qq:10000",
             "transport_identity_domain":"onebot_v11","conversation":"7",
-            "message_id":"42","received_at":"2026-11-12T00:00:00Z",
+            "message_id":"42","occurred_at":"2026-11-11T15:59:58Z","received_at":"2026-11-12T00:00:00Z",
             "actor":{"platform_id":"10000","display_name":"深刻"},
             "content":{"text":"continue"},
             "reply_target":{"kind":"group","id":"7","label":"群 7",
@@ -769,9 +769,16 @@ async fn deferred_channel_restage_preserves_first_projection() -> anyhow::Result
     let sealed = super::frozen_input(&store, &subject.step)?;
     let request_id = sealed.request_id;
     assert_eq!(sealed.events, vec![original.clone()]);
+    let expected = format!("[平台发送时间 2026-11-11T15:59:58Z] {old_text}");
+    assert!(sealed.context.payload_layout.as_ref().is_some_and(|layout| layout.message_timestamps));
     assert!(sealed.payload.messages.iter().flat_map(|message| &message.parts).any(|part| {
-        matches!(part, shenko_broker::request::InferencePart::Text { text } if text == &old_text)
+        matches!(part, shenko_broker::request::InferencePart::Text { text } if text == &expected)
     }));
+    let mut without_source_time = original.clone();
+    without_source_time.payload.as_object_mut().context("channel envelope")?.remove("occurred_at");
+    let (label, time) = without_source_time.message_time().context("durable receipt time")?;
+    assert_eq!((label, time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        ("接收时间（来源时间未知）", "2026-11-12T00:00:00Z".to_owned()));
     drop(subject);
     drop(store);
 
@@ -1493,6 +1500,7 @@ fn execution_commit_during_projection_is_rejected() {
         crate::context_projection::PayloadProjectionOptions {
             caps: None, max_tokens: Some(10),
             idle_text: Some(crate::context_projection::IDLE_CONTINUATION_PROMPT),
+            message_timestamps: true,
         },
     ).err().expect("a mutation during execution reads must invalidate the projection");
     assert!(matches!(error, ShenkoError::ResnapshotRequired { .. }));

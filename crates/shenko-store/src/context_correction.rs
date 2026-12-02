@@ -298,6 +298,13 @@ impl Store {
         let (next_prefix, next_history, next_tail) = partitions(&next)?;
         let parent_messages = messages(&parent)?;
         let next_messages = messages(&next)?;
+        let timestamps = "/context/payload_layout/message_timestamps";
+        if [parent.pointer(timestamps), next.pointer(timestamps)].into_iter().flatten().any(|v| !v.is_boolean())
+            || parent.pointer(timestamps).and_then(Value::as_bool).unwrap_or(false)
+                != next.pointer(timestamps).and_then(Value::as_bool).unwrap_or(false)
+        {
+            return Err(invalid("message timestamp projection changed"));
+        }
         let boundary = "/context/payload_layout/fresh_turn_boundary";
         if parent.pointer(boundary).and_then(Value::as_bool).unwrap_or(false)
             != next.pointer(boundary).and_then(Value::as_bool).unwrap_or(false)
