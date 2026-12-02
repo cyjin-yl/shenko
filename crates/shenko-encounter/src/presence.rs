@@ -14,7 +14,7 @@ use crate::card::{Card, MAX_AGE_SECS};
 use crate::key::PublicIdentity;
 use crate::lan::Encounter;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 /// The bounds of the episode policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +66,9 @@ struct Peer {
 #[derive(Debug)]
 pub struct Presence {
     bounds: PresenceBounds,
-    peers: HashMap<(&'static str, PublicIdentity), Peer>,
+    /// Ordered, so the least recently seen peer is chosen the same way on
+    /// every run even when several were last seen in the same second.
+    peers: BTreeMap<(&'static str, PublicIdentity), Peer>,
     /// When the episodes inside the current window opened, oldest first.
     opened: VecDeque<i64>,
 }
@@ -75,7 +77,7 @@ impl Presence {
     pub fn new(bounds: PresenceBounds) -> Self {
         Self {
             bounds,
-            peers: HashMap::new(),
+            peers: BTreeMap::new(),
             opened: VecDeque::new(),
         }
     }

@@ -162,12 +162,7 @@ impl SignedCard {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn key(name: &str) -> SubjectKey {
-        let dir = std::env::temp_dir().join(format!("shenko-card-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        SubjectKey::load_or_create(&dir.join("k.pk8")).unwrap()
-    }
+    use crate::test_support::key;
 
     fn card(key: &SubjectKey, now: i64) -> Card {
         Card {
@@ -193,7 +188,10 @@ mod tests {
         assert_eq!(verified.digest.len(), 64);
         // The kept signed text re-verifies later without the freshness window.
         let signature = hex::decode(&verified.signed.signature).unwrap();
-        assert!(me.identity().verify(verified.signed.card.as_bytes(), &signature));
+        assert!(
+            me.identity()
+                .verify(verified.signed.card.as_bytes(), &signature)
+        );
 
         // A card naming someone else's identity cannot be signed with my key.
         assert_eq!(card(&other, now).sign(&me), Err(CardError::BadSignature));

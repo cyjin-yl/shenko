@@ -87,7 +87,8 @@ impl LanBeacon {
         Ok(())
     }
 
-    /// Wait up to `timeout` for one datagram. `Ok(None)` means nothing arrived.
+    /// Wait up to `timeout` for one datagram. `Ok(None)` means nothing arrived
+    /// (including a wait interrupted by a signal).
     ///
     /// `now` (Unix seconds) is read once, after the datagram arrived, and is
     /// used both for the freshness check and as the encounter's local
@@ -105,7 +106,9 @@ impl LanBeacon {
             Err(error)
                 if matches!(
                     error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
                 ) =>
             {
                 return Ok(None);
@@ -139,12 +142,7 @@ impl LanBeacon {
 mod tests {
     use super::*;
     use crate::key::SubjectKey;
-
-    fn key(name: &str) -> SubjectKey {
-        let dir = std::env::temp_dir().join(format!("shenko-lan-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        SubjectKey::load_or_create(&dir.join("k.pk8")).unwrap()
-    }
+    use crate::test_support::key;
 
     fn card(key: &SubjectKey, name: &str, now: i64) -> SignedCard {
         Card {
@@ -190,7 +188,10 @@ mod tests {
         assert_eq!(met.observed_at, now);
         assert_eq!(met.datagram, sent.to_bytes().unwrap());
         assert_eq!(met.signed, sent);
-        assert_eq!(serde_json::from_slice::<SignedCard>(&met.datagram).unwrap(), met.signed);
+        assert_eq!(
+            serde_json::from_slice::<SignedCard>(&met.datagram).unwrap(),
+            met.signed
+        );
 
         // Alice hears her own looped-back beacon but does not "meet" herself.
         assert!(next_encounter(&a, now).is_none());

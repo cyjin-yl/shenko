@@ -154,7 +154,10 @@ fn now_secs() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-fn listen(config: &LanListenerConfig, cancel: &PreparationCancellation) -> Result<(), ListenerError> {
+fn listen(
+    config: &LanListenerConfig,
+    cancel: &PreparationCancellation,
+) -> Result<(), ListenerError> {
     let sink = config.sink.as_ref();
     sink.health(ListenerHealth::Listening { port: config.port });
     let mut presence = Presence::new(config.bounds);
@@ -219,7 +222,10 @@ mod tests {
 
     impl EncounterSink for Recording {
         fn record(&self, envelope: &ChannelEnvelope, raw: &Value) -> Result<(), String> {
-            self.records.lock().unwrap().push((envelope.clone(), raw.clone()));
+            self.records
+                .lock()
+                .unwrap()
+                .push((envelope.clone(), raw.clone()));
             Ok(())
         }
         fn health(&self, health: ListenerHealth) {
@@ -230,7 +236,10 @@ mod tests {
     async fn until(what: &str, done: impl Fn() -> bool) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while !done() {
-            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {what}");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -259,7 +268,10 @@ mod tests {
             bounds: PresenceBounds::default(),
             poll: Duration::from_millis(250),
         };
-        let handle = supervisor.spawn(LanListener, Arc::new(config)).await.unwrap();
+        let handle = supervisor
+            .spawn(LanListener, Arc::new(config))
+            .await
+            .unwrap();
         until("listening", || !sink.health.lock().unwrap().is_empty()).await;
 
         let announcer = UdpSocket::bind("0.0.0.0:0").unwrap();
@@ -283,18 +295,28 @@ mod tests {
         send(&signed(&sentinel, "B", "1", now).to_bytes().unwrap());
         let sentinel_id = sentinel.identity().to_string();
         until("the sentinel record", || {
-            sink.records.lock().unwrap().iter().any(|(e, _)| e.actor.platform_id == sentinel_id)
+            sink.records
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(e, _)| e.actor.platform_id == sentinel_id)
         })
         .await;
 
         let records = sink.records.lock().unwrap().clone();
         let peer = a.identity().to_string();
-        let of_a: Vec<_> = records.iter().filter(|(e, _)| e.actor.platform_id == peer).collect();
+        let of_a: Vec<_> = records
+            .iter()
+            .filter(|(e, _)| e.actor.platform_id == peer)
+            .collect();
         assert_eq!(records.len(), 2, "{records:?}");
         assert_eq!(of_a.len(), 1, "{records:?}");
         let (envelope, raw) = of_a[0];
         assert!(envelope.message_id.starts_with(&format!("{peer}/")));
-        assert_eq!(raw["datagram"].as_str().unwrap().as_bytes(), first.as_slice());
+        assert_eq!(
+            raw["datagram"].as_str().unwrap().as_bytes(),
+            first.as_slice()
+        );
         assert_eq!(raw["transport"], "lan.multicast");
 
         // Uninstall cancels and joins the worker within its poll interval.
@@ -305,7 +327,10 @@ mod tests {
         send(&signed(&a, "Mika renamed", "5", now).to_bytes().unwrap());
         tokio::time::sleep(Duration::from_millis(750)).await;
         assert_eq!(sink.records.lock().unwrap().len(), 2);
-        assert_eq!(*sink.health.lock().unwrap(), vec![ListenerHealth::Listening { port }]);
+        assert_eq!(
+            *sink.health.lock().unwrap(),
+            vec![ListenerHealth::Listening { port }]
+        );
         supervisor.stop().await.unwrap();
     }
 }
