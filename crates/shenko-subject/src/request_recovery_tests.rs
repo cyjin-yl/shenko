@@ -334,6 +334,261 @@ async fn operator_reconciliation_unblocks_dispatch_lost_and_keeps_original_unkno
 }
 
 #[tokio::test]
+async fn operator_reconciled_retry_rebinds_s0_across_local_timeout_and_max_tokens_upgrade() {
+    let (dir, store, agent) = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (wires_tx, mut wires_rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(serve(listener, vec![("200 OK", observing_body())], wires_tx));
+
+    // Pre-upgrade Local binding (request_timeout_ms: None, serializer_revision: 3)
+    // with bounded max_tokens = Some(8192) and live-probed capabilities (as on doesagent).
+    let old_provider = LocalModelProvider::new(endpoint.clone(), "reconcile-upgrade".into());
+    let old_binding = old_provider.binding();
+    let (_old_broker, old_handle) = Broker::with_local_provider(old_provider, 1).unwrap();
+    let mut subject = state(store.clone(), agent).unwrap().with_broker(old_handle);
+    subject.max_tokens = Some(8192);
+    subject.model_capabilities = Some(Arc::new(ProviderCapabilities {
+        binding: old_binding.clone(),
+        max_context_tokens: Some(409_600),
+        vision: None,
+    }));
+    let attempt = arm(&mut subject).await;
+    let old_plan_ref = attempt.input_plan_ref.clone();
+    let old_plan_bytes = store.cas.read_object(&old_plan_ref.digest).unwrap();
+    let old_context_revision = subject.step.context_revision;
+    let old_input = super::super::frozen_input(&store, &subject.step).unwrap();
+    assert_eq!(old_input.payload.max_tokens, Some(8192));
+    assert_eq!(
+        old_input.context.capabilities.as_ref().map(|c| &c.binding),
+        Some(&old_binding)
+    );
+    store.mark_subject_request_dispatched(attempt.request_id).unwrap();
+    receipt(&subject, &attempt, InferenceStatus::Failed, TerminationKind::Unknown);
+    drop(subject);
+    drop(store);
+
+    // Reopen transitions AwaitingModel -> RetryPending(DispatchLost) and halts.
+    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
+    let (_b1, h1) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint.clone(), "reconcile-upgrade".into()),
+        1,
+    )
+    .unwrap();
+    let subject = state(store.clone(), agent).unwrap().with_broker(h1);
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        super::super::run_subject_loop(subject, CancellationToken::new()),
+    )
+    .await
+    .expect("reopen halts on dispatch_lost")
+    .expect_err("unreconciled dispatch_lost must halt");
+    assert!(err.to_string().contains("unreconciled dispatch debt"), "err={err}");
+
+    // Operator explicitly reconciles the DispatchLost step.
+    let reconciled = store
+        .reconcile_subject_dispatch_debt(agent, "upgraded timeout to 600000ms and unbounded max_tokens")
+        .unwrap();
+    assert_eq!(reconciled.state, SubjectStepState::RetryPending);
+    assert_eq!(reconciled.input_plan_ref.as_ref(), Some(&old_plan_ref));
+
+    // Upgraded Local binding (request_timeout_ms: Some(600000), serializer_revision: 4)
+    // and unbounded subject max_tokens = None.
+    let upgraded_provider = LocalModelProvider::new(endpoint, "reconcile-upgrade".into())
+        .with_request_timeout_ms(600_000)
+        .unwrap();
+    let upgraded_binding = upgraded_provider.binding();
+    assert_ne!(Some(&upgraded_binding), old_input.provider_binding.as_ref());
+    let (broker, handle) = Broker::with_local_provider(upgraded_provider, 2).unwrap();
+    let broker_task = tokio::spawn(broker.run());
+    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle);
+    subject.max_tokens = None;
+    let cancel = CancellationToken::new();
+    let loop_task = tokio::spawn(super::super::run_subject_loop(subject, cancel.clone()));
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let (head, _) = store.load_subject(agent).unwrap();
+            if head.committed_step_no >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("operator-reconciled step must re-bind S0 and commit");
+    cancel.cancel();
+    let stopped = tokio::time::timeout(Duration::from_secs(10), loop_task)
+        .await
+        .expect("loop settles cleanly after cancel");
+    assert!(matches!(&stopped, Ok(Ok(()))), "unexpected stop: {stopped:?}");
+    server.abort();
+    broker_task.abort();
+
+    let wire = wires_rx.try_recv().expect("rebound retry must reach upgraded provider");
+    assert!(
+        wire.get("max_tokens").is_none(),
+        "upgraded unbounded max_tokens must take effect on wire: {wire}"
+    );
+    let attempts = store.subject_request_attempts_for_step(agent, attempt.step_id).unwrap();
+    assert_eq!(attempts.len(), 2, "must preserve original attempt and arm rebound attempt");
+    assert_eq!(attempts[0].request_id, attempt.request_id);
+    assert_eq!(attempts[0].input_plan_ref, old_plan_ref, "original attempt input_plan_ref stays immutable");
+    assert_eq!(store.cas.read_object(&old_plan_ref.digest).unwrap(), old_plan_bytes);
+
+    let rebound_attempt = &attempts[1];
+    assert_ne!(rebound_attempt.request_id, attempt.request_id);
+    assert_ne!(rebound_attempt.input_plan_ref, old_plan_ref);
+    let (head, _) = store.load_subject(agent).unwrap();
+    let committed = store.get_step(&head.branch_id, attempt.step_id).unwrap().unwrap();
+    assert_eq!(committed.state, SubjectStepState::Committed);
+    assert_eq!(committed.input_plan_ref.as_ref(), Some(&rebound_attempt.input_plan_ref));
+    assert_eq!(committed.context_revision, old_context_revision);
+    let rebound_input = super::super::frozen_input(&store, &committed).unwrap();
+    assert_eq!(rebound_input.provider_binding.as_ref(), Some(&upgraded_binding));
+    assert_eq!(rebound_input.provider_selection.binding.as_ref(), Some(&upgraded_binding));
+    assert_eq!(
+        rebound_input
+            .context
+            .capabilities
+            .as_ref()
+            .map(|c| (&c.binding, c.max_context_tokens)),
+        Some((&upgraded_binding, Some(409_600))),
+        "same physical endpoint+model upgrade must refresh capabilities.binding so frozen_input succeeds on reopen"
+    );
+    assert_eq!(rebound_input.payload.max_tokens, None);
+
+    // Rebinding onto a different model must drop stale capabilities rather than misattributing them.
+    let mut diff_model_input = rebound_input;
+    let other_binding =
+        LocalModelProvider::new("http://127.0.0.1:1".into(), "other-model".into()).binding();
+    super::super::rebind_operator_reconciled_input(&mut diff_model_input, &other_binding, None);
+    assert_eq!(diff_model_input.provider_binding.as_ref(), Some(&other_binding));
+    assert_eq!(diff_model_input.provider_selection.binding.as_ref(), Some(&other_binding));
+    assert!(diff_model_input.context.capabilities.is_none());
+}
+
+#[tokio::test]
+async fn non_reconciled_binding_mismatch_fails_closed_and_store_refuses_mutated_input_plan() {
+    use shenko_types::error::ShenkoError;
+
+    // Part A: Preparing step with mismatched upgraded binding fails closed.
+    let (_dir_a, store_a, agent_a) = fixture();
+    let (_old_b_a, old_h_a) = Broker::with_local_provider(
+        LocalModelProvider::new("http://127.0.0.1:1".into(), "mismatch-prep".into()),
+        1,
+    )
+    .unwrap();
+    let mut subject_a = state(store_a.clone(), agent_a).unwrap().with_broker(old_h_a);
+    let cancel_a = CancellationToken::new();
+    cancel_a.cancel();
+    execute_step(1, &[], &mut subject_a, &cancel_a).await.unwrap();
+    assert_eq!(subject_a.step.state, SubjectStepState::Preparing);
+    let prep_plan_ref = subject_a.step.input_plan_ref.clone().unwrap();
+
+    let upgraded_a = LocalModelProvider::new("http://127.0.0.1:1".into(), "mismatch-prep".into())
+        .with_request_timeout_ms(600_000)
+        .unwrap();
+    let (_upg_b_a, upg_h_a) = Broker::with_local_provider(upgraded_a, 1).unwrap();
+    let mut subject_a = state(store_a.clone(), agent_a).unwrap().with_broker(upg_h_a);
+    let err_a = execute_step(1, &[], &mut subject_a, &CancellationToken::new())
+        .await
+        .unwrap_err();
+    match err_a {
+        ShenkoError::Protocol(p) => assert_eq!(p.code, "MODEL_PROVIDER_BINDING_MISMATCH"),
+        other => panic!("expected MODEL_PROVIDER_BINDING_MISMATCH for Preparing, got {other:?}"),
+    }
+    assert_eq!(subject_a.step.state, SubjectStepState::Preparing);
+    assert_eq!(subject_a.step.input_plan_ref.as_ref(), Some(&prep_plan_ref));
+    assert!(store_a.subject_request_attempts_for_step(agent_a, subject_a.step.step_id).unwrap().is_empty());
+
+    // Part B: RetryPending(NeverDispatched) fails closed on mismatch AND store
+    // refuses mutated input_plan_ref without OperatorReconciled evidence.
+    let (dir_b, store_b, agent_b) = fixture();
+    let (_old_b_b, old_h_b) = Broker::with_local_provider(
+        LocalModelProvider::new("http://127.0.0.1:1".into(), "mismatch-retry".into()),
+        1,
+    )
+    .unwrap();
+    let mut subject_b = state(store_b.clone(), agent_b).unwrap().with_broker(old_h_b);
+    let attempt_b = arm(&mut subject_b).await;
+    let orig_plan_ref = attempt_b.input_plan_ref.clone();
+    drop(subject_b);
+    drop(store_b);
+
+    let store_b = Arc::new(Store::open(dir_b.join("store.db"), dir_b.join("cas")).unwrap());
+    let (_reopen_b, reopen_h) = Broker::with_local_provider(
+        LocalModelProvider::new("http://127.0.0.1:1".into(), "mismatch-retry".into()),
+        1,
+    )
+    .unwrap();
+    let mut subject_b = state(store_b.clone(), agent_b).unwrap().with_broker(reopen_h);
+    execute_step(1, &[], &mut subject_b, &CancellationToken::new()).await.unwrap();
+    assert_eq!(subject_b.step.state, SubjectStepState::RetryPending);
+    assert_eq!(subject_b.step.input_plan_ref.as_ref(), Some(&orig_plan_ref));
+
+    let upgraded_b = LocalModelProvider::new("http://127.0.0.1:1".into(), "mismatch-retry".into())
+        .with_request_timeout_ms(600_000)
+        .unwrap();
+    let upgraded_binding_b = upgraded_b.binding();
+    let (_upg_b_b, upg_h_b) = Broker::with_local_provider(upgraded_b, 1).unwrap();
+    let mut subject_b = state(store_b.clone(), agent_b).unwrap().with_broker(upg_h_b);
+    let err_b = execute_step(1, &[], &mut subject_b, &CancellationToken::new())
+        .await
+        .unwrap_err();
+    match err_b {
+        ShenkoError::Protocol(p) => assert_eq!(p.code, "MODEL_PROVIDER_BINDING_MISMATCH"),
+        other => panic!("expected MODEL_PROVIDER_BINDING_MISMATCH for NeverDispatched, got {other:?}"),
+    }
+    assert_eq!(subject_b.step.input_plan_ref.as_ref(), Some(&orig_plan_ref));
+    assert_eq!(store_b.subject_request_attempts_for_step(agent_b, attempt_b.step_id).unwrap().len(), 1);
+
+    // Store layer must also refuse direct input_plan_ref mutation on RetryPending(NeverDispatched).
+    let (head_b, mut mutated_step) = store_b.load_subject(agent_b).unwrap();
+    let mut mutated_input = super::super::frozen_input(&store_b, &mutated_step).unwrap();
+    mutated_input.provider_binding = Some(upgraded_binding_b);
+    let mutated_ref = store_b
+        .cas
+        .seal_object(
+            &serde_json::to_vec(&mutated_input).unwrap(),
+            "application/json",
+            "input_plans",
+            "subject_step_input",
+            mutated_input.schema_version,
+        )
+        .unwrap()
+        .object;
+    assert_ne!(mutated_ref, orig_plan_ref);
+    let expected_rev = mutated_step.record_revision;
+    let new_req_id = EntityId::new();
+    mutated_step.state = SubjectStepState::AwaitingModel;
+    mutated_step.active_request_id = Some(new_req_id);
+    mutated_step.input_plan_ref = Some(mutated_ref.clone());
+    mutated_step.record_revision = RecordRevision(expected_rev.0 + 1);
+    let mutated_attempt = SubjectRequestAttempt {
+        schema_version: 1,
+        request_id: new_req_id,
+        attempt_id: EntityId::new(),
+        agent_id: agent_b,
+        step_id: mutated_step.step_id,
+        send_id: None,
+        state: SubjectRequestState::Armed,
+        input_plan_ref: mutated_ref,
+        payload_digest: Digest::blake3(&serde_json::to_vec(&mutated_input.payload).unwrap()),
+        provider_binding_digest: Digest::blake3(&serde_json::to_vec(&mutated_input.provider_binding).unwrap()),
+        terminal: None,
+        created_commit: CommitRef::new(EntityId::nil(), LedgerSeq::ZERO),
+    };
+    let store_err = store_b
+        .upsert_step_arming_request(&mutated_step, &head_b, expected_rev, None, &mutated_attempt)
+        .unwrap_err();
+    assert!(
+        matches!(store_err, ShenkoError::Conflict(_)),
+        "store must refuse mutated input_plan_ref without OperatorReconciled, got {store_err:?}"
+    );
+}
+
+#[tokio::test]
 async fn broker_admission_rejection_stops_with_durable_primary_cause() {
     use shenko_types::error::{ErrorScope, RetryStrategy, ShenkoError};
 
