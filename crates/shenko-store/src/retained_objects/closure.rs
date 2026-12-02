@@ -26,6 +26,7 @@ enum ValueReading {
     Reason,
     Termination,
     Source,
+    Raw,
 }
 
 impl ValueReading {
@@ -33,6 +34,7 @@ impl ValueReading {
         match (self, key) {
             (Self::Reason, "termination") => Self::Termination,
             (Self::Termination, "source") => Self::Source,
+            (_, "raw_response") => Self::Raw,
             _ => Self::Generic,
         }
     }
@@ -197,18 +199,29 @@ impl Reader<'_> {
                     self.reference(RetentionReference {
                         digest, object: None, required: false, storage: RetentionStorage::OptionalDigest, origin: origin.clone(),
                     });
+                } else if reading == ValueReading::Raw {
+                    // A raw_response is a JSON body or joined raw SSE frames.
+                    // The frames are verbatim transport text, not one JSON
+                    // document, so no JSON discipline applies here.
+                } else if text.starts_with("[raw event ")
+                    && text.lines().next().is_some_and(|header| header.ends_with(']'))
+                {
+                    // The context projection wraps each raw event in one
+                    // header line plus the original JSON payload. Audit the
+                    // payload, never the envelope line itself.
+                    if let Some((_, payload)) = text.split_once('\n') {
+                        if matches!(payload.trim_start().as_bytes().first(), Some(b'{' | b'[')) {
+                            self.json(payload.as_bytes(), origin, true, depth + 1, None);
+                        }
+                    }
                 } else if matches!(text.trim_start().as_bytes().first(), Some(b'{' | b'[')) {
                     // cognition_baselines.row_values and canonical Cell::Text
-                    // embed original SQL JSON in strings. This retention-only
-                    // over-approximation grants no graph/execution authority to
-                    // transport, a native receipt reader or opaque CAS content.
-                    // Free-text JSON string fields (e.g. `[raw event ...]`
-                    // prompts or multi-line SSE `raw_response` streams) may
-                    // legitimately begin with `{` or `[` without being a single
-                    // JSON document, so nested string descent is best-effort
-                    // (`required = false`); declared JSON SQL columns and
-                    // top-level CAS JSON objects remain `required = true`.
-                    self.json(text.as_bytes(), origin, false, depth + 1, None);
+                    // embed original SQL JSON in strings. Named raw_response
+                    // values and raw event envelopes are admitted by their own
+                    // rules above. This retention-only over-approximation
+                    // grants no graph/execution authority to transport, a
+                    // native receipt reader or opaque CAS content.
+                    self.json(text.as_bytes(), origin, true, depth + 1, None);
                 }
             }
             _ => {}

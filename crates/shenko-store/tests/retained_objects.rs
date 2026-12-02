@@ -174,3 +174,63 @@ fn non_json_strings_starting_with_brackets_in_cas_objects_are_not_gaps() -> Resu
     assert!(bad_report.gaps.iter().any(|gap| gap.kind == "invalid_json_carrier"));
     Ok(())
 }
+
+#[test]
+fn raw_response_frames_and_event_envelopes_keep_the_closure_complete() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let database = directory.path().join("shenko.db");
+    let cas = directory.path().join("cas");
+    let store = Store::open(database.clone(), cas.clone())?;
+    let session = EntityId::new();
+    let event = EntityId::new();
+    // Joined raw SSE frames: one chunk, one usage frame, and the terminator.
+    let raw_response = "{\"id\":\"chunk-1\",\"delta\":\"hi\"}\n\
+                        {\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}\n\
+                        [DONE]\n";
+    // The context projection envelope: one header line, then the original JSON.
+    let envelope = "[raw event evt-1 kind=message original_role=user]\n\
+                    {\"build_id\":\"b-1\",\"schema_version\":1}\n";
+    let data = serde_json::to_string(&serde_json::json!({
+        "response": {"raw_response": raw_response},
+        "context": [envelope],
+    }))?;
+    let mut batch = WriteBatch::new();
+    batch.raw_session_upserts.push(RawSession {
+        session_id: session, agent_id: EntityId::new(), started_at: "2026-11-16T00:00:00Z".into(), data: "{}".into(),
+    });
+    batch.session_event_upserts.push(RawSessionEvent {
+        event_id: event, session_id: session, seq: 0, event_type: "retention_observation".into(),
+        role: "system".into(), data,
+    });
+    store.commit(batch)?;
+    let report = Store::inspect_retained_objects(&database, &cas, RetentionLimits::default())?;
+    assert!(report.complete, "{:?}", report.gaps);
+    Ok(())
+}
+
+#[test]
+fn event_envelope_payload_still_receives_json_discipline() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let database = directory.path().join("shenko.db");
+    let cas = directory.path().join("cas");
+    let store = Store::open(database.clone(), cas.clone())?;
+    let session = EntityId::new();
+    let event = EntityId::new();
+    // A well-formed envelope header does not hide a truncated JSON payload.
+    let envelope = "[raw event evt-2 kind=message original_role=user]\n\
+                    {\"build_id\":\n";
+    let data = serde_json::to_string(&serde_json::json!({"context": [envelope]}))?;
+    let mut batch = WriteBatch::new();
+    batch.raw_session_upserts.push(RawSession {
+        session_id: session, agent_id: EntityId::new(), started_at: "2026-11-16T00:00:00Z".into(), data: "{}".into(),
+    });
+    batch.session_event_upserts.push(RawSessionEvent {
+        event_id: event, session_id: session, seq: 0, event_type: "retention_observation".into(),
+        role: "system".into(), data,
+    });
+    store.commit(batch)?;
+    let report = Store::inspect_retained_objects(&database, &cas, RetentionLimits::default())?;
+    assert!(!report.complete);
+    assert!(report.gaps.iter().any(|gap| gap.kind == "invalid_json_carrier"), "{:?}", report.gaps);
+    Ok(())
+}
