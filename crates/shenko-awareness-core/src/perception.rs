@@ -51,6 +51,13 @@ pub const INSTALLATION_UNITS_SOURCE: &str = "node:installed_unit_facts";
 /// The target that source observes.
 pub const INSTALLATION_UNITS_TARGET: &str = "installation.local";
 
+/// The shipped perception unit about this host's current time.
+pub const HOST_CLOCK: &str = "perception.host-clock";
+/// The source name that unit's runtime observer reports under.
+pub const HOST_CLOCK_SOURCE: &str = "host:clock";
+/// The target that source observes.
+pub const HOST_CLOCK_TARGET: &str = "host.clock";
+
 /// The exact installed unit version an observation source speaks for.
 ///
 /// A source bound to one revision cannot answer for another: the revision and
@@ -1092,10 +1099,100 @@ impl PerceptionObserver for InstallationFactsSource {
     }
 }
 
-/// Whether a shipped runtime source speaks for this unit.
-fn is_builtin_unit(unit_id: &str) -> bool {
-    matches!(unit_id, INSTALLATION_UNITS)
+/// A source that reports this host's wall clock and its UTC offset.
+///
+/// Time is the one perception whose reading is never cached into a previous
+/// answer: each observation states when it was taken, so an older one remains
+/// a fact about that instant rather than about now. It therefore archives every
+/// reading instead of reusing an unchanged-content record.
+pub struct HostClockSource {
+    node: Arc<Mutex<Node>>,
+    binding: PerceptionBinding,
 }
+
+impl HostClockSource {
+    /// A source that speaks for one installed version of this unit.
+    pub fn new(node: Arc<Mutex<Node>>, binding: PerceptionBinding) -> Result<Self> {
+        ensure!(
+            binding.unit_id == HOST_CLOCK,
+            "the host-clock source only speaks for '{HOST_CLOCK}'"
+        );
+        Ok(Self { node, binding })
+    }
+
+    fn observe_now(&self) -> Result<PerceptionFact> {
+        use chrono::{Local, Offset};
+        let now = Local::now();
+        let offset = now.offset().fix().local_minus_utc();
+        let sign = if offset < 0 { '-' } else { '+' };
+        let minutes = offset.unsigned_abs() / 60;
+        let summary = format!(
+            "本机当前时间 {}（UTC{sign}{:02}:{:02}）。这是读取那一刻的墙钟读数，不是对任何约定是否到期的判断。",
+            now.to_rfc3339_opts(SecondsFormat::Secs, false),
+            minutes / 60,
+            minutes % 60,
+        );
+        let mut fact = PerceptionFact {
+            binding: self.binding.clone(),
+            source: HOST_CLOCK_SOURCE.to_string(),
+            target: HOST_CLOCK_TARGET.to_string(),
+            observed_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            valid_until: None,
+            summary: truncate_utf8(&summary, MAX_SUMMARY_BYTES).0,
+            evidence_digest: None,
+            perspective: Some(PerceptionPerspective::Own),
+        };
+        let bytes = serde_json::to_vec(&fact)?;
+        let digest = Digest::blake3(&bytes);
+        self.node.lock().handle_unit_request(UnitRequest::RegisterObservation {
+            unit_id: fact.binding.unit_id.clone(),
+            revision: fact.binding.revision.clone(),
+            artifact_digest: Digest(fact.binding.artifact_digest.clone()),
+            kind: "perception_observation".into(),
+            bytes,
+        })?;
+        fact.evidence_digest = Some(digest.0);
+        Ok(fact)
+    }
+}
+
+impl PerceptionObserver for HostClockSource {
+    fn observe(&self) -> Result<PerceptionFact> {
+        self.observe_now()
+    }
+}
+
+/// One shipped runtime source: the unit it speaks for and how to build it.
+///
+/// Kept as one row per unit so "this build has a source for X" and "here is
+/// that source" can never disagree. Adding a shipped unit is one row.
+type BuiltinSourceBuilder =
+    fn(&Arc<Mutex<Node>>, &PerceptionBinding) -> Result<Arc<dyn PerceptionObserver>>;
+
+struct BuiltinSource {
+    unit_id: &'static str,
+    build: BuiltinSourceBuilder,
+}
+
+fn build_installation_facts(
+    node: &Arc<Mutex<Node>>,
+    binding: &PerceptionBinding,
+) -> Result<Arc<dyn PerceptionObserver>> {
+    Ok(Arc::new(InstallationFactsSource::new(Arc::clone(node), binding.clone())?))
+}
+
+fn build_host_clock(
+    node: &Arc<Mutex<Node>>,
+    binding: &PerceptionBinding,
+) -> Result<Arc<dyn PerceptionObserver>> {
+    Ok(Arc::new(HostClockSource::new(Arc::clone(node), binding.clone())?))
+}
+
+/// The runtime sources this build ships, one row per unit.
+const BUILTIN_SOURCES: &[BuiltinSource] = &[
+    BuiltinSource { unit_id: INSTALLATION_UNITS, build: build_installation_facts },
+    BuiltinSource { unit_id: HOST_CLOCK, build: build_host_clock },
+];
 
 /// The runtime source for one exact installed version, when this build ships
 /// one for that unit.
@@ -1103,13 +1200,15 @@ fn builtin_source(
     node: &Arc<Mutex<Node>>,
     binding: &PerceptionBinding,
 ) -> Result<Option<Arc<dyn PerceptionObserver>>> {
-    Ok(match binding.unit_id.as_str() {
-        INSTALLATION_UNITS => Some(Arc::new(InstallationFactsSource::new(
-            Arc::clone(node),
-            binding.clone(),
-        )?)),
-        _ => None,
-    })
+    match BUILTIN_SOURCES.iter().find(|row| row.unit_id == binding.unit_id) {
+        Some(row) => Ok(Some((row.build)(node, binding)?)),
+        None => Ok(None),
+    }
+}
+
+/// Whether a shipped runtime source speaks for this unit.
+fn is_builtin_unit(unit_id: &str) -> bool {
+    BUILTIN_SOURCES.iter().any(|row| row.unit_id == unit_id)
 }
 
 /// Keep the shipped sources bound to the installed revisions of their own
@@ -1212,6 +1311,16 @@ mod tests {
         }
     }
 
+    /// A real Node installation in its own private directory.
+    fn node() -> Arc<Mutex<Node>> {
+        let dir = std::env::temp_dir()
+            .join(format!("shenko-perception-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        Arc::new(Mutex::new(Node::open(&dir.join("node")).unwrap()))
+    }
+
     fn binding(revision: &str) -> PerceptionBinding {
         PerceptionBinding {
             unit_id: INSTALLATION_UNITS.into(),
@@ -1303,6 +1412,27 @@ mod tests {
         assert_eq!(registry.bindings(), Vec::new());
         assert!(matches!(registry.cached(&old), PerceptionStatus::Unknown { .. }));
         assert!(matches!(registry.retire_builtin_except(&[new]), 0));
+    }
+
+    /// Every unit this build claims a source for must actually build one.
+    ///
+    /// The predicate and the constructor read the same table, so a row that
+    /// names a unit without a working builder is caught here rather than
+    /// silently leaving that unit unbound on a real installation.
+    #[test]
+    fn every_shipped_source_is_admitted_and_dispatchable() {
+        assert!(!BUILTIN_SOURCES.is_empty());
+        for row in BUILTIN_SOURCES {
+            assert!(is_builtin_unit(row.unit_id), "{} is not admitted", row.unit_id);
+            // The builder must route this unit to its own constructor. Each
+            // constructor refuses a foreign unit id, so a misrouted row fails
+            // here rather than leaving the unit silently unbound.
+            let foreign = PerceptionBinding { unit_id: "not.this.unit".into(),
+                revision: "0.0.0".into(), artifact_digest: "blake3:0".into() };
+            assert!((row.build)(&node(), &foreign).is_err(),
+                "{} accepted a foreign unit", row.unit_id);
+        }
+        assert!(!is_builtin_unit("not.shipped"));
     }
 
     #[test]

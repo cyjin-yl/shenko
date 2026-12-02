@@ -3674,7 +3674,11 @@ fn canonical_direct_native_chain_retains_original_e1_and_only_one_effect() -> Re
         let frozen: serde_json::Value = serde_json::from_slice(&store.cas.read_object(&reference.digest)?)?;
         assert!(frozen["rows"]["tables"].as_array().context("native transition tables")?.iter()
             .all(|table| table["before"]["table"]["name"] != "native_capacity_history"));
-        let row_schema = if phase == "native.complete.recovered" { 6 } else { 4 };
+        let row_schema = match phase {
+            "native.claim" => 4,
+            "native.arm_and_dispatch" | "native.complete.recovered" => 6,
+            _ => anyhow::bail!("unexpected native capacity phase {phase}"),
+        };
         assert_eq!(frozen["rows"]["schema_version"], row_schema);
         let creator = frozen["rows"]["tables"].as_array().context("native transition tables")?.iter()
             .find(|table| table["before"]["table"]["name"] == "subject_steps").context("creator point witness")?;
@@ -3798,7 +3802,7 @@ fn canonical_direct_native_chain_retains_original_e1_and_only_one_effect() -> Re
     let arm_objects = source.admission_objects(&arm.admission.payload_ref)?;
     let envelope: serde_json::Value = serde_json::from_slice(&source.cas.read_object(&arm.admission.payload_ref.digest)?)?;
     let arm_ref: ObjectRef = serde_json::from_value(envelope["action"]["transition_ref"].clone())?;
-    assert_eq!(arm_ref.codec.major, 4);
+    assert_eq!(arm_ref.codec.major, 6);
     // Independent receivers preserve each refused chosen fact. A concurrent
     // logical-key collision and a JSON UUID alias under another physical PK
     // must both invalidate absence; neither failure is repaired for reuse.
@@ -4072,7 +4076,7 @@ fn canonical_direct_native_chain_retains_original_e1_and_only_one_effect() -> Re
     let delayed_arm = chosen()?;
     let envelope: serde_json::Value = serde_json::from_slice(&reopened.cas.read_object(&delayed_arm.admission.payload_ref.digest)?)?;
     let delayed_ref: ObjectRef = serde_json::from_value(envelope["action"]["transition_ref"].clone())?;
-    assert_eq!(delayed_ref.codec.major, 4);
+    assert_eq!(delayed_ref.codec.major, 6);
     let original_path = reopened.cas.verified_object_path(&implementation_object)?;
     let saved_path = dir.join("temporarily-unavailable-implementation");
     std::fs::rename(&original_path, &saved_path)?;

@@ -420,7 +420,17 @@ pub fn stage_artifact_file(
 ) -> Result<StagedArtifact> {
     let mut file =
         File::open(path).with_context(|| format!("open artifact {}", path.display()))?;
-    let mut reader = BufReader::with_capacity(ARTIFACT_STREAM_BUFFER, &mut file);
+    stage_artifact_reader(store, &mut file, sha256)
+}
+
+/// Stage an already-open, bounded source without reopening a caller's path.
+/// The live plugin installer passes the exact bytes it verified.
+pub fn stage_artifact_reader(
+    store: &dyn ToolContentStore,
+    input: &mut impl Read,
+    sha256: Option<String>,
+) -> Result<StagedArtifact> {
+    let mut reader = BufReader::with_capacity(ARTIFACT_STREAM_BUFFER, input);
     let mut hasher = blake3::Hasher::new();
     let mut objects: Vec<ObjectRef> = Vec::new();
     let mut total = 0u64;

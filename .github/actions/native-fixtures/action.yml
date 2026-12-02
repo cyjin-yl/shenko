@@ -1,5 +1,5 @@
 name: Native test prerequisites
-description: Install the pinned DSH runtime and retain native fixture data in the job workspace.
+description: Install native prerequisites, provision private OpenSSH, and retain fixture evidence.
 runs:
   using: composite
   steps:
@@ -33,6 +33,7 @@ runs:
             'SHENKO_NATIVE_ARTIFACT_ROOT': 'native-artifacts',
             'SHENKO_PTY_WRITE_EVIDENCE': 'pty-write',
             'SHENKO_UPDATE_BUILD_EVIDENCE': 'update-build',
+            'SHENKO_TMUX_EVIDENCE_ROOT': 'remote-tmux',
         }
         # Some process fixtures require a fresh, absent path and create it
         # themselves. Only provision roots whose contracts require existence.
@@ -50,3 +51,9 @@ runs:
             for key, value in bindings.items():
                 output.write(f'{key}={value}\n')
         PY
+    - name: Provision and authenticate the isolated tmux SSH target
+      shell: bash
+      run: >-
+        python3 scripts/ci/remote_tmux_ssh.py start
+        --evidence-root "$GITHUB_WORKSPACE/.ci/evidence/remote-tmux"
+        --github-env "$GITHUB_ENV"

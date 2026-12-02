@@ -218,7 +218,15 @@ pub async fn complete_handoff(path: PathBuf, digest: String, data_dir: PathBuf) 
                 // A reported error is not proof the candidate CAS failed.
                 // Complete any committed publication before choosing whom
                 // to restart, and never restore an old selector/epoch.
-                service.finish_committed_handoff(agent)?;
+                // The original command failure must survive a separate
+                // failure while completing any already committed selector.
+                private_write(&data_dir.join(format!("update-handoff-{}-error-{}.json", request.request_id, EntityId::new())),
+                    &serde_json::to_vec(&serde_json::json!({"request_digest": digest,
+                        "stage": "execute_failed_before_completion", "error": format!("{error:#}"),
+                        "source_selector": request.source_selector}))?)
+                    .with_context(|| format!("handoff command failed: {error:#}; retaining its primary error failed"))?;
+                service.finish_committed_handoff(agent)
+                    .with_context(|| format!("handoff command failed: {error:#}; committed completion also failed"))?;
                 let current_store = crate::runtime_bootstrap::open_installation_store(&data_dir)?;
                 let current = current_store.activation_selector(agent)?.context("recovery selector missing")?;
                 private_write(&data_dir.join(format!("update-handoff-{}-error-{}.json", request.request_id, EntityId::new())),
@@ -269,7 +277,14 @@ fn exec_selected(data_dir: &Path, selector: &shenko_types::activation::Activatio
         let error = std::process::Command::new(&route.artifact_path).arg("--data-dir").arg(data_dir).arg("start")
             .env("SHENKO_INHERITED_RUNTIME_OWNER", fd.to_string())
             .env("SHENKO_SELECTED_LAUNCH_REVISION", selector.selector_revision.to_string()).exec();
-        return Err(error).context("selected successor exec failed; committed selector remains recoverable");
+        // This process is the only witness: a committed selector with no
+        // successor is otherwise indistinguishable from a crash.
+        let failure = format!("selected successor exec failed: {error}");
+        let _ = private_write(&data_dir.join(format!("update-handoff-exec-failed-{}.json", EntityId::new())),
+            serde_json::to_string(&serde_json::json!({"generation":selector.generation,
+                "selector_revision":selector.selector_revision,"active_epoch":selector.active_epoch,
+                "artifact_path":route.artifact_path,"error":failure.clone()}))?.as_bytes());
+        return Err(anyhow::anyhow!(failure)).context("committed selector remains recoverable");
     }
     #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))] {
         let _ = owner;

@@ -605,13 +605,12 @@ impl Store {
         position.attempt_id = Some(plan.attempt.attempt_id);
         let evidence_fact = if matches!(plan.phase, NativeT2Phase::Complete { .. }) {
             let conn = crate::timing::measure("sqlite.mutex_wait", || self.ledger.conn.lock());
-            let reference =
+            let evidence =
                 self.native_completion_evidence(&conn, &plan.task, &plan.operation, &plan.attempt)?;
-            if let Some(reference) = &reference {
-                let (_, original) = self.read_native_evidence_fact(&conn, reference)?;
-                position.expected_steps.push(original.creator);
-            }
-            reference
+            evidence.map(|(reference, creator)| {
+                position.expected_steps.push(creator);
+                reference
+            })
         } else {
             None
         };

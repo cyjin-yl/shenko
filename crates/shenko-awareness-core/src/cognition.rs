@@ -506,6 +506,10 @@ pub fn seed_packages() -> Result<Vec<CognitionPackage>> {
             include_str!("../seed-perception/installation-units/PERCEPTION.md"),
         ),
         (
+            "seed-perception/host-clock/PERCEPTION.md",
+            include_str!("../seed-perception/host-clock/PERCEPTION.md"),
+        ),
+        (
             "seed-awareness/subject-frame/AWARENESS.md",
             include_str!("../seed-awareness/subject-frame/AWARENESS.md"),
         ),
@@ -1873,6 +1877,27 @@ mod tests {
         let disclosure = catalog.disclosure().unwrap();
         assert!(disclosure.contains("观察："), "{disclosure}");
         assert!(!disclosure.contains("FIXTURE-BODY-MUST-NOT-BE-DISCLOSED"), "{disclosure}");
+    }
+
+    #[test]
+    fn the_shipped_host_clock_unit_reports_this_hosts_time() {
+        let catalog = installed(crate::perception::HOST_CLOCK, UnitKind::Perception);
+        assert!(matches!(card(&catalog, crate::perception::HOST_CLOCK).perception,
+            Some(PerceptionStatus::Unknown { .. })));
+        crate::perception::bind_builtin_perception_sources(
+            Arc::clone(catalog.node()), catalog.perception()).unwrap();
+        let Some(PerceptionStatus::Observed { fact }) =
+            card(&catalog, crate::perception::HOST_CLOCK).perception else {
+            panic!("the shipped host-clock source did not produce a fact")
+        };
+        assert_eq!(fact.binding.unit_id, crate::perception::HOST_CLOCK);
+        assert_eq!(fact.source, crate::perception::HOST_CLOCK_SOURCE);
+        assert_eq!(fact.target, crate::perception::HOST_CLOCK_TARGET);
+        // The reading must carry the offset, otherwise the same digits mean
+        // different instants on two hosts.
+        assert!(fact.summary.contains("UTC+") || fact.summary.contains("UTC-"),
+            "{}", fact.summary);
+        assert!(fact.evidence_digest.is_some());
     }
 
     #[test]

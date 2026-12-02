@@ -105,6 +105,15 @@ impl Store {
         fact: &NativeEvidenceFact,
     ) -> Result<(), ShenkoError> {
         self.verify_native_arm_fact(conn, &fact.arm)?;
+        self.verify_anchored_native_source_applications(conn, fact)
+    }
+
+    /// Verify anchored E1 dependencies after this validation has authenticated T1.
+    pub(crate) fn verify_anchored_native_source_applications(
+        &self,
+        conn: &Connection,
+        fact: &NativeEvidenceFact,
+    ) -> Result<(), ShenkoError> {
         for reference in fact.source.iter().map(|source| &source.evidence_ref)
             .chain(fact.predecessor_ref.iter())
         {

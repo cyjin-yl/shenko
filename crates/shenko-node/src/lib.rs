@@ -39,6 +39,13 @@ pub use cognition::*;
 
 pub const MAX_NODE_REQUEST: usize = 16 * 1024 * 1024;
 
+/// How long a read-only inspection waits for a concurrent writer.
+///
+/// The writer already waits this long. A reader that waited zero turned every
+/// overlapping write into an immediate `SQLITE_BUSY`, so a step that only
+/// wanted the installed unit facts failed with "database is locked".
+const INSPECT_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 const SCHEMA: u32 = 1; // Record/wire schema; storage migrations are separate.
 const STORAGE_SCHEMA: u32 = 10;
 const APPLICATION_ID: u32 = 0x53484e4b; // SHNK, not a filename-based adoption rule.
@@ -343,7 +350,13 @@ impl InstalledUnitFactsReader {
             let database = self.database.as_ref()
                 .context("installation facts require a file-backed Node")?;
             let directory = database.parent().context("Node database has no directory")?;
-            *connection = Some(Node::open_inspect_with_timeout(directory, std::time::Duration::ZERO)?
+            // A reader shares the database file with the installation writer.
+            // Opening with a zero busy timeout turns any concurrent write into
+            // an immediate SQLITE_BUSY, which surfaces as a storage error on the
+            // step that only wanted the installed units. Wait the same bounded
+            // interval the writer waits; a genuinely stuck writer still fails
+            // closed after that interval instead of hanging the subject.
+            *connection = Some(Node::open_inspect_with_timeout(directory, INSPECT_BUSY_TIMEOUT)?
                 .context("Node installation is no longer present")?);
         }
         let node = connection.as_ref().context("installation facts reader has no connection")?;
@@ -1634,4 +1647,57 @@ fn assignment(tx: &Transaction<'_>, ticket: &Ticket) -> Result<()> {
         params![ticket.task_id.to_string(), ticket.epoch, term, epoch],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod facts_reader_tests {
+    use super::*;
+
+    fn private_directory() -> std::path::PathBuf {
+        let root = std::env::temp_dir()
+            .join(format!("shenko-facts-reader-{}-{}", std::process::id(), EntityId::new()));
+        // The installation admits only a private, non-symlink directory.
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        root
+    }
+
+    /// A reader must wait for a concurrent writer instead of failing immediately.
+    ///
+    /// Before this fix the reader opened with a zero busy timeout, so a write
+    /// that held the database for even a millisecond made the reader return
+    /// `SQLITE_BUSY`; a subject step that only wanted the installed unit facts
+    /// then failed with "database is locked".
+    #[test]
+    fn reader_waits_for_a_concurrent_writer() {
+        let root = private_directory();
+        let node = Node::open(&root).unwrap();
+        let reader = node.installed_unit_facts_reader();
+        // A second connection holds the write lock for longer than a zero-timeout
+        // reader would tolerate, then releases it.
+        let writer = Connection::open_with_flags(
+            root.join("node.sqlite3"),
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let held = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            writer.execute_batch("COMMIT").unwrap();
+        });
+        let facts = reader.read().unwrap();
+        held.join().unwrap();
+        // A fresh installation has no installed units, but the read must succeed.
+        assert!(facts.is_empty());
+        drop(reader);
+        drop(node);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The configured wait is the writer's wait, not zero.
+    #[test]
+    fn inspect_wait_matches_the_writer() {
+        assert_eq!(INSPECT_BUSY_TIMEOUT, std::time::Duration::from_secs(5));
+    }
 }

@@ -30,7 +30,8 @@ use crate::{
         NATIVE_SETTLEMENT_ONLY, memo_flag, memo_uuid,
     },
     control_transition::{
-        Cell, MAX_IMAGE_BYTES, NATIVE_OPERATION_READ_SCHEMA, NATIVE_SUBJECT_READ_SCHEMA,
+        Cell, MAX_IMAGE_BYTES, NATIVE_DIRECT_COMPLETION_READ_SCHEMA, NATIVE_OPERATION_READ_SCHEMA,
+        NATIVE_SUBJECT_READ_SCHEMA,
         NativeReadSelector, PreparedTransition, RowTransition, RowTransitionInput, TableTransition,
     },
     native_facts::{CanonicalFact, narrow_task_read, validate_task_read},
@@ -38,6 +39,12 @@ use crate::{
 };
 
 const CODEC: &str = "store-native-arm-transition";
+
+/// Only new direct T1 codecs may follow ordinary S1 progress. Retained plans
+/// keep the predecessor semantics they had when the action was prepared.
+pub(crate) fn allows_head_progress(reference: &ObjectRef) -> bool {
+    reference.codec.name == CODEC && matches!(reference.codec.major, 6 | 7)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -113,6 +120,11 @@ impl ArmPlan {
                 operation_id: self.operation.operation_id,
             },
         ]
+    }
+
+    fn direct_read_selectors(&self, head: &SubjectBranchHead) -> [NativeReadSelector; 3] {
+        let [operation, attempt] = self.read_selectors();
+        [operation, attempt, NativeReadSelector::DirectCompletionHead { agent_id: head.agent_id }]
     }
 
     fn position(&self) -> String {
@@ -259,6 +271,14 @@ fn json_row<T: serde::de::DeserializeOwned>(
 }
 
 impl ArmTransition {
+    fn read_selectors(&self) -> Vec<NativeReadSelector> {
+        if self.rows.schema_version == NATIVE_DIRECT_COMPLETION_READ_SCHEMA {
+            self.plan.direct_read_selectors(&self.rows.original_head).to_vec()
+        } else {
+            self.plan.read_selectors().to_vec()
+        }
+    }
+
     fn read_table(&self, name: &str) -> Result<&TableTransition, ShenkoError> {
         let tables = self
             .rows
@@ -271,8 +291,8 @@ impl ArmTransition {
         };
         if name == "tasks" && self.canonical_claim.is_some() {
             validate_task_read(table, &self.plan.task)?;
-        } else if self.rows.schema_version == NATIVE_OPERATION_READ_SCHEMA
-            && self.plan.read_selectors().iter().any(|selector| table.read_selector.as_ref() == Some(selector))
+        } else if matches!(self.rows.schema_version, NATIVE_OPERATION_READ_SCHEMA | NATIVE_DIRECT_COMPLETION_READ_SCHEMA)
+            && self.read_selectors().iter().any(|selector| table.read_selector.as_ref() == Some(selector))
         {
             // validate() binds this exact predicate set to the typed plan.
         } else if !table.complete_read {
@@ -310,7 +330,8 @@ impl ArmTransition {
     fn validate_absence(&self) -> Result<(), ShenkoError> {
         let plan = &self.plan;
         let operations = self.read_table("operations")?;
-        if self.rows.schema_version == NATIVE_OPERATION_READ_SCHEMA && !operations.before.rows.is_empty() {
+        if matches!(self.rows.schema_version, NATIVE_OPERATION_READ_SCHEMA | NATIVE_DIRECT_COMPLETION_READ_SCHEMA)
+            && !operations.before.rows.is_empty() {
             return Err(invalid("T1 original operation predicate is not absent"));
         }
         for row in operations.before.rows.values() {
@@ -327,7 +348,8 @@ impl ArmTransition {
             }
         }
         let attempts = self.read_table("attempts")?;
-        if self.rows.schema_version == NATIVE_OPERATION_READ_SCHEMA && !attempts.before.rows.is_empty() {
+        if matches!(self.rows.schema_version, NATIVE_OPERATION_READ_SCHEMA | NATIVE_DIRECT_COMPLETION_READ_SCHEMA)
+            && !attempts.before.rows.is_empty() {
             return Err(invalid("T1 original attempt predicate is not absent"));
         }
         for row in attempts.before.rows.values() {
@@ -358,17 +380,16 @@ impl ArmTransition {
         let head = &rows.original_head;
         let plan = &self.plan;
         plan.validate(head)?;
-        rows.validate_native_read_selectors(&plan.read_selectors())?;
+        rows.validate_native_read_selectors(&self.read_selectors())?;
         if self.canonical_claim.is_some()
-            && (!plan.native_dispatch
-                || memo_uuid(&plan.task, NATIVE_OPERATION_ID) != Some(plan.operation.operation_id))
+            && memo_uuid(&plan.task, NATIVE_OPERATION_ID) != Some(plan.operation.operation_id)
         {
             return Err(invalid(
-                "direct claim continuation must arm its original operation and dispatch together",
+                "direct claim continuation must arm its original operation",
             ));
         }
         let position = plan.position();
-        if !matches!(rows.schema_version, 1 | NATIVE_SUBJECT_READ_SCHEMA | NATIVE_OPERATION_READ_SCHEMA)
+        if !matches!(rows.schema_version, 1 | NATIVE_SUBJECT_READ_SCHEMA | NATIVE_OPERATION_READ_SCHEMA | NATIVE_DIRECT_COMPLETION_READ_SCHEMA)
             || (rows.schema_version != 1 && self.canonical_claim.is_none())
             || rows.action_id != admission.action_id
             || rows.action_id
@@ -567,8 +588,10 @@ impl Store {
         position.key = plan.position();
         position.operation_id = Some(plan.operation.operation_id);
         position.attempt_id = Some(plan.attempt.attempt_id);
-        let canonical_claim = if native_dispatch
-            && memo_uuid(&plan.task, NATIVE_OPERATION_ID) == Some(plan.operation.operation_id)
+        // Both public T1 entry points continue the same original first claim.
+        // Whether this call also commits its dispatch marker changes the exact
+        // writes, not which sibling tasks its frozen request depends on.
+        let canonical_claim = if memo_uuid(&plan.task, NATIVE_OPERATION_ID) == Some(plan.operation.operation_id)
         {
             let conn = crate::timing::measure("sqlite.mutex_wait", || self.ledger.conn.lock());
             self.direct_native_claim(&conn, &plan.task)?
@@ -643,7 +666,7 @@ impl Store {
                 let [creator] = position.expected_steps.as_slice() else {
                     return Err(invalid("direct T1 requires its original creator"));
                 };
-                self.capture_direct_native_transition(&tx, input, &plan.task, creator, &plan.read_selectors(), evaluate)?
+                self.capture_direct_native_transition(&tx, input, &plan.task, creator, &plan.direct_read_selectors(head), evaluate)?
             } else {
                 self.capture_row_transition(&tx, input, None, evaluate)?
             };
@@ -653,7 +676,9 @@ impl Store {
             let bytes = serde_json::to_vec(&transition)?;
             if bytes.len() > MAX_IMAGE_BYTES { return Err(conflict("T1 exceeds the 64 MiB admission budget")); }
             let transition_ref = self.cas.seal_object(&bytes, "application/json", "commit-authority", CODEC,
-                if canonical_claim.is_some() { 4 } else { 1 })?.object;
+                if canonical_claim.is_some() {
+                    if plan.native_dispatch { 6 } else { 7 }
+                } else { 1 })?.object;
             let payload_ref = self.cas.seal_object(&serde_json::to_vec(&serde_json::json!({
                 "schema_version":1,"kind":"store.control_admission","head":head,
                 "source_ledger_id":self.ledger.ledger_id(),"predecessor_ref":predecessor_ref,
@@ -741,7 +766,7 @@ impl Store {
     }
 
     fn read_arm_transition(&self, reference: &ObjectRef) -> Result<ArmTransition, ShenkoError> {
-        if !matches!(reference.codec.major, 1..=4) {
+        if !matches!(reference.codec.major, 1..=7) {
             return Err(invalid("unsupported transition type or size"));
         }
         crate::native_facts::typed_json(reference, CODEC, reference.codec.major)?;
@@ -750,9 +775,15 @@ impl Store {
             return Err(invalid("transition bytes differ"));
         }
         let transition: ArmTransition = serde_json::from_slice(&bytes).map_err(invalid)?;
+        // Codecs 6/7 add ordinary S1 progress to paired/arm-only direct T1.
+        // Retained codecs 1–5 keep their exact head and permission semantics;
+        // neither preparation recovery nor a new reader upgrades old facts.
         if (reference.codec.major >= 2) != transition.canonical_claim.is_some()
+            || (matches!(reference.codec.major, 2..=4 | 6) && !transition.plan.native_dispatch)
+            || (matches!(reference.codec.major, 5 | 7) && transition.plan.native_dispatch)
             || transition.rows.schema_version != match reference.codec.major {
-                4 => NATIVE_OPERATION_READ_SCHEMA,
+                6 | 7 => NATIVE_DIRECT_COMPLETION_READ_SCHEMA,
+                4 | 5 => NATIVE_OPERATION_READ_SCHEMA,
                 3 => NATIVE_SUBJECT_READ_SCHEMA,
                 _ => 1,
             }

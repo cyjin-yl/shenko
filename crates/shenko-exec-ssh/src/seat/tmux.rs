@@ -34,7 +34,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
-use shenko_store::{LocalTmuxIdentity, SeatCapability, SeatLocation};
+use shenko_store::{RemoteTmuxIdentity, SeatCapability, SeatLocation, TmuxProcessIdentity};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Adapter version bound into durable seat records.
@@ -123,7 +123,7 @@ impl TmuxSeatAdapter {
             pane.current_command
         );
         let host = self.seat.host_label();
-        let (pane, local_identity, start_token) = if self.local {
+        let (pane, local_identity, remote_identity, start_token) = if self.local {
             let (verified_pane, identity) = self.seat.local_pane_identity(&pane.pane_id).await?;
             ensure!(
                 verified_pane.pane_pid == pane.pane_pid
@@ -132,9 +132,15 @@ impl TmuxSeatAdapter {
                 "local tmux occupant changed during pane resolution"
             );
             let token = serde_json::to_string(&identity)?;
-            (verified_pane, Some(identity), Some(token))
+            (verified_pane, Some(identity), None, Some(token))
         } else {
-            (pane, None, None)
+            let (verified_pane, identity) = self.seat.remote_pane_identity(&pane.pane_id).await?;
+            ensure!(verified_pane.pane_pid == pane.pane_pid
+                && verified_pane.current_command == pane.current_command
+                && verified_pane.cwd == pane.cwd,
+                "remote tmux occupant changed during pane resolution");
+            let token = serde_json::to_string(&identity)?;
+            (verified_pane, None, Some(Box::new(identity)), Some(token))
         };
         let handle = SeatHandle {
             location_id: pane.pane_id.clone(),
@@ -159,6 +165,7 @@ impl TmuxSeatAdapter {
             cwd: pane.cwd.clone(),
             current_command: pane.current_command.clone(),
             local_identity,
+            remote_identity,
         };
         Ok(ResolvedTmuxPane {
             pane,
@@ -183,30 +190,53 @@ impl TmuxSeatAdapter {
             host: "local".into(), session: pane.session, window: pane.window,
             pane: pane.pane, pane_id: pane.pane_id, cwd: pane.cwd,
             current_command: pane.current_command, local_identity: Some(identity),
+            remote_identity: None,
         })
     }
 
-    async fn check_local_handle(&self, handle: &SeatHandle) -> Result<bool> {
-        let expected = local_handle_identity(handle)?;
-        let (pane, identity) = self.seat.local_pane_identity(&handle.location_id).await?;
-        Ok(!pane.dead
-            && identity == expected
+    async fn check_handle(&self, handle: &SeatHandle) -> Result<bool> {
+        ensure!(handle.host == self.seat.host_label(), "tmux SSH target changed");
+        let (pane, matches) = if self.local {
+            let expected = local_handle_identity(handle)?;
+            let (pane, identity) = self.seat.local_pane_identity(&handle.location_id).await?;
+            (pane, identity == expected)
+        } else {
+            let expected = remote_handle_identity(handle)?;
+            ensure!(self.seat.remote_trust_digest()? == expected.known_hosts_digest,
+                "remote tmux SSH trust changed");
+            let (pane, identity) = self.seat.remote_pane_identity(&handle.location_id).await?;
+            (pane, identity == expected)
+        };
+        Ok(!pane.dead && matches
+            && pane.pane_id == handle.location_id
             && handle.current_command.as_deref() == Some(pane.current_command.as_str())
             && handle.cwd.as_deref() == Some(pane.cwd.as_str()))
     }
 }
 
-/// Local tmux uses the existing start-token slot for a typed full identity;
-/// managed and remote adapters keep their existing token contracts.
-pub(crate) fn local_handle_identity(handle: &SeatHandle) -> Result<LocalTmuxIdentity> {
+/// tmux uses the existing start-token slot for the original typed identity.
+pub(crate) fn local_handle_identity(handle: &SeatHandle) -> Result<TmuxProcessIdentity> {
     ensure!(handle.adapter == SeatAdapterId::Tmux && handle.host == "local",
         "handle is not a local tmux observation");
     let process = handle.process_identity.as_ref()
         .ok_or_else(|| anyhow::anyhow!("local tmux process identity unavailable"))?;
-    let identity: LocalTmuxIdentity = serde_json::from_str(process.start_token.as_deref()
+    let identity: TmuxProcessIdentity = serde_json::from_str(process.start_token.as_deref()
         .ok_or_else(|| anyhow::anyhow!("local tmux incarnation token unavailable"))?)?;
     identity.validate()?;
     ensure!(process.pid == Some(identity.pane_pid), "local tmux pid/token mismatch");
+    Ok(identity)
+}
+
+pub(crate) fn remote_handle_identity(handle: &SeatHandle) -> Result<RemoteTmuxIdentity> {
+    ensure!(handle.adapter == SeatAdapterId::Tmux && handle.host != "local",
+        "handle is not a remote tmux observation");
+    let process = handle.process_identity.as_ref()
+        .ok_or_else(|| anyhow::anyhow!("remote tmux process identity unavailable"))?;
+    let identity: RemoteTmuxIdentity = serde_json::from_str(process.start_token.as_deref()
+        .ok_or_else(|| anyhow::anyhow!("original remote tmux incarnation token unavailable"))?)?;
+    identity.validate()?;
+    ensure!(identity.foreground.is_some(), "original remote foreground identity unavailable");
+    ensure!(process.pid == Some(identity.process.pane_pid), "remote tmux pid/token mismatch");
     Ok(identity)
 }
 
@@ -216,7 +246,7 @@ mod local_identity_tests {
 
     #[test]
     fn local_handle_requires_complete_original_token_and_matching_pid() -> Result<()> {
-        let identity = LocalTmuxIdentity { boot_id: "boot-a".into(), pane_pid: 41,
+        let identity = TmuxProcessIdentity { boot_id: "boot-a".into(), pane_pid: 41,
             pane_start_ticks: 123, server_pid: 20, server_start_ticks: 80,
             socket_path: "/owned/tmux.sock".into() };
         let mut handle = SeatHandle {
@@ -282,7 +312,12 @@ impl SeatAdapter for TmuxSeatAdapter {
                     "local tmux discovery changed during identity observation");
                 Some(serde_json::to_string(&identity)?)
             } else {
-                None
+                let (pane, identity) = self.seat.remote_pane_identity(&agent.pane.pane_id).await?;
+                ensure!(pane.pane_pid == agent.pane.pane_pid
+                    && pane.current_command == agent.pane.current_command
+                    && pane.cwd == agent.pane.cwd,
+                    "remote tmux discovery changed during identity observation");
+                Some(serde_json::to_string(&identity)?)
             };
             handles.push(SeatHandle {
                 location_id: agent.pane.pane_id.clone(),
@@ -303,45 +338,21 @@ impl SeatAdapter for TmuxSeatAdapter {
     }
 
     async fn transport_live(&self, seat: &SeatHandle) -> Result<bool> {
-        if self.local {
-            return self.check_local_handle(seat).await;
-        }
-        match self.seat.resolve_pane(&seat.location_id).await {
-            Ok(pane) => {
-                if pane.dead {
-                    return Ok(false);
-                }
-                if let Some(expected_cmd) = seat.current_command.as_deref()
-                    && !expected_cmd.is_empty()
-                    && pane.current_command != expected_cmd
-                {
-                    return Ok(false);
-                }
-                if let Some(expected_pid) = seat.process_identity.as_ref().and_then(|p| p.pid)
-                    && expected_pid > 0
-                    && pane.pane_pid != expected_pid
-                {
-                    return Ok(false);
-                }
-                Ok(true)
-            }
+        match self.check_handle(seat).await {
+            Ok(live) => Ok(live),
             Err(error) if error.downcast_ref::<SeatRefusal>().is_some() => Ok(false),
             Err(error) => Err(error),
         }
     }
 
     async fn observe(&self, seat: &SeatHandle) -> Result<SeatObservation> {
-        if self.local {
-            ensure!(self.check_local_handle(seat).await?, "local tmux occupant changed");
-        }
+        ensure!(self.check_handle(seat).await?, "tmux occupant changed");
         let capture = self.seat.capture_pane(&seat.location_id).await?;
-        if self.local {
-            ensure!(self.check_local_handle(seat).await?, "local tmux occupant changed during capture");
-            ensure!(capture.pane.pane_pid == seat.process_identity.as_ref().and_then(|p| p.pid).unwrap_or(0)
-                && capture.pane.current_command == seat.current_command.as_deref().unwrap_or("")
-                && capture.pane.cwd == seat.cwd.as_deref().unwrap_or(""),
-                "local tmux capture does not match the attached occupant");
-        }
+        ensure!(self.check_handle(seat).await?, "tmux occupant changed during capture");
+        ensure!(capture.pane.pane_pid == seat.process_identity.as_ref().and_then(|p| p.pid).unwrap_or(0)
+            && capture.pane.current_command == seat.current_command.as_deref().unwrap_or("")
+            && capture.pane.cwd == seat.cwd.as_deref().unwrap_or(""),
+            "tmux capture does not match the attached occupant");
         let mut screen = TerminalScreen::new(
             capture.pane.width.max(1).min(u32::from(u16::MAX)) as u16,
             capture.pane.height.max(1).min(u32::from(u16::MAX)) as u16,
@@ -372,11 +383,7 @@ impl SeatAdapter for TmuxSeatAdapter {
         observed_seat.current_command = Some(capture.pane.current_command.clone());
         observed_seat.process_identity = Some(ProcessIdentity {
             pid: Some(capture.pane.pane_pid),
-            start_token: if self.local {
-                seat.process_identity.as_ref().and_then(|p| p.start_token.clone())
-            } else {
-                None
-            },
+            start_token: seat.process_identity.as_ref().and_then(|p| p.start_token.clone()),
             executable: Some(capture.pane.current_command.clone()),
         });
         Ok(SeatObservation {
@@ -423,16 +430,11 @@ impl SeatAdapter for TmuxSeatAdapter {
                 reason: "问题已超过声明的截止时间，拒绝向过期提示发送按键".into(),
             });
         }
-        if self.local {
-            match self.check_local_handle(seat).await {
-                Ok(true) => {}
-                Ok(false) | Err(_) => {
-                    return Ok(SeatPreflight::Refused {
-                        kind: PreflightRefusalKind::StateChanged,
-                        reason: "本地 tmux pane 进程身份、前台程序或工作目录已变化，拒绝写入".into(),
-                    });
-                }
-            }
+        if !self.check_handle(seat).await.unwrap_or(false) {
+            return Ok(SeatPreflight::Refused {
+                kind: PreflightRefusalKind::StateChanged,
+                reason: "tmux pane 进程身份、SSH 信任、前台程序或工作目录已变化，拒绝写入".into(),
+            });
         }
         // Re-read the live pane. tmux has no atomic "check the question and
         // type", so the only honest guard is a fresh capture immediately
@@ -550,12 +552,12 @@ impl SeatAdapter for TmuxSeatAdapter {
             .current_command
             .clone()
             .ok_or_else(|| anyhow::anyhow!("seat 没有记录前台程序，拒绝写入"))?;
-        if self.local && !self.check_local_handle(seat).await.unwrap_or(false) {
+        if !self.check_handle(seat).await.unwrap_or(false) {
             return Ok(SeatResponse {
                 adapter: SeatAdapterId::Tmux,
                 transport: AnswerTransport::TerminalInput,
                 confirmation: AnswerConfirmation::NotSent {
-                    reason: "写入前复核本地 tmux 进程身份失败，未发送任何按键".into(),
+                    reason: "写入前复核 tmux 原进程身份失败，未发送任何按键".into(),
                 },
                 detail: None,
             });
@@ -584,12 +586,12 @@ impl SeatAdapter for TmuxSeatAdapter {
             .current_command
             .clone()
             .ok_or_else(|| anyhow::anyhow!("seat 没有记录前台程序，拒绝写入"))?;
-        if self.local && !self.check_local_handle(seat).await.unwrap_or(false) {
+        if !self.check_handle(seat).await.unwrap_or(false) {
             return Ok(SeatResponse {
                 adapter: SeatAdapterId::Tmux,
                 transport: AnswerTransport::TerminalInput,
                 confirmation: AnswerConfirmation::NotSent {
-                    reason: "写入前复核本地 tmux 进程身份失败，未发送任何文本".into(),
+                    reason: "写入前复核 tmux 原进程身份失败，未发送任何文本".into(),
                 },
                 detail: None,
             });
@@ -610,12 +612,12 @@ impl SeatAdapter for TmuxSeatAdapter {
             .current_command
             .clone()
             .ok_or_else(|| anyhow::anyhow!("seat 没有记录前台程序，拒绝写入"))?;
-        if self.local && !self.check_local_handle(seat).await.unwrap_or(false) {
+        if !self.check_handle(seat).await.unwrap_or(false) {
             return Ok(SeatResponse {
                 adapter: SeatAdapterId::Tmux,
                 transport: AnswerTransport::TerminalInput,
                 confirmation: AnswerConfirmation::NotSent {
-                    reason: "中断前复核本地 tmux 进程身份失败，未发送中断按键".into(),
+                    reason: "中断前复核 tmux 原进程身份失败，未发送中断按键".into(),
                 },
                 detail: None,
             });
