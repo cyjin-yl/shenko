@@ -45,6 +45,8 @@ crc32fast = "1"
 shenko-kernel = { path = "../shenko-kernel" }
 shenko-compact-budget = { path = "../shenko-compact-budget" }
 shenko-channel-napcat = { path = "../shenko-channel-napcat" }
+# The receive-only encounter channel, to prove it leaves the prompt unchanged.
+shenko-encounter = { path = "../shenko-encounter" }
 shenko-node = { path = "../shenko-node" }
 parking_lot = { workspace = true }
 rusqlite = { workspace = true }

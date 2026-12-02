@@ -337,6 +337,8 @@ impl Server {
             .arg("start")
             .arg("--port")
             .arg(port.to_string())
+            // No ambient encounter peer may enter this journey's exact step accounting.
+            .env("SHENKO_ENCOUNTER_LAN", "off")
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr))

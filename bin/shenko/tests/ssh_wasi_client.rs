@@ -136,6 +136,8 @@ impl Fixture {
         drop(listener);
         let mut command = self.cli();
         command.args(["start", "--port"]).arg(port.to_string());
+        // No ambient encounter peer may enter this journey's exact step accounting.
+        command.env("SHENKO_ENCOUNTER_LAN", "off");
         let mut process = OwnedProcess::spawn(&mut command, &self.logs(), "bootstrap")?;
         let started = Instant::now();
         // Same real /health and SIGINT lifecycle as the existing CLI consumer

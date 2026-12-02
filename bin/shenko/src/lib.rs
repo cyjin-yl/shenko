@@ -27,6 +27,7 @@ mod runtime_bootstrap;
 mod runtime_branches;
 mod runtime_channels;
 mod runtime_cognition;
+mod runtime_encounter;
 #[cfg(test)]
 mod runtime_perception;
 mod runtime_consumers;
@@ -117,6 +118,11 @@ pub enum Command {
         /// Explicit native SSH target installation; no ambient identity discovery.
         #[arg(long)]
         ssh_targets: Option<PathBuf>,
+        /// Listen for signed Shenko cards on the LAN multicast group on this
+        /// port, or `off`. Listen-only: this runtime sends nothing.
+        #[arg(long, env = "SHENKO_ENCOUNTER_LAN",
+            default_value_t = EncounterLan(Some(shenko_encounter::LAN_PORT)))]
+        encounter_lan: EncounterLan,
     },
     /// Show or edit the instance's name, soul and personality.
     /// Every edit is a new revision of the same agent; history is kept.
@@ -225,6 +231,33 @@ pub enum Command {
     },
 }
 
+/// The operator's encounter LAN setting: a UDP port to listen on, or `off`.
+/// It controls listening only; the channel and its recorded encounters stay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncounterLan(pub Option<u16>);
+
+impl std::str::FromStr for EncounterLan {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        if value == "off" {
+            return Ok(Self(None));
+        }
+        match value.parse::<u16>() {
+            Ok(port) if port > 0 => Ok(Self(Some(port))),
+            _ => Err(format!("expected `off` or a UDP port from 1 to 65535, got {value:?}")),
+        }
+    }
+}
+
+impl std::fmt::Display for EncounterLan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(port) => write!(f, "{port}"),
+            None => f.write_str("off"),
+        }
+    }
+}
 
 /// Parse the process CLI and enter the same owned host used by embeddings.
 pub fn run_cli() -> Result<()> {

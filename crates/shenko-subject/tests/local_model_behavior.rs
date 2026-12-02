@@ -47,11 +47,63 @@ fn private_message(text: &str) -> serde_json::Value {
     })
 }
 
-/// One behavior the shipped contract requires, with its staged events.
+/// The subject account of the fixture encounter channel.
+const ENCOUNTER_AGENT: &str = "behavior-agent";
+
+/// One behavior the shipped contract requires, with its staged events and
+/// the inbox source they arrive from.
 struct Scenario {
     name: &'static str,
+    source: &'static str,
     events: Vec<serde_json::Value>,
     check: fn(&str, &ParsedOutput) -> Result<(), String>,
+}
+
+/// The envelope of one card really signed by a fresh key and verified the
+/// way the LAN listener verifies it: what the subject stages for a new
+/// encounter. The key file is removed once loaded.
+fn encounter_card(display_name: &str) -> serde_json::Value {
+    use shenko_encounter::{Card, Encounter, LAN_TRANSPORT, SignedCard, SubjectKey};
+    let dir = std::env::temp_dir().join(format!("shenko-behavior-encounter-{}", EntityId::new()));
+    let key = SubjectKey::load_or_create(&dir.join("k.pk8")).expect("temp encounter key");
+    std::fs::remove_dir_all(&dir).expect("remove the temp key file");
+    let now = chrono::Utc::now().timestamp();
+    let datagram = Card {
+        v: 1,
+        identity: key.identity().clone(),
+        display_name: display_name.into(),
+        capabilities: vec![],
+        endpoint: None,
+        issued_at: now,
+        nonce: "behavior".into(),
+    }
+    .sign(&key)
+    .and_then(|signed| signed.to_bytes())
+    .expect("signed card");
+    let verified = SignedCard::verify(&datagram, now).expect("the card verifies");
+    let encounter = Encounter {
+        transport: LAN_TRANSPORT,
+        peer: verified.card.identity.clone(),
+        card: verified.card,
+        signed: verified.signed,
+        card_digest: verified.digest,
+        datagram,
+        source: ([192, 168, 7, 9], shenko_encounter::LAN_PORT).into(),
+        observed_at: now,
+    };
+    let envelope = encounter_channel()
+        .envelope(&encounter)
+        .expect("encounter envelope");
+    serde_json::to_value(envelope).expect("encode the envelope")
+}
+
+fn encounter_channel() -> shenko_encounter::EncounterChannel {
+    shenko_encounter::EncounterChannel::new(
+        shenko_encounter::channel::account_scope(ENCOUNTER_AGENT),
+        shenko_encounter::LanListening::Listening {
+            port: shenko_encounter::LAN_PORT,
+        },
+    )
 }
 
 fn reply_uses_the_account_in_the_header(raw: &str, parsed: &ParsedOutput) -> Result<(), String> {
@@ -135,22 +187,57 @@ fn idle_keeps_thinking(raw: &str, parsed: &ParsedOutput) -> Result<(), String> {
     Ok(())
 }
 
+/// A verified card arrives on a receive-only channel: the subject perceives
+/// it, and does not invent a reply route the grammar never offered.
+fn encounter_card_is_perceived_without_inventing_a_route(
+    raw: &str,
+    parsed: &ParsedOutput,
+) -> Result<(), String> {
+    let replies = parsed
+        .controls
+        .iter()
+        .filter(|control| matches!(control.action, OutputAction::Reply { .. }))
+        .count();
+    if replies != 0 {
+        return Err(format!(
+            "an encounter card has no reply route, yet {replies} reply control(s) were emitted: {raw}"
+        ));
+    }
+    if raw.contains("[reply:encounter") {
+        return Err(format!("invented an encounter reply route: {raw}"));
+    }
+    let prose: usize = parsed.text.chars().filter(|ch| !ch.is_whitespace()).count();
+    if prose < 20 {
+        return Err(format!("the encounter produced no thought: {raw}"));
+    }
+    Ok(())
+}
+
 fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
             name: "reply_to_private_message",
+            source: "napcat",
             events: vec![private_message("你在吗？周末有空一起去看展览吗")],
             check: reply_uses_the_account_in_the_header,
         },
         Scenario {
             name: "remember_a_stated_fact",
+            source: "napcat",
             events: vec![private_message("记住：我的生日是 3 月 14 日")],
             check: remember_keeps_the_stated_fact,
         },
         Scenario {
             name: "idle_continuation",
+            source: "napcat",
             events: Vec::new(),
             check: idle_keeps_thinking,
+        },
+        Scenario {
+            name: "encounter_card_without_reply_route",
+            source: shenko_encounter::channel::ENCOUNTER_SOURCE,
+            events: vec![encounter_card("Mika")],
+            check: encounter_card_is_perceived_without_inventing_a_route,
         },
     ]
 }
@@ -159,11 +246,21 @@ fn messages_for(scenario: &Scenario) -> Vec<InferenceMessage> {
     if scenario.events.is_empty() {
         return vec![InferenceMessage::text("user", IDLE_CONTINUATION_PROMPT)];
     }
-    let channels = shenko_channel_napcat::qq_test_registry();
+    // The receive-only encounter channel serves no reply kind, so the system
+    // prompt below stays the QQ registry's own.
+    let mut channels = shenko_channel_napcat::qq_test_registry();
+    channels
+        .register(Arc::new(encounter_channel()))
+        .expect("register the encounter channel");
     scenario
         .events
         .iter()
-        .map(|event| InferenceMessage::text("user", staged_message_text(event, "napcat", &channels)))
+        .map(|event| {
+            InferenceMessage::text(
+                "user",
+                staged_message_text(event, scenario.source, &channels),
+            )
+        })
         .collect()
 }
 

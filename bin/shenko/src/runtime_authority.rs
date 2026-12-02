@@ -593,6 +593,7 @@ pub fn restart_command(command: &crate::Command) -> Option<crate::Command> {
         napcat_cli_url,
         channels_config,
         ssh_targets,
+        encounter_lan,
     } = command
     else {
         return None;
@@ -610,6 +611,7 @@ pub fn restart_command(command: &crate::Command) -> Option<crate::Command> {
         napcat_cli_url: napcat_cli_url.clone(),
         channels_config: channels_config.clone(),
         ssh_targets: ssh_targets.clone(),
+        encounter_lan: *encounter_lan,
     })
 }
 

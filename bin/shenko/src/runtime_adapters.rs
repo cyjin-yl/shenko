@@ -99,33 +99,14 @@ pub(super) async fn install(
             });
         }
         for ledger in adapters.ingress().iter().cloned() {
-            let delivery_store = Arc::clone(store);
-            let failure_store = Arc::clone(store);
-            let delivery_registry = channel_registry.clone();
-            let delivery_inbox = subject_inbox.sender();
-            let delivery_cancel = adapter_cancel.clone();
-            tokio::spawn(async move {
-                if let Err(error) = run_adapter_ingress(
-                    ledger,
-                    delivery_registry,
-                    delivery_store,
-                    adapter_agent,
-                    delivery_inbox,
-                    delivery_cancel,
-                )
-                .await
-                {
-                    journal_channel_error(
-                        &failure_store,
-                        adapter_agent,
-                        "channel_ingress_admission_failed",
-                        "shenko::channel_admission",
-                        error.to_string(),
-                        serde_json::json!({}),
-                    );
-                    tracing::error!(err=%error, "adapter ingress delivery stopped; events stay pending");
-                }
-            });
+            spawn_ledger_delivery(
+                ledger,
+                channel_registry.clone(),
+                store,
+                adapter_agent,
+                subject_inbox.sender(),
+                adapter_cancel.clone(),
+            );
         }
         // Health is a live observation, so a state change is written
         // as a new fact. The startup fact above already names the
@@ -180,6 +161,38 @@ pub(super) async fn install(
     }
 
     Ok(())
+}
+
+/// Deliver one plugin-owned durable ingress ledger into the subject.
+///
+/// The loop admits what the ledger holds and acknowledges a row only after
+/// the subject's disposition commit. If it stops, the failure is journaled
+/// and the events stay pending in the ledger for the next runtime.
+pub(super) fn spawn_ledger_delivery(
+    ledger: shenko_channel_adapters::SharedAdapterIngress,
+    registry: shenko_types::channel::ChannelRegistry,
+    store: &Arc<shenko_store::Store>,
+    agent_id: shenko_types::ids::EntityId,
+    inbox_tx: tokio::sync::mpsc::Sender<shenko_types::inbox::InboxEvent>,
+    cancel: tokio_util::sync::CancellationToken,
+) {
+    let delivery_store = Arc::clone(store);
+    let failure_store = Arc::clone(store);
+    tokio::spawn(async move {
+        if let Err(error) =
+            run_adapter_ingress(ledger, registry, delivery_store, agent_id, inbox_tx, cancel).await
+        {
+            journal_channel_error(
+                &failure_store,
+                agent_id,
+                "channel_ingress_admission_failed",
+                "shenko::channel_admission",
+                error.to_string(),
+                serde_json::json!({}),
+            );
+            tracing::error!(err=%error, "adapter ingress delivery stopped; events stay pending");
+        }
+    });
 }
 
 /// Admit one channel event from a plugin-owned source (napcat-cli poller or

@@ -372,6 +372,21 @@ fn contract_text_comes_from_the_registry() {
     let none = canonical_system_prompt(&ChannelRegistry::new());
     assert!(none.contains("当前没有注册的回复通道"), "{none}");
     assert!(!none.contains("[reply:"), "{none}");
+
+    // A receive-only channel serves no reply kind, so registering it leaves
+    // the stable prompt byte-identical, with or without other channels.
+    let encounter = || {
+        Arc::new(shenko_encounter::EncounterChannel::new(
+            shenko_encounter::channel::account_scope("agent-1"),
+            shenko_encounter::LanListening::Listening { port: 47077 },
+        ))
+    };
+    let mut qq_and_encounter = qq_test_registry();
+    qq_and_encounter.register(encounter()).unwrap();
+    assert_eq!(canonical_system_prompt(&qq_and_encounter), qq);
+    let mut encounter_only = ChannelRegistry::new();
+    encounter_only.register(encounter()).unwrap();
+    assert_eq!(canonical_system_prompt(&encounter_only), none);
 }
 
 /// Ambiguous descriptors are refused at registration, not at parse time.

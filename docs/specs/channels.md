@@ -452,3 +452,79 @@ Rendering a displaced generation's payload falls back to the durable raw
 `shenko-types::generation::PreparedAttachmentError` is the same single-shot
 attachment rule the provider registry applies. These are source contracts; no
 real platform round-trip or runtime execution is claimed here.
+
+<a id="channel-encounter-receive-only"></a>
+## Implementation appendix: encounter channel, receive-only (2026-12-02)
+
+Decision 0008 §4, step 2a. `crates/shenko-encounter` holds the `encounter`
+channel plugin and the resident LAN listener plugin;
+`bin/shenko/src/runtime_encounter.rs` installs them in both the selected and the
+recovery-only runtime, before the capability tables are read. `shenko
+capabilities` discovery and follower processes never install them, so they
+bind no socket.
+
+- **Source, account, audience.** Every transport shares one inbox source,
+  `encounter`; the transport is `transport_identity_domain` (`lan.multicast`).
+  The account is the subject itself, `encounter:<agent_id>`, so the thread is
+  the same on every node and survives a later key change. The reply target is
+  `{kind: encounter, id: ed25519:<64 hex>, label: 相遇 · <fingerprint>, shape:
+  one_to_one}`, so the thread key is `encounter:<agent_id>|encounter|ed25519:<hex>`.
+- **What is declared.** `actor.own_account` is `Some(false)` only because the
+  card's Ed25519 signature verified under the key it names. `role_grant_ref`
+  is never set: a transport fact never grants administration. `occurred_at` is
+  absent because the card's `issued_at` is the peer's own claim;
+  `received_at` is the local observation second. The display name,
+  capabilities and endpoint appear only as JSON-quoted labels, in
+  `content.text` and in the staged text, so a name holding a newline or a
+  `[reply:…]` line cannot pose as a control line. A `card` segment keeps the
+  exact signed card: its signature, not its freshness, can be checked again
+  from the Store.
+- **One episode, one message.** A peer re-signs every beacon, so every beacon is
+  a distinct verified card. Only a new episode is recorded: per (transport,
+  key), the first sighting since the listener started, the first after more
+  than 600 s unheard, or a change of the public card content. At most 16 new
+  episodes per 60 s and 1024 tracked peers; an over-budget sighting is dropped,
+  counted and reported as one `degraded` health fact per window. These numbers
+  are first estimates. Episode state is in memory, so a restart opens a new
+  episode for a peer that is still present.
+- **Deterministic envelope.** `message_id` is `<peer>/<card sha256>/<observed
+  second>`, and the envelope is a pure function of (account, exact signed card,
+  observed second). Two nodes of one subject that derive the same event id
+  produce byte-identical `inbox_events` originals, so replication never meets
+  a conflicting original; different observations get different ids.
+- **No reply route yet.** `kinds()` and `prompt_names()` are empty, so the reply
+  grammar and the stable system prompt are byte-identical with or without this
+  channel (asserted in `shenko-subject`'s `channel_boundary` test).
+  `resolve_reply` is `None`, `describe` is `UnsupportedTarget` and `dispatch`
+  is `Rejected` with effect none. There is no acceptance predicate because
+  nothing can be sent.
+- **Durable path.** The listener's sink writes each new episode to the plugin's
+  own node-local ingress ledger, `<data_dir>/ingress-encounter-encounter-<agent_id>.sqlite`,
+  before anything else sees it. The ledger's raw record holds the transport,
+  source address, exact datagram and observation second; it is never
+  replicated or sent. The same delivery loop as the adapter ledgers admits the
+  envelope as an `inbox_events` original and wakes the subject, and
+  acknowledges the ledger row only after the subject's disposition commit. A
+  `deferred` disposition is not an acknowledgement.
+- **Health.** `health` channel facts (`listening`, `off`, `unavailable`,
+  `degraded`) are written on transitions only, with detail `{transport, group,
+  port, error, over_budget, rejected}`. A ledger that cannot be opened or a
+  group that cannot be joined becomes `unavailable` plus an
+  `encounter_lan_unavailable` runtime-error journal entry; a listener that
+  stops becomes `unavailable` plus `encounter_listener_stopped`. The runtime
+  keeps running, and the capability notes state the real bind result.
+- **Operator knob.** `shenko start --encounter-lan <PORT|off>`
+  (`SHENKO_ENCOUNTER_LAN`, default 47077) controls listening only; the channel
+  and its recorded encounters stay. It is configuration, not an approval gate.
+  The full-runtime test harnesses set it to `off`.
+- **Pre-existing drift, not changed here.** §4 says a delivered channel message
+  is not an `inbox_events` row, and web §5.2 says the same. Adapter admission
+  (`admit_channel_event` → `retain_inbox_event`) does write an `inbox_events`
+  original, and so does this channel. The IM still reads the staged input in
+  `session_events`.
+- **Evidence level.** Verified on one host: real multicast between processes,
+  the real ledger, recovery-only admission, staging on the real provider wire
+  to a loopback stub, the IM read model, the S1-gated acknowledgement and
+  reopen idempotence ([record](../evidence/encounter-lan-receive-20261202/README.md)).
+  No product Shenko announces its card yet, so two real subjects have not met.
+  How a real model reacts to the staged card has not been observed.
