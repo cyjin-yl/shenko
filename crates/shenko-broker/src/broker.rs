@@ -195,6 +195,46 @@ fn lock_broker_state<'a, T>(state: &'a Mutex<T>, name: &str) -> Result<MutexGuar
     })
 }
 
+fn normalize_legacy_endpoint(url: &str) -> &str {
+    url.trim_end_matches('/')
+}
+
+/// Physical-endpoint identity for legacy (non-profile) bindings during
+/// unknown-debt accounting recovery. Keeps `same_transport()` and `for_binding()`
+/// strict while allowing historical `Local`/`Anthropic` seals whose
+/// `default_max_tokens`, `request_timeout_ms`, `serializer_revision`, or `model`
+/// changed across an upgrade to resolve their physical resource domain.
+fn same_physical_legacy_endpoint(installed: &ProviderBinding, historical: &ProviderBinding) -> bool {
+    match (installed, historical) {
+        (
+            ProviderBinding::Local {
+                base_url: installed_url,
+                allow_invalid_certs: installed_certs,
+                ..
+            },
+            ProviderBinding::Local {
+                base_url: historical_url,
+                allow_invalid_certs: historical_certs,
+                ..
+            },
+        ) => {
+            normalize_legacy_endpoint(installed_url) == normalize_legacy_endpoint(historical_url)
+                && installed_certs == historical_certs
+        }
+        (
+            ProviderBinding::Anthropic {
+                base_url: installed_url,
+                ..
+            },
+            ProviderBinding::Anthropic {
+                base_url: historical_url,
+                ..
+            },
+        ) => normalize_legacy_endpoint(installed_url) == normalize_legacy_endpoint(historical_url),
+        _ => false,
+    }
+}
+
 #[derive(Clone)]
 pub struct BrokerHandle {
     tx: mpsc::UnboundedSender<Submission>,
@@ -279,10 +319,22 @@ impl BrokerHandle {
             Arc::clone(&self.domain)
         } else if let Some(profile) = binding.profile() {
             self.domains.resolve(profile)?
-        } else {
-            let runtime = self.registry.runtime_for(binding)
-                .ok_or_else(|| anyhow!("original legacy binding has no installed resource-domain mapping"))?;
+        } else if let Some(runtime) = self.registry.runtime_for(binding) {
             self.domains.resolve(runtime.profile())?
+        } else if same_physical_legacy_endpoint(&self.binding, binding) {
+            Arc::clone(&self.domain)
+        } else if let Some(runtime) = self
+            .registry
+            .installed_bindings()
+            .into_iter()
+            .find(|installed| same_physical_legacy_endpoint(installed, binding))
+            .and_then(|installed| self.registry.runtime_for(&installed))
+        {
+            self.domains.resolve(runtime.profile())?
+        } else {
+            return Err(anyhow!(
+                "original legacy binding has no installed resource-domain mapping"
+            ));
         };
         let mut allocators = lock_broker_state(&self.domain_kv, "domain_kv")?;
         let kv = Arc::clone(allocators.entry(domain.identity().domain_id).or_insert_with(||
@@ -1686,6 +1738,7 @@ mod tests {
                 }),
                 ratelimit_headers: Vec::new(),
                 citations: Vec::new(),
+                tool_calls: Vec::new(),
             })
         }
 
@@ -1726,6 +1779,7 @@ mod tests {
                     }),
                     ratelimit_headers: Vec::new(),
                     citations: Vec::new(),
+                    tool_calls: Vec::new(),
                 },
                 events: 3,
                 batches: 1,

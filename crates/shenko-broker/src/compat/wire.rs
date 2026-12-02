@@ -725,31 +725,37 @@ fn project_openai_responses(
     stream: bool,
     options: &ReasoningRequestOptions,
 ) -> Result<(serde_json::Value, Vec<(String, String)>)> {
-    let mut input: Vec<serde_json::Value> = Vec::with_capacity(transcript.messages.len());
+    // Pre-scan linearly so only call_ids with an earlier assistant ToolCall and
+    // a later ToolResult emit paired function_call / function_call_output items.
+    // Unpaired or duplicate tool items (e.g. post-rollback/compaction/fork)
+    // degrade cleanly to readable text blocks without dropping ledger history.
+    let mut seen_call_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut paired_calls: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for msg in &transcript.messages {
-        if msg
-            .parts
-            .iter()
-            .any(|p| matches!(p, NormalizedPart::ToolResult { .. }))
-        {
+        if msg.role == "assistant" {
             for part in &msg.parts {
-                if let NormalizedPart::ToolResult {
-                    tool_call_id,
-                    content,
-                    ..
-                } = part
+                if let NormalizedPart::ToolCall { id, .. } = part
+                    && !id.is_empty()
                 {
-                    let output_val = render_responses_tool_output(content)?;
-                    input.push(serde_json::json!({
-                        "type": "function_call_output",
-                        "call_id": tool_call_id,
-                        "output": output_val,
-                    }));
+                    seen_call_ids.insert(id.as_str());
                 }
             }
-            continue;
+        } else {
+            for part in &msg.parts {
+                if let NormalizedPart::ToolResult { tool_call_id, .. } = part
+                    && !tool_call_id.is_empty()
+                    && seen_call_ids.contains(tool_call_id.as_str())
+                {
+                    paired_calls.insert(tool_call_id.as_str());
+                }
+            }
         }
+    }
 
+    let mut emitted_calls: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut emitted_results: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut input: Vec<serde_json::Value> = Vec::with_capacity(transcript.messages.len());
+    for msg in &transcript.messages {
         if msg.role == "assistant" {
             let mut text_blocks = Vec::new();
             let mut call_items = Vec::new();
@@ -764,11 +770,36 @@ fn project_openai_responses(
                             serde_json::Value::String(s) => s.clone(),
                             other => serde_json::to_string(other)?,
                         };
-                        call_items.push(serde_json::json!({
-                            "type": "function_call",
-                            "call_id": id,
-                            "name": name,
-                            "arguments": args,
+                        if !id.is_empty()
+                            && paired_calls.contains(id.as_str())
+                            && emitted_calls.insert(id.as_str())
+                        {
+                            call_items.push(serde_json::json!({
+                                "type": "function_call",
+                                "call_id": id,
+                                "name": name,
+                                "arguments": args,
+                            }));
+                        } else {
+                            text_blocks.push(serde_json::json!({
+                                "type": "output_text",
+                                "text": format!("[unpaired tool call {name} (call_id={id})]: {args}"),
+                            }));
+                        }
+                    }
+                    NormalizedPart::ToolResult {
+                        tool_call_id,
+                        content: result_content,
+                        ..
+                    } => {
+                        let output_val = render_responses_tool_output(result_content)?;
+                        let text_repr = match &output_val {
+                            serde_json::Value::String(s) => s.clone(),
+                            other => serde_json::to_string(other)?,
+                        };
+                        text_blocks.push(serde_json::json!({
+                            "type": "output_text",
+                            "text": format!("[orphaned tool result (call_id={tool_call_id})]: {text_repr}"),
                         }));
                     }
                     other => {
@@ -794,19 +825,37 @@ fn project_openai_responses(
             continue;
         }
 
-        let role = if msg.is_system_like() {
-            if compat.supports_developer_role.value {
-                "developer"
-            } else {
-                "system"
-            }
-        } else {
-            msg.role.as_str()
-        };
-
+        let mut tool_output_items = Vec::new();
         let mut content = Vec::with_capacity(msg.parts.len());
         for part in &msg.parts {
             match part {
+                NormalizedPart::ToolResult {
+                    tool_call_id,
+                    content: result_content,
+                    ..
+                } => {
+                    let output_val = render_responses_tool_output(result_content)?;
+                    if !tool_call_id.is_empty()
+                        && emitted_calls.contains(tool_call_id.as_str())
+                        && paired_calls.contains(tool_call_id.as_str())
+                        && emitted_results.insert(tool_call_id.as_str())
+                    {
+                        tool_output_items.push(serde_json::json!({
+                            "type": "function_call_output",
+                            "call_id": tool_call_id,
+                            "output": output_val,
+                        }));
+                    } else {
+                        let text_repr = match &output_val {
+                            serde_json::Value::String(s) => s.clone(),
+                            other => serde_json::to_string(other)?,
+                        };
+                        content.push(serde_json::json!({
+                            "type": "input_text",
+                            "text": format!("[orphaned tool result (call_id={tool_call_id})]: {text_repr}"),
+                        }));
+                    }
+                }
                 NormalizedPart::Image { media_type, bytes } => {
                     validate_image_part(media_type, bytes)?;
                     content.push(serde_json::json!({
@@ -825,11 +874,25 @@ fn project_openai_responses(
                 }
             }
         }
-        input.push(serde_json::json!({
-            "type": "message",
-            "role": role,
-            "content": content,
-        }));
+        input.extend(tool_output_items);
+        if !content.is_empty() || msg.parts.is_empty() {
+            let role = if msg.is_system_like() {
+                if compat.supports_developer_role.value {
+                    "developer"
+                } else {
+                    "system"
+                }
+            } else if msg.role == "tool" {
+                "user"
+            } else {
+                msg.role.as_str()
+            };
+            input.push(serde_json::json!({
+                "type": "message",
+                "role": role,
+                "content": content,
+            }));
+        }
     }
 
     let mut body = serde_json::json!({
@@ -1500,5 +1563,227 @@ mod unbounded_max_tokens_tests {
             .project_request(&sample_payload(None), "claude", false)
             .unwrap();
         assert_eq!(anth_proj.body["max_tokens"], anth.profile().default_max_tokens);
+    }
+}
+
+#[cfg(test)]
+mod responses_hardening_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use crate::compat::messages::{NormalizedMessage, NormalizedPart, NormalizedTranscript};
+    use crate::compat::schema::{ApiProtocol, ResolvedOpenAiResponsesCompat, detect_openai_responses_compat};
+    use crate::local_provider::LocalModelProvider;
+
+    fn responses_compat() -> ResolvedOpenAiResponsesCompat {
+        let profile = LocalModelProvider::new("https://api.openai.com".into(), "gpt-5".into())
+            .profile()
+            .clone()
+            .with_api_protocol(ApiProtocol::OpenAiResponses);
+        detect_openai_responses_compat(&profile)
+    }
+
+    fn minimal_png_bytes() -> Arc<[u8]> {
+        Arc::from(vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+            0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 0x90, 0x77, 0x53, 0xDE,
+        ])
+    }
+
+    #[test]
+    fn responses_mixed_tool_result_preserves_text_and_image_parts() -> Result<()> {
+        let transcript = NormalizedTranscript {
+            system_prompt: String::new(),
+            messages: vec![
+                NormalizedMessage {
+                    role: "assistant".into(),
+                    parts: vec![NormalizedPart::ToolCall {
+                        id: "call_img_1".into(),
+                        name: "screen_capture".into(),
+                        arguments: serde_json::json!({"target": "main"}),
+                    }],
+                    reasoning_content: None,
+                    origin: None,
+                },
+                NormalizedMessage {
+                    role: "tool".into(),
+                    parts: vec![
+                        NormalizedPart::ToolResult {
+                            tool_call_id: "call_img_1".into(),
+                            tool_name: Some("screen_capture".into()),
+                            content: vec![NormalizedPart::text("captured ok")],
+                            is_error: false,
+                        },
+                        NormalizedPart::text("operator caption"),
+                        NormalizedPart::image("image/png", minimal_png_bytes()),
+                    ],
+                    reasoning_content: None,
+                    origin: None,
+                },
+            ],
+            tools: Vec::new(),
+            max_tokens: Some(1024),
+            native_options: BTreeMap::new(),
+        };
+
+        let (body, _) = project_openai_responses(
+            &responses_compat(),
+            &transcript,
+            "gpt-5",
+            Some(1024),
+            false,
+            &ReasoningRequestOptions::default(),
+        )?;
+        let items = body["input"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("responses input array missing"))?;
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["type"], "function_call");
+        assert_eq!(items[0]["call_id"], "call_img_1");
+        assert_eq!(items[1]["type"], "function_call_output");
+        assert_eq!(items[1]["call_id"], "call_img_1");
+        assert_eq!(items[1]["output"], "captured ok");
+        assert_eq!(items[2]["type"], "message");
+        assert_eq!(items[2]["role"], "user");
+        let content = items[2]["content"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("mixed message content array missing"))?;
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "input_text");
+        assert_eq!(content[0]["text"], "operator caption");
+        assert_eq!(content[1]["type"], "input_image");
+        assert!(
+            content[1]["image_url"]
+                .as_str()
+                .is_some_and(|u| u.starts_with("data:image/png;base64,"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn responses_linear_pairing_degrades_orphaned_and_duplicate_tool_items_to_text() -> Result<()> {
+        let transcript = NormalizedTranscript {
+            system_prompt: String::new(),
+            messages: vec![
+                // Orphaned ToolResult before any call + out-of-order early ToolResult for
+                // call_paired (must degrade to text and not emit before function_call).
+                NormalizedMessage {
+                    role: "tool".into(),
+                    parts: vec![
+                        NormalizedPart::ToolResult {
+                            tool_call_id: "call_orphan".into(),
+                            tool_name: None,
+                            content: vec![NormalizedPart::text("stale result")],
+                            is_error: false,
+                        },
+                        NormalizedPart::ToolResult {
+                            tool_call_id: "call_paired".into(),
+                            tool_name: Some("read_file".into()),
+                            content: vec![NormalizedPart::text("early stale result")],
+                            is_error: false,
+                        },
+                    ],
+                    reasoning_content: None,
+                    origin: None,
+                },
+                // One paired call, one unpaired call, plus a malformed assistant-role
+                // ToolCall + ToolResult pair that must NOT falsely pair in the pre-scan.
+                NormalizedMessage {
+                    role: "assistant".into(),
+                    parts: vec![
+                        NormalizedPart::ToolCall {
+                            id: "call_paired".into(),
+                            name: "read_file".into(),
+                            arguments: serde_json::json!({"path": "a.rs"}),
+                        },
+                        NormalizedPart::ToolCall {
+                            id: "call_unpaired".into(),
+                            name: "pending_exec".into(),
+                            arguments: serde_json::json!({"cmd": "ls"}),
+                        },
+                        NormalizedPart::ToolCall {
+                            id: "call_asst_only".into(),
+                            name: "self_tool".into(),
+                            arguments: serde_json::json!({"k": 1}),
+                        },
+                        NormalizedPart::ToolResult {
+                            tool_call_id: "call_asst_only".into(),
+                            tool_name: Some("self_tool".into()),
+                            content: vec![NormalizedPart::text("assistant role result")],
+                            is_error: false,
+                        },
+                    ],
+                    reasoning_content: None,
+                    origin: None,
+                },
+                // Valid result followed by duplicate result for the same call_id.
+                NormalizedMessage {
+                    role: "tool".into(),
+                    parts: vec![
+                        NormalizedPart::ToolResult {
+                            tool_call_id: "call_paired".into(),
+                            tool_name: Some("read_file".into()),
+                            content: vec![NormalizedPart::text("first output")],
+                            is_error: false,
+                        },
+                        NormalizedPart::ToolResult {
+                            tool_call_id: "call_paired".into(),
+                            tool_name: Some("read_file".into()),
+                            content: vec![NormalizedPart::text("duplicate output")],
+                            is_error: false,
+                        },
+                    ],
+                    reasoning_content: None,
+                    origin: None,
+                },
+            ],
+            tools: Vec::new(),
+            max_tokens: Some(1024),
+            native_options: BTreeMap::new(),
+        };
+
+        let (body, _) = project_openai_responses(
+            &responses_compat(),
+            &transcript,
+            "gpt-5",
+            Some(1024),
+            false,
+            &ReasoningRequestOptions::default(),
+        )?;
+        let items = body["input"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("responses input array missing"))?;
+
+        let fc_ids: Vec<&str> = items
+            .iter()
+            .filter(|i| i["type"] == "function_call")
+            .filter_map(|i| i["call_id"].as_str())
+            .collect();
+        let fco_ids: Vec<&str> = items
+            .iter()
+            .filter(|i| i["type"] == "function_call_output")
+            .filter_map(|i| i["call_id"].as_str())
+            .collect();
+        assert_eq!(fc_ids, vec!["call_paired"]);
+        assert_eq!(fco_ids, vec!["call_paired"]);
+        let fc_pos = items
+            .iter()
+            .position(|i| i["type"] == "function_call" && i["call_id"] == "call_paired")
+            .ok_or_else(|| anyhow::anyhow!("missing function_call"))?;
+        let fco_pos = items
+            .iter()
+            .position(|i| i["type"] == "function_call_output" && i["call_id"] == "call_paired")
+            .ok_or_else(|| anyhow::anyhow!("missing function_call_output"))?;
+        assert!(fc_pos < fco_pos, "function_call must precede function_call_output");
+        assert_eq!(items[fco_pos]["output"], "first output");
+
+        let rendered = serde_json::to_string(items)?;
+        assert!(rendered.contains("[orphaned tool result (call_id=call_orphan)]: stale result"));
+        assert!(rendered.contains("[orphaned tool result (call_id=call_paired)]: early stale result"));
+        assert!(rendered.contains("[unpaired tool call pending_exec (call_id=call_unpaired)]"));
+        assert!(rendered.contains("[unpaired tool call self_tool (call_id=call_asst_only)]"));
+        assert!(rendered.contains("[orphaned tool result (call_id=call_asst_only)]: assistant role result"));
+        assert!(rendered.contains("[orphaned tool result (call_id=call_paired)]: duplicate output"));
+        Ok(())
     }
 }

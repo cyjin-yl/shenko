@@ -793,6 +793,7 @@ mod tests {
                 }),
                 ratelimit_headers: Vec::new(),
                 citations: Vec::new(),
+                tool_calls: vec![],
             })
         }
 
@@ -822,6 +823,7 @@ mod tests {
                     usage: None,
                     ratelimit_headers: Vec::new(),
                     citations: Vec::new(),
+                    tool_calls: vec![],
                 },
                 events: 1,
                 batches: 1,
@@ -1342,6 +1344,51 @@ mod tests {
             anyhow::ensure!(handle.active_count() == 1);
             run.abort();
             let _ = run.await;
+
+            // Upgrade recovery: a historical legacy Local binding sealed before
+            // default_max_tokens / request_timeout_ms / serializer_revision
+            // changed must still map to its physical resource domain during
+            // register_recovered while same_transport and for_binding remain strict.
+            let upgraded_provider = crate::local_provider::LocalModelProvider::new(
+                format!("http://{address}/"),
+                "timeout-fixture".into(),
+            )
+            .with_request_timeout_ms(600_000)?;
+            let (_upgraded_broker, upgraded_handle) =
+                Broker::with_local_provider(upgraded_provider, 2)?;
+            let legacy_pre_upgrade = ProviderBinding::Local {
+                base_url: format!("http://{address}"),
+                model: "timeout-fixture".into(),
+                allow_invalid_certs: false,
+                serializer_revision: 3,
+                default_max_tokens: 4096,
+                request_timeout_ms: None,
+            };
+            anyhow::ensure!(!upgraded_handle.binding().same_transport(&legacy_pre_upgrade));
+            anyhow::ensure!(upgraded_handle.for_binding(&legacy_pre_upgrade).is_err());
+            let (legacy_req, _) = new_request(EntityId::new(), &legacy_pre_upgrade);
+            let legacy_receipt = TestReceipt::new(&legacy_req);
+            upgraded_handle.register_recovered(legacy_receipt)?;
+            anyhow::ensure!(upgraded_handle.active_count() == 1);
+            anyhow::ensure!(upgraded_handle.domain().compute_budget().unknown_charged == 1);
+
+            let unrelated_legacy = ProviderBinding::Local {
+                base_url: "http://127.0.0.1:1".into(),
+                model: "timeout-fixture".into(),
+                allow_invalid_certs: false,
+                serializer_revision: 3,
+                default_max_tokens: 4096,
+                request_timeout_ms: None,
+            };
+            let (unrelated_req, _) = new_request(EntityId::new(), &unrelated_legacy);
+            let Err(unrelated_err) =
+                upgraded_handle.register_recovered(TestReceipt::new(&unrelated_req))
+            else {
+                anyhow::bail!("unrelated legacy endpoint must not map to this domain");
+            };
+            anyhow::ensure!(unrelated_err
+                .to_string()
+                .contains("original legacy binding has no installed resource-domain mapping"));
             Ok(())
         })
     }
