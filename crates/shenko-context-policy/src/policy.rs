@@ -67,6 +67,9 @@ pub struct VisionCaps {
     pub max_image_context: u32,
     /// Pixel edge of one vision token patch, used for estimates only.
     pub patch_px: u32,
+    /// Optional per-request image count ceiling enforced by the inference engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_images_per_request: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

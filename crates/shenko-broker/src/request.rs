@@ -316,6 +316,9 @@ pub struct ProviderCapabilities {
 pub struct ProviderVisionCaps {
     pub max_image_context: u32,
     pub patch_px: u32,
+    /// Optional per-request image count ceiling enforced by the inference engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_images_per_request: Option<u32>,
 }
 
 pub struct InferenceRequest {

@@ -1042,7 +1042,7 @@ fn contribution_final_budget_keeps_image_estimate() -> anyhow::Result<()> {
     let (_offline, handle) = shenko_broker::broker::Broker::offline()?;
     let capabilities = shenko_broker::request::ProviderCapabilities {
         binding: handle.binding().clone(), max_context_tokens: Some(16384),
-        vision: Some(shenko_broker::request::ProviderVisionCaps { max_image_context: 4096, patch_px: 1 }),
+        vision: Some(shenko_broker::request::ProviderVisionCaps { max_image_context: 4096, patch_px: 1, max_images_per_request: None }),
     };
     let mut subject = state(store.clone(), agent).unwrap().with_broker(handle)
         .with_model_capabilities(Some(capabilities));

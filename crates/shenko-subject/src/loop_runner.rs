@@ -206,13 +206,57 @@ fn same_physical_model_endpoint(
     }
 }
 
+fn operator_reconciled_needs_capability_reseal(
+    input: &FrozenStepInput,
+    binding: &shenko_broker::request::ProviderBinding,
+    live_capabilities: Option<&shenko_broker::request::ProviderCapabilities>,
+) -> bool {
+    let live_same_endpoint =
+        live_capabilities.filter(|live| same_physical_model_endpoint(&live.binding, binding));
+    if let Some(live) = live_same_endpoint {
+        let caps_changed = input.context.capabilities.as_deref().is_none_or(|sealed| {
+            sealed.max_context_tokens != live.max_context_tokens
+                || sealed.vision.map(|v| (v.max_image_context, v.patch_px, v.max_images_per_request))
+                    != live.vision.map(|v| (v.max_image_context, v.patch_px, v.max_images_per_request))
+        });
+        if caps_changed {
+            return true;
+        }
+    }
+    let effective_max_images = live_same_endpoint
+        .or(input.context.capabilities.as_deref())
+        .and_then(|caps| caps.vision)
+        .and_then(|vision| vision.max_images_per_request)
+        .filter(|limit| *limit > 0);
+    if let Some(limit) = effective_max_images {
+        let image_count = input
+            .payload
+            .messages
+            .iter()
+            .flat_map(|message| &message.parts)
+            .filter(|part| part.is_image())
+            .count();
+        if image_count > limit as usize {
+            return true;
+        }
+    }
+    false
+}
+
 fn rebind_operator_reconciled_input(
     input: &mut FrozenStepInput,
     new_binding: &shenko_broker::request::ProviderBinding,
     configured_max_tokens: Option<u64>,
+    live_capabilities: Option<&shenko_broker::request::ProviderCapabilities>,
 ) {
     input.provider_binding = Some(new_binding.clone());
-    if let Some(caps) = input.context.capabilities.as_mut() {
+    if let Some(live) = live_capabilities
+        .filter(|live| same_physical_model_endpoint(&live.binding, new_binding))
+    {
+        let mut refreshed = live.clone();
+        refreshed.binding = new_binding.clone();
+        input.context.capabilities = Some(Arc::new(refreshed));
+    } else if let Some(caps) = input.context.capabilities.as_mut() {
         if same_physical_model_endpoint(&caps.binding, new_binding) {
             Arc::make_mut(caps).binding = new_binding.clone();
         } else {
@@ -247,6 +291,46 @@ fn rebind_operator_reconciled_input(
                         Some(u64::from(input.context.reserved_output_tokens));
                 }
             }
+        }
+    }
+
+    if let Some(max_images) = input
+        .context
+        .capabilities
+        .as_ref()
+        .and_then(|caps| caps.vision)
+        .and_then(|vision| vision.max_images_per_request)
+        .filter(|limit| *limit > 0)
+    {
+        let before_images = input
+            .payload
+            .messages
+            .iter()
+            .flat_map(|message| &message.parts)
+            .filter(|part| part.is_image())
+            .count();
+        let omitted = crate::context_projection::enforce_max_images_on_messages(
+            &mut input.payload.messages,
+            max_images,
+        );
+        if omitted > 0 {
+            let remaining = before_images.saturating_sub(omitted);
+            if let Some(layout) = input.context.payload_layout.as_mut() {
+                if remaining == 0 {
+                    layout.vision_tokens = 0;
+                } else if before_images > 0 && layout.vision_tokens > 0 {
+                    let scaled = (u64::from(layout.vision_tokens) * remaining as u64)
+                        / before_images as u64;
+                    layout.vision_tokens = u32::try_from(scaled).unwrap_or(u32::MAX).max(1);
+                }
+            }
+            let vision_tokens = input
+                .context
+                .payload_layout
+                .as_ref()
+                .map_or(0, |layout| layout.vision_tokens);
+            input.context.estimated_input_tokens =
+                crate::context_projection::estimate_payload_tokens(&input.payload, vision_tokens);
         }
     }
 }
@@ -2041,6 +2125,34 @@ async fn execute_step(
         // historical attempt rows and their sealed S0 plans immutable).
         let selected_broker;
         let broker = if configured_broker.binding() == &binding {
+            if step_retry_is_operator_reconciled(&store, &step)?
+                && operator_reconciled_needs_capability_reseal(
+                    &input,
+                    configured_broker.binding(),
+                    state.model_capabilities.as_deref(),
+                )
+            {
+                rebind_operator_reconciled_input(
+                    &mut input,
+                    configured_broker.binding(),
+                    state.max_tokens,
+                    state.model_capabilities.as_deref(),
+                );
+                let rebound_ref = seal_step_object(
+                    &store,
+                    step.step_no,
+                    &serde_json::to_vec(&input)?,
+                    "application/json",
+                    "input_plans",
+                    "subject_step_input",
+                    input.schema_version,
+                )?;
+                step.input_plan_ref = Some(rebound_ref);
+                // Fail-closed self-check: guarantee the re-sealed S0 passes
+                // validate_resume -> frozen_input on any subsequent reopen
+                // before mutating SQLite or arming an attempt.
+                let _ = frozen_input(&store, &step)?;
+            }
             configured_broker
         } else {
             match configured_broker.for_binding(&binding) {
@@ -2054,6 +2166,7 @@ async fn execute_step(
                             &mut input,
                             configured_broker.binding(),
                             state.max_tokens,
+                            state.model_capabilities.as_deref(),
                         );
                         let rebound_ref = seal_step_object(
                             &store,
@@ -3096,6 +3209,18 @@ fn admit_model_result(
             return Err(ShenkoError::other(
                 "provider rejection persisted; same frozen request may resume",
             ));
+        }
+        InferenceStatus::Rejected { http_status: 400 } => {
+            record_retry(
+                state,
+                InferenceRetryFact::DispatchLost {
+                    reason: "provider rejected request with HTTP 400; reconcile after fixing provider/context limits".into(),
+                },
+            )?;
+            return Err(ShenkoError::Protocol(shenko_types::error::ProtocolError::new(
+                "PROVIDER_REJECTED", shenko_types::error::ErrorScope::Request,
+                shenko_types::error::RetryStrategy::NewRevision,
+            ).with_details(serde_json::json!({"http_status": 400}))));
         }
         InferenceStatus::Rejected { http_status } => {
             return Err(ShenkoError::Protocol(shenko_types::error::ProtocolError::new(
