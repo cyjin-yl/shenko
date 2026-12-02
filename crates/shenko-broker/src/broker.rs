@@ -1686,6 +1686,7 @@ mod tests {
                 }),
                 ratelimit_headers: Vec::new(),
                 citations: Vec::new(),
+                tool_calls: Vec::new(),
             })
         }
 
@@ -1726,6 +1727,7 @@ mod tests {
                     }),
                     ratelimit_headers: Vec::new(),
                     citations: Vec::new(),
+                    tool_calls: Vec::new(),
                 },
                 events: 3,
                 batches: 1,

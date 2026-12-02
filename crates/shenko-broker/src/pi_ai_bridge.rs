@@ -452,6 +452,8 @@ impl PiAiBridgeProvider {
 
             let mut streamed_content = String::new();
             let mut streamed_reasoning = String::new();
+            let mut streamed_tool_calls: std::collections::BTreeMap<u32, crate::request::ProviderToolCall> =
+                std::collections::BTreeMap::new();
             let mut latest_usage: Option<TokenUsage> = None;
             let mut done_payload: Option<BridgeDone> = None;
             let mut events: u64 = 0;
@@ -487,6 +489,19 @@ impl PiAiBridgeProvider {
                                 }
                             }
                             BridgeEvent::ToolUseStart { index, id, name } => {
+                                let entry = streamed_tool_calls.entry(index).or_insert_with(|| {
+                                    crate::request::ProviderToolCall {
+                                        id: String::new(),
+                                        name: String::new(),
+                                        arguments: String::new(),
+                                    }
+                                });
+                                if !id.is_empty() {
+                                    entry.id = id.clone();
+                                }
+                                if !name.is_empty() {
+                                    entry.name = name.clone();
+                                }
                                 events += 1;
                                 if let Some(pub_sink) = publisher {
                                     pub_sink.push(
@@ -497,6 +512,14 @@ impl PiAiBridgeProvider {
                                 }
                             }
                             BridgeEvent::ToolUseDelta { index, partial_json } => {
+                                let entry = streamed_tool_calls.entry(index).or_insert_with(|| {
+                                    crate::request::ProviderToolCall {
+                                        id: String::new(),
+                                        name: String::new(),
+                                        arguments: String::new(),
+                                    }
+                                });
+                                entry.arguments.push_str(&partial_json);
                                 events += 1;
                                 if let Some(pub_sink) = publisher {
                                     pub_sink.push(
@@ -645,6 +668,7 @@ impl PiAiBridgeProvider {
                 usage,
                 ratelimit_headers,
                 citations: done.citations,
+                tool_calls: streamed_tool_calls.into_values().collect(),
             };
             Ok(BridgeRunOutcome {
                 response,

@@ -731,6 +731,14 @@ impl TerminationEvidence {
     }
 }
 
+/// One structured tool call emitted by a provider (blocking or streamed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InferenceResponse {
     pub content: String,
@@ -750,6 +758,9 @@ pub struct InferenceResponse {
     /// answer had none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub citations: Vec<ProviderCitation>,
+    /// Structured tool calls the provider emitted, in stream/output order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ProviderToolCall>,
 }
 
 impl InferenceResponse {
