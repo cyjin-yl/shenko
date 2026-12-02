@@ -1211,6 +1211,35 @@ printf '%s\n' "$first" "$pids" "$boot" "$pane_stat" "$server_stat" "$second" "$b
         Ok(result)
     }
 
+    /// Verified send-key-sequence: same pane/dead/command/pid guard as
+    /// `send_keys_verified`, followed by an explicit sequence of tmux key names
+    /// (for example `["Down", "Enter"]`) in one guarded remote command.
+    pub async fn send_key_sequence_verified(
+        &self,
+        pane_id: &str,
+        keys: &[&str],
+        expected_command: &str,
+        expected_pid: Option<u32>,
+    ) -> Result<ExecResult> {
+        anyhow::ensure!(!keys.is_empty(), "send_key_sequence_verified requires at least one key");
+        let tmux = self.tmux_prefix();
+        let send_args = keys
+            .iter()
+            .map(|key| shell_quote(key))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let cmd = guarded_send_command_with_prefix(
+            &tmux,
+            pane_id,
+            expected_command,
+            expected_pid,
+            &send_args,
+        );
+        let result = self.executor.run_command(&cmd).await?;
+        refusal_or_success(&result)?;
+        Ok(result)
+    }
+
     /// Verified send-input: same guard as send_keys_verified, then literal text + Enter
     /// (or bare Enter when `text` is empty, e.g. confirming an already-highlighted option).
     pub async fn send_input_verified(

@@ -219,6 +219,14 @@ pub enum SeatLocation {
         /// The durable session anchor (`SeatHandle.remote_session_id`).
         remote_session_id: String,
     },
+    /// Managed coding agent speaking the Agent Client Protocol (ACP v2 / v1 negotiation).
+    /// `remote_session_id` is the durable ACP session anchor (`sessionId`, or
+    /// the spawn command anchor if opened before a session id was established).
+    Acp {
+        host: String,
+        /// The durable ACP session anchor (`SeatHandle.remote_session_id`).
+        remote_session_id: String,
+    },
 }
 
 impl SeatLocation {
@@ -243,7 +251,8 @@ impl SeatLocation {
         match self {
             Self::Tmux { host, pane_id, .. } => Some((host.as_str(), pane_id.as_str())),
             Self::OmpRpc { host, remote_session_id }
-            | Self::ClaudeSdk { host, remote_session_id } => {
+            | Self::ClaudeSdk { host, remote_session_id }
+            | Self::Acp { host, remote_session_id } => {
                 Some((host.as_str(), remote_session_id.as_str()))
             }
             Self::SshPty { .. } => None,
@@ -355,6 +364,7 @@ impl SeatLocation {
             // must not copy command arguments or credentials into inventory.
             Self::OmpRpc { host, .. } => format!("OMP seat {seat_id} on {host}"),
             Self::ClaudeSdk { host, .. } => format!("Claude seat {seat_id} on {host}"),
+            Self::Acp { host, .. } => format!("ACP seat {seat_id} on {host}"),
         }
     }
 }

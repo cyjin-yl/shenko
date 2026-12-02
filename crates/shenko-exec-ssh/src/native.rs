@@ -45,6 +45,8 @@ use shenko_types::{
 use std::sync::Arc;
 use std::time::Duration;
 mod support;
+mod acp_seat;
+pub use acp_seat::*;
 mod local_attach;
 pub use local_attach::*;
 mod tmux_attach;
@@ -708,6 +710,14 @@ impl NativeTaskHandler for SeatObserveHandler {
                     .observed_question_bindings(&frozen.location_id, &observation.questions)
                     .await
                     .unwrap_or_default();
+                let session_lifecycle = self
+                    .runtime
+                    .omp_session_lifecycle(&frozen.location_id)
+                    .await;
+                let acp_dialogue = self
+                    .runtime
+                    .acp_dialogue_snapshot(&frozen.location_id)
+                    .await;
                 (
                     serde_json::json!({
                         "schema_version": 1,
@@ -718,6 +728,8 @@ impl NativeTaskHandler for SeatObserveHandler {
                         "control_mode": control_mode.as_str(),
                         "sdk_owned": control_mode.is_sdk_owned(),
                         "capability": capability,
+                        "session_lifecycle": session_lifecycle,
+                        "acp_dialogue": acp_dialogue,
                         "observation_revision": observation.observation_revision,
                         "screen": observation.screen,
                         "screen_text": observation.screen_text,
