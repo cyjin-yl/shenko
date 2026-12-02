@@ -589,6 +589,315 @@ async fn non_reconciled_binding_mismatch_fails_closed_and_store_refuses_mutated_
 }
 
 #[tokio::test]
+async fn s1_commit_skips_already_terminally_disposed_lineage_events_in_frozen_s0() {
+    use shenko_types::{
+        error::ShenkoError,
+        inbox::{InboxEvent, InboxEventKind},
+    };
+
+    let (_dir, store, agent) = fixture();
+    let ev_terminal = InboxEvent {
+        event_id: EntityId::new(),
+        kind: InboxEventKind::Message,
+        payload: serde_json::json!({"v": 1, "text": "ancestor terminal event"}),
+        source: "web_ui".into(),
+        created_at: chrono::Utc::now(),
+    };
+    let ev_deferred = InboxEvent {
+        event_id: EntityId::new(),
+        kind: InboxEventKind::Message,
+        payload: serde_json::json!({"v": 1, "text": "ancestor deferred event"}),
+        source: "web_ui".into(),
+        created_at: chrono::Utc::now(),
+    };
+    let ev_fresh = InboxEvent {
+        event_id: EntityId::new(),
+        kind: InboxEventKind::Message,
+        payload: serde_json::json!({"v": 1, "text": "fresh child branch event"}),
+        source: "web_ui".into(),
+        created_at: chrono::Utc::now(),
+    };
+    store.retain_inbox_event(agent, &ev_terminal).unwrap();
+    store.retain_inbox_event(agent, &ev_deferred).unwrap();
+    store.retain_inbox_event(agent, &ev_fresh).unwrap();
+
+    // Parent branch step 1: terminally dispose ev_terminal and defer ev_deferred.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let parent_text = format!(
+        "[dispose] {{\"event_id\":\"{}\",\"disposition\":\"acknowledged\",\"reason\":\"handled on ancestor\"}}\n\
+         [dispose] {{\"event_id\":\"{}\",\"disposition\":\"deferred\",\"reason\":\"revisit later\"}}\n\
+         Ancestor step done.",
+        ev_terminal.event_id, ev_deferred.event_id
+    );
+    let parent_body = serde_json::json!({
+        "id": "ancestor-step",
+        "choices": [{
+            "message": {"role": "assistant", "content": parent_text},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 12, "completion_tokens": 16}
+    })
+    .to_string();
+    let (wires_tx, _wires_rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(serve(listener, vec![("200 OK", parent_body)], wires_tx));
+    let (broker_runner, handle) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint, "s1-skip-disposed".into()),
+        1,
+    )
+    .unwrap();
+    let broker_task = tokio::spawn(broker_runner.run());
+    let mut parent_subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
+    execute_step(
+        1,
+        &[ev_terminal.clone(), ev_deferred.clone()],
+        &mut parent_subject,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    server.abort();
+    broker_task.abort();
+
+    let ancestor_commit = store
+        .event_disposition_commit(agent, ev_terminal.event_id)
+        .unwrap()
+        .expect("ev_terminal must be terminally disposed on ancestor branch");
+    assert!(
+        store
+            .event_disposition_commit(agent, ev_deferred.event_id)
+            .unwrap()
+            .is_none(),
+        "deferred event must remain undisposed for lineage terminal lookup"
+    );
+
+    // Fork a child branch, simulating a pre-PR-#449 frozen S0 that carried
+    // ev_terminal + ev_deferred + ev_fresh and already reached ResultRecorded.
+    let (parent_head, _) = store.load_subject(agent).unwrap();
+    store
+        .fork_subject_branch(&parent_head, BranchId(EntityId::new().0), "pre-449 lineage")
+        .unwrap();
+    let mut child_subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
+    let child_step_no = child_subject.step.step_no;
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    execute_step(
+        child_step_no,
+        &[ev_terminal.clone(), ev_deferred.clone(), ev_fresh.clone()],
+        &mut child_subject,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert_eq!(child_subject.step.state, SubjectStepState::Preparing);
+
+    let child_input = super::super::frozen_input(&store, &child_subject.step).unwrap();
+    let req_id = child_input.request_id;
+    let mut step = child_subject.step.clone();
+    let prev_rev = step.record_revision;
+    step.state = SubjectStepState::AwaitingModel;
+    step.active_request_id = Some(req_id);
+    step.record_revision = RecordRevision(prev_rev.0 + 1);
+    store.upsert_step(&step, &child_subject.head, prev_rev).unwrap();
+
+    let child_raw = format!(
+        "[dispose] {{\"event_id\":\"{}\",\"disposition\":\"acknowledged\",\"reason\":\"stale duplicate\"}}\n\
+         [dispose] {{\"event_id\":\"{}\",\"disposition\":\"acknowledged\",\"reason\":\"now resolved\"}}\n\
+         [dispose] {{\"event_id\":\"{}\",\"disposition\":\"acknowledged\",\"reason\":\"fresh handled\"}}\n\
+         Child branch reply.",
+        ev_terminal.event_id, ev_deferred.event_id, ev_fresh.event_id
+    );
+    let raw_ref = store
+        .cas
+        .seal_object(child_raw.as_bytes(), "text/plain", "model_results", "text", 1)
+        .unwrap()
+        .object;
+    let outcome_ref = store
+        .cas
+        .seal_object(
+            &serde_json::to_vec(&SubjectModelOutcome {
+                schema_version: 2,
+                request_id: req_id,
+                result_ref: raw_ref.clone(),
+                stop_reason: "stop".into(),
+                raw_response: r#"{"stop_reason":"stop"}"#.into(),
+                usage: None,
+            })
+            .unwrap(),
+            "application/json",
+            "model_outcomes",
+            "SubjectModelOutcome",
+            2,
+        )
+        .unwrap()
+        .object;
+    let awaiting_rev = step.record_revision;
+    step.state = SubjectStepState::ResultRecorded;
+    step.model_result_ref = Some(raw_ref);
+    step.model_outcome_ref = Some(outcome_ref);
+    step.record_revision = RecordRevision(awaiting_rev.0 + 1);
+    store.upsert_step(&step, &child_subject.head, awaiting_rev).unwrap();
+
+    // Resuming from ResultRecorded must commit S1 cleanly without re-running inference,
+    // skipping ev_terminal while disposing ev_deferred and ev_fresh.
+    let mut resumed_child = state(store.clone(), agent).unwrap().with_broker(handle.clone());
+    assert_eq!(resumed_child.step.state, SubjectStepState::ResultRecorded);
+    let committed_step_id = resumed_child.step.step_id;
+    let result = execute_step(
+        child_step_no,
+        &[],
+        &mut resumed_child,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(result.is_some(), "ResultRecorded step must commit S1 cleanly");
+
+    let (head_after, next_step) = store.load_subject(agent).unwrap();
+    let committed = store
+        .get_step(&head_after.branch_id, committed_step_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(committed.state, SubjectStepState::Committed);
+    let decision: StepDecision = serde_json::from_slice(
+        &store
+            .cas
+            .read_object(&committed.decision_ref.as_ref().unwrap().digest)
+            .unwrap(),
+    )
+    .unwrap();
+    let disposed_ids: Vec<EntityId> = decision
+        .event_dispositions
+        .iter()
+        .map(|d| d.event_id)
+        .collect();
+    assert_eq!(disposed_ids, vec![ev_deferred.event_id, ev_fresh.event_id]);
+    assert_eq!(
+        store.event_disposition_commit(agent, ev_deferred.event_id).unwrap(),
+        committed.commit_ref
+    );
+    assert_eq!(
+        store.event_disposition_commit(agent, ev_fresh.event_id).unwrap(),
+        committed.commit_ref
+    );
+    assert_eq!(
+        store.event_disposition_commit(agent, ev_terminal.event_id).unwrap(),
+        Some(ancestor_commit),
+        "ancestor terminal disposition must remain immutable"
+    );
+
+    // Direct store commit with a duplicate ancestor-disposed event must remain strictly rejected.
+    let mut strict_subject = state(store.clone(), agent).unwrap().with_broker(handle);
+    let strict_cancel = CancellationToken::new();
+    strict_cancel.cancel();
+    execute_step(
+        next_step.step_no,
+        std::slice::from_ref(&ev_terminal),
+        &mut strict_subject,
+        &strict_cancel,
+    )
+    .await
+    .unwrap();
+    let strict_input = super::super::frozen_input(&store, &strict_subject.step).unwrap();
+    let mut strict_step = strict_subject.step.clone();
+    let r0 = strict_step.record_revision;
+    strict_step.state = SubjectStepState::AwaitingModel;
+    strict_step.active_request_id = Some(strict_input.request_id);
+    strict_step.record_revision = RecordRevision(r0.0 + 1);
+    store.upsert_step(&strict_step, &strict_subject.head, r0).unwrap();
+
+    let strict_raw_ref = store
+        .cas
+        .seal_object(b"dup", "text/plain", "model_results", "text", 1)
+        .unwrap()
+        .object;
+    let strict_outcome_ref = store
+        .cas
+        .seal_object(
+            &serde_json::to_vec(&SubjectModelOutcome {
+                schema_version: 2,
+                request_id: strict_input.request_id,
+                result_ref: strict_raw_ref.clone(),
+                stop_reason: "stop".into(),
+                raw_response: r#"{"stop_reason":"stop"}"#.into(),
+                usage: None,
+            })
+            .unwrap(),
+            "application/json",
+            "model_outcomes",
+            "SubjectModelOutcome",
+            2,
+        )
+        .unwrap()
+        .object;
+    let r1 = strict_step.record_revision;
+    strict_step.state = SubjectStepState::ResultRecorded;
+    strict_step.model_result_ref = Some(strict_raw_ref.clone());
+    strict_step.model_outcome_ref = Some(strict_outcome_ref);
+    strict_step.record_revision = RecordRevision(r1.0 + 1);
+    store.upsert_step(&strict_step, &strict_subject.head, r1).unwrap();
+
+    let strict_output = crate::output::parse_output(
+        strict_step.step_id,
+        strict_raw_ref,
+        "dup",
+        &strict_subject.identity_service,
+        &strict_subject.channels,
+        None,
+    )
+    .unwrap();
+    let successor = EntityId::new();
+    let dup_decision = StepDecision {
+        schema_version: 8,
+        step_id: strict_step.step_id,
+        output: strict_output,
+        identity_intent: None,
+        input_plan_ref: strict_step.input_plan_ref.clone().unwrap(),
+        model_result_ref: strict_step.model_result_ref.clone(),
+        applied_steering_refs: vec![],
+        event_dispositions: vec![EventDisposition {
+            event_id: ev_terminal.event_id,
+            disposition: Disposition::Acknowledged,
+            reason: Some("duplicate".into()),
+            priority: None,
+            review_after: None,
+        }],
+        delegated_task_intents: vec![],
+        child_dialogue_intents: vec![],
+        memory_intents: vec![],
+        publication_intents: vec![],
+        pending_obligations: vec![],
+        attention_policy: None,
+        policy_intents: vec![],
+        evidence_refs: vec![],
+        unknown_acknowledgements: vec![],
+        successor_step_id: successor,
+    };
+    strict_step.state = SubjectStepState::Committed;
+    strict_step.record_revision = RecordRevision(strict_step.record_revision.0 + 1);
+    strict_step.decision_ref = Some(
+        store
+            .cas
+            .seal_object(
+                &serde_json::to_vec(&dup_decision).unwrap(),
+                "application/json",
+                "decisions",
+                "StepDecision",
+                8,
+            )
+            .unwrap()
+            .object,
+    );
+    let dup_err = store
+        .commit_step_and_advance_head(&strict_step, &strict_subject.head, successor)
+        .unwrap_err();
+    assert!(
+        matches!(&dup_err, ShenkoError::Conflict(msg) if msg.contains("event already disposed by a committed step")),
+        "store.commit_step_and_advance_head must stay strict on duplicate ancestor disposition, got {dup_err:?}"
+    );
+}
+
+#[tokio::test]
 async fn broker_admission_rejection_stops_with_durable_primary_cause() {
     use shenko_types::error::{ErrorScope, RetryStrategy, ShenkoError};
 
