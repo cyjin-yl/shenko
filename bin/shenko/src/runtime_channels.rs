@@ -3,17 +3,20 @@ use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result};
 
-use crate::{runtime_adapters, runtime_napcat};
+use crate::{runtime_adapters, runtime_encounter, runtime_napcat};
 use crate::runtime_napcat::NapCatOptions;
 
 pub(crate) struct ChannelConfig {
     pub(crate) napcat: NapCatOptions,
     pub(crate) channels_config: Option<PathBuf>,
+    /// The encounter LAN port to listen on, or `None` when turned off.
+    pub(crate) encounter_lan: Option<u16>,
 }
 
 pub(crate) struct ChannelServices {
     pub(crate) registry: shenko_types::channel::ChannelRegistry,
     _contacts_plugin: Option<cordis_core::FiberHandle>,
+    _encounter_listener: Option<cordis_core::FiberHandle>,
 }
 
 /// The composed channel installation inputs. Grouping them keeps the
@@ -50,6 +53,13 @@ pub(crate) async fn install(input: ChannelInstall<'_>) -> Result<ChannelServices
         store, data_dir, agent_id, subject_inbox,
         &mut channel_registry, consumer_cancel, config.channels_config,
     ).await?;
+    // The receive-only encounter channel (decision 0008 §4) registers
+    // before the capability tables are read, so its real listening state
+    // reaches the capabilities fact and the subject's self-knowledge.
+    let encounter_listener = runtime_encounter::install(runtime_encounter::EncounterInstall {
+        supervisor, store, data_dir, agent_id, subject_inbox,
+        registry: &mut channel_registry, consumer_cancel, lan_port: config.encounter_lan,
+    }).await?;
     // Every installed channel declares what its platform can really
     // do, and the runtime records that declaration as a durable fact
     // the subject can read (RT19). The table comes
@@ -76,7 +86,11 @@ pub(crate) async fn install(input: ChannelInstall<'_>) -> Result<ChannelServices
         self_knowledge.install_channel_capabilities(&capability_tables);
     }
 
-    Ok(ChannelServices { registry: channel_registry, _contacts_plugin: contacts_plugin })
+    Ok(ChannelServices {
+        registry: channel_registry,
+        _contacts_plugin: contacts_plugin,
+        _encounter_listener: encounter_listener,
+    })
 }
 
 /// Resolve one classified envelope's attachment locators through the owning

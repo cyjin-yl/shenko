@@ -61,6 +61,9 @@ shenko-update = { path = "../../crates/shenko-update" }
 shenko-wasm = { path = "../../crates/shenko-wasm" }
 shenko-channel-napcat = { path = "../../crates/shenko-channel-napcat" }
 shenko-channel-adapters = { path = "../../crates/shenko-channel-adapters" }
+# The receive-only encounter channel plugin; the assembly owns its ledger,
+# Store facts and journal wiring.
+shenko-encounter = { path = "../../crates/shenko-encounter" }
 shenko-media = { path = "../../crates/shenko-media" }
 shenko-document = { path = "../../crates/shenko-document" }
 base64 = { workspace = true }

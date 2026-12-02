@@ -4270,6 +4270,7 @@ dependencies = [
  "shenko-compat-skill",
  "shenko-context-policy",
  "shenko-document",
+ "shenko-encounter",
  "shenko-exec-host",
  "shenko-exec-ssh",
  "shenko-identity",
@@ -4591,13 +4592,19 @@ dependencies = [
 name = "shenko-encounter"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "cordis-core",
  "hex",
  "libc",
  "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "shenko-kernel",
+ "shenko-types",
  "socket2",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -4893,6 +4900,7 @@ dependencies = [
  "shenko-channel-napcat",
  "shenko-compact-budget",
  "shenko-context-policy",
+ "shenko-encounter",
  "shenko-identity",
  "shenko-kernel",
  "shenko-memory",

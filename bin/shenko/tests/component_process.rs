@@ -555,6 +555,8 @@ impl Fixture {
     ) -> Result<()> {
         let mut command = self.cli(index)?;
         command.args(["start", "--port"]).arg(port.to_string());
+        // No ambient encounter peer may enter this journey's exact step accounting.
+        command.env("SHENKO_ENCOUNTER_LAN", "off");
         if let Some(boundary) = boundary {
             command.arg("--pause-at-start").arg(boundary.to_string());
         }

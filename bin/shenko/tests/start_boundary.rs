@@ -314,6 +314,8 @@ fn start(
     let log = fs::File::create(root.join(format!("{label}.log")))?;
     let mut command = command(data_dir, "info");
     command.arg("start").arg("--port").arg(port.to_string());
+    // No ambient encounter peer may enter this journey's exact step accounting.
+    command.env("SHENKO_ENCOUNTER_LAN", "off");
     if let Some(boundary) = boundary { command.arg("--pause-at-start").arg(boundary.to_string()); }
     Ok(OwnedRuntime(
         command

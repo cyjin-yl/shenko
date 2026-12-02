@@ -5,6 +5,13 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# Interface crates only (kernel 7): the channel boundary types and the kernel's
+# plugin lifecycle. Never shenko-store or shenko-subject.
+shenko-types = { path = "../shenko-types" }
+shenko-kernel = { path = "../shenko-kernel" }
+cordis-core.workspace = true
+chrono.workspace = true
+tracing.workspace = true
 ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -12,3 +19,6 @@ hex.workspace = true
 sha2.workspace = true
 libc = "0.2"
 socket2 = { version = "0.6", features = ["all"] }
+
+[dev-dependencies]
+tokio = { workspace = true }

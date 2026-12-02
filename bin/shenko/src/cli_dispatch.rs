@@ -411,6 +411,7 @@ pub(crate) async fn dispatch(
         Command::Start {
             port, pause_at_start, name, napcat, napcat_account, napcat_access_token, napcat_admin_qq,
             napcat_file_root, napcat_file_host, napcat_cli_url, channels_config, ssh_targets,
+            encounter_lan,
         } => {
             runtime_start::start(
                 supervisor, identity_context, identity_service, state, data_dir,
@@ -419,6 +420,7 @@ pub(crate) async fn dispatch(
                     channels: runtime_channels::ChannelConfig {
                         napcat: runtime_napcat::NapCatOptions { napcat, napcat_account, napcat_access_token, napcat_admin_qq, napcat_file_root, napcat_file_host, napcat_cli_url },
                         channels_config,
+                        encounter_lan: encounter_lan.0,
                     },
                 },
             ).await?;

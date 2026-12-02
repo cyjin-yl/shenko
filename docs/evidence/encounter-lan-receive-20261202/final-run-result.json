@@ -1,0 +1,65 @@
+{
+  "error": null,
+  "journey_passed": true,
+  "model": "loopback stub; proves the wire, not model behavior",
+  "observations": {
+    "lan_port": 48708,
+    "peer_identity": "ed25519:58bfb1bc02eec0ffc6c2e5a70ed5f5f5396a1120f6c1e5ea8d2b1570c4443ff5",
+    "phase_a": {
+      "acked": false,
+      "channel_facts": [
+        "capabilities:declared",
+        "health:listening"
+      ],
+      "delivered": true,
+      "encounter_key_dir_exists": false,
+      "event_id": "6df35b11-02cb-550b-a639-b64815ac69dd",
+      "inbox_originals": 1,
+      "ledger_rows": 1,
+      "message_id": "ed25519:58bfb1bc02eec0ffc6c2e5a70ed5f5f5396a1120f6c1e5ea8d2b1570c4443ff5/5d08ddc00f028138e5920561582b2ec83d8424a32ec109b9e5ada42088d03943/1796191839",
+      "sent": [
+        "tampered",
+        "garbage",
+        "fresh-1",
+        "fresh-2",
+        "fresh-3"
+      ]
+    },
+    "phase_b": {
+      "conversation": [
+        {
+          "at": "2026-12-02T06:10:39.000000000Z",
+          "channel": "encounter",
+          "direction": "inbound",
+          "message_id": "6df35b11-02cb-550b-a639-b64815ac69dd",
+          "sender_admin": false,
+          "sender_id": "ed25519:58bfb1bc02eec0ffc6c2e5a70ed5f5f5396a1120f6c1e5ea8d2b1570c4443ff5",
+          "sender_name": "Mika",
+          "state": null,
+          "text": "相遇名片 · 展示名 \"Mika\" · 自报能力 [] · 自报接收端点 无",
+          "thread_key": "encounter:0a014477-aea8-4142-bde1-9e058cfbbe89|encounter|ed25519:58bfb1bc02eec0ffc6c2e5a70ed5f5f5396a1120f6c1e5ea8d2b1570c4443ff5",
+          "thread_kind": "encounter",
+          "thread_label": "相遇 · ed25519:58bfb1bc…3ff5",
+          "thread_shape": "one_to_one"
+        }
+      ],
+      "inbox_originals": 1,
+      "ledger_disposition_ref": "827c1571-fc73-4762-9c10-5d447adabb52/25",
+      "model_requests_seen": 2,
+      "paused_at": {
+        "ledger_id": "827c1571-fc73-4762-9c10-5d447adabb52",
+        "seq": 41
+      },
+      "s0_request_index": 0
+    },
+    "phase_c": {
+      "conversation_unchanged": true,
+      "inbox_originals": 1,
+      "ledger_rows": 1,
+      "model_requests_while_paused": 0,
+      "turns_after_resume": 1,
+      "turns_restaging_the_encounter": 0
+    }
+  },
+  "source_revision": "55ac9a7921ccc1e176dd0c5b552249e8c0bef277"
+}

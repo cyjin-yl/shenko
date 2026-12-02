@@ -394,7 +394,7 @@ impl Adapters {
 /// The file name is derived from the channel and the account scope, with the
 /// account's namespace separators folded to `-` so two accounts can never share
 /// a ledger path.
-fn open_ledger(
+pub fn open_ledger(
     data_dir: &Path,
     channel: &str,
     account: &str,
