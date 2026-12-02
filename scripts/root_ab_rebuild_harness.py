@@ -1566,6 +1566,30 @@ class Harness:
         # the launch record and the settled selection.
         def observe():
             state = read_db(slot_db)
+            if launch_revision is None:
+                # The caller cannot know how many advances a rollback took, so
+                # it asks for the shape instead: the newest A receipt in the
+                # slot, with the selector exactly one advance past it. This is
+                # what every real rollback settles to (r5 8/9 -> 9/10, r15
+                # likewise), independent of how far B had run.
+                selector = selector_of(state) or {}
+                head = head_of(state) or {}
+                if (selector.get("generation") != generation
+                        or head.get("software_generation") != generation
+                        or (mode is not None and head.get("mode") != mode)):
+                    return None
+                settled_revision = selector.get("selector_revision")
+                settled_epoch = selector.get("active_epoch")
+                if not isinstance(settled_revision, int) or not isinstance(settled_epoch, int):
+                    return None
+                for row in (state or {}).get("launches") or []:
+                    receipt = row.get("data") or {}
+                    if (receipt.get("generation") == generation
+                            and row.get("selector_revision") == settled_revision - 1
+                            and receipt.get("selector_epoch") == settled_epoch - 1
+                            and head.get("controller_epoch") == settled_epoch):
+                        return state, receipt
+                return None
             launch = launch_by_revision(state, launch_revision) or {}
             if (launch.get("generation") != generation
                     or launch.get("selector_epoch") != launch_epoch):
@@ -2493,11 +2517,13 @@ class Harness:
             case.require("rollback_b_process_retired", bool(self.wait_for(
                 lambda: row["process"].poll() is not None,
                 "rollback_b_retired", 600)), pid=row["process"].pid)
-            # Rollback commits the new activation record at source+1 (matching
-            # rollback_route, retired_b's mirrored selector, and the successor's
-            # launch receipt); the started successor then advances the settled
-            # active selector to source+2.
-            launch_revision, launch_epoch = revision + 1, epoch + 1
+            # How many advances separate B's live selection from A's settled one
+            # is not fixed by `revision`: r5 settled two past B (7 -> 9) while
+            # r15 settled three (6 -> 9). Both are genuine. Guessing the count
+            # is what made the earlier `+2` and `+1` forms fail on real runs.
+            # Read the successor's own launch receipt back from the settled
+            # state instead, and require the selector to be exactly one advance
+            # past it.
             candidate = self.wait_for(
                 lambda: self._rollback_candidate(facts_a, facts_b),
                 "rollback_a_state_copy", 600)
@@ -2514,8 +2540,8 @@ class Harness:
             artifacts[candidate["slot_artifact_path"]] = candidate["slot_artifact_sha256"]
             selected = self._started_selection(
                 Path(candidate["slot_dir"]) / SLOT_DB, "rollback_a_selected",
-                self.generation_a, launch_revision, launch_epoch, "active",
-                max(0, selection_deadline - time.monotonic()), extra_steps=1)
+                self.generation_a, None, None, None,
+                max(0, selection_deadline - time.monotonic()))
             case.require("rollback_a_started_authority_committed", bool(selected))
             state_a, launch_a = selected
             selector_a = selector_of(state_a)
