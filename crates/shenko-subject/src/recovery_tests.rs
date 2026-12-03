@@ -27,6 +27,9 @@ mod request_recovery_tests;
 #[path = "subject_attachment_tests.rs"]
 mod subject_attachment_tests;
 
+#[path = "s0_memory_tests.rs"]
+mod s0_memory_tests;
+
 fn fixture() -> (PathBuf, Arc<Store>, EntityId) {
     let dir = std::env::temp_dir().join(format!("shenko-recovery-{}", EntityId::new()));
     std::fs::create_dir_all(&dir).unwrap();
