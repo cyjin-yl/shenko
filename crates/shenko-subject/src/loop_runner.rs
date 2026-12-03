@@ -23,7 +23,7 @@ use shenko_types::inbox::InboxEvent;
 use shenko_types::object::{Digest, ObjectRef};
 use shenko_types::output::OutputAction;
 use shenko_types::subject::{
-    AttentionPolicy, DelegationIntent, DialogueDirection, DialogueIntent, Disposition,
+    AttentionPolicy, DelegationIntent, DialogueIntent, Disposition,
     EventDisposition, InferenceRetryFact, MemoryIntent, MemoryIntentKind, PendingObligation,
     PolicyIntent, PolicyKind, SemanticWait, SemanticWaitReceipt, SemanticWaitOutcome,
     StepDecision, SubjectBranchHead, SubjectRetryEvidence, SubjectStep, SubjectMode,
@@ -2463,7 +2463,8 @@ async fn execute_step(
             }))))
         } else if let Some(tools) = &input.offered_tools {
             crate::native_output::parse(step_id, outcome.result_ref.clone(), visible, &outcome, tools,
-                &state.channels, input.semantic_wait.as_ref().filter(|wait| wait.is_active()).map(|wait| wait.wait_id), &input.events)
+                &crate::native_output::DecisionContext { channels: &state.channels, events: &input.events, store: &store,
+                    source: &input.context.source, wait: input.semantic_wait.as_ref().filter(|wait| wait.is_active()).map(|wait| wait.wait_id) })
                 .map(|mut output| { output.direct_input_ids.clone_from(&input.direct_input_ids); output })
         } else {
             crate::output::parse_turn_output(
@@ -2797,8 +2798,9 @@ async fn execute_step(
                     direction: spec.direction,
                 });
             }
-            OutputAction::Participation { spec } => {
-                let target = spec.target(&input.events).ok_or_else(|| ShenkoError::conflict("参与约定缺少来源会话"))?;
+            OutputAction::Participation { spec, target } => {
+                let target = target.clone().or_else(|| input.events.iter().find(|event| event.event_id == spec.event_id)
+                    .and_then(|event| spec.target(event))).ok_or_else(|| ShenkoError::conflict("参与决定缺少可验证的来源会话"))?;
                 policy_intents.push(PolicyIntent { intent_id: control.action_id,
                     kind: PolicyKind::Participation { spec: spec.clone(), target }, description: spec.reason.clone(), target_revision: None });
             }

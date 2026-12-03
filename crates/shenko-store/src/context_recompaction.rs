@@ -34,6 +34,12 @@ fn count(value: i64) -> Result<u32, ShenkoError> {
     u32::try_from(value).map_err(|_| ShenkoError::storage("stored context re-compaction count overflow"))
 }
 
+#[derive(Clone, Copy)]
+pub struct ContextRecompactionBoundary {
+    pub step_id: EntityId,
+    pub correction_context_revision: u64,
+}
+
 impl Store {
     /// Read the number of additional preparations already charged to this
     /// exact request boundary. Missing rows mean zero; reopen never resets it.
@@ -66,13 +72,13 @@ impl Store {
     pub fn reserve_subject_context_recompaction(
         &self,
         head: &SubjectBranchHead,
-        step_id: EntityId,
-        correction_context_revision: u64,
+        boundary: ContextRecompactionBoundary,
         expected: u32,
         source_window: EntityId,
         proposed_cap: u32,
         retry_smaller: bool,
     ) -> Result<(u32, u32), ShenkoError> {
+        let ContextRecompactionBoundary { step_id, correction_context_revision } = boundary;
         self.ledger.with_mutation(
             || -> Result<(u32, u32), ShenkoError> {
                 let mut conn = self.ledger.conn.lock();

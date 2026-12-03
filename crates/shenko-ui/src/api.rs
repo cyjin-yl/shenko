@@ -958,7 +958,7 @@ async fn memory_handler(
     }
 }
 
-fn project_step_inspect(mut step: shenko_store::trajectory::StepInspect) -> Value {
+fn project_step_inspect(mut step: shenko_store::trajectory::StepInspect) -> shenko_store::trajectory::StepInspect {
     // Pre-index seals can still show the original bytes on either side of the exact protocol literals.
     if let Some(first) = step.system_prompts.first()
         && first.kind == "system_prompt" && first.inserted_by.is_none()
@@ -978,7 +978,7 @@ fn project_step_inspect(mut step: shenko_store::trajectory::StepInspect) -> Valu
         }
         step.system_prompts.splice(..1, entries);
     }
-    serde_json::to_value(step).expect("step inspect has a JSON representation")
+    step
 }
 
 /// `GET /api/steps` — recent subject steps across active branch lineage with
@@ -1024,8 +1024,8 @@ fn steps_view(state: &ApiState, query: StepsQuery) -> Json<Value> {
     let items = if query.summary {
         store.list_step_chronology(agent_id, limit)
     } else {
-        store.list_step_inspects(agent_id, limit).map(|items| items.into_iter()
-            .map(project_step_inspect).collect())
+        store.list_step_inspects(agent_id, limit).and_then(|items| items.into_iter()
+            .map(project_step_inspect).map(|step| Ok(serde_json::to_value(step)?)).collect())
     };
     match items {
         Ok(projected) => {
@@ -1473,7 +1473,7 @@ async fn context_handler(
             .last()
             .filter(|_| page.has_older)
             .map(|meta| meta.window.generation);
-        let recent_steps: Vec<Value> = store
+        let recent_steps: Vec<_> = store
             .list_step_inspects(agent_id, (limit as usize).min(50))
             .unwrap_or_default()
             .into_iter()

@@ -121,10 +121,9 @@ impl UiServer {
                 None
             }
         };
-        if let Some(subject_id) = self.state.subject_id {
-            if let Ok(step) = store.cumulative_committed_step_no(subject_id) {
-                self.state.live.seed_committed_step(step);
-            }
+        if let Some(subject_id) = self.state.subject_id
+            && let Ok(step) = store.cumulative_committed_step_no(subject_id) {
+            self.state.live.seed_committed_step(step);
         }
         self.state.store = Some(Arc::clone(&store));
         self.store = Some(store);

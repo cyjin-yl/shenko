@@ -1428,11 +1428,7 @@ struct WindowSelection {
     recompactions: u32,
 }
 
-#[derive(Clone, Copy)]
-struct ContextRecompactionBoundary {
-    step_id: EntityId,
-    correction_context_revision: u64,
-}
+use shenko_store::ContextRecompactionBoundary;
 
 /// Charge material that every later window must retain: the complete system
 /// prompt, fresh raw inputs, idle text, contributions and the correction tail.
@@ -1656,7 +1652,7 @@ fn select_context_window(
                     if state.context_preparer.is_none() {
                         if additional {
                             let (next, cap) = state.store.reserve_subject_context_recompaction(
-                                &state.head, boundary.step_id, boundary.correction_context_revision,
+                                &state.head, boundary,
                                 recompactions, window.id, preparation_caps.max_context, published_current_source,
                             )?;
                             recompactions = next;

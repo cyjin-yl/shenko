@@ -1,6 +1,8 @@
 # Canonical native operation arming
 
-Current reader update (2026-11-30): an exact original first claim scopes
+2026-12-03 更新。已验证首次 claim 的成对 T1 写 codec 8，单独 T1 写 codec 9。两种格式都按 `task_id` 和 `kind=publication` 冻结并复核发布意图的缺席。主体可在此期间提交其他意图。旧 codec 6/7 保留整表见证。包含新格式的认知归档使用 schema 16。
+
+2026-11-30 reader update: an exact original first claim scopes
 both public T1 entry points. Fresh paired T1/dispatch writes codec 6; fresh
 arm-only `arm_external_operation` writes codec 7. Both use row schema 6 with
 the [creator-key and current-successor witness](canonical-capture-budget.md#direct-native-subject-witness-2026-11-22),
@@ -131,7 +133,7 @@ claim, S0 request arming, inference quota and publication transactions are not
 made canonical here.
 
 The action is `native.arm`; its codec family is `store-native-arm-transition`.
-The current writer emits major 6 for paired T1 and major 7 for arm-only T1
+The current writer emits major 8 for paired T1 and major 9 for arm-only T1
 when the original first claim is verified; otherwise it emits major 1.
 Existing `external.arm` descriptors retain their original interpretation and
 reconciliation debt. The stable action position remains the existing task

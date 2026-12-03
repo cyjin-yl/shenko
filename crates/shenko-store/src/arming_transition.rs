@@ -40,10 +40,15 @@ use crate::{
 
 const CODEC: &str = "store-native-arm-transition";
 
+/// 从首个 claim 准入的 T1 只检查该任务自己的发布意图。
+pub(crate) fn uses_publication_predicate(reference: &ObjectRef) -> bool {
+    reference.codec.name == CODEC && matches!(reference.codec.major, 8 | 9)
+}
+
 /// Only new direct T1 codecs may follow ordinary S1 progress. Retained plans
 /// keep the predecessor semantics they had when the action was prepared.
 pub(crate) fn allows_head_progress(reference: &ObjectRef) -> bool {
-    reference.codec.name == CODEC && matches!(reference.codec.major, 6 | 7)
+    reference.codec.name == CODEC && matches!(reference.codec.major, 6..=9)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,9 +127,13 @@ impl ArmPlan {
         ]
     }
 
-    fn direct_read_selectors(&self, head: &SubjectBranchHead) -> [NativeReadSelector; 3] {
-        let [operation, attempt] = self.read_selectors();
-        [operation, attempt, NativeReadSelector::DirectCompletionHead { agent_id: head.agent_id }]
+    fn direct_read_selectors(&self, head: &SubjectBranchHead, scoped_publication: bool) -> Vec<NativeReadSelector> {
+        let mut selectors = self.read_selectors().to_vec();
+        selectors.push(NativeReadSelector::DirectCompletionHead { agent_id: head.agent_id });
+        if scoped_publication {
+            selectors.push(NativeReadSelector::ArmPublication { task_id: self.task.task_id });
+        }
+        selectors
     }
 
     fn position(&self) -> String {
@@ -271,9 +280,9 @@ fn json_row<T: serde::de::DeserializeOwned>(
 }
 
 impl ArmTransition {
-    fn read_selectors(&self) -> Vec<NativeReadSelector> {
+    fn read_selectors(&self, reference: &ObjectRef) -> Vec<NativeReadSelector> {
         if self.rows.schema_version == NATIVE_DIRECT_COMPLETION_READ_SCHEMA {
-            self.plan.direct_read_selectors(&self.rows.original_head).to_vec()
+            self.plan.direct_read_selectors(&self.rows.original_head, uses_publication_predicate(reference))
         } else {
             self.plan.read_selectors().to_vec()
         }
@@ -291,11 +300,8 @@ impl ArmTransition {
         };
         if name == "tasks" && self.canonical_claim.is_some() {
             validate_task_read(table, &self.plan.task)?;
-        } else if matches!(self.rows.schema_version, NATIVE_OPERATION_READ_SCHEMA | NATIVE_DIRECT_COMPLETION_READ_SCHEMA)
-            && self.read_selectors().iter().any(|selector| table.read_selector.as_ref() == Some(selector))
-        {
-            // validate() binds this exact predicate set to the typed plan.
-        } else if !table.complete_read {
+        } else if !table.complete_read && table.read_selector.as_ref().is_none_or(|selector| selector.table_name() != name) {
+            // validate() 已按封存格式核对全部谓词及其任务身份。
             return Err(invalid(format!("incomplete {name} read condition")));
         }
         Ok(table)
@@ -363,6 +369,9 @@ impl ArmTransition {
             }
         }
         let intents = self.read_table("subject_intents")?;
+        if intents.read_selector.is_some() && !intents.before.rows.is_empty() {
+            return Err(invalid("publication arming has its own protocol"));
+        }
         for row in intents.before.rows.values() {
             if column(intents, row, "intent_id")? == &Cell::Text(plan.task.task_id.to_string())
                 && column(intents, row, "kind")? == &Cell::Text("publication".into())
@@ -375,12 +384,12 @@ impl ArmTransition {
 
     /// Only these three named writes are allowed. The sealed request is not a
     /// general SQL capability and cannot update an older attempt or receipt.
-    fn validate(&self, admission: &CommitAdmission) -> Result<(), ShenkoError> {
+    fn validate(&self, admission: &CommitAdmission, reference: &ObjectRef) -> Result<(), ShenkoError> {
         let rows = &self.rows;
         let head = &rows.original_head;
         let plan = &self.plan;
         plan.validate(head)?;
-        rows.validate_native_read_selectors(&self.read_selectors())?;
+        rows.validate_native_read_selectors(&self.read_selectors(reference))?;
         if self.canonical_claim.is_some()
             && memo_uuid(&plan.task, NATIVE_OPERATION_ID) != Some(plan.operation.operation_id)
         {
@@ -666,7 +675,7 @@ impl Store {
                 let [creator] = position.expected_steps.as_slice() else {
                     return Err(invalid("direct T1 requires its original creator"));
                 };
-                self.capture_direct_native_transition(&tx, input, &plan.task, creator, &plan.direct_read_selectors(head), evaluate)?
+                self.capture_direct_native_transition(&tx, input, &plan.task, creator, &plan.direct_read_selectors(head, true), evaluate)?
             } else {
                 self.capture_row_transition(&tx, input, None, evaluate)?
             };
@@ -677,7 +686,7 @@ impl Store {
             if bytes.len() > MAX_IMAGE_BYTES { return Err(conflict("T1 exceeds the 64 MiB admission budget")); }
             let transition_ref = self.cas.seal_object(&bytes, "application/json", "commit-authority", CODEC,
                 if canonical_claim.is_some() {
-                    if plan.native_dispatch { 6 } else { 7 }
+                    if plan.native_dispatch { 8 } else { 9 }
                 } else { 1 })?.object;
             let payload_ref = self.cas.seal_object(&serde_json::to_vec(&serde_json::json!({
                 "schema_version":1,"kind":"store.control_admission","head":head,
@@ -691,7 +700,7 @@ impl Store {
                 expected_parent:None,expected_head_revision:None,controller_epoch:head.controller_epoch,
                 software_generation:head.software_generation.clone(),operation_id:position.operation_id,attempt_id:position.attempt_id,payload_ref,
             };
-            transition.validate(&admission)?;
+            transition.validate(&admission, &transition_ref)?;
             self.verify_arm_claim(&tx, &CanonicalFact { admission: admission.clone(), transition_ref: transition_ref.clone() }, &transition)?;
             tx.execute("INSERT INTO control_prepared_transitions(action_id,input_digest,admission,result_commit,transition_ref) VALUES(?1,?2,?3,?4,?5)",
                 params![action_id.to_string(),input_digest.0,serde_json::to_string(&admission)?,serde_json::to_string(&result_commit)?,serde_json::to_string(&transition_ref)?]).map_err(storage_error)?;
@@ -766,7 +775,7 @@ impl Store {
     }
 
     fn read_arm_transition(&self, reference: &ObjectRef) -> Result<ArmTransition, ShenkoError> {
-        if !matches!(reference.codec.major, 1..=7) {
+        if !matches!(reference.codec.major, 1..=9) {
             return Err(invalid("unsupported transition type or size"));
         }
         crate::native_facts::typed_json(reference, CODEC, reference.codec.major)?;
@@ -779,10 +788,10 @@ impl Store {
         // Retained codecs 1–5 keep their exact head and permission semantics;
         // neither preparation recovery nor a new reader upgrades old facts.
         if (reference.codec.major >= 2) != transition.canonical_claim.is_some()
-            || (matches!(reference.codec.major, 2..=4 | 6) && !transition.plan.native_dispatch)
-            || (matches!(reference.codec.major, 5 | 7) && transition.plan.native_dispatch)
+            || (matches!(reference.codec.major, 2..=4 | 6 | 8) && !transition.plan.native_dispatch)
+            || (matches!(reference.codec.major, 5 | 7 | 9) && transition.plan.native_dispatch)
             || transition.rows.schema_version != match reference.codec.major {
-                6 | 7 => NATIVE_DIRECT_COMPLETION_READ_SCHEMA,
+                6..=9 => NATIVE_DIRECT_COMPLETION_READ_SCHEMA,
                 4 | 5 => NATIVE_OPERATION_READ_SCHEMA,
                 3 => NATIVE_SUBJECT_READ_SCHEMA,
                 _ => 1,
@@ -828,7 +837,7 @@ impl Store {
         fact: &CanonicalFact,
     ) -> Result<NativeArmFacts, ShenkoError> {
         let transition = self.read_arm_transition(&fact.transition_ref)?;
-        transition.validate(&fact.admission)?;
+        transition.validate(&fact.admission, &fact.transition_ref)?;
         let envelope: serde_json::Value =
             self.read_native_json(&fact.admission.payload_ref, "commit-admission", 1)?;
         if envelope["action"]
@@ -866,7 +875,7 @@ impl Store {
             ..Default::default()
         });
         let transition = self.read_arm_transition(reference)?;
-        transition.validate(admission)?;
+        transition.validate(admission, reference)?;
         let envelope: serde_json::Value =
             serde_json::from_slice(&self.cas.read_object(&admission.payload_ref.digest)?)?;
         if envelope["action"]

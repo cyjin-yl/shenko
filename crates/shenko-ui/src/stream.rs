@@ -207,8 +207,10 @@ impl shenko_broker::stream::InspectReasoningSink for UiPublicStreamSink {
         chunk_seq: u64, text: &str) -> Result<(), shenko_broker::stream::StreamSinkError> {
         use shenko_broker::stream::StreamSinkError;
         let message = identity.message_id.parse().map_err(|e| StreamSinkError::Publish(format!("invalid Inspect message: {e}")))?;
-        self.sink.store.append_inspect_reasoning(self.sink.subject_id, message, request, identity.attempt_id,
-            identity.stream_id, chunk_seq, text).map_err(|e| StreamSinkError::Publish(e.to_string()))?;
+        let source = shenko_store::output_parts::InspectStreamIdentity { message, request,
+            attempt: identity.attempt_id, stream: identity.stream_id };
+        self.sink.store.append_inspect_reasoning(self.sink.subject_id, source, chunk_seq, text)
+            .map_err(|e| StreamSinkError::Publish(e.to_string()))?;
         self.sink.reasoning_wake.send_replace(());
         Ok(())
     }

@@ -3803,7 +3803,7 @@ fn canonical_direct_native_chain_retains_original_e1_and_only_one_effect() -> Re
     let arm_objects = source.admission_objects(&arm.admission.payload_ref)?;
     let envelope: serde_json::Value = serde_json::from_slice(&source.cas.read_object(&arm.admission.payload_ref.digest)?)?;
     let arm_ref: ObjectRef = serde_json::from_value(envelope["action"]["transition_ref"].clone())?;
-    assert_eq!(arm_ref.codec.major, 6);
+    assert_eq!(arm_ref.codec.major, 8);
     // Independent receivers preserve each refused chosen fact. A concurrent
     // logical-key collision and a JSON UUID alias under another physical PK
     // must both invalidate absence; neither failure is repaired for reuse.

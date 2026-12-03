@@ -51,7 +51,7 @@ pub(super) fn catalog(state: &SubjectLoopState) -> Result<Vec<OfferedTool>, Shen
         subject_tool::<ObligationSpec>("obligation", "记下要持续跟进的义务，可绑定本轮输入。", &artifact),
         subject_tool::<ObligationTerminalChange>("obligation_terminal", "完成或取消本轮展示的义务，并说明原因。", &artifact),
         subject_tool::<DialogueSpec>("dialogue", "向正在运行的子任务发送消息。", &artifact),
-        subject_tool::<ParticipationSpec>("participation", "依据本轮发言，记录自己在该会话的参与约定。listen 停止对外发送，继续接收；speak 根据新的邀请恢复。约定跨轮有效，持续到新的决定。请求安静时，保持安静本身就可以是完整的回应。", &artifact),
+        subject_tool::<ParticipationSpec>("participation", "引用真实发言的 event_id，记录该会话的参与约定。listen 可依据此前已读的原话，停止对外发送并继续接收。speak 依据本轮的新邀请恢复发言。约定跨轮有效，持续到新的决定。请求安静时，保持安静本身就可以是完整的回应。", &artifact),
         subject_tool::<AttentionSpec>("dnd", "调整关注状态。关闭时须指定来源和复查时间。", &artifact),
         subject_tool::<SteerSpec>("steer", "采用本轮已接纳的实时插入。", &artifact),
         subject_tool::<PolicySpec>("policy", "记录对运行政策的请求。", &artifact),
@@ -68,7 +68,7 @@ pub(super) fn catalog(state: &SubjectLoopState) -> Result<Vec<OfferedTool>, Shen
         parameters["properties"]["audience"]["enum"] = json!(audiences);
         let capabilities = channel.capabilities_current().map_err(|e| ShenkoError::conflict(e.to_string()))?;
         if !capabilities.message_reference {
-            parameters["properties"].as_object_mut().expect("Reply 是对象").remove("reply_to_message_id");
+            parameters["properties"].as_object_mut().ok_or_else(|| ShenkoError::conflict("Reply 缺少对象参数声明"))?.remove("reply_to_message_id");
         }
         let channel_id = channel.channel_id();
         let account = channel.account_scope();
@@ -86,7 +86,17 @@ fn argument<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
     serde_json::from_value(value).map_err(|e| e.to_string())
 }
 
-fn decode(call: &ProviderToolCall, tool: &OfferedTool, channels: &ChannelRegistry, wait: Option<EntityId>, events: &[shenko_types::inbox::InboxEvent]) -> Result<OutputAction, String> {
+pub(super) struct DecisionContext<'a> {
+    pub channels: &'a ChannelRegistry,
+    pub wait: Option<EntityId>,
+    pub events: &'a [shenko_types::inbox::InboxEvent],
+    pub store: &'a shenko_store::Store,
+    pub source: &'a shenko_store::raw_session::SubjectContextRef,
+}
+
+fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>) -> Result<OutputAction, String> {
+    let channels = ctx.channels;
+    let wait = ctx.wait;
     let value = tool.arguments(&call.arguments)?;
     match &tool.executor {
         ToolExecutor::Channel { channel, account, artifact, .. } => {
@@ -125,13 +135,22 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, channels: &ChannelRegistr
                 "dialogue" => Ok(OutputAction::Dialogue { spec: crate::authored_controls::parse_dialogue(&call.arguments, call).map_err(diagnostic)? }),
                 "participation" => {
                     let spec: ParticipationSpec = argument(value)?;
-                    let target = spec.target(events).ok_or("此 event_id 没有本轮可核实的入站会话")?;
-                    let event = events.iter().find(|event| event.event_id == spec.event_id).expect("target checked this event");
+                    let original;
+                    let event = match ctx.events.iter().find(|event| event.event_id == spec.event_id) {
+                        Some(event) => event,
+                        None if spec.state == ParticipationState::Listen => {
+                            original = ctx.store.input_in_frozen_history(ctx.source, spec.event_id).map_err(|error| error.to_string())?
+                                .ok_or("该来源事件不在本轮已封存的分支历史中")?;
+                            &original
+                        }
+                        None => return Err("恢复发言需要本轮收到的新邀请".into()),
+                    };
+                    let target = spec.target(event).ok_or("来源不是可核实的入站会话发言")?;
                     let source = channels.channel_for_source(&event.source).ok_or("来源渠道未安装")?;
                     if source.channel_id() != target.channel || source.account_scope() != target.account || spec.reason.trim().is_empty() {
                         return Err("需要准确的来源账号、会话和决定原因".into());
                     }
-                    Ok(OutputAction::Participation { spec })
+                    Ok(OutputAction::Participation { spec, target: Some(target) })
                 }
                 "dnd" => Ok(OutputAction::Dnd { spec: crate::authored_controls::parse_dnd(&call.arguments, call).map_err(diagnostic)? }),
                 "steer" => Ok(OutputAction::Steer { spec: crate::authored_controls::parse_steer(&call.arguments, call).map_err(diagnostic)? }),
@@ -156,19 +175,26 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, channels: &ChannelRegistr
 }
 
 pub(super) fn parse(step_id: EntityId, raw_ref: ObjectRef, content: &str, outcome: &shenko_types::subject::SubjectModelOutcome,
-    tools: &[OfferedTool], channels: &ChannelRegistry, wait: Option<EntityId>, events: &[shenko_types::inbox::InboxEvent]) -> Result<ParsedOutput, ShenkoError> {
+    tools: &[OfferedTool], ctx: &DecisionContext<'_>) -> Result<ParsedOutput, ShenkoError> {
     if raw_ref != outcome.result_ref || raw_ref.bytes != content.len() as u64 || Digest::blake3(content.as_bytes()) != raw_ref.digest {
         return Err(ShenkoError::conflict("visible model content differs from the recorded result"));
     }
     let mut seen = HashSet::new();
     let mut controls = Vec::new();
+    let mut conversations = HashSet::new();
     for call in &outcome.tool_calls {
         if call.id.trim().is_empty() || !seen.insert(&call.id) {
             return Err(ProtocolError::new("CONTROL_PROTOCOL_INVALID", ErrorScope::Request, RetryStrategy::NewRevision)
                 .with_details(json!({"reason":"工具调用缺少唯一的原始 ID，本轮没有执行任何动作。", "tool_call_id":call.id})).into());
         }
         let action = tools.iter().find(|tool| tool.name == call.name).ok_or_else(|| "该工具未在本请求中提供".to_owned())
-            .and_then(|tool| decode(call, tool, channels, wait, events)).unwrap_or_else(|reason| OutputAction::ToolError { reason });
+            .and_then(|tool| decode(call, tool, ctx)).and_then(|action| {
+                if let OutputAction::Participation { target: Some(target), .. } = &action
+                    && !conversations.insert((target.channel.clone(), target.account.clone(), target.tenant.clone(), target.kind.clone(), target.id.clone())) {
+                    return Err("本轮已为同一会话提交了参与决定".to_owned());
+                }
+                Ok(action)
+            }).unwrap_or_else(|reason| OutputAction::ToolError { reason });
         controls.push(OutputControl { action_id: call.action_id(outcome.request_id), spans: Vec::new(), tool_call: Some(call.clone()), action });
     }
     Ok(ParsedOutput { direct_input_ids: Vec::new(), schema_version: 6, step_id, raw_ref, text: content.to_owned(), controls })

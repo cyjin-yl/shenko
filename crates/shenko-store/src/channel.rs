@@ -1262,9 +1262,7 @@ impl Store {
     }
 }
 
-/// Child completion is not cancellation. Preserve its original task revision
-/// as the publication authority; cancellation consumes that same Node read
-/// position and the final T1 transaction checks the actual retained parent.
+/// 按分支可见的已提交决定恢复每个会话的参与状态。
 fn listening_conversations(conn: &rusqlite::Connection, agent: EntityId, branch: EntityId) -> Result<Vec<shenko_types::subject::PolicyIntent>> {
     use shenko_types::{output::ParticipationState, subject::{PolicyIntent, PolicyKind}};
     let mut latest = std::collections::BTreeMap::new();
@@ -1287,6 +1285,9 @@ fn listening_conversations(conn: &rusqlite::Connection, agent: EntityId, branch:
     Ok(latest.into_values().collect())
 }
 
+/// Child completion is not cancellation. Preserve its original task revision
+/// as the publication authority; cancellation consumes that same Node read
+/// position and the final T1 transaction checks the actual retained parent.
 fn publication_parent_authority(
     conn: &rusqlite::Connection, task: &TaskRecord,
 ) -> Result<Option<(TaskRecord, TaskRevision)>> {

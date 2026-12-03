@@ -1181,7 +1181,7 @@ impl Store {
             return Err(ShenkoError::conflict("decision/step/successor mismatch"));
         }
         if decision.output.schema_version == 6 {
-            self.validate_native_controls(&decision, &outcome)?;
+            self.validate_native_controls(tx, &decision, &outcome)?;
         }
         self.validate_decision_controls(tx, &head, step, &decision)?;
         Ok((head, previous, decision))

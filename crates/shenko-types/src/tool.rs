@@ -77,8 +77,8 @@ pub fn parameters_for<T: schemars::JsonSchema>() -> Value {
     {
         let mut types = std::collections::BTreeMap::<&str, std::collections::BTreeSet<&str>>::new();
         let mut unspecified = std::collections::BTreeSet::new();
-        for branch in branches {
-            for (name, property) in branch["properties"].as_object().expect("checked object") {
+        for properties in branches.iter().filter_map(|branch| branch["properties"].as_object()) {
+            for (name, property) in properties {
                 let values = types.entry(name).or_default();
                 match &property["type"] {
                     Value::String(t) => { values.insert(t.as_str()); }

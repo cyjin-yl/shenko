@@ -854,7 +854,34 @@ impl Store {
         ).optional().map_err(storage_error)?;
         let Some(branch) = branch else { return Ok(None); };
         let branch = branch.parse().map_err(storage_error)?;
-        for (scope, lower, upper) in crate::subject_branches::history_segments(&conn, branch, 0, i64::MAX)? {
+        Self::first_input_through(&conn, branch, source_event_id, i64::MAX)
+    }
+
+    /// 只读取这次 S0 之前在该分支实际呈现过的原件。读历史不会重新投递它。
+    pub fn input_in_frozen_history(&self, source: &SubjectContextRef, id: EntityId)
+        -> Result<Option<shenko_types::inbox::InboxEvent>, ShenkoError>
+    {
+        Self::input_in_frozen_history_on(&self.ledger.conn.lock(), source, id)
+    }
+
+    pub(crate) fn input_in_frozen_history_on(conn: &rusqlite::Connection, source: &SubjectContextRef, id: EntityId)
+        -> Result<Option<shenko_types::inbox::InboxEvent>, ShenkoError>
+    {
+        let Some(leaf) = source.leaf_seq else { return Ok(None); };
+        let through = i64::try_from(leaf).map_err(storage_error)?;
+        let Some(raw) = Self::first_input_through(conn, source.scope_id, id, through)? else { return Ok(None); };
+        if raw.event_type != "user" { return Ok(None); }
+        #[derive(serde::Deserialize)]
+        struct Original { inbox_event: shenko_types::inbox::InboxEvent }
+        let Original { inbox_event } = serde_json::from_str(&raw.data)?;
+        if inbox_event.event_id != id { return Err(ShenkoError::conflict("历史原件与来源事件不符")); }
+        Ok(Some(inbox_event))
+    }
+
+    fn first_input_through(conn: &rusqlite::Connection, branch: EntityId, source_event_id: EntityId, through: i64)
+        -> Result<Option<StoredSessionEvent>, ShenkoError>
+    {
+        for (scope, lower, upper) in crate::subject_branches::history_segments(conn, branch, 0, through)? {
             let raw_id: Option<String> = conn.query_row(
                 "SELECT raw_event_id FROM subject_raw_inputs
                  WHERE session_id=?1 AND source_event_id=?2 AND seq BETWEEN ?3 AND ?4
@@ -863,7 +890,7 @@ impl Store {
             ).optional().map_err(storage_error)?;
             if let Some(raw_id) = raw_id {
                 let id = raw_id.parse().map_err(storage_error)?;
-                return read_session_event(&conn, id)?.map(Some).ok_or_else(||
+                return read_session_event(conn, id)?.map(Some).ok_or_else(||
                     ShenkoError::conflict("staged input original raw row missing"));
             }
         }

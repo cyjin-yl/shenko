@@ -663,7 +663,7 @@ pub struct ReconcileSpec {
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ParticipationSpec {
-    /// 作出这项判断所依据的本轮入站消息 event_id。
+    /// 作出这项判断所依据的入站消息 event_id。listen 可援引已经呈现过的历史消息，speak 依据本轮的新消息。
     pub event_id: EntityId,
     pub state: ParticipationState,
     pub reason: String,
@@ -674,11 +674,11 @@ pub struct ParticipationSpec {
 pub enum ParticipationState { Listen, Speak }
 
 impl ParticipationSpec {
-    pub fn target(&self, events: &[crate::inbox::InboxEvent]) -> Option<PublicationTarget> {
-        let event = events.iter().find(|event| event.event_id == self.event_id && event.kind == crate::inbox::InboxEventKind::Message)?;
+    pub fn target(&self, event: &crate::inbox::InboxEvent) -> Option<PublicationTarget> {
+        if event.event_id != self.event_id || event.kind != crate::inbox::InboxEventKind::Message { return None; }
         let envelope = crate::channel::ChannelEnvelope::deserialize(&event.payload).ok()?;
         let endpoint = envelope.reply_target?;
-        if envelope.schema_version != 1 || envelope.message_id.is_empty() || endpoint.account.is_empty()
+        if envelope.schema_version != 1 || envelope.actor.own_account == Some(true) || envelope.message_id.is_empty() || endpoint.account.is_empty()
             || envelope.account != endpoint.account || envelope.tenant != endpoint.tenant
             || envelope.conversation != endpoint.conversation || endpoint.id.is_empty() || endpoint.kind.is_empty() { return None; }
         Some(PublicationTarget::new(envelope.provider, endpoint.kind, endpoint.id, endpoint.account)
@@ -760,7 +760,12 @@ pub enum OutputAction {
     Dialogue {
         spec: DialogueSpec,
     },
-    Participation { spec: ParticipationSpec },
+    Participation {
+        spec: ParticipationSpec,
+        /// 首版 schema 6 仅在对应的 policy intent 保存目标。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<PublicationTarget>,
+    },
     /// Attention switch (do-not-disturb / resume).
     Dnd {
         spec: AttentionSpec,

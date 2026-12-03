@@ -308,7 +308,14 @@ fn arm_only_first_claim_survives_sibling_claim_before_ordering() -> Result<()> {
                 .context("interleaved sibling claim missing")?;
             anyhow::ensure!(sibling_claim.task.record_revision == RecordRevision(1),
                 "sibling did not advance from Pending to its first Running revision");
-            let (head, step, next) = prepared_fixture_step(&store, agent)?;
+            let (head, mut step, next) = prepared_fixture_step(&store, agent)?;
+            let mut concurrent: StepDecision = serde_json::from_slice(&store.cas.read_object(
+                &step.decision_ref.as_ref().context("missing concurrent decision")?.digest)?)?;
+            let mut new_task = decision.delegated_task_intents[0].clone();
+            new_task.intent_id = EntityId::new();
+            concurrent.delegated_task_intents.push(new_task);
+            step.decision_ref = Some(store.cas.seal_object(&serde_json::to_vec(&concurrent)?,
+                "application/json", "test", "StepDecision", 8)?.object);
             store.commit_step_and_advance_head(&step, &head, next)?;
             let advanced = store.load_subject(agent)?.0;
             anyhow::ensure!(advanced.committed_step_no == frozen_head.committed_step_no + 1
@@ -345,7 +352,7 @@ fn arm_only_first_claim_survives_sibling_claim_before_ordering() -> Result<()> {
     let envelope: serde_json::Value = serde_json::from_slice(
         &store.cas.read_object(&grant.admission.payload_ref.digest)?)?;
     let reference: ObjectRef = serde_json::from_value(envelope["action"]["transition_ref"].clone())?;
-    assert_eq!(reference.codec.major, 7);
+    assert_eq!(reference.codec.major, 9);
     let transition: serde_json::Value =
         serde_json::from_slice(&store.cas.read_object(&reference.digest)?)?;
     assert_eq!(transition["plan"]["native_dispatch"], false);
@@ -354,6 +361,10 @@ fn arm_only_first_claim_survives_sibling_claim_before_ordering() -> Result<()> {
     assert_eq!(transition["canonical_claim"]["admission"]["action_id"],
         serde_json::to_value(EntityId::derived("commit-admission-action-v1",
             format!("task/{first}/claim/0").as_bytes()))?);
+    let intents = transition["rows"]["tables"].as_array().context("arm table witnesses missing")?
+        .iter().find(|table| table["before"]["table"]["name"] == "subject_intents").context("publication witness missing")?;
+    assert_eq!(intents["read_selector"], serde_json::json!({"kind":"arm_publication","task_id":first}));
+    assert!(intents["before"]["rows"].as_object().context("missing publication rows")?.is_empty());
     let tasks = transition["rows"]["tables"].as_array().context("arm table witnesses missing")?
         .iter().find(|table| table["before"]["table"]["name"] == "tasks")
         .context("arm task witness missing")?;

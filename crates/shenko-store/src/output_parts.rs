@@ -467,9 +467,19 @@ pub struct InspectReasoningPart {
     pub recorded_at: String,
 }
 
+/// 只有四项均匹配，推理增量才属于同一条消息的同一次执行。
+#[derive(Debug, Clone, Copy)]
+pub struct InspectStreamIdentity {
+    pub message: EntityId,
+    pub request: EntityId,
+    pub attempt: EntityId,
+    pub stream: EntityId,
+}
+
 impl Store {
-    pub fn append_inspect_reasoning(&self, agent: EntityId, message: EntityId, request: EntityId,
-        attempt: EntityId, stream: EntityId, chunk_seq: u64, text: &str) -> Result<(), ShenkoError> {
+    pub fn append_inspect_reasoning(&self, agent: EntityId, identity: InspectStreamIdentity,
+        chunk_seq: u64, text: &str) -> Result<(), ShenkoError> {
+        let InspectStreamIdentity { message, request, attempt, stream } = identity;
         self.ledger.with_mutation(|| {
             let mut conn = self.ledger.conn.lock();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(storage_error)?;

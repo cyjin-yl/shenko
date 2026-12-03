@@ -41,6 +41,7 @@ pub mod session_events;
 pub mod context_windows;
 mod context_correction;
 mod context_recompaction;
+pub use context_recompaction::ContextRecompactionBoundary;
 pub mod context_notes;
 pub mod raw_session;
 pub mod cognition;

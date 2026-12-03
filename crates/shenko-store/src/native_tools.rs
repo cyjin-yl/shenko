@@ -17,9 +17,12 @@ pub(crate) struct NativePlan {
     semantic_wait: Option<shenko_types::subject::SemanticWait>,
     pub(crate) offered_tools: Vec<OfferedTool>,
     payload: WireTools,
+    context: NativeContext,
 }
 #[derive(Deserialize)]
 struct WireTools { tools: Vec<Value> }
+#[derive(Deserialize)]
+struct NativeContext { source: crate::raw_session::SubjectContextRef }
 
 impl Store {
     pub(crate) fn native_plan(&self, decision: &StepDecision) -> Result<NativePlan, ShenkoError> {
@@ -42,7 +45,7 @@ impl Store {
             .map(|tool| Some(tool.executor)).ok_or_else(|| ShenkoError::conflict("publication is missing its frozen channel"))
     }
 
-    pub(crate) fn validate_native_controls(&self, decision: &StepDecision, outcome: &SubjectModelOutcome) -> Result<(), ShenkoError> {
+    pub(crate) fn validate_native_controls(&self, tx: &rusqlite::Transaction<'_>, decision: &StepDecision, outcome: &SubjectModelOutcome) -> Result<(), ShenkoError> {
         let plan = self.native_plan(decision)?;
         let output = &decision.output;
         let catalog: HashMap<_, _> = plan.offered_tools.iter().map(|tool| (tool.name.as_str(), tool)).collect();
@@ -86,12 +89,19 @@ impl Store {
                 (ToolExecutor::Subject { .. }, OutputAction::Remember { text }) if call.name == "remember"
                     && args["text"].as_str() == Some(text) && decision.memory_intents.iter().any(|i| i.intent_id == id
                     && i.content_ref.as_ref().is_some_and(|r| r.digest == Digest::blake3(text.as_bytes()))) => { memories.insert(id); }
-                (ToolExecutor::Subject { .. }, OutputAction::Participation { spec }) => {
-                    let target = spec.target(&plan.events).ok_or_else(invalid)?;
+                (ToolExecutor::Subject { .. }, OutputAction::Participation { spec, target }) => {
+                    let source = match plan.events.iter().find(|event| event.event_id == spec.event_id) {
+                        Some(event) => spec.target(event),
+                        None if target.is_some() && spec.state == shenko_types::output::ParticipationState::Listen =>
+                            Self::input_in_frozen_history_on(tx, &plan.context.source, spec.event_id)?.as_ref().and_then(|event| spec.target(event)),
+                        None => None,
+                    };
+                    let source = source.ok_or_else(invalid)?;
+                    if target.as_ref().is_some_and(|target| target != &source) { return Err(invalid()); }
                     if call.name != "participation" || spec.reason.trim().is_empty() || serde_json::to_value(spec)? != args
-                        || !participation.insert(serde_json::to_string(&target)?)
+                        || !participation.insert(serde_json::to_string(&source)?)
                         || !decision.policy_intents.iter().any(|p| p.intent_id == id && matches!(&p.kind,
-                            shenko_types::subject::PolicyKind::Participation { spec: recorded, target: t } if recorded == spec && t == &target)) { return Err(invalid()); }
+                            shenko_types::subject::PolicyKind::Participation { spec: recorded, target: t } if recorded == spec && t == &source)) { return Err(invalid()); }
                 }
                 (ToolExecutor::Subject { .. }, action) => {
                     let encoded = serde_json::to_value(action)?;

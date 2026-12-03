@@ -3747,7 +3747,7 @@
       ],
       "implementation_refs": [
         "crates/shenko-subject/src/output.rs#OUTPUT_CONTRACT_SUFFIX",
-        "crates/shenko-subject/src/loop_runner.rs#system_prompt_suffix",
+        "crates/shenko-subject/src/loop_runner.rs#append_step_context",
         "crates/shenko-subject/src/loop_runner.rs#execute_step"
       ],
       "evidence_refs": [],
@@ -11427,7 +11427,7 @@
         "docs/specs/subject-runtime.md#spec-57-1",
         "docs/specs/subject-runtime.md#spec-6"
       ],
-      "crates/shenko-subject/src/loop_runner.rs#system_prompt_suffix": [
+      "crates/shenko-subject/src/loop_runner.rs#append_step_context": [
         "docs/specs/subject-runtime.md#spec-57-8"
       ],
       "crates/shenko-subject/src/model_child.rs#ModelChildHandler::call_nested_child": [
@@ -38713,7 +38713,7 @@
       },
       "878034d3af9c55cd75e616bc47dfb8219164222596894b5aa274e3e227f67453": {
         "symbol_refs": [
-          "crates/shenko-subject/src/loop_runner.rs#system_prompt_suffix"
+          "crates/shenko-subject/src/loop_runner.rs#append_step_context"
         ],
         "binding_scope": "enclosing_declaration",
         "citation_locations": {}

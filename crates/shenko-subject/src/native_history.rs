@@ -95,9 +95,8 @@ impl NativeMessages {
                 assistant.push(invocation);
                 results.push((index, receipt));
             }
-            if !results.is_empty() {
-                results.sort_by_key(|(index, _)| *index);
-                let anchor = results.last().unwrap().0;
+            results.sort_by_key(|(index, _)| *index);
+            if let Some(&(anchor, _)) = results.last() {
                 if let Some((index, original)) = turn.assistant {
                     out.consumed.insert(index);
                     if !original.text.is_empty() {
