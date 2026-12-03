@@ -421,6 +421,8 @@ impl InferenceMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InferencePart {
+    /// 来自已核验模型回执的原生思考，历史回放保持为独立通道。
+    Thinking { text: String },
     Text {
         text: String,
     },

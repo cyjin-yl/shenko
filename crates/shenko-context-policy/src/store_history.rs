@@ -82,6 +82,7 @@ pub struct StoreHistory {
     store: Arc<Store>,
     session_id: EntityId,
     count: TokenCounter,
+    native_reasoning: bool,
     cache: Arc<HistoryProjectionCache>,
 }
 
@@ -92,7 +93,13 @@ impl StoreHistory {
 
     pub fn with_cache(store: Arc<Store>, session_id: EntityId, count: TokenCounter,
         cache: Arc<HistoryProjectionCache>) -> Self {
-        Self { store, session_id, count, cache }
+        Self { store, session_id, count, cache, native_reasoning: false }
+    }
+
+    /// 按当前投影读取已核实的纯思考。策略与模型由同一个单元取得文本和成本。
+    pub fn with_native_reasoning(mut self, enabled: bool) -> Self {
+        self.native_reasoning = enabled;
+        self
     }
 
     fn call_status(&self, scope: EntityId, payload: &Payload) -> Result<CallStatus, StorageError> {
@@ -144,6 +151,15 @@ impl StoreHistory {
             (other, _) => ItemKind::Other { event_type: other.to_owned(), role: event.role },
         };
         let text = if matches!(kind, ItemKind::Other { .. }) { event.data } else { payload.text };
+        let (kind, text) = if self.native_reasoning && matches!(kind, ItemKind::Assistant { cancelled: false })
+            && let Some(reasoning) = self.store.historical_reasoning_only(
+                self.session_id, event.event_id, seq, &text,
+            ).map_err(storage)?
+        {
+            (ItemKind::AssistantReasoning, reasoning)
+        } else {
+            (kind, text)
+        };
         let tokens = (self.count)(&text);
         Ok(HistoryItem {
             at: ItemRef { seq, event_id: event.event_id },

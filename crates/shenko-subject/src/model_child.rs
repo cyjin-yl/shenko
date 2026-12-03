@@ -1455,7 +1455,7 @@ impl ModelChildHandler {
                     .parts
                     .iter()
                     .map(|part| match part {
-                        InferencePart::Text { text } => text.len(),
+                        InferencePart::Text { text } | InferencePart::Thinking { text } => text.len(),
                         InferencePart::Image { .. } => 0,
                         InferencePart::Document { .. }
                         | InferencePart::Citation { .. }
@@ -1471,7 +1471,7 @@ impl ModelChildHandler {
                     .parts
                     .iter()
                     .map(|part| match part {
-                        InferencePart::Text { text } => text.len(),
+                        InferencePart::Text { text } | InferencePart::Thinking { text } => text.len(),
                         InferencePart::Image { .. } => 0,
                         InferencePart::Document { .. }
                         | InferencePart::Citation { .. }

@@ -30,6 +30,18 @@ pub struct ParsedMessage {
     pub reply_to: Option<String>,
 }
 
+impl ParsedMessage {
+    fn push_mention(&mut self, data: &Value) {
+        let target = data.get("qq").or_else(|| data.get("user_id"))
+            .and_then(crate::channel::platform_id);
+        let text = target.as_ref().map(|id| format!("@{id}"));
+        self.mentions.extend(target);
+        self.segments.push(ChannelSegment {
+            kind: "at".into(), text, attachment_id: None, url: None,
+        });
+    }
+}
+
 /// Parse the `message` field of a OneBot event into segments and attachments.
 ///
 /// OneBot sends either a plain string (possibly with CQ codes) or an array of
@@ -41,6 +53,11 @@ pub fn parse_message(message: &Value, config: &NapCatConfig) -> ParsedMessage {
         Value::String(text) => {
             for part in split_cq_codes(text) {
                 let (kind, data) = part;
+                if kind == "at" {
+                    let data = Value::Object(cq_data(&data));
+                    parsed.push_mention(&data);
+                    continue;
+                }
                 if kind == "image" || kind == "record" || kind == "video" || kind == "file" {
                     // A CQ code carries its fields directly
                     // (`file=`, `url=`), the same shape the array form
@@ -92,14 +109,8 @@ pub fn parse_message(message: &Value, config: &NapCatConfig) -> ParsedMessage {
                     continue;
                 }
                 if kind == "at" {
-                    if let Some(mention) = data
-                        .get("qq")
- .or_else(|| data.get("user_id"))
-                        .and_then(Value::as_str)
-                        .filter(|mention| !mention.is_empty())
-                    {
-                        parsed.mentions.push(mention.to_string());
-                    }
+                    parsed.push_mention(&data);
+                    continue;
                 }
                 if kind == "reply" {
                     if let Some(replied) = data.get("id").and_then(Value::as_str) {
@@ -165,11 +176,6 @@ fn segment_text(kind: &str, data: &Value) -> Option<String> {
     };
     match kind {
         "text" => field("text"),
-        // A mention is content: the sentence "在吗 @123" is not the same
-        // sentence as "在吗", and the id is the platform's own.
-        "at" => number("qq")
-            .or_else(|| number("user_id"))
-            .map(|id| format!("@{id}")),
         // Reply targets are carried by `ChannelContent::reply_to`; duplicating
         // them as prose would read as if the person wrote the id twice.
         "reply" => None,

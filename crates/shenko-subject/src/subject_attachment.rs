@@ -29,7 +29,7 @@ impl<'a> AttachmentProjection<'a> {
         Self { store, scope, caps, images: HashMap::new(), lengths: HashMap::new(), supplied: Default::default() }
     }
 
-    pub(super) fn project(&mut self, at: ItemRef) -> Result<(Vec<InferencePart>, Vec<u32>), ShenkoError> {
+    pub(super) fn original_input(&self, at: ItemRef) -> Result<Option<shenko_types::inbox::InboxEvent>, ShenkoError> {
         let record = self.store.branch_history_event(self.scope, at.event_id)?
             .ok_or_else(|| ShenkoError::conflict("attachment projection raw source missing"))?;
         if u64::try_from(record.seq).ok() != Some(at.seq) {
@@ -38,13 +38,14 @@ impl<'a> AttachmentProjection<'a> {
         // StoreHistory deliberately preserves non-JSON user rows as text.
         // They have no typed inbox original to interpret as an attachment.
         let Ok(data) = serde_json::from_str::<serde_json::Value>(&record.data) else {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok(None);
         };
-        // Ordinary history and non-message ingress never become attachment inputs.
-        let Some(original) = data.get("inbox_event") else { return Ok((Vec::new(), Vec::new())); };
-        let event: shenko_types::inbox::InboxEvent = serde_json::from_value(original.clone())?;
+        data.get("inbox_event").map(serde::Deserialize::deserialize).transpose().map_err(Into::into)
+    }
+
+    pub(super) fn project(&mut self, event: &shenko_types::inbox::InboxEvent) -> Result<(Vec<InferencePart>, Vec<u32>), ShenkoError> {
         if event.source != shenko_store::web_input::WEB_INPUT_SOURCE {
-            return self.project_channel_attachments(&event);
+            return self.project_channel_attachments(event);
         }
         let references = match event.payload.get("attachment_refs") {
             None => return Ok((Vec::new(), Vec::new())),

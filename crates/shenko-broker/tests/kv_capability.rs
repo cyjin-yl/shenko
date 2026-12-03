@@ -76,7 +76,7 @@ fn served_llama_context_is_observed_and_invalid_limits_never_become_unknown() ->
             }
             Ok::<_, anyhow::Error>(())
         });
-        let probe = handle.probe_binding().await?;
+        let probe = handle.probe_binding(shenko_broker::ProbeScope::Full).await?;
         anyhow::ensure!(probe.usability == shenko_broker::BindingUsability::Available,
             "the exact binding must have read-only capability evidence: {probe:?}");
         anyhow::ensure!(probe.binding == *handle.binding() && probe.snapshot.is_some());

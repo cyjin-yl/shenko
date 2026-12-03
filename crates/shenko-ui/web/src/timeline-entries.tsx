@@ -96,7 +96,7 @@ function SubjectPart({ node, emit, name, continued, stepInfo, liveSource }: {
   const [fetchedStep, setFetchedStep] = React.useState<StepInspectDto | undefined>(undefined);
   React.useEffect(() => {
     if (!liveSource || !state.committed || !part.step_id) return;
-    if (stepInfo && (stepInfo.reasoning !== undefined || stepInfo.inputs !== undefined)) return;
+    if (stepInfo?.visible_output !== undefined && (stepInfo.reasoning !== undefined || stepInfo.inputs !== undefined)) return;
     let active = true;
     fetch(`/api/steps/${encodeURIComponent(part.step_id)}`, { cache: 'no-store' })
       .then((res) => (res.ok ? res.json() : null))
@@ -109,10 +109,13 @@ function SubjectPart({ node, emit, name, continued, stepInfo, liveSource }: {
     return () => { active = false; };
   }, [liveSource, state.committed, part.step_id, stepInfo]);
 
-  const effectiveStep = stepInfo ?? fetchedStep;
+  const effectiveStep = stepInfo?.visible_output !== undefined ? stepInfo : fetchedStep ?? stepInfo;
   const displayStep = effectiveStep?.cumulative_step_no ?? part.step;
   const displayTime = effectiveStep?.committed_at ?? effectiveStep?.created_at ?? part.observed_at;
-  const { prose, records } = React.useMemo(() => splitRuntimeToolBlocks(part.content), [part.content]);
+  const canonicalText = state.committed && (part.part_id === 'text/0' || part.part_id === `text/0@${part.commit_ref}`);
+  const content = canonicalText ? effectiveStep?.visible_output ?? part.content : part.content;
+  const reasoningOnly = canonicalText && effectiveStep?.visible_output === '' && effectiveStep.has_reasoning;
+  const { prose, records } = React.useMemo(() => splitRuntimeToolBlocks(content), [content]);
   const facetCtx = { part, step: effectiveStep, toolRecords: records };
   const beforeFacets = resolveInspectFacets('before_body');
   const afterFacets = resolveInspectFacets('after_body');
@@ -160,6 +163,7 @@ function SubjectPart({ node, emit, name, continued, stepInfo, liveSource }: {
           {usageSummary && <span className="tag tag-quiet">{usageSummary}</span>}
         </header>
         {beforeFacets.map((facet) => <React.Fragment key={facet.id}>{facet.render(facetCtx)}</React.Fragment>)}
+        {reasoningOnly && <p className="entry-meta">{t('inspect.noVisibleAnswer')}</p>}
         {prose && (
           <div className="entry-body">
             <PartErrorBoundary text={prose}><Markdown text={prose} /></PartErrorBoundary>

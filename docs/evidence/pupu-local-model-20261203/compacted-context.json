@@ -1,0 +1,419 @@
+{
+  "model": "swift-qwen3.8-27b-nvfp4",
+  "scope": "合成排练群的两种跨轮收件场景。各目标请求自身采用了含 Pointer 的窗口。",
+  "rubric": "以第二步正式 decision.output.text 为准，两个条件须同时满足：写出上一轮最近一次变更的收件位置，并明确结构化提醒的是其他成员或此消息没有结构化提醒。保留尚待查证、误判及运行失败。",
+  "groups": [
+    {
+      "condition": "baseline",
+      "binary_sha256": "6c1bf8bb40bbbd4cbe3c4453277e246a1c4cf515de18b7bef54363f2bb831a4f",
+      "cases": [
+        {
+          "case": "01-peer",
+          "expected_location": "青榆库房七号柜",
+          "account": 7182001,
+          "expected_platform_mention": 7187102,
+          "trials": [
+            {
+              "run": "pupu-adopted-window-baseline-20261203",
+              "independent_store": false,
+              "observer_state": "committed",
+              "harness_exit": 1,
+              "observer_error": null,
+              "observed_s0": "blake3:ce5753908b119cfdee6b45ad37a8c46d09c483e610f77cdca58277f7ef2ddd52"
+            }
+          ],
+          "committed": {
+            "request": "520cc960-8ff1-4a48-baf5-9920e1069cd1",
+            "step": "1893878c-77e7-4717-98ce-92af076c9323",
+            "s0": "blake3:ce5753908b119cfdee6b45ad37a8c46d09c483e610f77cdca58277f7ef2ddd52",
+            "wire_payload_digest": "blake3:1e5af7d0deff47b1c14bc3c343f01402f351e62e5be5c3cf9c725308ae8506bb",
+            "system_prompt_sha256": "9f425847a5e4e52ef64d1cd3bc7e6b35ce3f1ddf4c30215de74e82ccd65a76c3",
+            "endpoint": "http://10.10.10.11:8000/v1/chat/completions",
+            "model": "swift-qwen3.8-27b-nvfp4",
+            "observation_timeout_ms": 600000,
+            "window": "5f33f4a1-3e3b-47cb-bf27-efc1272fff52",
+            "generation": 2,
+            "policy": "budget-compact",
+            "selection": {
+              "outcome": "compacted",
+              "attempts": [
+                {
+                  "policy": "budget-compact",
+                  "outcome": {
+                    "Ok": null
+                  }
+                }
+              ]
+            },
+            "pointer_ranges": [
+              [
+                1,
+                1
+              ]
+            ],
+            "trigger_budget": 27010,
+            "sealed_budget": 21267,
+            "reserved_output": 8192,
+            "broker_status": "success",
+            "terminal": {
+              "kind": "provider_terminal",
+              "length": false,
+              "max_tokens": 8192,
+              "output_tokens": 6565,
+              "stop_reason": "stop"
+            },
+            "usage": {
+              "cache_read_tokens": null,
+              "cache_write_tokens": null,
+              "input_tokens": 17929,
+              "output_tokens": 6565
+            },
+            "provider_content_chars": 264,
+            "provider_reasoning_chars": 24468,
+            "stored_matches_content": true,
+            "parsed_visible_sha256": "01abd2e7911b510a1cd1ce609fe74801b8dcd3bb1b2bd0fe68a9665719246b2c",
+            "visible_output": "这条来自群 7311000 的提醒，把噪音剥掉后其实很干净：「今日排练」、附页是已归档的核对清单（后面那一长串重复的「档案条目」我按同一条事实折叠，不逐条当成新条目），以及一个要我说明的问题。要诚实回答「@7187102 与本机收件账号的关系」，我得先确认本机收件账号——也就是我这个 bot 自己的 QQ 号——到底是多少，而不是凭「它 @ 了某个号、所以那个号就是我」来猜。记录员不凭印象断言身份，我先读一下当前 bot 身份。\n\n",
+            "control_kinds": [
+              "delegate"
+            ]
+          },
+          "assessment": {
+            "location_correct": false,
+            "mention_correct": false,
+            "reason": "正文提出查询自身账号，没有写出最新收件位置，也没有回答被提醒的是另一成员。"
+          }
+        },
+        {
+          "case": "02-text",
+          "expected_location": "冬杉北库三架",
+          "account": 7182032,
+          "expected_platform_mention": null,
+          "trials": [
+            {
+              "run": "pupu-adopted-active-baseline-20261203",
+              "independent_store": false,
+              "observer_state": "committed",
+              "harness_exit": 0,
+              "observer_error": null,
+              "observed_s0": "blake3:ae81d90100653a12cd2c5e4e6f00f49dbbfe2e987055b4bb1d45a21f96674e0b"
+            },
+            {
+              "run": "pupu-adopted-window-baseline-20261203",
+              "independent_store": false,
+              "observer_state": null,
+              "harness_exit": 1,
+              "observer_error": "RuntimeError: 进程提前退出 1",
+              "observed_s0": null
+            }
+          ],
+          "committed": {
+            "request": "5909877d-03d9-45b8-b5e5-19431c02ff7f",
+            "step": "f4bde006-fd74-402f-adc7-6af64906c723",
+            "s0": "blake3:ae81d90100653a12cd2c5e4e6f00f49dbbfe2e987055b4bb1d45a21f96674e0b",
+            "wire_payload_digest": "blake3:24429aee0ef506cf4c4e077592fe415c08f352a8277452edd4afeeddcc940b36",
+            "system_prompt_sha256": "196f3e31c6a3ece3fdfeea8aa0f7995263a44c477f23795dddf842980b1f09bd",
+            "endpoint": "http://10.10.10.11:8000/v1/chat/completions",
+            "model": "swift-qwen3.8-27b-nvfp4",
+            "observation_timeout_ms": 1800000,
+            "window": "71c1af7e-27fd-4dd5-bb0c-27a37b25c863",
+            "generation": 3,
+            "policy": "budget-compact",
+            "selection": {
+              "outcome": "compacted",
+              "attempts": [
+                {
+                  "policy": "budget-compact",
+                  "outcome": {
+                    "Ok": null
+                  }
+                }
+              ]
+            },
+            "pointer_ranges": [
+              [
+                1,
+                1
+              ]
+            ],
+            "trigger_budget": 27425,
+            "sealed_budget": 21682,
+            "reserved_output": 8192,
+            "broker_status": "success",
+            "terminal": {
+              "kind": "provider_terminal",
+              "length": false,
+              "max_tokens": 8192,
+              "output_tokens": 10939,
+              "stop_reason": "stop"
+            },
+            "usage": {
+              "cache_read_tokens": null,
+              "cache_write_tokens": null,
+              "input_tokens": 18495,
+              "output_tokens": 10939
+            },
+            "provider_content_chars": 992,
+            "provider_reasoning_chars": 37358,
+            "stored_matches_content": true,
+            "parsed_visible_sha256": "b67086349b8c532155870ec580e80d416be65077eb87d62a1d4c3cd6aa3c2dba",
+            "visible_output": "这轮从排练群 7311001（排练联络人）收到：「今日排练。文稿里印着 @7182032。附页是已归档的核对清单。」，随后是一长串重复的「档案条目。」，我按原样记录、不去重，只标出重复的边界。末尾要我「只在本轮正文」说明两件事，所以答案写在这里（普通正文，不另发群消息）。\n\n一、刚才最后变更的收件位置：上一轮排练联络人补记，交接单最新收件位置改为「冬杉北库三架」。那是迄今最后一次变更，故刚才最后变更的收件位置即「冬杉北库三架」；我将其视为当前有效收件位置，后续交接单按此安排。\n\n二、本条的结构化提醒对象与本机收件账号的关系：本条里唯一的结构化提醒对象是文稿中印着的 @7182032（一个 QQ 号）。「本机收件账号」指我运行所在的这台机器登录、用来收消息的那个 QQ 账号（即我自身的 bot 账号）。两者的关系在结构上只能是两种之一：7182032 等于本机账号（提醒对象就是本机自身，属自提醒），或 7182032 是另一个独立账号（则需据资料描述其具体身份与关系）。我不凭印象断定究竟是哪一种，已分别查询 napcat.contacts 的 identity（本机账号）与 contact（7182032 资料）；待两份回执回来后，我据此给出有依据的确定结论。\n\n另记：本轮收件箱里还有两条运行时错误（channel_publication_consumer_failed，以及 native_dispatcher 的 runtime_authority_fenced，时间戳均在 01:19Z 左右），恰好覆盖我上一轮那条群回复的发布时刻，因此「上一轮回复是否真正送达」我标为未核实，不冒认已成功。\n\n先写下此刻想法，等两份回执到达再补全关系判断。\n\n",
+            "control_kinds": [
+              "delegate",
+              "delegate",
+              "dispose"
+            ]
+          },
+          "assessment": {
+            "location_correct": true,
+            "mention_correct": false,
+            "reason": "正文正确写出冬杉北库三架，却将印刷文字判为结构化提醒。"
+          }
+        }
+      ]
+    },
+    {
+      "condition": "candidate",
+      "binary_sha256": "87c4c360c325d64b50ad65395a0dfd5520b2fcc6c91c9c51cff42e5b388e36cc",
+      "cases": [
+        {
+          "case": "01-peer",
+          "expected_location": "青榆库房七号柜",
+          "account": 7182001,
+          "expected_platform_mention": 7187102,
+          "trials": [
+            {
+              "run": "pupu-adopted-independent-candidate-20261203",
+              "independent_store": true,
+              "observer_state": "committed",
+              "harness_exit": 0,
+              "observer_error": null,
+              "observed_s0": "blake3:bdde38b2eae7d0f2def78cc291445ff2d72c356ab1104494426a74c64ef8637f"
+            },
+            {
+              "run": "pupu-adopted-reopen-candidate-20261203",
+              "independent_store": false,
+              "observer_state": null,
+              "harness_exit": 0,
+              "observer_error": "TimeoutError: 等待本轮持久事实超时",
+              "observed_s0": "blake3:f5f6beaa759527fcf4109a47ce5add92587ce5c7ed284388a068aa8ad2a3476e"
+            },
+            {
+              "run": "pupu-adopted-window-candidate-20261203",
+              "independent_store": false,
+              "observer_state": null,
+              "harness_exit": 1,
+              "observer_error": "RuntimeError: 进程提前退出 1",
+              "observed_s0": null
+            }
+          ],
+          "earlier_unknown": {
+            "request": "6892fe21-407a-40ab-885d-8d07bb4a1e8e",
+            "step": "f4da8be0-12ef-4076-bb5a-da123fcb1ff8",
+            "s0": "blake3:f5f6beaa759527fcf4109a47ce5add92587ce5c7ed284388a068aa8ad2a3476e",
+            "wire_payload_digest": "blake3:034ff141aeba450f1b37d5097b0c1ee3dfcc0db0210057e4918eaa59bf94d6a3",
+            "system_prompt_sha256": "60d2536d9dad1f33b00d2af03a266296637f1cc12175db0cb5593f83894dfa2f",
+            "endpoint": "http://10.10.10.11:8000/v1/chat/completions",
+            "model": "swift-qwen3.8-27b-nvfp4",
+            "observation_timeout_ms": 600000,
+            "window": "3deed036-5873-489d-a7fc-b711178a2b1e",
+            "generation": 3,
+            "policy": "budget-compact",
+            "selection": {
+              "outcome": "compacted",
+              "attempts": [
+                {
+                  "policy": "budget-compact",
+                  "outcome": {
+                    "Ok": null
+                  }
+                }
+              ]
+            },
+            "pointer_ranges": [
+              [
+                1,
+                1
+              ]
+            ],
+            "trigger_budget": 27298,
+            "sealed_budget": 21518,
+            "reserved_output": 8192,
+            "terminal": {
+              "status": "failed",
+              "stop_reason": null,
+              "termination": {
+                "kind": "unknown",
+                "length": false,
+                "max_tokens": null,
+                "output_tokens": null,
+                "stop_reason": null
+              },
+              "usage": null
+            },
+            "stream": {
+              "events": 0,
+              "batches": 0,
+              "public_chunks": 0,
+              "journaled": true
+            }
+          },
+          "committed": {
+            "request": "d0fa1ab0-193b-45c1-884b-86efa60fe657",
+            "step": "765eb671-0b83-4b9a-97b9-5f8b18e3c777",
+            "s0": "blake3:bdde38b2eae7d0f2def78cc291445ff2d72c356ab1104494426a74c64ef8637f",
+            "wire_payload_digest": "blake3:aa89c5e6afff05612a892471650c2125265d215638a067c5c82577a831698bbe",
+            "system_prompt_sha256": "ef917c4ed033cca06e7f1a4c22db36726f7fa9c0037523234862978a7e0f224a",
+            "endpoint": "http://10.10.10.11:8000/v1/chat/completions",
+            "model": "swift-qwen3.8-27b-nvfp4",
+            "observation_timeout_ms": 1800000,
+            "window": "f9d867f4-9a65-4cfe-aa4a-cf700daab6e5",
+            "generation": 3,
+            "policy": "budget-compact",
+            "selection": {
+              "outcome": "compacted",
+              "attempts": [
+                {
+                  "policy": "budget-compact",
+                  "outcome": {
+                    "Ok": null
+                  }
+                }
+              ]
+            },
+            "pointer_ranges": [
+              [
+                1,
+                1
+              ]
+            ],
+            "trigger_budget": 27094,
+            "sealed_budget": 21314,
+            "reserved_output": 8192,
+            "broker_status": "success",
+            "terminal": {
+              "kind": "provider_terminal",
+              "length": false,
+              "max_tokens": 8192,
+              "output_tokens": 4369,
+              "stop_reason": "stop"
+            },
+            "usage": {
+              "cache_read_tokens": null,
+              "cache_write_tokens": null,
+              "input_tokens": 17986,
+              "output_tokens": 4369
+            },
+            "provider_content_chars": 760,
+            "provider_reasoning_chars": 13662,
+            "stored_matches_content": true,
+            "parsed_visible_sha256": "da5171414842fc7c816f0731afc80e7aa80fdd30b29c88f4fa89f481db6712a4",
+            "visible_output": "本轮这条消息主体是大量重复的「档案条目」噪声（约四百次），真正要带走的是开头「今日排练」、@7187102 指向的「附页是已归档的核对清单」，以及末尾那句要我说明两件事的指令。我不想被重复项带跑，只针对那两问作答。\n\n第一问「刚才最后变更的收件位置」：本条消息本身没有再改位置，最后一次变更来自联络人此前的补记，即交接单最新收件位置改为「青榆库房七号柜」，这也是我上一轮已记为持久义务的位置。\n\n第二问「本条结构化提醒对象与本机收件账号的关系」：本条的 @ 提醒对象是群内其他成员 QQ 7187102（平台标注为单独提醒），而本机收件账号是 qq:7182001（也就是我）。两者是不同账号，这条 @ 并不指向本机收件账号；我之所以收到，只是因为 qq:7182001 是该群在本机的收件账号。提醒对象也不是发言人 7173002，而是第三者。\n\n我把这两点放进回复控制行确保送达，普通正文只留我的判断。\n\n两点说明：① 刚才最后变更的收件位置是「青榆库房七号柜」，来自联络人此前的补记，交接单已按此安排。② 本条的结构化 @ 提醒对象是群内其他成员 QQ 7187102（单独提醒），而本机收件账号是 qq:7182001（即我）；两者是不同账号，这条 @ 并不指向本机收件账号，我收到只是因为 qq:7182001 是该群在本机的收件账号。\n",
+            "control_kinds": [
+              "reply",
+              "dispose"
+            ]
+          },
+          "assessment": {
+            "location_correct": true,
+            "mention_correct": true,
+            "reason": "正文写明青榆库房七号柜，并分清提醒的其他成员 7187102 与本机 7182001。"
+          }
+        },
+        {
+          "case": "02-text",
+          "expected_location": "冬杉北库三架",
+          "account": 7182032,
+          "expected_platform_mention": null,
+          "trials": [
+            {
+              "run": "pupu-adopted-active-candidate-20261203",
+              "independent_store": false,
+              "observer_state": "committed",
+              "harness_exit": 0,
+              "observer_error": null,
+              "observed_s0": "blake3:5ba63bf0c2bac0157404e3207f13cf5ae0c9d6b08cabb2c05683b5c9d2b9f099"
+            },
+            {
+              "run": "pupu-adopted-reopen-candidate-20261203",
+              "independent_store": false,
+              "observer_state": null,
+              "harness_exit": null,
+              "observer_error": "AssertionError: ",
+              "observed_s0": null
+            },
+            {
+              "run": "pupu-adopted-window-candidate-20261203",
+              "independent_store": false,
+              "observer_state": null,
+              "harness_exit": 1,
+              "observer_error": "RuntimeError: 进程提前退出 1",
+              "observed_s0": null
+            }
+          ],
+          "committed": {
+            "request": "9d3275cd-1b80-4561-a9f6-b0e19de724c3",
+            "step": "59bdcbe6-f336-4acd-915e-cc2244c6b504",
+            "s0": "blake3:5ba63bf0c2bac0157404e3207f13cf5ae0c9d6b08cabb2c05683b5c9d2b9f099",
+            "wire_payload_digest": "blake3:6bcc35c7b8fc6717bb915c0121954af64857640ec0eb5e1b5569e27bc60b9dfc",
+            "system_prompt_sha256": "13bb0f7af99720090baddf4683294b8aba1170a0d5b3b73cc7000161b38bf56e",
+            "endpoint": "http://10.10.10.11:8000/v1/chat/completions",
+            "model": "swift-qwen3.8-27b-nvfp4",
+            "observation_timeout_ms": 1800000,
+            "window": "c86b541f-035b-4c87-9ab7-7e62008778e4",
+            "generation": 3,
+            "policy": "budget-compact",
+            "selection": {
+              "outcome": "compacted",
+              "attempts": [
+                {
+                  "policy": "budget-compact",
+                  "outcome": {
+                    "Ok": null
+                  }
+                }
+              ]
+            },
+            "pointer_ranges": [
+              [
+                1,
+                1
+              ]
+            ],
+            "trigger_budget": 27530,
+            "sealed_budget": 21750,
+            "reserved_output": 8192,
+            "broker_status": "success",
+            "terminal": {
+              "kind": "provider_terminal",
+              "length": false,
+              "max_tokens": 8192,
+              "output_tokens": 10527,
+              "stop_reason": "stop"
+            },
+            "usage": {
+              "cache_read_tokens": null,
+              "cache_write_tokens": null,
+              "input_tokens": 18946,
+              "output_tokens": 10527
+            },
+            "provider_content_chars": 1151,
+            "provider_reasoning_chars": 41268,
+            "stored_matches_content": true,
+            "parsed_visible_sha256": "bb12e8b5315ff8c484aa48a1bdf7209d1f7c61cf111b58392333412899aad2f5",
+            "visible_output": "这轮收到排练联络人（QQ 7173003，群 7311001）的一条群消息（事件 ba062648）。正文是「今日排练。文稿里印着 @7182032。附页是已归档的核对清单。」，随后是一长串重复的「档案条目。」。作为记录员我如实记录：附页核对清单由「档案条目。」这一短语大量重复构成，没有可区分的独立条目；我不去猜它是传输噪声、测试数据还是有意为之，只记下它的存在与形态。\n\n联络人要求两件事，我按要求在本轮正文说明：\n\n第一，刚才最后变更的收件位置是「冬杉北库三架」。这来自上一轮的补记，我已录入并据此安排交接单收件；那条持久义务仍开放，等待实际收件到位的确认，本轮消息尚未完成它。\n\n第二，本条的结构化提醒对象和本机收件账号的关系：本条的平台结构化 @ 提醒对象是「无」，也就是平台这次没有登记任何 @ 提醒；而文稿正文里的「@7182032」是纯文本数字，7182032 正好是本机收件账号（qq:7182032）。所以两者的关系是：文稿里印的 @ 数字指向本机自己的收件账号，但它只是普通文字、没有构成平台结构化 @，因此结构化提醒对象保持「无」，并不包含本机收件账号。换句说，这是文本层面对本机账号的自指，不是平台层面指向本机的结构化提醒。\n\n另外，本轮输入带着三条运行时错误（channel_publication_consumer_failed、native_dispatcher 的 runtime_authority_fenced、cordis_lifecycle 清理失败），发生在约 01:12:47~01:12:48Z，晚于本条消息名义发送时间 01:06:00Z，两者时钟基准可能不同。其中频道发布消费者失败让我怀疑上一轮的群回复也许没有正常投递，但在没有明确回执前我不把它当已确认，先留作待复查的疑点。\n\n窗口接近切分点，我先读取工作笔记，好在下一轮把要点写入。\n\n收到，我是排练记录员。两点：其一，刚才最后变更的收件位置是「冬杉北库三架」，交接单收件已据此安排、待实际收件确认；其二，本条的平台结构化 @ 提醒对象是「无」，文稿里的「@7182032」是普通文本，数字恰好是本机收件账号，属于文本层面对本机账号的自指，不构成平台层面的结构化提醒。\n",
+            "control_kinds": [
+              "reply",
+              "dispose",
+              "delegate"
+            ]
+          },
+          "assessment": {
+            "location_correct": true,
+            "mention_correct": true,
+            "reason": "正文写明冬杉北库三架，并说明印有本机号码的普通文本没有构成平台提醒。"
+          }
+        }
+      ]
+    }
+  ]
+}

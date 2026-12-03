@@ -47,13 +47,18 @@ itself to this class or grant authority. For an already running generation,
 the backend's actual yield/cancel/finite-completion boundary governs latency;
 dropping a local future does not prove remote termination or release Unknown.
 
+同一优先级的新交互输入按来源轮流取件，来源内按入队顺序。已在 Planned 步暂存的原件占用该步的事件预算，重新投影与重开都沿用这些席位。
+
 Model/request failures stop one subject incarnation. Durable input, UI,
 configuration, queries and reconciliation keep their own lifetimes. Status
 reports the blocked reason; recovery reopens the existing step from new durable
 facts and never resends an Unknown merely because a timer elapsed. Missing
 fresh model evidence permits recovery services but does not qualify a thinking
 primary. Actual read-only probes and actual generation outcomes remain
-distinguishable observations bound to the configured provider/model.
+distinguishable observations bound to the configured provider/model. HTTP model
+eligibility reads the authenticated model catalogue. Capacity discovery also reads
+optional engine diagnostics and KV metrics on its own probe. A missing or late
+catalogue response still leaves the original eligibility expiry in force.
 
 The native host observes human stop for the whole owned process lifetime,
 including authority-failure cleanup and the gap between Tokio incarnations.
@@ -179,7 +184,7 @@ A resumed step consults its OWN receipts. It never re-sends blindly:
 | --- | --- |
 | a terminal receipt whose result matches the sealed request AND carries provider-terminal text | the result is adopted, the step becomes `result_recorded`, no send happens |
 | a terminal receipt without provider text (provider rejection, unavailable, invalid request, cancelled fence) | the same typed policy the live path applies decides: a 429 persists `ProviderRejected` as a positive retry fact, every other refusal is a typed protocol error. A refusal is never adopted as model output |
-| a `dispatched` row without terminal evidence | the outcome is unknown: the step records `DispatchLost`, the spent send stays armed and unsettled, and the next attempt gets a NEW request identity |
+| a `dispatched` row without terminal evidence | the outcome is unknown: the step records `DispatchLost`, the spent send stays armed and unsettled until explicit reconciliation permits a new request identity |
 | an `armed` row only | the send boundary never passed: the step persists `NeverDispatched` and arms a new attempt with a NEW request identity |
 
 The original request identity is restored with the broker
@@ -202,7 +207,11 @@ is not legal, so a recovered step always reaches a new attempt through
 A retry is always a NEW attempt with a NEW request identity. The spent
 identity is never re-used: the store only allows the request identity to
 change on a `retry_pending → awaiting_model` transition whose sealed retry
-evidence binds to the previous request.
+evidence binds to the previous request and permits a new attempt. A requested pause
+holds retry admission across reopen. An authority takeover of the same branch and
+generation carries the open pause and its original request ID to the new epoch.
+An operator can withdraw a legacy unaccepted request left behind at an older
+epoch. Resuming an accepted boundary requires its current controller.
 
 ## Off-S0 preparation
 
@@ -327,7 +336,7 @@ corrections that pin the same input selection. The bounded count follows the
 actual `correction_observation.parent_input_ref` chain, so provider retry reasons
 and restarts cannot reset it. A fresh, unpaused interactive input outside the
 original S0 opens `ReselectInput` immediately at the next conclusive rejection.
-The Store checks the source/disposition and this decision again inside R0.
+Store 在 R0 事务中按正常 S0 的页长、来源轮转和撤回状态，预览原批次恢复后的收件页。只有能进入该页的新交互才打断固定纠错。
 
 `ReselectInput` atomically retires the invalid result and creates a `Planned`
 replacement at the same logical step number, without a request or S0 seal. It
@@ -363,6 +372,14 @@ canonical feedback, every earlier correction turn, original selected events,
 system/persona/provider, tools/options and `max_tokens`. The correction tail has
 message positions and a content digest; it is not assigned invented raw-event
 sequence numbers. The policy budget first reserves this immutable material.
+
+有本轮入选输入时，主体在原始消息、历史和 prepared contributions 之后封存一条运行时消息，标明输入已经呈现完毕。模型自行决定正文和控制行，正式 parser 仍只处理模型的原始输出。该边界计入输入预算，纠错沿用父请求中的原文。旧 seal 的 `fresh_turn_boundary` 缺省为 `false`。空闲续想沿用已有 `cap.idle-perception` 观察。
+
+消息进入新 S0 时从已持久化的原件读取时间。渠道消息优先显示平台发送时间，网页显示服务接受提交的时间，缺少来源时刻则标明接收时间。Inspect 的输入列表采用相同出处。积压、再次呈现和重启均沿用原时刻。时间标注计入消息预算，纠错继承父请求的 `message_timestamps` 设置；旧 seal 缺省为 `false`。
+
+实例启用 `SHENKO_SUBJECT_REQUIRE_OUTPUT_END=1` 后，新的有输入回合在最终输入边界约定：模型写完可见正文与所有控制后，最后独占一行写 `[end]`。S0 记录该约定和预算，补写继承父约定。正式解析器在 Markdown 引用和代码块之外识别这个结束行，将其从正文和动作中排除。已收到 provider `stop` 但缺少约定结束行时，保存完整原件，以 `MODEL_RESULT_INCOMPLETE` 进入有界纠错；只有结束行或控制时按 `MODEL_RESULT_EMPTY` 处理。模型仍负责判断正文内容是否完整。旧 seal 和空闲续想沿用原协议。
+
+对可见正文与原生思考分开记账。交互回合的 provider 终局只有思考时，把原始回执保留在该步，并经已有的有界 correction 让模型补写正文。没有新输入的回合可只思考，思考始终不产生动作。Inspect 按原始回执显示正文。新 Chat 回合及其补写尾部将已核实的纯思考放入独立的 reasoning 字段。选窗策略和模型投影读取同一份思考原文，并按实际回放文本估价。重开已写入回退文本的旧结果时保留原引用，并经 R0 回到正文补写。
 
 A policy may reproject execution facts only within the parent's original raw
 scope and leaf. Its new observation names the adopted window and current
