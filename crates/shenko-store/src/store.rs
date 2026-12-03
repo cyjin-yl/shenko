@@ -889,10 +889,11 @@ impl Store {
         retired: &SubjectStep,
         expected_head: &SubjectBranchHead,
         replacement: &SubjectStep,
+        page_limit: usize,
     ) -> Result<CommitReceipt, ShenkoError> {
         let authority = self.reserve_authority()?;
         authority.with_mutation(&self.ledger,
-            || self.try_reject_output_and_replace_step(retired, expected_head, replacement, &authority),
+            || self.try_reject_output_and_replace_step(retired, expected_head, replacement, page_limit, &authority),
             |e| matches!(e, ShenkoError::Storage(_)),
         )
     }
@@ -902,6 +903,7 @@ impl Store {
         retired: &SubjectStep,
         expected_head: &SubjectBranchHead,
         replacement: &SubjectStep,
+        page_limit: usize,
         authority: &crate::authority::AuthorityReservation,
     ) -> Result<CommitReceipt, ShenkoError> {
         let mut conn = self.ledger.conn.lock();
@@ -982,7 +984,7 @@ impl Store {
                 && replacement.context_revision == previous.context_revision.and_then(|revision| revision.checked_add(1))
         };
         if !valid_shape { return Err(ShenkoError::conflict("rejection replacement mode differs from step shape")); }
-        self.validate_correction_projection(&tx, &head, &previous, replacement, &rejection)?;
+        self.validate_correction_projection(&tx, &head, &previous, replacement, &rejection, page_limit)?;
         if reselect { self.requeue_rejected_inputs(&tx, &head, &previous)?; }
         // The canonical runtime feedback joins the branch raw history in the
         // SAME transaction as the retirement and the correction step, so

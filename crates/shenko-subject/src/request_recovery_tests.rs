@@ -1245,6 +1245,18 @@ async fn reasoning_only_reply_controls_are_evidence_not_actions() {
     assert_eq!(idle.head.committed_step_no, 1);
     assert!(idle_store.ready_publications(10).unwrap().is_empty());
     let _first_idle_wire = wires_rx.recv().await.unwrap();
+    {
+        use shenko_context_policy::{HistorySource, ItemKind, StoreHistory, estimate_tokens};
+        let history = StoreHistory::new(idle_store.clone(), EntityId(idle.head.branch_id.0), Arc::new(estimate_tokens));
+        let leaf = history.leaf_seq().unwrap().unwrap();
+        let raw = history.read_range(0, leaf).unwrap().into_iter().find(|item| matches!(item.kind, ItemKind::Assistant { .. })).unwrap();
+        assert!(raw.text.is_empty());
+        let replay = history.with_native_reasoning(true).read_event(raw.at.event_id).unwrap().unwrap();
+        assert_eq!(replay.kind, ItemKind::AssistantReasoning);
+        assert_eq!(replay.text, reasoning);
+        assert_eq!(replay.tokens, estimate_tokens(reasoning));
+        assert!(replay.tokens > raw.tokens);
+    }
     let next_step = idle.head.next_step_id;
     execute_step(2, &[], &mut idle, &cancel).await.unwrap();
     let wire = wires_rx.recv().await.unwrap();

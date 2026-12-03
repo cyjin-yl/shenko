@@ -285,6 +285,62 @@ pub struct SubjectHistoryInput {
     pub data: serde_json::Value,
 }
 
+// 正常 S0 与 R0 的补写判断共用同一页；?4 是退休时恢复投递资格的原事件。
+pub(super) const PENDING_INBOX_PAGE: &str = "WITH RECURSIVE
+             lineage(branch_id, depth) AS (
+                 SELECT h.branch_id, 0 FROM subject_branch_heads h WHERE h.agent_id=?1
+                 UNION ALL
+                 SELECT f.parent_branch_id, l.depth + 1
+                 FROM subject_branch_forks f
+                 JOIN lineage l ON f.branch_id = l.branch_id
+                 WHERE l.depth < 64
+             ),
+             effective_disp AS (
+                 SELECT d.event_id, d.disposition, d.commit_seq
+                 FROM subject_event_dispositions d
+                 JOIN lineage l ON l.branch_id = d.branch_id
+                 WHERE l.depth = (
+                     SELECT MIN(l2.depth)
+                     FROM subject_event_dispositions d2
+                     JOIN lineage l2 ON l2.branch_id = d2.branch_id
+                     WHERE d2.event_id = d.event_id
+                 )
+             ),
+             attention AS (
+                 SELECT state,sources,review_after FROM subject_attention_policies
+                 WHERE agent_id=?1 ORDER BY created_seq DESC,intent_id DESC LIMIT 1
+             ), eligible AS (
+                 SELECT i.event_id, i.rowid AS queued, i.source, d.commit_seq,
+                        CASE WHEN i.kind IN ('message','media_priority') AND d.disposition IS NULL
+                             THEN 0 ELSE 1 END AS priority
+                 FROM inbox_events i LEFT JOIN effective_disp d ON d.event_id=i.event_id
+             WHERE i.agent_id=?1
+               AND (i.kind<>'system_event' OR i.source<>'commit-authority')
+               AND NOT EXISTS (
+                   SELECT 1 FROM web_input_withdrawals w
+                   WHERE w.agent_id=i.agent_id AND w.event_id=i.event_id
+                     AND w.result='\"withdrawn_before_presentation\"')
+               AND (i.consumed=0 OR i.event_id IN (SELECT value FROM json_each(?4)) OR d.disposition='\"deferred\"'
+                    OR json_extract(d.disposition,'$.disposition')='deferred')
+               AND (d.disposition IS NULL OR d.disposition='\"deferred\"'
+                    OR json_extract(d.disposition,'$.disposition')='deferred')
+               AND (json_extract(d.disposition,'$.review_after') IS NULL
+                    OR julianday(json_extract(d.disposition,'$.review_after'))<=julianday(?3))
+               AND NOT EXISTS (
+                   SELECT 1 FROM attention a WHERE a.state='\"off\"'
+                     AND (a.review_after IS NULL OR julianday(a.review_after)>julianday(?3))
+                     AND (json_array_length(a.sources)=0 OR EXISTS (
+                         SELECT 1 FROM json_each(a.sources) s WHERE s.value=i.source
+                     ))
+               )
+             ), ranked AS (
+                 SELECT *, CASE WHEN priority=0 THEN
+                     ROW_NUMBER() OVER (PARTITION BY priority,source ORDER BY queued)
+                 ELSE 0 END AS source_round FROM eligible
+             ), page AS (
+                 SELECT * FROM ranked ORDER BY priority,source_round,COALESCE(commit_seq,0),queued LIMIT ?2
+             )";
+
 /// Durable source coordinates of an S0 projection, checked again by its CAS.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SubjectContextRef {
@@ -994,64 +1050,11 @@ impl Store {
         let limit = i64::try_from(limit)
             .map_err(|_| ShenkoError::conflict("pending input limit is too large"))?;
         let conn = self.ledger.conn.lock();
-        let mut stmt = conn.prepare_cached(
-            "WITH RECURSIVE
-             lineage(branch_id, depth) AS (
-                 SELECT h.branch_id, 0 FROM subject_branch_heads h WHERE h.agent_id=?1
-                 UNION ALL
-                 SELECT f.parent_branch_id, l.depth + 1
-                 FROM subject_branch_forks f
-                 JOIN lineage l ON f.branch_id = l.branch_id
-                 WHERE l.depth < 64
-             ),
-             effective_disp AS (
-                 SELECT d.event_id, d.disposition, d.commit_seq
-                 FROM subject_event_dispositions d
-                 JOIN lineage l ON l.branch_id = d.branch_id
-                 WHERE l.depth = (
-                     SELECT MIN(l2.depth)
-                     FROM subject_event_dispositions d2
-                     JOIN lineage l2 ON l2.branch_id = d2.branch_id
-                     WHERE d2.event_id = d.event_id
-                 )
-             ),
-             attention AS (
-                 SELECT state,sources,review_after FROM subject_attention_policies
-                 WHERE agent_id=?1 ORDER BY created_seq DESC,intent_id DESC LIMIT 1
-             ), eligible AS (
-                 SELECT i.event_id, i.rowid AS queued, i.source, d.commit_seq,
-                        CASE WHEN i.kind IN ('message','media_priority') AND d.disposition IS NULL
-                             THEN 0 ELSE 1 END AS priority
-                 FROM inbox_events i LEFT JOIN effective_disp d ON d.event_id=i.event_id
-             WHERE i.agent_id=?1
-               AND (i.kind<>'system_event' OR i.source<>'commit-authority')
-               AND NOT EXISTS (
-                   SELECT 1 FROM web_input_withdrawals w
-                   WHERE w.agent_id=i.agent_id AND w.event_id=i.event_id
-                     AND w.result='\"withdrawn_before_presentation\"')
-               AND (i.consumed=0 OR d.disposition='\"deferred\"'
-                    OR json_extract(d.disposition,'$.disposition')='deferred')
-               AND (d.disposition IS NULL OR d.disposition='\"deferred\"'
-                    OR json_extract(d.disposition,'$.disposition')='deferred')
-               AND (json_extract(d.disposition,'$.review_after') IS NULL
-                    OR julianday(json_extract(d.disposition,'$.review_after'))<=julianday(?3))
-               AND NOT EXISTS (
-                   SELECT 1 FROM attention a WHERE a.state='\"off\"'
-                     AND (a.review_after IS NULL OR julianday(a.review_after)>julianday(?3))
-                     AND (json_array_length(a.sources)=0 OR EXISTS (
-                         SELECT 1 FROM json_each(a.sources) s WHERE s.value=i.source
-                     ))
-               )
-             ), ranked AS (
-                 SELECT *, CASE WHEN priority=0 THEN
-                     ROW_NUMBER() OVER (PARTITION BY priority,source ORDER BY queued)
-                 ELSE 0 END AS source_round FROM eligible
-             )
-             SELECT i.event_id, i.kind, i.source, i.data
-             FROM ranked r JOIN inbox_events i ON i.rowid=r.queued
-             ORDER BY r.priority, r.source_round, COALESCE(r.commit_seq,0), r.queued LIMIT ?2",
-        ).map_err(storage_error)?;
-        let rows = stmt.query_map(params![agent_id.to_string(), limit, chrono::Utc::now().to_rfc3339()],
+        let mut stmt = conn.prepare_cached(&format!("{PENDING_INBOX_PAGE}
+            SELECT i.event_id,i.kind,i.source,i.data FROM page r JOIN inbox_events i ON i.rowid=r.queued
+            ORDER BY r.priority,r.source_round,COALESCE(r.commit_seq,0),r.queued"))
+            .map_err(storage_error)?;
+        let rows = stmt.query_map(params![agent_id.to_string(), limit, chrono::Utc::now().to_rfc3339(), "[]"],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?, row.get::<_, String>(3)?)))
             .map_err(storage_error)?

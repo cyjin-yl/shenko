@@ -73,15 +73,16 @@ fn sealed_json(store: &Store, reference: &ObjectRef) -> Result<Value, ShenkoErro
 impl Store {
     /// Plan R0 using durable input and exact parent-seal provenance. The
     /// atomic replacement validates this observation again under its lock.
-    pub fn control_output_correction(&self, head: &SubjectBranchHead, previous: &SubjectStep)
+    pub fn control_output_correction(&self, head: &SubjectBranchHead, previous: &SubjectStep, page_limit: usize)
         -> Result<ControlCorrectionDisposition, ShenkoError> {
         let conn = self.ledger.conn.lock();
         crate::store::checked_head(&conn, head)?;
-        self.control_output_correction_at(&conn, head, previous)
+        self.control_output_correction_at(&conn, head, previous, page_limit)
     }
 
     fn control_output_correction_at(&self, conn: &Connection, head: &SubjectBranchHead,
-        previous: &SubjectStep) -> Result<ControlCorrectionDisposition, ShenkoError> {
+        previous: &SubjectStep, page_limit: usize) -> Result<ControlCorrectionDisposition, ShenkoError> {
+        let page_limit = i64::try_from(page_limit).map_err(|_| invalid("input page limit too large"))?;
         if !self.recorded_model_outcome(previous)?.permits_control_correction() {
             return Err(invalid("unknown/nonterminal model outcome cannot replace its step"));
         }
@@ -100,37 +101,14 @@ impl Store {
             .ok_or_else(|| invalid("selected input identities missing"))?.iter()
             .map(|event| serde_json::from_value(event["event_id"].clone()).map_err(ShenkoError::from))
             .collect::<Result<_, _>>()?;
-        // Kind/source columns are bound to complete ingress at admission.
-        // Respect the same source pause and settled-event boundary as S0;
-        // message text itself never gets to claim interactive priority.
-        let fresh: Option<String> = conn.query_row(
-            "WITH RECURSIVE
-             lineage(branch_id, depth) AS (
-                 SELECT ?2, 0
-                 UNION ALL
-                 SELECT f.parent_branch_id, l.depth + 1
-                 FROM subject_branch_forks f
-                 JOIN lineage l ON f.branch_id = l.branch_id
-                 WHERE l.depth < 64
-             ),
-             attention AS (
-                 SELECT state,sources,review_after FROM subject_attention_policies
-                 WHERE agent_id=?1 ORDER BY created_seq DESC,intent_id DESC LIMIT 1
-             )
-             SELECT i.event_id FROM inbox_events i
-             WHERE i.agent_id=?1 AND i.consumed=0 AND i.kind IN ('message','media_priority')
-               AND NOT EXISTS (SELECT 1 FROM subject_event_dispositions d
-                   JOIN lineage l ON l.branch_id = d.branch_id
-                   WHERE d.event_id=i.event_id)
-               AND NOT EXISTS (SELECT 1 FROM json_each(?3) selected WHERE selected.value=i.event_id)
-               AND NOT EXISTS (SELECT 1 FROM attention a WHERE a.state='\"off\"'
-                   AND (a.review_after IS NULL OR julianday(a.review_after)>julianday(?4))
-                   AND (json_array_length(a.sources)=0 OR EXISTS (
-                       SELECT 1 FROM json_each(a.sources) source WHERE source.value=i.source)))
-             ORDER BY i.rowid LIMIT 1",
-            params![head.agent_id.to_string(), head.branch_id.0.to_string(),
-                serde_json::to_string(&selected)?, chrono::Utc::now().to_rfc3339()],
-            |row| row.get(0)).optional().map_err(storage_error)?;
+        // 只有能在原批次恢复后进入下一页的交互输入，才会打断固定补写。
+        let fresh: Option<String> = conn.prepare_cached(&format!("{}
+            SELECT event_id FROM page WHERE priority=0
+            AND event_id NOT IN (SELECT value FROM json_each(?4))
+            ORDER BY source_round,queued LIMIT 1", crate::raw_session::PENDING_INBOX_PAGE))
+            .map_err(storage_error)?
+            .query_row(params![head.agent_id.to_string(), page_limit, chrono::Utc::now().to_rfc3339(),
+                serde_json::to_string(&selected)?], |row| row.get(0)).optional().map_err(storage_error)?;
         let replacement = if let Some(id) = fresh {
             ControlOutputReplacement::ReselectInput { cause: ControlInputReselection::FreshInteractive {
                 event_id: id.parse().map_err(storage_error)?,
@@ -180,9 +158,10 @@ impl Store {
         previous: &SubjectStep,
         replacement: &SubjectStep,
         rejection: &ControlOutputRejection,
+        page_limit: usize,
     ) -> Result<(), ShenkoError> {
         if rejection.schema_version == 3 {
-            let observed = self.control_output_correction_at(tx, head, previous)?;
+            let observed = self.control_output_correction_at(tx, head, previous, page_limit)?;
             if rejection.correction.as_ref() != Some(&observed) {
                 return Err(ShenkoError::ResnapshotRequired {
                     reason: "control correction input/attempt observation changed".into(),

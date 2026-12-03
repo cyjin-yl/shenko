@@ -3179,6 +3179,9 @@ async fn unselected_disposition_preserves_evidence_and_reopens_a_correction() {
     let unknown = EntityId::new();
     let raw = format!("[remember] must not commit this partial decision\n[dispose] {}",
         serde_json::json!({"event_id":unknown,"disposition":"acknowledged"}));
+    let withdrawn = message("已撤回的网页引导不会打断补写");
+    admit_web_event(&store, agent, "correction-withdrawn", &withdrawn);
+    store.submit_web_withdrawal(agent, "correction-withdrawn", "withdraw").unwrap().unwrap();
     let rejected_id = record_result(&store, &mut subject, &raw);
     let rejected = subject.step.clone();
     let original_head = subject.head.clone();
@@ -3216,6 +3219,8 @@ async fn unselected_disposition_preserves_evidence_and_reopens_a_correction() {
     let fresh = message("new interaction must enter the next input selection");
     admit_web_event(&reopened, agent, "correction-fresh", &fresh);
     record_result(&reopened, &mut subject, &raw);
+    let full_page = reopened.control_output_correction(&subject.head, &subject.step, 1).unwrap();
+    assert!(matches!(full_page.replacement, ControlOutputReplacement::PinnedCorrection));
     execute_step(1, &[], &mut subject, &tokio_util::sync::CancellationToken::new()).await.unwrap();
     assert_eq!(subject.step.state, SubjectStepState::Planned);
     assert!(subject.step.input_plan_ref.is_none() && subject.step.active_request_id.is_none());

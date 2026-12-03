@@ -256,6 +256,7 @@ const MAX_CONTEXT_RECOMPACTIONS: u32 = 2;
 
 #[derive(PartialEq, Eq)]
 struct PreparationSource {
+    native_history_reasoning: bool,
     window_id: EntityId,
     model_generation: u64,
     leaf: Option<u64>,
@@ -316,7 +317,8 @@ fn launch_context_preparer(
             ))
         };
         let before = store.current_commit_seq().map_err(policy_error)?;
-        let history = StoreHistory::with_cache(Arc::clone(&store), scope_id, Arc::new(estimate_tokens), cache);
+        let history = StoreHistory::with_cache(Arc::clone(&store), scope_id, Arc::new(estimate_tokens), cache)
+            .with_native_reasoning(source.native_history_reasoning);
         // Build the call metadata in the owned background worker before the
         // first adoption needs it on S0. Later workers advance only its tail.
         if let Some(leaf) = source.leaf {
@@ -1055,12 +1057,6 @@ fn project_payload(
                         if !status.is_resolved() => { unfinished.insert(call_id.clone()); }
                     _ => {}
                 }
-                if native_history_reasoning && matches!(item.kind, ItemKind::Assistant { cancelled: false })
-                    && let Some(text) = store.historical_reasoning_only(scope, item.at.event_id, item.at.seq, &item.text)?
-                {
-                    messages.push(InferenceMessage { role: "assistant".into(), parts: vec![InferencePart::Thinking { text }] });
-                    continue;
-                }
                 let (role, text) = match item.kind {
                     ItemKind::System => {
                         system_prompt.push_str("\n\n");
@@ -1074,6 +1070,10 @@ fn project_payload(
                             text = format!("[{label} {at}] {text}");
                         }
                         ("user", text)
+                    }
+                    ItemKind::AssistantReasoning => {
+                        messages.push(InferenceMessage { role: "assistant".into(), parts: vec![InferencePart::Thinking { text: item.text }] });
+                        continue;
                     }
                     ItemKind::Assistant { cancelled: false } => ("assistant", item.text),
                     ItemKind::Assistant { cancelled: true } => ("assistant", format!(
@@ -1430,6 +1430,7 @@ fn tighten_history_budget(caps: &mut ModelCaps, charged: u32, immutable: u32, li
 }
 
 struct WindowRequest<'a> {
+    native_history_reasoning: bool,
     boundary: ContextRecompactionBoundary,
     caps: Option<&'a ModelCaps>,
     preparation_caps: Option<&'a ModelCaps>,
@@ -1447,7 +1448,7 @@ fn select_context_window(
     request: WindowRequest<'_>,
     mut recompactions: u32,
 ) -> Result<WindowSelection, ShenkoError> {
-    let WindowRequest { boundary, caps, preparation_caps, trigger: trigger_budget_input_tokens, additional } = request;
+    let WindowRequest { native_history_reasoning, boundary, caps, preparation_caps, trigger: trigger_budget_input_tokens, additional } = request;
     let Some(caps) = caps else {
         return Ok(WindowSelection {
             selection: ContextSelection::Unavailable {
@@ -1472,6 +1473,7 @@ fn select_context_window(
         });
     }
     let mut preparation_source = PreparationSource {
+        native_history_reasoning,
         window_id: window.id,
         model_generation: window.model_generation,
         leaf: history.leaf,
@@ -1886,7 +1888,8 @@ pub(super) fn prepare_corrected_context(
             ));
         }
         let source = StoreHistory::with_cache(Arc::clone(&store), parent_context.source.scope_id,
-            Arc::new(estimate_tokens), Arc::clone(&state.context_history_cache));
+            Arc::new(estimate_tokens), Arc::clone(&state.context_history_cache))
+            .with_native_reasoning(parent_layout.native_history_reasoning);
         let history = BoundedHistory {
             history: &source,
             leaf: parent_context.source.leaf_seq,
@@ -1955,6 +1958,7 @@ pub(super) fn prepare_corrected_context(
             let additional = oversized && (reproject || recompactions > 0);
             if additional { tighten_history_budget(&mut preparation_caps, budget, immutable, limit); }
             let selected = select_context_window(state, &history, &mut window, WindowRequest {
+                native_history_reasoning: parent_layout.native_history_reasoning,
                 boundary, caps: Some(caps), preparation_caps: Some(&preparation_caps), trigger: budget, additional,
             }, recompactions)?;
             selection = selected.selection;
@@ -2185,7 +2189,7 @@ pub(super) fn prepare_context(
     let model_generation = registry.ledger().model_generation().map_err(storage)?;
     let scope_id = EntityId(state.head.branch_id.0);
     let source = StoreHistory::with_cache(Arc::clone(&state.store), scope_id, Arc::new(estimate_tokens),
-        Arc::clone(&state.context_history_cache));
+        Arc::clone(&state.context_history_cache)).with_native_reasoning(native_history_reasoning);
     let history = BoundedHistory { leaf: source.leaf_seq().map_err(storage)?, history: &source };
     let caps = state.context_model_capabilities().as_deref()
         .and_then(|caps| input_model_caps(caps, reserved_output_tokens));
@@ -2277,7 +2281,7 @@ pub(super) fn prepare_context(
                 Some(tighter)
             } else { None };
             let selected = select_context_window(state, &history, &mut window, WindowRequest {
-                boundary, caps: caps.as_ref(), preparation_caps: preparation_caps.as_ref(), trigger, additional: preparation_caps.is_some(),
+                native_history_reasoning, boundary, caps: caps.as_ref(), preparation_caps: preparation_caps.as_ref(), trigger, additional: preparation_caps.is_some(),
             }, recompactions)?;
             selection = selected.selection;
             recompactions = selected.recompactions;

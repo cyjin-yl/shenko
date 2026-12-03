@@ -329,7 +329,7 @@ corrections that pin the same input selection. The bounded count follows the
 actual `correction_observation.parent_input_ref` chain, so provider retry reasons
 and restarts cannot reset it. A fresh, unpaused interactive input outside the
 original S0 opens `ReselectInput` immediately at the next conclusive rejection.
-The Store checks the source/disposition and this decision again inside R0.
+Store 在 R0 事务中按正常 S0 的页长、来源轮转和撤回状态，预览原批次恢复后的收件页。只有能进入该页的新交互才打断固定纠错。
 
 `ReselectInput` atomically retires the invalid result and creates a `Planned`
 replacement at the same logical step number, without a request or S0 seal. It
@@ -370,7 +370,7 @@ sequence numbers. The policy budget first reserves this immutable material.
 
 消息进入新 S0 时从已持久化的原件读取时间。渠道消息优先显示平台发送时间，网页显示服务接受提交的时间，缺少来源时刻则标明接收时间。Inspect 的输入列表采用相同出处。积压、再次呈现和重启均沿用原时刻。时间标注计入消息预算，纠错继承父请求的 `message_timestamps` 设置；旧 seal 缺省为 `false`。
 
-对可见正文与原生思考分开记账。交互回合的 provider 终局只有思考时，把原始回执保留在该步，并经已有的有界 correction 让模型补写正文。没有新输入的回合可只思考，思考始终不产生动作。Inspect 按原始回执显示正文。新 Chat 回合及其补写尾部将已核实的纯思考放入独立的 reasoning 字段。重开已写入回退文本的旧结果时保留原引用，并经 R0 回到正文补写。
+对可见正文与原生思考分开记账。交互回合的 provider 终局只有思考时，把原始回执保留在该步，并经已有的有界 correction 让模型补写正文。没有新输入的回合可只思考，思考始终不产生动作。Inspect 按原始回执显示正文。新 Chat 回合及其补写尾部将已核实的纯思考放入独立的 reasoning 字段。选窗策略和模型投影读取同一份思考原文，并按实际回放文本估价。重开已写入回退文本的旧结果时保留原引用，并经 R0 回到正文补写。
 
 A policy may reproject execution facts only within the parent's original raw
 scope and leaf. Its new observation names the adopted window and current

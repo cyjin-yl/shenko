@@ -3078,7 +3078,8 @@ async fn replace_rejected_output(
         .model_result_ref
         .clone()
         .ok_or_else(|| ShenkoError::conflict("rejection missing recorded result"))?;
-    let correction = store.control_output_correction(&state.head, &retired)?;
+    let page_limit = state.attention_budget().max_events_per_step;
+    let correction = store.control_output_correction(&state.head, &retired, page_limit)?;
     let reselect = matches!(correction.replacement, ControlOutputReplacement::ReselectInput { .. });
     let replacement_id = EntityId::new();
     let rejection = ControlOutputRejection {
@@ -3176,7 +3177,7 @@ async fn replace_rejected_output(
     retired.state = SubjectStepState::Retired;
     retired.retry_reason_ref = Some(reason_ref);
     retired.record_revision = RecordRevision(retired.record_revision.0 + 1);
-    let receipt = match store.reject_output_and_replace_step(&retired, &state.head, &replacement) {
+    let receipt = match store.reject_output_and_replace_step(&retired, &state.head, &replacement, page_limit) {
         Ok(receipt) => receipt,
         Err(ShenkoError::ResnapshotRequired { reason }) => {
             tracing::debug!(%reason, "R0 CAS refused a moved correction observation; original result retained");
