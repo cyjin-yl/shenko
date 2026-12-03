@@ -34,6 +34,7 @@ pub fn input_model_caps(
         vision: capabilities.vision.map(|vision| VisionCaps {
             max_image_context: vision.max_image_context.saturating_sub(reserved_output_tokens),
             patch_px: vision.patch_px,
+            max_images_per_request: vision.max_images_per_request,
         }),
     })
 }
@@ -50,6 +51,9 @@ pub(super) enum ContextSelection {
     Compacted { attempts: Vec<Attempt> },
 }
 
+/// 已呈现的模型输入和运行时请求分成两条消息，群聊、工具输出和历史原文均保持原样。
+const FRESH_TURN_BOUNDARY: &str = "[运行时：本轮输入已呈现完毕] 现在轮到你完成这一轮。上面是收到的原始消息和此前的经历；无需抄录事件清单。请形成自己的完整判断，在可见正文写下本轮的结论和你选择的控制行。正文会进入本实例的 Inspect 时间线。";
+
 /// Exact partitions of the sealed payload. Counts describe rendered messages,
 /// never raw-history sequence numbers. Only the history partition may be
 /// replaced by a policy; the original idle/contribution text and correction
@@ -60,7 +64,20 @@ pub(super) struct FrozenPayloadLayout {
     pub history_message_count: u64,
     pub idle_message_count: u64,
     pub contribution_message_count: u64,
+    /// 新 S0 的末条运行时消息。旧 seal 没有该消息，纠错沿用原边界。
+    #[serde(default)]
+    pub fresh_turn_boundary: bool,
+    /// 只适用于这份 seal 已向模型明确说明的可见输出结束行。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_output_end: bool,
+    /// 纠错重投影沿用父请求的时间显示方式。
+    #[serde(default)]
+    pub message_timestamps: bool,
+    #[serde(default)]
+    pub native_history_reasoning: bool,
     pub vision_tokens: u32,
+    #[serde(default)]
+    pub fresh_input_tokens: Option<u32>,
 }
 
 impl FrozenPayloadLayout {
@@ -77,21 +94,27 @@ impl FrozenPayloadLayout {
             .checked_add(self.idle_message_count)
             .and_then(|value| usize::try_from(value).ok())
             .ok_or_else(|| ShenkoError::conflict("frozen retained message count overflow"))?;
-        let tail_start = contribution_start
+        let contribution_end = contribution_start
             .checked_add(
                 usize::try_from(self.contribution_message_count).map_err(|_| {
                     ShenkoError::conflict("frozen contribution message count overflow")
                 })?,
             )
             .ok_or_else(|| ShenkoError::conflict("frozen correction tail offset overflow"))?;
-        if self.idle_message_count > 1
+        let tail_start = contribution_end.checked_add(usize::from(self.fresh_turn_boundary))
+            .ok_or_else(|| ShenkoError::conflict("frozen turn boundary offset overflow"))?;
+        if self.idle_message_count > 1 || (self.fresh_turn_boundary && self.idle_message_count != 0)
+            || (self.require_output_end && !self.fresh_turn_boundary)
             || prefix > payload.system_prompt.len()
             || !payload.system_prompt.is_char_boundary(prefix)
             || tail_start > payload.messages.len()
-            || payload.messages[history..]
-                .iter()
-                .flat_map(|message| &message.parts)
+            || payload.messages[history..tail_start].iter().flat_map(|message| &message.parts)
                 .any(|part| !matches!(part, InferencePart::Text { .. }))
+            || payload.messages[tail_start..].iter().any(|message| message.parts.iter().any(|part| match part {
+                InferencePart::Text { .. } => false,
+                InferencePart::Thinking { .. } => !self.native_history_reasoning || message.role != "assistant",
+                _ => true,
+            }))
         {
             return Err(ShenkoError::conflict("invalid frozen payload partitions"));
         }
@@ -229,14 +252,22 @@ fn adopt_error(error: shenko_context_policy::CommitError) -> ShenkoError {
     }
 }
 
+/// A complete projection may still exceed the request limit after one window
+/// adoption: policy entries do not include the S0 prefix, fresh input,
+/// contributions, image charges or message envelopes. Permit only a bounded
+/// number of additional preparations, each reserving those observed costs.
+const MAX_CONTEXT_RECOMPACTIONS: u32 = 2;
+
 #[derive(PartialEq, Eq)]
 struct PreparationSource {
+    native_history_reasoning: bool,
     window_id: EntityId,
     model_generation: u64,
     leaf: Option<u64>,
     configuration_revision: u64,
     used_tokens: u32,
     caps: ModelCaps,
+    recompactions: u32,
 }
 
 struct PreparedObservation {
@@ -290,7 +321,8 @@ fn launch_context_preparer(
             ))
         };
         let before = store.current_commit_seq().map_err(policy_error)?;
-        let history = StoreHistory::with_cache(Arc::clone(&store), scope_id, Arc::new(estimate_tokens), cache);
+        let history = StoreHistory::with_cache(Arc::clone(&store), scope_id, Arc::new(estimate_tokens), cache)
+            .with_native_reasoning(source.native_history_reasoning);
         // Build the call metadata in the owned background worker before the
         // first adoption needs it on S0. Later workers advance only its tail.
         if let Some(leaf) = source.leaf {
@@ -334,9 +366,17 @@ pub(super) async fn wait_for_context_preparer(
     state: &mut SubjectLoopState,
     cancel: &tokio_util::sync::CancellationToken,
 ) {
+    if cancel.is_cancelled() {
+        state.context_preparer.take();
+        return;
+    }
     let Some(preparer) = state.context_preparer.as_mut() else {
         return;
     };
+    // 投影会消费存好的结果。重复等待同一个已完成的 JoinHandle 会 panic。
+    if preparer.completed.is_some() {
+        return;
+    }
     tokio::select! {
         biased;
         _ = cancel.cancelled() => { state.context_preparer.take(); }
@@ -346,6 +386,7 @@ pub(super) async fn wait_for_context_preparer(
 
 /// Bound the append-only source before selecting/projecting a window. A later
 /// append is rejected by the final Store S0 CAS, never silently added here.
+#[derive(Clone, Copy)]
 struct BoundedHistory<'a> {
     history: &'a StoreHistory,
     leaf: Option<u64>,
@@ -892,7 +933,7 @@ pub(super) fn estimate_payload_tokens(payload: &InferencePayload, vision_tokens:
     let mut has_image = false;
     for part in payload.messages.iter().flat_map(|message| &message.parts) {
         match part {
-            InferencePart::Text { text } => estimate = estimate.saturating_add(estimate_tokens(text)),
+            InferencePart::Text { text } | InferencePart::Thinking { text } => estimate = estimate.saturating_add(estimate_tokens(text)),
             InferencePart::Image { .. } => has_image = true,
             InferencePart::Document { .. }
             | InferencePart::Citation { .. }
@@ -910,6 +951,8 @@ pub(super) struct PayloadProjectionOptions<'a> {
     pub(super) caps: Option<&'a ModelCaps>,
     pub(super) max_tokens: Option<u64>,
     pub(super) idle_text: Option<&'a str>,
+    pub(super) message_timestamps: bool,
+    pub(super) native_history_reasoning: bool,
 }
 
 /// Reserve context headroom for model output. When `max_tokens` is explicitly
@@ -951,7 +994,7 @@ fn project_payload(
     fresh_ids: &[EntityId],
     options: PayloadProjectionOptions<'_>,
 ) -> Result<ProjectedPayload, ShenkoError> {
-    let PayloadProjectionOptions { caps, max_tokens, idle_text } = options;
+    let PayloadProjectionOptions { caps, max_tokens, idle_text, message_timestamps, native_history_reasoning } = options;
     let system_prefix_bytes = base_system_prompt.len() as u64;
     let mut system_prompt = base_system_prompt;
     let mut messages = Vec::new();
@@ -959,6 +1002,7 @@ fn project_payload(
     let mut attachments = subject_attachment::AttachmentProjection::new(store, scope, caps);
     let mut attachment_tokens = 0_u32;
     let mut frame_tokens = 0_u32;
+    let mut emitted_images: Vec<(usize, usize, bool, bool, u32)> = Vec::new();
     // Policy derivatives may summarize old experience, but never constitute
     // first presentation of a pending input. Keep the derivative's provenance
     // and follow it with the pending raw bodies in their original order.
@@ -969,6 +1013,9 @@ fn project_payload(
             .ok_or_else(|| ShenkoError::conflict("pending raw input missing from bounded history"))?;
         fresh_items.insert(item.at.seq, item);
     }
+    let mut fresh_text_tokens = 0_u32;
+    let fresh_vision_tokens;
+    let mut counted_fresh = std::collections::BTreeSet::new();
     let mut projection = Vec::new();
     for projected in window.project(history).map_err(storage)? {
         let range = match &projected {
@@ -991,11 +1038,24 @@ fn project_payload(
     for projected in projection {
         match projected {
             Projected::Event(item) => {
-                let (attachment_parts, image_tokens) = if matches!(&item.kind, ItemKind::User) {
-                    attachments.project(item.at)?
-                } else { (Vec::new(), 0) };
+                let fresh = fresh_items.get(&item.at.seq).is_some_and(|fresh| fresh.at.event_id == item.at.event_id);
+                let original = if matches!(&item.kind, ItemKind::User) {
+                    attachments.original_input(item.at)?
+                } else { None };
+                let (attachment_parts, image_charges) = match &original {
+                    Some(event) => attachments.project(event)?,
+                    None => (Vec::new(), Vec::new()),
+                };
+                let image_tokens = image_charges
+                    .iter()
+                    .try_fold(0_u32, |acc, &c| acc.checked_add(c))
+                    .ok_or_else(|| ShenkoError::conflict("projected attachment charge overflow"))?;
                 attachment_tokens = attachment_tokens.checked_add(image_tokens)
                     .ok_or_else(|| ShenkoError::conflict("projected attachment charge overflow"))?;
+                if fresh {
+                    // These exact raw bodies must survive every later window.
+                    counted_fresh.insert(item.at.event_id);
+                }
                 match &item.kind {
                     ItemKind::ToolCall { call_id, status, .. } | ItemKind::ToolResult { call_id, status }
                         if !status.is_resolved() => { unfinished.insert(call_id.clone()); }
@@ -1007,7 +1067,18 @@ fn project_payload(
                         system_prompt.push_str(&item.text);
                         continue;
                     }
-                    ItemKind::User => ("user", item.text),
+                    ItemKind::User => {
+                        let mut text = item.text;
+                        if message_timestamps && let Some((label, at)) = original.as_ref().and_then(InboxEvent::message_time) {
+                            let at = at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+                            text = format!("[{label} {at}] {text}");
+                        }
+                        ("user", text)
+                    }
+                    ItemKind::AssistantReasoning => {
+                        messages.push(InferenceMessage { role: "assistant".into(), parts: vec![InferencePart::Thinking { text: item.text }] });
+                        continue;
+                    }
                     ItemKind::Assistant { cancelled: false } => ("assistant", item.text),
                     ItemKind::Assistant { cancelled: true } => ("assistant", format!(
                         "[cancelled assistant attempt; raw event {}]\n{}", item.at.event_id, item.text)),
@@ -1020,8 +1091,22 @@ fn project_payload(
                         (native_role, format!("[raw event {} kind={event_type} original_role={role}]\n{}", item.at.event_id, item.text))
                     }
                 };
+                let msg_idx = messages.len();
                 let mut message = InferenceMessage::text(role, text);
-                message.parts.extend(attachment_parts);
+                let mut charge_iter = image_charges.into_iter();
+                for part in attachment_parts {
+                    let part_idx = message.parts.len();
+                    if part.is_image() {
+                        let charge = charge_iter.next().unwrap_or(0);
+                        emitted_images.push((msg_idx, part_idx, false, fresh, charge));
+                    }
+                    message.parts.push(part);
+                }
+                if fresh {
+                    fresh_text_tokens = fresh_text_tokens.saturating_add(text_message_tokens(
+                        std::slice::from_ref(&message),
+                    ));
+                }
                 messages.push(message);
             }
             Projected::Note { from, to, text } => {
@@ -1045,13 +1130,42 @@ fn project_payload(
                 if window.cost.vision_tokens_estimate == 0 {
                     return Err(ShenkoError::conflict("image window has no trustworthy frozen image charge"));
                 }
-                frame_tokens = window.cost.vision_tokens_estimate;
+                frame_tokens = frame_tokens
+                    .checked_add(window.cost.vision_tokens_estimate)
+                    .ok_or_else(|| ShenkoError::conflict("frame image charge overflow"))?;
+                let msg_idx = messages.len();
                 messages.push(InferenceMessage { role: "user".into(), parts: vec![
                     InferencePart::Text { text: format!("[lossy context frame of raw seq {from}..{to}; retain its raw pointer]") },
                     InferencePart::Image { media_type, bytes },
                 ] });
+                emitted_images.push((msg_idx, 1, true, false, window.cost.vision_tokens_estimate));
             }
         }
+    }
+    let max_images = caps
+        .as_ref()
+        .and_then(|caps| caps.vision)
+        .and_then(|vision| vision.max_images_per_request)
+        .filter(|limit| *limit > 0);
+    if let Some(max_images) = max_images {
+        fresh_vision_tokens = enforce_max_images_per_request(
+            &mut messages,
+            max_images,
+            &emitted_images,
+            &mut frame_tokens,
+            &mut attachment_tokens,
+        );
+    } else {
+        fresh_vision_tokens = emitted_images
+            .iter()
+            .filter(|(_, _, _, fresh, _)| *fresh)
+            .try_fold(0_u32, |tokens, (_, _, _, _, charge)| tokens.checked_add(*charge))
+            .ok_or_else(|| ShenkoError::conflict("fresh image charge overflow"))?;
+    }
+    if counted_fresh.len() != fresh_ids.len() {
+        return Err(ShenkoError::conflict(
+            "pending raw input image charge differs from its first presentation; no dispatch",
+        ));
     }
     // A completed assistant turn is history, not an assistant prefill. Fresh
     // user inputs and tool results already end in a user-role turn; historical
@@ -1070,10 +1184,108 @@ fn project_payload(
     let estimate = estimate_payload_tokens(&payload, image_charge);
     let vision_tokens = if payload.messages.iter().flat_map(|message| &message.parts)
         .any(InferencePart::is_image) { image_charge } else { 0 };
-    Ok(ProjectedPayload { payload, estimated_input_tokens: estimate, unfinished_call_ids: unfinished.into_iter().collect(), payload_layout: FrozenPayloadLayout {
-        system_prefix_bytes, history_message_count, idle_message_count,
-        contribution_message_count: 0, vision_tokens,
-    } })
+    Ok(ProjectedPayload {
+        payload,
+        estimated_input_tokens: estimate,
+        unfinished_call_ids: unfinished.into_iter().collect(),
+        payload_layout: FrozenPayloadLayout {
+            system_prefix_bytes, history_message_count, idle_message_count,
+            contribution_message_count: 0, fresh_turn_boundary: false, require_output_end: false, message_timestamps, native_history_reasoning,
+            vision_tokens,
+            fresh_input_tokens: Some(fresh_text_tokens.saturating_add(fresh_vision_tokens)),
+        },
+    })
+}
+
+fn omitted_image_notice(max_images: u32, omitted: usize) -> String {
+    format!(
+        "[历史图片未内联] 目标推理引擎单次请求最多允许 {max_images} 张图片，本轮已保留最新 {max_images} 张，共省略较早的 {omitted} 张图片以防超限报错；原始附件摘要见相邻文字标注，如需查看旧图请带具体问题调用视觉工具/子代理读图。"
+    )
+}
+
+/// Enforce `max_images_per_request` across all projected messages, keeping the
+/// newest `max_images` `InferencePart::Image` parts and replacing older image
+/// parts in-place with an explicit omission notice while subtracting their
+/// exact frozen vision token charges.
+fn enforce_max_images_per_request(
+    messages: &mut [InferenceMessage],
+    max_images: u32,
+    emitted_images: &[(usize, usize, bool, bool, u32)],
+    frame_tokens: &mut u32,
+    attachment_tokens: &mut u32,
+) -> u32 {
+    let cap = max_images as usize;
+    if cap == 0 || emitted_images.len() <= cap {
+        return emitted_images
+            .iter()
+            .filter(|(_, _, _, fresh, _)| *fresh)
+            .try_fold(0_u32, |tokens, (_, _, _, _, charge)| tokens.checked_add(*charge))
+            .unwrap_or(u32::MAX);
+    }
+    let omitted = emitted_images.len() - cap;
+    let notice = omitted_image_notice(max_images, omitted);
+    let mut fresh_vision_tokens = 0_u32;
+    for &(msg_idx, part_idx, is_frame, fresh, charge) in &emitted_images[..omitted] {
+        if let Some(part) = messages
+            .get_mut(msg_idx)
+            .and_then(|message| message.parts.get_mut(part_idx))
+            && part.is_image()
+        {
+            *part = InferencePart::Text { text: notice.clone() };
+            if fresh { fresh_vision_tokens = fresh_vision_tokens.saturating_add(estimate_tokens(&notice)); }
+            if is_frame {
+                *frame_tokens = frame_tokens.saturating_sub(charge);
+            } else {
+                *attachment_tokens = attachment_tokens.saturating_sub(charge);
+            }
+        }
+    }
+    for &(_, _, _, fresh, charge) in &emitted_images[omitted..] {
+        if fresh {
+            fresh_vision_tokens = fresh_vision_tokens.saturating_add(charge);
+        }
+    }
+    fresh_vision_tokens
+}
+
+/// Enforce `max_images_per_request` directly on an existing sealed payload's
+/// messages (used when an operator-reconciled step re-seals S0 under updated
+/// image limits). Keeps the newest `max_images` images, replaces older images
+/// in-place with the omission notice, and returns how many images were omitted.
+pub(super) fn enforce_max_images_on_messages(
+    messages: &mut [InferenceMessage],
+    max_images: u32,
+) -> usize {
+    let cap = max_images as usize;
+    if cap == 0 {
+        return 0;
+    }
+    let positions: Vec<(usize, usize)> = messages
+        .iter()
+        .enumerate()
+        .flat_map(|(msg_idx, message)| {
+            message
+                .parts
+                .iter()
+                .enumerate()
+                .filter(|(_, part)| part.is_image())
+                .map(move |(part_idx, _)| (msg_idx, part_idx))
+        })
+        .collect();
+    if positions.len() <= cap {
+        return 0;
+    }
+    let omitted = positions.len() - cap;
+    let notice = omitted_image_notice(max_images, omitted);
+    for &(msg_idx, part_idx) in &positions[..omitted] {
+        if let Some(part) = messages
+            .get_mut(msg_idx)
+            .and_then(|message| message.parts.get_mut(part_idx))
+        {
+            *part = InferencePart::Text { text: notice.clone() };
+        }
+    }
+    omitted
 }
 
 fn budget_tokens(current: u32, previous: Option<(u32, u32)>) -> u32 {
@@ -1104,7 +1316,12 @@ pub(super) fn project_payload_stable(
     // The revision is acquired BEFORE any execution-status read. Equality
     // after projection is what permits this exact revision to enter the seal.
     let source_commit_seq = store.current_commit_seq()?;
-    let ProjectedPayload { payload, estimated_input_tokens, unfinished_call_ids, payload_layout } = project_payload(
+    let ProjectedPayload {
+        payload,
+        estimated_input_tokens,
+        unfinished_call_ids,
+        payload_layout,
+    } = project_payload(
         store,
         scope,
         window,
@@ -1162,6 +1379,67 @@ pub(super) fn bind_context_profile(state: &SubjectLoopState, stable_prompt: &str
 struct WindowSelection {
     selection: ContextSelection,
     preparation_error: Option<ShenkoError>,
+    recompactions: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ContextRecompactionBoundary {
+    step_id: EntityId,
+    correction_context_revision: u64,
+}
+
+/// Charge material that every later window must retain: the complete system
+/// prompt, fresh raw inputs, idle text, contributions and the correction tail.
+/// History text and image charges remain replaceable by the policy window.
+fn preparation_reservation(
+    caps: &ModelCaps,
+    payload: &InferencePayload,
+    layout: &FrozenPayloadLayout,
+    contribution_tokens: u32,
+) -> Result<(ModelCaps, u32), ShenkoError> {
+    let (history_end, contribution_start, tail_start) = layout.partitions(payload)?;
+    let contribution_end = tail_start - usize::from(layout.fresh_turn_boundary);
+    let rendered_contribution = text_message_tokens(&payload.messages[contribution_start..contribution_end]);
+    let immutable = layout
+        .fresh_input_tokens
+        .unwrap_or(0)
+        .saturating_add(text_message_tokens(
+            &payload.messages[history_end..contribution_start],
+        ))
+        .saturating_add(rendered_contribution.max(contribution_tokens))
+        .saturating_add(text_message_tokens(&payload.messages[contribution_end..]))
+        .saturating_add(estimate_tokens(&payload.system_prompt));
+    let mut preparation_caps = caps.clone();
+    preparation_caps.max_context = preparation_caps.max_context.saturating_sub(immutable);
+    if let Some(vision) = &mut preparation_caps.vision {
+        vision.max_image_context = vision.max_image_context.saturating_sub(immutable);
+    }
+    Ok((preparation_caps, immutable))
+}
+
+/// 根据已经渲染的历史与实际剩余空间按比例收紧策略容量。即便超额大于
+/// 剩余历史预算，只要不可压缩材料还能装下，就允许策略尝试较小的非零窗口。
+fn tighten_history_budget(caps: &mut ModelCaps, charged: u32, immutable: u32, limit: u32) {
+    let used = u64::from(charged.saturating_sub(immutable).max(1));
+    let room = u64::from(limit.saturating_sub(immutable));
+    let shrink = |cap: u32| {
+        if cap == 0 || room == 0 { 0 } else {
+            (u64::from(cap) * room / used).clamp(1, u64::from(cap)) as u32
+        }
+    };
+    caps.max_context = shrink(caps.max_context);
+    if let Some(vision) = &mut caps.vision {
+        vision.max_image_context = shrink(vision.max_image_context);
+    }
+}
+
+struct WindowRequest<'a> {
+    native_history_reasoning: bool,
+    boundary: ContextRecompactionBoundary,
+    caps: Option<&'a ModelCaps>,
+    preparation_caps: Option<&'a ModelCaps>,
+    trigger: u32,
+    additional: bool,
 }
 
 /// Shared owned preparation/adoption. The supplied history is bounded both
@@ -1170,17 +1448,18 @@ struct WindowSelection {
 fn select_context_window(
     state: &mut SubjectLoopState,
     history: &BoundedHistory<'_>,
-    caps: Option<&ModelCaps>,
-    preparation_caps: Option<&ModelCaps>,
     window: &mut CommittedWindow,
-    trigger_budget_input_tokens: u32,
+    request: WindowRequest<'_>,
+    mut recompactions: u32,
 ) -> Result<WindowSelection, ShenkoError> {
+    let WindowRequest { native_history_reasoning, boundary, caps, preparation_caps, trigger: trigger_budget_input_tokens, additional } = request;
     let Some(caps) = caps else {
         return Ok(WindowSelection {
             selection: ContextSelection::Unavailable {
                 reason: "model_context_limit_not_observed".into(),
             },
             preparation_error: None,
+            recompactions: 0,
         });
     };
     let preparation_caps = preparation_caps.unwrap_or(caps);
@@ -1190,19 +1469,22 @@ fn select_context_window(
         .map_err(storage)?;
     // Keep a completed owned worker until its candidate is needed; publication
     // and adoption below share its exact execution baseline in this call.
-    if !registry.needs_preparation(caps, trigger_budget_input_tokens) {
+    if !additional && !registry.needs_preparation(caps, trigger_budget_input_tokens) {
         return Ok(WindowSelection {
             selection: ContextSelection::Retained,
             preparation_error: None,
+            recompactions,
         });
     }
-    let preparation_source = PreparationSource {
+    let mut preparation_source = PreparationSource {
+        native_history_reasoning,
         window_id: window.id,
         model_generation: window.model_generation,
         leaf: history.leaf,
         configuration_revision: registry.configuration_revision(),
         used_tokens: trigger_budget_input_tokens,
         caps: preparation_caps.clone(),
+        recompactions,
     };
     let completed = state.context_preparer.as_mut().and_then(|preparer| {
         preparer
@@ -1317,19 +1599,25 @@ fn select_context_window(
                         attempts: failed_attempts,
                     }
                 } else {
+                    if additional && state.context_preparer.is_none() && recompactions >= MAX_CONTEXT_RECOMPACTIONS {
+                        return Err(ShenkoError::conflict(format!(
+                            "complete input remains over budget after {recompactions} bounded re-compactions; no dispatch"
+                        )));
+                    }
                     if state.context_preparer.is_none() {
+                        if additional {
+                            recompactions = state.store.reserve_subject_context_recompaction(
+                                &state.head, boundary.step_id, boundary.correction_context_revision,
+                                recompactions, MAX_CONTEXT_RECOMPACTIONS,
+                            )?;
+                            preparation_source.recompactions = recompactions;
+                        }
                         state.context_preparer = Some(launch_context_preparer(
-                            &registry,
-                            Arc::clone(&state.store),
-                            registry.ledger().scope_id(),
-                            preparation_caps.clone(),
-                            preparation_source,
-                            Arc::clone(&state.context_history_cache),
+                            &registry, Arc::clone(&state.store), registry.ledger().scope_id(),
+                            preparation_caps.clone(), preparation_source, Arc::clone(&state.context_history_cache),
                         ));
                     }
-                    ContextSelection::Preparing {
-                        attempts: Vec::new(),
-                    }
+                    ContextSelection::Preparing { attempts: Vec::new() }
                 }
             }
         }
@@ -1337,6 +1625,7 @@ fn select_context_window(
     Ok(WindowSelection {
         selection,
         preparation_error,
+        recompactions,
     })
 }
 
@@ -1350,7 +1639,7 @@ fn correction_estimate(payload: &InferencePayload, vision_tokens: u32) -> Result
             .any(|part| {
                 !matches!(
                     part,
-                    InferencePart::Text { .. } | InferencePart::Image { .. }
+                    InferencePart::Text { .. } | InferencePart::Thinking { .. } | InferencePart::Image { .. }
                 )
             })
     {
@@ -1370,7 +1659,7 @@ fn text_message_tokens(messages: &[InferenceMessage]) -> u32 {
         .iter()
         .flat_map(|message| &message.parts)
         .fold(0_u32, |tokens, part| match part {
-            InferencePart::Text { text } => tokens.saturating_add(estimate_tokens(text)),
+            InferencePart::Text { text } | InferencePart::Thinking { text } => tokens.saturating_add(estimate_tokens(text)),
             _ => tokens,
         })
 }
@@ -1435,6 +1724,8 @@ fn project_correction(
             caps,
             max_tokens: parent_payload.max_tokens,
             idle_text: None,
+            message_timestamps: parent_layout.message_timestamps,
+            native_history_reasoning: parent_layout.native_history_reasoning,
         },
     )?;
     if payload.system_prompt != parent_payload.system_prompt {
@@ -1449,6 +1740,8 @@ fn project_correction(
     payload.max_tokens = parent_payload.max_tokens;
     payload.tools = parent_payload.tools.clone();
     payload.native_options = parent_payload.native_options.clone();
+    layout.fresh_turn_boundary = parent_layout.fresh_turn_boundary;
+    layout.require_output_end = parent_layout.require_output_end;
     layout.idle_message_count = parent_layout.idle_message_count;
     layout.contribution_message_count = parent_layout.contribution_message_count;
     layout.partitions(&payload)?;
@@ -1471,12 +1764,14 @@ fn project_correction(
 /// ResultRecorded step and its terminal receipt remain the only request facts
 /// until this returns a fitting payload and Store accepts the replacement.
 pub(super) struct CorrectionInput<'a> {
+    pub parent_step_id: EntityId,
     pub parent_ref: &'a shenko_types::object::ObjectRef,
     pub parent_payload: &'a InferencePayload,
     pub parent_context: &'a FrozenContextInput,
     pub contribution_tokens: u64,
     pub observed_input_tokens: Option<u32>,
     pub raw_output: &'a str,
+    pub native_reasoning: Option<String>,
     pub feedback: String,
 }
 
@@ -1485,14 +1780,26 @@ pub(super) fn prepare_corrected_context(
     correction: CorrectionInput<'_>,
 ) -> Result<Option<(InferencePayload, FrozenContextInput)>, ShenkoError> {
     let CorrectionInput {
+        parent_step_id,
         parent_ref,
         parent_payload,
         parent_context,
         contribution_tokens,
         observed_input_tokens,
         raw_output,
+        native_reasoning,
         feedback,
     } = correction;
+    let original_response = match native_reasoning {
+        Some(text) => {
+            let mut parts = vec![InferencePart::Thinking { text }];
+            if !raw_output.is_empty() && raw_output.trim().is_empty() {
+                parts.push(InferencePart::Text { text: raw_output.into() });
+            }
+            InferenceMessage { role: "assistant".into(), parts }
+        }
+        None => InferenceMessage::text("assistant", raw_output),
+    };
     if let Some(max_tokens) = parent_payload.max_tokens
         && max_tokens != u64::from(parent_context.reserved_output_tokens)
     {
@@ -1507,13 +1814,6 @@ pub(super) fn prepare_corrected_context(
             input_model_caps(capabilities, parent_context.reserved_output_tokens)
         });
     let mut payload = parent_payload.clone();
-    payload
-        .messages
-        .push(InferenceMessage::text("assistant", raw_output));
-    payload
-        .messages
-        .push(InferenceMessage::text("user", feedback));
-    let mut context = parent_context.clone();
     let Some(parent_layout) = parent_context.payload_layout.as_ref() else {
         // Old plans have no trustworthy boundary for their image/contribution
         // charge or policy projection. Plain text can be fully recounted;
@@ -1523,6 +1823,8 @@ pub(super) fn prepare_corrected_context(
                 "legacy correction contribution charge requires explicit layout migration; no dispatch",
             ));
         }
+        payload.messages.push(original_response);
+        payload.messages.push(InferenceMessage::text("user", feedback));
         let previous = correction_estimate(parent_payload, 0)?;
         let estimate = correction_estimate(&payload, 0)?;
         let budget = budget_tokens(estimate, observed_input_tokens.zip(Some(previous)));
@@ -1531,6 +1833,7 @@ pub(super) fn prepare_corrected_context(
                 "legacy correction input budget {budget} exceeds available context; policy projection requires explicit layout migration; original result retained; no dispatch"
             )));
         }
+        let mut context = parent_context.clone();
         context.observed_input_tokens = observed_input_tokens;
         context.estimated_input_tokens = Some(estimate);
         context.budget_input_tokens = Some(budget);
@@ -1545,7 +1848,12 @@ pub(super) fn prepare_corrected_context(
         context.correction_observation = None;
         return Ok(Some((payload, context)));
     };
-    let (history_end, contribution_start, tail_start) = parent_layout.partitions(parent_payload)?;
+    let (_, contribution_start, tail_start) = parent_layout.partitions(parent_payload)?;
+    payload.messages.push(original_response);
+    payload
+        .messages
+        .push(InferenceMessage::text("user", feedback));
+    let mut context = parent_context.clone();
     let parent_projection = CorrectionProjection {
         payload: parent_payload,
         context: parent_context,
@@ -1553,22 +1861,21 @@ pub(super) fn prepare_corrected_context(
     };
     let tail = payload.messages[tail_start..].to_vec();
     let contribution_estimate =
-        text_message_tokens(&parent_payload.messages[contribution_start..tail_start]);
+        text_message_tokens(&parent_payload.messages[contribution_start..tail_start - usize::from(parent_layout.fresh_turn_boundary)]);
     let declared = u32::try_from(contribution_tokens).map_err(|_| {
         ShenkoError::conflict("frozen contribution charge exceeds token budget type")
     })?;
     let contribution_extra = declared.saturating_sub(contribution_estimate);
     let parent_estimate = correction_estimate(parent_payload, parent_layout.vision_tokens)?;
     let parent_charged = parent_estimate.saturating_add(contribution_extra);
-    let mut estimate = correction_estimate(&payload, parent_layout.vision_tokens)?;
+    let mut layout = parent_layout.clone();
+    let mut estimate = correction_estimate(&payload, layout.vision_tokens)?;
     let mut budget = budget_tokens(
         estimate.saturating_add(contribution_extra),
         observed_input_tokens.zip(Some(parent_charged)),
     );
     let trigger_budget = budget;
     let mut new_observation = None;
-    let mut layout = parent_layout.clone();
-    let mut preparation_error = None;
     let selection = if let Some(caps) = caps.as_ref() {
         let store = Arc::clone(&state.store);
         let registry = Arc::clone(&state.context_registry);
@@ -1585,11 +1892,9 @@ pub(super) fn prepare_corrected_context(
                 "correction scope/model profile changed; original result retained; no dispatch",
             ));
         }
-        let source = StoreHistory::new(
-            Arc::clone(&store),
-            parent_context.source.scope_id,
-            Arc::new(estimate_tokens),
-        );
+        let source = StoreHistory::with_cache(Arc::clone(&store), parent_context.source.scope_id,
+            Arc::new(estimate_tokens), Arc::clone(&state.context_history_cache))
+            .with_native_reasoning(parent_layout.native_history_reasoning);
         let history = BoundedHistory {
             history: &source,
             leaf: parent_context.source.leaf_seq,
@@ -1605,99 +1910,75 @@ pub(super) fn prepare_corrected_context(
                 "correction window is outside its original raw-history boundary; no dispatch",
             ));
         }
-        let immutable_tokens = estimate_tokens(
-            &parent_payload.system_prompt[..usize::try_from(parent_layout.system_prefix_bytes)
-                .map_err(|_| ShenkoError::conflict("frozen system prefix overflow"))?],
-        )
-        .saturating_add(text_message_tokens(
-            &parent_payload.messages[history_end..tail_start],
-        ))
-        .saturating_add(text_message_tokens(&tail))
-        .saturating_add(contribution_extra);
-        let mut preparation_caps = caps.clone();
-        preparation_caps.max_context = preparation_caps
-            .max_context
-            .saturating_sub(immutable_tokens);
-        if let Some(vision) = &mut preparation_caps.vision {
-            vision.max_image_context = vision.max_image_context.saturating_sub(immutable_tokens);
+        let boundary = ContextRecompactionBoundary {
+            step_id: parent_step_id,
+            correction_context_revision: state.step.context_revision.and_then(|revision| revision.checked_add(1))
+                .ok_or_else(|| ShenkoError::conflict("correction context revision exhausted/missing"))?,
+        };
+        let mut recompactions = store.subject_context_recompactions(&state.head.branch_id,
+            boundary.step_id, boundary.correction_context_revision)?;
+        let mut reproject = window.id != parent_context.source.window_id;
+        let mut selection = ContextSelection::Retained;
+        loop {
+            if reproject {
+                let (next_payload, next_layout, observation, unfinished) = project_correction(
+                    &store, &history, &window, &parent_projection, Some(caps), &tail)?;
+                payload = next_payload;
+                layout = next_layout;
+                new_observation = Some(observation);
+                context.unfinished_call_ids = unfinished;
+                estimate = correction_estimate(&payload, layout.vision_tokens)?;
+                budget = estimate.saturating_add(contribution_extra);
+            }
+            let limit = correction_limit(Some(caps), &payload).unwrap_or(caps.max_context);
+            let oversized = budget > limit;
+            if reproject && !oversized { break selection; }
+            // 旧 seal 的冻结载荷能装下时直接沿用。只有策略需要准备时才重算
+            // fresh 预留；历史工具状态会随回执变化，不参与原始输入的身份核验。
+            if layout.fresh_input_tokens.is_none() {
+                if !oversized && !registry.needs_preparation(caps, budget) {
+                    registry.observe_pressure(caps, budget).map_err(storage)?;
+                    break selection;
+                }
+                let prefix_end = usize::try_from(parent_layout.system_prefix_bytes)
+                    .map_err(|_| ShenkoError::conflict("frozen system prefix overflow"))?;
+                let fresh = project_payload(
+                    &store, parent_context.source.scope_id, &window, &history,
+                    parent_payload.system_prompt[..prefix_end].to_owned(),
+                    &parent_context.source.input_raw_event_ids,
+                    PayloadProjectionOptions { caps: Some(caps), max_tokens: parent_payload.max_tokens, idle_text: None, message_timestamps: parent_layout.message_timestamps, native_history_reasoning: parent_layout.native_history_reasoning },
+                )?;
+                if fresh.payload.system_prompt != parent_payload.system_prompt
+                    || fresh.payload_layout.history_message_count != parent_layout.history_message_count
+                    || fresh.payload_layout.vision_tokens != parent_layout.vision_tokens
+                {
+                    return Err(ShenkoError::conflict("legacy correction fresh-input charge differs from sealed layout; explicit reconciliation required; no dispatch"));
+                }
+                layout.fresh_input_tokens = fresh.payload_layout.fresh_input_tokens;
+            }
+            let (mut preparation_caps, immutable) = preparation_reservation(caps, &payload, &layout, declared)?;
+            if oversized && immutable >= limit {
+                return Err(ShenkoError::conflict(format!("correction immutable input budget {immutable} exhausts available context {limit}; original result retained; no dispatch")));
+            }
+            let additional = oversized && (reproject || recompactions > 0);
+            if additional { tighten_history_budget(&mut preparation_caps, budget, immutable, limit); }
+            let selected = select_context_window(state, &history, &mut window, WindowRequest {
+                native_history_reasoning: parent_layout.native_history_reasoning,
+                boundary, caps: Some(caps), preparation_caps: Some(&preparation_caps), trigger: budget, additional,
+            }, recompactions)?;
+            selection = selected.selection;
+            recompactions = selected.recompactions;
+            reproject = matches!(selection, ContextSelection::Compacted { .. });
+            if reproject { continue; }
+            if !oversized { break selection; }
+            if matches!(selection, ContextSelection::Preparing { .. }) { return Ok(None); }
+            return Err(selected.preparation_error.unwrap_or_else(|| ShenkoError::conflict(format!(
+                "corrected input budget {budget} exceeds available context {limit}; original result retained; no dispatch"
+            ))));
         }
-        if preparation_caps.max_context == 0 && budget > caps.max_context {
-            return Err(ShenkoError::conflict(format!(
-                "correction immutable input budget {immutable_tokens} exhausts available context {}; original result retained; no dispatch",
-                caps.max_context
-            )));
-        }
-        // A previous projection may have adopted a window immediately before
-        // an R0 CAS refusal/crash. Re-observe it explicitly; never reinterpret
-        // the parent's source_commit_seq as evidence for the new window.
-        let parent_window = window.id == parent_context.source.window_id;
-        if !parent_window {
-            let (next_payload, next_layout, observation, unfinished) = project_correction(
-                &store,
-                &history,
-                &window,
-                &parent_projection,
-                Some(caps),
-                &tail,
-            )?;
-            payload = next_payload;
-            layout = next_layout;
-            new_observation = Some(observation);
-            context.unfinished_call_ids = unfinished;
-            estimate = correction_estimate(&payload, layout.vision_tokens)?;
-            budget = estimate.saturating_add(contribution_extra);
-        }
-        let WindowSelection {
-            selection,
-            preparation_error: error,
-        } = select_context_window(
-            state,
-            &history,
-            Some(caps),
-            Some(&preparation_caps),
-            &mut window,
-            budget,
-        )?;
-        preparation_error = error;
-        if new_observation.is_some() || window.id != parent_context.source.window_id {
-            // Pressure/adoption may write the ledger. The final projection
-            // obtains its own stable execution observation after those writes;
-            // Store compares it again inside the R0 transaction.
-            let (next_payload, next_layout, observation, unfinished) = project_correction(
-                &store,
-                &history,
-                &window,
-                &parent_projection,
-                Some(caps),
-                &tail,
-            )?;
-            payload = next_payload;
-            layout = next_layout;
-            new_observation = Some(observation);
-            context.unfinished_call_ids = unfinished;
-            estimate = correction_estimate(&payload, layout.vision_tokens)?;
-            budget = estimate.saturating_add(contribution_extra);
-        }
-        selection
     } else {
-        ContextSelection::Unavailable {
-            reason: "model_context_limit_not_observed".into(),
-        }
+        ContextSelection::Unavailable { reason: "model_context_limit_not_observed".into() }
     };
-    if correction_limit(caps.as_ref(), &payload)
-        .is_some_and(|limit| budget > limit || estimate > limit)
-    {
-        if matches!(selection, ContextSelection::Preparing { .. }) {
-            return Ok(None);
-        }
-        if let Some(error) = preparation_error {
-            return Err(error);
-        }
-        return Err(ShenkoError::conflict(format!(
-            "corrected input budget {budget} exceeds available context {:?}; original result retained; no dispatch",
-            correction_limit(caps.as_ref(), &payload),
-        )));
-    }
     layout.partitions(&payload)?;
     if let Some(observation) = &new_observation {
         context.source = observation.clone();
@@ -1812,6 +2093,9 @@ pub(super) fn prepare_context(
         source_ids.insert(original.event_id, record.event_id);
         originals.insert(record.event_id, original);
     }
+    // 该 Planned 步重新投影时，已耐久暂存的原件仍占本轮席位。
+    // 后到的消息留在入站队列，避免每次等待压缩都给同一步再加一整批。
+    let remaining = state.attention_budget().max_events_per_step.saturating_sub(originals.len());
     let mut pending = std::collections::HashMap::new();
     let mut inputs = Vec::new();
     for event in events {
@@ -1819,7 +2103,8 @@ pub(super) fn prepare_context(
             .is_some_and(|raw| same_source_delivery(&originals[raw], event))
             || pending.get(&event.event_id)
                 .is_some_and(|original| same_source_delivery(*original, event));
-        if !duplicate {
+        if !duplicate && (inputs.len() < remaining || source_ids.contains_key(&event.event_id)
+            || pending.contains_key(&event.event_id)) {
             pending.insert(event.event_id, event);
             inputs.push(stage_input(state, event)?);
         }
@@ -1898,11 +2183,18 @@ pub(super) fn prepare_context(
     }
     let registry = Arc::clone(&state.context_registry);
     let binding = state.context_binding();
+    let native_history_reasoning = match binding {
+        Some(shenko_broker::request::ProviderBinding::Local { .. }) => true,
+        Some(shenko_broker::request::ProviderBinding::Profile { profile, .. }) => {
+            shenko_broker::compat::ApiProtocol::from_profile(profile) == shenko_broker::compat::ApiProtocol::OpenAiCompletions
+        }
+        _ => false,
+    };
     let profile_digest = bind_context_profile(state, &system_prompt[..stable_prefix_len])?;
     let model_generation = registry.ledger().model_generation().map_err(storage)?;
     let scope_id = EntityId(state.head.branch_id.0);
     let source = StoreHistory::with_cache(Arc::clone(&state.store), scope_id, Arc::new(estimate_tokens),
-        Arc::clone(&state.context_history_cache));
+        Arc::clone(&state.context_history_cache)).with_native_reasoning(native_history_reasoning);
     let history = BoundedHistory { leaf: source.leaf_seq().map_err(storage)?, history: &source };
     let caps = state.context_model_capabilities().as_deref()
         .and_then(|caps| input_model_caps(caps, reserved_output_tokens));
@@ -1913,55 +2205,38 @@ pub(super) fn prepare_context(
     let observed_input_tokens = state.previous_input_tokens.filter(|_|
         binding.is_some() && state.previous_input_binding.as_ref() == binding);
     let previous_anchor = observed_input_tokens.zip(state.previous_estimated_input_tokens);
+    let switched = state.previous_window_id.is_some_and(|previous| previous != window.id);
+    let boundary = ContextRecompactionBoundary { step_id: state.step.step_id, correction_context_revision: 0 };
     // The idle observation is content too: the installed unit
     // that provides `cap.idle-perception` words what "no new input" means to
     // this subject. The compiled sentence stays as the fallback.
     let idle_text = state.idle_perception();
-    let StableProjection { mut payload, mut estimated_input_tokens, mut unfinished_call_ids,
-        mut source_commit_seq, mut payload_layout } = project_payload_stable(
-        &state.store, scope_id, &window, &history, system_prompt.clone(), &input_raw_event_ids,
-        PayloadProjectionOptions { caps: caps.as_ref(), max_tokens, idle_text: Some(&idle_text) },
+    let turn_boundary = if !recovered.is_empty() && state.require_output_end {
+        format!("{FRESH_TURN_BOUNDARY}\n写完可见正文和本轮所有控制行后，最后单独一行写 {} 表示已经写完。结束行从行首开始，放在代码块和引用之外。", crate::output::TURN_END)
+    } else {
+        FRESH_TURN_BOUNDARY.to_owned()
+    };
+    let mut recompactions = state.store.subject_context_recompactions(
+        &state.head.branch_id,
+        state.step.step_id,
+        0,
     )?;
-    let current_estimate = estimated_input_tokens
-        .ok_or_else(|| ShenkoError::conflict("current projection has no trustworthy token estimate"))?;
-    let trigger_budget_input_tokens = budget_tokens(current_estimate, previous_anchor);
-    let WindowSelection { selection, preparation_error } = select_context_window(
-        state, &history, caps.as_ref(), caps.as_ref(), &mut window,
-        trigger_budget_input_tokens,
-    )?;
-    if matches!(selection, ContextSelection::Compacted { .. }) {
-        StableProjection { payload, estimated_input_tokens, unfinished_call_ids, source_commit_seq, payload_layout } = project_payload_stable(
-            &state.store, scope_id, &window, &history, system_prompt, &input_raw_event_ids,
-            PayloadProjectionOptions { caps: caps.as_ref(), max_tokens, idle_text: Some(&idle_text) },
-        )?;
-    }
-    let selected_estimate = estimated_input_tokens
-        .ok_or_else(|| ShenkoError::conflict("selected projection has no trustworthy token estimate"))?;
-    if let Some(effort) = state.context_effort() {
-        effort.apply(&mut payload.native_options)
-            .map_err(|error| ShenkoError::conflict(format!("selected effort cannot enter the request: {error}")))?;
-    }
-    // The prepared contributions are collected BEFORE the final budget
-    // check, so their cost is charged together with the context and the
-    // tool cost and can never be added after the check.
+    // Freeze selected contributions for the whole preparation sequence. Every
+    // re-projection starts from raw history; recollecting inside the loop would
+    // duplicate material or admit it after the budget check.
     let collected = collect_contributions(
         &state.store, state.contribution_registry.as_deref(),
         &shenko_context_policy::contribution::scope_wide(scope_id),
     )?;
     let mut contribution_estimate = 0;
-    let (contributions, contribution_omissions, contribution_tokens) =
+    let (contribution_material, contributions, contribution_omissions, contribution_tokens) =
         match collected {
         Some(collected) => {
-            // The model-facing material of a contribution is the text of the
-            // sealed document its reference points at. Its provenance
-            // (producer, version, artifact digest) is NOT put in front of
-            // the model: that reaches the raw call record through the seal.
-            if let Some(text) = collected.material {
-                contribution_estimate = estimate_tokens(&text);
-                payload.messages.push(InferenceMessage::text("user", text));
-                payload_layout.contribution_message_count += 1;
+            if let Some(text) = &collected.material {
+                contribution_estimate = estimate_tokens(text);
             }
             (
+                collected.material,
                 collected.plan.contributions.iter().map(serde_json::to_value)
                     .collect::<Result<Vec<_>, _>>()?,
                 collected.plan.omitted.iter().map(serde_json::to_value)
@@ -1969,45 +2244,75 @@ pub(super) fn prepare_context(
                 collected.plan.total_tokens,
             )
         }
-        None => (Vec::new(), Vec::new(), 0),
+        None => (None, Vec::new(), Vec::new(), 0),
     };
-    // Only this new text part changed. Preserve the selected window's image
-    // estimate and count its body/envelope once, without rescanning history.
-    let final_estimate = selected_estimate.saturating_add(contribution_estimate);
-    estimated_input_tokens = Some(final_estimate);
-    let charged_estimate = selected_estimate.saturating_add(contribution_estimate.max(
-        u32::try_from(contribution_tokens).unwrap_or(u32::MAX),
-    ));
-    // Calibrate the complete payload, not a prefix whose previous-use floor
-    // may already include contribution material. A new compacted window
-    // deliberately starts from its own estimate, as before.
-    let (selected_budget_input_tokens, budget_provenance) = match (&selection, previous_anchor) {
-        (ContextSelection::Compacted { .. }, _) =>
-            (charged_estimate, "selected compacted heuristic".into()),
-        (_, Some((actual, previous))) => (
-            budget_tokens(charged_estimate, previous_anchor),
-            format!("max(final charged estimate, previous provider input {actual} + positive delta from previous heuristic {previous})"),
-        ),
-        (_, None) => (charged_estimate, "final charged estimate; no matching previous provider/estimate anchor".into()),
+    let mut selection = ContextSelection::Retained;
+    let mut adopted = switched && window.policy_id.is_some();
+    let mut trigger_at_entry = None;
+    let (payload, estimated_input_tokens, selected_budget_input_tokens,
+        budget_provenance, unfinished_call_ids, source_commit_seq, payload_layout) = loop {
+        let StableProjection { mut payload, estimated_input_tokens, unfinished_call_ids,
+            source_commit_seq, mut payload_layout } = project_payload_stable(
+            &state.store, scope_id, &window, &history, system_prompt.clone(), &input_raw_event_ids,
+            PayloadProjectionOptions { caps: caps.as_ref(), max_tokens, idle_text: recovered.is_empty().then_some(idle_text.as_str()), message_timestamps: true, native_history_reasoning },
+        )?;
+        let estimated = estimated_input_tokens.ok_or_else(|| ShenkoError::conflict("current projection has no trustworthy token estimate"))?;
+        if let Some(effort) = state.context_effort() {
+            effort.apply(&mut payload.native_options).map_err(|error|
+                ShenkoError::conflict(format!("selected effort cannot enter the request: {error}")))?;
+        }
+        if let Some(text) = &contribution_material {
+            payload.messages.push(InferenceMessage::text("user", text.clone()));
+            payload_layout.contribution_message_count += 1;
+        }
+        let declared = u32::try_from(contribution_tokens).unwrap_or(u32::MAX);
+        let mut estimated = estimated;
+        if !recovered.is_empty() {
+            payload.messages.push(InferenceMessage::text("user", turn_boundary.as_str()));
+            payload_layout.fresh_turn_boundary = true;
+            payload_layout.require_output_end = state.require_output_end;
+            estimated = estimated.saturating_add(estimate_tokens(&turn_boundary));
+        }
+        let final_estimate = estimated.saturating_add(contribution_estimate);
+        let charged = estimated.saturating_add(contribution_estimate.max(declared));
+        let anchor = if adopted || switched { None } else { previous_anchor };
+        let budget = budget_tokens(charged, anchor);
+        let trigger = budget;
+        trigger_at_entry.get_or_insert(trigger);
+        let limit = correction_limit(caps.as_ref(), &payload);
+        let overflow = caps.as_ref().zip(limit).filter(|(_, limit)| budget > *limit);
+        let oversized = overflow.is_some();
+        if !adopted || oversized {
+            let preparation_caps = if let Some((caps, limit)) = overflow.filter(|_| adopted || recompactions > 0) {
+                let (mut tighter, immutable) = preparation_reservation(caps, &payload, &payload_layout, declared)?;
+                if immutable >= limit {
+                    return Err(ShenkoError::conflict(format!("immutable input budget {immutable} exhausts available context {limit}; no dispatch")));
+                }
+                tighten_history_budget(&mut tighter, budget, immutable, limit);
+                Some(tighter)
+            } else { None };
+            let selected = select_context_window(state, &history, &mut window, WindowRequest {
+                native_history_reasoning, boundary, caps: caps.as_ref(), preparation_caps: preparation_caps.as_ref(), trigger, additional: preparation_caps.is_some(),
+            }, recompactions)?;
+            selection = selected.selection;
+            recompactions = selected.recompactions;
+            if matches!(selection, ContextSelection::Compacted { .. }) {
+                adopted = true;
+                continue;
+            }
+            if oversized {
+                if matches!(selection, ContextSelection::Preparing { .. }) { return Ok(None); }
+                return Err(selected.preparation_error.unwrap_or_else(|| ShenkoError::conflict(format!(
+                    "projected input budget {budget} exceeds available context {limit:?}; no dispatch"))));
+            }
+        }
+        let provenance = match anchor {
+            Some((actual, previous)) => format!("max(final charged estimate, previous provider input {actual} + positive delta from previous heuristic {previous})"),
+            None if adopted => "selected compacted heuristic".to_string(),
+            None => "final charged estimate; no matching previous provider/estimate anchor".to_string(),
+        };
+        break (payload, Some(final_estimate), budget, provenance, unfinished_call_ids, source_commit_seq, payload_layout);
     };
-    let has_image = payload.messages.iter().flat_map(|message| &message.parts)
-        .any(InferencePart::is_image);
-    let input_limit = caps.as_ref().and_then(|caps| if has_image {
-        caps.image_request_context()
-    } else {
-        Some(caps.max_context)
-    });
-    if input_limit.is_some_and(|limit| selected_budget_input_tokens > limit || final_estimate > limit) {
-        if matches!(selection, ContextSelection::Preparing { .. }) {
-            return Ok(None);
-        }
-        if let Some(error) = preparation_error {
-            return Err(error);
-        }
-        return Err(ShenkoError::conflict(format!(
-            "projected input budget {selected_budget_input_tokens} exceeds available context {input_limit:?}; no dispatch"
-        )));
-    }
     Ok(Some(PreparedContextInput {
         obligations,
         events: recovered, semantic_wait: state.semantic_wait.clone(),
@@ -2023,7 +2328,7 @@ pub(super) fn prepare_context(
             observed_input_tokens,
             estimated_input_tokens,
             budget_input_tokens: Some(selected_budget_input_tokens),
-            trigger_budget_input_tokens: Some(trigger_budget_input_tokens),
+            trigger_budget_input_tokens: trigger_at_entry,
             budget_provenance: format!("{budget_provenance}; contribution max(rendered {contribution_estimate}, declared {contribution_tokens}); reserved output {reserved_output_tokens}"),
             reserved_output_tokens,
             unfinished_call_ids,

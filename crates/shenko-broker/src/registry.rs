@@ -118,6 +118,10 @@ pub trait ProviderRuntime: Send + Sync + 'static {
     async fn count_tokens(&self, request: &InferenceRequest) -> Result<TokenCount>;
     /// Observe what this backend actually offers.
     async fn probe(&self) -> Result<BackendCapabilitySnapshot>;
+    /// 实现可以省去与模型资格无关的遥测。已有 provider 仍可提供完整的实际观察。
+    async fn probe_scope(&self, _scope: crate::ProbeScope) -> Result<BackendCapabilitySnapshot> {
+        self.probe().await
+    }
     /// Whether this runtime can serve requests at all. An offline binding
     /// reports `false` and the broker answers with a typed unavailable
     /// outcome instead of a fabricated result.

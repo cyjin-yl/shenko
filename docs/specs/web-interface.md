@@ -276,9 +276,10 @@ Why：主动主体的对外行为是你最需要看见、也最难从思考流�
 
 **仍用 Proto-UI。** 会话列表、视图切换与镜头栏是上游 toggle-group（列表为 vertical
 方向，单选、方向键与 roving focus 由上游提供）；委派展开用上游 collapsible；气泡是
-Shenko 自己写的 `prototypes/message-bubble.proto.ts`，构建期由 Proto-UI compiler 编译
-为 React DOM 源码，`side/tail/tone` 由 Prototype 规则决定外观，消息内容走匿名 slot，
-因此正文更新是普通 React 内容。注意 Proto-UI 规格 C-PROPS-0014：props 变化本身不触发重绘；模板直接读取 prop 的 Prototype 要 `def.props.watch([...], (run) => run.update())`（transport-badge 即如此），运行时 React adapter 默认 `autoUpdateOnPropsChange` 会掩盖这一点，编译产物不会。
+Shenko 自己写的 `prototypes/message-bubble.proto.ts`，经上游 React adapter 运行
+（[决定 0010](../decisions/0010-proto-ui-adapter-and-compiler-source-compatibility-2026-11-25.md)：
+上游已退役原先编译它的 compiler），`side/tail/tone` 由 Prototype 规则决定外观，消息内容走匿名 slot，
+因此正文更新是普通 React 内容。注意 Proto-UI 规格 C-PROPS-0014：props 变化本身不触发重绘；模板直接读取 prop 的 Prototype 要 `def.props.watch([...], (run) => run.update())`（transport-badge 即如此），运行时 React adapter 默认 `autoUpdateOnPropsChange` 会掩盖这一点；将来换回编译产物时，缺少它就不会重绘。
 Proto-UI 的 slot 优势在于：Prototype 与宿主无关（React/Vue/Web Component/编译产物），
 anatomy 以 family/role 声明结构与顺序，context 承载数据；插件界面交付 Prototype，外壳
 用 adapter 放进上表的 slot，同一份界面可被不同宿主渲染。
@@ -286,6 +287,35 @@ anatomy 以 family/role 声明结构与顺序，context 承载数据；插件界
 ## 6. Proto-UI pin
 
 `web/upstream-pin.json` 当前固定到 Proto-UI 主线
+`206da75b4772e676dde10ac4f171ce66b628afcf`（#2179 合入后的 main，2026-12-02），
+上一主线消费版本是 `710a90df2ea57d9f93d7d09e43ebfb2b7b8e5057`，相隔 926 个上游提交。
+`@proto.ui/adapter-react`、`@proto.ui/prototypes-shadcn`、`@proto.ui/cli`
+三个公开入口均为 `0.3.0-rc.1`。上游 `pnpm-lock.yaml` 摘要为
+`783eb0b2bf6ce16702aa10158825ae663902e8ff6a6d81ca6938a328cb6ef4e1`。
+
+两个 pin 之间：
+- 上游 [#1915](https://github.com/Proto-UI/Proto-UI/pull/1915) 退役了原先编译
+  Shenko 自有 Prototype 的 compiler，换成新的 0.4 compiler。按
+  [决定 0010](../decisions/0010-proto-ui-adapter-and-compiler-source-compatibility-2026-11-25.md)，
+  `transport-badge` 与 `message-bubble` 改经运行时 adapter；Shenko 不再打包或运行任何
+  compiler，`web/compiler.mjs` 已删除，构建清单记 `compiler.status: not_used`。
+- 已采用的 16 个 family 中有 7 个的上游源码有改动：card、context-menu、collapsible、
+  toggle-group、resizable、tabs、dropdown。
+
+本次在 Node `24.22.1`、pnpm `10.32.1` 上重新完成：
+- 42 个包的公开依赖闭包构建；
+- `pnpm check`；
+- 78/78 项 Web 测试；
+- 正常静态构建，源码输入前后不变；
+- 在 demo 数据上用 Chromium 查看桌面与手机布局：气泡与连接状态都按 `data-pui-style` 规则正确着色，没有页面错误。
+
+四个浏览器观察器旅程本次仍**未运行**，提交字节以 CI 的独立重建为准。
+新 compiler 是否能原样编译这些文件，本次没有测量。见
+[本次主线升级记录](../evidence/proto-ui-mainline-206da75-20261202.md)。
+
+### 此前 pin：`710a90df`（2026-11-25）
+
+此前 `web/upstream-pin.json` 固定到 Proto-UI 主线
 `710a90df2ea57d9f93d7d09e43ebfb2b7b8e5057`（#1859 合入后的 main，2026-11-25），
 上一主线消费版本是 `6ca8f262a074ed19cb24b35d5cc199b5b0e23e08`。
 `@proto.ui/adapter-react`、`@proto.ui/prototypes-shadcn`、`@proto.ui/cli`
@@ -381,15 +411,16 @@ producer、独立重建和新候选完整回执，原失败记录保持不变。
 `6e21c4b8444ca5e4a2e427287a76a346137b65d76403579942269bfea1fc7fe8`，
 与它的上一消费候选锁字节相同；这些旧版本事实保持原有绑定。
 
-当前 `710a90df` 的上游 `pnpm-lock.yaml` 摘要（与 `6ca8f262` 相同）为
+`710a90df` 的上游 `pnpm-lock.yaml` 摘要（与 `6ca8f262` 相同）为
 `eae18430bd967c94def36809b6d3305fa156a96548b08215a18dfe8a43923c07`。
 界面实际采用的 **16 个上游 shadcn family 均经运行时 adapter**：
 button、textarea、scroll-area、message-scroller、collapsible、drawer（主体详情）、
 toggle-group（视图与会话切换）、toggle（代码软换行）、input（认领、配置）、
 separator（日期分隔）、resizable（Inspector）、tree（Tasks 与 Playground）、
 card、tabs、context-menu、dropdown（DropdownMenu；后四项用于 Playground）。
-Shenko 自有的 **2 个 Prototype**（transport-badge、message-bubble）仍由
-同一 pin 的 compiler 在构建期编译；新增 adapter family 不计入编译迁移完成数。
+Shenko 自有的 **2 个 Prototype**（transport-badge、message-bubble）自 pin
+`206da75b` 起也经运行时 adapter（此前由 `710a90df` 的 compiler 在构建期编译）；
+新增 adapter family 不计入编译迁移完成数。
 本次实际生成的两个 React DOM Prototype 未引入 `nativeSupport`；
 16 个上游 family 仍由运行时 adapter 执行，不能据此推断未消费的 native
 生成路径或完整 compiler 测试已经通过。
@@ -410,10 +441,18 @@ tooltip 未采用：其 trigger 自身可聚焦，包住按钮会产生
 
 浏览器构建对整个依赖图显式使用 Shenko 的 tsconfig，并拒绝直接进入上游
 `packages/**/src` 的浏览器依赖。这样公共包只通过审定的 `dist` exports 消费，
-不会因上游开发用 `paths` 把 `core/src` 与 `core/dist` 混入同一页面。构建期
-compiler 源码仍由独立的 `web/compiler.mjs` 消费，不进入浏览器图。
+不会因上游开发用 `paths` 把 `core/src` 与 `core/dist` 混入同一页面。自 pin
+`206da75b` 起构建不再运行任何 compiler。
 
-### compiler：构建期编译 Shenko 自己的 Prototype
+### compiler：构建期编译 Shenko 自己的 Prototype（到 pin `710a90df` 为止）
+
+**现状（pin `206da75b` 起）：** 上游 #1915 退役了下面描述的 compiler，按
+[决定 0010](../decisions/0010-proto-ui-adapter-and-compiler-source-compatibility-2026-11-25.md)，
+两个自有 Prototype 改经运行时 adapter。`web/compiler.mjs`、`generated/compiler/`、
+`generated/prototypes/` 都已不存在；`pnpm check` = `node build.mjs --link-only && tsc --noEmit`；
+`build-manifest.json` 的 `compiler` 只记 `status: not_used`、`runtime_imported: false` 与原因。
+`web_assets.py` 改为核对这三项事实与两个 Prototype 的源文件，不再核对 compiler 字节。
+以下是此前的做法，保留作历史。
 
 该 pin 的 `@proto.ui/compiler` 是私有源码包：默认导出指向
 `./src/index.ts`，另有源码 `./browser` 入口；没有 `dist`，也不在 42 个公开包的构建选择里。
@@ -436,7 +475,7 @@ Shenko 本次保留已审计的**构建期源码编译**路径（`web/compiler.m
 `web/generated/` 是构建产物、不入库；`tsc` 需要先有这次编译，因此
 `pnpm check` = `node build.mjs --prototypes-only && tsc --noEmit`。
 
-界面上的 transport 状态徽标就是这个编译产物：Prototype 只负责呈现（props
+当时界面上的 transport 状态徽标就是这个编译产物（现经 adapter）：Prototype 只负责呈现（props
 `label`/`tone` 与 token 样式），连接事实、文案与推理仍留在
 `react-renderer.tsx`，没有搬进 compiler 或 Prototype。
 
@@ -462,7 +501,7 @@ headless Chromium）：**
   Proto-UI 的 JS 时间是 693 ms，React 是 130 ms，Shenko 是 71 ms。
 
 **2026-11-13 的历史迁移阻塞。** 以下 0/216 与诊断表来自上述 Proto-UI
-`35195a6` / Shenko 候选 `c0497fb`，不代表当前 `710a90df` 的编译准入范围。
+`35195a6` / Shenko 候选 `c0497fb`，不代表之后任何 pin 的编译准入范围。
 当时 compiler 能编译的 shadcn 文件是 0/216；每个已采用 family 的首处诊断如下
 （`react-dom-source-v1`）。当时 shadcn 层全部卡在
 `PUI1003 Unsupported source package @proto.ui/prototypes-base/*`；

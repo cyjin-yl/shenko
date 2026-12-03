@@ -1,5 +1,5 @@
 //! Durable crash-window fixtures, not provider/model or physical-crash proof.
-use super::{execute_step, fixture, state, SubjectLoopState};
+use super::{admit_web_event, execute_step, fixture, message, state, SubjectLoopState};
 use shenko_broker::{
     broker::{Broker, InferenceReceiptSink},
     local_provider::LocalModelProvider,
@@ -138,13 +138,29 @@ async fn terminal_refusals_reopen_with_live_policy_instead_of_model_text_adoptio
 
 #[tokio::test]
 async fn unknown_dispatch_recovery_keeps_capacity_and_original_evidence() {
-    for terminal_unknown in [false, true] {
+    for (terminal_unknown, live_delivery) in [(false, false), (true, false), (true, true)] {
         let (dir, store, agent) = fixture();
         let (_old_broker, handle) = broker();
         let mut subject = state(store.clone(), agent).unwrap().with_broker(handle);
         let attempt = arm(&mut subject).await;
         store.mark_subject_request_dispatched(attempt.request_id).unwrap();
-        if terminal_unknown { receipt(&subject, &attempt, InferenceStatus::Failed, TerminationKind::Unknown); }
+        if terminal_unknown {
+            receipt(&subject, &attempt, InferenceStatus::Failed, TerminationKind::Unknown);
+        }
+        if live_delivery {
+            let result = crate::subject_receipt::read_terminal_result(&store,
+                &store.subject_request_attempt(attempt.request_id).unwrap().unwrap()).unwrap().unwrap();
+            let input = super::super::frozen_input(&store, &subject.step).unwrap();
+            assert!(super::super::admit_model_result(&mut subject, &input, &result, None).is_err());
+            assert_eq!(subject.step.state, SubjectStepState::RetryPending);
+            let proof: SubjectRetryEvidence = serde_json::from_slice(&store.cas.read_object(
+                &subject.step.retry_reason_ref.as_ref().unwrap().digest).unwrap()).unwrap();
+            assert_eq!(proof.request_id, attempt.request_id);
+            assert!(matches!(proof.fact, InferenceRetryFact::DispatchLost { .. }));
+            assert!(subject.step.decision_ref.is_none());
+            assert_eq!(store.subject_request_attempts_for_step(agent, attempt.step_id).unwrap().len(), 1);
+            continue;
+        }
         let prior = store.subject_request_attempt(attempt.request_id).unwrap().unwrap();
         drop(subject);
         drop(store);
@@ -260,7 +276,9 @@ async fn operator_reconciliation_unblocks_dispatch_lost_and_keeps_original_unkno
     .expect_err("dispatch_lost must halt the loop");
     assert!(err1.to_string().contains("unreconciled dispatch debt"), "err1={err1}");
 
-    // Second reopen WITHOUT operator reconciliation still halts and never sends a second request.
+    // A pending pause during reconstruction cannot authorize a second send for the lost request.
+    let pause = EntityId::new();
+    store.request_subject_quiesce(agent, pause).unwrap();
     let (_b2, h2) = Broker::with_local_provider(
         LocalModelProvider::new(endpoint.clone(), "reconcile-fixture".into()),
         1,
@@ -276,6 +294,15 @@ async fn operator_reconciliation_unblocks_dispatch_lost_and_keeps_original_unkno
     .expect_err("unreconciled dispatch_lost must stay halted across restarts");
     assert!(err2.to_string().contains("unreconciled dispatch debt"), "err2={err2}");
     assert_eq!(store.subject_request_attempts_for_step(agent, attempt.step_id).unwrap().len(), 1);
+
+    let (head, step) = store.load_subject(agent).unwrap();
+    let mut next = step.clone();
+    next.state = SubjectStepState::AwaitingModel;
+    next.record_revision = step.record_revision.next();
+    next.active_request_id = Some(EntityId::new());
+    assert!(store.upsert_step(&next, &head, step.record_revision).is_err());
+    assert!(wires_rx.try_recv().is_err());
+    store.resume_subject_quiesce(agent, pause).unwrap();
 
     // Explicit operator reconciliation transitions DispatchLost -> OperatorReconciled.
     let reconciled = store
@@ -462,7 +489,7 @@ async fn operator_reconciled_retry_rebinds_s0_across_local_timeout_and_max_token
     let mut diff_model_input = rebound_input;
     let other_binding =
         LocalModelProvider::new("http://127.0.0.1:1".into(), "other-model".into()).binding();
-    super::super::rebind_operator_reconciled_input(&mut diff_model_input, &other_binding, None);
+    super::super::rebind_operator_reconciled_input(&mut diff_model_input, &other_binding, None, None);
     assert_eq!(diff_model_input.provider_binding.as_ref(), Some(&other_binding));
     assert_eq!(diff_model_input.provider_selection.binding.as_ref(), Some(&other_binding));
     assert!(diff_model_input.context.capabilities.is_none());
@@ -1044,7 +1071,7 @@ async fn broker_admission_retry_state_read_failure_preserves_primary_and_journal
 }
 
 /// Read one JSON request body from a loopback provider connection.
-async fn read_wire(socket: &mut TcpStream) -> serde_json::Value {
+pub(super) async fn read_wire(socket: &mut TcpStream) -> serde_json::Value {
     let mut bytes = Vec::new();
     loop {
         let mut chunk = [0_u8; 4096];
@@ -1110,6 +1137,197 @@ fn observing_body() -> String {
         "usage": {"prompt_tokens": 23, "completion_tokens": 11},
     })
     .to_string()
+}
+
+/// provider 可以在半个标识符后给 stop，只有原 seal 约定的正文结束行能够关闭该回合。
+#[tokio::test]
+async fn interactive_output_end_survives_reopen_and_pinned_correction() -> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let (tx, mut wires) = tokio::sync::mpsc::unbounded_channel();
+    let partial = "[remember] 尚未提交的草稿\n交接记录（56d6";
+    let finished = "```text\n[end]\n```\n九本\n[end]\n";
+    let response = |content: &str| serde_json::json!({"choices":[{"message":{
+        "role":"assistant", "content":content, "reasoning_content":"保留这段思考。\n[end]"
+    }, "finish_reason":"stop"}]}).to_string();
+    let server = tokio::spawn(serve(listener, vec![("200 OK", response(partial)), ("200 OK", response(finished))], tx));
+    let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint, "turn-end-fixture".into()), 1)?;
+    let worker = tokio::spawn(broker.run());
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone()).with_output_end_required(true);
+    let input = message("请在正文写下结论");
+    admit_web_event(&store, agent, "explicit-end", &input);
+    let original = subject.step.step_id;
+    assert!(execute_step(1, std::slice::from_ref(&input), &mut subject, &CancellationToken::new()).await?.is_none());
+    let first = wires.recv().await.unwrap();
+    assert!(first["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains("[end]"));
+    assert_eq!(subject.head.committed_step_no, 0);
+    assert!(store.committed_intents(None, None, 10)?.is_empty());
+    assert!(store.event_disposition_commit(agent, input.event_id)?.is_none());
+    let retired = store.get_step(&subject.head.branch_id, original)?.unwrap();
+    let rejection: ControlOutputRejection = serde_json::from_slice(&super::super::read_sealed(&store, retired.retry_reason_ref.as_ref().unwrap())?)?;
+    assert_eq!(rejection.error.code, "MODEL_RESULT_INCOMPLETE");
+    assert_eq!(super::super::read_sealed(&store, retired.model_result_ref.as_ref().unwrap())?, partial.as_bytes());
+    drop((subject, store));
+    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+    // 重开时实例默认配置已关闭，固定补写仍按原 seal 的结束约定解析。
+    let mut subject = state(store.clone(), agent)?.with_broker(handle);
+    let fixed = subject.step.step_id;
+    assert!(execute_step(1, &[], &mut subject, &CancellationToken::new()).await?.is_some());
+    let correction = wires.recv().await.unwrap();
+    let messages = correction["messages"].as_array().unwrap();
+    assert_eq!(messages[messages.len() - 2]["content"], partial);
+    assert!(messages.last().unwrap()["content"].as_str().unwrap().contains("MODEL_RESULT_INCOMPLETE"));
+    let detail = store.step_inspect(agent, fixed)?.unwrap();
+    assert_eq!(detail.visible_output.as_deref(), Some("```text\n[end]\n```\n九本\n"));
+    assert_eq!(detail.reasoning.as_deref(), Some("保留这段思考。\n[end]"));
+    assert!(store.committed_intents(None, None, 10)?.is_empty());
+    server.abort();
+    worker.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn reasoning_only_reply_controls_are_evidence_not_actions() {
+    let (_dir, store, agent) = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (wires_tx, mut wires_rx) = tokio::sync::mpsc::unbounded_channel();
+    let reasoning = "只是推演。\n[reply:group:7000001] 这句话留在思考里。";
+    let body = serde_json::json!({
+        "id": "reasoning-only-fixture",
+        "choices": [{"message": {
+            "role": "assistant",
+            "content": "",
+            "reasoning": reasoning,
+        }, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 23, "completion_tokens": 11},
+    })
+    .to_string();
+    let complete = serde_json::json!({"choices": [{"message": {
+        "role": "assistant", "content": "这是完整的正文。", "reasoning_content": "推理结束。"
+    }, "finish_reason": "stop"}]}).to_string();
+    let server = tokio::spawn(serve(
+        listener,
+        vec![("200 OK", body.clone()), ("200 OK", complete.clone()), ("200 OK", body.clone()), ("200 OK", complete)],
+        wires_tx,
+    ));
+    let (broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint, "reasoning-only-fixture".into()),
+        1,
+    )
+    .unwrap();
+    let broker_task = tokio::spawn(broker.run());
+    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
+    let original_step_id = subject.step.step_id;
+    let cancel = CancellationToken::new();
+
+    let guidance = message("请给出可见结论");
+    admit_web_event(&store, agent, "reasoning-and-body", &guidance);
+    assert!(
+        execute_step(1, &[guidance], &mut subject, &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(wires_rx.recv().await.unwrap()["model"], "reasoning-only-fixture");
+    assert_eq!(subject.head.committed_step_no, 0);
+    assert_eq!(subject.step.state, SubjectStepState::Preparing);
+    assert_ne!(subject.step.step_id, original_step_id);
+    assert!(store.ready_publications(10).unwrap().is_empty());
+
+    let retired = store
+        .get_step(&subject.head.branch_id, original_step_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(retired.state, SubjectStepState::Retired);
+    let visible_ref = retired.model_result_ref.unwrap();
+    assert!(store.cas.read_object(&visible_ref.digest).unwrap().is_empty());
+    let outcome_ref = retired.model_outcome_ref.unwrap();
+    let outcome: SubjectModelOutcome = serde_json::from_slice(
+        &store.cas.read_object(&outcome_ref.digest).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(outcome.extract_reasoning().as_deref(), Some(reasoning));
+    assert!(outcome.raw_response.contains("[reply:group:7000001]"));
+    let rejection: ControlOutputRejection = serde_json::from_slice(
+        &store
+            .cas
+            .read_object(&retired.retry_reason_ref.unwrap().digest)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rejection.error.code, "MODEL_RESULT_EMPTY");
+    assert_eq!(rejection.replacement_step_id, subject.step.step_id);
+
+    let corrected_id = subject.step.step_id;
+    execute_step(1, &[], &mut subject, &cancel).await.unwrap();
+    let correction_wire = wires_rx.recv().await.unwrap();
+    let messages = correction_wire["messages"].as_array().unwrap();
+    assert_eq!(messages[messages.len() - 2]["reasoning_content"], reasoning);
+    assert!(messages[messages.len() - 2]["content"].as_str().unwrap_or("").is_empty());
+    assert!(messages.last().unwrap()["content"].as_str().unwrap().contains("MODEL_RESULT_EMPTY"));
+    let corrected = store.step_inspect(agent, corrected_id).unwrap().unwrap();
+    assert_eq!(corrected.visible_output.as_deref(), Some("这是完整的正文。"));
+    assert_eq!(corrected.reasoning.as_deref(), Some("推理结束。"));
+    assert!(store.ready_publications(10).unwrap().is_empty());
+
+    // 旧版本已封存非空回退文本时，重开后原对象和 R0 尾部仍可查，思考不进入控制解析。
+    let (dir, legacy_store, legacy_agent) = fixture();
+    let event = message("请补写正文");
+    admit_web_event(&legacy_store, legacy_agent, "legacy-reasoning-result", &event);
+    let mut legacy = state(legacy_store.clone(), legacy_agent).unwrap();
+    let stopped = CancellationToken::new();
+    stopped.cancel();
+    execute_step(1, &[event], &mut legacy, &stopped).await.unwrap();
+    let old_id = super::record_result_with_response(&legacy_store, &mut legacy, reasoning, &body);
+    let old = legacy.step.clone();
+    drop(legacy);
+    drop(legacy_store);
+    let reopened = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
+    let mut legacy = state(reopened.clone(), legacy_agent).unwrap();
+    execute_step(1, &[], &mut legacy, &cancel).await.unwrap();
+    let retired = reopened.get_step(&legacy.head.branch_id, old_id).unwrap().unwrap();
+    assert_eq!(retired.state, SubjectStepState::Retired);
+    assert_eq!(retired.input_plan_ref, old.input_plan_ref);
+    assert_eq!(retired.model_result_ref, old.model_result_ref);
+    assert_eq!(retired.model_outcome_ref, old.model_outcome_ref);
+    assert!(reopened.ready_publications(10).unwrap().is_empty());
+    let inspect = reopened.step_inspect(legacy_agent, old_id).unwrap().unwrap();
+    assert_eq!(inspect.visible_output.as_deref(), Some(""));
+    assert_eq!(inspect.reasoning.as_deref(), Some(reasoning));
+
+    // 同一原生输出发生在空闲回合时只保留思考，不产生动作，也不消耗纠错。
+    let (_idle_dir, idle_store, idle_agent) = fixture();
+    let mut idle = state(idle_store.clone(), idle_agent).unwrap().with_broker(handle.clone());
+    execute_step(1, &[], &mut idle, &cancel).await.unwrap();
+    assert_eq!(idle.head.committed_step_no, 1);
+    assert!(idle_store.ready_publications(10).unwrap().is_empty());
+    let _first_idle_wire = wires_rx.recv().await.unwrap();
+    {
+        use shenko_context_policy::{HistorySource, ItemKind, StoreHistory, estimate_tokens};
+        let history = StoreHistory::new(idle_store.clone(), EntityId(idle.head.branch_id.0), Arc::new(estimate_tokens));
+        let leaf = history.leaf_seq().unwrap().unwrap();
+        let raw = history.read_range(0, leaf).unwrap().into_iter().find(|item| matches!(item.kind, ItemKind::Assistant { .. })).unwrap();
+        assert!(raw.text.is_empty());
+        let replay = history.with_native_reasoning(true).read_event(raw.at.event_id).unwrap().unwrap();
+        assert_eq!(replay.kind, ItemKind::AssistantReasoning);
+        assert_eq!(replay.text, reasoning);
+        assert_eq!(replay.tokens, estimate_tokens(reasoning));
+        assert!(replay.tokens > raw.tokens);
+    }
+    let next_step = idle.head.next_step_id;
+    execute_step(2, &[], &mut idle, &cancel).await.unwrap();
+    let wire = wires_rx.recv().await.unwrap();
+    assert!(wire["messages"].as_array().unwrap().iter().any(|history|
+        history["role"] == "assistant" && history["content"].as_str().unwrap_or("").is_empty() && history["reasoning_content"] == reasoning));
+    let entry = idle_store.step_inspect(idle_agent, next_step).unwrap().unwrap();
+    assert_eq!(entry.visible_output.as_deref(), Some("这是完整的正文。"));
+    assert_eq!(entry.reasoning.as_deref(), Some("推理结束。"));
+
+    handle.request_stop();
+    broker_task.await.unwrap();
+    server.abort();
 }
 
 /// A recorded provider rejection (429 / capacity) is reconciled inside the
@@ -2119,4 +2337,246 @@ async fn quota_known_effort_on_unmapped_runtime_refuses_before_s0() {
     assert_eq!(store.quota_pacer().unwrap().reservations().count(), 0);
     assert!(store.quota_attempts("wire-fixture", "preseal-quota").unwrap().is_empty());
     assert_eq!(handle.active_count(), 0);
+}
+
+#[tokio::test]
+async fn http_400_rejection_records_reconcilable_dispatch_lost_and_reseals_under_image_cap() {
+    fn tiny_png(seed: u8) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 14, 14);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&vec![seed; 14 * 14 * 4]).unwrap();
+        }
+        bytes
+    }
+
+    async fn read_json_body(stream: &mut TcpStream) -> serde_json::Value {
+        let mut buf = Vec::new();
+        let (body_start, content_len) = loop {
+            let mut chunk = [0_u8; 8192];
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert_ne!(n, 0, "unexpected EOF reading HTTP request");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = std::str::from_utf8(&buf[..pos]).unwrap();
+                let len: usize = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().unwrap())
+                    })
+                    .unwrap();
+                if buf.len() >= pos + 4 + len {
+                    break (pos + 4, len);
+                }
+            }
+        };
+        serde_json::from_slice(&buf[body_start..body_start + content_len]).unwrap()
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (wires_tx, mut wires_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    let server = tokio::spawn(async move {
+        // Attempt 1: reject >5 images with HTTP 400.
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let body1 = read_json_body(&mut s1).await;
+        wires_tx.send(body1).unwrap();
+        let err_body = r#"{"error":{"message":"At most 5 image(s) may be provided in one request."}}"#;
+        s1.write_all(
+            format!(
+                "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{err_body}",
+                err_body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+
+        // Attempt 2: accept capped request and return terminal answer.
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let body2 = read_json_body(&mut s2).await;
+        wires_tx.send(body2).unwrap();
+        let ok_body = r#"{"id":"chatcmpl-400-ok","choices":[{"index":0,"message":{"role":"assistant","content":"已按上限处理最新5张图片"},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":12,"total_tokens":132}}"#;
+        s2.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{ok_body}",
+                ok_body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let (dir, store, agent) = fixture();
+    let mut events = Vec::new();
+    for idx in 0_u8..7 {
+        let attachment = store
+            .seal_web_attachment(&tiny_png(20 + idx), &format!("p{idx}.png"), "image/png")
+            .unwrap();
+        let mut event = super::message(&format!("上传第 {idx} 张图"));
+        event.payload["attachment_refs"] = serde_json::json!([attachment]);
+        super::admit_web_event(&store, agent, &format!("http400-img-{idx}"), &event);
+        events.push(event);
+    }
+
+    let provider = LocalModelProvider::new(endpoint.clone(), "vision-400-fixture".into());
+    let binding = provider.binding();
+    let unbounded_caps = ProviderCapabilities {
+        binding: binding.clone(),
+        max_context_tokens: Some(262_144),
+        vision: Some(ProviderVisionCaps {
+            max_image_context: 262_144,
+            patch_px: 14,
+            max_images_per_request: None,
+        }),
+    };
+    let (broker1, handle1) = Broker::with_local_provider(provider.clone(), 1).unwrap();
+    let broker1_task = tokio::spawn(broker1.run());
+    let mut subject1 = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle1)
+        .with_model_capabilities(Some(unbounded_caps));
+    let err = tokio::time::timeout(
+        Duration::from_secs(15),
+        execute_step(1, &events, &mut subject1, &CancellationToken::new()),
+    )
+    .await
+    .expect("HTTP 400 attempt returns promptly")
+    .expect_err("HTTP 400 must fail the attempt with PROVIDER_REJECTED");
+    match &err {
+        shenko_types::error::ShenkoError::Protocol(p) => {
+            assert_eq!(p.code, "PROVIDER_REJECTED");
+            assert_eq!(p.details["http_status"], 400);
+        }
+        other => panic!("expected PROVIDER_REJECTED protocol error, got {other:?}"),
+    }
+    broker1_task.abort();
+
+    let (_, step_after_400) = store.load_subject(agent).unwrap();
+    assert_eq!(step_after_400.state, SubjectStepState::RetryPending);
+    let old_plan_ref = step_after_400.input_plan_ref.clone().unwrap();
+    let old_plan_bytes = store.cas.read_object(&old_plan_ref.digest).unwrap();
+    let orig_request_id = step_after_400.active_request_id.unwrap();
+    let evidence: SubjectRetryEvidence = serde_json::from_slice(
+        &store
+            .cas
+            .read_object(&step_after_400.retry_reason_ref.as_ref().unwrap().digest)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(evidence.request_id, orig_request_id);
+    assert!(matches!(evidence.fact, InferenceRetryFact::DispatchLost { .. }));
+
+    // Wire 1 carried all 7 images before cap was applied.
+    let wire1 = wires_rx.recv().await.expect("attempt 1 wire payload");
+    let wire1_images = wire1["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|m| m["content"].as_array().into_iter().flatten())
+        .filter(|part| part["type"] == "image_url")
+        .count();
+    assert_eq!(wire1_images, 7);
+    drop((subject1, store));
+
+    // Reopen without reconciliation still halts fail-closed on dispatch debt.
+    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
+    let (_offline_b, offline_h) = Broker::offline().unwrap();
+    let halted_subject = state(store.clone(), agent).unwrap().with_broker(offline_h);
+    let halt_err = tokio::time::timeout(
+        Duration::from_secs(10),
+        super::super::run_subject_loop(halted_subject, CancellationToken::new()),
+    )
+    .await
+    .expect("unreconciled HTTP 400 halts promptly")
+    .expect_err("unreconciled HTTP 400 must halt on dispatch debt");
+    assert!(halt_err.to_string().contains("unreconciled dispatch debt"), "err={halt_err}");
+
+    // Operator reconciles after configuring SHENKO_LOCAL_MODEL_MAX_IMAGES_PER_REQUEST=5
+    // and SHENKO_LOCAL_MODEL_MAX_CONTEXT_TOKENS=131072 on the SAME endpoint/binding.
+    let reconciled = store
+        .reconcile_subject_dispatch_debt(agent, "enabled max_images_per_request=5 cap")
+        .unwrap();
+    assert_eq!(reconciled.state, SubjectStepState::RetryPending);
+
+    let capped_caps = ProviderCapabilities {
+        binding: binding.clone(),
+        max_context_tokens: Some(131_072),
+        vision: Some(ProviderVisionCaps {
+            max_image_context: 131_072,
+            patch_px: 14,
+            max_images_per_request: Some(5),
+        }),
+    };
+    let (broker2, handle2) = Broker::with_local_provider(provider, 1).unwrap();
+    let broker2_task = tokio::spawn(broker2.run());
+    let subject2 = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle2)
+        .with_model_capabilities(Some(capped_caps));
+    let cancel = CancellationToken::new();
+    let loop_task = tokio::spawn(super::super::run_subject_loop(subject2, cancel.clone()));
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let (head, _) = store.load_subject(agent).unwrap();
+            if head.committed_step_no >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("reconciled HTTP 400 step must re-seal under image cap and commit");
+    cancel.cancel();
+    let stopped = tokio::time::timeout(Duration::from_secs(10), loop_task)
+        .await
+        .expect("loop settles after cancel");
+    assert!(matches!(&stopped, Ok(Ok(()))), "unexpected stop: {stopped:?}");
+    server.abort();
+    broker2_task.abort();
+
+    let wire2 = wires_rx.recv().await.expect("attempt 2 wire payload");
+    let wire2_images = wire2["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|m| m["content"].as_array().into_iter().flatten())
+        .filter(|part| part["type"] == "image_url")
+        .count();
+    assert_eq!(wire2_images, 5, "re-sealed wire request must cap images to newest 5");
+    assert!(
+        wire2.to_string().contains("目标推理引擎单次请求最多允许 5 张图片"),
+        "re-sealed wire request must include Chinese omission notice"
+    );
+
+    let attempts = store.subject_request_attempts_for_step(agent, step_after_400.step_id).unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].input_plan_ref, old_plan_ref);
+    assert_eq!(store.cas.read_object(&old_plan_ref.digest).unwrap(), old_plan_bytes);
+    assert_ne!(attempts[1].input_plan_ref, old_plan_ref);
+
+    let (head, _) = store.load_subject(agent).unwrap();
+    let committed = store.get_step(&head.branch_id, step_after_400.step_id).unwrap().unwrap();
+    assert_eq!(committed.state, SubjectStepState::Committed);
+    let resealed = super::super::frozen_input(&store, &committed).unwrap();
+    assert_eq!(
+        resealed.context.capabilities.as_ref().and_then(|c| c.max_context_tokens),
+        Some(131_072)
+    );
+    assert_eq!(
+        resealed
+            .context
+            .capabilities
+            .as_ref()
+            .and_then(|c| c.vision)
+            .and_then(|v| v.max_images_per_request),
+        Some(5)
+    );
+    assert!(resealed.context.payload_layout.as_ref().unwrap().vision_tokens > 0);
 }

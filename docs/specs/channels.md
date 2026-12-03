@@ -366,6 +366,8 @@ window behind re-staged and inapplicable inputs; runtime verification is separat
 
 ## Implementation appendix: canonical originals across upgrades
 
+NapCat 在模型输入中用消息 envelope 的 `account` 与 OneBot `at` 段的目标区分本账号、其他 QQ 和全体成员。数组段与 CQ 字符串使用相同的提及解析；普通正文里的 `@数字` 保留为正文。发送来源仍取决于平台的 `message_sent` 事实。
+
 `ChannelActor::own_account` preserves the presence of the platform fact:
 `Some(true)` records the served account's line, `Some(false)` records an
 observed counterpart, and `None` records missing attribution. Historical

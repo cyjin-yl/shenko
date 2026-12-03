@@ -49,7 +49,7 @@ def observer_source():
     # Existing observers retain this explicitly bounded App snapshot. The full
     # binding above additionally covers prototypes, scripts, HTML and upstream.
     paths = [file for folder in ('src', 'tests') for file in (WEB / folder).rglob('*') if file.is_file()]
-    paths.extend(WEB / name for name in ('build.mjs', 'compiler.mjs', 'upstream-pin.json',
+    paths.extend(WEB / name for name in ('build.mjs', 'upstream-pin.json',
                                        'package.json', 'pnpm-lock.yaml', 'tsconfig.json'))
     return {file.relative_to(ROOT).as_posix(): assets.sha256(file) for file in sorted(paths)}
 
@@ -97,7 +97,7 @@ def build(output, upstream, environment):
         upstream_receipt = Path(environment['PROTO_UI_BUILD_RECEIPT'])
         require(manifest['upstream']['build_receipt']['receipt_sha256'] == assets.sha256(upstream_receipt),
                 'Normal build is not bound to the real public-package receipt')
-        report.update(compilerFilesVerified=len(assets.compiler_files(WEB, upstream, manifest)),
+        report.update(ownPrototypesVerified=len(assets.own_prototypes(WEB, assets.read_json(WEB / 'upstream-pin.json'), manifest)),
                       staticManifestSha256=assets.sha256(STATIC / 'build-manifest.json'),
                       fullInputsSha256=assets.sha256(output / 'inputs-after.json'),
                       staticArtifacts=assets.files(STATIC), toolchain=manifest['toolchain'], passed=True)

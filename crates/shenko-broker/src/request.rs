@@ -316,6 +316,9 @@ pub struct ProviderCapabilities {
 pub struct ProviderVisionCaps {
     pub max_image_context: u32,
     pub patch_px: u32,
+    /// Optional per-request image count ceiling enforced by the inference engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_images_per_request: Option<u32>,
 }
 
 pub struct InferenceRequest {
@@ -418,6 +421,8 @@ impl InferenceMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InferencePart {
+    /// 来自已核验模型回执的原生思考，历史回放保持为独立通道。
+    Thinking { text: String },
     Text {
         text: String,
     },

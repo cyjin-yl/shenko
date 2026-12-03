@@ -68,13 +68,17 @@ import {
   dropdownSeparator,
 } from '@proto.ui/prototypes-shadcn/dropdown';
 import type { ConnectionState } from './projection';
-import { CompiledTransportBadge } from '../generated/prototypes/transport-badge/Component';
+import shenkoTransportStatus from '../prototypes/transport-badge.proto';
+import shenkoMessageBubble from '../prototypes/message-bubble.proto';
 
 // The actual upstream prototypes and official runtime adapter, not local
-// lookalikes. The Proto-UI compiler is not part of this graph: it runs at
-// build time (web/compiler.mjs) and this bundle only imports the React DOM
-// source it emitted for Shenko's own Prototypes.
+// lookalikes. Shenko's own Prototypes (prototypes/*.proto.ts) run through the
+// same adapter (decision 0010): upstream retired the compiler they were built
+// with, and they switch back to compiled output only when the new compiler
+// compiles these same files unchanged.
 const adapt = createReactAdapter({ ...React, createPortal });
+const TransportStatus = adapt(shenkoTransportStatus);
+export const MessageBubble = adapt(shenkoMessageBubble);
 export const ProtoButton = adapt(shadcnButton);
 export const ProtoTextarea = adapt(shadcnTextareaRoot);
 export const ScrollRoot = adapt(shadcnScrollAreaRoot);
@@ -310,8 +314,8 @@ export function Button({
 // source by the pinned Proto-UI compiler. This caller keeps the transport facts
 // and decides only the label and tone; the Prototype renders markup and tokens.
 export function TransportBadge({ connection, demo }: { connection: ConnectionState; demo: boolean }) {
-  if (demo) return <CompiledTransportBadge label={t('transport.demo')} tone="local" />;
-  return <CompiledTransportBadge label={connectionLabel(connection)} tone={connection} />;
+  if (demo) return <TransportStatus label={t('transport.demo')} tone="local" />;
+  return <TransportStatus label={connectionLabel(connection)} tone={connection} />;
 }
 
 /** A two-state control is the upstream toggle family, which owns aria-pressed. */

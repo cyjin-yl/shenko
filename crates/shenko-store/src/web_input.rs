@@ -22,7 +22,7 @@ use shenko_types::subject::{SubjectStep, SubjectStepState};
 use crate::store::{Store, storage_error};
 
 /// Source label recorded on InboxEvent rows admitted through the WebUI.
-pub const WEB_INPUT_SOURCE: &str = "web_ui";
+pub use shenko_types::inbox::WEB_INPUT_SOURCE;
 
 pub(crate) const WEB_INPUT_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS web_input_submissions (

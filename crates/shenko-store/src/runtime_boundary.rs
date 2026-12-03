@@ -322,7 +322,11 @@ impl Store {
             }
             let mut head = read_head(&tx, agent_id)?;
             head = checked_head_mode(&tx, &head, false)?;
-            if head.controller_epoch != record.epoch || head.software_generation != record.generation {
+            // An unaccepted request can be explicitly withdrawn after a same-generation takeover.
+            // It never paused the subject. Resuming an accepted boundary still requires its exact owner.
+            let stale_request = old_state == SubjectQuiesceState::Requested && record.boundary_at.is_none()
+                && record.closed_at.is_none() && head.controller_epoch.0 > record.epoch.0;
+            if head.software_generation != record.generation || (head.controller_epoch != record.epoch && !stale_request) {
                 return Err(ShenkoError::conflict("quiesce controller changed; explicit reconciliation required"));
             }
             let seq = self.ledger.allocate_seq(&tx)?;
@@ -375,7 +379,7 @@ fn read_request(conn: &Connection, request_id: EntityId) -> Result<Option<Subjec
     row.map(decode_request).transpose()
 }
 
-fn open_request(conn: &Connection, agent_id: EntityId) -> Result<Option<SubjectQuiesce>, ShenkoError> {
+pub(crate) fn open_request(conn: &Connection, agent_id: EntityId) -> Result<Option<SubjectQuiesce>, ShenkoError> {
     let row: Option<(String, String, String, String)> = conn.query_row(
         "SELECT request_id,agent_id,state,data FROM subject_quiesce_requests WHERE agent_id=?1 AND state IN ('requested','paused')",
         [agent_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -419,7 +423,7 @@ pub(crate) fn validate_paused_head(conn: &Connection, head: &SubjectBranchHead) 
     Ok(())
 }
 
-fn write_request(tx: &Transaction<'_>, record: &SubjectQuiesce, old_state: &str, seq: u64) -> Result<(), ShenkoError> {
+pub(crate) fn write_request(tx: &Transaction<'_>, record: &SubjectQuiesce, old_state: &str, seq: u64) -> Result<(), ShenkoError> {
     let changed = tx.execute("UPDATE subject_quiesce_requests SET state=?1,data=?2,updated_commit_seq=?3 WHERE request_id=?4 AND agent_id=?5 AND state=?6", params![record.state.name(), serde_json::to_string(record)?, seq as i64, record.request_id.to_string(), record.agent_id.to_string(), old_state]).map_err(storage_error)?;
     if changed != 1 { return Err(ShenkoError::conflict("stale quiesce request")); }
     Ok(())

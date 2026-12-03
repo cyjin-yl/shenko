@@ -171,7 +171,31 @@ function StepInputsFacet({ step }: { step?: StepInspectDto }) {
                 <li key={`sys-${idx}`} className="inspect-item">
                   <div className="inspect-item-head">
                     <span className="inspect-pill">{item.label ?? item.kind ?? 'system'}</span>
+                    {item.inserted_by && (
+                      <span className="inspect-prompt-source">
+                        {t('inspect.promptInsertedBy', { source: item.inserted_by })}
+                      </span>
+                    )}
+                    {item.self_modified && (
+                      <span className="inspect-pill is-self-modified">
+                        {t('inspect.promptSelfModified')}
+                      </span>
+                    )}
                   </div>
+                  {(item.reason || item.kv_cache_note) && (
+                    <div className="inspect-prompt-meta">
+                      {item.reason && (
+                        <div className="inspect-prompt-reason">
+                          {t('inspect.promptReason', { reason: item.reason })}
+                        </div>
+                      )}
+                      {item.kv_cache_note && (
+                        <div className="inspect-prompt-cache-note">
+                          {t('inspect.promptKvCacheNote', { note: item.kv_cache_note })}
+                        </div>
+                      )}
+                    </div>
+                  )}
                   <pre className="inspect-item-text">{itemText(item)}</pre>
                 </li>
               ))}
@@ -226,7 +250,7 @@ function ToolRecordsFacet({ records }: { records: RuntimeToolRecord[] }) {
   );
 }
 
-function formatRuntimeErrorRow(err: Record<string, unknown> | string): string {
+export function formatRuntimeErrorRow(err: Record<string, unknown> | string): string {
   if (typeof err === 'string') return err;
   const head = [
     typeof err.kind === 'string' ? err.kind : null,
@@ -238,19 +262,98 @@ function formatRuntimeErrorRow(err: Record<string, unknown> | string): string {
   return head ? `${head}: ${msg}` : msg;
 }
 
+const RECOVERY_AUDIT_KINDS = new Set([
+  'subject_dispatch_reconciled',
+  'subject_step_reconciled',
+  'dispatch_reconciled',
+  'operator_reconciled',
+  'recovery_audit',
+  'subject_recovery_completed',
+]);
+
+/**
+ * Separate calm normal recovery audit records (e.g. `subject_dispatch_reconciled`)
+ * from actual runtime errors so recovery telemetry never triggers red error boxes.
+ */
+export function isRecoveryAuditEvent(err: Record<string, unknown> | string | undefined | null): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const rawKind = typeof err.kind === 'string' ? err.kind.trim().toLowerCase() : '';
+  if (!rawKind) return false;
+  if (RECOVERY_AUDIT_KINDS.has(rawKind)) return true;
+  if (rawKind.includes('unreconciled') || rawKind.includes('failed') || rawKind.includes('error')) {
+    return false;
+  }
+  return /(?:^|[_.-])reconciled$/.test(rawKind) || /^(?:subject_)?recovery(?:[_.-]|$)/.test(rawKind);
+}
+
+export function classifyStepRuntimeEvents<T extends Record<string, unknown> | string>(
+  events: readonly T[],
+): { errors: T[]; recoveries: T[] } {
+  const errors: T[] = [];
+  const recoveries: T[] = [];
+  for (const item of events) {
+    if (isRecoveryAuditEvent(item)) recoveries.push(item);
+    else errors.push(item);
+  }
+  return { errors, recoveries };
+}
+
+// /api/self 的运行日志按提交顺序从新到旧排列。
+export function latestRuntimeError<T extends Record<string, unknown> | string>(events: readonly T[]): T | undefined {
+  return events.find((event) => !isRecoveryAuditEvent(event));
+}
+
 function RuntimeErrorsFacet({ step }: { step?: StepInspectDto }) {
-  const errors = Array.isArray(step?.runtime_errors) ? step.runtime_errors : [];
-  if (errors.length === 0) return null;
+  const rawEvents = Array.isArray(step?.runtime_errors) ? step.runtime_errors : [];
+  if (rawEvents.length === 0) return null;
+  const { errors, recoveries } = classifyStepRuntimeEvents(
+    rawEvents as Array<Record<string, unknown> | string>,
+  );
+  const committed = step?.state === 'committed';
   return (
-    <div className="inspect-errors" role="alert">
-      <div className="inspect-errors-head">{t('inspect.runtimeErrors', { count: errors.length })}</div>
-      <ul className="inspect-item-list">
-        {errors.map((err, index) => (
-          <li key={`err-${index}`} className="inspect-error-row">
-            {formatRuntimeErrorRow(err as Record<string, unknown> | string)}
-          </li>
-        ))}
-      </ul>
+    <div className="inspect-runtime-notes">
+      {errors.length > 0 && (
+        committed ? (
+          <details className="inspect-retry-history">
+            <summary className="inspect-retry-summary">
+              <span>{t('inspect.historicalRetries')}</span>
+              <span className="inspect-facet-meta">{errors.length}</span>
+            </summary>
+            <ul className="inspect-item-list inspect-note-list">
+              {errors.map((err, index) => (
+                <li key={`retry-${index}`} className="inspect-note-row">
+                  {formatRuntimeErrorRow(err)}
+                </li>
+              ))}
+            </ul>
+          </details>
+        ) : (
+          <div className="inspect-errors" role="alert">
+            <div className="inspect-errors-head">{t('inspect.runtimeErrors', { count: errors.length })}</div>
+            <ul className="inspect-item-list">
+              {errors.map((err, index) => (
+                <li key={`err-${index}`} className="inspect-error-row">
+                  {formatRuntimeErrorRow(err)}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )
+      )}
+      {recoveries.length > 0 && (
+        <details className="inspect-recovery-log">
+          <summary className="inspect-recovery-summary">
+            <span>{t('inspect.recoveryRecords', { count: recoveries.length })}</span>
+          </summary>
+          <ul className="inspect-item-list inspect-note-list">
+            {recoveries.map((rec, index) => (
+              <li key={`rec-${index}`} className="inspect-note-row">
+                {formatRuntimeErrorRow(rec)}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
     </div>
   );
 }

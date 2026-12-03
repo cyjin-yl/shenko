@@ -198,6 +198,7 @@ input, textarea { user-select: text; -webkit-user-select: text; }
 
 .body { display: grid; grid-template-columns: minmax(0, 1fr); min-height: 0; position: relative; }
 .stream { display: grid; grid-template-rows: minmax(0, 1fr) auto auto; min-width: 0; min-height: 0; }
+.stream:has(> .blocked-banner) { grid-template-rows: auto minmax(0, 1fr) auto auto; }
 
 /* Resizable owns the split. Its normalized extent is the two Panels,
    excluding the actual fixed separator; no padding or gap enters that sum. */
@@ -1223,7 +1224,10 @@ code.row-sub, code.row-title { font-size: 12px; }
   --im-gray-ink: #f2f2f7;
 }
 
-.stream[data-tab="im"] { grid-template-rows: minmax(0, 1fr) auto; }
+.stream[data-tab="im"],
+.stream[data-tab="files"] { grid-template-rows: minmax(0, 1fr) auto; }
+.stream[data-tab="im"]:has(> .blocked-banner),
+.stream[data-tab="files"]:has(> .blocked-banner) { grid-template-rows: auto minmax(0, 1fr) auto; }
 .im { display: grid; grid-template-columns: 300px minmax(0, 1fr); min-height: 0; height: 100%; }
 .im-list {
   display: flex; flex-direction: column;
@@ -1813,7 +1817,8 @@ code.row-sub, code.row-title { font-size: 12px; }
 
 /* ── Blocked / Provider Error Banner ───────────────────────────────────── */
 .blocked-banner {
-  flex: none; margin: 10px 16px 0; padding: 10px 14px; border-radius: 10px;
+  flex: none; min-width: 0; box-sizing: border-box;
+  margin: 10px 16px 0; padding: 10px 14px; border-radius: 10px;
   border: 1px solid color-mix(in oklch, var(--danger) 42%, var(--line));
   background: color-mix(in oklch, var(--danger) 10%, var(--surface));
   color: var(--ink); display: grid; gap: 4px;
@@ -1824,6 +1829,12 @@ code.row-sub, code.row-title { font-size: 12px; }
   background: color-mix(in oklch, var(--danger) 14%, transparent); color: var(--danger);
 }
 .blocked-banner-body { margin: 0; font-size: 12.5px; line-height: 1.45; color: var(--ink-2); overflow-wrap: anywhere; }
+.blocked-banner-detail {
+  margin: 2px 0 0; padding: 6px 8px; border-radius: 6px;
+  background: color-mix(in oklch, var(--danger) 6%, var(--sunken));
+  font-size: 11.5px; line-height: 1.45; color: var(--ink-2); overflow-wrap: anywhere;
+}
+.blocked-banner-detail-label { font-weight: 600; color: var(--danger); }
 
 /* ── Files Split Preview Pane ──────────────────────────────────────────── */
 .files-workspace { flex: 1 1 0; min-width: 0; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); }
@@ -1898,17 +1909,43 @@ code.row-sub, code.row-title { font-size: 12px; }
 }
 .inspect-pill.is-tool_call { color: var(--accent-color); }
 .inspect-pill.is-tool_result { color: var(--ok); }
+.inspect-pill.is-self-modified {
+  color: var(--warn);
+  background: color-mix(in oklch, var(--warn) 12%, var(--sunken));
+}
+.inspect-prompt-source { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.inspect-prompt-meta {
+  display: grid; gap: 3px; padding: 5px 8px; border-radius: 6px;
+  background: color-mix(in oklch, var(--sunken) 65%, transparent);
+  font-size: 11.5px; line-height: 1.45; color: var(--muted); overflow-wrap: anywhere;
+}
+.inspect-prompt-reason { color: var(--ink-2); }
+.inspect-prompt-cache-note { color: var(--warn); }
 .inspect-tool-list { display: grid; gap: 4px; margin-top: 6px; }
 .inspect-tool-name { font-family: var(--font-mono); font-size: 12px; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .inspect-tool-id { font-size: 11px; color: var(--muted); }
+.inspect-runtime-notes { display: grid; gap: 6px; margin-top: 8px; }
 .inspect-errors {
-  margin-top: 8px; padding: 8px 10px; border-radius: 8px;
+  padding: 8px 10px; border-radius: 8px;
   border: 1px solid color-mix(in oklch, var(--danger) 35%, var(--line));
   background: color-mix(in oklch, var(--danger) 8%, var(--surface));
   display: grid; gap: 4px;
 }
 .inspect-errors-head { font-size: 11.5px; font-weight: 600; color: var(--danger); }
 .inspect-error-row { font-family: var(--font-mono); font-size: 11.5px; color: var(--ink-2); overflow-wrap: anywhere; }
+.inspect-retry-history, .inspect-recovery-log {
+  border: 1px solid var(--line); border-radius: 8px;
+  background: color-mix(in oklch, var(--sunken) 70%, var(--surface));
+  padding: 6px 10px; font-size: 11.5px; color: var(--muted);
+}
+.inspect-retry-summary, .inspect-recovery-summary {
+  display: flex; align-items: center; gap: 6px; cursor: pointer;
+  font-weight: 560; color: var(--muted); list-style: none;
+}
+.inspect-retry-summary::-webkit-details-marker,
+.inspect-recovery-summary::-webkit-details-marker { display: none; }
+.inspect-note-list { margin-top: 6px; }
+.inspect-note-row { font-family: var(--font-mono); font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
 .inspect-usage { font-size: 11px; color: var(--faint); font-variant-numeric: tabular-nums; margin-top: 4px; }
 
 /* ── Task Detail Trajectory ────────────────────────────────────────────── */

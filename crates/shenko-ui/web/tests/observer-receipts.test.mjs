@@ -68,7 +68,7 @@ async function observe(suite, fault = '') {
     await writeFile(script, await readFile(new URL('../scripts/' + suite + '-browser.mjs', import.meta.url)));
     const pin = { commit: 'fixture-pin', lock_sha256: hash('fixture-lock') };
     const sources = {};
-    for (const name of ['build.mjs', 'compiler.mjs', 'upstream-pin.json', 'package.json', 'pnpm-lock.yaml', 'tsconfig.json']) {
+    for (const name of ['build.mjs', 'upstream-pin.json', 'package.json', 'pnpm-lock.yaml', 'tsconfig.json']) {
       const value = name === 'upstream-pin.json' ? JSON.stringify(pin) : '{}';
       await writeFile(path.join(web, name), value);
       sources['crates/shenko-ui/web/' + name] = hash(value);

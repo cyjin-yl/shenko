@@ -36,7 +36,11 @@ fn history(text: impl Fn(usize) -> String) -> MemoryHistory {
 const VISION: ModelCaps = ModelCaps {
     model_id: String::new(),
     max_context: 131072,
-    vision: Some(VisionCaps { max_image_context: 32768, patch_px: 28 }),
+    vision: Some(VisionCaps {
+        max_image_context: 32768,
+        patch_px: 28,
+        max_images_per_request: None,
+    }),
 };
 
 /// Host plus both strategies; returns snapcompact's Fiber for disposal.

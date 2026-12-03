@@ -38,9 +38,14 @@ fn partitions(plan: &Value) -> Result<(usize, usize, usize), ShenkoError> {
     let history = number(layout, "history_message_count")?;
     let idle = number(layout, "idle_message_count")?;
     let contribution = number(layout, "contribution_message_count")?;
+    let fresh_boundary = match layout.get("fresh_turn_boundary") {
+        None => false,
+        Some(value) => value.as_bool().ok_or_else(|| invalid("invalid fresh turn boundary"))?,
+    };
     let tail = history
         .checked_add(idle)
         .and_then(|value| value.checked_add(contribution))
+        .and_then(|value| value.checked_add(u64::from(fresh_boundary)))
         .and_then(|value| usize::try_from(value).ok())
         .ok_or_else(|| invalid("message partition overflow"))?;
     let history = usize::try_from(history).map_err(|_| invalid("history count overflow"))?;
@@ -48,7 +53,7 @@ fn partitions(plan: &Value) -> Result<(usize, usize, usize), ShenkoError> {
         .pointer("/payload/system_prompt")
         .and_then(Value::as_str)
         .ok_or_else(|| invalid("frozen system material missing"))?;
-    if idle > 1 || !system.is_char_boundary(prefix) || tail > messages(plan)?.len() {
+    if idle > 1 || (fresh_boundary && idle != 0) || !system.is_char_boundary(prefix) || tail > messages(plan)?.len() {
         return Err(invalid("invalid UTF-8 prefix or message partitions"));
     }
     Ok((prefix, history, tail))
@@ -68,15 +73,16 @@ fn sealed_json(store: &Store, reference: &ObjectRef) -> Result<Value, ShenkoErro
 impl Store {
     /// Plan R0 using durable input and exact parent-seal provenance. The
     /// atomic replacement validates this observation again under its lock.
-    pub fn control_output_correction(&self, head: &SubjectBranchHead, previous: &SubjectStep)
+    pub fn control_output_correction(&self, head: &SubjectBranchHead, previous: &SubjectStep, page_limit: usize)
         -> Result<ControlCorrectionDisposition, ShenkoError> {
         let conn = self.ledger.conn.lock();
         crate::store::checked_head(&conn, head)?;
-        self.control_output_correction_at(&conn, head, previous)
+        self.control_output_correction_at(&conn, head, previous, page_limit)
     }
 
     fn control_output_correction_at(&self, conn: &Connection, head: &SubjectBranchHead,
-        previous: &SubjectStep) -> Result<ControlCorrectionDisposition, ShenkoError> {
+        previous: &SubjectStep, page_limit: usize) -> Result<ControlCorrectionDisposition, ShenkoError> {
+        let page_limit = i64::try_from(page_limit).map_err(|_| invalid("input page limit too large"))?;
         if !self.recorded_model_outcome(previous)?.permits_control_correction() {
             return Err(invalid("unknown/nonterminal model outcome cannot replace its step"));
         }
@@ -95,37 +101,14 @@ impl Store {
             .ok_or_else(|| invalid("selected input identities missing"))?.iter()
             .map(|event| serde_json::from_value(event["event_id"].clone()).map_err(ShenkoError::from))
             .collect::<Result<_, _>>()?;
-        // Kind/source columns are bound to complete ingress at admission.
-        // Respect the same source pause and settled-event boundary as S0;
-        // message text itself never gets to claim interactive priority.
-        let fresh: Option<String> = conn.query_row(
-            "WITH RECURSIVE
-             lineage(branch_id, depth) AS (
-                 SELECT ?2, 0
-                 UNION ALL
-                 SELECT f.parent_branch_id, l.depth + 1
-                 FROM subject_branch_forks f
-                 JOIN lineage l ON f.branch_id = l.branch_id
-                 WHERE l.depth < 64
-             ),
-             attention AS (
-                 SELECT state,sources,review_after FROM subject_attention_policies
-                 WHERE agent_id=?1 ORDER BY created_seq DESC,intent_id DESC LIMIT 1
-             )
-             SELECT i.event_id FROM inbox_events i
-             WHERE i.agent_id=?1 AND i.consumed=0 AND i.kind IN ('message','media_priority')
-               AND NOT EXISTS (SELECT 1 FROM subject_event_dispositions d
-                   JOIN lineage l ON l.branch_id = d.branch_id
-                   WHERE d.event_id=i.event_id)
-               AND NOT EXISTS (SELECT 1 FROM json_each(?3) selected WHERE selected.value=i.event_id)
-               AND NOT EXISTS (SELECT 1 FROM attention a WHERE a.state='\"off\"'
-                   AND (a.review_after IS NULL OR julianday(a.review_after)>julianday(?4))
-                   AND (json_array_length(a.sources)=0 OR EXISTS (
-                       SELECT 1 FROM json_each(a.sources) source WHERE source.value=i.source)))
-             ORDER BY i.rowid LIMIT 1",
-            params![head.agent_id.to_string(), head.branch_id.0.to_string(),
-                serde_json::to_string(&selected)?, chrono::Utc::now().to_rfc3339()],
-            |row| row.get(0)).optional().map_err(storage_error)?;
+        // 只有能在原批次恢复后进入下一页的交互输入，才会打断固定补写。
+        let fresh: Option<String> = conn.prepare_cached(&format!("{}
+            SELECT event_id FROM page WHERE priority=0
+            AND event_id NOT IN (SELECT value FROM json_each(?4))
+            ORDER BY source_round,queued LIMIT 1", crate::raw_session::PENDING_INBOX_PAGE))
+            .map_err(storage_error)?
+            .query_row(params![head.agent_id.to_string(), page_limit, chrono::Utc::now().to_rfc3339(),
+                serde_json::to_string(&selected)?], |row| row.get(0)).optional().map_err(storage_error)?;
         let replacement = if let Some(id) = fresh {
             ControlOutputReplacement::ReselectInput { cause: ControlInputReselection::FreshInteractive {
                 event_id: id.parse().map_err(storage_error)?,
@@ -175,9 +158,10 @@ impl Store {
         previous: &SubjectStep,
         replacement: &SubjectStep,
         rejection: &ControlOutputRejection,
+        page_limit: usize,
     ) -> Result<(), ShenkoError> {
         if rejection.schema_version == 3 {
-            let observed = self.control_output_correction_at(tx, head, previous)?;
+            let observed = self.control_output_correction_at(tx, head, previous, page_limit)?;
             if rejection.correction.as_ref() != Some(&observed) {
                 return Err(ShenkoError::ResnapshotRequired {
                     reason: "control correction input/attempt observation changed".into(),
@@ -293,11 +277,24 @@ impl Store {
         let (next_prefix, next_history, next_tail) = partitions(&next)?;
         let parent_messages = messages(&parent)?;
         let next_messages = messages(&next)?;
-        if parent_prefix != next_prefix
+        for field in ["message_timestamps", "native_history_reasoning", "require_output_end"] {
+            let path = format!("/context/payload_layout/{field}");
+            let old = parent.pointer(&path);
+            let new = next.pointer(&path);
+            if [old, new].into_iter().flatten().any(|value| !value.is_boolean())
+                || old.and_then(Value::as_bool).unwrap_or(false) != new.and_then(Value::as_bool).unwrap_or(false)
+            {
+                return Err(invalid("original message projection changed"));
+            }
+        }
+        let boundary = "/context/payload_layout/fresh_turn_boundary";
+        if parent.pointer(boundary).and_then(Value::as_bool).unwrap_or(false)
+            != next.pointer(boundary).and_then(Value::as_bool).unwrap_or(false)
+            || parent_prefix != next_prefix
             || parent_messages[parent_history..parent_tail]
                 != next_messages[next_history..next_tail]
         {
-            return Err(invalid("original idle/contribution material changed"));
+            return Err(invalid("original turn boundary or contribution material changed"));
         }
         for field in ["idle_message_count", "contribution_message_count"] {
             let pointer = format!("/context/payload_layout/{field}");
@@ -315,7 +312,19 @@ impl Store {
         }
         let output = String::from_utf8(output).map_err(storage_error)?;
         let mut tail = parent_messages[parent_tail..].to_vec();
-        tail.push(serde_json::json!({"role":"assistant","parts":[{"type":"text","text":output}]}));
+        let native = parent.pointer("/context/payload_layout/native_history_reasoning") == Some(&Value::Bool(true));
+        let reasoning = if native { self.recorded_model_outcome(previous)?.chat_reasoning_for_result(&output) } else { None };
+        let parts = match reasoning {
+            Some(text) => {
+                let mut parts = vec![serde_json::json!({"type":"thinking","text":text})];
+                if !output.is_empty() && output.trim().is_empty() {
+                    parts.push(serde_json::json!({"type":"text","text":output}));
+                }
+                parts
+            }
+            None => vec![serde_json::json!({"type":"text","text":output})],
+        };
+        tail.push(serde_json::json!({"role":"assistant","parts":parts}));
         tail.push(serde_json::json!({"role":"user","parts":[{"type":"text","text":crate::control_rejection_feedback(rejection)}]}));
         if next_messages[next_tail..] != tail
             || observation

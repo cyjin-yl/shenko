@@ -29,7 +29,7 @@ impl<'a> AttachmentProjection<'a> {
         Self { store, scope, caps, images: HashMap::new(), lengths: HashMap::new(), supplied: Default::default() }
     }
 
-    pub(super) fn project(&mut self, at: ItemRef) -> Result<(Vec<InferencePart>, u32), ShenkoError> {
+    pub(super) fn original_input(&self, at: ItemRef) -> Result<Option<shenko_types::inbox::InboxEvent>, ShenkoError> {
         let record = self.store.branch_history_event(self.scope, at.event_id)?
             .ok_or_else(|| ShenkoError::conflict("attachment projection raw source missing"))?;
         if u64::try_from(record.seq).ok() != Some(at.seq) {
@@ -38,16 +38,17 @@ impl<'a> AttachmentProjection<'a> {
         // StoreHistory deliberately preserves non-JSON user rows as text.
         // They have no typed inbox original to interpret as an attachment.
         let Ok(data) = serde_json::from_str::<serde_json::Value>(&record.data) else {
-            return Ok((Vec::new(), 0));
+            return Ok(None);
         };
-        // Ordinary history and non-message ingress never become attachment inputs.
-        let Some(original) = data.get("inbox_event") else { return Ok((Vec::new(), 0)); };
-        let event: shenko_types::inbox::InboxEvent = serde_json::from_value(original.clone())?;
+        data.get("inbox_event").map(serde::Deserialize::deserialize).transpose().map_err(Into::into)
+    }
+
+    pub(super) fn project(&mut self, event: &shenko_types::inbox::InboxEvent) -> Result<(Vec<InferencePart>, Vec<u32>), ShenkoError> {
         if event.source != shenko_store::web_input::WEB_INPUT_SOURCE {
-            return self.project_channel_attachments(&event);
+            return self.project_channel_attachments(event);
         }
         let references = match event.payload.get("attachment_refs") {
-            None => return Ok((Vec::new(), 0)),
+            None => return Ok((Vec::new(), Vec::new())),
             Some(serde_json::Value::Array(references)) => references,
             Some(_) => return Err(ShenkoError::conflict("typed web attachment references must be an array")),
         };
@@ -55,6 +56,7 @@ impl<'a> AttachmentProjection<'a> {
             return Err(ShenkoError::conflict("typed web attachment count exceeds admission bound"));
         }
         let mut parts = Vec::new();
+        let mut image_charges = Vec::new();
         let mut tokens = 0_u32;
         for reference in references {
             let attachment: WebAttachment = serde_json::from_value(reference.clone())?;
@@ -115,12 +117,14 @@ impl<'a> AttachmentProjection<'a> {
                 .ok_or_else(|| ShenkoError::conflict("attachment image charge overflow"))?;
             tokens = tokens.checked_add(charge)
                 .ok_or_else(|| ShenkoError::conflict("attachment total image charge overflow"))?;
+            image_charges.push(charge);
             parts.push(InferencePart::Text { text: format!(
                 "[本轮附件 {}] 原始 PNG 字节 {}×{}，图像输入如下。历史文字中的推理限制只描述当时的投影。",
                 attachment.digest.0, width, height) });
             parts.push(InferencePart::Image { media_type: attachment.media_type, bytes: Arc::clone(bytes) });
         }
-        Ok((parts, tokens))
+        let _ = tokens;
+        Ok((parts, image_charges))
     }
 
     /// Project CAS-sealed channel image attachments (`ChannelEnvelope::attachments`)
@@ -130,16 +134,17 @@ impl<'a> AttachmentProjection<'a> {
     fn project_channel_attachments(
         &mut self,
         event: &shenko_types::inbox::InboxEvent,
-    ) -> Result<(Vec<InferencePart>, u32), ShenkoError> {
+    ) -> Result<(Vec<InferencePart>, Vec<u32>), ShenkoError> {
         let Ok(envelope) = serde_json::from_value::<shenko_types::channel::ChannelEnvelope>(
             event.payload.clone(),
         ) else {
-            return Ok((Vec::new(), 0));
+            return Ok((Vec::new(), Vec::new()));
         };
         if envelope.attachments.is_empty() {
-            return Ok((Vec::new(), 0));
+            return Ok((Vec::new(), Vec::new()));
         }
         let mut parts = Vec::new();
+        let mut image_charges = Vec::new();
         let mut tokens = 0_u32;
         for attachment in envelope.attachments.iter().take(shenko_store::web_attachment::MAX_WEB_ATTACHMENTS) {
             let Some(object) = attachment.object.as_ref() else {
@@ -233,6 +238,7 @@ impl<'a> AttachmentProjection<'a> {
             tokens = tokens
                 .checked_add(charge)
                 .ok_or_else(|| ShenkoError::conflict("channel attachment total image charge overflow"))?;
+            image_charges.push(charge);
             parts.push(InferencePart::Text {
                 text: format!(
                     "[本轮频道附件 {}] 原始 {} 图像 {}×{}，图像输入如下。",
@@ -244,7 +250,8 @@ impl<'a> AttachmentProjection<'a> {
                 bytes: Arc::clone(bytes),
             });
         }
-        Ok((parts, tokens))
+        let _ = tokens;
+        Ok((parts, image_charges))
     }
 }
 

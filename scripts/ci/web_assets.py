@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Rebuild the pinned real frontend in a fresh output tree and compare its bytes.
 
-The checked-in static directory is only read. The existing build.mjs and
-compiler.mjs execute from a clean snapshot with no node_modules, generated
-compiler, generated prototypes or static output. Keep both generations and
+The checked-in static directory is only read. The existing build.mjs executes
+from a clean snapshot with no node_modules, generated output or static output. Keep both generations and
 their manifests after failure; this command never updates expected digests.
 Dependency installation, tests and builds must leave every admitted source
 input unchanged, including the pinned upstream's tracked files and symlinks.
@@ -58,8 +57,7 @@ def checkout_inputs(root, *, verify_git_bytes=False, workers=1):
 
     ls-tree includes hidden inputs and records HEAD blob/mode provenance.
     Symlinks are recorded literally instead of hashing their referents.
-    Generated untracked dist/node_modules outputs are outside this inventory;
-    compiler_files separately walks every physical compiler source file.
+    Generated untracked dist/node_modules outputs are outside this inventory.
     Optional strict Git verification hashes the same bytes as the SHA-256
     receipt. Bounded parallel reads preserve Git's deterministic entry order.
     """
@@ -205,8 +203,8 @@ def prepare(output):
 def stable_manifest(manifest):
     result = copy.deepcopy(manifest)
     # These exact fields describe an individual run. Their original values
-    # remain in committed/rebuilt manifests and comparison.json. No payload,
-    # compiler, generated source or Prototype provenance digest is excluded.
+    # remain in committed/rebuilt manifests and comparison.json. No payload or
+    # Prototype source fact is excluded.
     del result['built_at']
     del result['web_root']
     del result['upstream']['source_checkout']
@@ -227,58 +225,22 @@ def differences(expected, actual, path='manifest'):
     return [] if expected == actual else [f'{path}: {expected!r} != {actual!r}']
 
 
-def compiler_files(web, upstream, manifest):
-    compiler = manifest['compiler']
-    verified = {}
-    required = [
-        (upstream, compiler['package'] + '/package.json', compiler['package_sha256'], None),
-        (upstream, compiler['entry'], compiler['entry_sha256'], None),
-        (web, compiler['bundle']['path'], compiler['bundle']['sha256'], compiler['bundle']['bytes']),
-    ]
-    source_root = inside(upstream, compiler['package'] + '/src')
-    source_digest = hashlib.sha256()
-    source_files = files(source_root)
-    for name in sorted(source_files):
-        value = source_files[name]
-        source_digest.update(f'{name}\0{value["sha256"]}\n'.encode())
-    if source_digest.hexdigest() != compiler['source_tree_sha256']:
-        raise ValueError('Rebuilt compiler source-tree digest does not describe its real source bytes')
-    for resolution in compiler['resolutions']:
-        name = f'{resolution["owner"]}/node_modules/{resolution["specifier"]}/package.json'
-        required.append((upstream, name, resolution['package_sha256'], None))
-        if read_json(inside(upstream, name))['version'] != resolution['version']:
-            raise ValueError(f'Compiler dependency version differs: {name}')
-    for prototype in compiler['prototypes']:
-        required.extend([
-            (web, prototype['entry'], prototype['entry_sha256'], None),
-            (web, prototype['generated_source'], prototype['generated_sha256'], None),
-            (web, prototype['provenance'], prototype['provenance_sha256'], None),
-        ])
-        provenance = read_json(inside(web, prototype['provenance']))
-        if (provenance['source']['sha256'] != prototype['compiler_source_sha256'] or
-                provenance['backend'] != prototype['compiler_backend'] or
-                provenance['irVersion'] != prototype['compiler_ir_version'] or
-                provenance['generatedSha256'] != prototype['generated_sha256'] or
-                provenance['sourceFiles'] != [{'file': PurePosixPath(prototype['entry']).name,
-                                               'sha256': prototype['entry_sha256']}]):
-            raise ValueError(f'Prototype provenance does not match the real generation: {prototype["name"]}')
-        directory = inside(web, prototype['output_directory'])
-        declared = set()
-        for artifact in provenance['artifacts']:
-            if artifact['path'] in declared:
-                raise ValueError(f'Duplicate generated Prototype artifact: {prototype["name"]}/{artifact["path"]}')
-            declared.add(artifact['path'])
-            required.append((directory, artifact['path'], artifact['sha256'], artifact.get('bytes')))
-        actual = set(files(directory))
-        actual.remove(inside(web, prototype['provenance']).relative_to(directory).as_posix())
-        if actual != declared:
-            raise ValueError(f'Generated Prototype artifact membership differs: {prototype["name"]}')
-    for root, name, digest, size in required:
-        value = record(inside(root, name))
-        if value['sha256'] != digest or (size is not None and value['bytes'] != size):
-            raise ValueError(f'Rebuilt compiler/Prototype bytes differ from their manifest: {name}')
-        verified[str(root / name)] = value
-    return verified
+def own_prototypes(web, pin, manifest):
+    """Shenko's own Prototypes run through the adapter, not a compiler.
+
+    The manifest must say so for exactly the pinned set, and the build must
+    not have produced any compiler or compiled-Prototype output.
+    """
+    if manifest['compiler'] != {'status': pin['compiler']['status'], 'runtime_imported': False,
+                                'note': pin['compiler']['note']}:
+        raise ValueError('The rebuilt manifest misstates the compiler facts')
+    realised = [entry['prototype'] for entry in manifest['realisation']['adapter'] if 'prototype' in entry]
+    if manifest['realisation']['compiled'] or realised != pin['own_prototypes']:
+        raise ValueError('Shenko Prototypes must all be realised through the adapter')
+    for leftover in ('generated/compiler', 'generated/prototypes'):
+        if (web / leftover).exists():
+            raise ValueError(f'The build produced compiler output: {leftover}')
+    return {name: record(inside(web, f'prototypes/{name}.proto.ts')) for name in realised}
 
 
 def check(output):
@@ -325,7 +287,7 @@ def check(output):
     actual = read_json(rebuilt / 'build-manifest.json')
     expected = read_json(output / 'committed/build-manifest.json')
     validate_static(rebuilt, actual)
-    verified = compiler_files(web, upstream, actual)
+    verified = own_prototypes(web, state['pin'], actual)
     if actual['upstream']['build_receipt']['receipt_sha256'] != sha256(output / 'upstream-build.json'):
         raise ValueError('The rebuilt manifest does not bind the actual upstream receipt')
     errors = differences(stable_manifest(expected), stable_manifest(actual))
@@ -352,11 +314,11 @@ def check(output):
         'committed_run': {key: expected[key] for key in ('built_at', 'web_root', 'upstream')},
         'rebuilt_run': {key: actual[key] for key in ('built_at', 'web_root', 'upstream')},
         'public_plan': plan, 'rebuilt_payloads': actual['artifacts'],
-        'verified_compiler_and_prototype_files': verified, 'errors': errors,
+        'own_prototype_sources': verified, 'errors': errors,
     })
     if errors:
         raise SystemExit('\n'.join(errors))
-    print('Independent frontend payload bytes and stable compiler/Prototype provenance match the committed generation')
+    print('Independent frontend payload bytes and Prototype realisation match the committed generation')
 
 
 def main():

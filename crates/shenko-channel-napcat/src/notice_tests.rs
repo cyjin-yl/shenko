@@ -136,5 +136,5 @@ fn ordinary_messages_still_classify() {
     });
     let envelope = plugin.classify(QQ_SOURCE, &message).expect("a message classifies");
     assert_eq!(envelope.message_id, "902");
-    assert_eq!(plugin.staged_text(&envelope), "[甲 · 群 7] 在吗");
+    assert_eq!(plugin.staged_text(&envelope), "[甲 · 发言人 QQ 20001 · 本机收件账号 qq:10000 · 平台 @ 提醒对象：无 · 群 7] 在吗");
 }

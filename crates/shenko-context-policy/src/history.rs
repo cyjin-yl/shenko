@@ -69,6 +69,8 @@ pub enum ItemKind {
     User,
     /// A cancelled attempt stays marked so it is never read as an executed action.
     Assistant { cancelled: bool },
+    /// 由原始 Chat 回执核实，按当前请求回放到独立思考字段。
+    AssistantReasoning,
     /// `args_ref` addresses the complete arguments in the execution ledger;
     /// `text` may be a bounded rendering of them.
     ToolCall { call_id: String, tool: String, args_ref: String, status: CallStatus },

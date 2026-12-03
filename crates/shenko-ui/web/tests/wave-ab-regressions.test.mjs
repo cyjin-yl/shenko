@@ -14,7 +14,7 @@ const compiled = await build({
     contents: [
       "export { TimelineReducer } from './src/timeline-reducer.ts';",
       "export { resolveFilePreviewPlugin, registerFilePreviewPlugin, listFilePreviewPlugins } from './src/file-preview.tsx';",
-      "export { splitRuntimeToolBlocks, registerInspectFacet, resolveInspectFacets } from './src/inspect-facets.tsx';",
+      "export { splitRuntimeToolBlocks, registerInspectFacet, resolveInspectFacets, isRecoveryAuditEvent, classifyStepRuntimeEvents, latestRuntimeError, formatRuntimeErrorRow } from './src/inspect-facets.tsx';",
       "export { collectThreads, formatLocalTimestamp, isAttentionTask, taskDisplayState, taskDisplayStateLabel, taskRoleLabel } from './src/threads.ts';",
       "export { findSupersededRootIds, registerTaskDetailRenderer, resolveTaskDetailRenderer } from './src/inspector-trees.tsx';",
       "export { buildProjection } from './src/projection.ts';",
@@ -227,4 +227,111 @@ test('MemorySurface stays memory-plugin-agnostic, Playground omits namespaces, a
   // #52: IM bubble tail does not overlap avatar slot.
   assert.match(css, /\.im-line\s*\{[^}]*gap:\s*11px/);
   assert.match(css, /\.im-avatar-slot\s*\{[^}]*z-index:\s*2/);
+});
+
+function renderJsxText(node) {
+  if (node == null || typeof node === 'boolean') return '';
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(renderJsxText).join('');
+  if (typeof node === 'object' && 'type' in node) {
+    const props = node.props ?? {};
+    if (typeof node.type === 'function') {
+      if (props.children !== undefined) {
+        return renderJsxText(props.children);
+      }
+      return renderJsxText(node.type(props));
+    }
+    const tag = typeof node.type === 'string' ? node.type : 'fragment';
+    const attrs = [];
+    if (props.className) attrs.push(`class="${props.className}"`);
+    if (props.role) attrs.push(`role="${props.role}"`);
+    const open = attrs.length ? `<${tag} ${attrs.join(' ')}>` : `<${tag}>`;
+    return `${open}${renderJsxText(props.children)}</${tag}>`;
+  }
+  return '';
+}
+
+test('recovery audit events separate cleanly from runtime errors and committed steps collapse retry history', () => {
+  const reconciled = {
+    kind: 'subject_dispatch_reconciled',
+    source_module: 'shenko-store',
+    message: 'operator reconciled stale attempt',
+  };
+  const httpErr = {
+    kind: 'inference_rejected',
+    source_module: 'shenko-broker',
+    message: 'HTTP 400: At most 5 images per prompt',
+  };
+  const debtErr = {
+    kind: 'unreconciled_dispatch_debt',
+    source_module: 'shenko-subject',
+    message: 'step holds unreconciled dispatch debt',
+  };
+  assert.equal(mod.isRecoveryAuditEvent(reconciled), true);
+  assert.equal(mod.isRecoveryAuditEvent(httpErr), false);
+  assert.equal(mod.isRecoveryAuditEvent(debtErr), false);
+
+  const budgetError = { kind: 'subject_incarnation_blocked', message: 'step 16 exceeds available context' };
+  assert.equal(mod.latestRuntimeError([budgetError, reconciled, debtErr]), budgetError);
+  assert.equal(mod.latestRuntimeError([reconciled, budgetError, debtErr]), budgetError);
+  assert.equal(mod.latestRuntimeError([reconciled]), undefined);
+
+  const { errors, recoveries } = mod.classifyStepRuntimeEvents([reconciled, httpErr, debtErr]);
+  assert.equal(recoveries.length, 1);
+  assert.equal(errors.length, 2);
+
+  const facet = mod.resolveInspectFacets('after_body').find((p) => p.id === 'builtin.runtime_errors');
+  assert.ok(facet);
+  const committedHtml = renderJsxText(facet.render({
+    part: {},
+    toolRecords: [],
+    step: { step_id: 's1', state: 'committed', runtime_errors: [reconciled, httpErr] },
+  }));
+  assert.match(committedHtml, /<details class="inspect-retry-history">/);
+  assert.match(committedHtml, /<details class="inspect-recovery-log">/);
+  assert.doesNotMatch(committedHtml, /role="alert"/);
+  assert.match(committedHtml, /HTTP 400: At most 5 images per prompt/);
+
+  const activeHtml = renderJsxText(facet.render({
+    part: {},
+    toolRecords: [],
+    step: { step_id: 's2', state: 'retry_pending', runtime_errors: [reconciled, httpErr] },
+  }));
+  assert.match(activeHtml, /class="inspect-errors" role="alert"/);
+  assert.match(activeHtml, /<details class="inspect-recovery-log">/);
+});
+
+test('system prompt provenance renders inserted_by, reason, self_modified badge, and kv_cache_note', () => {
+  const facet = mod.resolveInspectFacets('before_body').find((p) => p.id === 'builtin.inputs');
+  assert.ok(facet);
+  const html = renderJsxText(facet.render({
+    part: {},
+    toolRecords: [],
+    step: {
+      step_id: 's-prov',
+      state: 'committed',
+      system_prompts: [{
+        kind: 'system_prompt',
+        label: 'System Prompt',
+        text: 'Core system frame',
+        inserted_by: 'shenko-subject · shenko.identity/default@1',
+        reason: 'Injected at S0 seal',
+        self_modified: true,
+        kv_cache_note: 'Prefix mutation invalidates KV Cache',
+      }],
+    },
+  }));
+  assert.match(html, /shenko-subject · shenko\.identity\/default@1/);
+  assert.match(html, /Injected at S0 seal/);
+  assert.match(html, /is-self-modified/);
+  assert.match(html, /Prefix mutation invalidates KV Cache/);
+});
+
+test('blocked-banner CSS grid rows adjust cleanly across inspect, im, and files tabs and renderer shows latest error detail', () => {
+  const css = readFileSync(join(srcDir, 'app.css'), 'utf8');
+  const renderer = readFileSync(join(srcDir, 'react-renderer.tsx'), 'utf8');
+  assert.match(css, /\.stream:has\(>\s*\.blocked-banner\)\s*\{\s*grid-template-rows:\s*auto minmax\(0,\s*1fr\) auto auto;/);
+  assert.match(css, /\.stream\[data-tab="im"\]:has\(>\s*\.blocked-banner\)/);
+  assert.match(css, /\.stream\[data-tab="files"\]:has\(>\s*\.blocked-banner\)/);
+  assert.match(renderer, /className="blocked-banner-detail"/);
 });

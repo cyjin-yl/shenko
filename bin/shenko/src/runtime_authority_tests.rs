@@ -67,28 +67,26 @@ fn observe_fixture_model(path: &Path, store: &Store) -> Result<()> {
             shenko_broker::local_provider::LocalModelProvider::new(endpoint, "authority-metadata-fixture".into()), 1)?;
         let server = tokio::spawn(async move {
             tokio::time::timeout(Duration::from_secs(5), async move {
-                for (route, status, body) in [
-                    ("/v1/models", "200 OK", r#"{"data":[{"id":"authority-metadata-fixture","max_model_len":65536}]}"#),
-                    ("/metrics", "404 Not Found", "metrics unavailable in this metadata-only fixture"),
-                ] {
-                    let (mut socket, _) = listener.accept().await?;
-                    let mut request = Vec::new();
-                    while !request.windows(4).any(|part| part == b"\r\n\r\n") {
-                        let mut chunk = [0_u8; 1024];
-                        let count = socket.read(&mut chunk).await?;
-                        anyhow::ensure!(count > 0, "metadata request closed before its headers");
-                        request.extend_from_slice(&chunk[..count]);
-                        anyhow::ensure!(request.len() <= 16 * 1024, "metadata request exceeds fixture bound");
-                    }
-                    let request = std::str::from_utf8(&request)?;
-                    anyhow::ensure!(request.starts_with(&format!("GET {route} HTTP/1.1\r\n")),
-                        "fixture received an unexpected request; only metadata GETs are permitted");
-                    socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await?;
+                let route = "/v1/models";
+                let status = "200 OK";
+                let body = r#"{"data":[{"id":"authority-metadata-fixture","max_model_len":65536}]}"#;
+                let (mut socket, _) = listener.accept().await?;
+                let mut request = Vec::new();
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let mut chunk = [0_u8; 1024];
+                    let count = socket.read(&mut chunk).await?;
+                    anyhow::ensure!(count > 0, "metadata request closed before its headers");
+                    request.extend_from_slice(&chunk[..count]);
+                    anyhow::ensure!(request.len() <= 16 * 1024, "metadata request exceeds fixture bound");
                 }
+                let request = std::str::from_utf8(&request)?;
+                anyhow::ensure!(request.starts_with(&format!("GET {route} HTTP/1.1\r\n")),
+                    "fixture received an unexpected request; only metadata GETs are permitted");
+                socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await?;
                 Ok::<(), anyhow::Error>(())
             }).await.context("owned metadata fixture exceeded five seconds")?
         });
-        let observed = tokio::time::timeout(Duration::from_secs(5), handle.probe_binding()).await;
+        let observed = tokio::time::timeout(Duration::from_secs(5), handle.probe_binding(shenko_broker::ProbeScope::ModelMetadata)).await;
         // Join on probe failure too; a timeout never leaves a fixture server
         // running behind the authority/crash journey it was meant to prepare.
         let served = server.await.context("owned metadata fixture task failed")?;
@@ -415,6 +413,7 @@ fn reserved_store_commit_and_ancestor_cancellation_fence_live_owners() -> Result
     let old = runtime(&fixture.0, &store)?;
     let bound = store.load_subject(agent)?.0;
     assert_eq!(store.activation_selector(agent)?.context("selector missing")?.active_epoch, bound.controller_epoch.0);
+    let pause = store.request_subject_quiesce(agent, EntityId::new())?;
     let (task, event) = pending(&store, agent, None)?;
     let id = task.task_id;
     let implementation = task.implementation_ref.clone();
@@ -498,6 +497,12 @@ fn reserved_store_commit_and_ancestor_cancellation_fence_live_owners() -> Result
     let (head, step) = successor.load_subject(agent)?;
     assert!(head.controller_epoch.0 > bound.controller_epoch.0);
     assert_eq!(head.controller_epoch, step.controller_epoch);
+    let carried = successor.subject_quiesce(pause.request_id)?.context("takeover lost requested pause")?;
+    assert_eq!(carried.state, shenko_store::runtime_boundary::SubjectQuiesceState::Requested);
+    assert_eq!(carried.epoch, head.controller_epoch);
+    assert_eq!(carried.requested_at, pause.requested_at);
+    assert!(carried.boundary_at.is_none());
+    successor.resume_subject_quiesce(agent, pause.request_id)?;
     assert_eq!(successor.activation_selector(agent)?.context("selector missing")?.active_epoch, head.controller_epoch.0);
     assert!(store.activate_runtime_authority(&head).is_err());
     let (parent, event) = pending(&successor, agent, None)?;
