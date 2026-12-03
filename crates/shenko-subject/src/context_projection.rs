@@ -928,17 +928,15 @@ fn same_source_delivery(left: &InboxEvent, right: &InboxEvent) -> bool {
         && left.payload == right.payload && left.source == right.source
 }
 
-fn tool_envelope_tokens(payload: &InferencePayload) -> u32 {
-    let tools = if payload.tools.is_empty() { 0 } else {
-        estimate_tokens(&serde_json::to_string(&payload.tools).expect("封存的工具声明可以序列化"))
-    };
-    if payload.native_options.is_empty() { tools } else {
-        tools.saturating_add(estimate_tokens(&serde_json::to_string(&payload.native_options).expect("封存的模型选项可以序列化")))
-    }
+fn json_tokens(value: &impl serde::Serialize) -> u32 {
+    serde_json::to_string(value).map_or(u32::MAX, |json| estimate_tokens(&json))
 }
 
-fn tool_part_tokens(part: &InferencePart) -> u32 {
-    estimate_tokens(&serde_json::to_string(part).expect("封存的消息块可以序列化"))
+fn tool_envelope_tokens(payload: &InferencePayload) -> u32 {
+    let tools = if payload.tools.is_empty() { 0 } else { json_tokens(&payload.tools) };
+    if payload.native_options.is_empty() { tools } else {
+        tools.saturating_add(json_tokens(&payload.native_options))
+    }
 }
 
 pub(super) fn estimate_payload_tokens(payload: &InferencePayload, vision_tokens: u32) -> Option<u32> {
@@ -950,7 +948,7 @@ pub(super) fn estimate_payload_tokens(payload: &InferencePayload, vision_tokens:
             InferencePart::Image { .. } => has_image = true,
             InferencePart::ToolCall { .. } | InferencePart::ToolResult { .. }
             | InferencePart::Document { .. } | InferencePart::Citation { .. } | InferencePart::SearchResult { .. } => {
-                estimate = estimate.saturating_add(tool_part_tokens(part));
+                estimate = estimate.saturating_add(json_tokens(part));
             }
         }
     }
@@ -994,7 +992,6 @@ pub(super) fn reserved_output_tokens_for(
 
 struct ProjectedPayload {
     payload: InferencePayload,
-    estimated_input_tokens: Option<u32>,
     unfinished_call_ids: Vec<String>,
     payload_layout: FrozenPayloadLayout,
 }
@@ -1195,12 +1192,10 @@ fn project_payload(
         tools: Vec::new(), native_options: Default::default() };
     let image_charge = frame_tokens.checked_add(attachment_tokens)
         .ok_or_else(|| ShenkoError::conflict("combined image charge overflow"))?;
-    let estimate = estimate_payload_tokens(&payload, image_charge);
     let vision_tokens = if payload.messages.iter().flat_map(|message| &message.parts)
         .any(InferencePart::is_image) { image_charge } else { 0 };
     Ok(ProjectedPayload {
         payload,
-        estimated_input_tokens: estimate,
         unfinished_call_ids: unfinished.into_iter().collect(),
         payload_layout: FrozenPayloadLayout {
             system_prefix_bytes, history_message_count, idle_message_count,
@@ -1312,7 +1307,6 @@ fn budget_tokens(current: u32, previous: Option<(u32, u32)>) -> u32 {
 
 pub(super) struct StableProjection {
     payload: InferencePayload,
-    estimated_input_tokens: Option<u32>,
     unfinished_call_ids: Vec<String>,
     source_commit_seq: u64,
     payload_layout: FrozenPayloadLayout,
@@ -1332,7 +1326,6 @@ pub(super) fn project_payload_stable(
     let source_commit_seq = store.current_commit_seq()?;
     let ProjectedPayload {
         payload,
-        estimated_input_tokens,
         unfinished_call_ids,
         payload_layout,
     } = project_payload(
@@ -1351,7 +1344,6 @@ pub(super) fn project_payload_stable(
     }
     Ok(StableProjection {
         payload,
-        estimated_input_tokens,
         unfinished_call_ids,
         source_commit_seq,
         payload_layout,
@@ -1659,7 +1651,7 @@ fn text_message_tokens(messages: &[InferenceMessage]) -> u32 {
         .fold(0_u32, |tokens, part| match part {
             InferencePart::Text { text } | InferencePart::Thinking { text } => tokens.saturating_add(estimate_tokens(text)),
             InferencePart::Image { .. } => tokens,
-            _ => tokens.saturating_add(tool_part_tokens(part)),
+            _ => tokens.saturating_add(json_tokens(part)),
         })
 }
 

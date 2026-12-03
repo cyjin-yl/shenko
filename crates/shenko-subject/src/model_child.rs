@@ -1451,7 +1451,7 @@ impl ModelChildHandler {
         let message_bytes = |message: &InferenceMessage| message.parts.iter().map(|part| match part {
             InferencePart::Text { text } | InferencePart::Thinking { text } => text.len(),
             InferencePart::ToolCall { .. } | InferencePart::ToolResult { .. } =>
-                serde_json::to_vec(part).expect("工具历史可以序列化").len(),
+                serde_json::to_vec(part).map_or(MAX_TRANSCRIPT_BYTES + 1, |bytes| bytes.len()),
             _ => 0,
         }).sum::<usize>();
         let mut total: usize = messages.iter().map(message_bytes).sum();
