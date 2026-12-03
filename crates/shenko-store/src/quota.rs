@@ -69,7 +69,10 @@ pub(crate) fn subject_sealed_output_limit(store: &Store, conn: &Connection,
     if bytes.len() as u64 != object.bytes || Digest::blake3(&bytes) != object.digest {
         return Err(ShenkoError::ObjectClosureIncomplete { missing_count: 1 });
     }
-    let input: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let input = crate::sealed_json::select_fields(&bytes, &[
+        "schema_version", "step_id", "provider_selection/quota", "payload/max_tokens",
+        "context/reserved_output_tokens",
+    ])?;
     let check = || -> anyhow::Result<NonZeroU32> {
         use anyhow::Context as _;
         let limit = sealed_output_limit(conn, input.pointer("/provider_selection/quota")

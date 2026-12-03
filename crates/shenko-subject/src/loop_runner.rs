@@ -367,7 +367,8 @@ fn semantic_wait_route(
     broker: Option<&shenko_broker::broker::BrokerHandle>,
     wait: &SemanticWait,
 ) -> Result<QuotaRoute, ShenkoError> {
-    let input: serde_json::Value = serde_json::from_slice(&read_sealed(store, &wait.context_ref)?)?;
+    let input = shenko_store::sealed_json::select_fields(&read_sealed(store, &wait.context_ref)?,
+        &["schema_version", "step_id", "provider_binding"])?;
     if !matches!(input.get("schema_version").and_then(serde_json::Value::as_u64), Some(12..=16))
         || input.get("step_id") != Some(&serde_json::to_value(wait.created_step_id)?)
     {

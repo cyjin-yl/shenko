@@ -647,7 +647,9 @@ fn read_sealed_selection(
     original: &str,
 ) -> Result<bool, ShenkoError> {
     let original: serde_json::Value = serde_json::from_str(original)?;
-    let plan: serde_json::Value = serde_json::from_slice(bytes)?;
+    let plan = crate::sealed_json::select_fields(bytes, &[
+        "schema_version", "step_id", "step_no", "context/source/input_raw_event_ids", "events",
+    ])?;
     if !crate::store::admitted_input_plan_schema(
         plan.get("schema_version").and_then(serde_json::Value::as_u64),
     )

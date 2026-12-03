@@ -30,6 +30,7 @@ pub use local_installation::{
     HomeInstallationBinding, LocalInstallationProvisioning, LOCAL_HOME_CODEC, LOCAL_HOME_NAMESPACE,
 };
 pub mod cas;
+pub mod sealed_json;
 /// Shared-CAS roots, publication leases and retained owner exclusions.
 pub mod roots;
 pub mod ledger;

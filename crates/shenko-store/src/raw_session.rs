@@ -879,7 +879,12 @@ impl Store {
     ) -> Result<(), ShenkoError> {
         let object = step.input_plan_ref.as_ref()
             .ok_or_else(|| ShenkoError::conflict("S0 input plan missing"))?;
-        let input: serde_json::Value = serde_json::from_slice(&self.cas.read_object(&object.digest)?)?;
+        // Only identity, wait, binding, context source/profile and events are
+        // checked here; the sealed payload is skipped, not materialized.
+        let input = crate::sealed_json::select_fields(&self.cas.read_object(&object.digest)?, &[
+            "schema_version", "step_id", "step_no", "semantic_wait", "provider_binding",
+            "context/source", "context/profile_digest", "events",
+        ])?;
         if !crate::store::admitted_input_plan_schema(
             input.get("schema_version").and_then(serde_json::Value::as_u64),
         )
