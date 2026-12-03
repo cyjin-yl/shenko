@@ -26,6 +26,7 @@ enum ValueReading {
     Reason,
     Termination,
     Source,
+    Raw,
 }
 
 impl ValueReading {
@@ -33,6 +34,7 @@ impl ValueReading {
         match (self, key) {
             (Self::Reason, "termination") => Self::Termination,
             (Self::Termination, "source") => Self::Source,
+            (_, "raw_response") => Self::Raw,
             _ => Self::Generic,
         }
     }
@@ -45,6 +47,14 @@ pub(super) fn is_json(media_type: &str) -> bool {
 pub(super) fn digest(text: &str) -> Option<Digest> {
     let digest = Digest(text.into());
     digest.canonical_blake3_hex().map(|_| digest.clone())
+}
+
+/// Context projection writes a stable event identity before the raw payload.
+fn raw_event_payload(text: &str) -> Option<&str> {
+    let (header, payload) = text.split_once('\n')?;
+    let (id, kind) = header.strip_prefix("[raw event ")?.strip_suffix(']')?.split_once(" kind=")?;
+    id.parse::<shenko_types::ids::EntityId>().ok()?;
+    (!kind.is_empty()).then_some(payload)
 }
 
 pub(super) fn short_text(map: &Map<String, Value>, key: &str) -> Option<String> {
@@ -197,18 +207,16 @@ impl Reader<'_> {
                     self.reference(RetentionReference {
                         digest, object: None, required: false, storage: RetentionStorage::OptionalDigest, origin: origin.clone(),
                     });
-                } else if matches!(text.trim_start().as_bytes().first(), Some(b'{' | b'[')) {
-                    // cognition_baselines.row_values and canonical Cell::Text
-                    // embed original SQL JSON in strings. This retention-only
-                    // over-approximation grants no graph/execution authority to
-                    // transport, a native receipt reader or opaque CAS content.
-                    // Free-text JSON string fields (e.g. `[raw event ...]`
-                    // prompts or multi-line SSE `raw_response` streams) may
-                    // legitimately begin with `{` or `[` without being a single
-                    // JSON document, so nested string descent is best-effort
-                    // (`required = false`); declared JSON SQL columns and
-                    // top-level CAS JSON objects remain `required = true`.
-                    self.json(text.as_bytes(), origin, false, depth + 1, None);
+                } else if reading != ValueReading::Raw {
+                    // A raw_response string contains verbatim transport frames. For other
+                    // strings, malformed JSON is a gap only inside a raw event envelope.
+                    // Ordinary bracketed prose is legal. Valid encoded JSON in a cell or
+                    // cognition baseline is still walked for object references.
+                    let payload = raw_event_payload(text);
+                    let candidate = payload.unwrap_or(text);
+                    if matches!(candidate.trim_start().as_bytes().first(), Some(b'{' | b'[')) {
+                        self.json(candidate.as_bytes(), origin, payload.is_some(), depth + 1, None);
+                    }
                 }
             }
             _ => {}
