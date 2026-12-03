@@ -546,28 +546,34 @@ impl Store {
         agent_id: EntityId,
         event_id: EntityId,
     ) -> Result<Option<EntityId>, ShenkoError> {
-        let conn = self.ledger.conn.lock();
-        let mut stmt = conn.prepare_cached(
-            "SELECT s.data, r.raw_event_id, i.data FROM subject_raw_inputs r
-             JOIN subject_steps s ON s.step_id = r.step_id
-             JOIN subject_branch_heads h ON h.branch_id = s.branch_id
-             JOIN inbox_events i ON i.event_id = r.source_event_id
-               AND i.agent_id = h.agent_id
-             WHERE h.agent_id = ?1 AND r.source_event_id = ?2
-               AND s.state != 'planned'
-             ORDER BY r.commit_seq DESC, r.seq DESC",
-        ).map_err(storage_error)?;
-        let mut rows = stmt.query(params![agent_id.to_string(), event_id.to_string()])
-            .map_err(storage_error)?;
-        while let Some(row) = rows.next().map_err(storage_error)? {
-            let step: SubjectStep = serde_json::from_str(&row.get::<_, String>(0).map_err(storage_error)?)?;
+        // The browser polls this for every unsettled submission. Collect the
+        // candidate rows and release the ledger lock before reading sealed
+        // plans: a plan can be megabytes, and verifying it must not block the
+        // subject loop's own Store work.
+        let rows = {
+            let conn = self.ledger.conn.lock();
+            let mut stmt = conn.prepare_cached(
+                "SELECT s.data, r.raw_event_id, i.data FROM subject_raw_inputs r
+                 JOIN subject_steps s ON s.step_id = r.step_id
+                 JOIN subject_branch_heads h ON h.branch_id = s.branch_id
+                 JOIN inbox_events i ON i.event_id = r.source_event_id
+                   AND i.agent_id = h.agent_id
+                 WHERE h.agent_id = ?1 AND r.source_event_id = ?2
+                   AND s.state != 'planned'
+                 ORDER BY r.commit_seq DESC, r.seq DESC",
+            ).map_err(storage_error)?;
+            stmt.query_map(params![agent_id.to_string(), event_id.to_string()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+            })
+            .map_err(storage_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage_error)?
+        };
+        for (step, raw_id, original) in rows {
+            let step: SubjectStep = serde_json::from_str(&step)?;
             if step.state == SubjectStepState::Planned {
                 continue;
             }
-            let raw_id: String = row.get(1).map_err(storage_error)?;
-            let original: serde_json::Value = serde_json::from_str(
-                &row.get::<_, String>(2).map_err(storage_error)?,
-            )?;
             let object = step.input_plan_ref.as_ref()
                 .ok_or_else(|| ShenkoError::conflict("sealed web-input step has no input plan"))?;
             let bytes = self.cas.read_object(&object.digest)?;
@@ -577,26 +583,85 @@ impl Store {
             {
                 return Err(ShenkoError::ObjectClosureIncomplete { missing_count: 1 });
             }
-            let plan: serde_json::Value = serde_json::from_slice(&bytes)?;
-            if !crate::store::admitted_input_plan_schema(
-                plan.get("schema_version").and_then(serde_json::Value::as_u64),
-            )
-                || plan.get("step_id") != Some(&serde_json::to_value(step.step_id)?)
-                || plan.get("step_no").and_then(serde_json::Value::as_u64) != Some(step.step_no)
-            {
-                return Err(ShenkoError::conflict("sealed web-input plan identity mismatch"));
-            }
-            let raw_is_selected = plan.pointer("/context/source/input_raw_event_ids")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(raw_id.as_str())));
-            let event_is_selected = plan.get("events").and_then(serde_json::Value::as_array)
-                .is_some_and(|events| events.contains(&original));
-            if raw_is_selected && event_is_selected {
+            // The bytes were just verified against the sealed digest, so a
+            // reading recorded under that digest is a reading of these bytes.
+            let key = SealedSelectionKey {
+                plan: object.digest.clone(),
+                step_id: step.step_id,
+                step_no: step.step_no,
+                raw_id,
+                original: shenko_types::object::Digest::blake3(original.as_bytes()),
+            };
+            let selected = match sealed_selection(&key) {
+                Some(selected) => selected,
+                None => {
+                    let selected = read_sealed_selection(&bytes, &step, &key.raw_id, &original)?;
+                    remember_sealed_selection(key, selected);
+                    selected
+                }
+            };
+            if selected {
                 return Ok(Some(step.step_id));
             }
         }
         Ok(None)
     }
+}
+
+/// One reading of a sealed input plan: whether that plan selected this raw
+/// identity together with this exact admitted event.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SealedSelectionKey {
+    plan: shenko_types::object::Digest,
+    step_id: EntityId,
+    step_no: u64,
+    raw_id: String,
+    original: shenko_types::object::Digest,
+}
+
+/// Readings already made by this process. Sealed plans are content-addressed
+/// and never rewritten, so a reading stays true for the same digest; only the
+/// JSON parse is skipped, never the byte verification above. Bounded: when
+/// full it starts over rather than growing with history.
+static SEALED_SELECTIONS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<SealedSelectionKey, bool>>,
+> = std::sync::LazyLock::new(Default::default);
+const SEALED_SELECTIONS_CAPACITY: usize = 4096;
+
+fn sealed_selection(key: &SealedSelectionKey) -> Option<bool> {
+    SEALED_SELECTIONS.lock().get(key).copied()
+}
+
+fn remember_sealed_selection(key: SealedSelectionKey, selected: bool) {
+    let mut readings = SEALED_SELECTIONS.lock();
+    if readings.len() >= SEALED_SELECTIONS_CAPACITY {
+        readings.clear();
+    }
+    readings.insert(key, selected);
+}
+
+fn read_sealed_selection(
+    bytes: &[u8],
+    step: &SubjectStep,
+    raw_id: &str,
+    original: &str,
+) -> Result<bool, ShenkoError> {
+    let original: serde_json::Value = serde_json::from_str(original)?;
+    let plan: serde_json::Value = serde_json::from_slice(bytes)?;
+    if !crate::store::admitted_input_plan_schema(
+        plan.get("schema_version").and_then(serde_json::Value::as_u64),
+    )
+        || plan.get("step_id") != Some(&serde_json::to_value(step.step_id)?)
+        || plan.get("step_no").and_then(serde_json::Value::as_u64) != Some(step.step_no)
+    {
+        return Err(ShenkoError::conflict("sealed web-input plan identity mismatch"));
+    }
+    let raw_is_selected = plan.pointer("/context/source/input_raw_event_ids")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(raw_id)));
+    let event_is_selected = plan.get("events").and_then(serde_json::Value::as_array)
+        .is_some_and(|events| events.contains(&original));
+    Ok(raw_is_selected && event_is_selected)
 }
 
 /// Connection-scoped form shared with the staging transaction. Do not acquire
