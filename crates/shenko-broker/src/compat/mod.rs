@@ -446,7 +446,7 @@ impl StreamProgressDeadline {
             tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(deadline) => Err(StreamIdleTimeout(window)),
-                result = operation => Ok(result),
+                _result = operation => Ok(_result),
             }
         } else {
             Ok(operation.await)

@@ -255,6 +255,22 @@ class RootABRollbackChecks(unittest.TestCase):
             self.assertFalse(runner.cases["AB-10"].finished)
             runner.transport.stop.assert_called_once()
 
+    def test_rollback_discovers_the_same_launch_that_exact_selection_binds(self):
+        runner = harness.Harness.__new__(harness.Harness)
+        runner.wait_for = lambda observe, label, timeout: observe()
+        receipt = {"generation": "a", "selector_revision": 8, "selector_epoch": 9}
+        state = {"selectors": [{"generation": "a", "selector_revision": 9, "active_epoch": 10}],
+                 "heads": [{"software_generation": "a", "controller_epoch": 10, "mode": "paused"}],
+                 "launches": [{"selector_revision": 8, "data": receipt}]}
+        with mock.patch.object(harness, "read_db", return_value=state):
+            select = runner._started_selection
+            self.assertEqual(select(None, "rollback", "a", None, None, None, 0), (state, receipt))
+            self.assertEqual(select(None, "relaunch", "a", 8, 9, "paused", 0), (state, receipt))
+            self.assertIsNone(select(None, "wrong launch", "a", 7, 8, "paused", 0))
+            self.assertIsNone(select(None, "wrong mode", "a", 8, 9, "active", 0))
+            receipt["selector_revision"] = 7
+            self.assertIsNone(select(None, "inconsistent receipt", "a", None, None, None, 0))
+
     def test_passed_receipt_requires_the_bound_rollback_observation(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -2033,13 +2033,16 @@ pub fn spawn_runtime(
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        let mut wait = Duration::ZERO;
         loop {
-            tokio::select! { _ = cancel.cancelled() => break, _ = tick.tick() => {} }
+            tokio::select! { _ = cancel.cancelled() => break, _ = tokio::time::sleep(wait) => {} }
             let data_dir = data_dir.clone();
             let store = Arc::clone(&store);
             let cancel = cancel.clone();
-            match tokio::task::spawn_blocking(move || push_all(&data_dir, &store, &cancel)).await {
+            let started = std::time::Instant::now();
+            let pushed = tokio::task::spawn_blocking(move || push_all(&data_dir, &store, &cancel)).await;
+            wait = replication_pause(started.elapsed());
+            match pushed {
                 Ok(Ok(status)) => {
                     if status["peers"]
                         .as_array()
@@ -2058,6 +2061,16 @@ pub fn spawn_runtime(
             }
         }
     })
+}
+
+/// The pause after one replication pass. Passes start at most every 15 s, and
+/// a slow pass — a whole verified cognition closure over a large Store on a
+/// small host — is followed by at least four times its own duration. This
+/// background observer then stays near a fifth of one core instead of running
+/// back to back and starving the subject it reports on.
+fn replication_pause(elapsed: Duration) -> Duration {
+    const PERIOD: Duration = Duration::from_secs(15);
+    PERIOD.saturating_sub(elapsed).max(elapsed.saturating_mul(4))
 }
 
 /// Record what this runtime actually started. The `Primary` role is recorded
@@ -2161,4 +2174,17 @@ pub fn node_command(data_dir: &Path) -> Result<()> {
     };
     println!("{value}");
     Ok(())
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+
+    #[test]
+    fn slow_replication_passes_never_run_back_to_back() {
+        // A fast pass keeps the 15 s start-to-start cadence.
+        assert_eq!(replication_pause(Duration::from_secs(1)), Duration::from_secs(14));
+        // A minute-long closure scan yields four idle minutes, not another scan.
+        assert_eq!(replication_pause(Duration::from_secs(60)), Duration::from_secs(240));
+    }
 }
