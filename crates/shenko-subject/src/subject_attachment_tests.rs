@@ -120,8 +120,13 @@ async fn subject_attachment_png_original_survives_staging_reopen_seal_and_wire()
         conversation_id: EntityId(step.branch_id.0), provider_binding: binding,
         priority: InferencePriority::Subject, epoch: step.controller_epoch, payload: frozen.payload, result_tx })).await.unwrap().unwrap();
     let body = tokio::time::timeout(std::time::Duration::from_secs(10), server).await.unwrap().unwrap();
-    let images: Vec<_> = body["messages"].as_array().unwrap().iter()
-        .flat_map(|message| message["content"].as_array().unwrap())
+    let submitted_at = event.created_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+    let messages = body["messages"].as_array().unwrap();
+    assert!(messages.iter().any(|message| message["content"].as_array().is_some_and(|parts|
+        parts.iter().any(|part| part["text"].as_str().is_some_and(|text|
+            text.contains(&format!("[网页提交时间 {submitted_at}]")) && text.contains(&event.event_id.to_string()))))));
+    let images: Vec<_> = messages.iter()
+        .filter_map(|message| message["content"].as_array()).flatten()
         .filter(|part| part["type"] == "image").collect();
     assert_eq!(images.len(), 1);
     assert_eq!(images[0]["source"]["media_type"], "image/png");

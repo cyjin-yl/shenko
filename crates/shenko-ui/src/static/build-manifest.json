@@ -5,12 +5,12 @@
     "commit": "206da75b4772e676dde10ac4f171ce66b628afcf",
     "previous_reviewed_commit": "710a90df2ea57d9f93d7d09e43ebfb2b7b8e5057",
     "lock_sha256": "783eb0b2bf6ce16702aa10158825ae663902e8ff6a6d81ca6938a328cb6ef4e1",
-    "source_checkout": "/home/user/build-bump2/proto-ui",
+    "source_checkout": "/tmp/pupu-proto-206da75b",
     "build_receipt": {
       "script": "scripts/build/public-packages.mjs",
       "selected_package_count": 42,
-      "receipt_path": "/home/user/build-bump2/upstream-build.json",
-      "receipt_sha256": "ecde098ea227c69c3ab99f9aa7224547925648153f96db47f87249320a9fb680"
+      "receipt_path": "/tmp/pupu-proto-receipt-20261203.json",
+      "receipt_sha256": "2f5bdf95e3991975af1abcf48dc8a64fbcf95107b96de7eac1924322836c26b6"
     }
   },
   "packages": [
@@ -157,24 +157,24 @@
     "react": "19.3.1",
     "react_dom": "19.3.1"
   },
-  "web_root": "/home/user/shenko/crates/shenko-ui/web",
-  "built_at": "2026-12-02T16:37:16.288Z",
+  "web_root": "/tank/shared/projects/shenko/worktrees/pupu-context-recovery-20261203/crates/shenko-ui/web",
+  "built_at": "2026-12-03T00:14:40.330Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1416903,
-      "sha256": "2b8cde6deec8bbac6184d444db40b93fd3b1761015a03946714ecea9c9297fcb"
+      "bytes": 1417157,
+      "sha256": "f4a9c65a2adc00190ef722700babaad2fda11966fb32ca3486d0e12a4c9e4898"
     },
-    "chunks/chunk-EYMVKSJF.js": {
-      "bytes": 84490,
-      "sha256": "863016a3649ba9d20f0573dc463320960652fed867ad767f298f7e89f612a193"
+    "chunks/chunk-GBBQMHPJ.js": {
+      "bytes": 84677,
+      "sha256": "97c1394ad1f2ed7055daf4c653b504abb0257a1d3705aa7e94e0f962fd15c6b0"
     },
-    "chunks/demo-controller-BB744AJB.js": {
+    "chunks/demo-controller-IAYF75VS.js": {
       "bytes": 30612,
-      "sha256": "4b478ac3d383bb20067c417b1bb3261245ef6d9b5b7358e4e308b6038b63d29b"
+      "sha256": "3a0c0a177274fb4a40c3fdcbd55d84ea98b6ccd166cc56c0e6cd8b7bee1f82f1"
     },
     "app.css": {
       "bytes": 112970,

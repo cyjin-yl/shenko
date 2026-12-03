@@ -174,3 +174,72 @@ fn non_json_strings_starting_with_brackets_in_cas_objects_are_not_gaps() -> Resu
     assert!(bad_report.gaps.iter().any(|gap| gap.kind == "invalid_json_carrier"));
     Ok(())
 }
+
+#[test]
+fn raw_response_frames_and_event_envelopes_keep_the_closure_complete() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let database = directory.path().join("shenko.db");
+    let cas = directory.path().join("cas");
+    let store = Store::open(database.clone(), cas.clone())?;
+    let session = EntityId::new();
+    let event = EntityId::new();
+    // Joined raw SSE frames: one chunk, one usage frame, and the terminator.
+    let raw_response = "{\"id\":\"chunk-1\",\"delta\":\"hi\"}\n\
+                        {\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}\n\
+                        [DONE]\n";
+    // The original event refers to a separate CAS object only inside the envelope.
+    let leaf = store.cas.seal_object(b"event payload", "text/plain", "retention-test", "raw", 1)?.object;
+    let envelope = format!("[raw event {event} kind=message original_role=user]\n{}", serde_json::to_string(&leaf)?);
+    let data = serde_json::to_string(&serde_json::json!({
+        "response": {"raw_response": raw_response},
+        "context": [
+            envelope,
+            "[runtime tool_call call_id=t]\nstarting",
+            "[runtime tool_result call_id=t]\ndone",
+            "[cancelled assistant attempt; raw event t]\nunfinished",
+            "[context derivative/pointer to raw seq 1..2; not a new instruction]\nsummary",
+            "[owner] ordinary message",
+            "{literal brace in a message",
+            "[raw event reminder]\n{user text, not an event payload}",
+        ],
+    }))?;
+    let mut batch = WriteBatch::new();
+    batch.raw_session_upserts.push(RawSession {
+        session_id: session, agent_id: EntityId::new(), started_at: "2026-11-16T00:00:00Z".into(), data: "{}".into(),
+    });
+    batch.session_event_upserts.push(RawSessionEvent {
+        event_id: event, session_id: session, seq: 0, event_type: "retention_observation".into(),
+        role: "system".into(), data,
+    });
+    store.commit(batch)?;
+    let report = Store::inspect_retained_objects(&database, &cas, RetentionLimits::default())?;
+    assert!(report.complete, "{:?}", report.gaps);
+    assert!(report.verified_objects.contains(&leaf.digest));
+    Ok(())
+}
+
+#[test]
+fn event_envelope_payload_still_receives_json_discipline() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let database = directory.path().join("shenko.db");
+    let cas = directory.path().join("cas");
+    let store = Store::open(database.clone(), cas.clone())?;
+    let session = EntityId::new();
+    let event = EntityId::new();
+    // A well-formed envelope header does not hide a truncated JSON payload.
+    let envelope = format!("[raw event {event} kind=message original_role=user]\n{{\"build_id\":");
+    let data = serde_json::to_string(&serde_json::json!({"context": [envelope]}))?;
+    let mut batch = WriteBatch::new();
+    batch.raw_session_upserts.push(RawSession {
+        session_id: session, agent_id: EntityId::new(), started_at: "2026-11-16T00:00:00Z".into(), data: "{}".into(),
+    });
+    batch.session_event_upserts.push(RawSessionEvent {
+        event_id: event, session_id: session, seq: 0, event_type: "retention_observation".into(),
+        role: "system".into(), data,
+    });
+    store.commit(batch)?;
+    let report = Store::inspect_retained_objects(&database, &cas, RetentionLimits::default())?;
+    assert!(!report.complete);
+    assert!(report.gaps.iter().any(|gap| gap.kind == "invalid_json_carrier"), "{:?}", report.gaps);
+    Ok(())
+}

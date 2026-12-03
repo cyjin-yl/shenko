@@ -311,6 +311,44 @@ impl SubjectModelOutcome {
                 | "length" | "max_tokens" | "content_filter" | "refusal" | "tool_use")
     }
 
+    /// 来源明确的 Chat 回执是否只有原生思考。相同的正文与思考仍然是两个通道。
+    pub fn chat_reasoning_only(&self) -> bool {
+        let raw = self.raw_response.trim();
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw)
+            && let Some(message) = value.pointer("/choices/0/message")
+        {
+            let blank = match message.get("content") {
+                None | Some(serde_json::Value::Null) => true,
+                Some(serde_json::Value::String(text)) => text.trim().is_empty(),
+                Some(serde_json::Value::Array(parts)) => parts.iter().all(|part|
+                    part.get("text").and_then(serde_json::Value::as_str).is_some_and(|text| text.trim().is_empty())),
+                _ => false,
+            };
+            return blank && extract_reasoning_from_json(&value).is_some();
+        }
+        let mut thinking = false;
+        let mut terminal = false;
+        for frame in raw_response_frames(raw) {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(frame) else { return false; };
+            let Some(choice) = value.pointer("/choices/0") else { continue; };
+            terminal |= choice.get("finish_reason").is_some_and(serde_json::Value::is_string);
+            let Some(delta) = choice.get("delta") else { continue; };
+            if delta.get("content").is_some_and(|part| !part.is_null()
+                && !part.as_str().is_some_and(|text| text.trim().is_empty())) {
+                return false;
+            }
+            thinking |= ["reasoning_content", "reasoning", "reasoning_text"].iter().any(|key|
+                delta.get(*key).and_then(serde_json::Value::as_str).is_some_and(|text| !text.trim().is_empty()));
+        }
+        terminal && thinking
+    }
+
+    /// 只有原回执证实正文为空，且封存文本与对应版本的写入方式一致，才恢复为思考。
+    pub fn chat_reasoning_for_result(&self, sealed: &str) -> Option<String> {
+        if !self.chat_reasoning_only() { return None; }
+        self.extract_reasoning().filter(|text| sealed.trim().is_empty() || text == sealed)
+    }
+
     /// Extract verbatim provider-native reasoning text from `raw_response`,
     /// keeping reasoning strictly separate from user-facing prose.
     ///
@@ -332,19 +370,14 @@ pub fn extract_reasoning_from_raw_response(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        return extract_reasoning_from_json(&value);
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(text) = extract_reasoning_from_json(&value)
+    {
+        return Some(text);
     }
-    // Streaming SSE response (`data: {...}` frames joined by newline).
+    // 兼容 HTTP SSE 和 broker 在 CAS 中保存的逐行 frame.data。
     let mut out = String::new();
-    for line in trimmed.lines() {
-        let Some(data) = line.trim().strip_prefix("data:") else {
-            continue;
-        };
-        let payload = data.trim();
-        if payload.is_empty() || payload == "[DONE]" {
-            continue;
-        }
+    for payload in raw_response_frames(trimmed) {
         let Ok(frame) = serde_json::from_str::<serde_json::Value>(payload) else {
             continue;
         };
@@ -379,6 +412,13 @@ pub fn extract_reasoning_from_raw_response(raw: &str) -> Option<String> {
         }
     }
     (!out.trim().is_empty()).then_some(out)
+}
+
+/// 返回逐行封存的 JSON 帧，同时接受带 HTTP SSE `data:` 前缀的历史记录。
+pub fn raw_response_frames(raw: &str) -> impl DoubleEndedIterator<Item = &str> {
+    raw.lines().map(str::trim).map(|line| {
+        line.strip_prefix("data:").map_or(line, str::trim)
+    }).filter(|line| line.starts_with('{'))
 }
 
 fn extract_reasoning_from_json(value: &serde_json::Value) -> Option<String> {
@@ -531,8 +571,7 @@ pub enum ControlInputReselection {
     LegacyProjection,
 }
 
-/// Positive evidence that the original request cannot still produce a result.
-/// A transport error, cancelled local future or generic provider failure is NOT evidence.
+/// A sealed observation of the original attempt. An uncertain dispatch remains pending until reconciled.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubjectRetryEvidence {
     pub request_id: EntityId,
@@ -544,13 +583,7 @@ pub struct SubjectRetryEvidence {
 pub enum InferenceRetryFact {
     NeverDispatched,
     ProviderRejected { http_status: u16 },
-    /// The original request was dispatched into this runtime and its outcome
-    /// never reached a terminal receipt before the runtime died. A local,
-    /// process-bound provider provably cannot still produce that exact
-    /// request id's result; the spent debt stays recorded in the quota
-    /// ledger (the armed send is never settled) and a new attempt of the
-    /// SAME sealed step may be armed. This is reconciliation, not a blind
-    /// replay: the old request id is never re-used.
+    /// The provider may still be running. Keep the original identity and charge until reconciliation.
     DispatchLost { reason: String },
     /// An operator explicitly confirmed the original uncertain request
     /// terminated and authorized a new attempt of the same sealed step.
@@ -560,6 +593,11 @@ pub enum InferenceRetryFact {
 }
 
 impl SubjectRetryEvidence {
+    pub fn valid_for_pending(&self, request_id: Option<EntityId>) -> bool {
+        self.permits_retry(request_id)
+            || (request_id == Some(self.request_id) && matches!(self.fact, InferenceRetryFact::DispatchLost { .. }))
+    }
+
     pub fn permits_retry(&self, request_id: Option<EntityId>) -> bool {
         request_id == Some(self.request_id)
             && matches!(
@@ -568,7 +606,6 @@ impl SubjectRetryEvidence {
                     | InferenceRetryFact::ProviderRejected {
                         http_status: 429 | 502 | 503 | 504
                     }
-                    | InferenceRetryFact::DispatchLost { .. }
                     | InferenceRetryFact::OperatorReconciled { .. }
             )
     }
@@ -783,6 +820,12 @@ mod reasoning_tests {
             extract_reasoning_from_raw_response(sse).as_deref(),
             Some("先检查上下文")
         );
+        let stored = concat!(
+            r#"{"choices":[{"delta":{"reasoning":"先","reasoning_content":"先"}}]}"#, "\n",
+            r#"{"choices":[{"delta":{"reasoning":"想","content":"答复"}}]}"#, "\n",
+            r#"{"choices":[],"usage":{"prompt_tokens":18}}"#, "\n[DONE]"
+        );
+        assert_eq!(extract_reasoning_from_raw_response(stored).as_deref(), Some("先想"));
         let openai_json = r#"{"choices":[{"message":{"content":"ok","reasoning_content":"step 1 -> step 2"}}]}"#;
         assert_eq!(
             extract_reasoning_from_raw_response(openai_json).as_deref(),

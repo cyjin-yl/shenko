@@ -196,6 +196,14 @@ fn legacy_zero_without_a_bound_raw_input_count_is_not_observed() {
         request_timeout_ms: None,
     };
     assert_eq!(super::observed_input_tokens(&outcome, Some(&binding)), None);
+    let mut streamed = outcome;
+    streamed.raw_response = concat!(
+        r#"{"choices":[{"delta":{"content":"你好"}}]}"#, "\n",
+        r#"{"choices":[],"usage":{"prompt_tokens":35,"completion_tokens":7}}"#, "\n[DONE]"
+    ).into();
+    assert_eq!(super::observed_input_tokens(&streamed, Some(&binding)), None);
+    streamed.usage = Some(serde_json::json!({"input_tokens":35,"output_tokens":7}));
+    assert_eq!(super::observed_input_tokens(&streamed, Some(&binding)), Some(35));
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -318,8 +326,13 @@ async fn pending_backlog_larger_than_inbox_reaches_bounded_s0() {
     for index in 0..1025 {
         admit_web_event(&store, agent, &format!("backlog-{index}"), &message("待接续"));
     }
-    let subject = state(store.clone(), agent).unwrap(); // Only 8 live slots.
+    let mut subject = state(store.clone(), agent).unwrap(); // Only 8 live slots.
+    let first: Vec<shenko_types::inbox::InboxEvent> = store.pending_inbox_events(agent, 4).unwrap()
+        .into_iter().map(|(_, data)| serde_json::from_str(&data).unwrap()).collect();
+    crate::context_projection::prepare_context(&mut subject, &first).unwrap().unwrap();
     let step_id = subject.step.step_id;
+    drop(subject);
+    let subject = state(store.clone(), agent).unwrap();
     let result = tokio::time::timeout(std::time::Duration::from_secs(5),
         super::run_subject_loop(subject, tokio_util::sync::CancellationToken::new()),
     ).await.expect("recovery must not await its own full channel");
@@ -329,6 +342,7 @@ async fn pending_backlog_larger_than_inbox_reaches_bounded_s0() {
     assert_eq!(step.state, SubjectStepState::Preparing);
     let sealed = super::frozen_input(&store, &step).unwrap();
     assert_eq!(sealed.events.len(), 64);
+    assert_eq!(sealed.events[..4], first);
     assert_eq!(sealed.step_id, step_id);
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
@@ -383,6 +397,14 @@ async fn interactive_input_precedes_background_backlog_and_survives_a_blocked_su
     // work and the latter rotates by its last presentation commit.
     let rotated = store.pending_inbox_events(agent, 100).unwrap();
     assert_eq!(rotated[1].0, background[63].event_id);
+    let group: Vec<_> = (0..70).map(|_| shenko_types::inbox::InboxEvent {
+        source: "napcat".into(), ..message("同一渠道的群聊消息")
+    }).collect();
+    for event in &group { store.retain_inbox_event(agent, event).unwrap(); }
+    let web = shenko_types::inbox::InboxEvent { source: "web_ui".into(), ..message("另一来源的消息") };
+    store.retain_inbox_event(agent, &web).unwrap();
+    let first: Vec<_> = store.pending_inbox_events(agent, 4).unwrap().into_iter().map(|row| row.0).collect();
+    assert_eq!(first, [next.event_id, group[0].event_id, group[1].event_id, web.event_id]);
 }
 
 #[tokio::test]
@@ -447,9 +469,13 @@ async fn idle_history_reopens_as_new_anthropic_turn_not_assistant_prefill() {
     let resumed = crate::context_projection::prepare_context(&mut subject, &[]).unwrap().expect("fixture projection must fit");
     assert_eq!(wire(resumed.payload).await, body);
     let fresh = crate::context_projection::prepare_context(&mut subject, &[message("new question")]).unwrap().expect("fixture projection must fit");
+    assert_eq!(fresh.context.estimated_input_tokens, crate::context_projection::estimate_payload_tokens(&fresh.payload, 0));
+    assert!(fresh.context.payload_layout.as_ref().unwrap().fresh_turn_boundary);
     let fresh_body = wire(fresh.payload).await;
-    assert_eq!(fresh_body["messages"].as_array().unwrap().len(), 3);
-    assert!(fresh_body["messages"][2]["content"].as_str().unwrap().contains("new question"));
+    let fresh_wire = fresh_body["messages"].as_array().unwrap();
+    let first = fresh_wire[2]["content"].as_str().unwrap();
+    assert!(first.contains("new question"));
+    assert!(fresh_wire.last().unwrap()["content"].as_str().unwrap().contains("本轮输入已呈现完毕"));
     reopened.append_subject_raw_fact(&subject.head, EntityId::new(), "tool_result", &serde_json::json!({
         "v":1,"text":"observed tool output","call_id":EntityId::new().to_string()
     })).unwrap();
@@ -457,8 +483,10 @@ async fn idle_history_reopens_as_new_anthropic_turn_not_assistant_prefill() {
     let tool_body = wire(tool.payload).await;
     let last = tool_body["messages"].as_array().unwrap().last().unwrap();
     assert_eq!(last["role"], "user");
-    assert!(last["content"].as_str().unwrap().contains("runtime tool_result"));
-    assert!(last["content"].as_str().unwrap().contains("observed tool output"));
+    assert!(last["content"].as_str().unwrap().contains("本轮输入已呈现完毕"));
+    let messages = tool_body["messages"].as_array().unwrap();
+    let tool_text = messages[messages.len() - 2]["content"].as_str().unwrap();
+    assert!(tool_text.contains("runtime tool_result") && tool_text.contains("observed tool output"));
 }
 
 fn sealed_preparing_step(subject: &mut SubjectLoopState) -> SubjectStep {
@@ -520,7 +548,10 @@ async fn staged_input_recovers_before_s0_without_duplication() {
     let sealed = super::frozen_input(&store, &reopened.step).unwrap();
     assert_eq!(sealed.events, vec![original]);
     assert_eq!(sealed.context.source.input_raw_event_ids.len(), 1);
-    assert_eq!(sealed.payload.messages.len(), 1, "staged input is neither lost nor duplicated");
+    let layout = sealed.context.payload_layout.as_ref().unwrap();
+    assert_eq!(layout.history_message_count, 1, "staged input is neither lost nor duplicated");
+    assert!(layout.fresh_turn_boundary);
+    assert_eq!(sealed.payload.messages.len(), 2);
     let shenko_broker::request::InferencePart::Text { text } = &sealed.payload.messages[0].parts[0] else {
         panic!("native text projection missing")
     };
@@ -700,7 +731,7 @@ async fn deferred_channel_restage_preserves_first_projection() -> anyhow::Result
         payload: serde_json::json!({
             "schema_version":1,"provider":"qq","account":"qq:10000",
             "transport_identity_domain":"onebot_v11","conversation":"7",
-            "message_id":"42","received_at":"2026-11-12T00:00:00Z",
+            "message_id":"42","occurred_at":"2026-11-11T15:59:58Z","received_at":"2026-11-12T00:00:00Z",
             "actor":{"platform_id":"10000","display_name":"深刻"},
             "content":{"text":"continue"},
             "reply_target":{"kind":"group","id":"7","label":"群 7",
@@ -752,9 +783,16 @@ async fn deferred_channel_restage_preserves_first_projection() -> anyhow::Result
     let sealed = super::frozen_input(&store, &subject.step)?;
     let request_id = sealed.request_id;
     assert_eq!(sealed.events, vec![original.clone()]);
+    let expected = format!("[平台发送时间 2026-11-11T15:59:58Z] {old_text}");
+    assert!(sealed.context.payload_layout.as_ref().is_some_and(|layout| layout.message_timestamps));
     assert!(sealed.payload.messages.iter().flat_map(|message| &message.parts).any(|part| {
-        matches!(part, shenko_broker::request::InferencePart::Text { text } if text == &old_text)
+        matches!(part, shenko_broker::request::InferencePart::Text { text } if text == &expected)
     }));
+    let mut without_source_time = original.clone();
+    without_source_time.payload.as_object_mut().context("channel envelope")?.remove("occurred_at");
+    let (label, time) = without_source_time.message_time().context("durable receipt time")?;
+    assert_eq!((label, time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        ("接收时间（来源时间未知）", "2026-11-12T00:00:00Z".to_owned()));
     drop(subject);
     drop(store);
 
@@ -1343,7 +1381,7 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
     let (dir, store, agent) = fixture();
     let (offline, handle) = shenko_broker::broker::Broker::offline()?;
     let capabilities = shenko_broker::request::ProviderCapabilities {
-        binding: handle.binding().clone(), max_context_tokens: Some(4000), vision: None,
+        binding: handle.binding().clone(), max_context_tokens: Some(5000), vision: None,
     };
     let mut subject = state(store.clone(), agent).unwrap().with_broker(handle)
         .with_model_capabilities(Some(capabilities.clone()));
@@ -1378,6 +1416,7 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
     execute_step(1, &events, &mut subject, &close).await.unwrap();
     let frozen = super::frozen_input(&store, &subject.step).unwrap();
     assert!(matches!(frozen.context.selection, crate::context_projection::ContextSelection::Compacted { .. }));
+    assert!(frozen.context.budget_input_tokens.unwrap() <= capabilities.max_context_tokens.unwrap() - 10);
     let text = frozen.payload.messages.iter().flat_map(|message| &message.parts)
         .filter_map(|part| match part {
             shenko_broker::request::InferencePart::Text { text } => Some(text.as_str()),
@@ -1476,6 +1515,8 @@ fn execution_commit_during_projection_is_rejected() {
         crate::context_projection::PayloadProjectionOptions {
             caps: None, max_tokens: Some(10),
             idle_text: Some(crate::context_projection::IDLE_CONTINUATION_PROMPT),
+            message_timestamps: true,
+            native_history_reasoning: false,
         },
     ).err().expect("a mutation during execution reads must invalidate the projection");
     assert!(matches!(error, ShenkoError::ResnapshotRequired { .. }));
@@ -1660,6 +1701,102 @@ impl shenko_context_policy::ContextPolicy for WindowOverheadPolicy {
     }
 }
 
+/// 策略账目与最终渲染的 pointer 成本故意不同：首个窗口能通过策略容量
+/// 检查，却使完整 S0 载荷超限；后续窗口按主体给出的缩减容量重新准备。
+struct MispricedPointerPolicy {
+    initial_rendered_tokens: u32,
+    recompaction_ratio: u32,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    context_caps: Arc<std::sync::Mutex<Vec<u32>>>,
+}
+
+impl MispricedPointerPolicy {
+    fn with_recompaction(initial_rendered_tokens: u32, recompaction_ratio: u32) -> Self {
+        Self {
+            initial_rendered_tokens,
+            recompaction_ratio,
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            context_caps: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    fn observations(
+        &self,
+    ) -> (
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::Mutex<Vec<u32>>>,
+    ) {
+        (Arc::clone(&self.calls), Arc::clone(&self.context_caps))
+    }
+}
+
+impl shenko_context_policy::ContextPolicy for MispricedPointerPolicy {
+    fn manifest(&self) -> shenko_context_policy::PolicyManifest {
+        shenko_compact_budget::BudgetCompact::new(shenko_compact_budget::BudgetConfig {
+            trigger_ratio: 0.1,
+            recent_ratio: 0.01,
+        })
+        .manifest()
+    }
+
+    fn availability(
+        &self,
+        _: &shenko_context_policy::ModelCaps,
+    ) -> shenko_context_policy::Availability {
+        shenko_context_policy::Availability::Available
+    }
+
+    fn should_compact(
+        &self,
+        _: &shenko_context_policy::TriggerInput<'_>,
+    ) -> bool {
+        true
+    }
+
+    fn prepare(
+        &self,
+        input: &shenko_context_policy::ContextInput<'_>,
+    ) -> Result<shenko_context_policy::PreparedWindow, shenko_context_policy::PolicyError> {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.context_caps
+            .lock()
+            .unwrap()
+            .push(input.caps.max_context);
+        // 固定账目成本模拟策略漏计最终 pointer envelope 与正文；实际渲染
+        // 成本仍由完整 S0 估算发现，不能靠伪造容量检查通过。
+        let (note, tokens) = if call == 0 {
+            let note = "m".repeat(usize::try_from(self.initial_rendered_tokens.saturating_mul(4)).unwrap());
+            (note, 1)
+        } else {
+            let note = "r".repeat(usize::try_from(
+                input.caps.max_context.saturating_mul(self.recompaction_ratio) / 100,
+            ).unwrap());
+            (note, 1)
+        };
+        let entries = vec![
+            shenko_context_policy::WindowEntry::Pointer {
+                from: 0,
+                to: input.base.leaf_seq,
+                note,
+                tokens,
+            },
+        ];
+        let cost = shenko_context_policy::CostReport {
+            source_tokens: input.items.iter().map(|item| item.tokens).sum(),
+            window_tokens: entries.iter().map(shenko_context_policy::WindowEntry::tokens).sum(),
+            ..Default::default()
+        };
+        Ok(shenko_context_policy::PreparedWindow {
+            base: input.base,
+            policy: self.manifest(),
+            entries,
+            carried_calls: Vec::new(),
+            derivatives: Vec::new(),
+            cost,
+        })
+    }
+}
+
 impl shenko_context_policy::ContextPolicy for GatedContextPolicy {
     fn manifest(&self) -> shenko_context_policy::PolicyManifest {
         self.budget.manifest()
@@ -1729,6 +1866,8 @@ async fn context_preparer_fitting_requests_share_worker_and_tolerate_failure() -
     release.release();
     crate::context_projection::wait_for_context_preparer(&mut subject,
         &tokio_util::sync::CancellationToken::new()).await;
+    crate::context_projection::wait_for_context_preparer(&mut subject,
+        &tokio_util::sync::CancellationToken::new()).await;
     let projected = crate::context_projection::prepare_context(&mut subject, &[])
         .unwrap().expect("background failure does not reject a fitting request");
     assert!(matches!(projected.context.selection,
@@ -1767,6 +1906,101 @@ async fn context_preparer_waits_before_s0_and_seals_same_step_after_completion()
     assert!(matches!(sealed.context.selection, crate::context_projection::ContextSelection::Compacted { .. }));
     assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(store.load_subject(agent).unwrap().0.committed_step_no, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn recompaction_reserves_immutable_input_and_seals_after_second_preparation() -> anyhow::Result<()> {
+    let (mut subject, _gate, _release) = gated_context_subject(16384, false)?;
+    let policy = MispricedPointerPolicy::with_recompaction(9000, 60);
+    let (calls, context_caps) = policy.observations();
+    subject.context_registry.install(Arc::new(policy)).unwrap();
+    let store = subject.store.clone();
+    let event = message("fresh input remains exact through re-compaction");
+    let cancel = tokio_util::sync::CancellationToken::new();
+    tokio::time::timeout(std::time::Duration::from_secs(45), async {
+        while subject.step.input_plan_ref.is_none() {
+            match execute_step(1, std::slice::from_ref(&event), &mut subject, &cancel).await {
+                Ok(None) => {},
+                Err(_) if subject.step.input_plan_ref.is_some() => break,
+                other => anyhow::bail!("unexpected step outcome: {other:?}"),
+            }
+        }
+        anyhow::Ok(())
+    }).await??;
+    let projected = super::frozen_input(&store, &subject.step)?;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let observed_caps = context_caps.lock().unwrap();
+    assert_eq!(observed_caps.len(), 2);
+    assert_eq!(observed_caps[0], 8192 - 64);
+    assert!(
+        observed_caps[1] < observed_caps[0],
+        "re-compaction must shrink history capacity after immutable reservation: {observed_caps:?}"
+    );
+    drop(observed_caps);
+    assert_eq!(store.subject_context_recompactions(
+        &subject.head.branch_id, subject.step.step_id, 0,
+    )?, 1);
+    assert!(projected.context.budget_input_tokens.unwrap() <= 8192 - 64);
+    assert!(projected.payload.messages.iter().flat_map(|message| &message.parts).any(|part|
+        matches!(part, shenko_broker::request::InferencePart::Text { text }
+            if text.contains("fresh input remains exact through re-compaction"))));
+    assert_eq!(projected.events, vec![event]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn recompaction_bound_survives_reopen_without_a_third_worker_or_s0() -> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    let (offline, handle) = shenko_broker::broker::Broker::offline()?;
+    let capabilities = shenko_broker::request::ProviderCapabilities {
+        binding: handle.binding().clone(), max_context_tokens: Some(8192), vision: None,
+    };
+    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle)
+        .with_model_capabilities(Some(capabilities.clone()));
+    subject.max_tokens = Some(64);
+    for index in 0..4 {
+        store.append_subject_raw_fact(&subject.head, EntityId::new(), "user",
+            &serde_json::json!({"v":1,"text":format!("old-{index}-{}", "x".repeat(16384))})).unwrap();
+    }
+    let step_id = subject.step.step_id;
+    let policy = MispricedPointerPolicy::with_recompaction(9000, 1000);
+    let (initial_calls, _context_caps) = policy.observations();
+    subject.context_registry.install(Arc::new(policy)).unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    assert!(crate::context_projection::prepare_context(&mut subject, &[])?.is_none());
+    crate::context_projection::wait_for_context_preparer(&mut subject, &cancel).await;
+    assert!(crate::context_projection::prepare_context(&mut subject, &[])?.is_none());
+    crate::context_projection::wait_for_context_preparer(&mut subject, &cancel).await;
+    assert_eq!(initial_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(store.subject_context_recompactions(&subject.head.branch_id, step_id, 0)?, 1);
+    drop((subject, offline, store));
+
+    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
+    let (offline, handle) = shenko_broker::broker::Broker::offline()?;
+    let capabilities = shenko_broker::request::ProviderCapabilities {
+        binding: handle.binding().clone(), max_context_tokens: Some(8192), vision: None,
+    };
+    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle)
+        .with_model_capabilities(Some(capabilities));
+    subject.max_tokens = Some(64);
+    let policy = MispricedPointerPolicy::with_recompaction(9000, 1000);
+    let (calls, _) = policy.observations();
+    subject.context_registry.install(Arc::new(policy))?;
+    assert!(crate::context_projection::prepare_context(&mut subject, &[])?.is_none());
+    crate::context_projection::wait_for_context_preparer(&mut subject, &cancel).await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(store.subject_context_recompactions(&subject.head.branch_id, step_id, 0)?, 2);
+    let error = crate::context_projection::prepare_context(&mut subject, &[]).err()
+        .context("exhausted re-compaction bound must refuse before S0")?;
+    assert!(error.to_string().contains("after 2 bounded re-compactions"), "{error}");
+    assert!(subject.context_preparer.is_none());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(store.subject_context_recompactions(&subject.head.branch_id, step_id, 0)?, 2);
+    let (_, pending) = store.load_subject(agent).unwrap();
+    assert_eq!(pending.state, SubjectStepState::Planned);
+    assert!(pending.input_plan_ref.is_none());
+    drop(offline);
     Ok(())
 }
 
@@ -1941,6 +2175,10 @@ fn correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail()
             store.append_subject_raw_fact(&subject.head, EntityId::new(), "user",
                 &serde_json::json!({"v":1,"text":format!("older-{index}-{}", "x".repeat(4096))}))?;
         }
+        let call = EntityId::new();
+        store.append_subject_raw_fact(&subject.head, EntityId::new(), "tool_call", &serde_json::json!({
+            "v":1,"text":"old call","call_id":call,"operation_id":call,"tool":"fixture","args_ref":"fixture"
+        }))?;
         let event = message("preserve this selected input through correction and reopen");
         let initial = crate::context_projection::prepare_context(&mut subject, std::slice::from_ref(&event))?
             .context("initial unbounded observation")?;
@@ -1949,13 +2187,43 @@ fn correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail()
         subject = subject.with_model_capabilities(Some(shenko_broker::request::ProviderCapabilities {
             binding: handle.binding().clone(), max_context_tokens: Some(limit), vision: None,
         }));
-        let close = tokio_util::sync::CancellationToken::new();
-        close.cancel();
-        anyhow::ensure!(execute_step(1, std::slice::from_ref(&event), &mut subject, &close).await?.is_none());
-        anyhow::ensure!(subject.step.state == SubjectStepState::Preparing);
-        let parent = super::frozen_input(&store, &subject.step)?;
-        let parent_ref = subject.step.input_plan_ref.clone().context("parent seal")?;
-        let parent_bytes = super::read_sealed(&store, &parent_ref)?;
+        // 用旧格式生成这个 Planned step 的第一份 S0。已提交的 seal 不可替换。
+        let mut step = sealed_preparing_step(&mut subject);
+        let parent = super::frozen_input(&store, &step)?;
+        let mut legacy_parent = serde_json::to_value(&parent)?;
+        legacy_parent["context"]["payload_layout"].as_object_mut().unwrap().remove("fresh_input_tokens");
+        let legacy_bytes = serde_json::to_vec(&legacy_parent)?;
+        let legacy_ref = super::seal_step_object(&store, step.step_no,
+            &legacy_bytes, "application/json", "input_plans", "subject_step_input", parent.schema_version)?;
+        step.input_plan_ref = Some(legacy_ref.clone());
+        let parent = super::frozen_input(&store, &step)?;
+        super::commit_s0(&mut subject, step, &parent)?;
+        let legacy_sealed = super::read_sealed(&store, &legacy_ref)?;
+        // S0 后到达的操作终局改变历史工具的呈现，原始输入和冻结 seal 仍然相同。
+        let object = store.cas.seal_object(b"old call evidence", "text/plain", "fixture", "text", 1)?.object;
+        let contract = shenko_types::operation::OperationContractRef {
+            plugin_id: EntityId::new(), artifact_digest: object.digest.clone(), contract_digest: object.digest.clone(),
+            receipt_reader_ref: shenko_types::object::VersionRef {
+                artifact: shenko_types::object::ArtifactRef { digest: object.digest.clone(), locator: object.locator.clone() },
+                symbol: "fixture".into(), schema: object.codec.clone(),
+            },
+        };
+        let mut batch = shenko_types::store::WriteBatch::new();
+        batch.operation_upserts.push(OperationRecord {
+            record_schema_version: 1, operation_id: call, record_revision: RecordRevision(0),
+            task_id: EntityId::new(), logical_key: "old-call".into(), operation_name: "fixture".into(),
+            input_schema_version: 1, output_schema_version: 1, input_digest: object.digest.clone(),
+            final_input_ref: object.clone(), contract_ref: contract, resource_bindings_ref: object.clone(),
+            authority_ref: shenko_types::operation::AuthorityRef { delegation_id: EntityId::new(),
+                delegation_revision: RecordRevision(0), decision_ref: EntityId::new() },
+            acceptance_predicate_ref: object.clone(), retry_contract_ref: object, checkpoint_scope_ref: None,
+            state: shenko_types::operation::OperationState::Resolved, outcome: Some(shenko_types::operation::OperationOutcome::Succeeded),
+            outcome_conflict: false, effect_status: shenko_types::operation::EffectStatus::Complete,
+            retry_of: None, compensates: None, possible_duplicate_of: Vec::new(),
+            prepared_commit: subject.head.committed_at, evidence_through: None,
+        });
+        store.commit(batch)?;
+        anyhow::ensure!(parent.context.unfinished_call_ids.contains(&call.to_string()));
         record_result(&store, &mut subject, "[delegate]");
         let original = subject.step.clone();
         let gate = Arc::new(PreparationGate::default());
@@ -1990,24 +2258,33 @@ fn correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail()
         release.release();
         tokio::time::timeout(std::time::Duration::from_secs(5), gate.finished.notified()).await?;
         anyhow::ensure!(registry.candidate().is_none() && registry.ledger().current()?.id == window_before);
-        anyhow::ensure!(super::read_sealed(&store, &parent_ref)? == parent_bytes);
+        anyhow::ensure!(super::read_sealed(&store, &legacy_ref)? == legacy_sealed);
         drop((subject, registry, offline, store));
 
         let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
         let mut subject = state(Arc::clone(&store), agent)?;
         anyhow::ensure!(serde_json::to_vec(&subject.step)? == serde_json::to_vec(&original)?);
-        subject.context_registry.install(Arc::new(shenko_compact_budget::BudgetCompact::new(
-            shenko_compact_budget::BudgetConfig { trigger_ratio: 0.1, recent_ratio: 0.01 })))?;
+        let policy = Arc::new(MispricedPointerPolicy::with_recompaction(limit, 50));
+        let (calls, context_caps) = policy.observations();
+        subject.context_registry.install(policy)?;
         let cancel = tokio_util::sync::CancellationToken::new();
-        anyhow::ensure!(execute_step(1, &[], &mut subject, &cancel).await?.is_none());
-        anyhow::ensure!(subject.step.state == SubjectStepState::ResultRecorded
-            && subject.step.model_outcome_ref == original.model_outcome_ref);
-        anyhow::ensure!(execute_step(1, &[], &mut subject, &cancel).await?.is_none());
-        anyhow::ensure!(subject.step.state == SubjectStepState::Preparing && subject.step.step_id != original.step_id);
-        let corrected = super::frozen_input(&store, &subject.step)?;
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while subject.step.step_id == original.step_id {
+                anyhow::ensure!(execute_step(1, &[], &mut subject, &cancel).await?.is_none());
+            }
+            anyhow::Ok(())
+        }).await??;
+        let corrected_step = subject.step.clone();
+        anyhow::ensure!(corrected_step.state == SubjectStepState::Preparing);
+        anyhow::ensure!(calls.load(std::sync::atomic::Ordering::SeqCst) == 2);
+        let caps = context_caps.lock().unwrap().clone();
+        anyhow::ensure!(caps.len() == 2 && caps[1] < caps[0], "{caps:?}");
+        anyhow::ensure!(store.subject_context_recompactions(&subject.head.branch_id,
+            original.step_id, corrected_step.context_revision.context("corrected revision")?)? == 1);
+        let corrected = super::frozen_input(&store, &corrected_step)?;
         let observation = corrected.context.correction_observation.as_ref().context("correction provenance")?;
         let current = observation.new_execution_projection.as_ref().context("new policy observation")?;
-        anyhow::ensure!(observation.parent_input_ref == parent_ref && observation.parent_source == parent.context.source);
+        anyhow::ensure!(observation.parent_input_ref == legacy_ref && observation.parent_source == parent.context.source);
         anyhow::ensure!(current.scope_id == parent.context.source.scope_id
             && current.leaf_seq == parent.context.source.leaf_seq
             && current.input_raw_event_ids == parent.context.source.input_raw_event_ids
@@ -2045,7 +2322,7 @@ fn correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail()
         anyhow::ensure!(failure.to_string().contains("correction immutable input budget"), "{failure}");
         anyhow::ensure!(serde_json::to_vec(&store.load_subject(agent)?.1)? == serde_json::to_vec(&blocked)?);
         anyhow::ensure!(store.event_disposition_commit(agent, event.event_id)?.is_none());
-        anyhow::ensure!(super::read_sealed(&store, &parent_ref)? == parent_bytes);
+        anyhow::ensure!(super::read_sealed(&store, &legacy_ref)? == legacy_sealed);
         drop((subject, store));
         let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
         anyhow::ensure!(serde_json::to_vec(&state(Arc::clone(&store), agent)?.step)? == serde_json::to_vec(&blocked)?);
@@ -2063,87 +2340,85 @@ async fn frozen_input_survives_shutdown_rejection_and_recorded_result_reopen() -
         source: "fixture".into(),
         created_at: chrono::Utc::now(),
     };
-    let (offline, handle) = shenko_broker::broker::Broker::offline()?;
-    drop(offline);
-    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle);
-    let close = tokio_util::sync::CancellationToken::new();
+    use shenko_broker::{broker::Broker, local_provider::LocalModelProvider};
+    use shenko_store::subject_request::SubjectRequestState;
+    use tokio::{io::AsyncWriteExt, net::TcpListener, time::{Duration, timeout}};
+    use tokio_util::sync::CancellationToken;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let broker = || Broker::with_local_provider(
+        LocalModelProvider::new(endpoint.clone(), "frozen-reopen-fixture".into()), 1,
+    );
+    let (first, handle) = broker()?;
+    drop(first);
+    let mut subject = state(store.clone(), agent)?.with_broker(handle);
+    let close = CancellationToken::new();
     close.cancel();
-    assert!(
-        execute_step(1, &[event.clone()], &mut subject, &close)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(execute_step(1, &[event.clone()], &mut subject, &close).await?.is_none());
     assert_eq!(subject.step.state, SubjectStepState::Preparing);
-    drop(subject);
-    drop(store);
+    let original_seal = subject.step.input_plan_ref.clone();
+    drop((subject, store));
 
-    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
-    let (closed_broker, handle) = shenko_broker::broker::Broker::offline()?;
-    drop(closed_broker); // positively rejected admission; no provider ever dispatched
-    let subject = state(store.clone(), agent).unwrap().with_broker(handle);
+    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+    let (closed, handle) = broker()?;
+    drop(closed);
+    let subject = state(store.clone(), agent)?.with_broker(handle);
     let retained_inbox = subject.inbox.clone();
-    assert!(
-        super::run_subject_loop(subject, tokio_util::sync::CancellationToken::new())
-            .await
-            .is_err()
-    );
+    assert!(super::run_subject_loop(subject, CancellationToken::new()).await.is_err());
     assert!(retained_inbox.sender().is_closed());
-    let (head, mut step) = store.load_subject(agent).unwrap();
-    assert_eq!(step.state, SubjectStepState::RetryPending);
-    let request_id = step.active_request_id;
-    drop(retained_inbox);
-    drop(store);
+    let (head, pending) = store.load_subject(agent)?;
+    assert_eq!(pending.state, SubjectStepState::RetryPending);
+    let original = pending.active_request_id.context("original admission")?;
+    assert_eq!(pending.input_plan_ref, original_seal);
+    drop((retained_inbox, store));
 
-    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
-    // Reopen validates the typed certificate; simulate the durable result boundary
-    // of that same request, not a fabricated S1 or a second model invocation.
-    let subject = state(store.clone(), agent).unwrap();
-    assert_eq!(
-        super::frozen_input(&store, &subject.step).unwrap().events[0].payload,
-        event.payload
-    );
-    drop(subject);
-    let expected = step.record_revision;
-    step.state = SubjectStepState::AwaitingModel;
-    step.record_revision = RecordRevision(expected.0 + 1);
-    store.upsert_step(&step, &head, expected).unwrap();
-    let expected = step.record_revision;
-    step.state = SubjectStepState::ResultRecorded;
-    step.model_result_ref = Some(
-        store
-            .cas
-            .seal_object(b"[delegate]", "text/plain", "model_results", "text", 1)
-            .unwrap()
-            .object,
-    );
-    step.record_revision = RecordRevision(expected.0 + 1);
-    step.model_outcome_ref = Some(
-        store
-            .cas
-            .seal_object(
-                &serde_json::to_vec(&shenko_types::subject::SubjectModelOutcome {
-                    schema_version: 2,
-                    request_id: step.active_request_id.unwrap(),
-                    result_ref: step.model_result_ref.clone().unwrap(),
-                    stop_reason: "end_turn".into(),
-                    raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(),
-                    usage: None,
-                })
-                .unwrap(),
-                "application/json",
-                "model_outcomes",
-                "SubjectModelOutcome",
-                2,
-            )
-            .unwrap()
-            .object,
-    );
-    store.upsert_step(&step, &head, expected).unwrap();
-    drop(store);
+    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+    let prior = store.subject_request_attempt(original)?.context("original attempt")?;
+    // 此 fixture 独占监听端口，原 broker 已关闭，也没有连接到达。
+    assert!(timeout(Duration::from_millis(30), listener.accept()).await.is_err());
+    store.reconcile_subject_dispatch_debt(agent, "closed fixture broker; exclusive listener received no connection")?;
+    let (retry_broker, handle) = broker()?;
+    let worker = tokio::spawn(retry_broker.run());
+    let mut subject = state(store.clone(), agent)?.with_broker(handle);
+    let input = super::frozen_input(&store, &subject.step)?;
+    assert_eq!(input.events[0].payload, event.payload);
+    let cancel = CancellationToken::new();
+    let mut socket = {
+        let pending = execute_step(1, &[], &mut subject, &cancel);
+        tokio::pin!(pending);
+        let (socket, _) = tokio::select! {
+            _connection = timeout(Duration::from_secs(10), listener.accept()) => _connection??,
+            _result = &mut pending => anyhow::bail!("retry returned before the fixture provider received it: {_result:?}"),
+        };
+        cancel.cancel();
+        assert!(pending.await?.is_none());
+        socket
+    };
+    let request_id = subject.step.active_request_id;
+    let retry_id = request_id.context("fresh attempt")?;
+    assert_ne!(retry_id, original);
+    assert_eq!(subject.step.input_plan_ref, original_seal);
+    let wire = request_recovery_tests::read_wire(&mut socket).await;
+    assert_eq!(wire["model"], "frozen-reopen-fixture");
+    let body = serde_json::json!({"choices":[{"message":{"role":"assistant","content":"[delegate]"},"finish_reason":"stop"}]}).to_string();
+    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await?;
+    socket.shutdown().await?;
+    timeout(Duration::from_secs(10), async {
+        while store.subject_request_attempt(retry_id)?.context("armed retry")?.state != SubjectRequestState::Terminal {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        anyhow::Ok(())
+    }).await??;
+    let mut step = subject.step.clone();
+    assert!(matches!(super::recover_awaiting_model(&mut subject, &mut step, &input)?, super::AwaitingRecovery::Adopted { .. }));
+    assert_eq!(step.state, SubjectStepState::ResultRecorded);
+    assert_eq!(serde_json::to_value(store.subject_request_attempt(original)?.unwrap())?, serde_json::to_value(prior)?);
+    drop((subject, store));
+    worker.abort();
 
-    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
-    let mut subject = state(store.clone(), agent).unwrap(); // no broker: resending would fail
+    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+    let mut subject = state(store.clone(), agent)?;
     let parent_input = super::frozen_input(&store, &subject.step)?;
     let parent_seal = subject.step.input_plan_ref.clone().context("recorded result's input seal")?;
     let parent_bytes = super::read_sealed(&store, &parent_seal)?;
@@ -2204,19 +2479,21 @@ async fn frozen_input_survives_shutdown_rejection_and_recorded_result_reopen() -
             .iter()
             .filter_map(|part| match part {
                 shenko_broker::request::InferencePart::Text { text } => Some(text.as_str()),
-                shenko_broker::request::InferencePart::Image { .. } => None,
-                shenko_broker::request::InferencePart::Document { .. }
+                shenko_broker::request::InferencePart::Thinking { .. }
+                | shenko_broker::request::InferencePart::Image { .. }
+                | shenko_broker::request::InferencePart::Document { .. }
                 | shenko_broker::request::InferencePart::Citation { .. }
                 | shenko_broker::request::InferencePart::SearchResult { .. } => None,
             })
             .collect::<String>()
     };
-    assert_eq!(
-        correction_text(&correction.payload.messages[1]),
-        "[delegate]"
-    );
-    assert!(correction_text(&correction.payload.messages[2]).contains("CONTROL_PROTOCOL_INVALID"));
-    assert!(correction_text(&correction.payload.messages[2]).contains("same line"));
+    let original_messages = &parent_input.payload.messages;
+    let (retained, tail) = correction.payload.messages.split_at(original_messages.len());
+    assert_eq!(retained, original_messages);
+    assert_eq!(tail.len(), 2);
+    assert_eq!(correction_text(&tail[0]), "[delegate]");
+    assert!(correction_text(&tail[1]).contains("CONTROL_PROTOCOL_INVALID"));
+    assert!(correction_text(&tail[1]).contains("same line"));
     anyhow::ensure!(correction.schema_version == 15);
     let counted = crate::context_projection::estimate_payload_tokens(&correction.payload, 0)
         .context("complete plaintext correction must be countable")?;
@@ -2853,6 +3130,12 @@ fn record_result(
     subject: &mut SubjectLoopState,
     raw: &str,
 ) -> shenko_types::ids::EntityId {
+    record_result_with_response(store, subject, raw, r#"{"fixture":true,"stop_reason":"end_turn"}"#)
+}
+
+fn record_result_with_response(
+    store: &Arc<Store>, subject: &mut SubjectLoopState, raw: &str, provider_response: &str,
+) -> EntityId {
     let head = subject.head.clone();
     let mut step = subject.step.clone();
     let step_id = step.step_id;
@@ -2877,7 +3160,7 @@ fn record_result(
                     request_id: step.active_request_id.unwrap(),
                     result_ref: raw_ref,
                     stop_reason: "end_turn".into(),
-                    raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(),
+                    raw_response: provider_response.into(),
                     usage: None,
                 })
                 .unwrap(),
@@ -2908,6 +3191,9 @@ async fn unselected_disposition_preserves_evidence_and_reopens_a_correction() {
     let unknown = EntityId::new();
     let raw = format!("[remember] must not commit this partial decision\n[dispose] {}",
         serde_json::json!({"event_id":unknown,"disposition":"acknowledged"}));
+    let withdrawn = message("已撤回的网页引导不会打断补写");
+    admit_web_event(&store, agent, "correction-withdrawn", &withdrawn);
+    store.submit_web_withdrawal(agent, "correction-withdrawn", "withdraw").unwrap().unwrap();
     let rejected_id = record_result(&store, &mut subject, &raw);
     let rejected = subject.step.clone();
     let original_head = subject.head.clone();
@@ -2945,6 +3231,8 @@ async fn unselected_disposition_preserves_evidence_and_reopens_a_correction() {
     let fresh = message("new interaction must enter the next input selection");
     admit_web_event(&reopened, agent, "correction-fresh", &fresh);
     record_result(&reopened, &mut subject, &raw);
+    let full_page = reopened.control_output_correction(&subject.head, &subject.step, 1).unwrap();
+    assert!(matches!(full_page.replacement, ControlOutputReplacement::PinnedCorrection));
     execute_step(1, &[], &mut subject, &tokio_util::sync::CancellationToken::new()).await.unwrap();
     assert_eq!(subject.step.state, SubjectStepState::Planned);
     assert!(subject.step.input_plan_ref.is_none() && subject.step.active_request_id.is_none());

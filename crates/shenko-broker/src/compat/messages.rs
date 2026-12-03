@@ -124,6 +124,9 @@ impl NormalizedPart {
     pub fn from_inference_part(part: &InferencePart) -> Self {
         match part {
             InferencePart::Text { text } => Self::Text { text: text.clone() },
+            InferencePart::Thinking { text } => Self::Thinking {
+                text: text.clone(), signature: None, reasoning_details: None,
+            },
             InferencePart::Image { media_type, bytes } => Self::Image {
                 media_type: media_type.clone(),
                 bytes: Arc::clone(bytes),

@@ -198,7 +198,10 @@ fn parse_wait_replace(value: &str, line_no: u64, wait_id: EntityId) -> Result<Se
     })
 }
 
-/// The caller has already archived the complete original output at raw_ref.
+/// 只在 S0 明确要求时，独立末行才具有结束本轮的含义。
+pub(crate) const TURN_END: &str = "[end]";
+
+/// Decode an unframed result against its complete archived source.
 pub fn parse_output(
     step_id: EntityId,
     raw_ref: ObjectRef,
@@ -206,6 +209,18 @@ pub fn parse_output(
     identity: &IdentityService,
     channels: &ChannelRegistry,
     frozen_wait_id: Option<EntityId>,
+) -> Result<ParsedOutput, ShenkoError> {
+    parse_turn_output(step_id, raw_ref, raw, identity, channels, frozen_wait_id, false)
+}
+
+pub(super) fn parse_turn_output(
+    step_id: EntityId,
+    raw_ref: ObjectRef,
+    raw: &str,
+    identity: &IdentityService,
+    channels: &ChannelRegistry,
+    frozen_wait_id: Option<EntityId>,
+    require_end: bool,
 ) -> Result<ParsedOutput, ShenkoError> {
     if raw_ref.bytes != raw.len() as u64
         || raw_ref.digest != shenko_types::object::Digest::blake3(raw.as_bytes())
@@ -229,6 +244,7 @@ pub fn parse_output(
     let mut offset = 0;
     let mut reply: Option<usize> = None;
     let source = OutputSource::new(raw);
+    let mut ended = false;
     let mut identity_fields = std::collections::HashSet::new();
     let mut wait_controls = 0u32;
     let mut obligation_targets = std::collections::HashSet::new();
@@ -241,7 +257,17 @@ pub fn parse_output(
             line: line_no,
         };
         offset += chunk.len();
+        if ended {
+            if !line.trim().is_empty() {
+                return Err(invalid(line_no, "结束行之后仍有内容，请把结束行放在所有正文和控制行之后。"));
+            }
+            continue;
+        }
         if source.is_control_line(span.start, line) {
+            if require_end && line == TURN_END {
+                ended = true;
+                continue;
+            }
             if line.starts_with("[memory]") || line.starts_with("dispatch:") {
                 return Err(invalid(
                     line_no,
@@ -434,6 +460,16 @@ pub fn parse_output(
                 control.spans.push(span);
             }
         }
+    }
+    if require_end && !ended {
+        return Err(ProtocolError::new("MODEL_RESULT_INCOMPLETE", ErrorScope::Request, RetryStrategy::NewRevision)
+            .with_details(serde_json::json!({
+                "reason": format!("没有收到本轮要求的结束行。请重新写出完整可见正文和你选择的全部控制行，最后单独一行写 {TURN_END}。"),
+            })).into());
+    }
+    if require_end && result.text.trim().is_empty() {
+        return Err(ProtocolError::new("MODEL_RESULT_EMPTY", ErrorScope::Request, RetryStrategy::NewRevision)
+            .with_details(serde_json::json!({"reason": "本轮只有协议行。请在 content 中写出可见正文，再结束本轮。"})).into());
     }
     Ok(result)
 }

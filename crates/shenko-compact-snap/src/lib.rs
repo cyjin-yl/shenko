@@ -152,6 +152,7 @@ impl SnapCompact {
                 ItemKind::System => ("system".to_string(), usize::MAX),
                 ItemKind::User => ("user".to_string(), usize::MAX),
                 ItemKind::Assistant { cancelled: false } => ("assistant".to_string(), usize::MAX),
+                ItemKind::AssistantReasoning => ("assistant reasoning".to_string(), usize::MAX),
                 ItemKind::Assistant { cancelled: true } => {
                     ("assistant CANCELLED, not executed".to_string(), usize::MAX)
                 }

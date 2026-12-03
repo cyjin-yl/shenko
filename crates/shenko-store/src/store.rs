@@ -667,6 +667,9 @@ impl Store {
     ) -> Result<CommitReceipt, ShenkoError> {
         let previous = self.get_step(&expected_head.branch_id, step.step_id)?
             .ok_or_else(|| ShenkoError::not_found("registered request step"))?;
+        if previous.state == SubjectStepState::RetryPending && !self.retry_may_replace_request(&previous, step)? {
+            return Err(ShenkoError::conflict("retry requires a new identity and conclusive evidence for the original request"));
+        }
         let authority = self.reserve_admission(expected_head, crate::authority::AdmissionPosition {
             key: format!("step/{}/request-after/{}", step.step_id,
                 previous.active_request_id.unwrap_or_else(EntityId::nil)),
@@ -730,7 +733,7 @@ impl Store {
                     || step.context_revision != previous.context_revision))
             || (previous.active_request_id.is_some()
                 && step.active_request_id != previous.active_request_id
-                && !self.retry_may_replace_request(&tx, &previous, step)?)
+                && !self.retry_may_replace_request(&previous, step)?)
             || (previous.active_attempt_id.is_some()
                 && step.active_attempt_id != previous.active_attempt_id)
             || step.input_plan_ref.is_none()
@@ -808,7 +811,10 @@ impl Store {
                 serde_json::from_slice(&bytes)?;
             if bytes.len() as u64 != object.bytes
                 || shenko_types::object::Digest::blake3(&bytes) != object.digest
-                || !evidence.permits_retry(previous.active_request_id)
+                || match step.state {
+                    RetryPending => !evidence.valid_for_pending(previous.active_request_id),
+                    _ => step.active_request_id == previous.active_request_id || !evidence.permits_retry(previous.active_request_id),
+                }
                 || previous.active_attempt_id.is_some()
                 || step.model_result_ref.is_some()
             {
@@ -889,10 +895,11 @@ impl Store {
         retired: &SubjectStep,
         expected_head: &SubjectBranchHead,
         replacement: &SubjectStep,
+        page_limit: usize,
     ) -> Result<CommitReceipt, ShenkoError> {
         let authority = self.reserve_authority()?;
         authority.with_mutation(&self.ledger,
-            || self.try_reject_output_and_replace_step(retired, expected_head, replacement, &authority),
+            || self.try_reject_output_and_replace_step(retired, expected_head, replacement, page_limit, &authority),
             |e| matches!(e, ShenkoError::Storage(_)),
         )
     }
@@ -902,6 +909,7 @@ impl Store {
         retired: &SubjectStep,
         expected_head: &SubjectBranchHead,
         replacement: &SubjectStep,
+        page_limit: usize,
         authority: &crate::authority::AuthorityReservation,
     ) -> Result<CommitReceipt, ShenkoError> {
         let mut conn = self.ledger.conn.lock();
@@ -960,7 +968,7 @@ impl Store {
             || Some(&rejection.model_outcome_ref) != previous.model_outcome_ref.as_ref()
             || !matches!(
                 rejection.error.code.as_str(),
-                "CONTROL_PROTOCOL_INVALID" | "MODEL_RESULT_INCOMPLETE"
+                "CONTROL_PROTOCOL_INVALID" | "MODEL_RESULT_INCOMPLETE" | "MODEL_RESULT_EMPTY"
             )
             || rejection.error.scope != shenko_types::error::ErrorScope::Request
             || rejection.error.retry != shenko_types::error::RetryStrategy::NewRevision
@@ -982,7 +990,7 @@ impl Store {
                 && replacement.context_revision == previous.context_revision.and_then(|revision| revision.checked_add(1))
         };
         if !valid_shape { return Err(ShenkoError::conflict("rejection replacement mode differs from step shape")); }
-        self.validate_correction_projection(&tx, &head, &previous, replacement, &rejection)?;
+        self.validate_correction_projection(&tx, &head, &previous, replacement, &rejection, page_limit)?;
         if reselect { self.requeue_rejected_inputs(&tx, &head, &previous)?; }
         // The canonical runtime feedback joins the branch raw history in the
         // SAME transaction as the retirement and the correction step, so
@@ -1427,16 +1435,15 @@ impl Store {
     /// Whether this transition may replace the request identity with a new
     /// attempt. Only a `RetryPending` step whose sealed retry evidence binds
     /// to the PREVIOUS request may do that: the previous attempt's outcome
-    /// is conclusive (never dispatched, provider-rejected or dispatch-lost)
-    /// and the spent identity is never re-used.
+    /// permits another send. An unresolved dispatch keeps its original identity.
     fn retry_may_replace_request(
         &self,
-        tx: &rusqlite::Connection,
         previous: &SubjectStep,
         step: &SubjectStep,
     ) -> Result<bool, ShenkoError> {
         if previous.state != SubjectStepState::RetryPending
             || step.state != SubjectStepState::AwaitingModel
+            || step.active_request_id.is_none() || step.active_request_id == previous.active_request_id
         {
             return Ok(false);
         }
