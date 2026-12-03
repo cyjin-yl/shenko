@@ -181,7 +181,7 @@ A resumed step consults its OWN receipts. It never re-sends blindly:
 | --- | --- |
 | a terminal receipt whose result matches the sealed request AND carries provider-terminal text | the result is adopted, the step becomes `result_recorded`, no send happens |
 | a terminal receipt without provider text (provider rejection, unavailable, invalid request, cancelled fence) | the same typed policy the live path applies decides: a 429 persists `ProviderRejected` as a positive retry fact, every other refusal is a typed protocol error. A refusal is never adopted as model output |
-| a `dispatched` row without terminal evidence | the outcome is unknown: the step records `DispatchLost`, the spent send stays armed and unsettled, and the next attempt gets a NEW request identity |
+| a `dispatched` row without terminal evidence | the outcome is unknown: the step records `DispatchLost`, the spent send stays armed and unsettled until explicit reconciliation permits a new request identity |
 | an `armed` row only | the send boundary never passed: the step persists `NeverDispatched` and arms a new attempt with a NEW request identity |
 
 The original request identity is restored with the broker
@@ -204,7 +204,11 @@ is not legal, so a recovered step always reaches a new attempt through
 A retry is always a NEW attempt with a NEW request identity. The spent
 identity is never re-used: the store only allows the request identity to
 change on a `retry_pending → awaiting_model` transition whose sealed retry
-evidence binds to the previous request.
+evidence binds to the previous request and permits a new attempt. A requested pause
+holds retry admission across reopen. An authority takeover of the same branch and
+generation carries the open pause and its original request ID to the new epoch.
+An operator can withdraw a legacy unaccepted request left behind at an older
+epoch. Resuming an accepted boundary requires its current controller.
 
 ## Off-S0 preparation
 

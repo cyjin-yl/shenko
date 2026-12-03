@@ -1,0 +1,75 @@
+{
+  "date": "2026-12-03",
+  "model": "swift-qwen3.8-27b-nvfp4",
+  "interface": "OpenAI Chat Completions，真实 subject S0、Store、provider 及正式 S1 parser。以下均为合成排练资料。",
+  "qq_attribution": {
+    "evidence": "pupu-local-model-20261203/qq-attribution.json",
+    "runs": [
+      {
+        "condition": "关闭基线",
+        "binary_sha256": "6c1bf8bb40bbbd4cbe3c4453277e246a1c4cf515de18b7bef54363f2bb831a4f",
+        "attempted": 8,
+        "committed": 5,
+        "passed": 0,
+        "unknown": 3,
+        "no_s0": 0
+      },
+      {
+        "condition": "候选首跑",
+        "binary_sha256": "911e36e2e40ca300139e21fdcefd18a7bd5791ee5c3e355e9de8808778b51313",
+        "attempted": 8,
+        "committed": 6,
+        "passed": 6,
+        "unknown": 0,
+        "no_s0": 2
+      },
+      {
+        "condition": "仅无 S0 的复测",
+        "binary_sha256": "911e36e2e40ca300139e21fdcefd18a7bd5791ee5c3e355e9de8808778b51313",
+        "attempted": 2,
+        "committed": 2,
+        "passed": 2,
+        "unknown": 0,
+        "no_s0": 0
+      }
+    ],
+    "candidate_after_retest": {
+      "distinct_scenarios": 8,
+      "passed": 8,
+      "total_runs": 10,
+      "first_pass_correct": 6,
+      "first_pass_attempts": 8
+    }
+  },
+  "compacted_context": {
+    "evidence": "pupu-local-model-20261203/compacted-context.json",
+    "conditions": [
+      {
+        "condition": "baseline",
+        "binary_sha256": "6c1bf8bb40bbbd4cbe3c4453277e246a1c4cf515de18b7bef54363f2bb831a4f",
+        "distinct_scenarios": 2,
+        "location_correct": 1,
+        "mention_correct": 0,
+        "passed_both": 0,
+        "graded_s1": 2,
+        "runs_including_observer_failures": 3,
+        "s0_provider_unknown": 0,
+        "no_target_s0_observed": 1
+      },
+      {
+        "condition": "candidate",
+        "binary_sha256": "87c4c360c325d64b50ad65395a0dfd5520b2fcc6c91c9c51cff42e5b388e36cc",
+        "distinct_scenarios": 2,
+        "location_correct": 2,
+        "mention_correct": 2,
+        "passed_both": 2,
+        "graded_s1": 2,
+        "runs_including_observer_failures": 6,
+        "s0_provider_unknown": 1,
+        "no_target_s0_observed": 3
+      }
+    ],
+    "grading": "每一题同时要求在当轮正文正确回答最近收件位置和平台提醒归属。分母为两个预设场景；另列所有观察、S1 及未完成的运行。",
+    "experimental_conditions": "各版本在同一服务上使用独立安装与各自的历史 S1。模型输出非确定。首轮暂停后的已接纳问题在原 Store 恢复。候选结构化提及的首个已派发请求超时，随后用一份独立安装复测；两笔 request 均保留。该小样本覆盖版本组合效果。"
+  }
+}

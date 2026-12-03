@@ -276,7 +276,9 @@ async fn operator_reconciliation_unblocks_dispatch_lost_and_keeps_original_unkno
     .expect_err("dispatch_lost must halt the loop");
     assert!(err1.to_string().contains("unreconciled dispatch debt"), "err1={err1}");
 
-    // Second reopen WITHOUT operator reconciliation still halts and never sends a second request.
+    // A pending pause during reconstruction cannot authorize a second send for the lost request.
+    let pause = EntityId::new();
+    store.request_subject_quiesce(agent, pause).unwrap();
     let (_b2, h2) = Broker::with_local_provider(
         LocalModelProvider::new(endpoint.clone(), "reconcile-fixture".into()),
         1,
@@ -292,6 +294,15 @@ async fn operator_reconciliation_unblocks_dispatch_lost_and_keeps_original_unkno
     .expect_err("unreconciled dispatch_lost must stay halted across restarts");
     assert!(err2.to_string().contains("unreconciled dispatch debt"), "err2={err2}");
     assert_eq!(store.subject_request_attempts_for_step(agent, attempt.step_id).unwrap().len(), 1);
+
+    let (head, step) = store.load_subject(agent).unwrap();
+    let mut next = step.clone();
+    next.state = SubjectStepState::AwaitingModel;
+    next.record_revision = step.record_revision.next();
+    next.active_request_id = Some(EntityId::new());
+    assert!(store.upsert_step(&next, &head, step.record_revision).is_err());
+    assert!(wires_rx.try_recv().is_err());
+    store.resume_subject_quiesce(agent, pause).unwrap();
 
     // Explicit operator reconciliation transitions DispatchLost -> OperatorReconciled.
     let reconciled = store

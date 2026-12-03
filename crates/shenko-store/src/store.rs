@@ -667,6 +667,9 @@ impl Store {
     ) -> Result<CommitReceipt, ShenkoError> {
         let previous = self.get_step(&expected_head.branch_id, step.step_id)?
             .ok_or_else(|| ShenkoError::not_found("registered request step"))?;
+        if previous.state == SubjectStepState::RetryPending && !self.retry_may_replace_request(&previous, step)? {
+            return Err(ShenkoError::conflict("retry requires a new identity and conclusive evidence for the original request"));
+        }
         let authority = self.reserve_admission(expected_head, crate::authority::AdmissionPosition {
             key: format!("step/{}/request-after/{}", step.step_id,
                 previous.active_request_id.unwrap_or_else(EntityId::nil)),
@@ -730,7 +733,7 @@ impl Store {
                     || step.context_revision != previous.context_revision))
             || (previous.active_request_id.is_some()
                 && step.active_request_id != previous.active_request_id
-                && !self.retry_may_replace_request(&tx, &previous, step)?)
+                && !self.retry_may_replace_request(&previous, step)?)
             || (previous.active_attempt_id.is_some()
                 && step.active_attempt_id != previous.active_attempt_id)
             || step.input_plan_ref.is_none()
@@ -808,7 +811,10 @@ impl Store {
                 serde_json::from_slice(&bytes)?;
             if bytes.len() as u64 != object.bytes
                 || shenko_types::object::Digest::blake3(&bytes) != object.digest
-                || !evidence.permits_retry(previous.active_request_id)
+                || match step.state {
+                    RetryPending => !evidence.valid_for_pending(previous.active_request_id),
+                    _ => step.active_request_id == previous.active_request_id || !evidence.permits_retry(previous.active_request_id),
+                }
                 || previous.active_attempt_id.is_some()
                 || step.model_result_ref.is_some()
             {
@@ -1429,16 +1435,15 @@ impl Store {
     /// Whether this transition may replace the request identity with a new
     /// attempt. Only a `RetryPending` step whose sealed retry evidence binds
     /// to the PREVIOUS request may do that: the previous attempt's outcome
-    /// is conclusive (never dispatched, provider-rejected or dispatch-lost)
-    /// and the spent identity is never re-used.
+    /// permits another send. An unresolved dispatch keeps its original identity.
     fn retry_may_replace_request(
         &self,
-        tx: &rusqlite::Connection,
         previous: &SubjectStep,
         step: &SubjectStep,
     ) -> Result<bool, ShenkoError> {
         if previous.state != SubjectStepState::RetryPending
             || step.state != SubjectStepState::AwaitingModel
+            || step.active_request_id.is_none() || step.active_request_id == previous.active_request_id
         {
             return Ok(false);
         }

@@ -571,8 +571,7 @@ pub enum ControlInputReselection {
     LegacyProjection,
 }
 
-/// Positive evidence that the original request cannot still produce a result.
-/// A transport error, cancelled local future or generic provider failure is NOT evidence.
+/// A sealed observation of the original attempt. An uncertain dispatch remains pending until reconciled.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubjectRetryEvidence {
     pub request_id: EntityId,
@@ -584,13 +583,7 @@ pub struct SubjectRetryEvidence {
 pub enum InferenceRetryFact {
     NeverDispatched,
     ProviderRejected { http_status: u16 },
-    /// The original request was dispatched into this runtime and its outcome
-    /// never reached a terminal receipt before the runtime died. A local,
-    /// process-bound provider provably cannot still produce that exact
-    /// request id's result; the spent debt stays recorded in the quota
-    /// ledger (the armed send is never settled) and a new attempt of the
-    /// SAME sealed step may be armed. This is reconciliation, not a blind
-    /// replay: the old request id is never re-used.
+    /// The provider may still be running. Keep the original identity and charge until reconciliation.
     DispatchLost { reason: String },
     /// An operator explicitly confirmed the original uncertain request
     /// terminated and authorized a new attempt of the same sealed step.
@@ -600,6 +593,11 @@ pub enum InferenceRetryFact {
 }
 
 impl SubjectRetryEvidence {
+    pub fn valid_for_pending(&self, request_id: Option<EntityId>) -> bool {
+        self.permits_retry(request_id)
+            || (request_id == Some(self.request_id) && matches!(self.fact, InferenceRetryFact::DispatchLost { .. }))
+    }
+
     pub fn permits_retry(&self, request_id: Option<EntityId>) -> bool {
         request_id == Some(self.request_id)
             && matches!(
@@ -608,7 +606,6 @@ impl SubjectRetryEvidence {
                     | InferenceRetryFact::ProviderRejected {
                         http_status: 429 | 502 | 503 | 504
                     }
-                    | InferenceRetryFact::DispatchLost { .. }
                     | InferenceRetryFact::OperatorReconciled { .. }
             )
     }

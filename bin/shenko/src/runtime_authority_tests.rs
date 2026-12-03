@@ -415,6 +415,7 @@ fn reserved_store_commit_and_ancestor_cancellation_fence_live_owners() -> Result
     let old = runtime(&fixture.0, &store)?;
     let bound = store.load_subject(agent)?.0;
     assert_eq!(store.activation_selector(agent)?.context("selector missing")?.active_epoch, bound.controller_epoch.0);
+    let pause = store.request_subject_quiesce(agent, EntityId::new())?;
     let (task, event) = pending(&store, agent, None)?;
     let id = task.task_id;
     let implementation = task.implementation_ref.clone();
@@ -498,6 +499,12 @@ fn reserved_store_commit_and_ancestor_cancellation_fence_live_owners() -> Result
     let (head, step) = successor.load_subject(agent)?;
     assert!(head.controller_epoch.0 > bound.controller_epoch.0);
     assert_eq!(head.controller_epoch, step.controller_epoch);
+    let carried = successor.subject_quiesce(pause.request_id)?.context("takeover lost requested pause")?;
+    assert_eq!(carried.state, shenko_store::runtime_boundary::SubjectQuiesceState::Requested);
+    assert_eq!(carried.epoch, head.controller_epoch);
+    assert_eq!(carried.requested_at, pause.requested_at);
+    assert!(carried.boundary_at.is_none());
+    successor.resume_subject_quiesce(agent, pause.request_id)?;
     assert_eq!(successor.activation_selector(agent)?.context("selector missing")?.active_epoch, head.controller_epoch.0);
     assert!(store.activate_runtime_authority(&head).is_err());
     let (parent, event) = pending(&successor, agent, None)?;

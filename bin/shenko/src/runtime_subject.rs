@@ -9,11 +9,12 @@ use tokio_util::sync::CancellationToken;
 fn recovery_fingerprint(store: &Store, agent: EntityId) -> Result<Vec<u8>, ShenkoError> {
     let (head, step) = store.load_subject(agent)?;
     let attempt = step.active_request_id.map(|id| store.subject_request_attempt(id)).transpose()?;
-    Ok(serde_json::to_vec(&(head, step, attempt))?)
+    let pause = store.open_subject_quiesce(agent)?;
+    Ok(serde_json::to_vec(&(head, step, attempt, pause))?)
 }
 
 fn original_ready(store: &Store, agent: EntityId) -> Result<bool, ShenkoError> {
-    use shenko_types::subject::{InferenceRetryFact, SubjectRetryEvidence, SubjectStepState};
+    use shenko_types::subject::{SubjectRetryEvidence, SubjectStepState};
     let (_, step) = store.load_subject(agent)?;
     if step.state == SubjectStepState::ResultRecorded {
         return Ok(true);
@@ -26,14 +27,7 @@ fn original_ready(store: &Store, agent: EntityId) -> Result<bool, ShenkoError> {
         )?;
         // Match the live loop's resource-wait classification. DispatchLost
         // retains uncertain debt; reopening it is not original-result recovery.
-        return Ok(matches!(
-            evidence.fact,
-            InferenceRetryFact::NeverDispatched
-                | InferenceRetryFact::ProviderRejected {
-                    http_status: 429 | 502 | 503 | 504
-                }
-                | InferenceRetryFact::OperatorReconciled { .. }
-        ));
+        return Ok(evidence.permits_retry(step.active_request_id) && store.open_subject_quiesce(agent)?.is_none());
     }
     let Some(request) = step.active_request_id else { return Ok(false); };
     let Some(attempt) = store.subject_request_attempt(request)? else { return Ok(false); };

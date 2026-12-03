@@ -670,19 +670,24 @@ impl Store {
             head.record_revision = head.record_revision.next();
             step.controller_epoch = head.controller_epoch;
             step.record_revision = step.record_revision.next();
-            let previous_boundary = if head.mode == SubjectMode::Paused {
-                let raw: String = tx.query_row(
-                    "SELECT data FROM subject_quiesce_requests WHERE agent_id=?1 AND state='paused'",
-                    [head.agent_id.to_string()], |row| row.get(0)).map_err(storage_error)?;
-                let previous: crate::runtime_boundary::SubjectQuiesce = serde_json::from_str(&raw)?;
+            let previous_boundary = crate::runtime_boundary::open_request(&tx, head.agent_id)?;
+            if let Some(previous) = &previous_boundary {
+                use crate::runtime_boundary::SubjectQuiesceState::{Paused, Requested};
+                let accepted = previous.state == Paused && head.mode == SubjectMode::Paused;
+                let pending = previous.state == Requested && head.mode == SubjectMode::Active;
+                if !(accepted || pending) || previous.generation != head.software_generation
+                    || previous.epoch != expected.controller_epoch || previous.closed_at.is_some()
+                    || previous.boundary_at.is_some() != accepted
+                {
+                    return Err(authority_fenced("open pause does not bind the controller being replaced"));
+                }
                 let mut rebound = previous.clone();
                 rebound.epoch = head.controller_epoch;
-                rebound.boundary_at = Some(commit);
-                tx.execute("UPDATE subject_quiesce_requests SET data=?2,updated_commit_seq=?3 WHERE request_id=?1 AND state='paused'",
-                    params![rebound.request_id.to_string(), serde_json::to_string(&rebound)?, seq.0 as i64])
-                    .map_err(storage_error)?;
-                Some(previous)
-            } else { None };
+                rebound.boundary_at = accepted.then_some(commit);
+                crate::runtime_boundary::write_request(&tx, &rebound, if accepted { "paused" } else { "requested" }, seq.0)?;
+            } else if head.mode == SubjectMode::Paused {
+                return Err(authority_fenced("paused controller has no local pause receipt"));
+            }
             // Keep the software selector coherent across process takeover.
             // This changes no software closure, slot, origin or route.
             if let Some(mut selector) = crate::activation::read_selector(&tx, head.agent_id)? {

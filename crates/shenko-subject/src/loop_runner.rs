@@ -484,9 +484,9 @@ fn validate_resume(
                 .ok_or_else(|| ShenkoError::conflict("recovery_blocked: missing retry evidence"))?;
             let evidence: SubjectRetryEvidence =
                 serde_json::from_slice(&read_sealed(store, object)?)?;
-            if step.active_attempt_id.is_some() || !evidence.permits_retry(step.active_request_id) {
+            if step.active_attempt_id.is_some() || !evidence.valid_for_pending(step.active_request_id) {
                 return Err(ShenkoError::conflict(
-                    "recovery_blocked: retry outcome not conclusive",
+                    "recovery_blocked: invalid pending request evidence",
                 ));
             }
         }
@@ -691,46 +691,20 @@ fn retry_continuation(
             "the sealed request cannot be resumed; reconcile the original attempt explicitly",
         )));
     }
-    // A human pause is a real control fact. A retry boundary is the safest
-    // place to honour it: no model request is in flight and the retry evidence
-    // stays durable, so continuing inference here would ignore the operator.
-    if state.store.open_subject_quiesce(state.agent_id)?.is_some() {
-        info!(
-            step_no = step.step_no,
-            "requested pause met a retry boundary; stopping instead of re-attempting"
-        );
-        return Ok(RetryDecision::Continue(None));
-    }
     let object = step
         .retry_reason_ref
         .as_ref()
         .ok_or_else(|| ShenkoError::conflict("retry_pending step has no retry evidence"))?;
     let evidence: SubjectRetryEvidence = serde_json::from_slice(&read_sealed(&state.store, object)?)?;
-    // Only an explicitly exhausted provider is a resource wait the live loop
-    // may pace and repeat. A lost dispatch is unknown debt and an admission
-    // refusal is a runtime-lifecycle fault: both still stop for explicit
-    // reconciliation instead of being replayed here (X03).
-    //
-    let provider_resource_wait = matches!(
-        evidence.fact,
-        InferenceRetryFact::NeverDispatched
-            | InferenceRetryFact::ProviderRejected {
-                http_status: 429 | 502 | 503 | 504
-            }
-            | InferenceRetryFact::OperatorReconciled { .. }
-    );
-    if !provider_resource_wait {
-        // A lost dispatch or a refused admission is unknown debt, not a
-        // resource wait. Arming another request here would send the same
-        // external effect twice while the first outcome is still unknown.
+    if step.active_attempt_id.is_some() || !evidence.permits_retry(step.active_request_id) {
         return Ok(RetryDecision::Stopped(ShenkoError::conflict(format!(
             "subject step {} holds unreconciled dispatch debt; reconcile the original request before another attempt",
             step.step_no
         ))));
     }
-    if step.active_attempt_id.is_some() || !evidence.permits_retry(step.active_request_id) {
+    if state.store.open_subject_quiesce(state.agent_id)?.is_some() {
         return Ok(RetryDecision::Stopped(ShenkoError::conflict(
-            "the sealed retry evidence does not permit another attempt for this request",
+            "subject pause requested at a retry boundary; cancel the pending pause before another attempt",
         )));
     }
     let attempts = state
