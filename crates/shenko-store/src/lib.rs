@@ -107,6 +107,7 @@ mod model_child_budget;
 pub use model_child_budget::{ModelChildBudgetExceeded, ModelChildBudgetUsage};
 
 pub mod intents;
+pub mod capability;
 
 /// Channel publication facts, the shared channel operation ledger and the
 /// explicit publication-target migration.

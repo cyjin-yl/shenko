@@ -120,6 +120,35 @@ pub(crate) async fn install_native_definitions(
     let _native_history_plugin = supervisor
         .spawn(shenko_subject::NativeTaskHandlerPlugin, history_handler)
         .await?;
+    let learning_node = Arc::new(parking_lot::Mutex::new(node_sync::open_node(
+        data_dir, store,
+    )?));
+    let learning_handler: Arc<dyn shenko_kernel::task::NativeTaskHandler> = Arc::new(
+        shenko_exec_host::PluginLearningHandler::new(
+            Arc::clone(store),
+            Arc::clone(&learning_node),
+            Arc::clone(&supervisor.runtime),
+        ),
+    );
+    supervisor
+        .spawn(shenko_subject::NativeTaskHandlerPlugin, learning_handler)
+        .await?;
+    let growth_backend = Arc::new(crate::capability_growth::LiveCapabilityGrowthBackend::new(
+        Arc::clone(store),
+        data_dir.to_path_buf(),
+        supervisor,
+    ));
+    let growth_handler: Arc<dyn shenko_kernel::task::NativeTaskHandler> = Arc::new(
+        shenko_exec_host::CapabilityGrowthHandler::new(
+            Arc::clone(store),
+            learning_node,
+            Arc::clone(&supervisor.runtime),
+            growth_backend,
+        ),
+    );
+    supervisor
+        .spawn(shenko_subject::NativeTaskHandlerPlugin, growth_handler)
+        .await?;
     document::install(supervisor, Arc::clone(store), node_sync::open_node(data_dir, store)?).await?;
     // Reachability is observed, not assumed: one bounded probe of a declared
     // endpoint with per-stage measured timings and no persistent state. The
