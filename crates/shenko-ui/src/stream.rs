@@ -88,6 +88,7 @@ pub struct StreamSink {
     store: Arc<Store>,
     subject_id: EntityId,
     tx: tokio::sync::broadcast::Sender<StreamChunkDto>,
+    reasoning_wake: tokio::sync::watch::Sender<()>,
 }
 
 impl StreamSink {
@@ -97,11 +98,16 @@ impl StreamSink {
             store,
             subject_id,
             tx,
+            reasoning_wake: tokio::sync::watch::channel(()).0,
         })
     }
 
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<StreamChunkDto> {
         self.tx.subscribe()
+    }
+
+    pub(crate) fn subscribe_reasoning(&self) -> tokio::sync::watch::Receiver<()> {
+        self.reasoning_wake.subscribe()
     }
 
     /// Persist one ordered public-text chunk, then broadcast it. Replays do
@@ -192,7 +198,21 @@ impl UiPublicStreamSink {
     }
 }
 
+impl shenko_broker::stream::InspectReasoningSink for UiPublicStreamSink {
+    fn append_reasoning(&self, request: EntityId, identity: &shenko_broker::stream::StreamIdentity,
+        chunk_seq: u64, text: &str) -> Result<(), shenko_broker::stream::StreamSinkError> {
+        use shenko_broker::stream::StreamSinkError;
+        let message = identity.message_id.parse().map_err(|e| StreamSinkError::Publish(format!("invalid Inspect message: {e}")))?;
+        self.sink.store.append_inspect_reasoning(self.sink.subject_id, message, request, identity.attempt_id,
+            identity.stream_id, chunk_seq, text).map_err(|e| StreamSinkError::Publish(e.to_string()))?;
+        self.sink.reasoning_wake.send_replace(());
+        Ok(())
+    }
+}
+
 impl shenko_broker::stream::PublicStreamSink for UiPublicStreamSink {
+    fn inspect_reasoning_sink(&self) -> Option<&dyn shenko_broker::stream::InspectReasoningSink> { Some(self) }
+
     fn publish_text(
         &self,
         chunk: &shenko_broker::stream::PublicTextChunk,

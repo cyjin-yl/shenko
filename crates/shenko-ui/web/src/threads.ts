@@ -196,6 +196,7 @@ registerThreadSource({
         });
       } else if (entry.kind === 'subject_part') {
         const part = entry.props.part as TimelinePart;
+        if (!part.content) continue;
         if (part.committed && replySteps.has(part.step_id)) {
           flushQuiet();
           messages.push({ key: entry.node_id, from: subject, kind: 'message', at: timelinePartTime(part, projection.steps_inspect?.[part.step_id]), text: part.content, node: entry });

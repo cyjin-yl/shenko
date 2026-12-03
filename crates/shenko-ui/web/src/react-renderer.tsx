@@ -40,13 +40,13 @@ export interface ProjectionRenderer {
   dispose(): void;
 }
 
-export function createReactProjectionRenderer(host: HTMLElement, demoData?: DemoThreadData): ProjectionRenderer {
+export function createReactProjectionRenderer(host: HTMLElement, demoData?: DemoThreadData, inspectReasoning?: (enabled: boolean) => void): ProjectionRenderer {
   const root: Root = createRoot(host);
   let disposed = false;
   let dispatch: Dispatch = () => undefined;
   const patch = (projection: UiProjection) => {
     if (disposed) return;
-    root.render(<ProjectionView projection={projection} dispatch={dispatch} demoData={demoData} />);
+    root.render(<ProjectionView projection={projection} dispatch={dispatch} demoData={demoData} inspectReasoning={inspectReasoning} />);
   };
   return {
     render(projection, nextDispatch) {
@@ -65,7 +65,7 @@ export function createReactProjectionRenderer(host: HTMLElement, demoData?: Demo
 /** The stream's lens: whichever contribution is open beside it. */
 type OpenLens = { kind: 'view'; view: ViewName } | { kind: 'work'; artifact_id: string } | null;
 
-function ProjectionView({ projection, dispatch, demoData }: { projection: UiProjection; dispatch: Dispatch; demoData?: DemoThreadData }) {
+function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { projection: UiProjection; dispatch: Dispatch; demoData?: DemoThreadData; inspectReasoning?: (enabled: boolean) => void }) {
   const nodes = Object.fromEntries(projection.nodes.map((item) => [item.kind, item]));
   const navigation = nodes.navigation as UiNode;
   const timeline = nodes.timeline as UiNode;
@@ -150,6 +150,10 @@ function ProjectionView({ projection, dispatch, demoData }: { projection: UiProj
       return saved === 'inspect' || saved === 'files' ? saved : 'im';
     } catch { return 'im'; }
   });
+  React.useEffect(() => {
+    inspectReasoning?.(tab === 'inspect');
+    return () => inspectReasoning?.(false);
+  }, [tab, inspectReasoning]);
   const setTab = (next: 'im' | 'inspect' | 'files') => {
     setTabState(next);
     try { localStorage.setItem('shenko.tab.v1', next); } catch { /* page-only preference */ }

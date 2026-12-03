@@ -115,77 +115,35 @@ export class TimelineReducer {
     if (!existing && !isStream && typeof data.step_id === 'string') {
       // Committed binding for a part this client watched stream in: absorb
       // the S1 identity instead of re-appending the full text at seq 0.
-      const streamed = this.state.timeline.find(
-        (part) =>
-          part.message_id === data.message_id &&
-          part.part_id === data.part_id &&
-          part.stream_id !== undefined,
-      );
-      if (streamed) {
-        if (data.chunk_seq < streamed.next_chunk_seq) {
-          // The committed message carries the authoritative full text, so a
-          // streamed prefix is replaced by it: keeping only the prefix would
-          // render a committed step with its tail missing.
-          streamed.content = data.content;
-          streamed.next_chunk_seq = Math.max(streamed.next_chunk_seq, 1);
-          streamed.recorded_at = recordedAt;
-          streamed.commit_ref = data.commit_ref;
-          if (validRevision(data.commit_seq)) streamed.commit_seq = data.commit_seq;
-          streamed.part_revision = data.part_revision;
-          streamed.step = data.step;
-          streamed.step_id = data.step_id;
-          streamed.terminal = true;
-          if (typeof data.reasoning === 'string') streamed.reasoning = data.reasoning;
-          if (!streamed.committed) this.effects.noteFreshlyCommitted();
-          streamed.committed = true;
-          streamed.gap = false;
-          this.pendingChunks.delete(key);
-          this.emit();
-          return;
+      const streams = this.state.timeline.filter(part => !part.committed && part.message_id === data.message_id
+        && part.part_id === data.part_id && part.stream_id !== undefined);
+      if (streams.length) {
+        // S1 covers the whole step. Only one observed attempt can lend its live reasoning.
+        const first = streams[0];
+        const committed: TimelinePart = { ...first, content: data.content,
+          reasoning: typeof data.reasoning === 'string' ? data.reasoning : undefined,
+          next_chunk_seq: data.chunk_seq + 1, recorded_at: recordedAt, commit_ref: data.commit_ref,
+          part_revision: data.part_revision, step: data.step, step_id: data.step_id,
+          committed: true, terminal: true, gap: false };
+        if (validRevision(data.commit_seq)) committed.commit_seq = data.commit_seq;
+        if (streams.length === 1) committed.reasoning ??= first.reasoning;
+        else {
+          delete committed.stream_id;
+          delete committed.request_id;
+          delete committed.attempt_id;
+          delete committed.next_reasoning_seq;
         }
-        // Committed text at or beyond the streamed cursor: the full text still
-        // supersedes it, never appends to it.
-        streamed.content = data.content;
-        streamed.next_chunk_seq = Math.max(streamed.next_chunk_seq, data.chunk_seq + 1);
-        streamed.recorded_at = recordedAt;
-        streamed.commit_ref = data.commit_ref;
-        if (validRevision(data.commit_seq)) streamed.commit_seq = data.commit_seq;
-        streamed.part_revision = data.part_revision;
-        streamed.step = data.step;
-        streamed.step_id = data.step_id;
-        streamed.terminal = true;
-        if (typeof data.reasoning === 'string') streamed.reasoning = data.reasoning;
-        if (!streamed.committed) this.effects.noteFreshlyCommitted();
-        streamed.committed = true;
-        streamed.gap = false;
-        this.pendingChunks.delete(key);
+        const replaced = new Set(streams);
+        this.state.timeline = this.state.timeline.flatMap(part => part === first ? [committed] : replaced.has(part) ? [] : [part]);
+        this.discardOriginalTextChunks(data.message_id, stepId, data.commit_ref);
+        this.effects.noteFreshlyCommitted();
         this.emit();
         return;
       }
     }
-    if (!existing && isStream) {
-      // Stream chunk arriving after the committed base: the text is already
-      // complete; adopt the stream facts so later chunks dedup exactly.
-      const base = this.state.timeline.find(
-        (part) =>
-          part.message_id === data.message_id &&
-          part.part_id === data.part_id &&
-          part.stream_id === undefined,
-      );
-      if (base) {
-        base.stream_id = String(data.stream_id ?? base.stream_id);
-        base.request_id = String(data.request_id ?? base.request_id);
-        base.attempt_id = String(data.attempt_id ?? base.attempt_id);
-        this.emit();
-        return;
-      }
-    }
-    if (isStream && existing?.committed) {
-      // The committed text is complete; a late streamed chunk for the same
-      // part would duplicate it. Identity is already adopted above.
-      this.emit();
-      return;
-    }
+    if (isStream && this.state.timeline.some(part => part.committed && part.message_id === data.message_id
+      && part.part_id === data.part_id)) return;
+
     const chunkSeq = data.chunk_seq;
     if (existing && !isStream) {
       if (validRevision(data.commit_seq)) existing.commit_seq = data.commit_seq;
@@ -322,6 +280,33 @@ export class TimelineReducer {
   // the client never invents one) and chunks may merge into a committed base
   // part when the server projected exactly the streamed prefix. A chunk that
   // does not fit is buffered as a gap, never patched over.
+  handleReasoning(frame: Record<string, unknown>): void {
+    const row = frame.part;
+    if (frame.schema_version !== 2 || !this.state.streaming || !isObject(row)
+      || typeof row.message_id !== 'string' || typeof row.stream_id !== 'string'
+      || typeof row.request_id !== 'string' || typeof row.attempt_id !== 'string'
+      || typeof row.content !== 'string' || !row.content || !validRevision(row.chunk_seq)
+      || !validRevision(row.commit_seq) || typeof row.recorded_at !== 'string' || !Number.isFinite(Date.parse(row.recorded_at))
+      || typeof frame.commit_ref !== 'string') return;
+    if (this.state.timeline.some(part => part.message_id === row.message_id && part.committed)) return;
+    let part = this.state.timeline.find(part => part.message_id === row.message_id && part.part_id === 'text/0'
+      && part.stream_id === row.stream_id && part.request_id === row.request_id && part.attempt_id === row.attempt_id);
+    // 服务端按本连接的持久游标顺序重放；重连从第一条开始，缺口不能拼接。
+    if (row.chunk_seq !== (part?.next_reasoning_seq ?? 0)) return;
+    if (!part) {
+      part = { role: 'subject', content: '', message_id: row.message_id, part_id: 'text/0',
+        part_revision: 'r1', next_chunk_seq: 0, committed: false, terminal: false, step: 0,
+        step_id: row.message_id, commit_ref: frame.commit_ref, commit_seq: row.commit_seq,
+        recorded_at: row.recorded_at, observed_at: '', stream_id: row.stream_id,
+        request_id: row.request_id, attempt_id: row.attempt_id, gap: false };
+      this.state.timeline = [...this.state.timeline, part];
+    }
+    part.reasoning = (part.reasoning ?? '') + row.content;
+    part.next_reasoning_seq = row.chunk_seq + 1;
+    this.state.timeline = this.state.timeline.map(current => current === part ? { ...current } : current);
+    this.emit();
+  }
+
   handleStreamPart(data: Record<string, unknown>): void {
     if (!this.state.streaming || !isTimelineChunk(data)) return;
     this.applyChunk(data, true);

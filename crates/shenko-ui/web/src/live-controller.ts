@@ -53,6 +53,7 @@ class LiveController implements ProjectionController {
   private readonly inputs: InputReducer;
   private readonly transport: SocketTransport;
   private disposed = false;
+  private inspectActive = false;
   private historyScope = document.documentElement.dataset.timelineScope || '';
   private historyTimer: number | null = null;
   private receiptTimer: number | null = null;
@@ -693,6 +694,16 @@ class LiveController implements ProjectionController {
     }, 300);
   }
 
+  inspectReasoning = (enabled: boolean): void => {
+    if (this.disposed || enabled === this.inspectActive) return;
+    this.inspectActive = enabled;
+    if (this.transport.isOpen) this.sendInspectSubscription();
+  };
+
+  private sendInspectSubscription(): void {
+    this.transport.send(JSON.stringify({ schema_version: 2, type: 'inspect_subscription', enabled: this.inspectActive }));
+  }
+
   private onOpen(): void {
       // Attest this connection's display facts so the server degrades
       // documents to what THIS surface can actually render.
@@ -711,6 +722,7 @@ class LiveController implements ProjectionController {
         // A failed attestation only means baseline capabilities; the socket
         // itself is still usable for committed replay and input receipts.
       }
+      if (this.inspectActive) this.sendInspectSubscription();
       this.refreshSubmissions();
       if (!this.state.subject_id && !this.historyScope) void this.readModels.loadSelf();
   }
@@ -852,6 +864,10 @@ class LiveController implements ProjectionController {
       }
       if (data.type === 'timeline_part') {
         this.timeline.handleTimelinePart(data);
+        return;
+      }
+      if (data.type === 'inspect_reasoning') {
+        if (this.inspectActive) this.timeline.handleReasoning(data);
         return;
       }
       if (data.type === 'stream_part') {

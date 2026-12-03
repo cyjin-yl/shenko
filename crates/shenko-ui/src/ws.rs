@@ -496,6 +496,15 @@ struct ClientHello {
     facts: ClientSurfaceFacts,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InspectSubscription {
+    schema_version: u32,
+    #[serde(rename = "type")]
+    kind: String,
+    enabled: bool,
+}
+
 async fn handle_socket(mut socket: WebSocket, state: WsState) {
     info!("ws client connected");
     let _connection = state.live.connection_added();
@@ -552,6 +561,10 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
         }),
         _ => None,
     };
+    let mut inspect_enabled = false;
+    let mut inspect_cursor = 0;
+    let mut inspect_ready = false;
+    let mut inspect_wake = state.stream.as_ref().map(|sink| sink.subscribe_reasoning());
     let mut stream_history = std::collections::VecDeque::new();
     let mut active_stream_messages = std::collections::HashSet::<EntityId>::new();
     let mut last_read_model_fp = match (&state.store, state.subject_id) {
@@ -655,6 +668,34 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
                         }
                     }
                     None => break,
+                }
+            }
+            _ = async {
+                if !inspect_ready {
+                    match &mut inspect_wake {
+                        Some(rx) => { let _ = rx.changed().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                }
+            }, if inspect_enabled => {
+                inspect_ready = false;
+                if let (Some(store), Some(subject)) = (&state.store, state.subject_id) {
+                    let result = store.live_inspect_reasoning_after(subject, inspect_cursor);
+                    match result {
+                        Ok(parts) => {
+                            inspect_ready = parts.len() == 64;
+                            for part in parts {
+                                let commit_ref = shenko_types::commit::CommitRef::new(store.ledger.ledger_id(),
+                                    shenko_types::ids::LedgerSeq(part.commit_seq));
+                                let frame = serde_json::json!({"type":"inspect_reasoning", "schema_version":2,
+                                    "part":part, "commit_ref":commit_ref.to_string()});
+                                if !send_json(&mut socket, &frame).await { return; }
+                                active_stream_messages.insert(part.message_id);
+                                inspect_cursor = part.commit_seq;
+                            }
+                        }
+                        Err(error) => warn!(%error, "Inspect reasoning replay unavailable"),
+                    }
                 }
             }
             _ = state_poll.tick(), if state.store.is_some() && state.subject_id.is_some() => {
@@ -766,6 +807,11 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
                                 },
                             };
                             if !send_json(&mut socket, &reply).await { break; }
+                        } else if let Ok(query) = serde_json::from_str::<InspectSubscription>(&text)
+                            && query.schema_version == 2 && query.kind == "inspect_subscription" {
+                            inspect_enabled = query.enabled && state.store.is_some() && state.stream.is_some();
+                            inspect_cursor = 0;
+                            inspect_ready = inspect_enabled;
                         } else if let Ok(hello) = serde_json::from_str::<ClientHello>(&text) {
                             if hello.schema_version == 2 && hello.kind == "client_hello" {
                                 if let Some(presentation) = &state.presentation {

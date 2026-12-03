@@ -456,25 +456,26 @@ pub struct InspectReasoningPart {
 }
 
 impl Store {
-    pub fn append_inspect_reasoning(&self, agent: EntityId, part: &InspectReasoningPart) -> Result<(), ShenkoError> {
+    pub fn append_inspect_reasoning(&self, agent: EntityId, message: EntityId, request: EntityId,
+        attempt: EntityId, stream: EntityId, chunk_seq: u64, text: &str) -> Result<(), ShenkoError> {
         self.ledger.with_mutation(|| {
             let mut conn = self.ledger.conn.lock();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(storage_error)?;
-            let seq = i64::try_from(part.chunk_seq).map_err(|_| ShenkoError::storage("invalid reasoning chunk sequence"))?;
-            let key = params![agent.to_string(), part.message_id.to_string(), part.request_id.to_string(),
-                part.attempt_id.to_string(), part.stream_id.to_string(), seq];
+            let seq = i64::try_from(chunk_seq).map_err(|_| ShenkoError::storage("invalid reasoning chunk sequence"))?;
+            let key = params![agent.to_string(), message.to_string(), request.to_string(),
+                attempt.to_string(), stream.to_string(), seq];
             let existing: Option<String> = tx.query_row("SELECT content FROM inspect_reasoning_parts
                 WHERE (agent_id,message_id,request_id,attempt_id,stream_id,chunk_seq)=(?1,?2,?3,?4,?5,?6)",
                 key, |r| r.get(0)).optional().map_err(storage_error)?;
             if let Some(existing) = existing {
-                return if existing == part.content { Ok(()) } else { Err(ShenkoError::conflict("inspect reasoning chunk conflict")) };
+                return if existing == text { Ok(()) } else { Err(ShenkoError::conflict("inspect reasoning chunk conflict")) };
             }
             let commit = self.ledger.allocate_seq(&tx)?;
             tx.execute("INSERT INTO inspect_reasoning_parts
                 (agent_id,message_id,request_id,attempt_id,stream_id,chunk_seq,content,commit_seq)
-                VALUES (?1,?2,?3,?4,?5,?6,?7,?8)", params![agent.to_string(), part.message_id.to_string(),
-                    part.request_id.to_string(), part.attempt_id.to_string(), part.stream_id.to_string(), seq,
-                    part.content, commit.0 as i64]).map_err(storage_error)?;
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8)", params![agent.to_string(), message.to_string(),
+                    request.to_string(), attempt.to_string(), stream.to_string(), seq,
+                    text, commit.0 as i64]).map_err(storage_error)?;
             self.record_subject_commit(&tx, CommitRef::new(self.ledger.ledger_id(), commit), 1)?;
             tx.commit().map_err(storage_error)
         }, |err| matches!(err, ShenkoError::Storage(_)))
@@ -486,9 +487,10 @@ impl Store {
         let mut q = conn.prepare_cached("SELECT p.message_id,p.request_id,p.attempt_id,p.stream_id,p.chunk_seq,
                 p.content,p.commit_seq,p.created_at FROM subject_branch_heads h
             JOIN subject_steps s ON s.step_id=h.next_step_id AND s.branch_id=h.branch_id
-            JOIN inspect_reasoning_parts p ON p.agent_id=h.agent_id AND p.message_id=s.step_id
-                AND p.request_id=json_extract(s.data,'$.active_request_id')
-                AND p.attempt_id=json_extract(s.data,'$.active_attempt_id')
+            JOIN subject_request_attempts a ON a.request_id=json_extract(s.data,'$.active_request_id')
+                AND a.agent_id=h.agent_id AND a.step_id=s.step_id
+            JOIN inspect_reasoning_parts p ON p.agent_id=a.agent_id AND p.message_id=a.step_id
+                AND p.request_id=a.request_id AND p.attempt_id=a.attempt_id
             WHERE h.agent_id=?1 AND s.state IN ('awaiting_model','result_recorded') AND p.commit_seq>?2
             ORDER BY p.commit_seq LIMIT 64").map_err(storage_error)?;
         let rows = q.query_map(params![agent.to_string(),after], |r| {

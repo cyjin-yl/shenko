@@ -146,6 +146,7 @@ export interface TimelinePart {
   recorded_at?: string;
   /** Optional verbatim provider reasoning (Inspect only; never shown in IM). */
   reasoning?: string | null;
+  next_reasoning_seq?: number;
   stream_id?: string;
   request_id?: string;
   attempt_id?: string;
@@ -707,6 +708,7 @@ export interface ProjectionController {
   projection(): UiProjection;
   subscribe(listener: () => void): () => void;
   dispatch(intent: UiIntent): void;
+  inspectReasoning?(enabled: boolean): void;
   dispose(): void;
 }
 
@@ -776,7 +778,7 @@ function addAction(
 }
 
 function entryNodes(state: UiState, actions: Record<string, UiAction>): UiNode[] {
-  const subjectRows = state.timeline.filter((part) => part.content.length > 0).map((part) => {
+  const subjectRows = state.timeline.filter((part) => part.content.length > 0 || Boolean(part.reasoning) || state.steps_inspect[part.step_id]?.has_reasoning).map((part) => {
     const identity = JSON.stringify([part.message_id, part.part_id]);
     const copyAction = addAction(
       actions,

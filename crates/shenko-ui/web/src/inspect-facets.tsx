@@ -190,9 +190,7 @@ function StepInputsFacet({ step }: { step?: StepInspectDto }) {
 }
 
 function ReasoningFacet({ part, step }: { part: TimelinePart; step?: StepInspectDto }) {
-  const reasoning = (typeof part.reasoning === 'string' && part.reasoning.trim())
-    ? part.reasoning
-    : (typeof step?.reasoning === 'string' && step.reasoning.trim() ? step.reasoning : null);
+  const reasoning = part.committed && step?.reasoning?.trim() ? step.reasoning : part.reasoning;
   if (!reasoning) return null;
   return (
     <CollapsibleRoot className="inspect-facet inspect-reasoning">

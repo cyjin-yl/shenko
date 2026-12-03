@@ -158,23 +158,23 @@
     "react_dom": "19.3.1"
   },
   "web_root": "/tmp/pupu-inspect-build-20261203/crates/shenko-ui/web",
-  "built_at": "2026-12-03T07:25:56.219Z",
+  "built_at": "2026-12-03T09:39:26.345Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1421479,
-      "sha256": "c5f3a9312c907d9946f2f0d3c07c4c1a6f4d0960cdf85b75b99fa0da0a318319"
+      "bytes": 1422782,
+      "sha256": "e71fb944a71fa03e2e249f9fad29006dd742998390b5145388246936a2475424"
     },
-    "chunks/chunk-DIBUMSRL.js": {
-      "bytes": 84466,
-      "sha256": "e8c996025cbcd1baaf9e239015ff07675266633c13572466e660a6b0881c8de9"
+    "chunks/chunk-3SS67RS2.js": {
+      "bytes": 84524,
+      "sha256": "a7b872d60216ad41d8310186a7ac4592dc0f6ec490dc3de5ab5a96265f0a7baf"
     },
-    "chunks/demo-controller-EXK2RFAL.js": {
+    "chunks/demo-controller-Y5MBEBGE.js": {
       "bytes": 30612,
-      "sha256": "8d105803fdf5c2f8976312adddeb58de1559416f41dc6a7140db3c906042dceb"
+      "sha256": "eeead3ad16b4648da570fac0903f109e977db56cfc628dc0e78cc90a2c3787fd"
     },
     "app.css": {
       "bytes": 112530,

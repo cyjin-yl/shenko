@@ -435,6 +435,43 @@ test('reading place, code wrap and selection survive a page reopen', async (t) =
   assert.ok(persisted.some((value) => value.includes('"wrap":true')), persisted.join('|'));
 });
 
+test('Inspect replays reasoning before the first text chunk and absorbs the attempt at S1', async (t) => {
+  const { sockets } = environment(t);
+  const controller = createLiveController();
+  t.after(() => controller.dispose());
+  controller.inspectReasoning(true);
+  await setImmediate();
+  const hello = socket => { socket.open(); socket.receive({schema_version: 2, type: 'hello',
+    subject_id: 'fixture-subject', branch_id: 'b', active_step_id: 's', capabilities: {streaming: true}}); };
+  const socket = sockets[0];
+  hello(socket);
+  assert.ok(socket.sent.some(m => m.type === 'inspect_subscription' && m.enabled));
+  const identity = { message_id: 's', request_id: 'q', attempt_id: 'a', stream_id: 'q' };
+  const reasoning = (seq, content) => ({schema_version: 2, type: 'inspect_reasoning', commit_ref: `ledger/${10+seq}`,
+    part: {...identity, content, chunk_seq: seq, commit_seq: 10+seq, recorded_at: '2026-12-03T10:00:00Z'}});
+  const rows = () => timelineNode(controller).children.filter(n => n.kind === 'subject_part').map(n => n.props.part);
+  socket.receive(reasoning(0, '先思考'));
+  assert.deepEqual(rows().map(p => [p.reasoning,p.content]), [['先思考','']]);
+  socket.close();
+  t.mock.timers.tick(10000);
+  const next = sockets.at(-1);
+  assert.notEqual(next, socket);
+  hello(next);
+  assert.ok(next.sent.some(m => m.type === 'inspect_subscription' && m.enabled));
+  next.receive(reasoning(0, '先思考'));
+  next.receive(reasoning(1, '再回答'));
+  const literal = '[reply:web_ui] 示例\n[end]';
+  next.receive({...identity, schema_version: 2, type: 'stream_part', role: 'subject', content: literal,
+    part_id: 'text/0', part_revision: 'r1', chunk_seq: 0, terminal: false, committed_only: true,
+    step: 0, commit_ref: 'ledger/15'});
+  assert.deepEqual(rows().map(p => [p.reasoning,p.content]), [['先思考再回答',literal]]);
+  next.receive(committedPart('s', 1, literal));
+  next.receive(reasoning(2, '迟到'));
+  assert.deepEqual(rows().map(p => [p.committed,p.content,p.reasoning]), [[true,literal,'先思考再回答']]);
+  controller.inspectReasoning(false);
+  assert.deepEqual(next.sent.at(-1), {schema_version: 2, type: 'inspect_subscription', enabled: false});
+});
+
 test('a streamed prefix is not labelled committed and is replaced by the committed text', async (t) => {
   const { sockets } = environment(t);
   const controller = createLiveController();
