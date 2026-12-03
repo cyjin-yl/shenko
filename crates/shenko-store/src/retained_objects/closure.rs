@@ -49,6 +49,14 @@ pub(super) fn digest(text: &str) -> Option<Digest> {
     digest.canonical_blake3_hex().map(|_| digest.clone())
 }
 
+/// Context projection writes a stable event identity before the raw payload.
+fn raw_event_payload(text: &str) -> Option<&str> {
+    let (header, payload) = text.split_once('\n')?;
+    let (id, kind) = header.strip_prefix("[raw event ")?.strip_suffix(']')?.split_once(" kind=")?;
+    id.parse::<shenko_types::ids::EntityId>().ok()?;
+    (!kind.is_empty()).then_some(payload)
+}
+
 pub(super) fn short_text(map: &Map<String, Value>, key: &str) -> Option<String> {
     let text = map.get(key)?.as_str()?;
     (text.len() <= 1024).then(|| text.to_owned())
@@ -199,29 +207,16 @@ impl Reader<'_> {
                     self.reference(RetentionReference {
                         digest, object: None, required: false, storage: RetentionStorage::OptionalDigest, origin: origin.clone(),
                     });
-                } else if reading == ValueReading::Raw {
-                    // A raw_response is a JSON body or joined raw SSE frames.
-                    // The frames are verbatim transport text, not one JSON
-                    // document, so no JSON discipline applies here.
-                } else if text.starts_with("[raw event ")
-                    && text.lines().next().is_some_and(|header| header.ends_with(']'))
-                {
-                    // The context projection wraps each raw event in one
-                    // header line plus the original JSON payload. Audit the
-                    // payload, never the envelope line itself.
-                    if let Some((_, payload)) = text.split_once('\n') {
-                        if matches!(payload.trim_start().as_bytes().first(), Some(b'{' | b'[')) {
-                            self.json(payload.as_bytes(), origin, true, depth + 1, None);
-                        }
+                } else if reading != ValueReading::Raw {
+                    // A raw_response string contains verbatim transport frames. For other
+                    // strings, malformed JSON is a gap only inside a raw event envelope.
+                    // Ordinary bracketed prose is legal. Valid encoded JSON in a cell or
+                    // cognition baseline is still walked for object references.
+                    let payload = raw_event_payload(text);
+                    let candidate = payload.unwrap_or(text);
+                    if matches!(candidate.trim_start().as_bytes().first(), Some(b'{' | b'[')) {
+                        self.json(candidate.as_bytes(), origin, payload.is_some(), depth + 1, None);
                     }
-                } else if matches!(text.trim_start().as_bytes().first(), Some(b'{' | b'[')) {
-                    // cognition_baselines.row_values and canonical Cell::Text
-                    // embed original SQL JSON in strings. Named raw_response
-                    // values and raw event envelopes are admitted by their own
-                    // rules above. This retention-only over-approximation
-                    // grants no graph/execution authority to transport, a
-                    // native receipt reader or opaque CAS content.
-                    self.json(text.as_bytes(), origin, true, depth + 1, None);
                 }
             }
             _ => {}

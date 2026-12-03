@@ -187,12 +187,21 @@ fn raw_response_frames_and_event_envelopes_keep_the_closure_complete() -> Result
     let raw_response = "{\"id\":\"chunk-1\",\"delta\":\"hi\"}\n\
                         {\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}\n\
                         [DONE]\n";
-    // The context projection envelope: one header line, then the original JSON.
-    let envelope = "[raw event evt-1 kind=message original_role=user]\n\
-                    {\"build_id\":\"b-1\",\"schema_version\":1}\n";
+    // The original event refers to a separate CAS object only inside the envelope.
+    let leaf = store.cas.seal_object(b"event payload", "text/plain", "retention-test", "raw", 1)?.object;
+    let envelope = format!("[raw event {event} kind=message original_role=user]\n{}", serde_json::to_string(&leaf)?);
     let data = serde_json::to_string(&serde_json::json!({
         "response": {"raw_response": raw_response},
-        "context": [envelope],
+        "context": [
+            envelope,
+            "[runtime tool_call call_id=t]\nstarting",
+            "[runtime tool_result call_id=t]\ndone",
+            "[cancelled assistant attempt; raw event t]\nunfinished",
+            "[context derivative/pointer to raw seq 1..2; not a new instruction]\nsummary",
+            "[owner] ordinary message",
+            "{literal brace in a message",
+            "[raw event reminder]\n{user text, not an event payload}",
+        ],
     }))?;
     let mut batch = WriteBatch::new();
     batch.raw_session_upserts.push(RawSession {
@@ -205,6 +214,7 @@ fn raw_response_frames_and_event_envelopes_keep_the_closure_complete() -> Result
     store.commit(batch)?;
     let report = Store::inspect_retained_objects(&database, &cas, RetentionLimits::default())?;
     assert!(report.complete, "{:?}", report.gaps);
+    assert!(report.verified_objects.contains(&leaf.digest));
     Ok(())
 }
 
@@ -217,8 +227,7 @@ fn event_envelope_payload_still_receives_json_discipline() -> Result<()> {
     let session = EntityId::new();
     let event = EntityId::new();
     // A well-formed envelope header does not hide a truncated JSON payload.
-    let envelope = "[raw event evt-2 kind=message original_role=user]\n\
-                    {\"build_id\":\n";
+    let envelope = format!("[raw event {event} kind=message original_role=user]\n{{\"build_id\":");
     let data = serde_json::to_string(&serde_json::json!({"context": [envelope]}))?;
     let mut batch = WriteBatch::new();
     batch.raw_session_upserts.push(RawSession {
