@@ -1,5 +1,5 @@
 //! Durable crash-window fixtures, not provider/model or physical-crash proof.
-use super::{execute_step, fixture, state, SubjectLoopState};
+use super::{admit_web_event, execute_step, fixture, message, state, SubjectLoopState};
 use shenko_broker::{
     broker::{Broker, InferenceReceiptSink},
     local_provider::LocalModelProvider,
@@ -1126,6 +1126,137 @@ fn observing_body() -> String {
         "usage": {"prompt_tokens": 23, "completion_tokens": 11},
     })
     .to_string()
+}
+
+#[tokio::test]
+async fn reasoning_only_reply_controls_are_evidence_not_actions() {
+    let (_dir, store, agent) = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (wires_tx, mut wires_rx) = tokio::sync::mpsc::unbounded_channel();
+    let reasoning = "只是推演。\n[reply:group:7000001] 这句话留在思考里。";
+    let body = serde_json::json!({
+        "id": "reasoning-only-fixture",
+        "choices": [{"message": {
+            "role": "assistant",
+            "content": "",
+            "reasoning": reasoning,
+        }, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 23, "completion_tokens": 11},
+    })
+    .to_string();
+    let complete = serde_json::json!({"choices": [{"message": {
+        "role": "assistant", "content": "这是完整的正文。", "reasoning_content": "推理结束。"
+    }, "finish_reason": "stop"}]}).to_string();
+    let server = tokio::spawn(serve(
+        listener,
+        vec![("200 OK", body.clone()), ("200 OK", complete.clone()), ("200 OK", body.clone()), ("200 OK", complete)],
+        wires_tx,
+    ));
+    let (broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint, "reasoning-only-fixture".into()),
+        1,
+    )
+    .unwrap();
+    let broker_task = tokio::spawn(broker.run());
+    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
+    let original_step_id = subject.step.step_id;
+    let cancel = CancellationToken::new();
+
+    let guidance = message("请给出可见结论");
+    admit_web_event(&store, agent, "reasoning-and-body", &guidance);
+    assert!(
+        execute_step(1, &[guidance], &mut subject, &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(wires_rx.recv().await.unwrap()["model"], "reasoning-only-fixture");
+    assert_eq!(subject.head.committed_step_no, 0);
+    assert_eq!(subject.step.state, SubjectStepState::Preparing);
+    assert_ne!(subject.step.step_id, original_step_id);
+    assert!(store.ready_publications(10).unwrap().is_empty());
+
+    let retired = store
+        .get_step(&subject.head.branch_id, original_step_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(retired.state, SubjectStepState::Retired);
+    let visible_ref = retired.model_result_ref.unwrap();
+    assert!(store.cas.read_object(&visible_ref.digest).unwrap().is_empty());
+    let outcome_ref = retired.model_outcome_ref.unwrap();
+    let outcome: SubjectModelOutcome = serde_json::from_slice(
+        &store.cas.read_object(&outcome_ref.digest).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(outcome.extract_reasoning().as_deref(), Some(reasoning));
+    assert!(outcome.raw_response.contains("[reply:group:7000001]"));
+    let rejection: ControlOutputRejection = serde_json::from_slice(
+        &store
+            .cas
+            .read_object(&retired.retry_reason_ref.unwrap().digest)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rejection.error.code, "MODEL_RESULT_EMPTY");
+    assert_eq!(rejection.replacement_step_id, subject.step.step_id);
+
+    let corrected_id = subject.step.step_id;
+    execute_step(1, &[], &mut subject, &cancel).await.unwrap();
+    let correction_wire = wires_rx.recv().await.unwrap();
+    let messages = correction_wire["messages"].as_array().unwrap();
+    assert_eq!(messages[messages.len() - 2]["reasoning_content"], reasoning);
+    assert!(messages[messages.len() - 2]["content"].as_str().unwrap_or("").is_empty());
+    assert!(messages.last().unwrap()["content"].as_str().unwrap().contains("MODEL_RESULT_EMPTY"));
+    let corrected = store.step_inspect(agent, corrected_id).unwrap().unwrap();
+    assert_eq!(corrected.visible_output.as_deref(), Some("这是完整的正文。"));
+    assert_eq!(corrected.reasoning.as_deref(), Some("推理结束。"));
+    assert!(store.ready_publications(10).unwrap().is_empty());
+
+    // 旧版本已封存非空回退文本时，重开后原对象和 R0 尾部仍可查，思考不进入控制解析。
+    let (dir, legacy_store, legacy_agent) = fixture();
+    let event = message("请补写正文");
+    admit_web_event(&legacy_store, legacy_agent, "legacy-reasoning-result", &event);
+    let mut legacy = state(legacy_store.clone(), legacy_agent).unwrap();
+    let stopped = CancellationToken::new();
+    stopped.cancel();
+    execute_step(1, &[event], &mut legacy, &stopped).await.unwrap();
+    let old_id = super::record_result_with_response(&legacy_store, &mut legacy, reasoning, &body);
+    let old = legacy.step.clone();
+    drop(legacy);
+    drop(legacy_store);
+    let reopened = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
+    let mut legacy = state(reopened.clone(), legacy_agent).unwrap();
+    execute_step(1, &[], &mut legacy, &cancel).await.unwrap();
+    let retired = reopened.get_step(&legacy.head.branch_id, old_id).unwrap().unwrap();
+    assert_eq!(retired.state, SubjectStepState::Retired);
+    assert_eq!(retired.input_plan_ref, old.input_plan_ref);
+    assert_eq!(retired.model_result_ref, old.model_result_ref);
+    assert_eq!(retired.model_outcome_ref, old.model_outcome_ref);
+    assert!(reopened.ready_publications(10).unwrap().is_empty());
+    let inspect = reopened.step_inspect(legacy_agent, old_id).unwrap().unwrap();
+    assert_eq!(inspect.visible_output.as_deref(), Some(""));
+    assert_eq!(inspect.reasoning.as_deref(), Some(reasoning));
+
+    // 同一原生输出发生在空闲回合时只保留思考，不产生动作，也不消耗纠错。
+    let (_idle_dir, idle_store, idle_agent) = fixture();
+    let mut idle = state(idle_store.clone(), idle_agent).unwrap().with_broker(handle.clone());
+    execute_step(1, &[], &mut idle, &cancel).await.unwrap();
+    assert_eq!(idle.head.committed_step_no, 1);
+    assert!(idle_store.ready_publications(10).unwrap().is_empty());
+    let _first_idle_wire = wires_rx.recv().await.unwrap();
+    let next_step = idle.head.next_step_id;
+    execute_step(2, &[], &mut idle, &cancel).await.unwrap();
+    let wire = wires_rx.recv().await.unwrap();
+    assert!(wire["messages"].as_array().unwrap().iter().any(|history|
+        history["role"] == "assistant" && history["content"].as_str().unwrap_or("").is_empty() && history["reasoning_content"] == reasoning));
+    let entry = idle_store.step_inspect(idle_agent, next_step).unwrap().unwrap();
+    assert_eq!(entry.visible_output.as_deref(), Some("这是完整的正文。"));
+    assert_eq!(entry.reasoning.as_deref(), Some("推理结束。"));
+
+    handle.request_stop();
+    broker_task.await.unwrap();
+    server.abort();
 }
 
 /// A recorded provider rejection (429 / capacity) is reconciled inside the

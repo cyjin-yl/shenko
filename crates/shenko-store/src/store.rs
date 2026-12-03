@@ -960,7 +960,7 @@ impl Store {
             || Some(&rejection.model_outcome_ref) != previous.model_outcome_ref.as_ref()
             || !matches!(
                 rejection.error.code.as_str(),
-                "CONTROL_PROTOCOL_INVALID" | "MODEL_RESULT_INCOMPLETE"
+                "CONTROL_PROTOCOL_INVALID" | "MODEL_RESULT_INCOMPLETE" | "MODEL_RESULT_EMPTY"
             )
             || rejection.error.scope != shenko_types::error::ErrorScope::Request
             || rejection.error.retry != shenko_types::error::RetryStrategy::NewRevision

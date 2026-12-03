@@ -311,6 +311,44 @@ impl SubjectModelOutcome {
                 | "length" | "max_tokens" | "content_filter" | "refusal" | "tool_use")
     }
 
+    /// 来源明确的 Chat 回执是否只有原生思考。相同的正文与思考仍然是两个通道。
+    pub fn chat_reasoning_only(&self) -> bool {
+        let raw = self.raw_response.trim();
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw)
+            && let Some(message) = value.pointer("/choices/0/message")
+        {
+            let blank = match message.get("content") {
+                None | Some(serde_json::Value::Null) => true,
+                Some(serde_json::Value::String(text)) => text.trim().is_empty(),
+                Some(serde_json::Value::Array(parts)) => parts.iter().all(|part|
+                    part.get("text").and_then(serde_json::Value::as_str).is_some_and(|text| text.trim().is_empty())),
+                _ => false,
+            };
+            return blank && extract_reasoning_from_json(&value).is_some();
+        }
+        let mut thinking = false;
+        let mut terminal = false;
+        for frame in raw_response_frames(raw) {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(frame) else { return false; };
+            let Some(choice) = value.pointer("/choices/0") else { continue; };
+            terminal |= choice.get("finish_reason").is_some_and(serde_json::Value::is_string);
+            let Some(delta) = choice.get("delta") else { continue; };
+            if delta.get("content").is_some_and(|part| !part.is_null()
+                && !part.as_str().is_some_and(|text| text.trim().is_empty())) {
+                return false;
+            }
+            thinking |= ["reasoning_content", "reasoning", "reasoning_text"].iter().any(|key|
+                delta.get(*key).and_then(serde_json::Value::as_str).is_some_and(|text| !text.trim().is_empty()));
+        }
+        terminal && thinking
+    }
+
+    /// 只有原回执证实正文为空，且封存文本与对应版本的写入方式一致，才恢复为思考。
+    pub fn chat_reasoning_for_result(&self, sealed: &str) -> Option<String> {
+        if !self.chat_reasoning_only() { return None; }
+        self.extract_reasoning().filter(|text| sealed.trim().is_empty() || text == sealed)
+    }
+
     /// Extract verbatim provider-native reasoning text from `raw_response`,
     /// keeping reasoning strictly separate from user-facing prose.
     ///

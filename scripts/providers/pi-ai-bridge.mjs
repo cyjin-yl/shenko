@@ -226,6 +226,8 @@ function convertPartsToPiAi(parts) {
   for (const part of parts || []) {
     if (part.type === "text") {
       out.push({ type: "text", text: part.text });
+    } else if (part.type === "thinking") {
+      out.push({ type: "thinking", thinking: part.text });
     } else if (part.type === "image") {
       out.push({ type: "image", data: part.data_base64, mimeType: part.media_type });
     } else if (part.type === "document") {
@@ -247,7 +249,7 @@ function convertMessages(messages, model) {
     if (msg.role === "assistant") {
       out.push({
         role: "assistant",
-        content: parts.filter((p) => p.type === "text"),
+        content: parts.filter((p) => p.type === "text" || p.type === "thinking"),
         api: model.api,
         provider: model.provider,
         model: model.id,

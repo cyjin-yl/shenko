@@ -298,12 +298,15 @@ impl Store {
         let (next_prefix, next_history, next_tail) = partitions(&next)?;
         let parent_messages = messages(&parent)?;
         let next_messages = messages(&next)?;
-        let timestamps = "/context/payload_layout/message_timestamps";
-        if [parent.pointer(timestamps), next.pointer(timestamps)].into_iter().flatten().any(|v| !v.is_boolean())
-            || parent.pointer(timestamps).and_then(Value::as_bool).unwrap_or(false)
-                != next.pointer(timestamps).and_then(Value::as_bool).unwrap_or(false)
-        {
-            return Err(invalid("message timestamp projection changed"));
+        for field in ["message_timestamps", "native_history_reasoning"] {
+            let path = format!("/context/payload_layout/{field}");
+            let old = parent.pointer(&path);
+            let new = next.pointer(&path);
+            if [old, new].into_iter().flatten().any(|value| !value.is_boolean())
+                || old.and_then(Value::as_bool).unwrap_or(false) != new.and_then(Value::as_bool).unwrap_or(false)
+            {
+                return Err(invalid("original message projection changed"));
+            }
         }
         let boundary = "/context/payload_layout/fresh_turn_boundary";
         if parent.pointer(boundary).and_then(Value::as_bool).unwrap_or(false)
@@ -330,7 +333,19 @@ impl Store {
         }
         let output = String::from_utf8(output).map_err(storage_error)?;
         let mut tail = parent_messages[parent_tail..].to_vec();
-        tail.push(serde_json::json!({"role":"assistant","parts":[{"type":"text","text":output}]}));
+        let native = parent.pointer("/context/payload_layout/native_history_reasoning") == Some(&Value::Bool(true));
+        let reasoning = if native { self.recorded_model_outcome(previous)?.chat_reasoning_for_result(&output) } else { None };
+        let parts = match reasoning {
+            Some(text) => {
+                let mut parts = vec![serde_json::json!({"type":"thinking","text":text})];
+                if !output.is_empty() && output.trim().is_empty() {
+                    parts.push(serde_json::json!({"type":"text","text":output}));
+                }
+                parts
+            }
+            None => vec![serde_json::json!({"type":"text","text":output})],
+        };
+        tail.push(serde_json::json!({"role":"assistant","parts":parts}));
         tail.push(serde_json::json!({"role":"user","parts":[{"type":"text","text":crate::control_rejection_feedback(rejection)}]}));
         if next_messages[next_tail..] != tail
             || observation

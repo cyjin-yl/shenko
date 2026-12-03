@@ -2076,6 +2076,7 @@ async fn execute_step(
             AwaitingRecovery::RetryRecorded => return Ok(None),
         }
     }
+    let mut legacy_reasoning_result = false;
     let (model_output, stop_reason) = if let Some((output, stop_reason)) = recovered {
         (Some(output), stop_reason)
     } else if step.state == SubjectStepState::ResultRecorded {
@@ -2085,13 +2086,28 @@ async fn execute_step(
             .as_ref()
             .ok_or_else(|| ShenkoError::conflict("missing recorded result"))?;
         let outcome = store.recorded_model_outcome(&step)?;
-        (
-            Some(
-                String::from_utf8(read_sealed(&store, object)?)
-                    .map_err(|e| ShenkoError::storage(e.to_string()))?,
-            ),
-            outcome.stop_reason,
-        )
+        let sealed = String::from_utf8(read_sealed(&store, object)?)
+            .map_err(|e| ShenkoError::storage(e.to_string()))?;
+        if !sealed.trim().is_empty() {
+            // 旧版可能把原生思考写进了非空 result。按原 request 对账，保留该引用供 R0 使用。
+            if let Some(attempt) = store.subject_request_attempt(outcome.request_id)?
+                && let Some(result) = crate::subject_receipt::read_terminal_result(&store, &attempt)
+                    .map_err(|error| ShenkoError::storage(error.to_string()))?
+                && let Some(response) = result.response
+            {
+                if attempt.step_id != step_id || attempt.agent_id != state.agent_id
+                    || Some(&attempt.input_plan_ref) != step.input_plan_ref.as_ref()
+                    || response.raw_response != outcome.raw_response || response.stop_reason != outcome.stop_reason
+                { return Err(ShenkoError::conflict("recorded model response differs from its request receipt")); }
+                legacy_reasoning_result = response.content.trim().is_empty();
+                if (legacy_reasoning_result && response.reasoning.as_deref() != Some(sealed.as_str()))
+                    || (!legacy_reasoning_result && response.content != sealed)
+                { return Err(ShenkoError::conflict("recorded model text differs from its request receipt")); }
+            } else {
+                legacy_reasoning_result = outcome.chat_reasoning_only();
+            }
+        }
+        (Some(sealed), outcome.stop_reason)
     } else {
         if step.state == SubjectStepState::Preparing {
             if let Some(reg) = &hooks_ref {
@@ -2414,16 +2430,30 @@ async fn execute_step(
     // delegation intent + unique successor before the ledger write.
     let complete = matches!(stop_reason.as_str(), "stop" | "end_turn" | "stop_sequence");
     let output = if complete {
-        crate::output::parse_output(
-            step_id,
-            step.model_result_ref
-                .clone()
-                .ok_or_else(|| ShenkoError::conflict("missing model result"))?,
-            model_output.as_deref().unwrap_or(""),
-            &state.identity_service,
-            &state.channels,
-            input.semantic_wait.as_ref().map(|wait| wait.wait_id),
-        )
+        let visible = model_output.as_deref().unwrap_or("");
+        // 无新输入的纯思考可以前进，但原生思考从不授权控制行。
+        let idle_thought = visible.trim().is_empty() && input.events.is_empty()
+            && store.recorded_model_outcome(&step)?.extract_reasoning().is_some();
+        if legacy_reasoning_result || (visible.trim().is_empty() && !idle_thought) {
+            Err(ShenkoError::Protocol(shenko_types::error::ProtocolError::new(
+                "MODEL_RESULT_EMPTY",
+                shenko_types::error::ErrorScope::Request,
+                shenko_types::error::RetryStrategy::NewRevision,
+            ).with_details(serde_json::json!({
+                "reason": "本轮没有收到可见正文。请在 content 中直接写下完整结论与自己选择的控制行。原生思考已经保留。"
+            }))))
+        } else {
+            crate::output::parse_output(
+                step_id,
+                step.model_result_ref
+                    .clone()
+                    .ok_or_else(|| ShenkoError::conflict("missing model result"))?,
+                visible,
+                &state.identity_service,
+                &state.channels,
+                input.semantic_wait.as_ref().map(|wait| wait.wait_id),
+            )
+        }
     } else {
         Err(ShenkoError::Protocol(incomplete_model_result_error(
             &stop_reason,
@@ -2605,7 +2635,7 @@ async fn execute_step(
         Err(ShenkoError::Protocol(error))
             if matches!(
                 error.code.as_str(),
-                "CONTROL_PROTOCOL_INVALID" | "MODEL_RESULT_INCOMPLETE"
+                "CONTROL_PROTOCOL_INVALID" | "MODEL_RESULT_INCOMPLETE" | "MODEL_RESULT_EMPTY"
             ) =>
         {
             replace_rejected_output(state, input, model_output.as_deref().unwrap_or(""), error, cancel).await?;
@@ -3073,12 +3103,16 @@ async fn replace_rejected_output(
     if !reselect {
         let parent_ref = retired.input_plan_ref.as_ref()
             .ok_or_else(|| ShenkoError::conflict("rejection missing original input seal"))?;
-        let observed = observed_input_tokens(&store.recorded_model_outcome(&retired)?, input.provider_binding.as_ref());
+        let outcome = store.recorded_model_outcome(&retired)?;
+        let observed = observed_input_tokens(&outcome, input.provider_binding.as_ref());
+        let native_reasoning = input.context.payload_layout.as_ref()
+            .filter(|layout| layout.native_history_reasoning)
+            .and_then(|_| outcome.chat_reasoning_for_result(raw_output));
         let prepared = match prepare_corrected_context(state, CorrectionInput {
             parent_step_id: retired.step_id,
             parent_ref, parent_payload: &input.payload, parent_context: &input.context,
             contribution_tokens: input.contribution_tokens, observed_input_tokens: observed,
-            raw_output, feedback: shenko_store::control_rejection_feedback(&rejection),
+            raw_output, native_reasoning, feedback: shenko_store::control_rejection_feedback(&rejection),
         }) {
             Ok(Some(prepared)) => prepared,
             Ok(None) => {
@@ -3374,10 +3408,10 @@ fn record_model_evidence(
         .response
         .as_ref()
         .ok_or_else(|| ShenkoError::other("successful model result missing response"))?;
-    // A reasoning backend can answer with the visible content empty and the
-    // whole reply in its native reasoning field. The sealed result is what
-    // the model actually said, so a reasoning-only turn is not an empty turn.
-    let output = response.visible_answer().to_string();
+    // Only visible content is executable subject output. Native reasoning is
+    // retained in raw_response as evidence, but must never authorize actions:
+    // a thought that mentions [reply:...] is not a reply control.
+    let output = response.content.clone();
     step.model_result_ref = Some(seal_step_object(
         store,
         seq,

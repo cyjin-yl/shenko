@@ -1402,6 +1402,27 @@ impl Store {
         String::from_utf8(bytes).map_err(|e| ShenkoError::storage(e.to_string()))
     }
 
+    /// 只读取该分支历史中与原请求、原始结果逐字绑定的纯思考。
+    pub fn historical_reasoning_only(
+        &self, scope: EntityId, event_id: EntityId, seq: u64, text: &str,
+    ) -> Result<Option<String>, ShenkoError> {
+        #[derive(serde::Deserialize)]
+        struct ModelFact {
+            step_id: EntityId, request_id: EntityId, model_result_ref: ObjectRef, model_outcome_ref: ObjectRef,
+        }
+        let Some(event) = self.branch_history_event(scope, event_id)? else { return Ok(None); };
+        if event.event_type != "assistant" || u64::try_from(event.seq).ok() != Some(seq) { return Ok(None); }
+        let Ok(fact) = serde_json::from_str::<ModelFact>(&event.data) else { return Ok(None); };
+        let Some(step) = self.get_step(&BranchId(event.session_id.0), fact.step_id)? else { return Ok(None); };
+        if step.active_request_id != Some(fact.request_id)
+            || step.model_outcome_ref.as_ref() != Some(&fact.model_outcome_ref)
+            || step.model_result_ref.as_ref() != Some(&fact.model_result_ref)
+            || fact.model_result_ref.digest != shenko_types::object::Digest::blake3(text.as_bytes())
+        { return Ok(None); }
+        let outcome = self.recorded_model_outcome(&step)?;
+        Ok(outcome.chat_reasoning_for_result(text))
+    }
+
     /// Append the recorded model result of a step to the branch raw history.
     ///
     /// The sealed text and its provenance join the history in the SAME

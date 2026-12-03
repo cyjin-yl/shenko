@@ -853,16 +853,17 @@ impl Store {
         };
 
         // 1. Model outcome -> stop_reason, usage, verbatim reasoning (separate from prose).
-        let (stop_reason, usage, reasoning) = step
+        let (stop_reason, usage, reasoning, reasoning_only) = step
             .model_outcome_ref
             .as_ref()
             .and_then(|reference| self.read_cas_verified(reference, 4 * 1024 * 1024))
             .and_then(|bytes| serde_json::from_slice::<shenko_types::subject::SubjectModelOutcome>(&bytes).ok())
             .map(|outcome| {
                 let reasoning = outcome.extract_reasoning();
-                (Some(outcome.stop_reason), outcome.usage, reasoning)
+                let reasoning_only = reasoning.is_some() && outcome.chat_reasoning_only();
+                (Some(outcome.stop_reason), outcome.usage, reasoning, reasoning_only)
             })
-            .unwrap_or((None, None, None));
+            .unwrap_or((None, None, None, false));
 
         // 2. Decision or model_result -> visible output & structured controls.
         let (visible_output, controls) = if let Some(decision_ref) = step.decision_ref.as_ref()
@@ -922,7 +923,7 @@ impl Store {
             stop_reason,
             has_reasoning: reasoning.is_some(),
             reasoning,
-            visible_output,
+            visible_output: if reasoning_only { Some(String::new()) } else { visible_output },
             usage,
             inputs,
             system_prompts,

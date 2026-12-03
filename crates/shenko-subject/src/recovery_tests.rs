@@ -1367,7 +1367,7 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
     let (dir, store, agent) = fixture();
     let (offline, handle) = shenko_broker::broker::Broker::offline()?;
     let capabilities = shenko_broker::request::ProviderCapabilities {
-        binding: handle.binding().clone(), max_context_tokens: Some(4000), vision: None,
+        binding: handle.binding().clone(), max_context_tokens: Some(5000), vision: None,
     };
     let mut subject = state(store.clone(), agent).unwrap().with_broker(handle)
         .with_model_capabilities(Some(capabilities.clone()));
@@ -1402,6 +1402,7 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
     execute_step(1, &events, &mut subject, &close).await.unwrap();
     let frozen = super::frozen_input(&store, &subject.step).unwrap();
     assert!(matches!(frozen.context.selection, crate::context_projection::ContextSelection::Compacted { .. }));
+    assert!(frozen.context.budget_input_tokens.unwrap() <= capabilities.max_context_tokens.unwrap() - 10);
     let text = frozen.payload.messages.iter().flat_map(|message| &message.parts)
         .filter_map(|part| match part {
             shenko_broker::request::InferencePart::Text { text } => Some(text.as_str()),
@@ -1501,6 +1502,7 @@ fn execution_commit_during_projection_is_rejected() {
             caps: None, max_tokens: Some(10),
             idle_text: Some(crate::context_projection::IDLE_CONTINUATION_PROMPT),
             message_timestamps: true,
+            native_history_reasoning: false,
         },
     ).err().expect("a mutation during execution reads must invalidate the projection");
     assert!(matches!(error, ShenkoError::ResnapshotRequired { .. }));
@@ -2465,8 +2467,9 @@ async fn frozen_input_survives_shutdown_rejection_and_recorded_result_reopen() -
             .iter()
             .filter_map(|part| match part {
                 shenko_broker::request::InferencePart::Text { text } => Some(text.as_str()),
-                shenko_broker::request::InferencePart::Image { .. } => None,
-                shenko_broker::request::InferencePart::Document { .. }
+                shenko_broker::request::InferencePart::Thinking { .. }
+                | shenko_broker::request::InferencePart::Image { .. }
+                | shenko_broker::request::InferencePart::Document { .. }
                 | shenko_broker::request::InferencePart::Citation { .. }
                 | shenko_broker::request::InferencePart::SearchResult { .. } => None,
             })
@@ -3115,6 +3118,12 @@ fn record_result(
     subject: &mut SubjectLoopState,
     raw: &str,
 ) -> shenko_types::ids::EntityId {
+    record_result_with_response(store, subject, raw, r#"{"fixture":true,"stop_reason":"end_turn"}"#)
+}
+
+fn record_result_with_response(
+    store: &Arc<Store>, subject: &mut SubjectLoopState, raw: &str, provider_response: &str,
+) -> EntityId {
     let head = subject.head.clone();
     let mut step = subject.step.clone();
     let step_id = step.step_id;
@@ -3139,7 +3148,7 @@ fn record_result(
                     request_id: step.active_request_id.unwrap(),
                     result_ref: raw_ref,
                     stop_reason: "end_turn".into(),
-                    raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(),
+                    raw_response: provider_response.into(),
                     usage: None,
                 })
                 .unwrap(),

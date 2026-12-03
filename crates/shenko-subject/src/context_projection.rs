@@ -70,6 +70,8 @@ pub(super) struct FrozenPayloadLayout {
     /// 纠错重投影沿用父请求的时间显示方式。
     #[serde(default)]
     pub message_timestamps: bool,
+    #[serde(default)]
+    pub native_history_reasoning: bool,
     pub vision_tokens: u32,
     #[serde(default)]
     pub fresh_input_tokens: Option<u32>,
@@ -102,10 +104,13 @@ impl FrozenPayloadLayout {
             || prefix > payload.system_prompt.len()
             || !payload.system_prompt.is_char_boundary(prefix)
             || tail_start > payload.messages.len()
-            || payload.messages[history..]
-                .iter()
-                .flat_map(|message| &message.parts)
+            || payload.messages[history..tail_start].iter().flat_map(|message| &message.parts)
                 .any(|part| !matches!(part, InferencePart::Text { .. }))
+            || payload.messages[tail_start..].iter().any(|message| message.parts.iter().any(|part| match part {
+                InferencePart::Text { .. } => false,
+                InferencePart::Thinking { .. } => !self.native_history_reasoning || message.role != "assistant",
+                _ => true,
+            }))
         {
             return Err(ShenkoError::conflict("invalid frozen payload partitions"));
         }
@@ -922,7 +927,7 @@ pub(super) fn estimate_payload_tokens(payload: &InferencePayload, vision_tokens:
     let mut has_image = false;
     for part in payload.messages.iter().flat_map(|message| &message.parts) {
         match part {
-            InferencePart::Text { text } => estimate = estimate.saturating_add(estimate_tokens(text)),
+            InferencePart::Text { text } | InferencePart::Thinking { text } => estimate = estimate.saturating_add(estimate_tokens(text)),
             InferencePart::Image { .. } => has_image = true,
             InferencePart::Document { .. }
             | InferencePart::Citation { .. }
@@ -941,6 +946,7 @@ pub(super) struct PayloadProjectionOptions<'a> {
     pub(super) max_tokens: Option<u64>,
     pub(super) idle_text: Option<&'a str>,
     pub(super) message_timestamps: bool,
+    pub(super) native_history_reasoning: bool,
 }
 
 /// Reserve context headroom for model output. When `max_tokens` is explicitly
@@ -982,7 +988,7 @@ fn project_payload(
     fresh_ids: &[EntityId],
     options: PayloadProjectionOptions<'_>,
 ) -> Result<ProjectedPayload, ShenkoError> {
-    let PayloadProjectionOptions { caps, max_tokens, idle_text, message_timestamps } = options;
+    let PayloadProjectionOptions { caps, max_tokens, idle_text, message_timestamps, native_history_reasoning } = options;
     let system_prefix_bytes = base_system_prompt.len() as u64;
     let mut system_prompt = base_system_prompt;
     let mut messages = Vec::new();
@@ -1048,6 +1054,12 @@ fn project_payload(
                     ItemKind::ToolCall { call_id, status, .. } | ItemKind::ToolResult { call_id, status }
                         if !status.is_resolved() => { unfinished.insert(call_id.clone()); }
                     _ => {}
+                }
+                if native_history_reasoning && matches!(item.kind, ItemKind::Assistant { cancelled: false })
+                    && let Some(text) = store.historical_reasoning_only(scope, item.at.event_id, item.at.seq, &item.text)?
+                {
+                    messages.push(InferenceMessage { role: "assistant".into(), parts: vec![InferencePart::Thinking { text }] });
+                    continue;
                 }
                 let (role, text) = match item.kind {
                     ItemKind::System => {
@@ -1174,7 +1186,7 @@ fn project_payload(
         unfinished_call_ids: unfinished.into_iter().collect(),
         payload_layout: FrozenPayloadLayout {
             system_prefix_bytes, history_message_count, idle_message_count,
-            contribution_message_count: 0, fresh_turn_boundary: false, message_timestamps,
+            contribution_message_count: 0, fresh_turn_boundary: false, message_timestamps, native_history_reasoning,
             vision_tokens,
             fresh_input_tokens: Some(fresh_text_tokens.saturating_add(fresh_vision_tokens)),
         },
@@ -1621,7 +1633,7 @@ fn correction_estimate(payload: &InferencePayload, vision_tokens: u32) -> Result
             .any(|part| {
                 !matches!(
                     part,
-                    InferencePart::Text { .. } | InferencePart::Image { .. }
+                    InferencePart::Text { .. } | InferencePart::Thinking { .. } | InferencePart::Image { .. }
                 )
             })
     {
@@ -1641,7 +1653,7 @@ fn text_message_tokens(messages: &[InferenceMessage]) -> u32 {
         .iter()
         .flat_map(|message| &message.parts)
         .fold(0_u32, |tokens, part| match part {
-            InferencePart::Text { text } => tokens.saturating_add(estimate_tokens(text)),
+            InferencePart::Text { text } | InferencePart::Thinking { text } => tokens.saturating_add(estimate_tokens(text)),
             _ => tokens,
         })
 }
@@ -1707,6 +1719,7 @@ fn project_correction(
             max_tokens: parent_payload.max_tokens,
             idle_text: None,
             message_timestamps: parent_layout.message_timestamps,
+            native_history_reasoning: parent_layout.native_history_reasoning,
         },
     )?;
     if payload.system_prompt != parent_payload.system_prompt {
@@ -1751,6 +1764,7 @@ pub(super) struct CorrectionInput<'a> {
     pub contribution_tokens: u64,
     pub observed_input_tokens: Option<u32>,
     pub raw_output: &'a str,
+    pub native_reasoning: Option<String>,
     pub feedback: String,
 }
 
@@ -1766,8 +1780,19 @@ pub(super) fn prepare_corrected_context(
         contribution_tokens,
         observed_input_tokens,
         raw_output,
+        native_reasoning,
         feedback,
     } = correction;
+    let original_response = match native_reasoning {
+        Some(text) => {
+            let mut parts = vec![InferencePart::Thinking { text }];
+            if !raw_output.is_empty() && raw_output.trim().is_empty() {
+                parts.push(InferencePart::Text { text: raw_output.into() });
+            }
+            InferenceMessage { role: "assistant".into(), parts }
+        }
+        None => InferenceMessage::text("assistant", raw_output),
+    };
     if let Some(max_tokens) = parent_payload.max_tokens
         && max_tokens != u64::from(parent_context.reserved_output_tokens)
     {
@@ -1791,7 +1816,7 @@ pub(super) fn prepare_corrected_context(
                 "legacy correction contribution charge requires explicit layout migration; no dispatch",
             ));
         }
-        payload.messages.push(InferenceMessage::text("assistant", raw_output));
+        payload.messages.push(original_response);
         payload.messages.push(InferenceMessage::text("user", feedback));
         let previous = correction_estimate(parent_payload, 0)?;
         let estimate = correction_estimate(&payload, 0)?;
@@ -1817,9 +1842,7 @@ pub(super) fn prepare_corrected_context(
         return Ok(Some((payload, context)));
     };
     let (_, contribution_start, tail_start) = parent_layout.partitions(parent_payload)?;
-    payload
-        .messages
-        .push(InferenceMessage::text("assistant", raw_output));
+    payload.messages.push(original_response);
     payload
         .messages
         .push(InferenceMessage::text("user", feedback));
@@ -1915,7 +1938,7 @@ pub(super) fn prepare_corrected_context(
                     &store, parent_context.source.scope_id, &window, &history,
                     parent_payload.system_prompt[..prefix_end].to_owned(),
                     &parent_context.source.input_raw_event_ids,
-                    PayloadProjectionOptions { caps: Some(caps), max_tokens: parent_payload.max_tokens, idle_text: None, message_timestamps: parent_layout.message_timestamps },
+                    PayloadProjectionOptions { caps: Some(caps), max_tokens: parent_payload.max_tokens, idle_text: None, message_timestamps: parent_layout.message_timestamps, native_history_reasoning: parent_layout.native_history_reasoning },
                 )?;
                 if fresh.payload.system_prompt != parent_payload.system_prompt
                     || fresh.payload_layout.history_message_count != parent_layout.history_message_count
@@ -2151,6 +2174,13 @@ pub(super) fn prepare_context(
     }
     let registry = Arc::clone(&state.context_registry);
     let binding = state.context_binding();
+    let native_history_reasoning = match binding {
+        Some(shenko_broker::request::ProviderBinding::Local { .. }) => true,
+        Some(shenko_broker::request::ProviderBinding::Profile { profile, .. }) => {
+            shenko_broker::compat::ApiProtocol::from_profile(profile) == shenko_broker::compat::ApiProtocol::OpenAiCompletions
+        }
+        _ => false,
+    };
     let profile_digest = bind_context_profile(state, &system_prompt[..stable_prefix_len])?;
     let model_generation = registry.ledger().model_generation().map_err(storage)?;
     let scope_id = EntityId(state.head.branch_id.0);
@@ -2210,7 +2240,7 @@ pub(super) fn prepare_context(
         let StableProjection { mut payload, estimated_input_tokens, unfinished_call_ids,
             source_commit_seq, mut payload_layout } = project_payload_stable(
             &state.store, scope_id, &window, &history, system_prompt.clone(), &input_raw_event_ids,
-            PayloadProjectionOptions { caps: caps.as_ref(), max_tokens, idle_text: recovered.is_empty().then_some(idle_text.as_str()), message_timestamps: true },
+            PayloadProjectionOptions { caps: caps.as_ref(), max_tokens, idle_text: recovered.is_empty().then_some(idle_text.as_str()), message_timestamps: true, native_history_reasoning },
         )?;
         let estimated = estimated_input_tokens.ok_or_else(|| ShenkoError::conflict("current projection has no trustworthy token estimate"))?;
         if let Some(effort) = state.context_effort() {

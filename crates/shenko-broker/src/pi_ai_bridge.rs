@@ -847,6 +847,7 @@ impl BridgeMessage {
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum BridgePart {
+    Thinking { text: String },
     Text {
         text: String,
     },
@@ -878,6 +879,7 @@ impl BridgePart {
     fn from_inference(part: &InferencePart) -> Self {
         match part {
             InferencePart::Text { text } => Self::Text { text: text.clone() },
+            InferencePart::Thinking { text } => Self::Thinking { text: text.clone() },
             InferencePart::Image { media_type, bytes } => Self::Image {
                 media_type: media_type.clone(),
                 data_base64: base64_image_bytes(bytes),
