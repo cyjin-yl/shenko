@@ -292,6 +292,20 @@ async fn durable_web_selection_requires_actual_s0_seal() {
     assert!(execute_step(subject.step.step_no, &[], &mut subject,
         &tokio_util::sync::CancellationToken::new()).await.is_err());
     assert_eq!(store.web_input_selected_step(agent, event.event_id).unwrap(), Some(subject.step.step_id));
+    // A repeated receipt poll reuses the reading of the sealed plan, but never
+    // its byte verification: a plan altered on disk is still refused.
+    assert_eq!(store.web_input_selected_step(agent, event.event_id).unwrap(), Some(subject.step.step_id));
+    let plan = subject.step.input_plan_ref.clone().expect("sealed step has an input plan");
+    let path = store.cas.verified_object_path(&plan).unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    std::fs::set_permissions(&path, permissions).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(store.web_input_selected_step(agent, event.event_id).is_err());
     drop((subject, store));
     std::fs::remove_dir_all(dir).unwrap();
 }
