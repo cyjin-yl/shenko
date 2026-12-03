@@ -27,6 +27,7 @@ pub use quota_strategies::{QuotaStrategyPlugin, QuotaStrategyService};
 pub use stream_journal::SubjectStreamJournal;
 
 pub mod output;
+mod native_output;
 
 pub use context_projection::{IDLE_CONTINUATION_PROMPT, input_model_caps, staged_message_text, web_attachments_text};
 
@@ -34,10 +35,10 @@ pub use context_projection::{IDLE_CONTINUATION_PROMPT, input_model_caps, staged_
 /// contract followed by the output protocol, in the order
 /// defines. Behavior evaluation binds to this exact text instead of a copy, so
 /// a prompt change cannot silently pass a stale harness.
-pub fn canonical_system_prompt(channels: &shenko_types::channel::ChannelRegistry) -> String {
+pub fn canonical_system_prompt(_channels: &shenko_types::channel::ChannelRegistry) -> String {
     let mut prompt = String::from(loop_runner::SUBJECT_CONTRACT);
     prompt.push_str("\n\n");
-    prompt.push_str(&output::output_contract(channels));
+    prompt.push_str(native_output::CONTRACT);
     prompt
 }
 
@@ -49,10 +50,10 @@ pub fn canonical_system_prompt(channels: &shenko_types::channel::ChannelRegistry
 /// be a different kernel, not a different frame.
 pub fn subject_prompt_with_frame(
     frame: &str,
-    channels: &shenko_types::channel::ChannelRegistry,
+    _channels: &shenko_types::channel::ChannelRegistry,
 ) -> String {
     let mut prompt = String::from(frame);
     prompt.push_str("\n\n");
-    prompt.push_str(&output::output_contract(channels));
+    prompt.push_str(native_output::CONTRACT);
     prompt
 }

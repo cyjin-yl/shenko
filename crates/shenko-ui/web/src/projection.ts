@@ -125,6 +125,7 @@ export type ReceiptState =
 
 export interface TimelinePart {
   role: 'subject';
+  web_content?: boolean;
   content: string;
   message_id: string;
   part_id: string;

@@ -247,7 +247,7 @@ pub(super) fn parse_turn_output(
     }
 
     let mut result = ParsedOutput {
-        schema_version: 5,
+        direct_input_ids: Vec::new(), schema_version: 5,
         step_id,
         raw_ref,
         text: String::new(),

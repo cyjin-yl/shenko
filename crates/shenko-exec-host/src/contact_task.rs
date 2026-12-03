@@ -21,14 +21,14 @@ use shenko_types::{
     operation::*,
     task::TaskRecord,
 };
-use std::sync::Arc;
+use std::{num::NonZeroU64, sync::Arc};
 
 const CONTRACT: &[u8] = b"shenko.napcat.contacts/v1: read-only OneBot v11 contact/identity queries over the connected socket; echo-correlated raw receipt sealed; typed unavailable/unknown/rejected outcomes; never an empty list in place of a missing answer";
 const MAX_PAGE: usize = 200;
 const MAX_OFFSET: usize = 1_000_000;
 const MAX_NORMALIZED_BYTES: u64 = 480 * 1024;
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum ContactOp {
     Identity,
@@ -39,7 +39,7 @@ enum ContactOp {
     Member,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ContactInput {
     op: ContactOp,
@@ -52,9 +52,22 @@ struct ContactInput {
     no_cache: bool,
 }
 
+fn default_count() -> usize { 20 }
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum ConversationInput {
+    Recent { #[serde(default = "default_count")] #[schemars(range(min = 1, max = 200))] count: usize },
+    GroupHistory { group_id: NonZeroU64, #[serde(default = "default_count")] #[schemars(range(min = 1, max = 200))] count: usize, message_seq: Option<u64> },
+    PrivateHistory { user_id: NonZeroU64, #[serde(default = "default_count")] #[schemars(range(min = 1, max = 200))] count: usize, message_seq: Option<u64> },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum FrozenQuery {
+    Recent { count: usize },
+    GroupHistory { group_id: u64, count: usize, message_seq: Option<u64> },
+    PrivateHistory { user_id: u64, count: usize, message_seq: Option<u64> },
     Identity,
     Friends { offset: usize, limit: usize },
     Contact { user_id: u64, no_cache: bool },
@@ -66,6 +79,9 @@ enum FrozenQuery {
 impl FrozenQuery {
     fn label(&self) -> &'static str {
         match self {
+            Self::Recent { .. } => "recent",
+            Self::GroupHistory { .. } => "group_history",
+            Self::PrivateHistory { .. } => "private_history",
             Self::Identity => "identity",
             Self::Friends { .. } => "friends",
             Self::Contact { .. } => "contact",
@@ -77,6 +93,9 @@ impl FrozenQuery {
 
     fn wire(&self) -> ContactQuery {
         match *self {
+            Self::Recent { count } => ContactQuery::Recent { count },
+            Self::GroupHistory { group_id, count, message_seq } => ContactQuery::GroupHistory { group_id, count, message_seq },
+            Self::PrivateHistory { user_id, count, message_seq } => ContactQuery::PrivateHistory { user_id, count, message_seq },
             Self::Identity => ContactQuery::LoginInfo,
             Self::Friends { .. } => ContactQuery::FriendList,
             Self::Contact { user_id, no_cache } => ContactQuery::StrangerInfo {
@@ -123,7 +142,21 @@ enum WireExchange {
     Unknown(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuerySurface { Contacts, Conversations }
+
+impl QuerySurface {
+    fn kind(self) -> &'static str {
+        match self { Self::Contacts => "napcat.contacts", Self::Conversations => "napcat.conversations" }
+    }
+    fn operation(self) -> String { format!("{}.v1", self.kind()) }
+    fn allowlist(self) -> &'static [&'static str] {
+        match self { Self::Contacts => ContactQuery::ACTIONS, Self::Conversations => ContactQuery::CONVERSATION_ACTIONS }
+    }
+}
+
 pub struct NapCatContactsHandler {
+    surface: QuerySurface,
     store: Arc<Store>,
     client: Arc<NapCatClient>,
 }
@@ -132,10 +165,17 @@ impl NapCatContactsHandler {
     /// The handler is only constructed with the real connected client; without
     /// a NapCat connection it is not installed and not advertised.
     pub fn new(store: Arc<Store>, client: Arc<NapCatClient>) -> Self {
-        Self { store, client }
+        Self { store, client, surface: QuerySurface::Contacts }
     }
 
-    fn plugin_id() -> EntityId {
+    pub fn conversations(store: Arc<Store>, client: Arc<NapCatClient>) -> Self {
+        Self { store, client, surface: QuerySurface::Conversations }
+    }
+
+    fn plugin_id(&self) -> EntityId {
+        if self.surface == QuerySurface::Conversations {
+            return EntityId::derived("shenko.napcat.conversations.v1", &self.client.config.bot_qq.to_be_bytes());
+        }
         "4a3d8e9f-6b2c-4d5e-a7f8-9c1d2e3f4a5b"
             .parse()
             .expect("fixed napcat-contacts plugin UUID")
@@ -158,6 +198,16 @@ impl NapCatContactsHandler {
     }
 
     fn freeze(&self, value: serde_json::Value) -> Result<FrozenInput> {
+        if self.surface == QuerySurface::Conversations {
+            let input: ConversationInput = serde_json::from_value(value)?;
+            let (count, query) = match input {
+                ConversationInput::Recent { count } => (count, FrozenQuery::Recent { count }),
+                ConversationInput::GroupHistory { group_id, count, message_seq } => (count, FrozenQuery::GroupHistory { group_id: group_id.get(), count, message_seq }),
+                ConversationInput::PrivateHistory { user_id, count, message_seq } => (count, FrozenQuery::PrivateHistory { user_id: user_id.get(), count, message_seq }),
+            };
+            ensure!((1..=MAX_PAGE).contains(&count), "count must be 1..=200");
+            return Ok(FrozenInput { schema_version: 1, query });
+        }
         let ContactInput {
             op,
             user_id,
@@ -250,10 +300,10 @@ impl NapCatContactsHandler {
             account_identity: self.client.config.bot_qq.to_string(),
             runtime_node: invocation.task_invocation.node_id.to_string(),
             mount_generation: 0,
-            capability_level: "read_only_onebot_contacts".into(),
+            capability_level: match self.surface { QuerySurface::Contacts => "read_only_onebot_contacts", QuerySurface::Conversations => "read_only_onebot_conversations" }.into(),
             extra: serde_json::json!({
                 "ws_url": shenko_channel_napcat::endpoint_provenance(&self.client.config.ws_url),
-                "action_allowlist": ContactQuery::ACTIONS,
+                "action_allowlist": self.surface.allowlist(),
             }),
         };
         let resource = self.seal(&bindings, "napcat-contacts-binding")?;
@@ -265,13 +315,16 @@ impl NapCatContactsHandler {
             &"a read-only query may be re-issued only when the original attempt provably ended without a request reaching the socket; an answered-or-unknown armed attempt is never replayed",
             "napcat-contacts-retry",
         )?;
-        let contract_digest = Digest::blake3(CONTRACT);
+        let contract_digest = Digest::blake3(match self.surface {
+            QuerySurface::Contacts => CONTRACT,
+            QuerySurface::Conversations => b"shenko.napcat.conversations/v1: account and chat scoped recent contacts and message history; matched echo, original evidence, bounded page, no sends",
+        });
         let version = VersionRef {
             artifact: ArtifactRef {
                 digest: shenko_kernel::native_artifact::native_artifact_digest()?,
-                locator: "builtin:napcat-contacts-v1".into(),
+                locator: format!("builtin:{}-v1", self.surface.kind().replace('.', "-")),
             },
-            symbol: "napcat.contacts.execute".into(),
+            symbol: format!("{}.execute", self.surface.kind()),
             schema: SchemaRef {
                 name: "napcat-contacts-observation-v1".into(),
                 major: 1,
@@ -285,13 +338,13 @@ impl NapCatContactsHandler {
             record_revision: RecordRevision(0),
             task_id: invocation.task_invocation.task_id,
             logical_key: "native-handler".into(),
-            operation_name: "napcat.contacts.v1".into(),
+            operation_name: self.surface.operation(),
             input_schema_version: 1,
             output_schema_version: 1,
             input_digest: input_ref.digest.clone(),
             final_input_ref: input_ref,
             contract_ref: OperationContractRef {
-                plugin_id: Self::plugin_id(),
+                plugin_id: self.plugin_id(),
                 artifact_digest: shenko_kernel::native_artifact::native_artifact_digest()?,
                 contract_digest,
                 receipt_reader_ref: version.clone(),
@@ -402,6 +455,20 @@ impl NapCatContactsHandler {
             });
             return (result, OperationOutcome::Failed);
         }
+        if self.surface == QuerySurface::Conversations {
+            match self.conversation_page(&frozen.query, &parsed.data, receipt.observed_at) {
+                Ok(page) => {
+                    result["status"] = "ok".into();
+                    result["page"] = page;
+                    return (result, OperationOutcome::Succeeded);
+                }
+                Err(error) => {
+                    result["status"] = "malformed".into();
+                    result["error"] = serde_json::json!({"code":"unexpected_history", "message":error.to_string()});
+                    return (result, OperationOutcome::Failed);
+                }
+            }
+        }
         match frozen.query.page() {
             Some((offset, limit)) => {
                 let Some(items) = parsed.data.as_array() else {
@@ -456,6 +523,27 @@ impl NapCatContactsHandler {
                 (result, OperationOutcome::Succeeded)
             }
         }
+    }
+
+    fn conversation_page(&self, query: &FrozenQuery, data: &serde_json::Value, observed_at: chrono::DateTime<chrono::Utc>) -> Result<serde_json::Value> {
+        use serde_json::{Value, json};
+        let (items, count) = match *query {
+            FrozenQuery::Recent { count } => {
+                let rows = data.as_array().context("expected recent contact array")?;
+                let values = rows.iter().take(count).map(|row| shenko_channel_napcat::backfill::recent_conversation(row)
+                    .context("unrecognized recent contact")).collect::<Result<Vec<_>>>()?;
+                (values, count)
+            }
+            FrozenQuery::GroupHistory { group_id: peer, count, .. } | FrozenQuery::PrivateHistory { user_id: peer, count, .. } => {
+                let audience = if matches!(query, FrozenQuery::GroupHistory { .. }) { "group" } else { "private" };
+                let rows = data.get("messages").and_then(Value::as_array).context("expected data.messages array")?;
+                let channel = shenko_channel_napcat::NapCatChannel::new(self.client.config.clone(), Arc::clone(&self.client));
+                let values = rows.iter().take(count).map(|row| channel.history_message(row, audience, peer, observed_at)).collect::<Result<Vec<_>>>()?;
+                (values, count)
+            }
+            _ => anyhow::bail!("unexpected conversation query"),
+        };
+        Ok(json!({"count":items.len(), "requested":count, "items":items, "full_page":items.len() == count}))
     }
 
     async fn observe(
@@ -570,7 +658,7 @@ impl NapCatContactsHandler {
             receipt_id: EntityId::new(),
             operation_id: Some(operation.operation_id),
             attempt_id: Some(attempt.attempt_id),
-            source_id: "napcat.contacts.v1".into(),
+            source_id: self.surface.operation(),
             source_instance_id: attempt.node_id.to_string(),
             source_event_key: Some(format!("onebot-echo:{}", attempt.attempt_id)),
             producer_epoch: Some(attempt.epoch.0),
@@ -594,7 +682,7 @@ impl NapCatContactsHandler {
 
     async fn run(&self, mut invocation: NativeTaskInvocation) -> Result<OperationRecord> {
         ensure!(
-            invocation.task.kind == "napcat.contacts"
+            invocation.task.kind == self.surface.kind()
                 && invocation.task.definition_version == 1,
             "contacts_task_identity_mismatch"
         );
@@ -616,12 +704,29 @@ impl NapCatContactsHandler {
 
 #[async_trait]
 impl NativeTaskHandler for NapCatContactsHandler {
+    fn input_schema(&self) -> serde_json::Value {
+        match self.surface {
+            QuerySurface::Contacts => shenko_types::tool::parameters_for::<ContactInput>(),
+            QuerySurface::Conversations => shenko_types::tool::parameters_for::<ConversationInput>(),
+        }
+    }
+
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
+        if self.surface == QuerySurface::Conversations {
+            return Ok(NativeTaskDescriptor {
+                kind: self.surface.kind().into(), definition_version: 1,
+                implementation_ref: shenko_types::task::ImplementationRef { plugin_id: self.plugin_id(),
+                    artifact_digest: shenko_kernel::native_artifact::native_artifact_digest()?, registry_revision: 0 },
+                role_revision: "napcat-conversation-reader/1".into(),
+                authority_refs: vec![format!("napcat.onebot.read.conversations/v1/{}", self.client.config.account_scope())],
+                prompt_section: Some(format!("查询 QQ 账号 {} 的近期会话、群聊或私聊消息。recent 给出会话类型、目标和时间。group_history 或 private_history 按目标读取，支持 count 和平台 message_seq。每条历史消息区分本机账号、发言人、平台提及和原始时间。回复某条发言时，用它的 message_id 填写发送工具的 reply_to_message_id。", self.client.config.account_scope())),
+            });
+        }
         Ok(NativeTaskDescriptor {
             kind: "napcat.contacts".into(),
             definition_version: 1,
             implementation_ref: shenko_types::task::ImplementationRef {
-                plugin_id: Self::plugin_id(),
+                plugin_id: self.plugin_id(),
                 artifact_digest: shenko_kernel::native_artifact::native_artifact_digest()?,
                 registry_revision: 0,
             },
@@ -629,7 +734,7 @@ impl NativeTaskHandler for NapCatContactsHandler {
             authority_refs: vec!["napcat.onebot.read.contacts/v1".into()],
             prompt_section: Some(
                 "napcat.contacts/v1 是已安装的只读 QQ 联系人与身份 child（NapCat OneBot，现有连接）。\
-                 查询：[delegate:napcat.contacts:1] {\"op\":\"identity\"} 读当前 bot 账号身份；\
+                 查询参数：{\"op\":\"identity\"} 读当前 bot 账号身份；\
                  {\"op\":\"friends\",\"offset\":0,\"limit\":50} 列好友；\
                  {\"op\":\"contact\",\"user_id\":123456} 按精确 QQ 号读资料；\
                  {\"op\":\"groups\",\"offset\":0,\"limit\":50} 列群；\
@@ -655,7 +760,7 @@ impl NativeTaskHandler for NapCatContactsHandler {
         let operation = self.store.external_operation(operation_id)?;
         ensure!(
             operation.task_id == task.task_id
-                && operation.operation_name == "napcat.contacts.v1",
+                && operation.operation_name == self.surface.operation(),
             "original_operation_contract_mismatch"
         );
         if operation.state == OperationState::Resolved {
@@ -682,7 +787,7 @@ impl NativeTaskHandler for NapCatContactsHandler {
                     receipt_id: EntityId::new(),
                     operation_id: Some(operation_id),
                     attempt_id: Some(attempt.attempt_id),
-                    source_id: "napcat.contacts.recovery".into(),
+                    source_id: format!("{}.recovery", self.surface.kind()),
                     source_instance_id: self.store.capabilities.incarnation.to_string(),
                     source_event_key: Some(format!("controller-recovery:{}", attempt.attempt_id)),
                     producer_epoch: None,

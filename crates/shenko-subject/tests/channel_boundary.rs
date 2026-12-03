@@ -71,6 +71,7 @@ impl ChannelPlugin for StubChannel {
             thread: false,
             guild_channel: false,
             rich_text: false,
+            message_reference: false,
             attachments: false,
             edit: false,
             retract: false,
@@ -182,7 +183,7 @@ impl ChannelPlugin for StubChannel {
         )
     }
 
-    fn describe(&self, target: &PublicationTarget) -> Result<ChannelDispatch, ChannelError> {
+    fn describe(&self, target: &PublicationTarget, _content: &str) -> Result<ChannelDispatch, ChannelError> {
         Err(ChannelError::UnsupportedTarget {
             channel: target.channel.clone(),
             kind: target.kind.clone(),

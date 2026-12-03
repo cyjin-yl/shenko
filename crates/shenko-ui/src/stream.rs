@@ -30,6 +30,8 @@ use shenko_types::ids::EntityId;
 /// either as the other's identity.
 #[derive(Debug, Clone, Serialize)]
 pub struct StreamChunkDto {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_content: Option<bool>,
     pub schema_version: u32,
     #[serde(rename = "type")]
     pub kind: &'static str,
@@ -60,6 +62,7 @@ impl From<StoredOutputPart> for StreamChunkDto {
     fn from(stored: StoredOutputPart) -> Self {
         let part = stored.part;
         StreamChunkDto {
+            web_content: part.kind.direct(),
             schema_version: 2,
             kind: "stream_part",
             role: "subject",
@@ -139,6 +142,7 @@ impl StreamSink {
         commit: &shenko_types::commit::CommitRef,
     ) -> StreamChunkDto {
         StreamChunkDto {
+            web_content: part.kind.direct(),
             schema_version: 2,
             kind: "stream_part",
             role: "subject",
@@ -231,7 +235,7 @@ impl shenko_broker::stream::PublicStreamSink for UiPublicStreamSink {
             part_revision: "r1".to_string(),
             chunk_seq: chunk.chunk_seq,
             content: chunk.text.clone(),
-            kind: shenko_store::output_parts::OutputPartKind::PublicText,
+            kind: match chunk.web_content { Some(true) => shenko_store::output_parts::OutputPartKind::WebContent, Some(false) => shenko_store::output_parts::OutputPartKind::InspectContent, None => shenko_store::output_parts::OutputPartKind::PublicText },
             // The committed decision carries the terminal truth; a streamed
             // chunk is not the end of the story.
             terminal: false,

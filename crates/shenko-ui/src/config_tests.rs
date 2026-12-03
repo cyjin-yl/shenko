@@ -621,7 +621,7 @@ fn input_history_recovers_committed_selection_from_sealed_s0_and_s1() -> anyhow:
     let next = EntityId::new();
     let decision = StepDecision {
         schema_version: 8,
-        output: shenko_types::output::ParsedOutput { schema_version: 5, step_id: step.step_id,
+        output: shenko_types::output::ParsedOutput { direct_input_ids: Vec::new(), schema_version: 5, step_id: step.step_id,
             raw_ref: step.model_result_ref.clone().context("fixture model result is not sealed")?, text: "持久的处理结果".into(), controls: vec![] },
         identity_intent: None, step_id: step.step_id, input_plan_ref: step.input_plan_ref.clone().context("fixture S0 input plan is not sealed")?,
         model_result_ref: step.model_result_ref.clone(), applied_steering_refs: vec![],

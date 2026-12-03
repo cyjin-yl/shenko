@@ -2,7 +2,7 @@
 //!
 //! A normal request is keyed by its planned step. A correction is keyed by
 //! the recorded parent step and the replacement's context revision, so each
-//! correction gets its own bound without changing the immutable parent seal.
+//! correction gets its own progress record without changing the immutable parent seal.
 //! These are local admission facts, not a second copy of S0/S1 history.
 
 use rusqlite::{OptionalExtension, params};
@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS subject_context_recompactions (
     step_id TEXT NOT NULL,
     correction_context_revision INTEGER NOT NULL,
     recompactions INTEGER NOT NULL,
+    history_cap INTEGER,
+    source_window TEXT,
     updated_commit_seq INTEGER NOT NULL,
     PRIMARY KEY (branch_id, step_id, correction_context_revision)
 );
@@ -59,18 +61,20 @@ impl Store {
     }
 
     /// Charge one additional preparation before its worker can be launched.
-    /// The expected count makes concurrent/replayed admissions visible rather
-    /// than allowing either caller to reset the bound.
+    /// 记录实际交给策略的历史容量。已采用的窗口仍超限时继续收紧；
+    /// 崩溃后尚未采用的同一窗口可按原容量重新准备。
     pub fn reserve_subject_context_recompaction(
         &self,
         head: &SubjectBranchHead,
         step_id: EntityId,
         correction_context_revision: u64,
         expected: u32,
-        maximum: u32,
-    ) -> Result<u32, ShenkoError> {
+        source_window: EntityId,
+        proposed_cap: u32,
+        retry_smaller: bool,
+    ) -> Result<(u32, u32), ShenkoError> {
         self.ledger.with_mutation(
-            || -> Result<u32, ShenkoError> {
+            || -> Result<(u32, u32), ShenkoError> {
                 let mut conn = self.ledger.conn.lock();
                 let tx = conn
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -98,47 +102,53 @@ impl Store {
                 let branch = head.branch_id.0.to_string();
                 let step = step_id.to_string();
                 let correction = revision(correction_context_revision)?;
-                let stored: Option<i64> = tx
+                let stored: Option<(u32, Option<u32>, Option<String>)> = tx
                     .query_row(
-                        "SELECT recompactions FROM subject_context_recompactions
+                        "SELECT recompactions,history_cap,source_window FROM subject_context_recompactions
                          WHERE branch_id=?1 AND step_id=?2 AND correction_context_revision=?3",
                         params![branch, step, correction],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(storage_error)?;
-                let current = stored.map(count).unwrap_or(Ok(0))?;
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    ).optional().map_err(storage_error)?;
+                let (current, previous_cap, previous_window) = stored.unwrap_or_default();
                 if current != expected {
-                    return Err(ShenkoError::conflict(format!(
-                        "context re-compaction admission moved from {expected} to {current}; re-observe before retrying"
-                    )));
+                    return Err(ShenkoError::ResnapshotRequired {
+                        reason: format!("context re-compaction admission moved from {expected} to {current}"),
+                    });
                 }
-                if expected >= maximum {
-                    return Err(ShenkoError::conflict(format!(
-                        "context re-compaction bound {maximum} exhausted; no dispatch"
-                    )));
-                }
-                let next = expected + 1;
+                let source_window = source_window.to_string();
+                let cap = match previous_cap {
+                    Some(previous) if retry_smaller || previous_window.as_ref() != Some(&source_window) => {
+                        if previous <= 1 {
+                            return Err(ShenkoError::conflict("complete input still exceeds the model limit with the minimum history capacity"));
+                        }
+                        proposed_cap.min(previous / 2)
+                    }
+                    Some(previous) => proposed_cap.min(previous),
+                    None => proposed_cap,
+                };
+                let next = current.checked_add(1)
+                    .ok_or_else(|| ShenkoError::conflict("context preparation counter overflow"))?;
                 let seq = self.ledger.allocate_seq(&tx)?;
                 tx.execute(
                     "INSERT INTO subject_context_recompactions
-                     (branch_id,step_id,correction_context_revision,recompactions,updated_commit_seq)
-                     VALUES (?1,?2,?3,?4,?5)
+                     (branch_id,step_id,correction_context_revision,recompactions,updated_commit_seq,history_cap,source_window)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7)
                      ON CONFLICT(branch_id,step_id,correction_context_revision)
                      DO UPDATE SET recompactions=excluded.recompactions,
-                                   updated_commit_seq=excluded.updated_commit_seq",
+                                   updated_commit_seq=excluded.updated_commit_seq,
+                                   history_cap=excluded.history_cap,source_window=excluded.source_window",
                     params![
                         branch,
                         step,
                         correction,
                         next,
-                        seq.0 as i64,
+                        seq.0 as i64, cap, source_window,
                     ],
                 )
                 .map_err(storage_error)?;
                 self.ledger.record_commit(&tx, seq, 1)?;
                 tx.commit().map_err(storage_error)?;
-                Ok(next)
+                Ok((next, cap))
             },
             |_| true,
         )

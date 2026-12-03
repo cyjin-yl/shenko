@@ -28,7 +28,7 @@ const MAX_PREVIEW_CHARS: usize = 200;
 const MAX_CONTENT_CHARS: usize = 4000;
 const MAX_NORMALIZED_BYTES: usize = 480 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum KnowledgeOp {
     /// Substring search over uri/title/content (provider `query`).
@@ -39,7 +39,7 @@ enum KnowledgeOp {
     Get,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KnowledgeInput {
     op: KnowledgeOp,
@@ -385,6 +385,10 @@ impl SelfKnowledgeHandler {
 
 #[async_trait]
 impl NativeTaskHandler for SelfKnowledgeHandler {
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<KnowledgeInput>()
+    }
+
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "self.knowledge.query".into(),

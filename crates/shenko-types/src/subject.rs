@@ -17,6 +17,21 @@ pub struct SystemPromptSection {
     pub end_byte: usize,
 }
 
+impl SystemPromptSection {
+    /// 每段都可从实发文本按 UTF-8 边界截取，来源覆盖全文。
+    pub fn covers(sections: &[Self], text: &str) -> bool {
+        let mut start = 0;
+        for section in sections {
+            if section.source.trim().is_empty() || section.label.trim().is_empty()
+                || section.end_byte <= start || !text.is_char_boundary(section.end_byte) {
+                return false;
+            }
+            start = section.end_byte;
+        }
+        start == text.len()
+    }
+}
+
 /// How a subject step handled an incoming event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventDisposition {
@@ -39,7 +54,7 @@ pub struct EventDisposition {
 
 /// Authored attention level of one input. Selection order only — never an
 /// authority signal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventPriority {
     Low,
@@ -47,7 +62,7 @@ pub enum EventPriority {
     High,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Disposition {
     Acknowledged,
@@ -676,7 +691,7 @@ pub struct StepDecision {
 }
 
 /// The direction of one dialogue message between the subject and a child.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DialogueDirection {
     /// The subject asks a child, or answers a child's question.
@@ -710,7 +725,7 @@ pub struct AttentionPolicy {
     pub created_step_id: EntityId,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttentionState {
     Off,
@@ -751,13 +766,14 @@ pub enum PolicyKind {
     NetworkPolicy,
     RetentionPolicy,
     InterruptPolicy,
+    Participation { spec: crate::output::ParticipationSpec, target: crate::output::PublicationTarget },
     /// The subject's own semantic wait decision.
     SemanticWait { change: SemanticWaitChange },
     /// Explicit retirement of an obligation present in this step’s S0.
     ObligationTerminal { change: ObligationTerminalChange },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ObligationTerminalState {
     Completed,
@@ -773,7 +789,7 @@ impl ObligationTerminalState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObligationTerminalChange {
     pub obligation_id: EntityId,

@@ -228,6 +228,7 @@ fn prepared_fixture_step(store: &Arc<Store>, agent: EntityId)
     step.state = SubjectStepState::ResultRecorded;
     step.model_result_ref = Some(raw.clone());
     step.model_outcome_ref = Some(store.cas.seal_object(&serde_json::to_vec(&SubjectModelOutcome {
+        tool_calls: Vec::new(),
         schema_version: 2,
         request_id: step.active_request_id.context("fixture request missing")?,
         result_ref: raw.clone(),

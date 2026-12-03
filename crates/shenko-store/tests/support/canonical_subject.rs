@@ -125,7 +125,7 @@ pub fn committed_candidate_with(
     let decision = StepDecision {
         schema_version: 8,
         output: shenko_types::output::ParsedOutput {
-            schema_version: 5,
+            direct_input_ids: Vec::new(), schema_version: 5,
             step_id: step.step_id,
             raw_ref: step.model_result_ref.clone().unwrap(),
             text: "继续先前关注".into(),

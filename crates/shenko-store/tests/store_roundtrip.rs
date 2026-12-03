@@ -443,6 +443,7 @@ fn attach_wait(
     .unwrap();
     decision.output.controls.push(OutputControl {
         action_id,
+        tool_call: None,
         spans: vec![],
         action: OutputAction::SemanticWait {
             change: change.clone(),
@@ -5123,7 +5124,7 @@ fn branch_fork_preserves_committed_lineage_monotonic_steps_dispositions_and_insp
         schema_version: shenko_store::channel::DECISION_SCHEMA_VERSION,
         step_id: step1.step_id,
         output: ParsedOutput {
-            schema_version: shenko_store::channel::OUTPUT_SCHEMA_VERSION,
+            direct_input_ids: Vec::new(), schema_version: shenko_store::channel::OUTPUT_SCHEMA_VERSION,
             step_id: step1.step_id,
             raw_ref: res_ref.clone(),
             text: out_text.into(),

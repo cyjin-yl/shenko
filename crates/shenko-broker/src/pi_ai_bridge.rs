@@ -365,7 +365,7 @@ impl PiAiBridgeProvider {
                 .endpoint_origin
                 .trim_end_matches('/')
                 .to_string(),
-            api_protocol: protocol,
+            api_protocol: protocol.as_str(),
             backend_family: self.profile.backend_family.as_str().to_string(),
             api_version: self.profile.api_version.clone(),
             auth_method,
@@ -820,7 +820,7 @@ struct BridgeRequest {
     mode: String,
     model: String,
     base_url: String,
-    api_protocol: ApiProtocol,
+    api_protocol: &'static str,
     backend_family: String,
     api_version: Option<String>,
     auth_method: AuthMethod,

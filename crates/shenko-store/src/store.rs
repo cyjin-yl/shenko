@@ -1159,7 +1159,8 @@ impl Store {
             return Err(ShenkoError::conflict("S1 requires current recorded result"));
         }
         self.verify_step_objects(step)?;
-        if !self.recorded_model_outcome(step)?.is_complete() {
+        let outcome = self.recorded_model_outcome(step)?;
+        if !outcome.is_complete() {
             return Err(ShenkoError::conflict("S1 requires a complete model result"));
         }
         let decision_ref = step
@@ -1169,7 +1170,7 @@ impl Store {
         let decision: shenko_types::subject::StepDecision =
             serde_json::from_slice(&self.cas.read_object(&decision_ref.digest)?)?;
         if !crate::channel::ADMITTED_DECISION_SCHEMA_VERSIONS.contains(&decision.schema_version)
-            || decision.output.schema_version != crate::channel::OUTPUT_SCHEMA_VERSION
+            || decision.output.schema_version != crate::channel::output_schema_for(&decision.input_plan_ref)
             || decision.output.step_id != step.step_id
             || Some(&decision.output.raw_ref) != step.model_result_ref.as_ref()
             || decision.step_id != step.step_id
@@ -1178,6 +1179,9 @@ impl Store {
             || decision.model_result_ref != step.model_result_ref
         {
             return Err(ShenkoError::conflict("decision/step/successor mismatch"));
+        }
+        if decision.output.schema_version == 6 {
+            self.validate_native_controls(&decision, &outcome)?;
         }
         self.validate_decision_controls(tx, &head, step, &decision)?;
         Ok((head, previous, decision))
@@ -1363,10 +1367,6 @@ impl Store {
             }
         }
         self.enqueue_subject_intents(tx, &head, &step, &decision, commit_ref, false)?;
-        // The raw tool call facts of the committed intents are written in the
-        // SAME transaction as the intent rows themselves, so a rolled back S1
-        // leaves neither behind.
-        self.append_committed_intent_facts(tx, &head, &step, &decision)?;
         // The model result is a whole unit of the durable stream journal,
         // bound to its request/attempt identity and committed with the step:
         // a reconnecting UI or recovering consumer reads it back instead of
@@ -1396,6 +1396,7 @@ impl Store {
         // step. It is settled, never left ready and never left blocked.
         self.settle_semantic_wait_intent(tx, &wait_receipt, seq.0)?;
         self.settle_obligation_intents(tx, &obligation_receipts, seq.0)?;
+        self.append_committed_intent_facts(tx, &head, &step, &decision)?;
         // INSERT 的全局 step_id 主键使后继身份冲突导致整笔回滚。
         insert_step(tx, &successor, seq.0)?;
         head.committed_step_no = step.step_no;
@@ -2073,7 +2074,7 @@ pub fn configure_sqlite(conn: &Connection) -> Result<()> {
 /// 15 adds a frozen child-provider routing table. Older plans have no table
 /// semantics and continue only through their original provider binding.
 pub(crate) fn admitted_input_plan_schema(version: Option<u64>) -> bool {
-    matches!(version, Some(12..=16))
+    matches!(version, Some(12..=18))
 }
 
 pub(crate) fn storage_error(error: impl std::fmt::Display) -> ShenkoError {

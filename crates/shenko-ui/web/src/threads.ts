@@ -197,13 +197,11 @@ registerThreadSource({
       } else if (entry.kind === 'subject_part') {
         const part = entry.props.part as TimelinePart;
         if (!part.content) continue;
-        if (part.committed && replySteps.has(part.step_id)) {
+        if (part.committed && (part.web_content ?? replySteps.has(part.step_id))) {
           flushQuiet();
           messages.push({ key: entry.node_id, from: subject, kind: 'message', at: timelinePartTime(part, projection.steps_inspect?.[part.step_id]), text: part.content, node: entry });
-        } else if (!part.committed && part.stream_id && !part.terminal && (replySteps.has(part.step_id) || hasPendingDirectSubmission)) {
-          // Real durable streamed text for an owner direct reply only; background
-          // or external-channel streams stay in Inspect and never leak into the
-          // owner direct chat preview.
+        } else if (!part.committed && part.stream_id && !part.terminal && (part.web_content ?? (replySteps.has(part.step_id) || hasPendingDirectSubmission))) {
+          flushQuiet();
           messages.push({ key: entry.node_id, from: subject, kind: 'message', at: timelinePartTime(part, projection.steps_inspect?.[part.step_id]), text: part.content, tone: 'pending', node: entry });
         } else {
           quiet += 1;

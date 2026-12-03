@@ -120,7 +120,7 @@ export class TimelineReducer {
       if (streams.length) {
         // S1 covers the whole step. Only one observed attempt can lend its live reasoning.
         const first = streams[0];
-        const committed: TimelinePart = { ...first, content: data.content,
+        const committed: TimelinePart = { ...first, content: data.content, web_content: typeof data.web_content === 'boolean' ? data.web_content : undefined,
           reasoning: typeof data.reasoning === 'string' ? data.reasoning : undefined,
           next_chunk_seq: data.chunk_seq + 1, recorded_at: recordedAt, commit_ref: data.commit_ref,
           part_revision: data.part_revision, step: data.step, step_id: data.step_id,
@@ -170,6 +170,7 @@ export class TimelineReducer {
     const appended = data.content;
     if (existing) {
       existing.content += appended;
+      if (typeof data.web_content === 'boolean') existing.web_content = data.web_content;
       existing.next_chunk_seq += 1;
       existing.part_revision = data.part_revision;
       existing.observed_at = typeof data.observed_at === 'string' ? data.observed_at : existing.observed_at;
@@ -189,6 +190,7 @@ export class TimelineReducer {
       if (!isStream) this.effects.noteFreshlyCommitted();
       const part: TimelinePart = {
         role: 'subject',
+        web_content: typeof data.web_content === 'boolean' ? data.web_content : undefined,
         content: appended,
         message_id: data.message_id,
         part_id: data.part_id,

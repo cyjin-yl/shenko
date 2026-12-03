@@ -40,6 +40,8 @@ use crate::stream::StreamSink;
 /// chunks carry their own `terminal` flag in the stream DTO).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimelineMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_content: Option<bool>,
     pub schema_version: u32,
     #[serde(rename = "type")]
     pub kind: String,
@@ -76,6 +78,7 @@ fn committed_timeline_message(out: OutboxMessage, replayed: bool) -> TimelineMes
     let step_id = out.step_id.to_string();
     let commit_ref = out.commit_ref.to_string();
     TimelineMessage {
+        web_content: match out.kind.as_str() { "web_content" => Some(true), "inspect_content" => Some(false), _ => None },
         schema_version: 2,
         kind: "timeline_part".to_string(),
         role: "subject".to_string(),
@@ -1479,7 +1482,7 @@ mod tests {
                 schema_version: 9,
                 step_id: step1_id,
                 output: ParsedOutput {
-                    schema_version: 1,
+                    direct_input_ids: Vec::new(), schema_version: 1,
                     step_id: step1_id,
                     raw_ref: seed.clone(),
                     text: "第一轮已提交".into(),

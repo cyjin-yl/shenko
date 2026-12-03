@@ -6,7 +6,7 @@ use std::fmt;
 use uuid::Uuid;
 
 /// 全局唯一标识，基于 UUIDv4。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
 #[serde(transparent)]
 pub struct EntityId(pub Uuid);
 

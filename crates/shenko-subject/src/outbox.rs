@@ -33,6 +33,47 @@ pub struct OutboxMessage {
     pub identity_revision: Option<u64>,
 }
 
+/// 输入选择和任务出生都由账本确定。只有正在继续的工具回合继承上一轮的直聊来源。
+pub(super) fn direct_inputs(store: &shenko_store::Store, head: &shenko_types::subject::SubjectBranchHead,
+    events: &[shenko_types::inbox::InboxEvent]) -> Result<Vec<shenko_types::ids::EntityId>, shenko_types::error::ShenkoError> {
+    use shenko_types::{error::ShenkoError, inbox::{InboxEventKind, WEB_INPUT_SOURCE}, subject::StepDecision, task::TaskResult};
+    let mut ids: std::collections::BTreeSet<_> = events.iter().filter(|event| event.source == WEB_INPUT_SOURCE
+        && event.kind == InboxEventKind::Message && event.payload.get("submission_id").is_some())
+        .map(|event| event.event_id).collect();
+    let mut parents = std::collections::BTreeSet::new();
+    if let Some(step) = head.committed_step_id { parents.insert((head.branch_id.0, step)); }
+    else if let Some(fork) = store.subject_branch_fork(head.branch_id.clone())? && let Some(step) = fork.parent_head.committed_step_id {
+        parents.insert((fork.parent_head.branch_id.0, step));
+    }
+    for event in events.iter().filter(|e| e.source == "native-child" && e.kind == InboxEventKind::TaskResult) {
+        let result: TaskResult = serde_json::from_value(event.payload.clone())?;
+        let task = store.external_task(result.task_id).map_err(|err| ShenkoError::storage(err.to_string()))?;
+        if task.agent_id == head.agent_id && let Some(step) = task.created_by_step_id { parents.insert((head.branch_id.0, step)); }
+    }
+    for (branch, id) in parents {
+        if let Some(step) = store.get_step(&shenko_types::ids::BranchId(branch), id)?
+            && step.input_plan_ref.as_ref().is_some_and(|r| matches!(r.codec.major, 17 | 18))
+            && let Some(reference) = step.decision_ref {
+            let decision: StepDecision = serde_json::from_slice(&store.cas.read_object(&reference.digest)?)?;
+            let waits_for_result = decision.output.controls.iter().any(|control| matches!(control.action,
+                shenko_types::output::OutputAction::Delegate { .. } | shenko_types::output::OutputAction::DelegateModel { .. }
+                | shenko_types::output::OutputAction::Remember { .. } | shenko_types::output::OutputAction::Reply { .. }));
+            if waits_for_result || decision.output.text.trim().is_empty() && !decision.output.controls.is_empty() {
+                ids.extend(decision.output.direct_input_ids);
+            }
+        }
+    }
+    Ok(ids.into_iter().collect())
+}
+
+pub(super) fn content_kind(output: &shenko_types::output::ParsedOutput) -> &'static str {
+    match (output.schema_version, output.direct_input_ids.is_empty()) {
+        (6, false) => "web_content",
+        (6, true) => "inspect_content",
+        _ => "thought",
+    }
+}
+
 /// Replayable committed-only projection. Stable IDs let transports de-duplicate
 /// a repeated snapshot independently of effect dispatch.
 pub fn committed_after(
@@ -50,7 +91,7 @@ pub fn committed_after(
                 .identity_receipt(step.step_id)?
                 .and_then(|r| r.outcome.revision());
             Ok(OutboxMessage {
-                kind: "thought".into(),
+                kind: content_kind(&decision.output).into(),
                 step: step.step_no,
                 step_id: step.step_id,
                 commit_ref: step

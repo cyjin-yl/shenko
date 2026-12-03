@@ -123,6 +123,8 @@ impl<'a> OutputSource<'a> {
 
 /// The sealed format version of a publication target.
 pub const PUBLICATION_TARGET_SCHEMA_VERSION: u32 = 2;
+/// 平台引用由独立参数携带，正文不参与选择原消息。
+pub const STRUCTURED_PUBLICATION_TARGET_VERSION: u32 = 3;
 
 /// Resolved reply destination: which registered channel, which of its
 /// audience kinds and which account scope a reply control addresses.
@@ -139,7 +141,7 @@ pub const PUBLICATION_TARGET_SCHEMA_VERSION: u32 = 2;
 /// `kind:"<channel>_<audience>"` form) are NOT accepted by this reader —
 /// they are converted by the explicit Store migration, which writes the
 /// versioned successor. There is no unversioned alias.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PublicationTarget {
     pub schema_version: u32,
     pub channel: String,
@@ -152,6 +154,9 @@ pub struct PublicationTarget {
     pub account: String,
     pub tenant: Option<String>,
     pub conversation: Option<String>,
+    /// 原消息的平台 ID，与会话及新发消息的回执 ID 各自独立。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_message_id: Option<String>,
 }
 
 impl PublicationTarget {
@@ -170,6 +175,7 @@ impl PublicationTarget {
             account: account.into(),
             tenant: None,
             conversation: None,
+            reply_to_message_id: None,
         }
     }
 
@@ -181,6 +187,13 @@ impl PublicationTarget {
     ) -> Self {
         self.tenant = tenant;
         self.conversation = conversation;
+        self
+    }
+
+    /// 标记这次发送以结构化参数选择原消息。省略时表示向会话主动发言。
+    pub fn with_message_reference(mut self, message_id: Option<String>) -> Self {
+        self.schema_version = STRUCTURED_PUBLICATION_TARGET_VERSION;
+        self.reply_to_message_id = message_id;
         self
     }
 
@@ -220,6 +233,7 @@ impl PublicationTarget {
             account: String::new(),
             tenant: None,
             conversation: None,
+            reply_to_message_id: None,
                 })
     }
 }
@@ -241,9 +255,11 @@ impl<'de> Deserialize<'de> for PublicationTarget {
             tenant: Option<String>,
             #[serde(default)]
             conversation: Option<String>,
+            #[serde(default)]
+            reply_to_message_id: Option<String>,
         }
         let repr = Repr::deserialize(deserializer)?;
-        if repr.schema_version != PUBLICATION_TARGET_SCHEMA_VERSION {
+        if !matches!(repr.schema_version, PUBLICATION_TARGET_SCHEMA_VERSION | STRUCTURED_PUBLICATION_TARGET_VERSION) {
             return Err(serde::de::Error::custom(format!(
                 "unsupported publication target schema version {}",
                 repr.schema_version
@@ -254,6 +270,10 @@ impl<'de> Deserialize<'de> for PublicationTarget {
                 "publication target needs channel, kind and id",
             ));
         }
+        if repr.reply_to_message_id.as_ref().is_some_and(|id| id.trim().is_empty()
+            || repr.schema_version != STRUCTURED_PUBLICATION_TARGET_VERSION || repr.account.is_empty()) {
+            return Err(serde::de::Error::custom("invalid scoped message reference"));
+        }
         Ok(Self {
             schema_version: repr.schema_version,
             channel: repr.channel,
@@ -262,6 +282,7 @@ impl<'de> Deserialize<'de> for PublicationTarget {
             account: repr.account,
             tenant: repr.tenant,
             conversation: repr.conversation,
+            reply_to_message_id: repr.reply_to_message_id,
         })
     }
 }
@@ -357,7 +378,7 @@ mod tests {
 /// One tool the child may call. It names a registered native definition; the
 /// runtime binds the real handler, its authority and its own execution
 /// contract. An authored kind is not a capability until the registry has it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelChildTool {
     pub kind: String,
@@ -366,7 +387,7 @@ pub struct ModelChildTool {
 
 /// One authored context block. The child receives it with its own label, so
 /// the delegator can hand over material without editing the child's prompt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelChildContext {
     pub label: String,
@@ -375,7 +396,7 @@ pub struct ModelChildContext {
 
 /// The child's own finite budget. It is allocated by the delegator; a nested
 /// child may only receive what its parent has left.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelChildBudget {
     /// Output tokens the whole run may reserve across all of its steps.
@@ -390,7 +411,7 @@ pub struct ModelChildBudget {
 /// binds it to the child's own task identity at freeze time; the channel
 /// plugin interprets the target. Without such a grant the child cannot
 /// publish: an ordinary child has no outbound authority.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelChildReplyGrant {
     /// The resolved destination. The channel plugin owns this namespace.
@@ -471,7 +492,7 @@ impl ModelChildBudget {
 /// number: it is not mechanically capped by the delegating step's single-turn
 /// output cap. Only real transport facts and the child's own
 /// budget bound it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelChildSpec {
     pub goal: String,
@@ -551,7 +572,7 @@ impl ModelChildSpec {
 
 /// Authored disposition of one durable input event. The sealed decision binds
 /// it to the exact event selected into this step's S0.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DispositionSpec {
     pub event_id: EntityId,
@@ -567,7 +588,7 @@ pub struct DispositionSpec {
 
 /// A durable obligation the subject takes on: it stays ready and is read
 /// back into a later S0 until completed or explicitly cancelled.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObligationSpec {
     pub description: String,
@@ -584,7 +605,7 @@ pub struct ObligationSpec {
 }
 
 /// Authored dialogue turn to a durable task (usually a model child).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DialogueSpec {
     pub target_task_id: EntityId,
@@ -600,7 +621,7 @@ pub struct DialogueSpec {
 /// The subject's own attention decision (do-not-disturb and back). A switch
 /// off requires the sources it silences and a review time; it is never an
 /// unbounded silent switch.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttentionSpec {
     pub state: crate::subject::AttentionState,
@@ -614,7 +635,7 @@ pub struct AttentionSpec {
 /// The subject's adoption of one live steer that was carried into this
 /// step's sealed request. The submission key must name a steer that was
 /// actually selected into this S0; the store re-checks that binding at S1.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SteerSpec {
     pub submission_id: String,
@@ -624,7 +645,7 @@ pub struct SteerSpec {
 /// external effect stays unknown, and the subject records why it can keep
 /// working with that residue. It never claims the effect did not happen
 /// (X11), so there is no "resolved" authored here.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReconcileSpec {
     /// A case that was actually carried into this step's S0.
@@ -638,12 +659,39 @@ pub struct ReconcileSpec {
     pub remaining_impact: String,
 }
 
+/// 这项约定只管主体自己向一个会话发言。来源由封存输入的信封绑定。
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParticipationSpec {
+    /// 作出这项判断所依据的本轮入站消息 event_id。
+    pub event_id: EntityId,
+    pub state: ParticipationState,
+    pub reason: String,
+}
+
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParticipationState { Listen, Speak }
+
+impl ParticipationSpec {
+    pub fn target(&self, events: &[crate::inbox::InboxEvent]) -> Option<PublicationTarget> {
+        let event = events.iter().find(|event| event.event_id == self.event_id && event.kind == crate::inbox::InboxEventKind::Message)?;
+        let envelope = crate::channel::ChannelEnvelope::deserialize(&event.payload).ok()?;
+        let endpoint = envelope.reply_target?;
+        if envelope.schema_version != 1 || envelope.message_id.is_empty() || endpoint.account.is_empty()
+            || envelope.account != endpoint.account || envelope.tenant != endpoint.tenant
+            || envelope.conversation != endpoint.conversation || endpoint.id.is_empty() || endpoint.kind.is_empty() { return None; }
+        Some(PublicationTarget::new(envelope.provider, endpoint.kind, endpoint.id, endpoint.account)
+            .with_scope(endpoint.tenant, endpoint.conversation))
+    }
+}
+
 /// One policy request the subject makes of its own runtime.
 ///
 /// The kinds here are the ones no dispatcher serves yet: the request is
 /// recorded as an unbound capability gap, never as a refusal, and the subject
 /// can see it in its next step (G57).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicySpec {
     /// Which policy the subject is asking about.
@@ -653,7 +701,7 @@ pub struct PolicySpec {
 }
 
 /// The policy requests a subject may make.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyRequestKind {
     /// How the subject's own compute is shared between its work and its
@@ -668,6 +716,8 @@ pub enum PolicyRequestKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum OutputAction {
+    /// 该调用在取得执行权之前被拒绝，按原 ID 向下一轮交付原因。
+    ToolError { reason: String },
     Reply {
         target: PublicationTarget,
         text: String,
@@ -710,6 +760,7 @@ pub enum OutputAction {
     Dialogue {
         spec: DialogueSpec,
     },
+    Participation { spec: ParticipationSpec },
     /// Attention switch (do-not-disturb / resume).
     Dnd {
         spec: AttentionSpec,
@@ -758,6 +809,9 @@ pub struct OutputControl {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParsedOutput {
+    /// 本次可见正文所属的网页输入。工具后继步骤沿用发起请求的输入身份。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_input_ids: Vec<EntityId>,
     pub schema_version: u32,
     pub step_id: EntityId,
     pub raw_ref: ObjectRef,

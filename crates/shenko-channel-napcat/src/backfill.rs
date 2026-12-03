@@ -27,7 +27,7 @@ use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use crate::client::OneBotAction;
+use crate::client::{ContactQuery, OneBotAction};
 use crate::spool::{GapStatus, IngressGap, IngressSpool, Ingested};
 
 /// Maximum number of recent conversations requested from `get_recent_contact`.
@@ -125,10 +125,11 @@ where
     let mut collected: Vec<Value> = Vec::new();
     let mut chats_checked = 0usize;
 
+    let recent = ContactQuery::Recent { count: BACKFILL_RECENT_CONTACT_LIMIT };
     let recent_response = query_inline(
         ws_stream,
-        "get_recent_contact",
-        json!({ "count": BACKFILL_RECENT_CONTACT_LIMIT }),
+        recent.action(),
+        recent.params(),
         total_deadline,
         &mut live_buffer,
         cancel,
@@ -197,24 +198,11 @@ where
         }
         chats_checked += 1;
 
-        let (action, params) = match candidate.kind {
-            ChatKind::Group => (
-                "get_group_msg_history",
-                json!({
-                    "group_id": candidate.peer_uin.to_string(),
-                    "count": BACKFILL_MESSAGES_PER_CHAT,
-                    "reverse_order": false,
-                }),
-            ),
-            ChatKind::Private => (
-                "get_friend_msg_history",
-                json!({
-                    "user_id": candidate.peer_uin.to_string(),
-                    "count": BACKFILL_MESSAGES_PER_CHAT,
-                    "reverse_order": false,
-                }),
-            ),
+        let query = match candidate.kind {
+            ChatKind::Group => ContactQuery::GroupHistory { group_id: candidate.peer_uin, count: BACKFILL_MESSAGES_PER_CHAT, message_seq: None },
+            ChatKind::Private => ContactQuery::PrivateHistory { user_id: candidate.peer_uin, count: BACKFILL_MESSAGES_PER_CHAT, message_seq: None },
         };
+        let (action, params) = (query.action(), query.params());
 
         match query_inline(
             ws_stream,
@@ -431,27 +419,7 @@ fn select_chat_candidates(entries: &[Value], cutoff_ts: i64) -> Vec<ChatCandidat
     let mut seen: HashSet<(ChatKind, u64)> = HashSet::new();
     let mut out = Vec::new();
     for entry in entries {
-        let Some(peer_uin) = entry
-            .get("peerUin")
-            .or_else(|| entry.get("peer_uin"))
-            .and_then(parse_u64)
-            .filter(|id| *id > 0)
-        else {
-            continue;
-        };
-        let latest_msg = entry
-            .get("lastestMsg")
-            .or_else(|| entry.get("latestMsg"))
-            .filter(|v| v.is_object())
-            .cloned();
-        let Some(kind) = classify_chat_kind(entry, latest_msg.as_ref()) else {
-            continue;
-        };
-        let msg_time = entry
-            .get("msgTime")
-            .or_else(|| entry.get("msg_time"))
-            .and_then(parse_i64)
-            .or_else(|| latest_msg.as_ref().and_then(message_time_secs));
+        let Some((kind, peer_uin, msg_time, latest_msg)) = recent_entry(entry) else { continue; };
         if msg_time.is_some_and(|ts| ts < cutoff_ts) {
             continue;
         }
@@ -459,11 +427,27 @@ fn select_chat_candidates(entries: &[Value], cutoff_ts: i64) -> Vec<ChatCandidat
             out.push(ChatCandidate {
                 kind,
                 peer_uin,
-                latest_msg,
+                latest_msg: latest_msg.cloned(),
             });
         }
     }
     out
+}
+
+fn recent_entry(entry: &Value) -> Option<(ChatKind, u64, Option<i64>, Option<&Value>)> {
+    let peer = entry.get("peerUin").or_else(|| entry.get("peer_uin")).and_then(parse_u64).filter(|id| *id > 0)?;
+    let latest = entry.get("lastestMsg").or_else(|| entry.get("latestMsg")).filter(|v| v.is_object());
+    let kind = classify_chat_kind(entry, latest)?;
+    let time = entry.get("msgTime").or_else(|| entry.get("msg_time")).and_then(parse_i64)
+        .or_else(|| latest.and_then(message_time_secs));
+    Some((kind, peer, time, latest))
+}
+
+/// 与补录使用同一份平台会话标识和时间解码。列表只公开会话坐标。
+pub fn recent_conversation(entry: &Value) -> Option<Value> {
+    let (kind, peer, time, _) = recent_entry(entry)?;
+    Some(json!({"audience": match kind { ChatKind::Group => "group", ChatKind::Private => "private" },
+        "id": peer.to_string(), "occurred_at": time.and_then(|ts| DateTime::from_timestamp(ts, 0))}))
 }
 
 fn classify_chat_kind(entry: &Value, latest_msg: Option<&Value>) -> Option<ChatKind> {

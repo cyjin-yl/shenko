@@ -140,18 +140,10 @@ async function readBoundedErrorBody(response) {
 }
 
 function mapApiProtocol(protocol) {
-  switch (protocol) {
-    case "openai_completions":
-      return "openai-completions";
-    case "openai_responses":
-      return "openai-responses";
-    case "anthropic_messages":
-      return "anthropic-messages";
-    case "google_generative_ai":
-      return "google-generative-ai";
-    default:
-      return "openai-completions";
+  if (["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"].includes(protocol)) {
+    return protocol;
   }
+  throw makeWireError("unsupported_api_protocol", String(protocol));
 }
 
 function mapStopReasonToWire(protocol, stopReason) {
@@ -159,22 +151,22 @@ function mapStopReasonToWire(protocol, stopReason) {
     return "";
   }
   switch (protocol) {
-    case "anthropic_messages":
+    case "anthropic-messages":
       if (stopReason === "stop") return "end_turn";
       if (stopReason === "length") return "max_tokens";
       if (stopReason === "toolUse") return "tool_use";
       return String(stopReason);
-    case "openai_responses":
+    case "openai-responses":
       if (stopReason === "stop") return "completed";
       if (stopReason === "length") return "max_output_tokens";
       if (stopReason === "toolUse") return "tool_calls";
       return String(stopReason);
-    case "google_generative_ai":
+    case "google-generative-ai":
       if (stopReason === "stop") return "STOP";
       if (stopReason === "length") return "MAX_TOKENS";
       if (stopReason === "toolUse") return "STOP";
       return String(stopReason);
-    case "openai_completions":
+    case "openai-completions":
     default:
       if (stopReason === "stop") return "stop";
       if (stopReason === "length") return "length";
@@ -327,7 +319,7 @@ function normalizeUsageForShenko(piUsage, request) {
   // itself separates input_tokens from cache_read_input_tokens.
   let inputTokens = null;
   if (hasInput) {
-    if (request.api_protocol === "anthropic_messages") {
+    if (request.api_protocol === "anthropic-messages") {
       inputTokens = Math.max(0, Math.trunc(piUsage.input));
     } else {
       const cached = hasCacheRead ? Math.max(0, Math.trunc(piUsage.cacheRead)) : 0;
@@ -425,7 +417,7 @@ async function main() {
         headers.delete("authorization");
       }
     }
-    if (request.api_protocol === "anthropic_messages" && request.api_version) {
+    if (request.api_protocol === "anthropic-messages" && request.api_version) {
       headers.set("anthropic-version", request.api_version);
     }
     nextInit.headers = headers;
@@ -477,7 +469,7 @@ async function main() {
   };
 
   const modelHeaders = {};
-  if (request.api_protocol === "anthropic_messages" && request.api_version) {
+  if (request.api_protocol === "anthropic-messages" && request.api_version) {
     modelHeaders["anthropic-version"] = request.api_version;
   }
   if (request.auth_method === "api_key_header" && apiKey) {

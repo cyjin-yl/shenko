@@ -328,11 +328,14 @@ impl NativeChildService {
     }
 
     fn frozen_handler(&self, task: &TaskRecord) -> Option<RegisteredHandler> {
-        if !memo_flag(task, NATIVE_CHILD) { return self.handler(&task.kind, task.definition_version); }
+        if !memo_flag(task, NATIVE_CHILD) && task.implementation_ref.plugin_id == EntityId::nil() {
+            return self.handler(&task.kind, task.definition_version);
+        }
         self.registry.read().handlers.get(&(task.kind.clone(), task.definition_version,
             task.implementation_ref.artifact_digest.clone())).filter(|registered|
                 !registered.recovery_only
-                && registered.descriptor.implementation_ref.plugin_id == task.implementation_ref.plugin_id).cloned()
+                && registered.descriptor.implementation_ref.plugin_id == task.implementation_ref.plugin_id
+                && (memo_flag(task, NATIVE_CHILD) || registered.descriptor.implementation_ref == task.implementation_ref)).cloned()
     }
 
     /// A historical reader can only query a genuine durable original attempt.
@@ -785,6 +788,23 @@ impl NativeChildService {
             .keys()
             .cloned()
             .collect()
+    }
+
+    /// 一次读取同一注册快照的当前条目。历史 reader 不向模型授予新调用。
+    pub(crate) fn offered_tools(&self, allowed: Option<&[shenko_types::output::ModelChildTool]>) -> Vec<shenko_types::tool::OfferedTool> {
+        use shenko_types::tool::{OfferedTool, ToolExecutor, provider_tool_name};
+        let registry = self.registry.read();
+        registry.current.iter().filter_map(|((kind, version), digest)| {
+            if allowed.is_some_and(|grants| !grants.iter().any(|grant| grant.kind == *kind && grant.definition_version == *version)) { return None; }
+            let registered = registry.handlers.get(&(kind.clone(), *version, digest.clone()))?;
+            let descriptor = &registered.descriptor;
+            Some(OfferedTool {
+                name: provider_tool_name("task", kind, *version),
+                description: descriptor.prompt_section.as_ref().map_or_else(|| kind.clone(), |section| format!("{kind} v{version}\n{section}")),
+                parameters: registered.handler.input_schema(),
+                executor: ToolExecutor::Native { kind: kind.clone(), definition_version: *version, implementation: descriptor.implementation_ref.clone() },
+            })
+        }).collect()
     }
 
     /// The runtime handle a finite model child receives. It is this very

@@ -1082,6 +1082,21 @@ fn parse_runtime_error(event_id: String, data: &str, created_at: &str) -> StepRu
     }
 }
 
+fn append_prompt_sections(output: &mut Vec<StepSystemPrompt>, kind: &str, label: &str, text: &str, source: Option<&Value>) {
+    use shenko_types::subject::SystemPromptSection;
+    let sections = source.and_then(|s| serde_json::from_value::<Vec<SystemPromptSection>>(s.clone()).ok());
+    let Some(sections) = sections.filter(|sections| SystemPromptSection::covers(sections, text)) else {
+        output.push(StepSystemPrompt { kind: kind.into(), label: label.into(), text: text.into(), inserted_by: None, reason: None });
+        return;
+    };
+    let mut start = 0;
+    for section in sections {
+        output.push(StepSystemPrompt { kind: kind.into(), label: section.label, inserted_by: Some(section.source),
+            text: text[start..section.end_byte].into(), reason: None });
+        start = section.end_byte;
+    }
+}
+
 fn extract_step_s0_facts(frozen: &Value) -> (Vec<StepPerturbation>, Vec<StepSystemPrompt>) {
     let mut inputs = Vec::new();
     if let Some(events) = frozen.get("events").and_then(Value::as_array) {
@@ -1167,22 +1182,8 @@ fn extract_step_s0_facts(frozen: &Value) -> (Vec<StepPerturbation>, Vec<StepSyst
     if let Some(sys) = frozen.pointer("/payload/system_prompt").and_then(Value::as_str)
         && !sys.trim().is_empty()
     {
-        let sections = frozen.pointer("/context/payload_layout/system_sections")
-            .and_then(|value| serde_json::from_value::<Vec<shenko_types::subject::SystemPromptSection>>(value.clone()).ok());
-        let mut start = 0;
-        if let Some(sections) = sections {
-            for section in sections {
-                let Some(text) = sys.get(start..section.end_byte).filter(|part| !part.is_empty()) else { break };
-                system_prompts.push(StepSystemPrompt { kind: "system_prompt".into(), label: section.label,
-                    inserted_by: Some(section.source), text: text.into(), reason: None });
-                start = section.end_byte;
-            }
-        }
-        if start != sys.len() {
-            system_prompts.clear();
-            system_prompts.push(StepSystemPrompt { kind: "system_prompt".into(), label: "系统提示".into(),
-                text: sys.into(), inserted_by: None, reason: None });
-        }
+        append_prompt_sections(&mut system_prompts, "system_prompt", "系统提示", sys,
+            frozen.pointer("/context/payload_layout/system_sections"));
     }
     // A selected chat message or a correction is not the runtime's own turn boundary.
     if let Some(messages) = frozen.pointer("/payload/messages").and_then(Value::as_array)
@@ -1191,10 +1192,18 @@ fn extract_step_s0_facts(frozen: &Value) -> (Vec<StepPerturbation>, Vec<StepSyst
     {
         let idle = layout.get("idle_message_count").and_then(Value::as_u64).unwrap_or(0);
         let contributions = layout.get("contribution_message_count").and_then(Value::as_u64).unwrap_or(0);
+        let sections = layout.get("step_context_sections").filter(|value| value.as_array().is_some_and(|array| !array.is_empty()));
+        if let Some(sections) = sections
+            && let Some(index) = history.checked_add(idle).and_then(|i| usize::try_from(i).ok())
+            && let Some(msg) = messages.get(index).filter(|msg| msg["role"] == "user")
+            && let Some(text) = msg.pointer("/parts/0/text").and_then(Value::as_str)
+        {
+            append_prompt_sections(&mut system_prompts, "step_context", "本轮运行记录", text, Some(sections));
+        }
         let section = if idle == 1 {
             Some((history, "空闲续推", "shenko-subject · idle_perception"))
         } else if layout.get("fresh_turn_boundary") == Some(&Value::Bool(true)) {
-            history.checked_add(contributions).map(|idx| (idx, "本轮结束边界", "shenko-subject · context_projection"))
+            history.checked_add(u64::from(sections.is_some())).and_then(|i| i.checked_add(contributions)).map(|idx| (idx, "本轮结束边界", "shenko-subject · context_projection"))
         } else { None };
         if let Some((index, label, source)) = section
             && let Some(msg) = usize::try_from(index).ok().and_then(|i| messages.get(i))
@@ -1520,7 +1529,7 @@ mod tests {
         let decision = StepDecision {
             schema_version: crate::channel::DECISION_SCHEMA_VERSION, step_id,
             output: ParsedOutput {
-                schema_version: crate::channel::OUTPUT_SCHEMA_VERSION, step_id,
+                direct_input_ids: Vec::new(), schema_version: crate::channel::OUTPUT_SCHEMA_VERSION, step_id,
                 raw_ref: original.clone(), text: "PRIVATE_OTHER_OUTPUT".into(), controls: vec![],
             },
             identity_intent: None, input_plan_ref: original, model_result_ref: None,

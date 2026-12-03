@@ -31,7 +31,7 @@ export function saveTimelineHistory(scope: string, state: UiState): void {
   try {
     const subject = scope.split('/')[0];
     const parts = state.timeline.filter(p => p.committed && p.terminal).slice(-100).map(p => ({
-      role: p.role, committed: true, terminal: true, gap: false, step: p.step, step_id: p.step_id,
+      role: p.role, web_content: p.web_content, committed: true, terminal: true, gap: false, step: p.step, step_id: p.step_id,
       message_id: p.message_id, part_id: p.part_id, part_revision: p.part_revision, commit_ref: p.commit_ref,
       commit_seq: p.commit_seq, recorded_at: p.recorded_at ?? state.steps_inspect[p.step_id]?.committed_at ?? undefined,
       content: p.content, next_chunk_seq: p.next_chunk_seq, observed_at: '',

@@ -42,8 +42,24 @@ fn partitions(plan: &Value) -> Result<(usize, usize, usize), ShenkoError> {
         None => false,
         Some(value) => value.as_bool().ok_or_else(|| invalid("invalid fresh turn boundary"))?,
     };
+    let sections: Vec<shenko_types::subject::SystemPromptSection> = match layout.get("step_context_sections") {
+        Some(value) => serde_json::from_value(value.clone())?,
+        None => Vec::new(),
+    };
+    let step_context = !sections.is_empty();
+    if step_context {
+        let msg = history.checked_add(idle).and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| messages(plan).ok()?.get(i)).ok_or_else(|| invalid("missing step context"))?;
+        let parts = msg["parts"].as_array().ok_or_else(|| invalid("missing step context parts"))?;
+        let text = msg.pointer("/parts/0/text").and_then(Value::as_str).ok_or_else(|| invalid("missing step context text"))?;
+        if msg["role"] != "user" || parts.len() != 1 || parts[0]["type"] != "text"
+            || !shenko_types::subject::SystemPromptSection::covers(&sections, text) {
+            return Err(invalid("invalid step context provenance"));
+        }
+    }
     let tail = history
         .checked_add(idle)
+        .and_then(|value| value.checked_add(u64::from(step_context)))
         .and_then(|value| value.checked_add(contribution))
         .and_then(|value| value.checked_add(u64::from(fresh_boundary)))
         .and_then(|value| usize::try_from(value).ok())
@@ -88,7 +104,7 @@ impl Store {
         }
         let parent_ref = previous.input_plan_ref.as_ref().ok_or_else(|| invalid("parent seal missing"))?;
         let parent = sealed_json(self, parent_ref)?;
-        let current_format = matches!(parent["schema_version"].as_u64(), Some(14..=16));
+        let current_format = matches!(parent["schema_version"].as_u64(), Some(14..=18));
         let mut observed = parent.clone();
         let mut prior_pinned_corrections = 0;
         while prior_pinned_corrections < MAX_PINNED_CONTROL_CORRECTIONS {
@@ -192,7 +208,7 @@ impl Store {
                 "correction cannot downgrade or reinterpret its parent's schema",
             ));
         }
-        if !matches!(version, Some(14..=16)) {
+        if !matches!(version, Some(14..=18)) {
             return Ok(());
         }
         if [next_ref, parent_ref].iter().any(|reference| {
@@ -239,6 +255,8 @@ impl Store {
             "events",
             "provider_binding",
             "child_provider_bindings",
+            "offered_tools",
+            "direct_input_ids",
             "provider_selection",
             "identity",
             "identity_provider_revision",
@@ -277,7 +295,7 @@ impl Store {
         let (next_prefix, next_history, next_tail) = partitions(&next)?;
         let parent_messages = messages(&parent)?;
         let next_messages = messages(&next)?;
-        for field in ["message_timestamps", "native_history_reasoning", "require_output_end"] {
+        for field in ["message_timestamps", "native_history_reasoning", "native_history_tools", "require_output_end"] {
             let path = format!("/context/payload_layout/{field}");
             let old = parent.pointer(&path);
             let new = next.pointer(&path);
@@ -287,9 +305,11 @@ impl Store {
                 return Err(invalid("original message projection changed"));
             }
         }
-        let sections = "/context/payload_layout/system_sections";
-        if parent.pointer(sections) != next.pointer(sections) {
-            return Err(invalid("pinned system prompt provenance changed"));
+        for field in ["system_sections", "step_context_sections"] {
+            let path = format!("/context/payload_layout/{field}");
+            if parent.pointer(&path) != next.pointer(&path) {
+                return Err(invalid("pinned prompt provenance changed"));
+            }
         }
         let boundary = "/context/payload_layout/fresh_turn_boundary";
         if parent.pointer(boundary).and_then(Value::as_bool).unwrap_or(false)
@@ -317,19 +337,8 @@ impl Store {
         let output = String::from_utf8(output).map_err(storage_error)?;
         let mut tail = parent_messages[parent_tail..].to_vec();
         let native = parent.pointer("/context/payload_layout/native_history_reasoning") == Some(&Value::Bool(true));
-        let reasoning = if native { self.recorded_model_outcome(previous)?.chat_reasoning_for_result(&output) } else { None };
-        let parts = match reasoning {
-            Some(text) => {
-                let mut parts = vec![serde_json::json!({"type":"thinking","text":text})];
-                if !output.is_empty() && output.trim().is_empty() {
-                    parts.push(serde_json::json!({"type":"text","text":output}));
-                }
-                parts
-            }
-            None => vec![serde_json::json!({"type":"text","text":output})],
-        };
-        tail.push(serde_json::json!({"role":"assistant","parts":parts}));
-        tail.push(serde_json::json!({"role":"user","parts":[{"type":"text","text":crate::control_rejection_feedback(rejection)}]}));
+        let tools = parent.pointer("/context/payload_layout/native_history_tools") == Some(&Value::Bool(true));
+        tail.extend(crate::control_correction_messages(&self.recorded_model_outcome(previous)?, &output, tools, native, rejection));
         if next_messages[next_tail..] != tail
             || observation
                 .get("tail_message_count")

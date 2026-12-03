@@ -65,18 +65,29 @@ CREATE INDEX IF NOT EXISTS idx_inspect_reasoning_replay ON inspect_reasoning_par
 #[serde(rename_all = "snake_case")]
 pub enum OutputPartKind {
     PublicText,
+    /// 新协议把可见正文直接交给网页直聊。
+    WebContent,
+    InspectContent,
 }
 
 impl OutputPartKind {
+    pub fn direct(self) -> Option<bool> {
+        match self { Self::WebContent => Some(true), Self::InspectContent => Some(false), Self::PublicText => None }
+    }
+
     fn as_str(&self) -> &'static str {
         match self {
             OutputPartKind::PublicText => "public_text",
+            OutputPartKind::WebContent => "web_content",
+            OutputPartKind::InspectContent => "inspect_content",
         }
     }
 
     fn parse(value: &str) -> Result<Self, ShenkoError> {
         match value {
             "public_text" => Ok(OutputPartKind::PublicText),
+            "web_content" => Ok(OutputPartKind::WebContent),
+            "inspect_content" => Ok(OutputPartKind::InspectContent),
             other => Err(ShenkoError::storage(format!(
                 "unknown stored output part kind {other}"
             ))),
@@ -189,9 +200,9 @@ impl Store {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage_error)?;
-        let existing: Option<(String, i64)> = tx
+        let existing: Option<(String, i64, String, String, String, String, bool)> = tx
             .query_row(
-                "SELECT content, commit_seq FROM subject_output_parts
+                "SELECT content, commit_seq, content_kind, request_id, attempt_id, part_revision, terminal FROM subject_output_parts
                  WHERE agent_id=?1 AND stream_id=?2 AND message_id=?3
                    AND part_id=?4 AND chunk_seq=?5",
                 params![
@@ -201,12 +212,13 @@ impl Store {
                     part.part_id,
                     part.chunk_seq as i64,
                 ],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
             )
             .optional()
             .map_err(storage_error)?;
-        if let Some((content, seq)) = existing {
-            if content == part.content {
+        if let Some((content, seq, kind, request, attempt, revision, terminal)) = existing {
+            if content == part.content && kind == part.kind.as_str() && request == part.request_id.to_string()
+                && attempt == part.attempt_id.to_string() && revision == part.part_revision && terminal == part.terminal {
                 tx.commit().map_err(storage_error)?;
                 return Ok(OutputPartAdmission::Replayed(CommitRef::new(
                     self.ledger.ledger_id(),

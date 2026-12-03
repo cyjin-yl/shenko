@@ -9,6 +9,7 @@ license.workspace = true
 test-support = []
 
 [dependencies]
+schemars.workspace = true
 shenko-types = { path = "../shenko-types" }
 shenko-quota = { path = "../shenko-quota" }
 rusqlite = { workspace = true }
