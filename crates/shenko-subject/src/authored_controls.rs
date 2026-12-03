@@ -169,6 +169,21 @@ pub(super) fn parse_policy(value: &str, line_no: u64) -> Result<PolicySpec, Shen
     if spec.description.len() > 4096 {
         return Err(invalid(line_no, "policy description too large"));
     }
+    if spec.resource_share.is_some()
+        && spec.kind != shenko_types::output::PolicyRequestKind::ResourceShare
+    {
+        return Err(invalid(line_no, "resource_share preferences require resource_share policy"));
+    }
+    if spec.target_revision.is_some()
+        && spec.kind != shenko_types::output::PolicyRequestKind::ResourceShare
+    {
+        return Err(invalid(line_no, "target_revision is only valid for resource_share policy"));
+    }
+    if let Some(change) = &spec.resource_share {
+        change
+            .validate()
+            .map_err(|reason| invalid(line_no, reason))?;
+    }
     Ok(spec)
 }
 
