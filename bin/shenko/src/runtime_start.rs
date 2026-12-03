@@ -212,6 +212,23 @@ pub(crate) async fn start(
         &media,
     )
     .await?;
+    let (installed_plugins, installed_wasi_watcher) = {
+        let node = Arc::new(parking_lot::Mutex::new(node_sync::open_node(
+            &data_dir, &store,
+        )?));
+        crate::plugin_root::watch_installed_wasi_plugins(
+            supervisor,
+            Arc::clone(&store),
+            node,
+            cancel.clone(),
+        )
+        .await?
+    };
+    state.installed_wasi_watcher = Some(installed_wasi_watcher);
+    info!(
+        count = installed_plugins.len(),
+        "Node-authoritative WASI runtime plugins ready"
+    );
     installed.playground_state.with_inbox(subject_inbox.sender());
     if let Some(path) = ssh_targets {
         let ssh_node = node_sync::open_node(&data_dir, &store)?;

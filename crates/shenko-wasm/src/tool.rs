@@ -601,6 +601,19 @@ pub fn installed_tools(node: &Node) -> Result<Vec<ToolRecord>> {
         .collect()
 }
 
+/// The tool units this node's runtime resolves to live tools: the enabled
+/// facts whose version the installation selects. Facts outside the
+/// projection stay visible through [`installed_tools`] and the unit status,
+/// but their corruption must not block the selected runtime — the filter
+/// runs before the manifest projection parses them.
+pub fn selected_installed_tools(node: &Node) -> Result<Vec<ToolRecord>> {
+    node.tool_unit_facts()?
+        .iter()
+        .filter(|fact| fact.enabled && fact.selected)
+        .map(record_from_fact)
+        .collect()
+}
+
 /// The real state of one declared named target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1484,6 +1497,80 @@ mod tests {
             2,
             "both versions stay retained after upgrading and rolling back"
         );
+
+        std::fs::remove_dir_all(&root).ok();
+        Ok(())
+    }
+
+    /// The selected projection is exactly the enabled-and-selected facts,
+    /// and an enable/disable transition moves the unit in and out of it
+    /// while the retained history stays visible through
+    /// [`installed_tools`].
+    #[test]
+    fn selected_projection_tracks_enable_and_selection() -> Result<()> {
+        let root = temp_dir("selected-projection");
+        let tools_root = root.join(TOOL_DIR_NAME).to_string_lossy().into_owned();
+        let mut node = Node::open(&root.join("node"))?;
+        node.handle(shenko_node::Request::Initialize {
+            node_id: shenko_types::ids::EntityId::new(),
+            identity: None,
+        })?;
+        let v1 = tagged_command("selected-v1");
+        let v2 = tagged_command("selected-v2");
+        import_tool(
+            &mut node,
+            &tools_root,
+            tool_export("selected", "1.0.0", &v1, vec![]),
+        )?;
+        import_tool(
+            &mut node,
+            &tools_root,
+            tool_export("selected", "2.0.0", &v2, vec![]),
+        )?;
+
+        let all = installed_tools(&node)?;
+        assert_eq!(all.len(), 2, "both retained versions stay visible");
+        let facts = node.tool_unit_facts()?;
+        let expected_versions: Vec<String> = facts
+            .iter()
+            .filter(|fact| fact.enabled && fact.selected)
+            .map(|fact| fact.revision.clone())
+            .collect();
+        assert_eq!(
+            expected_versions.len(),
+            1,
+            "exactly one version is selected"
+        );
+        let selected = selected_installed_tools(&node)?;
+        assert_eq!(
+            selected
+                .iter()
+                .map(|record| record.version.clone())
+                .collect::<Vec<_>>(),
+            expected_versions,
+        );
+        for record in &selected {
+            assert_eq!(record.name, "selected");
+            assert!(record.enabled && record.selected);
+        }
+
+        // Disabling the unit empties the projection; the retained facts keep
+        // both versions visible to the full projection.
+        node.handle_unit_request(UnitRequest::SetEnabled {
+            unit_id: "tool.selected".to_string(),
+            enabled: false,
+        })?;
+        assert!(
+            selected_installed_tools(&node)?.is_empty(),
+            "a disabled unit is not a live tool"
+        );
+        assert_eq!(installed_tools(&node)?.len(), 2);
+
+        node.handle_unit_request(UnitRequest::SetEnabled {
+            unit_id: "tool.selected".to_string(),
+            enabled: true,
+        })?;
+        assert_eq!(selected_installed_tools(&node)?.len(), 1);
 
         std::fs::remove_dir_all(&root).ok();
         Ok(())
