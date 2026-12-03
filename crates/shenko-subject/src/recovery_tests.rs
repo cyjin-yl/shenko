@@ -309,8 +309,7 @@ async fn durable_web_selection_requires_actual_s0_seal() {
     let last = bytes.len() - 1;
     bytes[last] ^= 1;
     let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-    #[allow(clippy::permissions_set_readonly_false)]
-    permissions.set_readonly(false);
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o600);
     std::fs::set_permissions(&path, permissions).unwrap();
     std::fs::write(&path, &bytes).unwrap();
     assert!(store.web_input_selected_step(agent, event.event_id).is_err());
