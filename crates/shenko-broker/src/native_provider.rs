@@ -181,9 +181,13 @@ impl crate::registry::ProviderRuntime for NativeBackendProvider {
     }
 
     async fn probe(&self) -> Result<BackendCapabilitySnapshot> {
+        self.probe_scope(crate::ProbeScope::Full).await
+    }
+
+    async fn probe_scope(&self, scope: crate::ProbeScope) -> Result<BackendCapabilitySnapshot> {
         let client = self.client()?;
         let base_url = self.base_url();
-        probe_http_backend(&client, &self.profile, &base_url, self.api_key.as_deref()).await
+        probe_http_backend(&client, &self.profile, &base_url, self.api_key.as_deref(), scope).await
     }
 }
 

@@ -2326,87 +2326,85 @@ async fn frozen_input_survives_shutdown_rejection_and_recorded_result_reopen() -
         source: "fixture".into(),
         created_at: chrono::Utc::now(),
     };
-    let (offline, handle) = shenko_broker::broker::Broker::offline()?;
-    drop(offline);
-    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle);
-    let close = tokio_util::sync::CancellationToken::new();
+    use shenko_broker::{broker::Broker, local_provider::LocalModelProvider};
+    use shenko_store::subject_request::SubjectRequestState;
+    use tokio::{io::AsyncWriteExt, net::TcpListener, time::{Duration, timeout}};
+    use tokio_util::sync::CancellationToken;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let broker = || Broker::with_local_provider(
+        LocalModelProvider::new(endpoint.clone(), "frozen-reopen-fixture".into()), 1,
+    );
+    let (first, handle) = broker()?;
+    drop(first);
+    let mut subject = state(store.clone(), agent)?.with_broker(handle);
+    let close = CancellationToken::new();
     close.cancel();
-    assert!(
-        execute_step(1, &[event.clone()], &mut subject, &close)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(execute_step(1, &[event.clone()], &mut subject, &close).await?.is_none());
     assert_eq!(subject.step.state, SubjectStepState::Preparing);
-    drop(subject);
-    drop(store);
+    let original_seal = subject.step.input_plan_ref.clone();
+    drop((subject, store));
 
-    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
-    let (closed_broker, handle) = shenko_broker::broker::Broker::offline()?;
-    drop(closed_broker); // positively rejected admission; no provider ever dispatched
-    let subject = state(store.clone(), agent).unwrap().with_broker(handle);
+    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+    let (closed, handle) = broker()?;
+    drop(closed);
+    let subject = state(store.clone(), agent)?.with_broker(handle);
     let retained_inbox = subject.inbox.clone();
-    assert!(
-        super::run_subject_loop(subject, tokio_util::sync::CancellationToken::new())
-            .await
-            .is_err()
-    );
+    assert!(super::run_subject_loop(subject, CancellationToken::new()).await.is_err());
     assert!(retained_inbox.sender().is_closed());
-    let (head, mut step) = store.load_subject(agent).unwrap();
-    assert_eq!(step.state, SubjectStepState::RetryPending);
-    let request_id = step.active_request_id;
-    drop(retained_inbox);
-    drop(store);
+    let (head, pending) = store.load_subject(agent)?;
+    assert_eq!(pending.state, SubjectStepState::RetryPending);
+    let original = pending.active_request_id.context("original admission")?;
+    assert_eq!(pending.input_plan_ref, original_seal);
+    drop((retained_inbox, store));
 
-    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
-    // Reopen validates the typed certificate; simulate the durable result boundary
-    // of that same request, not a fabricated S1 or a second model invocation.
-    let subject = state(store.clone(), agent).unwrap();
-    assert_eq!(
-        super::frozen_input(&store, &subject.step).unwrap().events[0].payload,
-        event.payload
-    );
-    drop(subject);
-    let expected = step.record_revision;
-    step.state = SubjectStepState::AwaitingModel;
-    step.record_revision = RecordRevision(expected.0 + 1);
-    store.upsert_step(&step, &head, expected).unwrap();
-    let expected = step.record_revision;
-    step.state = SubjectStepState::ResultRecorded;
-    step.model_result_ref = Some(
-        store
-            .cas
-            .seal_object(b"[delegate]", "text/plain", "model_results", "text", 1)
-            .unwrap()
-            .object,
-    );
-    step.record_revision = RecordRevision(expected.0 + 1);
-    step.model_outcome_ref = Some(
-        store
-            .cas
-            .seal_object(
-                &serde_json::to_vec(&shenko_types::subject::SubjectModelOutcome {
-                    schema_version: 2,
-                    request_id: step.active_request_id.unwrap(),
-                    result_ref: step.model_result_ref.clone().unwrap(),
-                    stop_reason: "end_turn".into(),
-                    raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(),
-                    usage: None,
-                })
-                .unwrap(),
-                "application/json",
-                "model_outcomes",
-                "SubjectModelOutcome",
-                2,
-            )
-            .unwrap()
-            .object,
-    );
-    store.upsert_step(&step, &head, expected).unwrap();
-    drop(store);
+    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+    let prior = store.subject_request_attempt(original)?.context("original attempt")?;
+    // 此 fixture 独占监听端口，原 broker 已关闭，也没有连接到达。
+    assert!(timeout(Duration::from_millis(30), listener.accept()).await.is_err());
+    store.reconcile_subject_dispatch_debt(agent, "closed fixture broker; exclusive listener received no connection")?;
+    let (retry_broker, handle) = broker()?;
+    let worker = tokio::spawn(retry_broker.run());
+    let mut subject = state(store.clone(), agent)?.with_broker(handle);
+    let input = super::frozen_input(&store, &subject.step)?;
+    assert_eq!(input.events[0].payload, event.payload);
+    let cancel = CancellationToken::new();
+    let mut socket = {
+        let pending = execute_step(1, &[], &mut subject, &cancel);
+        tokio::pin!(pending);
+        let (socket, _) = tokio::select! {
+            connection = timeout(Duration::from_secs(10), listener.accept()) => connection??,
+            result = &mut pending => anyhow::bail!("retry returned before the fixture provider received it: {result:?}"),
+        };
+        cancel.cancel();
+        assert!(pending.await?.is_none());
+        socket
+    };
+    let request_id = subject.step.active_request_id;
+    let retry_id = request_id.context("fresh attempt")?;
+    assert_ne!(retry_id, original);
+    assert_eq!(subject.step.input_plan_ref, original_seal);
+    let wire = request_recovery_tests::read_wire(&mut socket).await;
+    assert_eq!(wire["model"], "frozen-reopen-fixture");
+    let body = serde_json::json!({"choices":[{"message":{"role":"assistant","content":"[delegate]"},"finish_reason":"stop"}]}).to_string();
+    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await?;
+    socket.shutdown().await?;
+    timeout(Duration::from_secs(10), async {
+        while store.subject_request_attempt(retry_id)?.context("armed retry")?.state != SubjectRequestState::Terminal {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        anyhow::Ok(())
+    }).await??;
+    let mut step = subject.step.clone();
+    assert!(matches!(super::recover_awaiting_model(&mut subject, &mut step, &input)?, super::AwaitingRecovery::Adopted { .. }));
+    assert_eq!(step.state, SubjectStepState::ResultRecorded);
+    assert_eq!(serde_json::to_value(store.subject_request_attempt(original)?.unwrap())?, serde_json::to_value(prior)?);
+    drop((subject, store));
+    worker.abort();
 
-    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
-    let mut subject = state(store.clone(), agent).unwrap(); // no broker: resending would fail
+    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+    let mut subject = state(store.clone(), agent)?;
     let parent_input = super::frozen_input(&store, &subject.step)?;
     let parent_seal = subject.step.input_plan_ref.clone().context("recorded result's input seal")?;
     let parent_bytes = super::read_sealed(&store, &parent_seal)?;

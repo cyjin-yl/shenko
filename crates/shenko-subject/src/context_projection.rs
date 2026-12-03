@@ -67,6 +67,9 @@ pub(super) struct FrozenPayloadLayout {
     /// 新 S0 的末条运行时消息。旧 seal 没有该消息，纠错沿用原边界。
     #[serde(default)]
     pub fresh_turn_boundary: bool,
+    /// 只适用于这份 seal 已向模型明确说明的可见输出结束行。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_output_end: bool,
     /// 纠错重投影沿用父请求的时间显示方式。
     #[serde(default)]
     pub message_timestamps: bool,
@@ -101,6 +104,7 @@ impl FrozenPayloadLayout {
         let tail_start = contribution_end.checked_add(usize::from(self.fresh_turn_boundary))
             .ok_or_else(|| ShenkoError::conflict("frozen turn boundary offset overflow"))?;
         if self.idle_message_count > 1 || (self.fresh_turn_boundary && self.idle_message_count != 0)
+            || (self.require_output_end && !self.fresh_turn_boundary)
             || prefix > payload.system_prompt.len()
             || !payload.system_prompt.is_char_boundary(prefix)
             || tail_start > payload.messages.len()
@@ -1186,7 +1190,7 @@ fn project_payload(
         unfinished_call_ids: unfinished.into_iter().collect(),
         payload_layout: FrozenPayloadLayout {
             system_prefix_bytes, history_message_count, idle_message_count,
-            contribution_message_count: 0, fresh_turn_boundary: false, message_timestamps, native_history_reasoning,
+            contribution_message_count: 0, fresh_turn_boundary: false, require_output_end: false, message_timestamps, native_history_reasoning,
             vision_tokens,
             fresh_input_tokens: Some(fresh_text_tokens.saturating_add(fresh_vision_tokens)),
         },
@@ -1737,6 +1741,7 @@ fn project_correction(
     payload.tools = parent_payload.tools.clone();
     payload.native_options = parent_payload.native_options.clone();
     layout.fresh_turn_boundary = parent_layout.fresh_turn_boundary;
+    layout.require_output_end = parent_layout.require_output_end;
     layout.idle_message_count = parent_layout.idle_message_count;
     layout.contribution_message_count = parent_layout.contribution_message_count;
     layout.partitions(&payload)?;
@@ -2206,6 +2211,11 @@ pub(super) fn prepare_context(
     // that provides `cap.idle-perception` words what "no new input" means to
     // this subject. The compiled sentence stays as the fallback.
     let idle_text = state.idle_perception();
+    let turn_boundary = if !recovered.is_empty() && state.require_output_end {
+        format!("{FRESH_TURN_BOUNDARY}\n写完可见正文和本轮所有控制行后，最后单独一行写 {} 表示已经写完。结束行从行首开始，放在代码块和引用之外。", crate::output::TURN_END)
+    } else {
+        FRESH_TURN_BOUNDARY.to_owned()
+    };
     let mut recompactions = state.store.subject_context_recompactions(
         &state.head.branch_id,
         state.step.step_id,
@@ -2258,9 +2268,10 @@ pub(super) fn prepare_context(
         let declared = u32::try_from(contribution_tokens).unwrap_or(u32::MAX);
         let mut estimated = estimated;
         if !recovered.is_empty() {
-            payload.messages.push(InferenceMessage::text("user", FRESH_TURN_BOUNDARY));
+            payload.messages.push(InferenceMessage::text("user", turn_boundary.as_str()));
             payload_layout.fresh_turn_boundary = true;
-            estimated = estimated.saturating_add(estimate_tokens(FRESH_TURN_BOUNDARY));
+            payload_layout.require_output_end = state.require_output_end;
+            estimated = estimated.saturating_add(estimate_tokens(&turn_boundary));
         }
         let final_estimate = estimated.saturating_add(contribution_estimate);
         let charged = estimated.saturating_add(contribution_estimate.max(declared));

@@ -277,7 +277,7 @@ impl Store {
         let (next_prefix, next_history, next_tail) = partitions(&next)?;
         let parent_messages = messages(&parent)?;
         let next_messages = messages(&next)?;
-        for field in ["message_timestamps", "native_history_reasoning"] {
+        for field in ["message_timestamps", "native_history_reasoning", "require_output_end"] {
             let path = format!("/context/payload_layout/{field}");
             let old = parent.pointer(&path);
             let new = next.pointer(&path);

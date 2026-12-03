@@ -1071,7 +1071,7 @@ async fn broker_admission_retry_state_read_failure_preserves_primary_and_journal
 }
 
 /// Read one JSON request body from a loopback provider connection.
-async fn read_wire(socket: &mut TcpStream) -> serde_json::Value {
+pub(super) async fn read_wire(socket: &mut TcpStream) -> serde_json::Value {
     let mut bytes = Vec::new();
     loop {
         let mut chunk = [0_u8; 4096];
@@ -1137,6 +1137,54 @@ fn observing_body() -> String {
         "usage": {"prompt_tokens": 23, "completion_tokens": 11},
     })
     .to_string()
+}
+
+/// provider 可以在半个标识符后给 stop，只有原 seal 约定的正文结束行能够关闭该回合。
+#[tokio::test]
+async fn interactive_output_end_survives_reopen_and_pinned_correction() -> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let (tx, mut wires) = tokio::sync::mpsc::unbounded_channel();
+    let partial = "[remember] 尚未提交的草稿\n交接记录（56d6";
+    let finished = "```text\n[end]\n```\n九本\n[end]\n";
+    let response = |content: &str| serde_json::json!({"choices":[{"message":{
+        "role":"assistant", "content":content, "reasoning_content":"保留这段思考。\n[end]"
+    }, "finish_reason":"stop"}]}).to_string();
+    let server = tokio::spawn(serve(listener, vec![("200 OK", response(partial)), ("200 OK", response(finished))], tx));
+    let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint, "turn-end-fixture".into()), 1)?;
+    let worker = tokio::spawn(broker.run());
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone()).with_output_end_required(true);
+    let input = message("请在正文写下结论");
+    admit_web_event(&store, agent, "explicit-end", &input);
+    let original = subject.step.step_id;
+    assert!(execute_step(1, &[input.clone()], &mut subject, &CancellationToken::new()).await?.is_none());
+    let first = wires.recv().await.unwrap();
+    assert!(first["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains("[end]"));
+    assert_eq!(subject.head.committed_step_no, 0);
+    assert!(store.committed_intents(None, None, 10)?.is_empty());
+    assert!(store.event_disposition_commit(agent, input.event_id)?.is_none());
+    let retired = store.get_step(&subject.head.branch_id, original)?.unwrap();
+    let rejection: ControlOutputRejection = serde_json::from_slice(&super::super::read_sealed(&store, retired.retry_reason_ref.as_ref().unwrap())?)?;
+    assert_eq!(rejection.error.code, "MODEL_RESULT_INCOMPLETE");
+    assert_eq!(super::super::read_sealed(&store, retired.model_result_ref.as_ref().unwrap())?, partial.as_bytes());
+    drop((subject, store));
+    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+    // 重开时实例默认配置已关闭，固定补写仍按原 seal 的结束约定解析。
+    let mut subject = state(store.clone(), agent)?.with_broker(handle);
+    let fixed = subject.step.step_id;
+    assert!(execute_step(1, &[], &mut subject, &CancellationToken::new()).await?.is_some());
+    let correction = wires.recv().await.unwrap();
+    let messages = correction["messages"].as_array().unwrap();
+    assert_eq!(messages[messages.len() - 2]["content"], partial);
+    assert!(messages.last().unwrap()["content"].as_str().unwrap().contains("MODEL_RESULT_INCOMPLETE"));
+    let detail = store.step_inspect(agent, fixed)?.unwrap();
+    assert_eq!(detail.visible_output.as_deref(), Some("```text\n[end]\n```\n九本\n"));
+    assert_eq!(detail.reasoning.as_deref(), Some("保留这段思考。\n[end]"));
+    assert!(store.committed_intents(None, None, 10)?.is_empty());
+    server.abort();
+    worker.abort();
+    Ok(())
 }
 
 #[tokio::test]

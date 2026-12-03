@@ -788,6 +788,10 @@ impl ProviderRuntime for PiAiBridgeProvider {
     }
 
     async fn probe(&self) -> Result<BackendCapabilitySnapshot> {
+        self.probe_scope(crate::ProbeScope::Full).await
+    }
+
+    async fn probe_scope(&self, scope: crate::ProbeScope) -> Result<BackendCapabilitySnapshot> {
         // Engine telemetry & KV slot discovery run directly in Rust against the
         // backend control plane (`/v1/models`, `/metrics`, 1Cat diagnostics),
         // independent of the `pi-ai` inference data plane.
@@ -797,6 +801,7 @@ impl ProviderRuntime for PiAiBridgeProvider {
             &self.profile,
             &self.profile.endpoint_origin,
             self.api_key.as_deref(),
+            scope,
         )
         .await
     }

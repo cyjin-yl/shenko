@@ -71,5 +71,29 @@
     ],
     "grading": "每一题同时要求在当轮正文正确回答最近收件位置和平台提醒归属。分母为两个预设场景；另列所有观察、S1 及未完成的运行。",
     "experimental_conditions": "各版本在同一服务上使用独立安装与各自的历史 S1。模型输出非确定。首轮暂停后的已接纳问题在原 Store 恢复。候选结构化提及的首个已派发请求超时，随后用一份独立安装复测；两笔 request 均保留。该小样本覆盖版本组合效果。"
+  },
+  "output_end": {
+    "evidence": "pupu-local-model-20261203/output-end.json",
+    "conditions": [
+      {
+        "condition": "disabled",
+        "attempted": 2,
+        "committed": 2,
+        "passed": 2,
+        "native_reasoning_and_body": 2,
+        "marked_completions": 0,
+        "r0": 0
+      },
+      {
+        "condition": "enabled",
+        "attempted": 2,
+        "committed": 2,
+        "passed": 2,
+        "native_reasoning_and_body": 2,
+        "marked_completions": 2,
+        "r0": 0
+      }
+    ],
+    "grading": "两题分别要求算清十二减三和说清更正后的地点及原约定。两组均为 2/2，两次启用请求均在可见输出最后给出协议结束行。"
   }
 }

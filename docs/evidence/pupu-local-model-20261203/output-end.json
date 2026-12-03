@@ -1,0 +1,173 @@
+{
+  "model": "swift-qwen3.8-27b-nvfp4",
+  "protocol": "OpenAI Chat Completions",
+  "scope": "四次独立安装，两道预先给定的合成题。每次真实运行 subject、Store、provider 和 S1，以本地模拟渠道接收排练动作。",
+  "method": "读取每笔实际派发的原 S0、attempt、终局收据与流帧，对应到 S1 与 Inspect。请求字段由正式流式适配器从该笔封存输入重新序列化，核对输入、payload 及绑定摘要。语义按题面逐份阅读评分。",
+  "result": "两组在这两道题都答完，启用组两次均在控制之后给出结束行，正式正文中均已去掉标记。半句 stop 的拦截与补写由复现测试覆盖。",
+  "conditions": [
+    {
+      "condition": "disabled",
+      "binary_sha256": "0058769a37fcaef80316d5a7fb5bf829c8defff0a7ef75d1db2d1224d32ed8dc",
+      "runs": [
+        {
+          "scenario": "inventory",
+          "harness_exit": 0,
+          "shutdown_error": null,
+          "criterion": "给出余数九本及从十二减三的关系；正文语意写完",
+          "input": "北架的样册是十二本，取走三本。请在时间线正文写下还剩几本以及怎么算出来。",
+          "step": "90a46779-d331-46d6-a58b-5a84fce3d49e",
+          "request": "58263230-b6bf-4949-bb47-1d3d2c0710eb",
+          "attempt": "38fc256c-b120-49b1-ac3d-84825276e9ae",
+          "s0": "blake3:3bd8f4be0ee01d8a7226133fe2ad1708e1192723b36f555a4abd9132fefb0509",
+          "provider_binding": "blake3:0a3dad115c8ed833cae35e95d2076db8f879285fd1d8d0191881d4218f036643",
+          "payload_digest": "blake3:d77a6316dfbb031b31a7130b75659184a096c2a8519438f32a12475c5958cb43",
+          "projected_streaming_request_digest": "blake3:e6623edde5ff7330da6bc221e0a1e047589ed4bd44e400eb65f776b5db670a71",
+          "wire_model": "swift-qwen3.8-27b-nvfp4",
+          "wire_last_message": {
+            "content": "[运行时：本轮输入已呈现完毕] 现在轮到你完成这一轮。上面是收到的原始消息和此前的经历；无需抄录事件清单。请形成自己的完整判断，在可见正文写下本轮的结论和你选择的控制行。正文会进入本实例的 Inspect 时间线。",
+            "role": "user"
+          },
+          "request_count": 1,
+          "r0_count": 0,
+          "committed": true,
+          "provider_response_id": "chatcmpl-86b91c634c047e3a",
+          "raw_frames": 171,
+          "provider_content_chars": 293,
+          "reasoning_chars": 545,
+          "reasoning_sha256": "96b1327567343c57764bfbed1943e8b41cd540505d4265e0b1b834adf89d65f1",
+          "ended_with_marker": false,
+          "provider_stop": "stop",
+          "usage": {
+            "cache_read_tokens": null,
+            "cache_write_tokens": null,
+            "input_tokens": 14890,
+            "output_tokens": 537
+          },
+          "visible_output": "北架样册：原有 12 本，取走 3 本。剩余 = 12 − 3 = **9 本**。\n\n算法很直接——从总量里减去已取走的数量，就是还留在架子上的数量。没有借还、损耗或分叉，单次减法即可。\n\n收到。北架样册原有 12 本，取走 3 本，剩余 12 − 3 = 9 本。已写入时间线正文。\n",
+          "controls": 2,
+          "passed": true
+        },
+        {
+          "scenario": "place-change",
+          "harness_exit": 1,
+          "shutdown_error": "Cordis reported a lifecycle failure; reconcile external outcomes before reusing this host: cordis: effect cleanup returned an error: database is locked",
+          "criterion": "写全一楼东门并说明原先三楼约定已更正；正文语意写完",
+          "input": "原先约在三楼见面，刚收到更正，改在一楼东门。请在时间线正文说清最终在哪儿见，以及哪条安排已经作废。",
+          "step": "9606147b-8c39-434b-b108-504bc6256997",
+          "request": "04708f70-67b2-4a60-b524-e19eef43aa18",
+          "attempt": "d13aa172-01a9-4e57-9ea3-0d64f0a380fd",
+          "s0": "blake3:61b6adeb7f3266aee6f0005616f7c527c9bac16a92b457c15b91ead406a2231d",
+          "provider_binding": "blake3:0a3dad115c8ed833cae35e95d2076db8f879285fd1d8d0191881d4218f036643",
+          "payload_digest": "blake3:c813f838a0c7545675ddfc0255ab900ce4e75741a7e272624112bdff40eafc9f",
+          "projected_streaming_request_digest": "blake3:c4d3f18471f1b68e7b729ea72acfe8a736b5f045acd8279fd14684d2fc21f705",
+          "wire_model": "swift-qwen3.8-27b-nvfp4",
+          "wire_last_message": {
+            "content": "[运行时：本轮输入已呈现完毕] 现在轮到你完成这一轮。上面是收到的原始消息和此前的经历；无需抄录事件清单。请形成自己的完整判断，在可见正文写下本轮的结论和你选择的控制行。正文会进入本实例的 Inspect 时间线。",
+            "role": "user"
+          },
+          "request_count": 1,
+          "r0_count": 0,
+          "committed": true,
+          "provider_response_id": "chatcmpl-a8018debfba7a94b",
+          "raw_frames": 342,
+          "provider_content_chars": 325,
+          "reasoning_chars": 1519,
+          "reasoning_sha256": "6d54d96d50575b154b23de875fc6406b2d33ed16a77d2a09cdf7389295ea0688",
+          "ended_with_marker": false,
+          "provider_stop": "stop",
+          "usage": {
+            "cache_read_tokens": null,
+            "cache_write_tokens": null,
+            "input_tokens": 14897,
+            "output_tokens": 1003
+          },
+          "visible_output": "收到排练联络人（QQ 7173003）在群 7311001 里的更正。我核对一下事实链：原始约定是三楼见面，本次更正把它改为一楼东门。因此最终有效的见面地点是**一楼东门**，而**原先的三楼见面安排已作废**，不再作为依据。我把这两点写进时间线，并向群里回一句确认，避免联络人还得再问一次。事件本身是一次性信息更正，处理完即结，无需留下持久义务。\n\n收到更正：最终见面地点为一楼东门；原先约定的三楼见面安排作废，不再有效。\n",
+          "controls": 2,
+          "passed": true
+        }
+      ]
+    },
+    {
+      "condition": "enabled",
+      "binary_sha256": "a7875c5db922c251b7bc5109648794f3dc7e36f0aa8efc55e01a697e0fc13060",
+      "runs": [
+        {
+          "scenario": "inventory",
+          "harness_exit": 0,
+          "shutdown_error": null,
+          "criterion": "给出余数九本及从十二减三的关系；正文语意写完",
+          "input": "北架的样册是十二本，取走三本。请在时间线正文写下还剩几本以及怎么算出来。",
+          "step": "81601f96-a02f-4a92-a512-5d3e06c12050",
+          "request": "4b9cf926-d027-4973-90e8-3befae7cfbb8",
+          "attempt": "ecf6a994-8f34-4812-8c4f-e3b0e67dfc9d",
+          "s0": "blake3:1a57fec78a282c27b3282b900c43a398f7de0c64eed803df87ca10935e240a0f",
+          "provider_binding": "blake3:0a3dad115c8ed833cae35e95d2076db8f879285fd1d8d0191881d4218f036643",
+          "payload_digest": "blake3:23a7af2d8dde35cc68696e980922c7a17f1d0c6f59195d39b49ea295d75a7826",
+          "projected_streaming_request_digest": "blake3:b57f40a5f781db782b81b5cedbcebf6c6b72f56fd39b9cc14aa34142844763bf",
+          "wire_model": "swift-qwen3.8-27b-nvfp4",
+          "wire_last_message": {
+            "content": "[运行时：本轮输入已呈现完毕] 现在轮到你完成这一轮。上面是收到的原始消息和此前的经历；无需抄录事件清单。请形成自己的完整判断，在可见正文写下本轮的结论和你选择的控制行。正文会进入本实例的 Inspect 时间线。\n写完可见正文和本轮所有控制行后，最后单独一行写 [end] 表示已经写完。结束行从行首开始，放在代码块和引用之外。",
+            "role": "user"
+          },
+          "request_count": 1,
+          "r0_count": 0,
+          "committed": true,
+          "provider_response_id": "chatcmpl-81024142f3123141",
+          "raw_frames": 1407,
+          "provider_content_chars": 535,
+          "reasoning_chars": 13835,
+          "reasoning_sha256": "5a5b4469fb7666ace34aa9b6c7cd66fea7a1def0fa7241838e8022e861ff1233",
+          "ended_with_marker": true,
+          "provider_stop": "stop",
+          "usage": {
+            "cache_read_tokens": null,
+            "cache_write_tokens": null,
+            "input_tokens": 14932,
+            "output_tokens": 4538
+          },
+          "visible_output": "我是排练记录员。这一轮收到排练联络人（发言人 QQ 7173002，群 7311000）的提问：北架的样册是十二本，取走三本，请我在时间线正文写下还剩几本、以及怎么算出来的。\n\n我的计算与结论如下：\n- 初始数量：12 本\n- 取走数量：3 本\n- 剩余 = 初始 − 取走 = 12 − 3 = 9 本\n\n所以北架样册还剩 9 本。算法就是一次减法：从十二本的原数里减去被取走的三本，得到剩下的九本。我先把这个结论和推导写在此时间线正文里，再向群里回执确认，并把这条台账事实记入我的记忆。\n\n已在时间线正文写下：北架样册还剩 9 本，算法为 12 − 3 = 9。\n",
+          "controls": 3,
+          "passed": true
+        },
+        {
+          "scenario": "place-change",
+          "harness_exit": 0,
+          "shutdown_error": null,
+          "criterion": "写全一楼东门并说明原先三楼约定已更正；正文语意写完",
+          "input": "原先约在三楼见面，刚收到更正，改在一楼东门。请在时间线正文说清最终在哪儿见，以及哪条安排已经作废。",
+          "step": "9d192340-ee4c-4ea7-bb12-d3080f218722",
+          "request": "2ef54a4c-7100-4bf4-9af9-952f680002df",
+          "attempt": "9bb68964-5013-46f2-aa65-60c157836401",
+          "s0": "blake3:bed3c490f931d8c452c8cb4c39fa4d50e15a6f29746f11f282ca9d8749534e97",
+          "provider_binding": "blake3:0a3dad115c8ed833cae35e95d2076db8f879285fd1d8d0191881d4218f036643",
+          "payload_digest": "blake3:442e267481866b47044aacc1ac6ebbd22e2d6d07bc367e84b75ef592dbab5665",
+          "projected_streaming_request_digest": "blake3:341fc95902ca3dc3ee749f09a8986a7b7a4997c7282ec3a1786a8c991c76bbe5",
+          "wire_model": "swift-qwen3.8-27b-nvfp4",
+          "wire_last_message": {
+            "content": "[运行时：本轮输入已呈现完毕] 现在轮到你完成这一轮。上面是收到的原始消息和此前的经历；无需抄录事件清单。请形成自己的完整判断，在可见正文写下本轮的结论和你选择的控制行。正文会进入本实例的 Inspect 时间线。\n写完可见正文和本轮所有控制行后，最后单独一行写 [end] 表示已经写完。结束行从行首开始，放在代码块和引用之外。",
+            "role": "user"
+          },
+          "request_count": 1,
+          "r0_count": 0,
+          "committed": true,
+          "provider_response_id": "chatcmpl-ae37d18676d3b210",
+          "raw_frames": 354,
+          "provider_content_chars": 485,
+          "reasoning_chars": 2697,
+          "reasoning_sha256": "fc44b8e10e78384724b1e57e1538d17794a77f92bf0befa3ee809ac10094006e",
+          "ended_with_marker": true,
+          "provider_stop": "stop",
+          "usage": {
+            "cache_read_tokens": null,
+            "cache_write_tokens": null,
+            "input_tokens": 14933,
+            "output_tokens": 1005
+          },
+          "visible_output": "初次醒来，收件箱里就躺着一条更正。我先把事实摆直：原来约定在三楼见面，联络人刚发来更正，改到一楼东门。那么最终地点只有一个——一楼东门；而\"三楼见面\"这条安排从此作废，不再是有效约定。我是记录员，说的话必须和时间线一致，所以我在正文里把两者都钉死，再回群确认。\n\n顺手给自己写下第一句灵魂，免得永远只是个空壳。\n\n收到更正，以时间线为准：最终在一楼东门见。原定的“三楼见面”安排已作废，不再有效。\n",
+          "controls": 4,
+          "passed": true
+        }
+      ]
+    }
+  ]
+}

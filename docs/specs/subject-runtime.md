@@ -55,7 +55,10 @@ reports the blocked reason; recovery reopens the existing step from new durable
 facts and never resends an Unknown merely because a timer elapsed. Missing
 fresh model evidence permits recovery services but does not qualify a thinking
 primary. Actual read-only probes and actual generation outcomes remain
-distinguishable observations bound to the configured provider/model.
+distinguishable observations bound to the configured provider/model. HTTP model
+eligibility reads the authenticated model catalogue. Capacity discovery also reads
+optional engine diagnostics and KV metrics on its own probe. A missing or late
+catalogue response still leaves the original eligibility expiry in force.
 
 The native host observes human stop for the whole owned process lifetime,
 including authority-failure cleanup and the gap between Tokio incarnations.
@@ -373,6 +376,8 @@ sequence numbers. The policy budget first reserves this immutable material.
 有本轮入选输入时，主体在原始消息、历史和 prepared contributions 之后封存一条运行时消息，标明输入已经呈现完毕。模型自行决定正文和控制行，正式 parser 仍只处理模型的原始输出。该边界计入输入预算，纠错沿用父请求中的原文。旧 seal 的 `fresh_turn_boundary` 缺省为 `false`。空闲续想沿用已有 `cap.idle-perception` 观察。
 
 消息进入新 S0 时从已持久化的原件读取时间。渠道消息优先显示平台发送时间，网页显示服务接受提交的时间，缺少来源时刻则标明接收时间。Inspect 的输入列表采用相同出处。积压、再次呈现和重启均沿用原时刻。时间标注计入消息预算，纠错继承父请求的 `message_timestamps` 设置；旧 seal 缺省为 `false`。
+
+实例启用 `SHENKO_SUBJECT_REQUIRE_OUTPUT_END=1` 后，新的有输入回合在最终输入边界约定：模型写完可见正文与所有控制后，最后独占一行写 `[end]`。S0 记录该约定和预算，补写继承父约定。正式解析器在 Markdown 引用和代码块之外识别这个结束行，将其从正文和动作中排除。已收到 provider `stop` 但缺少约定结束行时，保存完整原件，以 `MODEL_RESULT_INCOMPLETE` 进入有界纠错；只有结束行或控制时按 `MODEL_RESULT_EMPTY` 处理。模型仍负责判断正文内容是否完整。旧 seal 和空闲续想沿用原协议。
 
 对可见正文与原生思考分开记账。交互回合的 provider 终局只有思考时，把原始回执保留在该步，并经已有的有界 correction 让模型补写正文。没有新输入的回合可只思考，思考始终不产生动作。Inspect 按原始回执显示正文。新 Chat 回合及其补写尾部将已核实的纯思考放入独立的 reasoning 字段。选窗策略和模型投影读取同一份思考原文，并按实际回放文本估价。重开已写入回退文本的旧结果时保留原引用，并经 R0 回到正文补写。
 

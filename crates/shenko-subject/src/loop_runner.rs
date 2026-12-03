@@ -747,6 +747,7 @@ pub struct SubjectLoopState {
     /// use the backend's full context window; protocols that require a numeric
     /// cap (e.g. Anthropic Messages) still supply their profile default.
     pub max_tokens: Option<u64>,
+    pub(super) require_output_end: bool,
     /// Only provider-reported input usage of the previous committed result.
     pub(super) previous_input_tokens: Option<u32>,
     /// Heuristic projection count, never confused with provider usage.
@@ -868,6 +869,7 @@ impl SubjectLoopState {
             prepared_model: None,
             hooks: None,
             max_tokens: None,
+            require_output_end: false,
             previous_input_tokens,
             previous_input_binding,
             previous_estimated_input_tokens,
@@ -935,6 +937,12 @@ impl SubjectLoopState {
 
     pub(super) fn context_effort(&self) -> Option<shenko_broker::effort::ProviderEffort> {
         self.prepared_model.as_ref().and_then(|model| model.effort)
+    }
+
+    /// 为新交互 S0 启用模型显式结束行；已封存的请求使用自己的合同。
+    pub fn with_output_end_required(mut self, required: bool) -> Self {
+        self.require_output_end = required;
+        self
     }
 
     pub fn with_max_tokens(mut self, max_tokens: Option<u64>) -> Self {
@@ -1873,7 +1881,7 @@ async fn execute_step(
             } else {
                 let probe = tokio::select! {
                     _ = cancel.cancelled() => return Ok(None),
-                    _probe = selected.probe_binding() => _probe.map_err(|error|
+                    _probe = selected.probe_binding(shenko_broker::ProbeScope::Full) => _probe.map_err(|error|
                         ShenkoError::conflict(format!("selected model metadata failed: {error:#}")))?,
                 };
                 if probe.binding != *selected.binding()
@@ -2417,7 +2425,7 @@ async fn execute_step(
                 "reason": "本轮没有收到可见正文。请在 content 中直接写下完整结论与自己选择的控制行。原生思考已经保留。"
             }))))
         } else {
-            crate::output::parse_output(
+            crate::output::parse_turn_output(
                 step_id,
                 step.model_result_ref
                     .clone()
@@ -2426,6 +2434,7 @@ async fn execute_step(
                 &state.identity_service,
                 &state.channels,
                 input.semantic_wait.as_ref().map(|wait| wait.wait_id),
+                input.context.payload_layout.as_ref().is_some_and(|layout| layout.require_output_end),
             )
         }
     } else {

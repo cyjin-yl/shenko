@@ -284,7 +284,7 @@ impl BrokerHandle {
 
     /// Probe this handle's exact binding, independently of the dispatch loop.
     /// It issues only provider metadata reads and admits no model generation.
-    pub async fn probe_binding(&self) -> Result<crate::health::BindingProbe> {
+    pub async fn probe_binding(&self, scope: crate::ProbeScope) -> Result<crate::health::BindingProbe> {
         let Some(runtime) = self.registry.runtime_for(&self.binding) else {
             return Ok(crate::health::BindingProbe {
                 binding: self.binding.clone(), observed_at: chrono::Utc::now(),
@@ -296,7 +296,7 @@ impl BrokerHandle {
             });
         };
         let declared = runtime.declaration();
-        let snapshot = runtime.probe().await?;
+        let snapshot = runtime.probe_scope(scope).await?;
         Ok(crate::health::classify_probe(self.binding.clone(), declared, snapshot))
     }
 
