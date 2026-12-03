@@ -1158,7 +1158,7 @@ async fn interactive_output_end_survives_reopen_and_pinned_correction() -> anyho
     let input = message("请在正文写下结论");
     admit_web_event(&store, agent, "explicit-end", &input);
     let original = subject.step.step_id;
-    assert!(execute_step(1, &[input.clone()], &mut subject, &CancellationToken::new()).await?.is_none());
+    assert!(execute_step(1, std::slice::from_ref(&input), &mut subject, &CancellationToken::new()).await?.is_none());
     let first = wires.recv().await.unwrap();
     assert!(first["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains("[end]"));
     assert_eq!(subject.head.committed_step_no, 0);

@@ -2374,8 +2374,8 @@ async fn frozen_input_survives_shutdown_rejection_and_recorded_result_reopen() -
         let pending = execute_step(1, &[], &mut subject, &cancel);
         tokio::pin!(pending);
         let (socket, _) = tokio::select! {
-            connection = timeout(Duration::from_secs(10), listener.accept()) => connection??,
-            result = &mut pending => anyhow::bail!("retry returned before the fixture provider received it: {result:?}"),
+            _connection = timeout(Duration::from_secs(10), listener.accept()) => _connection??,
+            _result = &mut pending => anyhow::bail!("retry returned before the fixture provider received it: {_result:?}"),
         };
         cancel.cancel();
         assert!(pending.await?.is_none());
