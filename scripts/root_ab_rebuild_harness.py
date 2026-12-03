@@ -1559,53 +1559,31 @@ class Harness:
         return fingerprint
 
     def _started_selection(self, slot_db, label, generation, launch_revision,
-                           launch_epoch, mode, timeout, extra_steps=0):
-        # Launch binds the selected authority before the new process takes over.
-        # The takeover advances the ongoing selector and head together.
-        # `extra_steps` covers a path that commits more than one advance between
-        # the launch record and the settled selection.
+                           launch_epoch, mode, timeout):
         def observe():
             state = read_db(slot_db)
-            if launch_revision is None:
-                # The caller cannot know how many advances a rollback took, so
-                # it asks for the shape instead: the newest A receipt in the
-                # slot, with the selector exactly one advance past it. This is
-                # what every real rollback settles to (r5 8/9 -> 9/10, r15
-                # likewise), independent of how far B had run.
-                selector = selector_of(state) or {}
-                head = head_of(state) or {}
-                if (selector.get("generation") != generation
-                        or head.get("software_generation") != generation
-                        or (mode is not None and head.get("mode") != mode)):
-                    return None
-                settled_revision = selector.get("selector_revision")
-                settled_epoch = selector.get("active_epoch")
-                if not isinstance(settled_revision, int) or not isinstance(settled_epoch, int):
-                    return None
-                for row in (state or {}).get("launches") or []:
-                    receipt = row.get("data") or {}
-                    if (receipt.get("generation") == generation
-                            and row.get("selector_revision") == settled_revision - 1
-                            and receipt.get("selector_epoch") == settled_epoch - 1
-                            and head.get("controller_epoch") == settled_epoch):
-                        return state, receipt
-                return None
-            launch = launch_by_revision(state, launch_revision) or {}
-            if (launch.get("generation") != generation
-                    or launch.get("selector_epoch") != launch_epoch):
-                return None
             selector = selector_of(state) or {}
             head = head_of(state) or {}
-            if (selector.get("generation") == generation
-                    and selector.get("selector_revision") in
-                        range(launch_revision + 1, launch_revision + 2 + extra_steps)
-                    and selector.get("active_epoch") in
-                        range(launch_epoch + 1, launch_epoch + 2 + extra_steps)
-                    and head.get("software_generation") == generation
-                    and head.get("controller_epoch") in
-                        range(launch_epoch + 1, launch_epoch + 2 + extra_steps)
-                    and head.get("mode") == mode):
-                return state, launch
+            revision = selector.get("selector_revision")
+            epoch = selector.get("active_epoch")
+            if (type(revision) is not int or revision < 1
+                    or type(epoch) is not int or epoch < 1
+                    or selector.get("generation") != generation
+                    or head.get("software_generation") != generation
+                    or head.get("controller_epoch") != epoch
+                    or (mode is not None and head.get("mode") != mode)):
+                return None
+
+            # Takeover advances the selector and head once past the launch.
+            # Rollback discovers that launch here. Other callers also bind it
+            # to the position they observed before starting the successor.
+            receipt = launch_by_revision(state, revision - 1) or {}
+            if (receipt.get("generation") == generation
+                    and receipt.get("selector_revision") == revision - 1
+                    and receipt.get("selector_epoch") == epoch - 1
+                    and (launch_revision is None or launch_revision == revision - 1)
+                    and (launch_epoch is None or launch_epoch == epoch - 1)):
+                return state, receipt
             return None
 
         return self.wait_for(observe, label, timeout)
@@ -2486,7 +2464,6 @@ class Harness:
             before = read_db(Path(facts_b["slot_dir"]) / SLOT_DB)
             selector_b = selector_of(before) or {}
             revision = selector_b["selector_revision"]
-            epoch = selector_b["active_epoch"]
             code, stdout, stderr = self.cli(
                 "rollback_stale_selector", "update", "rollback",
                 "--activation", facts_b["activation_id"],
@@ -2517,13 +2494,8 @@ class Harness:
             case.require("rollback_b_process_retired", bool(self.wait_for(
                 lambda: row["process"].poll() is not None,
                 "rollback_b_retired", 600)), pid=row["process"].pid)
-            # How many advances separate B's live selection from A's settled one
-            # is not fixed by `revision`: r5 settled two past B (7 -> 9) while
-            # r15 settled three (6 -> 9). Both are genuine. Guessing the count
-            # is what made the earlier `+2` and `+1` forms fail on real runs.
-            # Read the successor's own launch receipt back from the settled
-            # state instead, and require the selector to be exactly one advance
-            # past it.
+            # Bind the route and retired B mirror to the successor's actual
+            # launch receipt; the settled selector has already advanced.
             candidate = self.wait_for(
                 lambda: self._rollback_candidate(facts_a, facts_b),
                 "rollback_a_state_copy", 600)
@@ -2544,6 +2516,8 @@ class Harness:
                 max(0, selection_deadline - time.monotonic()))
             case.require("rollback_a_started_authority_committed", bool(selected))
             state_a, launch_a = selected
+            launch_revision = launch_a["selector_revision"]
+            launch_epoch = launch_a["selector_epoch"]
             selector_a = selector_of(state_a)
             _raw, route_a = read_cas(self.cas(), selector_a["route_authority_ref"])
             running = self.wait_for(
