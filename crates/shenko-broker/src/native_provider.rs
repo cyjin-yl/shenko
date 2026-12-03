@@ -169,7 +169,7 @@ impl crate::registry::ProviderRuntime for NativeBackendProvider {
             provider_label: "native backend",
         };
         adapter
-            .execute_stream(&transport, &request.payload, model, publisher)
+            .execute_stream(&transport, &request.payload, model, publisher, None)
             .await
     }
 

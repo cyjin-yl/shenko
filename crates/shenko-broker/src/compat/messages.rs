@@ -123,6 +123,13 @@ impl NormalizedPart {
 
     pub fn from_inference_part(part: &InferencePart) -> Self {
         match part {
+            InferencePart::ToolCall { id, name, arguments } => Self::ToolCall {
+                id: id.clone(), name: name.clone(), arguments: arguments.clone(),
+            },
+            InferencePart::ToolResult { tool_call_id, tool_name, content, is_error } => Self::ToolResult {
+                tool_call_id: tool_call_id.clone(), tool_name: Some(tool_name.clone()),
+                content: vec![Self::text(content)], is_error: *is_error,
+            },
             InferencePart::Text { text } => Self::Text { text: text.clone() },
             InferencePart::Thinking { text } => Self::Thinking {
                 text: text.clone(), signature: None, reasoning_details: None,
@@ -501,7 +508,7 @@ pub fn transform_transcript(
                         name,
                         arguments,
                     } => {
-                        let normalized = normalize_tool_call_id(&id, protocol);
+                        let normalized = if is_same_origin { id.clone() } else { normalize_tool_call_id(&id, protocol) };
                         if normalized != id {
                             tool_call_id_map.insert(id, normalized.clone());
                         }

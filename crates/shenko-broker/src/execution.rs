@@ -355,6 +355,8 @@ fn journal_provider_error(
         ("INFERENCE_PROVIDER_PANICKED", "the owned provider future unwound before a conclusive result; the original request remains Unknown and its capacity stays charged".into())
     } else if error.is::<LocalObservationStopped>() {
         ("INFERENCE_OBSERVATION_STOPPED", "runtime shutdown closed the local provider observation; remote termination is unconfirmed and the original request remains Unknown".into())
+    } else if let Some(idle) = error.downcast_ref::<crate::compat::StreamIdleTimeout>() {
+        ("INFERENCE_TRANSPORT_TIMEOUT", format!("{idle}; remote termination is unconfirmed and the original request must be reconciled"))
     } else if error.downcast_ref::<reqwest::Error>().is_some_and(|error| error.is_timeout()) {
         let limit = request.provider_binding.local_request_timeout_ms()
             .map(|milliseconds| format!(" after the sealed {milliseconds} ms observation limit"))
@@ -867,6 +869,7 @@ mod tests {
                     engine_incarnation: None,
                     default_max_tokens: crate::request::DEFAULT_MAX_TOKENS,
                     serializer_revision: crate::local_provider::SERIALIZER_REVISION,
+                    local_request_timeout_ms: None,
                     process_generation: None,
                     api_protocol: None,
                     compat: None,
@@ -1334,12 +1337,69 @@ mod tests {
         Ok(())
     }
 
+    async fn read_chat_request(socket: &mut tokio::net::TcpStream) -> Result<serde_json::Value> {
+        use anyhow::Context as _;
+        use tokio::io::AsyncReadExt as _;
+
+        let mut wire = Vec::new();
+        loop {
+            anyhow::ensure!(socket.read_buf(&mut wire).await? > 0, "incomplete HTTP request");
+            let Some(end) = wire.windows(4).position(|part| part == b"\r\n\r\n") else { continue };
+            let headers = std::str::from_utf8(&wire[..end])?;
+            anyhow::ensure!(headers.starts_with("POST /v1/chat/completions HTTP/1.1"));
+            let length: usize = headers.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length").then_some(value.trim())
+            }).context("missing content length")?.parse()?;
+            if let Some(body) = wire.get(end + 4..end + 4 + length) {
+                return Ok(serde_json::from_slice(body)?);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn local_stream_renews_on_reasoning_and_text_across_the_original_deadline() -> Result<()> {
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let provider = crate::local_provider::LocalModelProvider::new(
+            format!("http://{}", listener.local_addr()?), "stream-progress".into(),
+        ).with_request_timeout_ms(1_200)?;
+        let (request, _result) = new_request(EntityId::new(), &provider.binding());
+        let publisher = BoundedStreamPublisher::new(request.request_id, StreamIdentity::default(), None, None);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let request = read_chat_request(&mut socket).await?;
+            anyhow::ensure!(request["stream"] == true);
+            let deltas = [("reasoning", "one"), ("reasoning_content", "two"), ("content", "three"), ("content", "four")];
+            let mut frames: Vec<String> = deltas.into_iter().map(|(key, text)| {
+                let frame = serde_json::json!({"choices": [{"delta": {(key): text}}]});
+                format!("data: {frame}\n\n")
+            }).collect();
+            frames.push("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into());
+            let length: usize = frames.iter().map(String::len).sum();
+            let headers = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {length}\r\n\r\n");
+            socket.write_all(headers.as_bytes()).await?;
+            for frame in frames {
+                tokio::time::sleep(Duration::from_millis(420)).await;
+                socket.write_all(frame.as_bytes()).await?;
+            }
+            socket.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let outcome = tokio::time::timeout(Duration::from_secs(10), provider.stream(&request, &publisher)).await??;
+        server.await??;
+        assert_eq!(outcome.response.reasoning.as_deref(), Some("onetwo"));
+        assert_eq!(outcome.response.content, "threefour");
+        assert_eq!(outcome.response.stop_reason, "stop");
+        Ok(())
+    }
+
     /// A real HTTP reader deadline closes only our observation. The recorded
     /// unknown outcome keeps its charge, and a new timeout configuration may
     /// not reinterpret the request that already crossed the send boundary.
     #[test]
     fn local_http_deadline_keeps_the_frozen_request_and_unknown_debt() -> Result<()> {
-        use anyhow::Context as _;
         use crate::error_sink::{RuntimeErrorReport, RuntimeErrorSink};
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -1369,44 +1429,40 @@ mod tests {
             let address = listener.local_addr()?;
             let server = tokio::spawn(async move {
                 let (mut socket, _) = listener.accept().await?;
-                let mut wire = Vec::new();
-                let body = loop {
-                    anyhow::ensure!(socket.read_buf(&mut wire).await? > 0,
-                        "HTTP reader closed before sending its request");
-                    let Some(end) = wire.windows(4).position(|part| part == b"\r\n\r\n") else { continue };
-                    let headers = std::str::from_utf8(&wire[..end])?;
-                    anyhow::ensure!(headers.starts_with("POST /v1/chat/completions HTTP/1.1"));
-                    let length: usize = headers.lines().find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("content-length").then_some(value.trim())
-                    }).context("HTTP request has no content length")?.parse()?;
-                    if wire.len() < end + 4 + length { continue }
-                    break serde_json::from_slice::<serde_json::Value>(&wire[end + 4..end + 4 + length])?;
-                };
+                let body = read_chat_request(&mut socket).await?;
                 // The endpoint has accepted the exact real HTTP request but
                 // provides no terminal answer before the configured deadline.
                 socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n").await?;
-                // Keep the peer alive past the sealed 500ms observation limit.
-                // Reading EOF immediately can race the client's normal request
-                // half-close and accidentally test an incomplete response
-                // rather than the configured HTTP deadline.
-                tokio::time::sleep(Duration::from_millis(900)).await;
+                // An active connection producing only heartbeats and empty deltas
+                // must reach the same idle deadline as a silent peer.
+                let frame = ": keepalive\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"\"}}],\"usage\":{\"completion_tokens\":1}}\n\n";
+                let chunk = format!("{:x}\r\n{}\r\n", frame.len(), frame);
+                loop {
+                    if socket.write_all(chunk.as_bytes()).await.is_err() { break; }
+                    tokio::time::sleep(Duration::from_millis(75)).await;
+                }
                 let mut tail = Vec::new();
-                socket.read_to_end(&mut tail).await?;
+                if let Err(error) = socket.read_to_end(&mut tail).await {
+                    anyhow::ensure!(error.kind() == std::io::ErrorKind::ConnectionReset, "{error}");
+                }
                 anyhow::ensure!(tail.is_empty());
                 Ok::<_, anyhow::Error>((listener, body))
             });
 
             let original = crate::local_provider::LocalModelProvider::new(format!("http://{address}"), "timeout-fixture".into());
-            let historical = original.binding();
-            let historical_json = serde_json::to_value(&historical)?;
-            anyhow::ensure!(historical_json.get("request_timeout_ms").is_none());
-            anyhow::ensure!(serde_json::from_value::<ProviderBinding>(historical_json)? == historical);
+            let default = original.binding();
+            anyhow::ensure!(default.local_request_timeout_ms() == Some(180_000));
+            anyhow::ensure!(default.profile_revision() == 5);
+            let mut historical_json = serde_json::to_value(&default)?;
+            historical_json["serializer_revision"] = 3.into();
+            historical_json.as_object_mut().unwrap().remove("request_timeout_ms");
+            let historical: ProviderBinding = serde_json::from_value(historical_json.clone())?;
+            anyhow::ensure!(serde_json::to_value(&historical)? == historical_json);
             anyhow::ensure!(historical.local_request_timeout_ms() == Some(180_000));
-            anyhow::ensure!(historical.profile_revision() == 3);
+            anyhow::ensure!(!historical.same_transport(&default));
             let provider = original.with_request_timeout_ms(500)?;
             let binding = provider.binding();
-            anyhow::ensure!(binding.profile_revision() == 4 && provider.profile().revision == 4);
+            anyhow::ensure!(binding.profile_revision() == 5 && provider.profile().revision == 5);
             anyhow::ensure!(serde_json::to_value(&binding)?["request_timeout_ms"] == 500);
             let changed = provider.clone().with_request_timeout_ms(900)?.binding();
             anyhow::ensure!(!binding.same_transport(&changed));
@@ -1438,7 +1494,7 @@ mod tests {
                 };
                 anyhow::ensure!(timeout.code == "INFERENCE_TRANSPORT_TIMEOUT"
                     && timeout.request_id == request_id && timeout.agent_id == agent_id
-                    && timeout.message.contains("500 ms")
+                    && timeout.message.contains("no new model output for 500 ms")
                     && timeout.message.contains("remote termination is unconfirmed"),
                     "unexpected timeout report: {timeout:?}");
             }

@@ -14,7 +14,7 @@ use crate::capability::{
 };
 use crate::compat::{
     HttpTransport, OpenAiCompletionsCompat, ProviderAdapter, ProviderCompat, build_http_client,
-    resolve_declared_effort,
+    http_client_builder, resolve_declared_effort,
 };
 use crate::profile::{
     AuthBinding, AuthMethod, BackendFamily, ProviderProfile, SamplingCapabilities, TransportKind,
@@ -29,11 +29,8 @@ use crate::request::{
 use crate::stream::{BoundedStreamPublisher, StreamOutcome};
 
 const DEFAULT_MODEL: &str = "qwen3.8-27b";
-pub(crate) const SERIALIZER_REVISION: u32 = 3;
-// Older readers ignore unknown JSON fields but reject an unsupported sealed
-// revision. An explicit timeout therefore cannot be run as 180 seconds by a
-// rollback binary that predates the timeout field.
-const TIMEOUT_BINDING_REVISION: u32 = 4;
+// Revisions 3 and 4 sealed total HTTP deadlines. New streams renew on output.
+pub(crate) const SERIALIZER_REVISION: u32 = 5;
 
 /// A configured OpenAI-compatible binding.
 #[derive(Debug, Clone)]
@@ -43,14 +40,12 @@ pub struct LocalModelProvider {
     pub allow_invalid_certs: bool,
     profile: ProviderProfile,
     api_key: Option<String>,
-    request_timeout_ms: Option<u64>,
 }
 
 impl LocalModelProvider {
     pub fn new(base_url: String, model: String) -> Self {
         let profile = local_profile(&base_url, &model, None, "unclassified.local");
-        Self { base_url, model, allow_invalid_certs: false, profile, api_key: None,
-            request_timeout_ms: None }
+        Self { base_url, model, allow_invalid_certs: false, profile, api_key: None }
     }
 
     /// Build from environment without embedding a private deployment endpoint.
@@ -75,7 +70,6 @@ impl LocalModelProvider {
             allow_invalid_certs: std::env::var("SHENKO_LOCAL_INSECURE").as_deref() == Ok("1"),
             profile,
             api_key,
-            request_timeout_ms: None,
         };
         match std::env::var("SHENKO_LOCAL_MODEL_REQUEST_TIMEOUT_MS") {
             Ok(raw) => provider.with_request_timeout_ms(raw.parse()
@@ -91,10 +85,7 @@ impl LocalModelProvider {
     pub fn with_request_timeout_ms(mut self, timeout_ms: u64) -> Result<Self> {
         anyhow::ensure!((1..=86_400_000).contains(&timeout_ms),
             "local model request timeout must be 1..=86400000 milliseconds");
-        self.request_timeout_ms = Some(timeout_ms);
-        self.profile.revision = TIMEOUT_BINDING_REVISION;
-        self.profile.request_schema_revision = TIMEOUT_BINDING_REVISION;
-        self.profile.serializer_revision = TIMEOUT_BINDING_REVISION;
+        self.profile.local_request_timeout_ms = Some(timeout_ms);
         Ok(self)
     }
 
@@ -138,7 +129,7 @@ impl LocalModelProvider {
             allow_invalid_certs: self.allow_invalid_certs,
             serializer_revision: self.profile.serializer_revision,
             default_max_tokens: crate::request::DEFAULT_MAX_TOKENS,
-            request_timeout_ms: self.request_timeout_ms,
+            request_timeout_ms: self.profile.local_request_timeout_ms,
         }
     }
 
@@ -158,7 +149,7 @@ impl LocalModelProvider {
                     || allow_invalid_certs != &self.allow_invalid_certs
                     || *serializer_revision != self.profile.serializer_revision
                     || *default_max_tokens != crate::request::DEFAULT_MAX_TOKENS
-                    || request_timeout_ms != &self.request_timeout_ms
+                    || request_timeout_ms != &self.profile.local_request_timeout_ms
                 {
                     return Err(ProviderWireError::BindingMismatch.into());
                 }
@@ -178,7 +169,7 @@ impl LocalModelProvider {
     }
 
     fn client(&self) -> Result<reqwest::Client> {
-        let timeout_ms = self.request_timeout_ms
+        let timeout_ms = self.profile.local_request_timeout_ms
             .unwrap_or(crate::request::DEFAULT_LOCAL_REQUEST_TIMEOUT_MS);
         build_http_client(timeout_ms, self.allow_invalid_certs)
     }
@@ -217,7 +208,9 @@ impl LocalModelProvider {
         self.validate_binding(req)?;
         let model = req.provider_binding.model();
         let adapter = ProviderAdapter::for_profile(&self.profile);
-        let client = self.client()?;
+        let window = std::time::Duration::from_millis(self.profile.local_request_timeout_ms
+            .unwrap_or(crate::request::DEFAULT_LOCAL_REQUEST_TIMEOUT_MS));
+        let client = http_client_builder(window, self.allow_invalid_certs).build()?;
         let transport = HttpTransport {
             client: &client,
             base_url: &self.base_url,
@@ -225,7 +218,7 @@ impl LocalModelProvider {
             provider_label: "local model API",
         };
         adapter
-            .execute_stream(&transport, &req.payload, model, publisher)
+            .execute_stream(&transport, &req.payload, model, publisher, Some(window))
             .await
     }
 }
@@ -358,6 +351,7 @@ fn local_profile(
         engine_incarnation: None,
         default_max_tokens: crate::request::DEFAULT_MAX_TOKENS,
         serializer_revision: SERIALIZER_REVISION,
+        local_request_timeout_ms: Some(crate::request::DEFAULT_LOCAL_REQUEST_TIMEOUT_MS),
         process_generation: None,
         api_protocol: None,
         compat: None,

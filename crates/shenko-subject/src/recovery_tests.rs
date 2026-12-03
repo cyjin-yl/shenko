@@ -2465,7 +2465,9 @@ async fn frozen_input_survives_shutdown_rejection_and_recorded_result_reopen() -
             .iter()
             .filter_map(|part| match part {
                 shenko_broker::request::InferencePart::Text { text } => Some(text.as_str()),
-                shenko_broker::request::InferencePart::Thinking { .. }
+                shenko_broker::request::InferencePart::ToolCall { .. }
+                | shenko_broker::request::InferencePart::ToolResult { .. }
+                | shenko_broker::request::InferencePart::Thinking { .. }
                 | shenko_broker::request::InferencePart::Image { .. }
                 | shenko_broker::request::InferencePart::Document { .. }
                 | shenko_broker::request::InferencePart::Citation { .. }

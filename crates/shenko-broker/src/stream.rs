@@ -63,8 +63,7 @@ pub enum StreamEvent {
     ToolUseDelta { index: u32, partial_json: String },
     /// A tool call ended.
     ToolUseStop { index: u32 },
-    /// Model reasoning. It is internal: it is never published and never
-    /// written to the durable journal.
+    /// Provider-native reasoning, available to the explicit Inspect observer only.
     ReasoningDelta { text: String },
     /// Token counters the provider reported.
     Usage { usage: TokenUsage },
@@ -153,8 +152,16 @@ pub trait StreamJournalSink: Send + Sync {
     fn close_stream(&self, request_id: EntityId) -> Result<(), StreamSinkError>;
 }
 
+/// 主体 Inspect 单独订阅 provider 的原生思考。公共正文和通用 journal 都没有这条数据。
+pub trait InspectReasoningSink: Send + Sync {
+    fn append_reasoning(
+        &self, request_id: EntityId, identity: &StreamIdentity, chunk_seq: u64, text: &str,
+    ) -> Result<(), StreamSinkError>;
+}
+
 /// The public surface a reader consumes.
 pub trait PublicStreamSink: Send + Sync {
+    fn inspect_reasoning_sink(&self) -> Option<&dyn InspectReasoningSink> { None }
     fn publish_text(&self, chunk: &PublicTextChunk) -> Result<(), StreamSinkError>;
     fn publish_terminal(
         &self,
@@ -320,6 +327,9 @@ struct PublisherState {
     chunk_seq: u64,
     pending: Vec<StreamEvent>,
     pending_bytes: usize,
+    reasoning: String,
+    reasoning_seq: u64,
+    reasoning_flushed_at: i64,
     first_at_ms: i64,
     last_at_ms: i64,
     gate: ControlGate,
@@ -354,6 +364,9 @@ impl BoundedStreamPublisher {
                 chunk_seq: 0,
                 pending: Vec::new(),
                 pending_bytes: 0,
+                reasoning: String::new(),
+                reasoning_seq: 0,
+                reasoning_flushed_at: 0,
                 first_at_ms: 0,
                 last_at_ms: 0,
                 gate: ControlGate::new(),
@@ -399,6 +412,17 @@ impl BoundedStreamPublisher {
             state.first_at_ms = now_ms;
         }
         state.last_at_ms = now_ms;
+        if let Some(inspect) = self.public.as_ref().and_then(|sink| sink.inspect_reasoning_sink()) {
+            if let StreamEvent::ReasoningDelta { text } = &event {
+                state.reasoning.push_str(text);
+            }
+            if state.reasoning_seq == 0 || !matches!(event, StreamEvent::ReasoningDelta { .. })
+                || state.reasoning.len() >= STREAM_MAX_BATCH_BYTES
+                || now_ms.saturating_sub(state.reasoning_flushed_at) >= STREAM_FLUSH_INTERVAL_MS as i64
+            {
+                self.flush_reasoning(inspect, &mut state, now_ms)?;
+            }
+        }
         if let StreamEvent::TextDelta { text } = &event {
             let pieces = state.gate.push(text);
             let chunk_seq = state.chunk_seq;
@@ -430,6 +454,18 @@ impl BoundedStreamPublisher {
         if state.pending_bytes >= STREAM_MAX_BATCH_BYTES || elapsed >= STREAM_FLUSH_INTERVAL_MS as i64 {
             drop(state);
             self.flush(now_ms)?;
+        }
+        Ok(())
+    }
+
+    fn flush_reasoning(&self, sink: &dyn InspectReasoningSink, state: &mut PublisherState, now_ms: i64)
+        -> Result<(), StreamSinkError>
+    {
+        if !state.reasoning.is_empty() {
+            sink.append_reasoning(self.request_id, &self.identity, state.reasoning_seq, &state.reasoning)?;
+            state.reasoning.clear();
+            state.reasoning_seq += 1;
+            state.reasoning_flushed_at = now_ms;
         }
         Ok(())
     }
@@ -487,6 +523,8 @@ impl BoundedStreamPublisher {
         if state.terminal_sent {
             return Ok(());
         }
+        let inspect_flush = self.public.as_ref().and_then(|sink| sink.inspect_reasoning_sink())
+            .map(|sink| self.flush_reasoning(sink, &mut state, now_ms)).transpose();
         state.terminal_sent = true;
         drop(state);
         if let Some(journal) = &self.journal {
@@ -496,7 +534,7 @@ impl BoundedStreamPublisher {
         if let Some(public) = &self.public {
             public.publish_terminal(self.request_id, terminal)?;
         }
-        Ok(())
+        inspect_flush.map(|_| ())
     }
 }
 
