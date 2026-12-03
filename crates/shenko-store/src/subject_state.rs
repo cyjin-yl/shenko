@@ -198,7 +198,7 @@ fn parse_entity_id(value: &str) -> Result<EntityId, ShenkoError> {
 }
 
 /// Stable keyset coordinate for complete obligation retrieval.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ObligationCursor {
     pub created_seq: u64,
     pub obligation_id: EntityId,
@@ -777,7 +777,7 @@ impl Store {
             // decision carry the same obligation requests; old bytes keep
             // their old meaning.
             ensure!(crate::channel::ADMITTED_DECISION_SCHEMA_VERSIONS.contains(&decision.schema_version)
-                && decision.output.schema_version == crate::channel::OUTPUT_SCHEMA_VERSION
+                && decision.output.schema_version == crate::channel::output_schema_for(&decision.input_plan_ref)
                 && decision.step_id == step.step_id && decision.output.step_id == step.step_id
                 && step.step_id.to_string() == step_row.key
                 && decision.output.raw_ref == step.model_result_ref.clone().context("terminal step result missing")?

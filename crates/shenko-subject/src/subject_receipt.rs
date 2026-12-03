@@ -63,7 +63,7 @@ impl InferenceReceiptSink for SubjectReceiptSink {
     /// wire answer and the step's S1.
     fn record(&self, result: &InferenceResult) -> Result<()> {
         ensure!(
-            result.request_id == self.request_id,
+            result.request_id == self.request_id && result.effective.matches_seal(&self.binding, &self.payload),
             "subject request result identity mismatch"
         );
         let raw = self
@@ -130,7 +130,7 @@ pub(crate) fn read_terminal_result(
     store: &shenko_store::store::Store,
     attempt: &SubjectRequestAttempt,
 ) -> Result<Option<InferenceResult>> {
-    let Some(terminal) = attempt.terminal.as_ref() else {
+    let Some(terminal) = attempt.latest_terminal() else {
         return Ok(None);
     };
     let Some(result_ref) = terminal.result_ref.as_ref() else {

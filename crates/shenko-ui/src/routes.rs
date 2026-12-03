@@ -15,7 +15,7 @@ const SECURITY_HEADERS: &[(&str, &str)] = &[
     ),
 ];
 
-fn response(content_type: &'static str, body: &'static str) -> Response<Body> {
+fn response(content_type: &'static str, body: impl Into<Body>) -> Response<Body> {
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
@@ -23,11 +23,15 @@ fn response(content_type: &'static str, body: &'static str) -> Response<Body> {
     for (name, value) in SECURITY_HEADERS {
         builder = builder.header(*name, *value);
     }
-    builder.body(Body::from(body)).expect("static response")
+    builder.body(body.into()).expect("static response")
 }
 
-pub async fn index_handler() -> Response<Body> {
-    response("text/html; charset=utf-8", INDEX_HTML)
+pub async fn index_handler(axum::Extension(state): axum::Extension<crate::ws::WsState>) -> Response<Body> {
+    let scope = match (state.subject_id, state.timeline_head()) {
+        (Some(subject), Some((branch, _))) => format!("{subject}/{branch}"),
+        _ => String::new(),
+    };
+    response("text/html; charset=utf-8", INDEX_HTML.replace("__TIMELINE_SCOPE__", &scope))
 }
 
 pub async fn theme_bootstrap_handler() -> Response<Body> {
@@ -40,7 +44,7 @@ pub async fn app_js_handler() -> Response<Body> {
 
 pub async fn browser_module_handler(Path(filename): Path<String>) -> Response<Body> {
     match BROWSER_MODULES.iter().find(|(name, _)| *name == filename) {
-        Some((_, source)) => response("text/javascript; charset=utf-8", source),
+        Some((_, source)) => response("text/javascript; charset=utf-8", *source),
         None => {
             let mut missing = response("text/plain; charset=utf-8", "Module not found");
             *missing.status_mut() = StatusCode::NOT_FOUND;

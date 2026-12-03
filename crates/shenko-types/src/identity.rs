@@ -34,7 +34,7 @@ pub enum IdentitySource {
 }
 
 /// One field change requested against the current revision.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "field", content = "value", rename_all = "snake_case")]
 pub enum IdentityChange {
     Name(String),

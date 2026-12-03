@@ -51,4 +51,5 @@ pub use subject::*;
 pub use task::*;
 
 pub mod output;
+pub mod tool;
 pub mod installation;

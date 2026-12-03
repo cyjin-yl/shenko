@@ -301,7 +301,7 @@ test('recovery audit events separate cleanly from runtime errors and committed s
   assert.match(activeHtml, /<details class="inspect-recovery-log">/);
 });
 
-test('system prompt provenance renders inserted_by, reason, self_modified badge, and kv_cache_note', () => {
+test('system prompt displays the source and reason beside the material', () => {
   const facet = mod.resolveInspectFacets('before_body').find((p) => p.id === 'builtin.inputs');
   assert.ok(facet);
   const html = renderJsxText(facet.render({
@@ -323,8 +323,8 @@ test('system prompt provenance renders inserted_by, reason, self_modified badge,
   }));
   assert.match(html, /shenko-subject · shenko\.identity\/default@1/);
   assert.match(html, /Injected at S0 seal/);
-  assert.match(html, /is-self-modified/);
-  assert.match(html, /Prefix mutation invalidates KV Cache/);
+  assert.doesNotMatch(html, /is-self-modified/);
+  assert.doesNotMatch(html, /Prefix mutation invalidates KV Cache/);
 });
 
 test('blocked-banner CSS grid rows adjust cleanly across inspect, im, and files tabs and renderer shows latest error detail', () => {

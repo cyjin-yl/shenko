@@ -21,6 +21,29 @@ use shenko_types::subject::{SubjectStep, SubjectStepState};
 
 use crate::store::{Store, storage_error};
 
+// Receipt reads only need the selection proof. Serde skips the model payload, including images.
+#[derive(serde::Deserialize)]
+struct WebSelectionPlan {
+    schema_version: u64,
+    step_id: EntityId,
+    step_no: u64,
+    events: Vec<serde_json::Value>,
+    #[serde(default)]
+    context: WebSelectionContext,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct WebSelectionContext {
+    #[serde(default)]
+    source: WebSelectionSource,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct WebSelectionSource {
+    #[serde(default)]
+    input_raw_event_ids: Vec<String>,
+}
+
 /// Source label recorded on InboxEvent rows admitted through the WebUI.
 pub use shenko_types::inbox::WEB_INPUT_SOURCE;
 
@@ -647,21 +670,14 @@ fn read_sealed_selection(
     original: &str,
 ) -> Result<bool, ShenkoError> {
     let original: serde_json::Value = serde_json::from_str(original)?;
-    let plan: serde_json::Value = serde_json::from_slice(bytes)?;
-    if !crate::store::admitted_input_plan_schema(
-        plan.get("schema_version").and_then(serde_json::Value::as_u64),
-    )
-        || plan.get("step_id") != Some(&serde_json::to_value(step.step_id)?)
-        || plan.get("step_no").and_then(serde_json::Value::as_u64) != Some(step.step_no)
+    let plan: WebSelectionPlan = serde_json::from_slice(bytes)?;
+    if !crate::store::admitted_input_plan_schema(Some(plan.schema_version))
+        || plan.step_id != step.step_id || plan.step_no != step.step_no
     {
         return Err(ShenkoError::conflict("sealed web-input plan identity mismatch"));
     }
-    let raw_is_selected = plan.pointer("/context/source/input_raw_event_ids")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(raw_id)));
-    let event_is_selected = plan.get("events").and_then(serde_json::Value::as_array)
-        .is_some_and(|events| events.contains(&original));
-    Ok(raw_is_selected && event_is_selected)
+    Ok(plan.context.source.input_raw_event_ids.iter().any(|id| id == raw_id)
+        && plan.events.contains(&original))
 }
 
 /// Connection-scoped form shared with the staging transaction. Do not acquire

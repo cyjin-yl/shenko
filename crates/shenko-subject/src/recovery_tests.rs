@@ -181,7 +181,7 @@ fn legacy_zero_without_a_bound_raw_input_count_is_not_observed() {
         .unwrap().object;
     let outcome = SubjectModelOutcome {
         schema_version: 2,
-        request_id: EntityId::new(),
+        tool_calls: vec![], request_id: EntityId::new(),
         result_ref,
         stop_reason: "stop".into(),
         raw_response: raw.into(),
@@ -488,13 +488,24 @@ async fn idle_history_reopens_as_new_anthropic_turn_not_assistant_prefill() {
     assert!(tool_text.contains("runtime tool_result") && tool_text.contains("observed tool output"));
 }
 
-fn sealed_preparing_step(subject: &mut SubjectLoopState) -> SubjectStep {
-    let prepared = crate::context_projection::prepare_context(subject, &[]).unwrap().expect("fixture projection must fit");
+/// 构造已落盘的旧文本协议 S0。调用方在第一次提交前决定原事件和结束约定。
+fn sealed_preparing_step(subject: &mut SubjectLoopState, events: &[shenko_types::inbox::InboxEvent], require_end: bool) -> SubjectStep {
+    let mut prepared = crate::context_projection::prepare_context(subject, events).unwrap().expect("fixture projection must fit");
+    prepared.payload.tools.clear();
+    if require_end {
+        let layout = prepared.context.payload_layout.as_mut().unwrap();
+        assert!(layout.fresh_turn_boundary);
+        layout.require_output_end = true;
+        *prepared.payload.messages.last_mut().unwrap() = shenko_broker::request::InferenceMessage::text(
+            "user", "写完可见正文和本轮所有控制行后，最后单独一行写 [end] 表示已经写完。结束行从行首开始，放在代码块和引用之外。",
+        );
+    }
     let mut step = subject.step.clone();
     let input = super::FrozenStepInput {
+        direct_input_ids: Vec::new(),
         schema_version: 14, step_id: step.step_id, step_no: step.step_no,
         events: prepared.events, provider_binding: subject.broker.as_ref().map(|broker| broker.binding().clone()),
-        child_provider_bindings: None,
+        child_provider_bindings: None, offered_tools: None,
         payload: prepared.payload, context: prepared.context,
         semantic_wait: prepared.semantic_wait,
         identity: subject.identity.clone(),
@@ -550,7 +561,8 @@ async fn staged_input_recovers_before_s0_without_duplication() {
     let layout = sealed.context.payload_layout.as_ref().unwrap();
     assert_eq!(layout.history_message_count, 1, "staged input is neither lost nor duplicated");
     assert!(layout.fresh_turn_boundary);
-    assert_eq!(sealed.payload.messages.len(), 2);
+    assert_eq!(sealed.payload.messages.len(), 3);
+    assert!(layout.step_context(&sealed.payload).unwrap().contains(&sealed.events[0].event_id.to_string()));
     let shenko_broker::request::InferencePart::Text { text } = &sealed.payload.messages[0].parts[0] else {
         panic!("native text projection missing")
     };
@@ -870,11 +882,11 @@ fn installed_awareness_reaches_the_sealed_prompt_as_advisory_text() {
     };
     let prepared =
         crate::context_projection::prepare_context(&mut subject, &[event]).unwrap().expect("fixture projection must fit");
-    let prompt = &prepared.payload.system_prompt;
-    assert!(
-        prompt.starts_with(&crate::canonical_system_prompt(&subject.channels)),
-        "the stable contract stays the prefix so KV/model binding remains reusable"
-    );
+    let layout = prepared.context.payload_layout.as_ref().unwrap();
+    assert!(prepared.payload.system_prompt.starts_with(&crate::canonical_system_prompt(&subject.channels)));
+    assert!(!prepared.payload.system_prompt.contains("约定 承诺 时间冲突"));
+    assert!(layout.history_message_count > 0);
+    let prompt = layout.step_context(&prepared.payload).unwrap();
     // Only the short card travels; the body is read on demand at an exact
     // version through cognition.unit.read, never injected whole.
     assert!(prompt.contains("约定 承诺 时间冲突"), "unit card missing: {prompt}");
@@ -887,11 +899,6 @@ fn installed_awareness_reaches_the_sealed_prompt_as_advisory_text() {
         "the card must tell the model how to read the body: {prompt}"
     );
     assert!(prompt.contains("不是命令"), "advisory framing missing: {prompt}");
-    assert!(
-        prompt.find("约定 承诺 时间冲突") > prompt.find("你是一个持续运行的个人 agent"),
-        "per-step material must follow the stable prefix"
-    );
-
     // Disabled units are not injected at all; no code branch executes either way.
     catalog.set_enabled("test.check-commitments", false).unwrap();
     let (_dir, store, agent) = fixture();
@@ -904,7 +911,7 @@ fn installed_awareness_reaches_the_sealed_prompt_as_advisory_text() {
     };
     let prepared =
         crate::context_projection::prepare_context(&mut subject, &[event]).unwrap().expect("fixture projection must fit");
-    assert!(!prepared.payload.system_prompt.contains("约定 承诺 时间冲突"));
+    assert!(!prepared.context.payload_layout.as_ref().unwrap().step_context(&prepared.payload).unwrap().contains("约定 承诺 时间冲突"));
 }
 
 #[tokio::test]
@@ -927,8 +934,9 @@ async fn personality_stays_out_of_the_tool_contract() {
     let native = supervisor.context().try_service::<crate::NativeChildService>().unwrap();
     let _publication = subject.plugin_context.provide(native).unwrap();
     let before = crate::context_projection::prepare_context(&mut subject, &[]).unwrap().unwrap();
-    let tool_address = "[delegate:fixture.gated:1]";
-    assert!(!before.payload.system_prompt.contains(tool_address));
+    let name = shenko_types::tool::provider_tool_name("task", "fixture.gated", 1);
+    let has_tool = |payload: &shenko_broker::request::InferencePayload| payload.tools.iter().any(|tool| tool["function"]["name"] == name);
+    assert!(!has_tool(&before.payload));
 
     supervisor.spawn(crate::NativeTaskHandlerPlugin, Arc::new(GatedHandler {
         store,
@@ -943,25 +951,17 @@ async fn personality_stays_out_of_the_tool_contract() {
     let prepared =
         crate::context_projection::prepare_context(&mut subject, &[event]).unwrap().expect("fixture projection must fit");
     let prompt = &prepared.payload.system_prompt;
-    // The persona is prompt text only: it never adds a tool, never changes the
-    // sealed protocol, and it is placed after the stable contract plus the
-    // installed native definitions (ordering, R053/R054).
-    assert!(prepared.payload.tools.is_empty());
     let contract = crate::canonical_system_prompt(&subject.channels);
     assert!(prompt.starts_with(&contract));
-    assert!(!prompt[..contract.len()].contains("话少"));
-    assert!(prompt.contains(tool_address));
-    assert!(prompt.contains("话少、直接，不把猜测说成事实"));
-    assert!(
-        prompt.find("话少、直接，不把猜测说成事实")
-            > prompt.find(tool_address),
-        "persona must follow the tool contract: {prompt}"
-    );
+    assert!(prompt[contract.len()..].contains("话少、直接，不把猜测说成事实"));
+    assert!(has_tool(&prepared.payload));
+    assert_eq!(before.payload.system_prompt, *prompt);
+    assert!(!prepared.payload.tools.iter().any(|tool| tool.to_string().contains("话少")));
     assert_ne!(prepared.context.profile_digest, before.context.profile_digest);
 
     supervisor.stop().await.unwrap();
     let withdrawn = crate::context_projection::prepare_context(&mut subject, &[]).unwrap().unwrap();
-    assert!(!withdrawn.payload.system_prompt.contains(tool_address));
+    assert!(!has_tool(&withdrawn.payload));
     assert_eq!(withdrawn.context.profile_digest, before.context.profile_digest);
 }
 
@@ -969,7 +969,7 @@ async fn personality_stays_out_of_the_tool_contract() {
 async fn late_history_change_rejects_s0_seal_without_advancing_step() {
     let (_dir, store, agent) = fixture();
     let mut subject = state(store.clone(), agent).unwrap();
-    let step = sealed_preparing_step(&mut subject);
+    let step = sealed_preparing_step(&mut subject, &[], false);
     let late_id = EntityId::new();
     store.append_subject_raw_fact(&subject.head, late_id, "user",
         &serde_json::json!({"v":1,"text":"arrived between projection and seal"})).unwrap();
@@ -982,7 +982,7 @@ async fn late_history_change_rejects_s0_seal_without_advancing_step() {
 
     // An execution-only commit can change a call's outcome without changing
     // the raw leaf. It must invalidate the projected request just the same.
-    let step = sealed_preparing_step(&mut subject);
+    let step = sealed_preparing_step(&mut subject, &[], false);
     let scope = EntityId(subject.head.branch_id.0);
     let leaf = store.session_leaf_seq(scope).unwrap();
     store.commit(shenko_types::store::WriteBatch::new()).unwrap();
@@ -1131,7 +1131,7 @@ fn rejected_s0_does_not_consume_a_prepared_contribution() {
     let (_dir, store, agent) = fixture();
     let mut subject = state(store.clone(), agent).unwrap();
     let (registry, scope, item) = prepared_contribution(&mut subject);
-    let rejected = sealed_preparing_step(&mut subject);
+    let rejected = sealed_preparing_step(&mut subject, &[], false);
     let input = super::frozen_input(&store, &rejected).unwrap();
     store.append_subject_raw_fact(&subject.head, EntityId::new(), "user",
         &serde_json::json!({"v":1,"text":"late input"})).unwrap();
@@ -1141,7 +1141,7 @@ fn rejected_s0_does_not_consume_a_prepared_contribution() {
     assert_eq!(registry.collect(&scope, 2).contributions, vec![item.clone()]);
     assert!(registry.usage(&input.request_id).is_none());
 
-    let accepted = sealed_preparing_step(&mut subject);
+    let accepted = sealed_preparing_step(&mut subject, &[], false);
     let input = super::frozen_input(&store, &accepted).unwrap();
     super::commit_s0(&mut subject, accepted, &input).unwrap();
     assert_eq!(subject.step.state, SubjectStepState::Preparing);
@@ -1174,7 +1174,7 @@ fn expiring_pma_material_reaches_s0_once_and_stays_consumed_after_reopen() {
     subject.refresh_contributions().unwrap();
     let registration = registry.register_publisher(provider.manifest());
     registry.publish(registry.begin_publication(registration, &scope).unwrap(), vec![item.clone()]).unwrap();
-    let accepted = sealed_preparing_step(&mut subject);
+    let accepted = sealed_preparing_step(&mut subject, &[], false);
     let input = super::frozen_input(&store, &accepted).unwrap();
     let text = reminder.content.as_ref().unwrap();
     assert!(input.payload.messages.iter().flat_map(|message| &message.parts).any(|part| {
@@ -1455,7 +1455,7 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
     step.model_result_ref = Some(store.cas.seal_object(format!("batch understood\n{acknowledged}").as_bytes(),
         "text/plain", "model_results", "text", 1).unwrap().object);
     step.model_outcome_ref = Some(store.cas.seal_object(&serde_json::to_vec(&SubjectModelOutcome {
-        schema_version: 2, request_id: step.active_request_id.unwrap(),
+        schema_version: 2, tool_calls: vec![], request_id: step.active_request_id.unwrap(),
         result_ref: step.model_result_ref.clone().unwrap(), stop_reason: "end_turn".into(),
         raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(), usage: None,
     }).unwrap(), "application/json", "model_outcomes", "SubjectModelOutcome", 2).unwrap().object);
@@ -1516,6 +1516,7 @@ fn execution_commit_during_projection_is_rejected() {
             idle_text: Some(crate::context_projection::IDLE_CONTINUATION_PROMPT),
             message_timestamps: true,
             native_history_reasoning: false,
+            native_history_tools: false,
         },
     ).err().expect("a mutation during execution reads must invalidate the projection");
     assert!(matches!(error, ShenkoError::ResnapshotRequired { .. }));
@@ -1949,7 +1950,7 @@ async fn recompaction_reserves_immutable_input_and_seals_after_second_preparatio
 }
 
 #[tokio::test]
-async fn recompaction_bound_survives_reopen_without_a_third_worker_or_s0() -> anyhow::Result<()> {
+async fn recompaction_continues_from_durable_capacity_after_reopen() -> anyhow::Result<()> {
     let (dir, store, agent) = fixture();
     let (offline, handle) = shenko_broker::broker::Broker::offline()?;
     let capabilities = shenko_broker::request::ProviderCapabilities {
@@ -1990,15 +1991,17 @@ async fn recompaction_bound_survives_reopen_without_a_third_worker_or_s0() -> an
     crate::context_projection::wait_for_context_preparer(&mut subject, &cancel).await;
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(store.subject_context_recompactions(&subject.head.branch_id, step_id, 0)?, 2);
-    let error = crate::context_projection::prepare_context(&mut subject, &[]).err()
-        .context("exhausted re-compaction bound must refuse before S0")?;
-    assert!(error.to_string().contains("after 2 bounded re-compactions"), "{error}");
-    assert!(subject.context_preparer.is_none());
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert_eq!(store.subject_context_recompactions(&subject.head.branch_id, step_id, 0)?, 2);
-    let (_, pending) = store.load_subject(agent).unwrap();
-    assert_eq!(pending.state, SubjectStepState::Planned);
-    assert!(pending.input_plan_ref.is_none());
+    let projected = tokio::time::timeout(std::time::Duration::from_secs(45), async {
+        loop {
+            if let Some(projected) = crate::context_projection::prepare_context(&mut subject, &[])? {
+                return anyhow::Ok(projected);
+            }
+            crate::context_projection::wait_for_context_preparer(&mut subject, &cancel).await;
+        }
+    }).await??;
+    assert!(projected.context.budget_input_tokens.unwrap() <= 8192 - 64);
+    assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    assert!(store.subject_context_recompactions(&subject.head.branch_id, step_id, 0)? >= 3);
     drop(offline);
     Ok(())
 }
@@ -2187,7 +2190,7 @@ fn correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail()
             binding: handle.binding().clone(), max_context_tokens: Some(limit), vision: None,
         }));
         // 用旧格式生成这个 Planned step 的第一份 S0。已提交的 seal 不可替换。
-        let mut step = sealed_preparing_step(&mut subject);
+        let mut step = sealed_preparing_step(&mut subject, &[], false);
         let parent = super::frozen_input(&store, &step)?;
         let mut legacy_parent = serde_json::to_value(&parent)?;
         legacy_parent["context"]["payload_layout"].as_object_mut().unwrap().remove("fresh_input_tokens");
@@ -2603,7 +2606,7 @@ async fn frozen_input_survives_shutdown_rejection_and_recorded_result_reopen() -
             .seal_object(
                 &serde_json::to_vec(&shenko_types::subject::SubjectModelOutcome {
                     schema_version: 2,
-                    request_id: corrected.active_request_id.unwrap(),
+                    tool_calls: vec![], request_id: corrected.active_request_id.unwrap(),
                     result_ref: corrected.model_result_ref.clone().unwrap(),
                     stop_reason: "end_turn".into(),
                     raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(),
@@ -2723,7 +2726,7 @@ async fn identity_s1_crash_and_concurrent_editor_keep_durable_decision() -> anyh
             .seal_object(
                 &serde_json::to_vec(&shenko_types::subject::SubjectModelOutcome {
                     schema_version: 2,
-                    request_id: step.active_request_id.unwrap(),
+                    tool_calls: vec![], request_id: step.active_request_id.unwrap(),
                     result_ref: step.model_result_ref.clone().unwrap(),
                     stop_reason: "end_turn".into(),
                     raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(),
@@ -2920,7 +2923,7 @@ async fn identity_s1_crash_and_concurrent_editor_keep_durable_decision() -> anyh
             .seal_object(
                 &serde_json::to_vec(&shenko_types::subject::SubjectModelOutcome {
                     schema_version: 2,
-                    request_id: step.active_request_id.unwrap(),
+                    tool_calls: vec![], request_id: step.active_request_id.unwrap(),
                     result_ref: step.model_result_ref.clone().unwrap(),
                     stop_reason: "end_turn".into(),
                     raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(),
@@ -3088,7 +3091,7 @@ async fn native_identity_replacement_is_bound_to_sealed_request() {
             .seal_object(
                 &serde_json::to_vec(&shenko_types::subject::SubjectModelOutcome {
                     schema_version: 2,
-                    request_id: step.active_request_id.unwrap(),
+                    tool_calls: vec![], request_id: step.active_request_id.unwrap(),
                     result_ref: step.model_result_ref.clone().unwrap(),
                     stop_reason: "end_turn".into(),
                     raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(),
@@ -3131,7 +3134,8 @@ fn record_result(
     subject: &mut SubjectLoopState,
     raw: &str,
 ) -> shenko_types::ids::EntityId {
-    record_result_with_response(store, subject, raw, r#"{"fixture":true,"stop_reason":"end_turn"}"#)
+    let body = serde_json::json!({"choices":[{"message":{"role":"assistant","content":raw},"finish_reason":"stop"}]}).to_string();
+    record_result_with_response(store, subject, raw, &body)
 }
 
 fn record_result_with_response(
@@ -3140,8 +3144,18 @@ fn record_result_with_response(
     let head = subject.head.clone();
     let mut step = subject.step.clone();
     let step_id = step.step_id;
+    let input = super::frozen_input(store, &step).unwrap();
+    let response = shenko_broker::compat::parse_response(shenko_broker::compat::ApiProtocol::OpenAiCompletions,
+        provider_response.to_owned(), None, Vec::new()).unwrap().response;
+    let version = if input.offered_tools.is_some() {
+        assert_eq!(raw, response.content);
+        3
+    } else {
+        assert!(response.tool_calls.is_empty());
+        2
+    };
     step.state = SubjectStepState::AwaitingModel;
-    step.active_request_id = Some(EntityId::new());
+    step.active_request_id = Some(input.request_id);
     let revision = step.record_revision;
     step.record_revision = RecordRevision(revision.0 + 1);
     store.upsert_step(&step, &head, revision).unwrap();
@@ -3157,18 +3171,18 @@ fn record_result_with_response(
             .cas
             .seal_object(
                 &serde_json::to_vec(&SubjectModelOutcome {
-                    schema_version: 2,
-                    request_id: step.active_request_id.unwrap(),
+                    schema_version: version,
+                    tool_calls: response.tool_calls, request_id: input.request_id,
                     result_ref: raw_ref,
-                    stop_reason: "end_turn".into(),
-                    raw_response: provider_response.into(),
+                    stop_reason: response.stop_reason,
+                    raw_response: response.raw_response,
                     usage: None,
                 })
                 .unwrap(),
                 "application/json",
                 "model_outcomes",
                 "SubjectModelOutcome",
-                2,
+                version,
             )
             .unwrap()
             .object,
@@ -3474,8 +3488,9 @@ async fn semantic_wait_is_durable_and_never_renewed_by_polling() -> anyhow::Resu
     let sealed_wait = frozen.semantic_wait.expect("S0 freezes the active wait");
     assert_eq!(sealed_wait.wait_id, wait.wait_id);
     assert_eq!(sealed_wait.deadline_at, original_deadline);
-    assert!(frozen.payload.system_prompt.contains(&wait.condition));
-    assert!(!frozen.payload.system_prompt.contains(&wait.wait_id.to_string()));
+    let material = frozen.context.payload_layout.as_ref().unwrap().step_context(&frozen.payload).unwrap();
+    assert!(material.contains(&wait.condition));
+    assert!(!material.contains(&wait.wait_id.to_string()));
     // Discard this sealed input only by completing it: the recorded result is
     // bound to the same S0, exactly as after a process reopen.
     let continued = record_result(
@@ -5175,7 +5190,7 @@ async fn commit_step_with_policy(
             .seal_object(
                 &serde_json::to_vec(&shenko_types::subject::SubjectModelOutcome {
                     schema_version: 2,
-                    request_id: step.active_request_id.unwrap(),
+                    tool_calls: vec![], request_id: step.active_request_id.unwrap(),
                     result_ref: step.model_result_ref.clone().unwrap(),
                     stop_reason: "end_turn".into(),
                     raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(),
@@ -5385,7 +5400,9 @@ async fn a_policy_request_is_unbound_and_visible_not_blocked() -> anyhow::Result
     );
 
     // And the subject sees it: the next step's material names the gap.
-    let suffix = crate::loop_runner::system_prompt_suffix(&subject, &[], &[]);
+    let mut prompt = crate::loop_runner::SystemPrompt::default();
+    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt);
+    let suffix = prompt.text;
     assert!(
         suffix.contains("你提出过、但本机还没有装上对应能力的意图"),
         "the subject is told which capabilities are missing: {suffix}"

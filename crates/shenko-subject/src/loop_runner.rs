@@ -23,7 +23,7 @@ use shenko_types::inbox::InboxEvent;
 use shenko_types::object::{Digest, ObjectRef};
 use shenko_types::output::OutputAction;
 use shenko_types::subject::{
-    AttentionPolicy, DelegationIntent, DialogueDirection, DialogueIntent, Disposition,
+    AttentionPolicy, DelegationIntent, DialogueIntent, Disposition,
     EventDisposition, InferenceRetryFact, MemoryIntent, MemoryIntentKind, PendingObligation,
     PolicyIntent, PolicyKind, SemanticWait, SemanticWaitReceipt, SemanticWaitOutcome,
     StepDecision, SubjectBranchHead, SubjectRetryEvidence, SubjectStep, SubjectMode,
@@ -45,6 +45,10 @@ struct FrozenStepInput {
     /// Absence in older S0 keeps its original-transport-only interpretation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     child_provider_bindings: Option<Vec<shenko_broker::request::ProviderBinding>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    offered_tools: Option<Vec<shenko_types::tool::OfferedTool>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    direct_input_ids: Vec<EntityId>,
     payload: shenko_broker::request::InferencePayload,
     context: FrozenContextInput,
     semantic_wait: Option<SemanticWait>,
@@ -206,7 +210,7 @@ fn same_physical_model_endpoint(
     }
 }
 
-fn operator_reconciled_needs_capability_reseal(
+fn reconciled_needs_capability_reseal(
     input: &FrozenStepInput,
     binding: &shenko_broker::request::ProviderBinding,
     live_capabilities: Option<&shenko_broker::request::ProviderCapabilities>,
@@ -243,7 +247,7 @@ fn operator_reconciled_needs_capability_reseal(
     false
 }
 
-fn rebind_operator_reconciled_input(
+fn rebind_reconciled_input(
     input: &mut FrozenStepInput,
     new_binding: &shenko_broker::request::ProviderBinding,
     configured_max_tokens: Option<u64>,
@@ -335,7 +339,7 @@ fn rebind_operator_reconciled_input(
     }
 }
 
-fn step_retry_is_operator_reconciled(
+fn step_retry_is_reconciled(
     store: &shenko_store::store::Store,
     step: &SubjectStep,
 ) -> Result<bool, ShenkoError> {
@@ -350,12 +354,7 @@ fn step_retry_is_operator_reconciled(
     };
     let bytes = read_sealed(store, object)?;
     let evidence: SubjectRetryEvidence = serde_json::from_slice(&bytes)?;
-    Ok(evidence.request_id == original_request_id
-        && matches!(
-            &evidence.fact,
-            InferenceRetryFact::OperatorReconciled { reason }
-                if !reason.trim().is_empty()
-        ))
+    Ok(evidence.reconciled(Some(original_request_id)))
 }
 
 /// An active semantic wait continues the exact model that started it. Its
@@ -368,7 +367,7 @@ fn semantic_wait_route(
     wait: &SemanticWait,
 ) -> Result<QuotaRoute, ShenkoError> {
     let input: serde_json::Value = serde_json::from_slice(&read_sealed(store, &wait.context_ref)?)?;
-    if !matches!(input.get("schema_version").and_then(serde_json::Value::as_u64), Some(12..=16))
+    if !matches!(input.get("schema_version").and_then(serde_json::Value::as_u64), Some(12..=18))
         || input.get("step_id") != Some(&serde_json::to_value(wait.created_step_id)?)
     {
         return Err(ShenkoError::conflict("semantic wait origin does not identify its original S0"));
@@ -409,7 +408,7 @@ fn frozen_input(
     // sealed request; it simply carried no case the subject could accept, so
     // an acknowledgement naming a case at 12 is refused (old
     // bytes keep their old meaning).
-    if !matches!(input.schema_version, 12..=16)
+    if !matches!(input.schema_version, 12..=18)
         || input.step_id != step.step_id
         || input.step_no != step.step_no
     {
@@ -430,7 +429,7 @@ fn frozen_input(
         return Err(ShenkoError::conflict("recovery_blocked: legacy input cannot interpret schema-14 projection metadata"));
     }
     match (input.schema_version, input.child_provider_bindings.as_deref()) {
-        (15..=16, Some(bindings)) => crate::model_child::validate_child_provider_bindings(bindings)
+        (15..=18, Some(bindings)) => crate::model_child::validate_child_provider_bindings(bindings)
             .map_err(|error| ShenkoError::conflict(format!("recovery_blocked: invalid frozen child routes: {error}")))?,
         (12..=14, None) => {},
         _ => return Err(ShenkoError::conflict("recovery_blocked: child routes do not match S0 schema")),
@@ -440,7 +439,7 @@ fn frozen_input(
     {
         return Err(ShenkoError::conflict("recovery_blocked: frozen context capabilities/provider binding mismatch"));
     }
-    if (input.schema_version == 16) != input.provider_selection.quota.as_ref()
+    if matches!(input.schema_version, 16 | 18) != input.provider_selection.quota.as_ref()
         .is_some_and(|selection| selection.max_output_tokens.is_some())
     {
         return Err(ShenkoError::conflict("recovery_blocked: output authorization differs from the frozen schema"));
@@ -464,6 +463,11 @@ fn frozen_input(
                 effort.requested.trim().is_empty() || !effort.native.matches_native_options(&input.payload.native_options)))
     {
         return Err(ShenkoError::conflict("recovery_blocked: pre-seal quota selection differs from the frozen request"));
+    }
+    match (input.schema_version, &input.offered_tools) {
+        (17 | 18, Some(tools)) if tools.iter().map(shenko_types::tool::OfferedTool::declaration).eq(input.payload.tools.iter().cloned()) => (),
+        (12..=16, None) => (),
+        _ => return Err(ShenkoError::conflict("frozen tool declarations differ from the sealed request")),
     }
     Ok(input)
 }
@@ -646,24 +650,11 @@ fn retry_pacing(attempts: usize) -> std::time::Duration {
     BASE.saturating_mul(1 << doublings).min(CAP)
 }
 
-/// Read the durable retry state of the step this loop owns.
-///
-/// Returns the pacing and durable attempt count when the step is
-/// `retry_pending` with sealed evidence that permits a new attempt of the
-/// SAME step. The head is never advanced and no successor is created by a
-/// retry. Anything that moved under us — a different step, branch, epoch or
-/// generation — is not a continuation and is left to the caller's
-/// reconciliation. Unknown outcomes are not retry-permitted, so they can
-/// never enter this path.
-///
-/// `Stopped` is distinct from "no pacing": the durable step holds a fault or
-/// unreconciled debt, so the live loop must stop instead of arming another
-/// request for the same sealed step.
+/// 在同一分支和步骤中核查原始回执和已落盘的效果，再决定能否准入新请求。
 enum RetryDecision {
     /// The step is not retry-pending, or a real resource wait may be paced.
     Continue(Option<(std::time::Duration, usize)>),
-    /// A durable retry fact forbids another attempt here; stop for explicit
-    /// reconciliation and keep the original request and its debt.
+    /// 本次检查无法准入；监督器在现场变化或退避期满后重新核查。
     Stopped(ShenkoError),
 }
 
@@ -681,31 +672,49 @@ fn retry_continuation(
     {
         return Ok(RetryDecision::Continue(None));
     }
-    // A step that was ALREADY retry-pending entered this invocation and came
-    // back with the same evidence did not record a new conclusive failure: the
-    // sealed request cannot even be resumed. That is a persistent fault, not a
-    // resource wait, and it must stop for reconciliation instead of pacing
-    // against a wall that will not move.
-    if seal_at_entry.is_some_and(|seal| step.retry_reason_ref.as_ref() == Some(seal)) {
-        return Ok(RetryDecision::Stopped(ShenkoError::conflict(
-            "the sealed request cannot be resumed; reconcile the original attempt explicitly",
-        )));
-    }
-    let object = step
-        .retry_reason_ref
-        .as_ref()
-        .ok_or_else(|| ShenkoError::conflict("retry_pending step has no retry evidence"))?;
-    let evidence: SubjectRetryEvidence = serde_json::from_slice(&read_sealed(&state.store, object)?)?;
-    if step.active_attempt_id.is_some() || !evidence.permits_retry(step.active_request_id) {
-        return Ok(RetryDecision::Stopped(ShenkoError::conflict(format!(
-            "subject step {} holds unreconciled dispatch debt; reconcile the original request before another attempt",
-            step.step_no
-        ))));
-    }
     if state.store.open_subject_quiesce(state.agent_id)?.is_some() {
-        return Ok(RetryDecision::Stopped(ShenkoError::conflict(
-            "subject pause requested at a retry boundary; cancel the pending pause before another attempt",
-        )));
+        return Ok(RetryDecision::Stopped(ShenkoError::conflict("subject pause requested at a retry boundary")));
+    }
+    let object = step.retry_reason_ref.as_ref().ok_or_else(|| ShenkoError::conflict("retry_pending step has no retry evidence"))?;
+    let evidence: SubjectRetryEvidence = serde_json::from_slice(&read_sealed(&state.store, object)?)?;
+    if step.active_attempt_id.is_some() || !evidence.valid_for_pending(step.active_request_id) {
+        return Ok(RetryDecision::Stopped(ShenkoError::conflict("retry evidence differs from the active request")));
+    }
+    let mut step = step;
+    let lost = matches!(evidence.fact, InferenceRetryFact::DispatchLost { .. });
+    if lost || evidence.reconciled(step.active_request_id) {
+        let attempt = state.store.subject_request_attempt(evidence.request_id)?
+            .ok_or_else(|| ShenkoError::conflict("original inference attempt missing"))?;
+        if attempt.step_id != step.step_id || attempt.agent_id != state.agent_id || Some(&attempt.input_plan_ref) != step.input_plan_ref.as_ref() {
+            return Err(ShenkoError::conflict("interrupted attempt differs from its frozen input"));
+        }
+        let receipt = crate::subject_receipt::read_terminal_result(&state.store, &attempt)
+            .map_err(|error| ShenkoError::storage(format!("{error:#}")))?;
+        if let Some(result) = receipt.filter(|result| result.termination.kind != shenko_broker::request::TerminationKind::Unknown) {
+            let input = frozen_input(&state.store, &step)?;
+            if matches!(result.status, shenko_broker::request::InferenceStatus::Success) {
+                admit_model_result(state, &input, &result, attempt.send_id)?;
+                let seq = step.step_no;
+                record_model_evidence(&state.store, &mut step, &head, seq, attempt.request_id, &result)?;
+                state.step = step;
+                state.head = head;
+                return Ok(RetryDecision::Continue(Some((std::time::Duration::ZERO, 1))));
+            }
+            if lost && matches!(result.status, shenko_broker::request::InferenceStatus::Rejected { http_status: 400 }) {
+                let changed = state.broker.as_ref().is_some_and(|broker| broker.serves_model(broker.binding().model()) &&
+                    (input.provider_binding.as_ref() != Some(broker.binding()) || reconciled_needs_capability_reseal(&input, broker.binding(), state.model_capabilities.as_deref())));
+                if !changed { return Ok(RetryDecision::Stopped(ShenkoError::conflict("provider rejected the sealed input; checking for updated capabilities"))); }
+            }
+        }
+        if lost {
+            step = state.store.reconcile_interrupted_inference(&head, &step, attempt.attempt_id)?;
+        }
+    }
+    if state.broker.as_ref().is_some_and(|broker| !broker.accepts_submissions()) {
+        return Ok(RetryDecision::Stopped(ShenkoError::conflict("broker queue is closed; awaiting a usable runtime")));
+    }
+    if !lost && seal_at_entry.is_some_and(|seal| step.retry_reason_ref.as_ref() == Some(seal)) {
+        return Ok(RetryDecision::Stopped(ShenkoError::conflict("sealed inference is waiting for a usable provider or a revised input")));
     }
     let attempts = state
         .store
@@ -958,7 +967,8 @@ impl SubjectLoopState {
     /// Initialize the real model/prompt binding before preparing a context
     /// window. The next step rechecks this same binding before it adopts input.
     pub fn bind_context_profile(&self) -> Result<Digest, ShenkoError> {
-        crate::context_projection::bind_context_profile(self, &stable_system_prompt(self))
+        let tools = crate::native_output::catalog(self)?.iter().map(shenko_types::tool::OfferedTool::declaration).collect::<Vec<_>>();
+        crate::context_projection::bind_context_profile(self, &stable_system_prompt(self).text, &tools)
     }
 
     pub fn with_model_capabilities(mut self, capabilities: Option<shenko_broker::request::ProviderCapabilities>) -> Self {
@@ -991,7 +1001,7 @@ impl SubjectLoopState {
     /// distinct units providing it → `None` as well: which frame is in force
     /// is the subject's decision, so the harness keeps the compiled text and
     /// reports the ambiguity instead of picking one.
-    pub(super) fn subject_frame(&self) -> Option<String> {
+    pub(super) fn subject_frame(&self) -> Option<(String, String)> {
         let catalog = self.awareness.as_ref()?;
         match catalog.capability_unit(shenko_awareness_core::cognition::CAP_SUBJECT_FRAME) {
             Ok(resolution) => {
@@ -1001,7 +1011,9 @@ impl SubjectLoopState {
                         "several units provide the subject frame; the compiled contract stays in force"
                     );
                 }
-                resolution.body().map(|body| body.to_string())
+                if let shenko_awareness_core::cognition::CapabilityUnit::Installed { unit_id, revision, body } = resolution {
+                    Some((format!("{unit_id}@{revision}"), body))
+                } else { None }
             }
             Err(error) => {
                 warn!(
@@ -1307,8 +1319,7 @@ async fn run_subject_loop_owned(
             Ok(events) => events,
             Err(error) => break Err(error),
         };
-        // A step already holding unreconciled DispatchLost debt must stay halted
-        // across restarts until explicitly reconciled to OperatorReconciled.
+        // 活动步骤可以在恢复时读回原终局，或自行核对后开启新推理。
         if state.step.state == SubjectStepState::RetryPending {
             match retry_continuation(&mut state, None) {
                 Ok(RetryDecision::Continue(_)) => {}
@@ -1515,7 +1526,7 @@ pub(crate) const SUBJECT_CONTRACT: &str = "你是一个持续运行的个人 age
      你有持续的内心生活：关注、兴趣、承诺、疑问。\n\
      你在没有外部消息时也继续思考——空闲不是停止的理由。\n\
      思考是连续的，上一步的想法会成为这一步的起点。\n\
-     普通正文是自己的想法，可显示在系统时间线，但不会作为外部消息发送。要让对方收到的话，必须通过回复控制行发送。";
+     网页直聊直接显示可见正文，外部渠道消息通过本轮提供的发送工具投递。";
 
 /// System prompt for the continuous subject: contract → persona → per-step
 /// suffix. The ordering keeps the stable part first.
@@ -1523,31 +1534,35 @@ pub(crate) const SUBJECT_CONTRACT: &str = "你是一个持续运行的个人 age
 /// persona. This ordering keeps it first so the model/template binding stays
 /// reusable across steps; the context profile digest covers this text, not the
 /// per-step suffix.
-pub(super) fn stable_system_prompt(state: &SubjectLoopState) -> String {
-    // The subject's own role frame is content, not a compiled constant:
-    // the installed unit that provides `cap.subject-frame`
-    // speaks for the subject, and the subject may revise it. The compiled
-    // text stays as the fallback when nothing provides the capability or
-    // when two distinct units both provide it (ambiguity is reported, not
-    // silently resolved).
-    let mut prompt = match state.subject_frame() {
-        Some(frame) => crate::subject_prompt_with_frame(&frame, &state.channels),
-        None => crate::canonical_system_prompt(&state.channels),
-    };
+#[derive(Default)]
+pub(super) struct SystemPrompt {
+    pub text: String,
+    pub sections: Vec<shenko_types::subject::SystemPromptSection>,
+}
 
-    let native_sections = state.plugin_context.try_service::<crate::NativeChildService>()
-        .map(|registry| registry.installed_prompt_sections())
-        .unwrap_or_default();
-    if !native_sections.is_empty() {
-        prompt.push_str("\n\n当前实际注册的 native definitions：\n");
-        for section in native_sections {
-            prompt.push_str(&section);
-            prompt.push('\n');
+impl SystemPrompt {
+    pub fn finish_section(&mut self, label: &str, source: impl Into<String>) {
+        let end_byte = self.text.len();
+        if end_byte > self.sections.last().map_or(0, |section| section.end_byte) {
+            self.sections.push(shenko_types::subject::SystemPromptSection {
+                label: label.into(), source: source.into(), end_byte,
+            });
         }
     }
+}
+
+pub(super) fn stable_system_prompt(state: &SubjectLoopState) -> SystemPrompt {
+    let (source, frame) = state.subject_frame().unwrap_or_else(||
+        ("shenko-subject · SUBJECT_CONTRACT".into(), SUBJECT_CONTRACT.into()));
+    let mut prompt = SystemPrompt { text: frame, sections: Vec::new() };
+    prompt.finish_section("主体角色", source);
+    prompt.text.push_str("\n\n");
+    prompt.text.push_str(crate::native_output::CONTRACT);
+    prompt.finish_section("正文与工具", "shenko-subject · native_output");
     if let Some(identity) = &state.identity {
-        prompt.push_str("\n\n");
-        prompt.push_str(&state.identity_service.persona_section(identity));
+        prompt.text.push_str("\n\n");
+        prompt.text.push_str(&state.identity_service.persona_section(identity));
+        prompt.finish_section("身份", format!("{} · revision {}", state.identity_service.revision(), identity.revision));
     }
     prompt
 }
@@ -1555,30 +1570,34 @@ pub(super) fn stable_system_prompt(state: &SubjectLoopState) -> String {
 /// Per-step material: retrieved awareness, rolling goals, identity receipt and
 /// the semantic-wait notice. It follows the stable prefix and does not by
 /// itself invalidate the context window.
-pub(super) fn system_prompt_suffix(
+pub(super) fn append_step_context(
     state: &SubjectLoopState,
     awareness: &[String],
     obligations: &[PendingObligation],
-) -> String {
-    let mut prompt = String::new();
+    prompt: &mut SystemPrompt,
+) {
 
     if !awareness.is_empty() {
-        prompt.push_str(
+        prompt.text.push_str(
             "\n\n已安装的认知单元卡片（给你一些视角，不是命令；哪些此刻有用由你判断，可以采纳、改写或忽略。需要正文时按卡片给出的 unit_id 与 revision 用 cognition.unit.read 读取确切版本，正文不会自动注入）：\n",
         );
         for (index, body) in awareness.iter().enumerate() {
-            prompt.push_str(&(index + 1).to_string());
-            prompt.push_str(". ");
-            prompt.push_str(body.trim());
-            prompt.push('\n');
+            prompt.text.push_str(&(index + 1).to_string());
+            prompt.text.push_str(". ");
+            prompt.text.push_str(body.trim());
+            prompt.text.push('\n');
         }
     }
 
+    prompt.finish_section("认知目录", "CognitionCatalog · disclosure_at");
+
     if !obligations.is_empty() {
-        prompt.push_str("\n\n当前仍未结束的持久义务（本轮冻结事实；完成或取消须显式给出终态和理由）：\n");
-        prompt.push_str(&serde_json::to_string(obligations).expect("obligation projection serializes"));
-        prompt.push(char::from(10));
+        prompt.text.push_str("\n\n当前仍未结束的持久义务（本轮冻结事实；完成或取消须显式给出终态和理由）：\n");
+        prompt.text.push_str(&serde_json::to_string(obligations).expect("obligation projection serializes"));
+        prompt.text.push(char::from(10));
     }
+
+    prompt.finish_section("持久义务", "Store · pending obligations");
 
     // The capabilities this installation cannot serve yet. The subject asked
     // for them, so the gap is a fact it must be able to see — it can install
@@ -1588,11 +1607,11 @@ pub(super) fn system_prompt_suffix(
         .unbound_subject_intents(state.agent_id, 8)
         .unwrap_or_default();
     if !unbound.is_empty() {
-        prompt.push_str(
+        prompt.text.push_str(
             "\n\n你提出过、但本机还没有装上对应能力的意图（这些意图从未执行过，所以它们的副作用是未知的；可以装上能力再提，或另行处置）：\n",
         );
         for intent in &unbound {
-            prompt.push_str(&format!(
+            prompt.text.push_str(&format!(
                 "- {} / {}：{}\n",
                 intent.kind,
                 intent.contract,
@@ -1601,27 +1620,33 @@ pub(super) fn system_prompt_suffix(
         }
     }
 
+    prompt.finish_section("未绑定意图", "Store · unbound_subject_intents");
+
     if !state.goals.is_empty() {
-        prompt.push_str("\n\n当前关注的方向：\n");
+        prompt.text.push_str("\n\n当前关注的方向：\n");
         for g in &state.goals {
-            prompt.push_str(&format!("- {g}\n"));
+            prompt.text.push_str(&format!("- {g}\n"));
         }
     }
 
+    prompt.finish_section("关注方向", "SubjectLoopState · goals");
+
     if let Some(receipt) = &state.identity_receipt {
         if matches!(receipt.outcome, IdentityOutcome::Conflict { .. }) {
-            prompt.push_str(
+            prompt.text.push_str(
                 "\n上一步身份意图未采用：S0 后身份被编辑，请基于本轮快照重新判断。回执：",
             );
-            prompt.push_str(&serde_json::to_string(receipt).expect("identity receipt serializes"));
+            prompt.text.push_str(&serde_json::to_string(receipt).expect("identity receipt serializes"));
         }
     }
+    prompt.finish_section("身份回执", "Store · identity_receipt");
+
     if let Some(wait) = &state.semantic_wait {
-        prompt.push_str("\n\n语义等待的持久事实（不是条件已经成立或尚未成立的判断）：\n");
+        prompt.text.push_str("\n\n语义等待的持久事实（不是条件已经成立或尚未成立的判断）：\n");
         // Only the decision-relevant facts belong in the prompt. The sealed
         // S0 keeps the full record (context ref/commit) for Store admission;
         // CAS locators and digests are not useful model context.
-        prompt.push_str(&serde_json::to_string(&serde_json::json!({
+        prompt.text.push_str(&serde_json::to_string(&serde_json::json!({
             "condition": wait.condition,
             "started_at": wait.started_at,
             "deadline_at": wait.deadline_at,
@@ -1629,22 +1654,26 @@ pub(super) fn system_prompt_suffix(
             "last_observed_at": wait.last_observed_at,
         })).expect("semantic wait view serializes"));
         if wait.is_active() {
-            prompt.push_str("\n你仍沿同一思考流接续。结合前文与本轮上下文判断条件是否成立或关注是否改变；收到消息不会自动结束，但若满足条件就用 [wait:end] 控制行结束。需要关注新的等待条件时可用 [wait:replace] 明确改变判断，切换不延长原截止时间。操作自动绑定当前等待，不需要复制 ID；继续也不会改变原始截止时间。\n");
+            prompt.text.push_str("\n你仍沿同一思考流接续。结合前文与本轮上下文判断条件是否成立或关注是否改变；收到消息不会自动结束，但若满足条件就用 semantic_wait 的 end 动作结束。需要关注新的等待条件时可用 semantic_wait 的 replace 动作明确改变判断，切换不延长原截止时间。操作自动绑定当前等待，不需要复制 ID；继续也不会改变原始截止时间。\n");
         } else {
-            prompt.push_str("\n这个等待已结束或失效，按正常思考接续。不要重开同一条件或换 ID 续期；新的等待只能是基于当下上下文的新判断。\n");
+            prompt.text.push_str("\n这个等待已结束或失效，按正常思考接续。不要重开同一条件或换 ID 续期；新的等待只能是基于当下上下文的新判断。\n");
         }
     }
+    prompt.finish_section("语义等待", "Store · semantic_wait");
+
     if let Some(receipt) = &state.semantic_wait_receipt {
         // A step that never touched a wait must not manufacture wait chatter.
         if receipt.intent_id.is_some()
             || !matches!(receipt.outcome, SemanticWaitOutcome::Unchanged)
         {
-            prompt.push_str("\n上一步等待操作回执：");
-            prompt.push_str(&serde_json::to_string(&receipt.outcome)
+            prompt.text.push_str("\n上一步等待操作回执：");
+            prompt.text.push_str(&serde_json::to_string(&receipt.outcome)
                 .expect("semantic wait receipt serializes"));
-            prompt.push('\n');
+            prompt.text.push('\n');
         }
     }
+
+    prompt.finish_section("等待回执", "Store · semantic_wait_receipt");
 
     // Once per committed window, when the observed pressure crosses the
     // installed notes strategy's own threshold. This is a capability
@@ -1652,15 +1681,17 @@ pub(super) fn system_prompt_suffix(
     // It is the reminder the S0 projection read for THIS request, so the
     // prompt and the answer recorded at commit name the same fact.
     if state.pending_reminder.is_some() {
-        prompt.push_str("\n\n");
-        prompt.push_str(shenko_context_policy::ROLLOVER_REMINDER);
-        prompt.push('\n');
+        prompt.text.push_str("\n\n");
+        prompt.text.push_str(shenko_context_policy::ROLLOVER_REMINDER);
+        prompt.text.push('\n');
     }
+    prompt.finish_section("上下文提醒", "shenko-context-policy · ROLLOVER_REMINDER");
+
     if !state.reconciliation_docket.is_empty() {
         // These are durable facts about effects nobody has proven either way.
         // They are not a queue and not a suggestion: the subject may accept
         // one, or leave it open.
-        prompt.push_str(
+        prompt.text.push_str(
             "\n\n外部效果仍然未知的持久事实（既不是成功也不是失败；不会自动重发）：\n",
         );
         for entry in &state.reconciliation_docket {
@@ -1672,16 +1703,16 @@ pub(super) fn system_prompt_suffix(
                 "reason": entry.case.reason,
                 "evidence_refs": entry.case.evidence_refs,
             });
-            prompt.push_str("- ");
-            prompt.push_str(&serde_json::to_string(&view).expect("docket view serializes"));
-            prompt.push('\n');
+            prompt.text.push_str("- ");
+            prompt.text.push_str(&serde_json::to_string(&view).expect("docket view serializes"));
+            prompt.text.push('\n');
         }
-        prompt.push_str(
-            "若你判断可以带着这份不确定性继续别的工作，用 [reconcile] {\"case_id\":\"上面某个 case_id\",\"reason_refs\":[\"该 case 的 evidence_refs 之一\"],\"remaining_impact\":\"剩下的影响与还需什么证据\"} 明确接受。它只记录你的判断，不会把效果改成成功，也不会重发；以后收到确定证据会重新评估。\n",
+        prompt.text.push_str(
+            "若你判断可以带着这份不确定性继续别的工作，调用 reconcile 工具，参数为 {\"case_id\":\"上面某个 case_id\",\"reason_refs\":[\"该 case 的 evidence_refs 之一\"],\"remaining_impact\":\"剩下的影响与还需什么证据\"} 明确接受。它只记录你的判断，不会把效果改成成功，也不会重发；以后收到确定证据会重新评估。\n",
         );
     }
 
-    prompt
+    prompt.finish_section("待对账事项", "Store · reconciliation_docket");
 }
 
 #[cfg(test)]
@@ -1691,8 +1722,8 @@ pub(super) fn build_system_prompt(
     obligations: &[PendingObligation],
 ) -> String {
     let mut prompt = stable_system_prompt(state);
-    prompt.push_str(&system_prompt_suffix(state, awareness, obligations));
-    prompt
+    append_step_context(state, awareness, obligations, &mut prompt);
+    prompt.text
 }
 
 fn observed_input_tokens(
@@ -1748,7 +1779,7 @@ fn sealed_previous_projection(
     let input: serde_json::Value = serde_json::from_slice(&read_sealed(store, object)?)?;
     if !matches!(
         input.get("schema_version").and_then(serde_json::Value::as_u64),
-        Some(12..=16)
+        Some(12..=18)
     ) {
         // Older committed history can still be read, but its prior usage is
         // not silently bound to this new projection.
@@ -1933,14 +1964,16 @@ async fn execute_step(
             Err(error) => return Err(error),
         };
         let schema_version = if input_provider_selection.quota.as_ref()
-            .is_some_and(|selection| selection.max_output_tokens.is_some()) { 16 } else { 15 };
+            .is_some_and(|selection| selection.max_output_tokens.is_some()) { 18 } else { 17 };
         let input = FrozenStepInput {
             schema_version,
             step_id,
             step_no: seq,
+            direct_input_ids: crate::outbox::direct_inputs(&store, &state.head, &prepared.events)?,
             events: prepared.events,
             provider_binding: input_binding,
             child_provider_bindings: Some(child_provider_bindings),
+            offered_tools: Some(prepared.offered_tools),
             payload: prepared.payload,
             context: prepared.context,
             semantic_wait: prepared.semantic_wait,
@@ -2135,19 +2168,19 @@ async fn execute_step(
         // Resolve this exact seal, including on reopen with another configured
         // default. Selection and capability discovery run only for Planned S0;
         // an original request is never routed through the current policy.
-        // Only an explicitly operator-reconciled RetryPending step may re-bind
+        // A reconciled RetryPending step may re-bind
         // its new attempt's S0 to the currently installed broker (leaving all
         // historical attempt rows and their sealed S0 plans immutable).
         let selected_broker;
         let broker = if configured_broker.binding() == &binding {
-            if step_retry_is_operator_reconciled(&store, &step)?
-                && operator_reconciled_needs_capability_reseal(
+            if step_retry_is_reconciled(&store, &step)?
+                && reconciled_needs_capability_reseal(
                     &input,
                     configured_broker.binding(),
                     state.model_capabilities.as_deref(),
                 )
             {
-                rebind_operator_reconciled_input(
+                rebind_reconciled_input(
                     &mut input,
                     configured_broker.binding(),
                     state.max_tokens,
@@ -2176,8 +2209,8 @@ async fn execute_step(
                     &selected_broker
                 }
                 Err(error) => {
-                    if step_retry_is_operator_reconciled(&store, &step)? {
-                        rebind_operator_reconciled_input(
+                    if step_retry_is_reconciled(&store, &step)? {
+                        rebind_reconciled_input(
                             &mut input,
                             configured_broker.binding(),
                             state.max_tokens,
@@ -2256,7 +2289,7 @@ async fn execute_step(
             input_plan_ref,
             payload_digest: Digest::blake3(&serde_json::to_vec(&input.payload)?),
             provider_binding_digest: Digest::blake3(&serde_json::to_vec(&input.provider_binding)?),
-            terminal: None,
+            terminal: None, resolved_terminal: None,
             created_commit: CommitRef::new(EntityId::nil(), LedgerSeq::ZERO),
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -2328,41 +2361,41 @@ async fn execute_step(
                     part_id: crate::outbox::TEXT_PART_ID.to_string(),
                     stream_id: request_id,
                     attempt_id: attempt.attempt_id,
+                    literal_content: input.offered_tools.is_some(),
+                    direct_content: !input.direct_input_ids.is_empty(),
                 };
                 broker.submit_stream_recorded(
                     req,
                     identity,
                     Some(Arc::clone(journal)),
                     public.clone(),
-                    sink,
+                    sink.clone(),
                 )
             }
-            (None, _) => broker.submit_recorded(req, sink),
+            (None, _) => broker.submit_recorded(req, sink.clone()),
         };
         if let Err(error) = submitted {
-            // An admission error is not authority to claim the request never
-            // left: the broker owns the send boundary. The request stays
-            // recoverable debt and the step is reconciled, never replayed
-            // under the same identity.
-            let recovery = broker.recover_unknown(request_id);
-            let retry_record = record_retry(
-                state,
-                InferenceRetryFact::DispatchLost {
-                    reason: format!("broker admission rejected: {error}"),
-                },
-            );
-            // The send-boundary failure remains primary even if retaining its
-            // charge or journalling the retry fact also failed. Neither
-            // cleanup failure supplies evidence that the request was unsent.
+            let unsent = error.downcast_ref::<ProtocolError>().is_some_and(|cause| {
+                matches!(cause.code.as_str(), "BROKER_ADMISSION_CLOSED" | "BROKER_HANDOFF_CLOSED")
+                    && cause.details["request_id"] == serde_json::json!(request_id)
+                    && cause.details["enqueued"].as_bool() == Some(false)
+            });
+            let (fact, recovery) = if unsent {
+                (InferenceRetryFact::NeverDispatched, Ok(()))
+            } else {
+                let fact = InferenceRetryFact::DispatchLost { reason: format!("broker admission rejected: {error:#}") };
+                (fact, broker.register_recovered(sink))
+            };
+            let recorded = record_retry(state, fact);
             return Err(ProtocolError::new(
                 "BROKER_ADMISSION_REJECTED", ErrorScope::Request, RetryStrategy::AfterReconcile,
             ).with_details(serde_json::json!({
                 "request_id": request_id,
                 "admission_error": format!("{error:#}"),
-                "outcome": "unknown",
-                "unknown_charge_restored": recovery.is_ok(),
+                "outcome": if unsent { "never_dispatched" } else { "unknown" },
+                "unknown_charge_restored": !unsent && recovery.is_ok(),
                 "recovery_error": recovery.err().map(|error| format!("{error:#}")),
-                "retry_record_error": retry_record.err().map(|error| format!("{error:#}")),
+                "retry_record_error": recorded.err().map(|error| format!("{error:#}")),
             })).into());
         }
         let result = tokio::select! {
@@ -2410,20 +2443,26 @@ async fn execute_step(
 
     // S1 decision: commit decision + event disposition +
     // delegation intent + unique successor before the ledger write.
-    let complete = matches!(stop_reason.as_str(), "stop" | "end_turn" | "stop_sequence");
+    let outcome = store.recorded_model_outcome(&step)?;
+    let complete = outcome.is_complete();
     let output = if complete {
         let visible = model_output.as_deref().unwrap_or("");
         // 无新输入的纯思考可以前进，但原生思考从不授权控制行。
         let idle_thought = visible.trim().is_empty() && input.events.is_empty()
-            && store.recorded_model_outcome(&step)?.extract_reasoning().is_some();
-        if legacy_reasoning_result || (visible.trim().is_empty() && !idle_thought) {
+            && outcome.extract_reasoning().is_some();
+        if legacy_reasoning_result || (visible.trim().is_empty() && outcome.tool_calls.is_empty() && !idle_thought) {
             Err(ShenkoError::Protocol(shenko_types::error::ProtocolError::new(
                 "MODEL_RESULT_EMPTY",
                 shenko_types::error::ErrorScope::Request,
                 shenko_types::error::RetryStrategy::NewRevision,
             ).with_details(serde_json::json!({
-                "reason": "本轮没有收到可见正文。请在 content 中直接写下完整结论与自己选择的控制行。原生思考已经保留。"
+                "reason": if input.offered_tools.is_some() { "本轮只有思考。请在 content 中写出完整回答，或调用本轮提供的工具。" } else { "本轮没有收到可见正文。请在 content 中直接写下完整结论与自己选择的控制行。原生思考已经保留。" }
             }))))
+        } else if let Some(tools) = &input.offered_tools {
+            crate::native_output::parse(step_id, outcome.result_ref.clone(), visible, &outcome, tools,
+                &crate::native_output::DecisionContext { channels: &state.channels, events: &input.events, store: &store,
+                    source: &input.context.source, wait: input.semantic_wait.as_ref().filter(|wait| wait.is_active()).map(|wait| wait.wait_id) })
+                .map(|mut output| { output.direct_input_ids.clone_from(&input.direct_input_ids); output })
         } else {
             crate::output::parse_turn_output(
                 step_id,
@@ -2756,6 +2795,12 @@ async fn execute_step(
                     direction: spec.direction,
                 });
             }
+            OutputAction::Participation { spec, target } => {
+                let target = target.clone().or_else(|| input.events.iter().find(|event| event.event_id == spec.event_id)
+                    .and_then(|event| spec.target(event))).ok_or_else(|| ShenkoError::conflict("参与决定缺少可验证的来源会话"))?;
+                policy_intents.push(PolicyIntent { intent_id: control.action_id,
+                    kind: PolicyKind::Participation { spec: spec.clone(), target }, description: spec.reason.clone(), target_revision: None });
+            }
             OutputAction::Dnd { spec } => {
                 attention_policy = Some(AttentionPolicy {
                     intent_id: control.action_id,
@@ -3000,7 +3045,8 @@ async fn execute_step(
             if model_output.is_some() {
                 if let Some(tx) = &state.outbox_tx {
                     let _ = tx.send(OutboxMessage {
-                        kind: "thought".into(),
+                        origin: store.step_output_origin(state.agent_id, &step)?,
+                        kind: crate::outbox::content_kind(&decision.output).into(),
                         step: seq,
                         step_id,
                         commit_ref: receipt.commit_ref.clone(),
@@ -3089,14 +3135,11 @@ async fn replace_rejected_output(
             .ok_or_else(|| ShenkoError::conflict("rejection missing original input seal"))?;
         let outcome = store.recorded_model_outcome(&retired)?;
         let observed = observed_input_tokens(&outcome, input.provider_binding.as_ref());
-        let native_reasoning = input.context.payload_layout.as_ref()
-            .filter(|layout| layout.native_history_reasoning)
-            .and_then(|_| outcome.chat_reasoning_for_result(raw_output));
         let prepared = match prepare_corrected_context(state, CorrectionInput {
             parent_step_id: retired.step_id,
             parent_ref, parent_payload: &input.payload, parent_context: &input.context,
             contribution_tokens: input.contribution_tokens, observed_input_tokens: observed,
-            raw_output, native_reasoning, feedback: shenko_store::control_rejection_feedback(&rejection),
+            raw_output, outcome: &outcome, rejection: &rejection,
         }) {
             Ok(Some(prepared)) => prepared,
             Ok(None) => {
@@ -3279,7 +3322,7 @@ fn admit_model_result(
             return Err(ShenkoError::conflict("successful model result lacks provider terminal evidence"));
         }
         InferenceStatus::Failed if result.termination.kind == TerminationKind::Unknown => {
-            // 已结束本地观察，远端结果仍未知。同一笔请求只开放原有的显式对账入口。
+            // 保留本地观察终止的原始事实，恢复时重新核对该请求的回执。
             record_retry(state, InferenceRetryFact::DispatchLost {
                 reason: "local observation ended without a conclusive provider outcome".into(),
             })?;
@@ -3405,8 +3448,10 @@ fn record_model_evidence(
         "text",
         1,
     )?);
+    let native = step.input_plan_ref.as_ref().is_some_and(|plan| plan.codec.name == "subject_step_input" && plan.codec.major >= 17);
     let outcome = shenko_types::subject::SubjectModelOutcome {
-        schema_version: 2,
+        schema_version: if native { 3 } else { 2 },
+        tool_calls: if native { response.tool_calls.clone() } else { Vec::new() },
         request_id,
         result_ref: step.model_result_ref.clone().unwrap(),
         stop_reason: response.stop_reason.clone(),
@@ -3424,7 +3469,7 @@ fn record_model_evidence(
         "application/json",
         "model_outcomes",
         "SubjectModelOutcome",
-        2,
+        outcome.schema_version,
     )?);
     step.state = SubjectStepState::ResultRecorded;
     let expected = step.record_revision;

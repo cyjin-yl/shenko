@@ -443,6 +443,7 @@ fn attach_wait(
     .unwrap();
     decision.output.controls.push(OutputControl {
         action_id,
+        tool_call: None,
         spans: vec![],
         action: OutputAction::SemanticWait {
             change: change.clone(),
@@ -1841,7 +1842,7 @@ fn channel_conversations_interleave_publications_with_recorded_message_times() -
     assert_eq!(messages.iter().map(|message| message.direction).collect::<Vec<_>>(),
         vec!["unknown", "outbound", "unknown"],
         "historical envelopes without ownership facts do not assert a counterpart");
-    assert!(messages.iter().all(|message| message.thread_key == "qq:10001|group|123456789"));
+    assert!(messages.iter().all(|message| message.thread_key == r#"["qq","qq:10001",null,"group","123456789"]"#));
     drop(store);
     let reopened = Store::open(dir.join("head.db"), dir.join("cas")).unwrap();
     assert_eq!(reopened.channel_conversation_messages(agent, 10)?.into_iter()
@@ -2751,8 +2752,9 @@ fn channel_conversation_reads_staged_messages_and_hides_publication_echoes() -> 
 
     let rows: Vec<_> = all_rows
         .iter()
-        .filter(|row| row.thread_key == "qq:10001|group|123456789")
+        .filter(|row| row.thread_key == r#"["qq","qq:10001",null,"group","123456789"]"#)
         .collect();
+    assert!(!rows.iter().any(|row| row.message_id == other_provider.event_id.to_string()));
     let lines: Vec<_> = rows.iter().map(|row| (row.direction, row.text.as_str())).collect();
     assert!(lines.contains(&("inbound", "有人在吗")), "{lines:?}");
     assert!(lines.contains(&("own", "手机上补一句")), "{lines:?}");
@@ -3802,7 +3804,7 @@ fn canonical_direct_native_chain_retains_original_e1_and_only_one_effect() -> Re
     let arm_objects = source.admission_objects(&arm.admission.payload_ref)?;
     let envelope: serde_json::Value = serde_json::from_slice(&source.cas.read_object(&arm.admission.payload_ref.digest)?)?;
     let arm_ref: ObjectRef = serde_json::from_value(envelope["action"]["transition_ref"].clone())?;
-    assert_eq!(arm_ref.codec.major, 6);
+    assert_eq!(arm_ref.codec.major, 8);
     // Independent receivers preserve each refused chosen fact. A concurrent
     // logical-key collision and a JSON UUID alias under another physical PK
     // must both invalidate absence; neither failure is repaired for reuse.
@@ -4076,7 +4078,7 @@ fn canonical_direct_native_chain_retains_original_e1_and_only_one_effect() -> Re
     let delayed_arm = chosen()?;
     let envelope: serde_json::Value = serde_json::from_slice(&reopened.cas.read_object(&delayed_arm.admission.payload_ref.digest)?)?;
     let delayed_ref: ObjectRef = serde_json::from_value(envelope["action"]["transition_ref"].clone())?;
-    assert_eq!(delayed_ref.codec.major, 6);
+    assert_eq!(delayed_ref.codec, arm_ref.codec);
     let original_path = reopened.cas.verified_object_path(&implementation_object)?;
     let saved_path = dir.join("temporarily-unavailable-implementation");
     std::fs::rename(&original_path, &saved_path)?;
@@ -4812,7 +4814,7 @@ fn s1_dialogue_inbox_decode_failure_rolls_back_ordinary_and_captured_writes() ->
                 intent_id: EntityId::new(), target_task_id, message: message.into(),
                 in_reply_to: None, direction: DialogueDirection::ToChild,
             };
-            decision.output.controls.push(OutputControl {
+            decision.output.controls.push(OutputControl { tool_call: None,
                 action_id: intent.intent_id, spans: vec![],
                 action: OutputAction::Dialogue { spec: DialogueSpec {
                     target_task_id, message: message.into(), in_reply_to: None,
@@ -5062,7 +5064,8 @@ fn branch_fork_preserves_committed_lineage_monotonic_steps_dispositions_and_insp
         },
         "payload": {
             "system_prompt": "SYSTEM FRAME TEST",
-            "messages": [{"role": "user", "parts": [{"text": "S0 CONTEXT PROMPT"}]}],
+            "messages": [{"role": "user", "parts": [{"text": "S0 CONTEXT PROMPT"}]},
+                         {"role": "assistant", "parts": [{"text": "a".repeat(8 * 1024 * 1024)}]}],
             "max_tokens": 4096,
             "tools": []
         }
@@ -5086,7 +5089,7 @@ fn branch_fork_preserves_committed_lineage_monotonic_steps_dispositions_and_insp
     let sse_raw = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"思考过程A\"}}]}\ndata: [DONE]\n";
     let outcome = SubjectModelOutcome {
         schema_version: 2,
-        request_id: req_id,
+        tool_calls: vec![], request_id: req_id,
         result_ref: res_ref.clone(),
         stop_reason: "stop".into(),
         raw_response: sse_raw.into(),
@@ -5123,7 +5126,7 @@ fn branch_fork_preserves_committed_lineage_monotonic_steps_dispositions_and_insp
         schema_version: shenko_store::channel::DECISION_SCHEMA_VERSION,
         step_id: step1.step_id,
         output: ParsedOutput {
-            schema_version: shenko_store::channel::OUTPUT_SCHEMA_VERSION,
+            direct_input_ids: Vec::new(), schema_version: shenko_store::channel::OUTPUT_SCHEMA_VERSION,
             step_id: step1.step_id,
             raw_ref: res_ref.clone(),
             text: out_text.into(),
@@ -5249,7 +5252,7 @@ fn branch_fork_preserves_committed_lineage_monotonic_steps_dispositions_and_insp
     let child_out_ref = store.cas.seal_object(
         &serde_json::to_vec(&SubjectModelOutcome {
             schema_version: 2,
-            request_id: child_req,
+            tool_calls: vec![], request_id: child_req,
             result_ref: child_res_ref.clone(),
             stop_reason: "end_turn".into(),
             raw_response: r#"{"stop_reason":"end_turn"}"#.into(),
@@ -5279,7 +5282,7 @@ fn branch_fork_preserves_committed_lineage_monotonic_steps_dispositions_and_insp
     assert_eq!(inspect.inputs.len(), 1);
     assert_eq!(inspect.inputs[0].preview, "你好..");
     assert!(inspect.system_prompts.iter().any(|p| p.kind == "system_prompt" && p.text == "SYSTEM FRAME TEST"));
-    assert!(inspect.system_prompts.iter().any(|p| p.kind == "step_context" && p.text == "S0 CONTEXT PROMPT"));
+    assert!(!inspect.system_prompts.iter().any(|p| p.kind == "step_context" && p.text == "S0 CONTEXT PROMPT"), "codec 12 did not record the source of this user message");
     assert!(inspect.committed_at.is_some());
     assert!(store.step_timestamps(step1.step_id)?.and_then(|(_, c)| c).is_some());
     Ok(())

@@ -28,7 +28,7 @@ Playground 让它长期保留兴趣和交流产生的作品。作品可以有前
 
 | type | 语义 |
 |---|---|
-| `hello` (v2) | `server_version` + `capabilities`（append/steer/withdraw/actions/documents/attachments/durable_input_receipts/committed_replay/streaming）+ `surface`（基线能力事实，revision 0） |
+| `hello` (v2) | `subject_id`（当前连接真实绑定的主体，未绑定时为 null）+ `server_version` + `capabilities`（append/steer/withdraw/actions/documents/attachments/durable_input_receipts/committed_replay/streaming）+ `surface`（基线能力事实，revision 0） |
 | `capabilities` (v2) | `client_hello` 的应答：`surface` 重算（revision 递增，含 `valid_until`） |
 | `timeline_part` (v2) | 已提交 part：全量正文，`chunk_seq=0`，`terminal=true`，`committed_only=true`；`stream/request/attempt` 缺省（当前 OutboxMessage 无此绑定，不推断）。流式前缀与正式正文不一致时，发出修正 part（`part_id="text/0@<commit>"`），客户端按替换处理 |
 | `stream_part` (v2) | 流式 public-text chunk（仅当真实生产者接入；`streaming:false` 时永不发送）。`step` 可为 0（尚无已提交步；客户端不得虚构）；其余 identity 与 `timeline_part` 同构 |
@@ -42,6 +42,12 @@ Playground 让它长期保留兴趣和交流产生的作品。作品可以有前
 待补分片；先收到修正或先收到旧流，以及重连重放，都保留实际 corrected part_id
 和完整提交正文。不同消息、part 或其他提交引用的事实不被替换。原流式账本不改写，
 也不把其 stream/request/attempt 身份推断到修正 part；对话与静默轮次仍按 §5.2 归类。
+
+Inspect 打开时用握手中的主体绑定和能力启用输入，按原提交 ID 查询待确认的回执。
+`GET /api/steps?summary=true` 提供持久时间与轮次，进入视口的轮次通过 `/api/steps/{id}`
+读取完整思考、输入和来源。带分段索引的 S0 按拼装时封存的 UTF-8 字节边界展示角色、
+回复语法、每个注册定义、身份、认知目录与本轮上下文。旧 S0 保留全量原文，精确匹配的
+协议段可以独立显示，其余材料的来源以旧记录能证明的范围为限。
 
 ### 1.2 客户端 → 服务器
 
@@ -1023,6 +1029,10 @@ Publication labels follow the actual `ready`, `claimed`, `acknowledged`, `settle
 The shared receipt reader recovers `selected_step_id` from the sealed input plan even after S1 committed a disposition. The browser hydrates existing submission IDs and original payload/time, merges durable facts without sending an input, and keeps locally pending or conflicting attempts. It does not save recovered historical messages as new local submissions. Owner messages precede their actual selected step; replay arrival time does not substitute for historical order. Until all owner history is available, unpaired steps are shown without claiming that they were independent thought. `selected` means selected into sealed input; `committed` means durably handled, and neither receipt alone proves that the model read the message or produced a reply.
 
 Timeline and stream DTOs carry the receiving-ledger `commit_seq` separately from the immutable source `commit_ref`. The browser orders durable inputs and replies in that local sequence space, including imported source commits, while unadmitted browser attempts retain an unknown position after durable history. Historical receipt polling updates the displayed facts without writing a browser outbox record; only this browser's own send or explicit retry creates that record. The IM viewport captures the visible message before DOM mutation and holds that anchor across the intermediate history-loading control, without combining manual restoration with native scroll anchoring.
+
+Inspect 显示首份公开流片段的落盘时刻，S1 完成后显示该提交引用的时间，日期分组沿用同一时刻。网页输入使用自身接纳时间。本地 S1 按其提交序号排序，导入的步骤保留接收账本顺序。找不到原提交的墙钟时刻时保留未知。
+
+同一标签页短线重连会保留已读内容。重新加载时，服务器提供主体与分支范围，页面在该范围内恢复最近的双向记录和上次确认的回执，然后按持久身份与账本对账。浏览器历史副本不授予发送能力；新连接从服务端取得能力后才可发送。
 
 The reading anchor prefers a visible concrete message over a temporary unpaired-round summary, because history hydration can replace that summary while retaining the message. Transport `observed_at` remains available as an observation fact and is not printed as a reply's historical creation time; an unknown reply time stays unknown. The conversation list retains the latest known message time instead of inventing a timestamp for the replayed reply.
 

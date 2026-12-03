@@ -288,6 +288,7 @@ async fn reopen_reconciles_spool_from_committed_subject_disposition() -> Result<
             .cas
             .seal_object(
                 &serde_json::to_vec(&shenko_types::subject::SubjectModelOutcome {
+                    tool_calls: Vec::new(),
                     schema_version: 2,
                     request_id: step.active_request_id.unwrap(),
                     result_ref: step.model_result_ref.clone().unwrap(),
@@ -496,6 +497,7 @@ fn commit_native_fixture_step(
             .cas
             .seal_object(
                 &serde_json::to_vec(&SubjectModelOutcome {
+                    tool_calls: Vec::new(),
                     schema_version: 2,
                     request_id: step.active_request_id.unwrap(),
                     result_ref: object.clone(),

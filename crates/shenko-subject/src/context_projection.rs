@@ -12,10 +12,12 @@ use shenko_store::{Store, SubjectContextRef, SubjectHistoryInput};
 use shenko_types::{error::ShenkoError, ids::EntityId, object::Digest, task::TaskResult};
 
 use shenko_types::inbox::{InboxEvent, InboxEventKind};
-use crate::loop_runner::{SubjectLoopState, stable_system_prompt, system_prompt_suffix};
+use crate::loop_runner::{SubjectLoopState, SystemPrompt, stable_system_prompt, append_step_context};
 
 #[path = "subject_attachment.rs"]
 mod subject_attachment;
+#[path = "native_history.rs"]
+mod native_history;
 
 /// The user turn the product adds when a step has no external event. It keeps
 /// the thought loop going without inventing an instruction, and behavior
@@ -52,7 +54,7 @@ pub(super) enum ContextSelection {
 }
 
 /// 已呈现的模型输入和运行时请求分成两条消息，群聊、工具输出和历史原文均保持原样。
-const FRESH_TURN_BOUNDARY: &str = "[运行时：本轮输入已呈现完毕] 现在轮到你完成这一轮。上面是收到的原始消息和此前的经历；无需抄录事件清单。请形成自己的完整判断，在可见正文写下本轮的结论和你选择的控制行。正文会进入本实例的 Inspect 时间线。";
+const FRESH_TURN_BOUNDARY: &str = "[运行时：本轮输入已呈现完毕] 现在轮到你完成这一轮。上面是收到的原始消息和此前的经历；无需抄录事件清单。请形成自己的完整判断，在可见正文写下给网页读者的完整回答，其他动作使用本轮提供的工具。";
 
 /// Exact partitions of the sealed payload. Counts describe rendered messages,
 /// never raw-history sequence numbers. Only the history partition may be
@@ -61,6 +63,11 @@ const FRESH_TURN_BOUNDARY: &str = "[运行时：本轮输入已呈现完毕] 现
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct FrozenPayloadLayout {
     pub system_prefix_bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub system_sections: Vec<shenko_types::subject::SystemPromptSection>,
+    /// 本轮运行事实在历史和空闲提示之后，占一条有来源的消息。旧 seal 留空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_context_sections: Vec<shenko_types::subject::SystemPromptSection>,
     pub history_message_count: u64,
     pub idle_message_count: u64,
     pub contribution_message_count: u64,
@@ -75,12 +82,24 @@ pub(super) struct FrozenPayloadLayout {
     pub message_timestamps: bool,
     #[serde(default)]
     pub native_history_reasoning: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_history_tools: bool,
     pub vision_tokens: u32,
     #[serde(default)]
     pub fresh_input_tokens: Option<u32>,
 }
 
 impl FrozenPayloadLayout {
+    pub(super) fn step_context<'a>(&self, payload: &'a InferencePayload) -> Option<&'a str> {
+        if self.step_context_sections.is_empty() { return None; }
+        let index = self.history_message_count.checked_add(self.idle_message_count)?;
+        let message = payload.messages.get(usize::try_from(index).ok()?)?;
+        match (message.role.as_str(), message.parts.as_slice()) {
+            ("user", [InferencePart::Text { text }]) => Some(text),
+            _ => None,
+        }
+    }
+
     pub(super) fn partitions(
         &self,
         payload: &InferencePayload,
@@ -92,6 +111,7 @@ impl FrozenPayloadLayout {
         let contribution_start = self
             .history_message_count
             .checked_add(self.idle_message_count)
+            .and_then(|value| value.checked_add(u64::from(!self.step_context_sections.is_empty())))
             .and_then(|value| usize::try_from(value).ok())
             .ok_or_else(|| ShenkoError::conflict("frozen retained message count overflow"))?;
         let contribution_end = contribution_start
@@ -113,10 +133,18 @@ impl FrozenPayloadLayout {
             || payload.messages[tail_start..].iter().any(|message| message.parts.iter().any(|part| match part {
                 InferencePart::Text { .. } => false,
                 InferencePart::Thinking { .. } => !self.native_history_reasoning || message.role != "assistant",
+                InferencePart::ToolCall { .. } => !self.native_history_tools || message.role != "assistant",
+                InferencePart::ToolResult { .. } => !self.native_history_tools || message.role != "tool",
                 _ => true,
             }))
         {
             return Err(ShenkoError::conflict("invalid frozen payload partitions"));
+        }
+        if !self.step_context_sections.is_empty() {
+            let text = self.step_context(payload).ok_or_else(|| ShenkoError::conflict("missing frozen step context"))?;
+            if !shenko_types::subject::SystemPromptSection::covers(&self.step_context_sections, text) {
+                return Err(ShenkoError::conflict("invalid step context provenance"));
+            }
         }
         let has_image = payload.messages[..history]
             .iter()
@@ -165,6 +193,7 @@ pub(super) struct FrozenContextInput {
 }
 
 pub(super) struct PreparedContextInput {
+    pub offered_tools: Vec<shenko_types::tool::OfferedTool>,
     pub obligations: Vec<shenko_types::subject::PendingObligation>,
     pub events: Vec<InboxEvent>,
     pub semantic_wait: Option<shenko_types::subject::SemanticWait>,
@@ -251,12 +280,6 @@ fn adopt_error(error: shenko_context_policy::CommitError) -> ShenkoError {
         },
     }
 }
-
-/// A complete projection may still exceed the request limit after one window
-/// adoption: policy entries do not include the S0 prefix, fresh input,
-/// contributions, image charges or message envelopes. Permit only a bounded
-/// number of additional preparations, each reserving those observed costs.
-const MAX_CONTEXT_RECOMPACTIONS: u32 = 2;
 
 #[derive(PartialEq, Eq)]
 struct PreparationSource {
@@ -625,6 +648,11 @@ fn stage_input(state: &SubjectLoopState, event: &InboxEvent) -> Result<SubjectHi
                 }
                 data["intent_id"] = serde_json::json!(result.task_id);
             }
+            if let Some(call) = state.store.subject_native_call(EntityId(state.head.branch_id.0), result.task_id)? {
+                for field in ["native_exchange", "call_id", "tool", "intent_id"] { data[field] = call[field].clone(); }
+                data["is_error"] = serde_json::json!(result.outcome != shenko_types::task::TaskOutcome::Succeeded);
+                data["evidence"] = serde_json::to_value(&result)?;
+            }
             "tool_result"
         }
         (
@@ -965,6 +993,7 @@ pub(super) struct PayloadProjectionOptions<'a> {
     pub(super) idle_text: Option<&'a str>,
     pub(super) message_timestamps: bool,
     pub(super) native_history_reasoning: bool,
+    pub(super) native_history_tools: bool,
 }
 
 /// Reserve context headroom for model output. When `max_tokens` is explicitly
@@ -1005,9 +1034,10 @@ fn project_payload(
     fresh_ids: &[EntityId],
     options: PayloadProjectionOptions<'_>,
 ) -> Result<ProjectedPayload, ShenkoError> {
-    let PayloadProjectionOptions { caps, max_tokens, idle_text, message_timestamps, native_history_reasoning } = options;
+    let PayloadProjectionOptions { caps, max_tokens, idle_text, message_timestamps, native_history_reasoning, native_history_tools } = options;
     let system_prefix_bytes = base_system_prompt.len() as u64;
     let mut system_prompt = base_system_prompt;
+    let mut system_sections = Vec::new();
     let mut messages = Vec::new();
     let mut unfinished = std::collections::BTreeSet::new();
     let mut attachments = subject_attachment::AttachmentProjection::new(store, scope, caps);
@@ -1039,14 +1069,17 @@ fn project_payload(
             projection.extend(fresh_items.range(from..=to).map(|(_, item)| Projected::Event(item.clone())));
         }
     }
-    let mut missing: std::collections::HashSet<_> = fresh_ids.iter().copied().collect();
+    let fresh_set: std::collections::HashSet<_> = fresh_ids.iter().copied().collect();
+    let mut missing = fresh_set.clone();
     for item in &projection {
         if let Projected::Event(item) = item { missing.remove(&item.at.event_id); }
     }
     if !missing.is_empty() {
         return Err(ShenkoError::conflict("pending raw input absent from projection; no dispatch"));
     }
-    for projected in projection {
+    let mut native_messages = native_history::NativeMessages::collect(&projection, history, &fresh_set, native_history_tools)?;
+    fresh_text_tokens = fresh_text_tokens.saturating_add(native_messages.fresh_tokens());
+    for (index, projected) in projection.into_iter().enumerate() {
         match projected {
             Projected::Event(item) => {
                 let fresh = fresh_items.get(&item.at.seq).is_some_and(|fresh| fresh.at.event_id == item.at.event_id);
@@ -1072,10 +1105,17 @@ fn project_payload(
                         if !status.is_resolved() => { unfinished.insert(call_id.clone()); }
                     _ => {}
                 }
+                if let Some(batch) = native_messages.take(index) {
+                    messages.extend(batch);
+                    continue;
+                }
                 let (role, text) = match item.kind {
                     ItemKind::System => {
                         system_prompt.push_str("\n\n");
                         system_prompt.push_str(&item.text);
+                        system_sections.push(shenko_types::subject::SystemPromptSection {
+                            label: "历史系统事件".into(), source: item.at.event_id.to_string(), end_byte: system_prompt.len(),
+                        });
                         continue;
                     }
                     ItemKind::User => {
@@ -1198,8 +1238,8 @@ fn project_payload(
         payload,
         unfinished_call_ids: unfinished.into_iter().collect(),
         payload_layout: FrozenPayloadLayout {
-            system_prefix_bytes, history_message_count, idle_message_count,
-            contribution_message_count: 0, fresh_turn_boundary: false, require_output_end: false, message_timestamps, native_history_reasoning,
+            system_sections, step_context_sections: Vec::new(), system_prefix_bytes, history_message_count, idle_message_count,
+            contribution_message_count: 0, fresh_turn_boundary: false, require_output_end: false, message_timestamps, native_history_reasoning, native_history_tools,
             vision_tokens,
             fresh_input_tokens: Some(fresh_text_tokens.saturating_add(fresh_vision_tokens)),
         },
@@ -1353,14 +1393,14 @@ pub(super) fn project_payload_stable(
 /// Bind a window to the actual subject configuration without staging input or
 /// calling a model. Preparers use the same binding as the next S0; a later
 /// configuration change still invalidates their window through the usual rebind.
-pub(super) fn bind_context_profile(state: &SubjectLoopState, stable_prompt: &str) -> Result<Digest, ShenkoError> {
+pub(super) fn bind_context_profile(state: &SubjectLoopState, stable_prompt: &str, tools: &[serde_json::Value]) -> Result<Digest, ShenkoError> {
     let registry = &state.context_registry;
     let binding = state.context_binding();
     if state.context_model_capabilities().as_ref().is_some_and(|caps| Some(&caps.binding) != binding) {
         return Err(ShenkoError::conflict("context capabilities/provider binding mismatch"));
     }
     let mut profile_digest = Digest::blake3(&serde_json::to_vec(&(
-        binding, state.context_model_capabilities(), stable_prompt, state.context_output_budget(),
+        binding, state.context_model_capabilities(), stable_prompt, tools, state.context_output_budget(),
         "heuristic:cjk-1-other-4@1", CONTRACT_VERSION,
     ))?);
     if let Some(effort) = state.context_effort() {
@@ -1388,11 +1428,7 @@ struct WindowSelection {
     recompactions: u32,
 }
 
-#[derive(Clone, Copy)]
-struct ContextRecompactionBoundary {
-    step_id: EntityId,
-    correction_context_revision: u64,
-}
+use shenko_store::ContextRecompactionBoundary;
 
 /// Charge material that every later window must retain: the complete system
 /// prompt, fresh raw inputs, idle text, contributions and the correction tail.
@@ -1493,6 +1529,13 @@ fn select_context_window(
         caps: preparation_caps.clone(),
         recompactions,
     };
+    // 轮询已有 worker 时核对它实际获准的容量；新一轮的上界只在派生 worker 时收紧。
+    if additional && let Some(preparer) = &state.context_preparer {
+        preparation_source.caps.max_context = preparation_source.caps.max_context.min(preparer.source.caps.max_context);
+        if let Some(vision) = &mut preparation_source.caps.vision {
+            vision.max_image_context = vision.max_image_context.min(preparation_source.caps.max_context);
+        }
+    }
     let completed = state.context_preparer.as_mut().and_then(|preparer| {
         preparer
             .completed
@@ -1606,22 +1649,22 @@ fn select_context_window(
                         attempts: failed_attempts,
                     }
                 } else {
-                    if additional && state.context_preparer.is_none() && recompactions >= MAX_CONTEXT_RECOMPACTIONS {
-                        return Err(ShenkoError::conflict(format!(
-                            "complete input remains over budget after {recompactions} bounded re-compactions; no dispatch"
-                        )));
-                    }
                     if state.context_preparer.is_none() {
                         if additional {
-                            recompactions = state.store.reserve_subject_context_recompaction(
-                                &state.head, boundary.step_id, boundary.correction_context_revision,
-                                recompactions, MAX_CONTEXT_RECOMPACTIONS,
+                            let (next, cap) = state.store.reserve_subject_context_recompaction(
+                                &state.head, boundary,
+                                recompactions, window.id, preparation_caps.max_context, published_current_source,
                             )?;
-                            preparation_source.recompactions = recompactions;
+                            recompactions = next;
+                            preparation_source.recompactions = next;
+                            preparation_source.caps.max_context = cap;
+                            if let Some(vision) = &mut preparation_source.caps.vision {
+                                vision.max_image_context = vision.max_image_context.min(cap);
+                            }
                         }
                         state.context_preparer = Some(launch_context_preparer(
                             &registry, Arc::clone(&state.store), registry.ledger().scope_id(),
-                            preparation_caps.clone(), preparation_source, Arc::clone(&state.context_history_cache),
+                            preparation_source.caps.clone(), preparation_source, Arc::clone(&state.context_history_cache),
                         ));
                     }
                     ContextSelection::Preparing { attempts: Vec::new() }
@@ -1717,6 +1760,7 @@ fn project_correction(
             idle_text: None,
             message_timestamps: parent_layout.message_timestamps,
             native_history_reasoning: parent_layout.native_history_reasoning,
+            native_history_tools: parent_layout.native_history_tools,
         },
     )?;
     if payload.system_prompt != parent_payload.system_prompt {
@@ -1731,6 +1775,8 @@ fn project_correction(
     payload.max_tokens = parent_payload.max_tokens;
     payload.tools = parent_payload.tools.clone();
     payload.native_options = parent_payload.native_options.clone();
+    layout.system_sections.clone_from(&parent_layout.system_sections);
+    layout.step_context_sections.clone_from(&parent_layout.step_context_sections);
     layout.fresh_turn_boundary = parent_layout.fresh_turn_boundary;
     layout.require_output_end = parent_layout.require_output_end;
     layout.idle_message_count = parent_layout.idle_message_count;
@@ -1762,8 +1808,8 @@ pub(super) struct CorrectionInput<'a> {
     pub contribution_tokens: u64,
     pub observed_input_tokens: Option<u32>,
     pub raw_output: &'a str,
-    pub native_reasoning: Option<String>,
-    pub feedback: String,
+    pub outcome: &'a shenko_types::subject::SubjectModelOutcome,
+    pub rejection: &'a shenko_types::subject::ControlOutputRejection,
 }
 
 pub(super) fn prepare_corrected_context(
@@ -1778,19 +1824,13 @@ pub(super) fn prepare_corrected_context(
         contribution_tokens,
         observed_input_tokens,
         raw_output,
-        native_reasoning,
-        feedback,
+        outcome,
+        rejection,
     } = correction;
-    let original_response = match native_reasoning {
-        Some(text) => {
-            let mut parts = vec![InferencePart::Thinking { text }];
-            if !raw_output.is_empty() && raw_output.trim().is_empty() {
-                parts.push(InferencePart::Text { text: raw_output.into() });
-            }
-            InferenceMessage { role: "assistant".into(), parts }
-        }
-        None => InferenceMessage::text("assistant", raw_output),
-    };
+    let layout = parent_context.payload_layout.as_ref();
+    let feedback_messages = shenko_store::control_correction_messages(outcome, raw_output,
+        layout.is_some_and(|l| l.native_history_tools), layout.is_some_and(|l| l.native_history_reasoning), rejection)
+        .into_iter().map(serde_json::from_value::<InferenceMessage>).collect::<Result<Vec<_>, _>>()?;
     if let Some(max_tokens) = parent_payload.max_tokens
         && max_tokens != u64::from(parent_context.reserved_output_tokens)
     {
@@ -1814,8 +1854,7 @@ pub(super) fn prepare_corrected_context(
                 "legacy correction contribution charge requires explicit layout migration; no dispatch",
             ));
         }
-        payload.messages.push(original_response);
-        payload.messages.push(InferenceMessage::text("user", feedback));
+        payload.messages.extend(feedback_messages);
         let previous = correction_estimate(parent_payload, 0)?;
         let estimate = correction_estimate(&payload, 0)?;
         let budget = budget_tokens(estimate, observed_input_tokens.zip(Some(previous)));
@@ -1840,10 +1879,7 @@ pub(super) fn prepare_corrected_context(
         return Ok(Some((payload, context)));
     };
     let (_, contribution_start, tail_start) = parent_layout.partitions(parent_payload)?;
-    payload.messages.push(original_response);
-    payload
-        .messages
-        .push(InferenceMessage::text("user", feedback));
+    payload.messages.extend(feedback_messages);
     let mut context = parent_context.clone();
     let parent_projection = CorrectionProjection {
         payload: parent_payload,
@@ -1937,7 +1973,7 @@ pub(super) fn prepare_corrected_context(
                     &store, parent_context.source.scope_id, &window, &history,
                     parent_payload.system_prompt[..prefix_end].to_owned(),
                     &parent_context.source.input_raw_event_ids,
-                    PayloadProjectionOptions { caps: Some(caps), max_tokens: parent_payload.max_tokens, idle_text: None, message_timestamps: parent_layout.message_timestamps, native_history_reasoning: parent_layout.native_history_reasoning },
+                    PayloadProjectionOptions { caps: Some(caps), max_tokens: parent_payload.max_tokens, idle_text: None, message_timestamps: parent_layout.message_timestamps, native_history_reasoning: parent_layout.native_history_reasoning, native_history_tools: parent_layout.native_history_tools },
                 )?;
                 if fresh.payload.system_prompt != parent_payload.system_prompt
                     || fresh.payload_layout.history_message_count != parent_layout.history_message_count
@@ -2135,10 +2171,27 @@ pub(super) fn prepare_context(
     // The once-per-window reminder is READ here and answered by the commit of
     // the request that carries it. Reading it twice is idempotent.
     state.pending_reminder = state.context_registry.pending_rollover_reminder();
-    let mut system_prompt = stable_system_prompt(state);
-    let stable_prefix_len = system_prompt.len();
-    system_prompt.push_str(&system_prompt_suffix(state, &awareness, &[]));
-    system_prompt.push_str(&attitude_application.text);
+    let offered_tools = crate::native_output::catalog(state)?;
+    let stable = stable_system_prompt(state);
+    let tools: Vec<_> = offered_tools.iter().map(shenko_types::tool::OfferedTool::declaration).collect();
+    let mut prompt = SystemPrompt::default();
+    prompt.text.push_str("[本轮运行记录]");
+    prompt.finish_section("本轮运行记录", "shenko-subject · context_projection");
+    append_step_context(state, &awareness, &[], &mut prompt);
+    let listening = state.store.listening_conversations(state.agent_id, EntityId(state.head.branch_id.0)).map_err(storage)?;
+    if !listening.is_empty() {
+        prompt.text.push_str("\n当前只接收的会话与来源，直到新的参与决定生效：\n");
+        for policy in listening {
+            if let shenko_types::subject::PolicyKind::Participation { spec, target } = policy.kind {
+                prompt.text.push_str(&serde_json::to_string(&serde_json::json!({"channel":target.channel,"account":target.account,
+                    "audience":target.kind,"id":target.id,"reason":spec.reason,"event_id":spec.event_id}))?);
+                prompt.text.push('\n');
+            }
+        }
+        prompt.finish_section("会话参与约定", "Store · listening_conversations");
+    }
+    prompt.text.push_str(&attitude_application.text);
+    prompt.finish_section("本轮态度", "shenko-subject · attitude_application");
     // Leave three quarters of the remaining known input budget to raw input,
     // recovery controls and working history. The normal final budget check
     // still accounts for the whole payload, including this frontier.
@@ -2149,7 +2202,7 @@ pub(super) fn prepare_context(
     )?;
     let frontier_tokens = state.context_model_capabilities().as_deref()
         .and_then(|capabilities| input_model_caps(capabilities, reserved_output_tokens))
-        .map(|caps| caps.max_context.saturating_sub(estimate_tokens(&system_prompt)) / 4);
+        .map(|caps| caps.max_context.saturating_sub(estimate_tokens(&stable.text)).saturating_sub(estimate_tokens(&prompt.text)) / 4);
     let mut obligation_text = obligation_frontier_text(&frontier)?;
     while frontier_tokens.is_some_and(|budget| estimate_tokens(&obligation_text) > budget)
         && !frontier.obligations.is_empty() {
@@ -2160,18 +2213,20 @@ pub(super) fn prepare_context(
         obligation_text = format!("\n义务开放 {}；本轮预算只容纳查询指针，完整记录仍可用 history.query 的 obligations/read_obligation 读取。\n", frontier.total_open);
     }
     let obligations = frontier.obligations;
-    system_prompt.push_str(&obligation_text);
+    prompt.text.push_str(&obligation_text);
+    prompt.finish_section("义务摘要", "Store · subject_obligation_frontier");
     // Unmistakable S0 selectable-event boundary: prevents models from guessing
     // historical event IDs in `[dispose]` and triggering CONTROL_PROTOCOL_INVALID.
     if recovered.is_empty() {
-        system_prompt.push_str("\n[本轮待处置事件] 无（切勿输出 [dispose]）。\n");
+        prompt.text.push_str("\n[本轮待处置事件] 无（无需调用 dispose）。\n");
     } else {
         let ids: Vec<String> = recovered.iter().map(|e| e.event_id.to_string()).collect();
-        system_prompt.push_str(&format!(
-            "\n[本轮待处置事件] 仅以下 event_id 属于本轮（仅可对这些 ID 使用 [dispose]）：{}\n",
+        prompt.text.push_str(&format!(
+            "\n[本轮待处置事件] 仅以下 event_id 属于本轮（仅可对这些 ID 调用 dispose）：{}\n",
             ids.join(", ")
         ));
     }
+    prompt.finish_section("本轮事件边界", "shenko-subject · context_projection");
     let registry = Arc::clone(&state.context_registry);
     let binding = state.context_binding();
     let native_history_reasoning = match binding {
@@ -2181,7 +2236,7 @@ pub(super) fn prepare_context(
         }
         _ => false,
     };
-    let profile_digest = bind_context_profile(state, &system_prompt[..stable_prefix_len])?;
+    let profile_digest = bind_context_profile(state, &stable.text, &tools)?;
     let model_generation = registry.ledger().model_generation().map_err(storage)?;
     let scope_id = EntityId(state.head.branch_id.0);
     let source = StoreHistory::with_cache(Arc::clone(&state.store), scope_id, Arc::new(estimate_tokens),
@@ -2202,11 +2257,6 @@ pub(super) fn prepare_context(
     // that provides `cap.idle-perception` words what "no new input" means to
     // this subject. The compiled sentence stays as the fallback.
     let idle_text = state.idle_perception();
-    let turn_boundary = if !recovered.is_empty() && state.require_output_end {
-        format!("{FRESH_TURN_BOUNDARY}\n写完可见正文和本轮所有控制行后，最后单独一行写 {} 表示已经写完。结束行从行首开始，放在代码块和引用之外。", crate::output::TURN_END)
-    } else {
-        FRESH_TURN_BOUNDARY.to_owned()
-    };
     let mut recompactions = state.store.subject_context_recompactions(
         &state.head.branch_id,
         state.step.step_id,
@@ -2244,9 +2294,12 @@ pub(super) fn prepare_context(
         budget_provenance, unfinished_call_ids, source_commit_seq, payload_layout) = loop {
         let StableProjection { mut payload, unfinished_call_ids,
             source_commit_seq, mut payload_layout, .. } = project_payload_stable(
-            &state.store, scope_id, &window, &history, system_prompt.clone(), &input_raw_event_ids,
-            PayloadProjectionOptions { caps: caps.as_ref(), max_tokens, idle_text: recovered.is_empty().then_some(idle_text.as_str()), message_timestamps: true, native_history_reasoning },
+            &state.store, scope_id, &window, &history, stable.text.clone(), &input_raw_event_ids,
+            PayloadProjectionOptions { caps: caps.as_ref(), max_tokens, idle_text: recovered.is_empty().then_some(idle_text.as_str()), message_timestamps: true, native_history_reasoning, native_history_tools: true },
         )?;
+        payload.tools.clone_from(&tools);
+        payload.messages.push(InferenceMessage::text("user", prompt.text.clone()));
+        payload_layout.step_context_sections.clone_from(&prompt.sections);
         if let Some(effort) = state.context_effort() {
             effort.apply(&mut payload.native_options).map_err(|error|
                 ShenkoError::conflict(format!("selected effort cannot enter the request: {error}")))?;
@@ -2257,9 +2310,8 @@ pub(super) fn prepare_context(
         }
         let declared = u32::try_from(contribution_tokens).unwrap_or(u32::MAX);
         if !recovered.is_empty() {
-            payload.messages.push(InferenceMessage::text("user", turn_boundary.as_str()));
+            payload.messages.push(InferenceMessage::text("user", FRESH_TURN_BOUNDARY));
             payload_layout.fresh_turn_boundary = true;
-            payload_layout.require_output_end = state.require_output_end;
         }
         let final_estimate = correction_estimate(&payload, payload_layout.vision_tokens)?;
         let charged = final_estimate.saturating_add(declared.saturating_sub(contribution_estimate));
@@ -2299,9 +2351,13 @@ pub(super) fn prepare_context(
             None if adopted => "selected compacted heuristic".to_string(),
             None => "final charged estimate; no matching previous provider/estimate anchor".to_string(),
         };
+        let mut sections = stable.sections;
+        sections.append(&mut payload_layout.system_sections);
+        payload_layout.system_sections = sections;
         break (payload, Some(final_estimate), budget, provenance, unfinished_call_ids, source_commit_seq, payload_layout);
     };
     Ok(Some(PreparedContextInput {
+        offered_tools,
         obligations,
         events: recovered, semantic_wait: state.semantic_wait.clone(),
         payload,

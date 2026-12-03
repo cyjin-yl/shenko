@@ -43,7 +43,7 @@ pub(super) struct NapCatInstall<'a> {
     pub(super) options: NapCatOptions,
 }
 
-pub(super) async fn install(input: NapCatInstall<'_>) -> Result<Option<cordis_core::FiberHandle>> {
+pub(super) async fn install(input: NapCatInstall<'_>) -> Result<Vec<cordis_core::FiberHandle>> {
     let NapCatInstall {
         supervisor, store, data_dir, agent_id, subject_inbox,
         channel_registry, consumer_cancel, options,
@@ -51,7 +51,7 @@ pub(super) async fn install(input: NapCatInstall<'_>) -> Result<Option<cordis_co
     let account = options.configured_account()?;
     let NapCatOptions { napcat, napcat_access_token, napcat_admin_qq, napcat_file_root, napcat_file_host, napcat_cli_url, .. } = options;
     // The connector-scoped definition stays owned by the composed channel services.
-    let mut _native_contacts_plugin = None;
+    let mut query_plugins = Vec::new();
     // 5. Start NapCat if configured
     if let Some(account) = account {
         let napcat_config = shenko_channel_napcat::config::NapCatConfig {
@@ -80,16 +80,16 @@ pub(super) async fn install(input: NapCatInstall<'_>) -> Result<Option<cordis_co
         // protocol and durable task/evidence path as every native
         // child. Installing only while the connector exists keeps the
         // advertised capability honest: no NapCat, no definition.
-        let contacts_handler: Arc<dyn shenko_kernel::task::NativeTaskHandler> =
-            Arc::new(shenko_exec_host::NapCatContactsHandler::new(
-                Arc::clone(store),
-                Arc::clone(&client),
-            ));
-        _native_contacts_plugin = Some(
-            supervisor
-                .spawn(shenko_subject::NativeTaskHandlerPlugin, contacts_handler)
-                .await?,
-        );
+        if napcat.is_some() {
+            let handlers = [
+                shenko_exec_host::NapCatContactsHandler::new(store.clone(), client.clone()),
+                shenko_exec_host::NapCatContactsHandler::conversations(store.clone(), client.clone()),
+            ];
+            for handler in handlers {
+                let handler: Arc<dyn shenko_kernel::task::NativeTaskHandler> = Arc::new(handler);
+                query_plugins.push(supervisor.spawn(shenko_subject::NativeTaskHandlerPlugin, handler).await?);
+            }
+        }
 
         // The QQ plugin owns classification, reply resolution,
         // description, dispatch and attachment resolution; the Store
@@ -336,7 +336,7 @@ pub(super) async fn install(input: NapCatInstall<'_>) -> Result<Option<cordis_co
         info!("NapCat connector started");
     }
 
-    Ok(_native_contacts_plugin)
+    Ok(query_plugins)
 }
 
 /// Reuse the first canonical original before applying today's classifier.

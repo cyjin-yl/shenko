@@ -921,6 +921,36 @@ pub const KV_CACHE_CONFIG_METRIC: &str = "vllm:cache_config_info";
 /// so only the samples that can establish a residency pool figure are kept —
 /// verbatim, because they are the evidence the figure came from.
 pub const KV_METRICS: &[&str] = &[KV_CACHE_CONFIG_METRIC];
+const RUNNING_REQUESTS: &str = "vllm:num_requests_running";
+const WAITING_REQUESTS: &str = "vllm:num_requests_waiting";
+
+/// 只接受同一次采样、同一模型下每个引擎成对的 running/waiting 零值。
+/// 缺项、重复项、无效值或别的模型的数据都不能解除本请求的占用。
+fn idle_request_samples(document: &serde_json::Value, model: &str) -> Option<Vec<String>> {
+    let mut engines = std::collections::BTreeMap::new();
+    let mut samples = Vec::new();
+    for line in probe_body_lines(document) {
+        let line = line.trim();
+        let (name, labels) = metric_line(line)?;
+        let bit = match name { RUNNING_REQUESTS => 1u8, WAITING_REQUESTS => 2, _ => continue };
+        let label = |key| labels.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+        if label("model_name")? != model { continue; }
+        let seen = engines.entry(label("engine")?).or_insert(0u8);
+        let after_labels = line.rsplit_once('}')?.1.trim();
+        if *seen & bit != 0 || after_labels.parse::<f64>().ok()? != 0.0 { return None; }
+        *seen |= bit;
+        samples.push(line.to_owned());
+    }
+    (!engines.is_empty() && engines.values().all(|bits| *bits == 3)).then_some(samples)
+}
+
+pub(crate) async fn idle_compute_evidence(client: &reqwest::Client, profile: &ProviderProfile,
+    base_url: &str, api_key: Option<&str>, model: &str) -> Option<Vec<String>> {
+    let document = metrics_evidence(client, base_url, |builder| {
+        crate::compat::apply_profile_auth(builder, profile, api_key)
+    }).await;
+    idle_request_samples(&document, model)
+}
 
 /// One residency-affecting native option of the sealed wire, and the operation
 /// the backend has to have demonstrated for that option to mean anything.
@@ -1202,7 +1232,7 @@ pub(crate) async fn metrics_evidence(
                         .lines()
                         .filter(|line| {
                             metric_line(line.trim())
-                                .is_some_and(|(name, _)| KV_METRICS.contains(&name))
+                                .is_some_and(|(name, _)| KV_METRICS.contains(&name) || matches!(name, RUNNING_REQUESTS | WAITING_REQUESTS))
                         })
                         .collect();
                     serde_json::json!({

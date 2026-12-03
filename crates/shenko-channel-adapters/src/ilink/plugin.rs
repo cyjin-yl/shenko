@@ -126,6 +126,7 @@ impl ChannelPlugin for ILinkChannel {
             thread: false,
             guild_channel: false,
             rich_text: false,
+            message_reference: false,
             attachments: true,
             edit: false,
             retract: false,
@@ -212,7 +213,7 @@ impl ChannelPlugin for ILinkChannel {
         )
     }
 
-    fn describe(&self, target: &PublicationTarget) -> Result<ChannelDispatch, ChannelError> {
+    fn describe(&self, target: &PublicationTarget, _content: &str) -> Result<ChannelDispatch, ChannelError> {
         if target.channel != ILINK_CHANNEL_ID {
             return Err(ChannelError::UnsupportedTarget {
                 channel: target.channel.clone(),

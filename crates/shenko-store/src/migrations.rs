@@ -55,8 +55,10 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::context_windows::CONTEXT_WINDOWS_SCHEMA)?;
     ensure_column(conn, "context_window_scopes", "profile_digest", "TEXT")?;
     // Local per-request context preparation accounting. Additive and separate
-    // from immutable S0/S1 records; reopen reads the same bounded retry count.
+    // from immutable S0/S1 records; reopen reads the last admitted capacity.
     conn.execute_batch(crate::context_recompaction::CONTEXT_RECOMPACTION_SCHEMA)?;
+    ensure_column(conn, "subject_context_recompactions", "history_cap", "INTEGER")?;
+    ensure_column(conn, "subject_context_recompactions", "source_window", "TEXT")?;
     // Additive human-readable task title column preserving all existing task rows.
     ensure_column(conn, "tasks", "title", "TEXT")?;
     // Branch-journaled working notes: additive revision log.

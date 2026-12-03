@@ -46,7 +46,7 @@ fn chat_target(plugin: &FeishuChannel, kind: &str, id: &str) -> PublicationTarge
 fn an_edit_without_anything_to_edit_is_refused() {
     let plugin = plugin();
     let target = chat_target(&plugin, FEISHU_KIND_EDIT, "chat-1");
-    let error = plugin.describe(&target).expect_err("nothing to edit");
+    let error = plugin.describe(&target, "").expect_err("nothing to edit");
     assert!(
         matches!(error, ChannelError::UnresolvedReply { .. }),
         "the refusal names the audience it could not resolve: {error:?}"
@@ -64,7 +64,7 @@ fn an_edit_addresses_the_bots_own_last_post() {
         "om-9",
     );
     let target = chat_target(&plugin, FEISHU_KIND_EDIT, "chat-2");
-    let dispatch = plugin.describe(&target).expect("the edit is describable");
+    let dispatch = plugin.describe(&target, "").expect("the edit is describable");
     assert_eq!(dispatch.action, ChannelAction::Edit);
     assert_eq!(dispatch.platform_action, "edit_message");
     assert_eq!(
@@ -85,7 +85,7 @@ fn a_recall_addresses_the_bots_own_last_post() {
         "om-3",
     );
     let target = chat_target(&plugin, FEISHU_KIND_RECALL, "chat-3");
-    let dispatch = plugin.describe(&target).expect("the recall is describable");
+    let dispatch = plugin.describe(&target, "").expect("the recall is describable");
     assert_eq!(dispatch.action, ChannelAction::Retract);
     assert_eq!(dispatch.platform_action, "recall_message");
     assert_eq!(dispatch.params["message_id"].as_str(), Some("om-3"));

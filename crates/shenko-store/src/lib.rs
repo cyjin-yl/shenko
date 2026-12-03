@@ -41,6 +41,7 @@ pub mod session_events;
 pub mod context_windows;
 mod context_correction;
 mod context_recompaction;
+pub use context_recompaction::ContextRecompactionBoundary;
 pub mod context_notes;
 pub mod raw_session;
 pub mod cognition;
@@ -126,3 +127,5 @@ pub use content_stream::{
     CONTENT_CHUNK_MAX_BYTES, CONTENT_FLUSH_MAX_MILLIS, CONTENT_WHOLE_MAX_BYTES,
     ContentStreamBatcher, ContentStreamRecord, ContentStreamUnit, provider_stream_id,
 };
+
+mod native_tools;

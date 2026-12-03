@@ -9,6 +9,29 @@ use crate::object::ObjectRef;
 use crate::task::{NativeTaskDefinition, WaitJoinPolicy};
 use serde::{Deserialize, Serialize};
 
+/// S0 provenance for consecutive UTF-8 slices of the exact wire system prompt.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SystemPromptSection {
+    pub label: String,
+    pub source: String,
+    pub end_byte: usize,
+}
+
+impl SystemPromptSection {
+    /// 每段都可从实发文本按 UTF-8 边界截取，来源覆盖全文。
+    pub fn covers(sections: &[Self], text: &str) -> bool {
+        let mut start = 0;
+        for section in sections {
+            if section.source.trim().is_empty() || section.label.trim().is_empty()
+                || section.end_byte <= start || !text.is_char_boundary(section.end_byte) {
+                return false;
+            }
+            start = section.end_byte;
+        }
+        start == text.len()
+    }
+}
+
 /// How a subject step handled an incoming event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventDisposition {
@@ -31,7 +54,7 @@ pub struct EventDisposition {
 
 /// Authored attention level of one input. Selection order only — never an
 /// authority signal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventPriority {
     Low,
@@ -39,7 +62,7 @@ pub enum EventPriority {
     High,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Disposition {
     Acknowledged,
@@ -288,6 +311,8 @@ pub struct SubjectModelOutcome {
     pub request_id: EntityId,
     pub result_ref: ObjectRef,
     pub stop_reason: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<crate::output::ProviderToolCall>,
     /// Exact successful HTTP response body (or explicit offline fixture), not a text projection.
     pub raw_response: String,
     pub usage: Option<serde_json::Value>,
@@ -295,20 +320,31 @@ pub struct SubjectModelOutcome {
 
 impl SubjectModelOutcome {
     pub fn is_complete(&self) -> bool {
-        self.schema_version == 2
-            && !self.raw_response.is_empty()
-            && matches!(
-                self.stop_reason.as_str(),
-                "stop" | "end_turn" | "stop_sequence"
-            )
+        match self.schema_version {
+            2 => !self.raw_response.is_empty() && self.tool_calls.is_empty()
+                && matches!(self.stop_reason.as_str(), "stop" | "end_turn" | "stop_sequence"),
+            3 => !self.raw_response.is_empty() && Self::native_terminal(&self.stop_reason, !self.tool_calls.is_empty()),
+            _ => false,
+        }
+    }
+
+    pub fn native_terminal(reason: &str, has_calls: bool) -> bool {
+        match reason {
+            "tool_calls" | "tool_use" | "function_call" => has_calls,
+            "STOP" | "completed" => true,
+            "stop" | "end_turn" | "stop_sequence" => !has_calls,
+            _ => false,
+        }
     }
 
     /// A provider terminal may be unusable as a decision while still proving
     /// that this request ended. Unknown/missing termination never permits R0.
     pub fn permits_control_correction(&self) -> bool {
-        self.schema_version == 2 && !self.raw_response.is_empty()
+        matches!(self.schema_version, 2 | 3) && !self.raw_response.is_empty()
             && matches!(self.stop_reason.as_str(), "stop" | "end_turn" | "stop_sequence"
                 | "length" | "max_tokens" | "content_filter" | "refusal" | "tool_use")
+            || (self.schema_version == 3 && !self.raw_response.is_empty() && matches!(self.stop_reason.as_str(),
+                "tool_calls" | "function_call" | "completed" | "STOP" | "MAX_TOKENS" | "max_output_tokens"))
     }
 
     /// 来源明确的 Chat 回执是否只有原生思考。相同的正文与思考仍然是两个通道。
@@ -590,23 +626,32 @@ pub enum InferenceRetryFact {
     /// The original request attempt and its `Unknown` evidence remain
     /// immutable; only a fresh request identity may be armed.
     OperatorReconciled { reason: String },
+    /// 运行时核对了原派发及当前步骤。旧请求的 provider 结果和配额记账独立保留。
+    RuntimeReconciled { attempt_id: EntityId, dispatch_lost_ref: ObjectRef },
 }
 
 impl SubjectRetryEvidence {
+    pub fn reconciled(&self, request_id: Option<EntityId>) -> bool {
+        request_id == Some(self.request_id) && match &self.fact {
+            InferenceRetryFact::OperatorReconciled { reason } => !reason.trim().is_empty(),
+            InferenceRetryFact::RuntimeReconciled { .. } => true,
+            _ => false,
+        }
+    }
+
     pub fn valid_for_pending(&self, request_id: Option<EntityId>) -> bool {
         self.permits_retry(request_id)
             || (request_id == Some(self.request_id) && matches!(self.fact, InferenceRetryFact::DispatchLost { .. }))
     }
 
     pub fn permits_retry(&self, request_id: Option<EntityId>) -> bool {
-        request_id == Some(self.request_id)
+        self.reconciled(request_id) || request_id == Some(self.request_id)
             && matches!(
                 self.fact,
                 InferenceRetryFact::NeverDispatched
                     | InferenceRetryFact::ProviderRejected {
                         http_status: 429 | 502 | 503 | 504
                     }
-                    | InferenceRetryFact::OperatorReconciled { .. }
             )
     }
 }
@@ -655,7 +700,7 @@ pub struct StepDecision {
 }
 
 /// The direction of one dialogue message between the subject and a child.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DialogueDirection {
     /// The subject asks a child, or answers a child's question.
@@ -689,7 +734,7 @@ pub struct AttentionPolicy {
     pub created_step_id: EntityId,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttentionState {
     Off,
@@ -730,13 +775,14 @@ pub enum PolicyKind {
     NetworkPolicy,
     RetentionPolicy,
     InterruptPolicy,
+    Participation { spec: crate::output::ParticipationSpec, target: crate::output::PublicationTarget },
     /// The subject's own semantic wait decision.
     SemanticWait { change: SemanticWaitChange },
     /// Explicit retirement of an obligation present in this step’s S0.
     ObligationTerminal { change: ObligationTerminalChange },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ObligationTerminalState {
     Completed,
@@ -752,7 +798,7 @@ impl ObligationTerminalState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObligationTerminalChange {
     pub obligation_id: EntityId,

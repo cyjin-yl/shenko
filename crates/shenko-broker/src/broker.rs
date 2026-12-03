@@ -187,8 +187,13 @@ struct AccountedRequest {
     /// The original physical owner survives routing changes and reconciliation
     /// through a different caller's handle.
     resources: RequestResources,
-    // None: queued/live with a worker-owned guard. Some: retained Unknown debt.
-    charge: Option<AdmissionGuard>,
+    charge: RequestCharge,
+}
+
+enum RequestCharge {
+    Worker,
+    Unknown(Option<AdmissionGuard>),
+    EngineIdle(Vec<String>),
 }
 
 type Accounting = Arc<Mutex<HashMap<EntityId, AccountedRequest>>>;
@@ -205,6 +210,17 @@ fn lock_broker_state<'a, T>(state: &'a Mutex<T>, name: &str) -> Result<MutexGuar
 
 fn normalize_legacy_endpoint(url: &str) -> &str {
     url.trim_end_matches('/')
+}
+
+/// 仅用于对账的端点匹配。执行原请求仍须逐项匹配冻结的传输绑定。
+fn same_compute_endpoint(installed: &ProviderBinding, original: &ProviderBinding) -> bool {
+    if installed.same_transport(original) || same_physical_legacy_endpoint(installed, original) { return true; }
+    match (installed, original) {
+        (ProviderBinding::Profile { profile, .. }, ProviderBinding::Local { base_url, .. }) =>
+            matches!(profile.backend_family, crate::profile::BackendFamily::Vllm | crate::profile::BackendFamily::OpenAiCompatible)
+                && normalize_legacy_endpoint(&profile.endpoint_origin) == normalize_legacy_endpoint(base_url),
+        _ => false,
+    }
 }
 
 /// Physical-endpoint identity for legacy (non-profile) bindings during
@@ -274,6 +290,12 @@ impl BrokerHandle {
         self.stop.cancel();
     }
 
+    /// 当前队列能否接收新请求。实际提交仍在 accounting 锁内核对关闭和重复身份。
+    pub fn accepts_submissions(&self) -> bool {
+        !self.tx.is_closed() && !self.handoff_closed.load(std::sync::atomic::Ordering::Acquire)
+            && !self.stop.is_cancelled()
+    }
+
     pub fn binding(&self) -> &ProviderBinding {
         &self.binding
     }
@@ -329,13 +351,13 @@ impl BrokerHandle {
             self.domains.resolve(profile)?
         } else if let Some(runtime) = self.registry.runtime_for(binding) {
             self.domains.resolve(runtime.profile())?
-        } else if same_physical_legacy_endpoint(&self.binding, binding) {
+        } else if same_compute_endpoint(&self.binding, binding) {
             Arc::clone(&self.domain)
         } else if let Some(runtime) = self
             .registry
             .installed_bindings()
             .into_iter()
-            .find(|installed| same_physical_legacy_endpoint(installed, binding))
+            .find(|installed| same_compute_endpoint(installed, binding))
             .and_then(|installed| self.registry.runtime_for(&installed))
         {
             self.domains.resolve(runtime.profile())?
@@ -451,10 +473,11 @@ impl BrokerHandle {
         let mut accounting = lock_broker_state(&self.accounting, "accounting")?;
         let entry = accounting.entry(request_id).or_insert_with(|| AccountedRequest {
             resources: RequestResources { domain: Arc::clone(&self.domain), kv: Arc::clone(&self.kv) },
-            charge: Some(self.domain.recover_unknown()),
+            charge: RequestCharge::Unknown(Some(self.domain.recover_unknown())),
         });
-        entry.resources.domain
-            .quarantine(request_id, now_ms(), "recovered without terminal evidence");
+        if matches!(entry.charge, RequestCharge::Unknown(_)) {
+            entry.resources.domain.quarantine(request_id, now_ms(), "recovered without terminal evidence");
+        }
         Ok(())
     }
 
@@ -509,27 +532,18 @@ impl BrokerHandle {
             accounting.entry(request_id).or_insert_with(|| {
                 let charge = resources.domain.recover_unknown();
                 resources.domain.quarantine(request_id, now_ms(), "recovered without terminal evidence");
-                AccountedRequest { resources, charge: Some(charge) }
+                AccountedRequest { resources, charge: RequestCharge::Unknown(Some(charge)) }
             });
             return Ok(());
         };
-        if let Some((guard, resources)) = accounting.get_mut(&request_id)
-            .and_then(|entry| entry.charge.take().map(|guard| (guard, entry.resources.clone())))
-        {
-            accounting.remove(&request_id);
-            if result.termination.kind == TerminationKind::NeverDispatched {
-                guard.release_never_dispatched();
-            } else {
-                // Matching terminal evidence was validated before taking the
-                // charge; Unknown never reaches a capacity-release path.
-                guard.release_terminal();
+        if accounting.get(&request_id).is_some_and(|entry| !matches!(entry.charge, RequestCharge::Worker)) {
+            let entry = accounting.remove(&request_id).expect("entry held under accounting lock");
+            if let RequestCharge::Unknown(Some(guard)) = entry.charge {
+                if result.termination.kind == TerminationKind::NeverDispatched { guard.release_never_dispatched(); }
+                else { guard.release_terminal(); }
             }
-            resources.domain.reconcile_debt(request_id);
-            // The original terminal evidence ends the context read hold the
-            // unknown outcome kept charged; the context may now be reclaimed
-            // at the next safe boundary.
-            resources.kv
-                .release_unknown_read(&mut resources.domain.kv_mut(), &request_id.to_string());
+            entry.resources.domain.reconcile_debt(request_id);
+            entry.resources.kv.release_unknown_read(&mut entry.resources.domain.kv_mut(), &request_id.to_string());
             self.accounting_changed.notify_one();
         }
         if !accounting.contains_key(&request_id) {
@@ -555,12 +569,13 @@ impl BrokerHandle {
         loop {
             let snapshot = {
                 let accounting = lock_broker_state(&self.accounting, "accounting")?;
-                if accounting.values().any(|entry| entry.charge.is_none()) { None } else {
+                if accounting.values().any(|entry| matches!(entry.charge, RequestCharge::Worker)) { None } else {
                     let sources = lock_broker_state(&self.recovery_sources, "recovery_sources")?;
                     let requests = accounting.iter().map(|(id, entry)| {
                         let source = sources.get(id);
                         serde_json::json!({
-                            "request_id": id, "state": "unknown", "charged": entry.charge.is_some(),
+                            "request_id": id, "state": "unknown", "charged": matches!(entry.charge, RequestCharge::Unknown(_)),
+                            "idle_compute_evidence": match &entry.charge { RequestCharge::EngineIdle(samples) => Some(samples), _ => None },
                             "resource_domain": entry.resources.domain.identity(),
                             "binding": source.map(|source| source.binding()),
                             "sealed_payload": source.map(|source| source.payload()),
@@ -756,19 +771,21 @@ impl BrokerHandle {
                 && sink.payload() == &req.payload, "receipt owner differs from submitted request seal");
         }
         let mut accounting = lock_broker_state(&self.accounting, "accounting")?;
-        ensure!(!self.handoff_closed.load(std::sync::atomic::Ordering::Acquire) && !self.stop.is_cancelled(),
-            "BROKER_HANDOFF_CLOSED: request rejected before enqueue/send");
-        ensure!(!accounting.contains_key(&req.request_id), "broker request already submitted or uncertain; reconcile original identity");
+        ensure!(!accounting.contains_key(&id), "broker request already submitted or uncertain; reconcile original identity");
         // Keep both maps locked through enqueue and its rollback: a failed
         // send must not need another fallible lock to undo local admission.
         let mut sources = lock_broker_state(&self.recovery_sources, "recovery_sources")?;
+        ensure!(!sources.contains_key(&id), "request already has an original receipt owner");
+        if self.handoff_closed.load(std::sync::atomic::Ordering::Acquire) || self.stop.is_cancelled() {
+            return Err(ProtocolError::new("BROKER_HANDOFF_CLOSED", ErrorScope::Request, RetryStrategy::AfterReconcile)
+                .with_details(serde_json::json!({"request_id": id, "enqueued": false})).into());
+        }
         if let Some(sink) = &receipt_sink {
             let source: Arc<dyn InferenceRecoverySource> = sink.clone();
-            ensure!(!sources.contains_key(&id), "request already has an original receipt owner");
             sources.insert(id, source);
         }
         let resources = RequestResources { domain: Arc::clone(&self.domain), kv: Arc::clone(&self.kv) };
-        accounting.insert(id, AccountedRequest { resources: resources.clone(), charge: None });
+        accounting.insert(id, AccountedRequest { resources: resources.clone(), charge: RequestCharge::Worker });
         if let Err(failed) = self.tx.send(Submission { request: req, receipt_sink, purpose, stream, resources }) {
             accounting.remove(&id);
             let source = sources.remove(&id);
@@ -1144,7 +1161,7 @@ impl Broker {
                     domain.quarantine(request_id, now_ms(), "model receipt not durably recorded");
                     match lock_broker_state(accounting, "accounting") {
                         Ok(mut accounting) => { accounting.insert(request_id,
-                            AccountedRequest { resources: resources.clone(), charge: guard }); }
+                            AccountedRequest { resources: resources.clone(), charge: RequestCharge::Unknown(guard) }); }
                         Err(retention_error) => {
                             // Dropping an unreleased guard keeps occupancy even
                             // when its bookkeeping lock is unavailable.
@@ -1177,7 +1194,7 @@ impl Broker {
                 }
                 TerminationKind::Unknown => {
                     accounting.insert(request_id,
-                        AccountedRequest { resources: resources.clone(), charge: guard });
+                        AccountedRequest { resources: resources.clone(), charge: RequestCharge::Unknown(guard) });
                     domain.quarantine(request_id, now_ms(), "the provider outcome could not be determined");
                     None
                 }
@@ -1211,6 +1228,42 @@ impl Broker {
         Ok(())
     }
 
+    /// 观察前固定原请求和读取者。网络 I/O 期间不持有调度锁，只释放采样前已无本地发送者的请求。
+    async fn observe_blocked_compute(&self, queue: &FairQueue) {
+        let pending = {
+            let Ok(accounting) = self.accounting.lock() else { return };
+            let Ok(sources) = self.recovery_sources.lock() else { return };
+            let domains: std::collections::HashSet<_> = queue.lanes.iter().flatten()
+                .map(|s| s.resources.domain.identity().domain_id).collect();
+            accounting.iter().filter(|(_, e)| matches!(e.charge, RequestCharge::Unknown(_))
+                && domains.contains(&e.resources.domain.identity().domain_id))
+                .filter_map(|(id, _)| sources.get(id).map(|s| (*id, s.clone()))).collect::<Vec<_>>()
+        };
+        let mut observations = HashMap::new();
+        for (id, source) in pending {
+            let original = source.binding();
+            let runtime = self.registry.runtime_for(original).or_else(|| self.registry.installed_bindings().into_iter()
+                .find(|b| same_compute_endpoint(b, original)).and_then(|b| self.registry.runtime_for(&b)));
+            let Some(runtime) = runtime else { continue; };
+            let key = (runtime.profile().endpoint_origin.clone(), original.model().to_owned());
+            if !observations.contains_key(&key) {
+                let sample = tokio::time::timeout(std::time::Duration::from_secs(3), runtime.idle_compute_evidence(original.model())).await.ok().flatten();
+                observations.insert(key.clone(), sample);
+            }
+            let Some(Some(samples)) = observations.get(&key) else { continue; };
+            let Ok(mut accounting) = self.accounting.lock() else { return };
+            let Ok(sources) = self.recovery_sources.lock() else { return };
+            if !sources.get(&id).is_some_and(|s| Arc::ptr_eq(s, &source)) { continue; }
+            let Some(entry) = accounting.get_mut(&id) else { continue; };
+            if let RequestCharge::Unknown(guard) = &mut entry.charge {
+                if let Some(guard) = guard.take() { guard.release_idle_compute(); }
+                entry.resources.domain.reconcile_debt(id);
+                entry.charge = RequestCharge::EngineIdle(samples.clone());
+                info!(request_id=%id, samples=?samples, "原推理结果仍未知，已从引擎观测释放计算占用");
+            }
+        }
+    }
+
     pub async fn run(mut self) {
         info!("inference broker running");
         let (completed_tx, mut completed_rx) = mpsc::unbounded_channel::<CompletedRequest>();
@@ -1220,10 +1273,12 @@ impl Broker {
         let mut prefer_input = false;
         let workers = tokio_util::task::TaskTracker::new();
         let mut stopping = false;
+        let mut next_compute_check = tokio::time::Instant::now();
         enum Event {
             Completed(Option<CompletedRequest>),
             Incoming(Option<Submission>),
             AccountingChanged,
+            CheckUnknownCompute,
             Stop,
         }
 
@@ -1334,6 +1389,8 @@ impl Broker {
             // One event per round, alternating priority when both channels stay
             // ready. Neither a completion flood nor an inbound flood can prevent
             // the other side from being reaped on the next round.
+            let needs_compute_check = !queue.is_empty() && self.accounting.lock().is_ok_and(|accounting|
+                accounting.values().any(|entry| matches!(entry.charge, RequestCharge::Unknown(_))));
             let event = if prefer_input {
                 tokio::select! {
                     biased;
@@ -1342,6 +1399,7 @@ impl Broker {
                     completed = completed_rx.recv(), if inflight > 0 => Event::Completed(completed),
                     _ = self.accounting_changed.notified() => Event::AccountingChanged,
                     _ = queue.capacity_changed() => Event::AccountingChanged,
+                    _ = tokio::time::sleep_until(next_compute_check), if needs_compute_check => Event::CheckUnknownCompute,
                     else => std::future::pending::<Event>().await,
                 }
             } else {
@@ -1352,6 +1410,7 @@ impl Broker {
                     incoming = self.rx.recv(), if !input_closed => Event::Incoming(incoming),
                     _ = self.accounting_changed.notified() => Event::AccountingChanged,
                     _ = queue.capacity_changed() => Event::AccountingChanged,
+                    _ = tokio::time::sleep_until(next_compute_check), if needs_compute_check => Event::CheckUnknownCompute,
                     else => std::future::pending::<Event>().await,
                 }
             };
@@ -1371,6 +1430,10 @@ impl Broker {
                         None => input_closed = true,
                     }
                     prefer_input = false;
+                }
+                Event::CheckUnknownCompute => {
+                    self.observe_blocked_compute(&queue).await;
+                    next_compute_check = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
                 }
                 Event::AccountingChanged => {}
                 Event::Stop => {}
@@ -2760,6 +2823,8 @@ mod tests {
                     result_tx,
                 },
                 StreamIdentity {
+                    literal_content: false,
+                    direct_content: false,
                     message_id: EntityId::new().to_string(),
                     part_id: "text/0".into(),
                     stream_id: request_id,

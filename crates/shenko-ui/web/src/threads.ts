@@ -1,4 +1,5 @@
 import { text as t } from './messages';
+import { timelinePartTime } from './projection';
 import type { Submission, TaskSummary, TimelinePart, UiNode, UiProjection, WebAttachmentRef } from './projection';
 
 /**
@@ -41,6 +42,7 @@ export interface ThreadMessage {
   tag?: string;
   /** Files the sender attached, as the server sealed them. */
   attachments?: WebAttachmentRef[];
+  parts?: ConversationPart[];
 }
 
 export type ThreadKind = 'direct' | 'delegation' | 'channel';
@@ -195,16 +197,13 @@ registerThreadSource({
         });
       } else if (entry.kind === 'subject_part') {
         const part = entry.props.part as TimelinePart;
-        if (part.committed && replySteps.has(part.step_id)) {
+        if (!part.content) continue;
+        if (part.committed && (part.web_content ?? replySteps.has(part.step_id))) {
           flushQuiet();
-          // observed_at is transport/replay arrival, not when the subject
-          // wrote this message. No historical wall clock is supplied here.
-          messages.push({ key: entry.node_id, from: subject, kind: 'message', text: part.content, node: entry });
-        } else if (!part.committed && part.stream_id && !part.terminal && (replySteps.has(part.step_id) || hasPendingDirectSubmission)) {
-          // Real durable streamed text for an owner direct reply only; background
-          // or external-channel streams stay in Inspect and never leak into the
-          // owner direct chat preview.
-          messages.push({ key: entry.node_id, from: subject, kind: 'message', text: part.content, tone: 'pending', node: entry });
+          messages.push({ key: entry.node_id, from: subject, kind: 'message', at: timelinePartTime(part, projection.steps_inspect?.[part.step_id]), text: part.content, node: entry });
+        } else if (!part.committed && part.stream_id && !part.terminal && (part.web_content ?? (replySteps.has(part.step_id) || hasPendingDirectSubmission))) {
+          flushQuiet();
+          messages.push({ key: entry.node_id, from: subject, kind: 'message', at: timelinePartTime(part, projection.steps_inspect?.[part.step_id]), text: part.content, tone: 'pending', node: entry });
         } else {
           quiet += 1;
           quietKey = entry.node_id;
@@ -530,8 +529,14 @@ export function teamMessages(trajectories: TrajectoryResponse[], subject: Partic
     .map(({ message }) => message)];
 }
 
+export type ConversationPart =
+  | { kind: 'text'; text: string }
+  | { kind: 'attachment'; id: string; file: WebAttachmentRef }
+  | { kind: 'unavailable'; id: string; name: string };
+
 export interface ConversationRow {
   thread_key: string;
+  audience_id?: string;
   thread_label?: string | null;
   thread_kind: string;
   /** The channel plugin's declared audience shape, when it stated one. */
@@ -545,6 +550,7 @@ export interface ConversationRow {
   /** This message's envelope recorded an owner-set grant, not current authority. */
   sender_admin?: boolean;
   text: string;
+  parts?: ConversationPart[];
   at?: string | null;
   state?: string | null;
 }
@@ -578,14 +584,14 @@ registerThreadSource({
           : undefined;
         if (row.direction === 'outbound') {
           return {
-            key: row.message_id, from: subject, kind: 'message', text: row.text, at: row.at ?? undefined,
+            key: row.message_id, from: subject, kind: 'message', text: row.text, parts: row.parts, at: row.at ?? undefined,
             meta: row.state ? PUBLICATION_WORDS[row.state] ?? row.state : undefined,
           } satisfies ThreadMessage;
         }
         if (row.direction === 'own') {
           // The platform identified this account, not which client sent it.
           return {
-            key: row.message_id, from: subject, kind: 'message', text: row.text, at: row.at ?? undefined,
+            key: row.message_id, from: subject, kind: 'message', text: row.text, parts: row.parts, at: row.at ?? undefined,
             meta: [t('channel.own'), grant].filter(Boolean).join(' · '),
           } satisfies ThreadMessage;
         }
@@ -596,7 +602,7 @@ registerThreadSource({
         };
         if (!unknown) people.set(id, person);
         return {
-          key: row.message_id, from: person, kind: 'message', text: row.text, at: row.at ?? undefined,
+          key: row.message_id, from: person, kind: 'message', text: row.text, parts: row.parts, at: row.at ?? undefined,
           meta: [unknown ? t('channel.originUnknown') : undefined, grant].filter(Boolean).join(' · ') || undefined,
         } satisfies ThreadMessage;
       });
@@ -609,7 +615,7 @@ registerThreadSource({
       const last = messages[messages.length - 1];
       return {
         id: `channel:${key}`, kind: 'channel', audience,
-        title: (audience === 'one_to_one' && counterpart?.name) || label || `${channel} ${rows[0].thread_kind} ${key.split('|').pop()}`,
+        title: (audience === 'one_to_one' && counterpart?.name) || label || `${channel} ${rows[0].thread_kind} ${rows[0].audience_id ?? rows[0].thread_kind}`,
         subtitle: audience === 'one_to_one'
           ? t('channel.private', { channel })
           : t('channel.groupSubtitle', { channel, shape: t(shape === 'group' ? 'channel.group' : 'channel.shapeUnknown') }),

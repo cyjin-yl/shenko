@@ -610,7 +610,7 @@ fn input_history_recovers_committed_selection_from_sealed_s0_and_s1() -> anyhow:
     step.model_result_ref = Some(store.cas.seal_object("持久的处理结果".as_bytes(),
         "text/plain", "native-fixture", "model-result", 1)?.object);
     let outcome = SubjectModelOutcome {
-        schema_version: 2, request_id: request, result_ref: step.model_result_ref.clone().context("fixture model result is not sealed")?,
+        schema_version: 2, tool_calls: vec![], request_id: request, result_ref: step.model_result_ref.clone().context("fixture model result is not sealed")?,
         stop_reason: "end_turn".into(), raw_response: r#"{"fixture":"native receipt transition"}"#.into(), usage: None,
     };
     step.model_outcome_ref = Some(store.cas.seal_object(&serde_json::to_vec(&outcome)?,
@@ -621,7 +621,7 @@ fn input_history_recovers_committed_selection_from_sealed_s0_and_s1() -> anyhow:
     let next = EntityId::new();
     let decision = StepDecision {
         schema_version: 8,
-        output: shenko_types::output::ParsedOutput { schema_version: 5, step_id: step.step_id,
+        output: shenko_types::output::ParsedOutput { direct_input_ids: Vec::new(), schema_version: 5, step_id: step.step_id,
             raw_ref: step.model_result_ref.clone().context("fixture model result is not sealed")?, text: "持久的处理结果".into(), controls: vec![] },
         identity_intent: None, step_id: step.step_id, input_plan_ref: step.input_plan_ref.clone().context("fixture S0 input plan is not sealed")?,
         model_result_ref: step.model_result_ref.clone(), applied_steering_refs: vec![],

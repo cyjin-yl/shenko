@@ -192,6 +192,9 @@ impl RuntimeAuthority {
                 continue;
             }
             let current_branch = grant.admission.branch_id.0 == snapshot.identity.branch_id.0;
+            if !current_branch && store.historical_reconciliation_retained(&grant)? {
+                continue;
+            }
             let objects = node.admission_objects(&grant.admission.payload_ref)?;
             if store.recover_control_admission(&grant, &objects, selected_here && current_branch)?
                 == shenko_store::ControlRecoveryOutcome::ReconciliationRequired
