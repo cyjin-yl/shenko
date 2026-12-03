@@ -15,6 +15,13 @@ use serde::{Deserialize, Serialize};
 use crate::admission::{CapacityPool, CapacityProvenance};
 use crate::profile::{BackendFamily, ProviderProfile, TransportKind};
 
+/// 模型资格只依赖配置绑定的目录证据；资源发现另读引擎与 KV 遥测。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeScope {
+    ModelMetadata,
+    Full,
+}
+
 /// Whether one operation can be used on this binding and deployment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1237,6 +1244,7 @@ pub(crate) async fn probe_http_backend(
     profile: &ProviderProfile,
     base_url: &str,
     api_key: Option<&str>,
+    scope: ProbeScope,
 ) -> Result<BackendCapabilitySnapshot> {
     let base_url = base_url.trim_end_matches('/');
     let mut evidence: Vec<serde_json::Value> = Vec::new();
@@ -1263,7 +1271,7 @@ pub(crate) async fn probe_http_backend(
             evidence.push(serde_json::json!({ "probe_error": error.to_string() }));
         }
     }
-    if matches!(profile.backend_family, BackendFamily::OneCat) {
+    if scope == ProbeScope::Full && matches!(profile.backend_family, BackendFamily::OneCat) {
         let diagnostics = crate::compat::apply_profile_auth(
             client.get(format!("{base_url}/v1/sm70/acceleration")),
             profile,
@@ -1286,7 +1294,7 @@ pub(crate) async fn probe_http_backend(
             }
         }
     }
-    if !matches!(
+    if scope == ProbeScope::Full && !matches!(
         profile.backend_family,
         BackendFamily::Strata | BackendFamily::Anthropic
     ) {

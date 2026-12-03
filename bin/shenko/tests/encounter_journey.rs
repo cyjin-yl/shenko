@@ -304,11 +304,11 @@ fn journey(root: &Path, observations: &mut Value) -> Result<()> {
     )
     .with_context(|| log_tail(root, "phase-c"))?;
     pause_subject(root, &data, EntityId::new()).with_context(|| log_tail(root, "phase-c"))?;
-    let event_tag = format!("[event {}]", row.event_id);
+    let encounter_event: EntityId = row.event_id.parse()?;
     let turns = model.bodies()[before..].to_vec();
     let restaged = turns
         .iter()
-        .filter(|body| newest_user_text(body).contains(&event_tag))
+        .filter(|body| staged_events(body).contains(&encounter_event))
         .count();
     ensure!(
         restaged == 0,
@@ -585,24 +585,18 @@ fn encounter_messages(port: u16) -> Result<Vec<Value>> {
         .collect())
 }
 
-/// All text of the newest user message in a chat request body.
-fn newest_user_text(body: &[u8]) -> String {
+/// 本轮新呈现的输入在上次 assistant 回合之后，末尾可以跟着运行时边界。
+fn staged_events(body: &[u8]) -> BTreeSet<EntityId> {
     let request: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let mut texts = Vec::new();
-    if let Some(newest) = request["messages"].as_array().and_then(|messages| {
-        messages
-            .iter()
-            .rev()
-            .find(|message| message["role"] == "user")
-    }) {
-        walk_strings(newest, &mut texts);
+    if let Some(messages) = request["messages"].as_array() {
+        for message in messages.iter().rev().take_while(|message| message["role"] != "assistant") {
+            if message["role"] == "user" {
+                walk_strings(&message["content"], &mut texts);
+            }
+        }
     }
-    texts.join("\n")
-}
-
-/// The durable events staged in the newest user message (`[event <id>]`).
-fn staged_events(body: &[u8]) -> BTreeSet<EntityId> {
-    let text = newest_user_text(body);
+    let text = texts.join("\n");
     text.match_indices("[event ")
         .filter_map(|(at, _)| text[at + 7..].split(']').next()?.parse().ok())
         .collect()
@@ -628,7 +622,7 @@ fn walk_strings(value: &Value, out: &mut Vec<String>) {
 
 /// The stub's scripted answer: one plain thought, plus the explicit
 /// `[dispose]` control the shipped contract requires for each event staged in
-/// the newest user message. Without it the product keeps the event deferred
+/// the current turn. Without it the product keeps the event deferred
 /// and its ledger row unacknowledged, as it should.
 fn scripted_reply(events: &BTreeSet<EntityId>) -> String {
     let mut reply = STUB_THOUGHT.to_string();

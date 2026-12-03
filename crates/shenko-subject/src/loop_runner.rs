@@ -484,9 +484,9 @@ fn validate_resume(
                 .ok_or_else(|| ShenkoError::conflict("recovery_blocked: missing retry evidence"))?;
             let evidence: SubjectRetryEvidence =
                 serde_json::from_slice(&read_sealed(store, object)?)?;
-            if step.active_attempt_id.is_some() || !evidence.permits_retry(step.active_request_id) {
+            if step.active_attempt_id.is_some() || !evidence.valid_for_pending(step.active_request_id) {
                 return Err(ShenkoError::conflict(
-                    "recovery_blocked: retry outcome not conclusive",
+                    "recovery_blocked: invalid pending request evidence",
                 ));
             }
         }
@@ -691,46 +691,20 @@ fn retry_continuation(
             "the sealed request cannot be resumed; reconcile the original attempt explicitly",
         )));
     }
-    // A human pause is a real control fact. A retry boundary is the safest
-    // place to honour it: no model request is in flight and the retry evidence
-    // stays durable, so continuing inference here would ignore the operator.
-    if state.store.open_subject_quiesce(state.agent_id)?.is_some() {
-        info!(
-            step_no = step.step_no,
-            "requested pause met a retry boundary; stopping instead of re-attempting"
-        );
-        return Ok(RetryDecision::Continue(None));
-    }
     let object = step
         .retry_reason_ref
         .as_ref()
         .ok_or_else(|| ShenkoError::conflict("retry_pending step has no retry evidence"))?;
     let evidence: SubjectRetryEvidence = serde_json::from_slice(&read_sealed(&state.store, object)?)?;
-    // Only an explicitly exhausted provider is a resource wait the live loop
-    // may pace and repeat. A lost dispatch is unknown debt and an admission
-    // refusal is a runtime-lifecycle fault: both still stop for explicit
-    // reconciliation instead of being replayed here (X03).
-    //
-    let provider_resource_wait = matches!(
-        evidence.fact,
-        InferenceRetryFact::NeverDispatched
-            | InferenceRetryFact::ProviderRejected {
-                http_status: 429 | 502 | 503 | 504
-            }
-            | InferenceRetryFact::OperatorReconciled { .. }
-    );
-    if !provider_resource_wait {
-        // A lost dispatch or a refused admission is unknown debt, not a
-        // resource wait. Arming another request here would send the same
-        // external effect twice while the first outcome is still unknown.
+    if step.active_attempt_id.is_some() || !evidence.permits_retry(step.active_request_id) {
         return Ok(RetryDecision::Stopped(ShenkoError::conflict(format!(
             "subject step {} holds unreconciled dispatch debt; reconcile the original request before another attempt",
             step.step_no
         ))));
     }
-    if step.active_attempt_id.is_some() || !evidence.permits_retry(step.active_request_id) {
+    if state.store.open_subject_quiesce(state.agent_id)?.is_some() {
         return Ok(RetryDecision::Stopped(ShenkoError::conflict(
-            "the sealed retry evidence does not permit another attempt for this request",
+            "subject pause requested at a retry boundary; cancel the pending pause before another attempt",
         )));
     }
     let attempts = state
@@ -773,10 +747,12 @@ pub struct SubjectLoopState {
     /// use the backend's full context window; protocols that require a numeric
     /// cap (e.g. Anthropic Messages) still supply their profile default.
     pub max_tokens: Option<u64>,
+    pub(super) require_output_end: bool,
     /// Only provider-reported input usage of the previous committed result.
     pub(super) previous_input_tokens: Option<u32>,
     /// Heuristic projection count, never confused with provider usage.
     pub(super) previous_estimated_input_tokens: Option<u32>,
+    pub(super) previous_window_id: Option<EntityId>,
     pub(super) previous_input_binding: Option<shenko_broker::request::ProviderBinding>,
     pub(super) model_capabilities: Option<Arc<shenko_broker::request::ProviderCapabilities>>,
     prepared_model: Option<PreparedSubjectModel>,
@@ -847,7 +823,7 @@ impl SubjectLoopState {
                 "IDENTITY_PROVIDER_REVISION_MISMATCH: migrate/reconcile the sealed request before resuming",
             ));
         }
-        let (previous_input_tokens, previous_input_binding, previous_estimated_input_tokens) = if let Some(id) = head.committed_step_id {
+        let (previous_input_tokens, previous_input_binding, previous_estimated_input_tokens, previous_window_id) = if let Some(id) = head.committed_step_id {
             let previous = store
                 .get_step(&head.branch_id, id)?
                 .ok_or_else(|| ShenkoError::not_found("committed subject step"))?;
@@ -857,11 +833,11 @@ impl SubjectLoopState {
                 return Err(ShenkoError::conflict("committed head/step mismatch"));
             }
             store.require_subject_raw_coverage(&head, &previous)?;
-            let (binding, estimated) = sealed_previous_projection(&store, &previous)?;
+            let PreviousProjection { binding, estimated, window } = sealed_previous_projection(&store, &previous)?;
             let observed = observed_input_tokens(&store.recorded_model_outcome(&previous)?, binding.as_ref());
-            (observed, binding, estimated)
+            (observed, binding, estimated, window)
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
         let identity = if step.state == SubjectStepState::Planned {
             store.latest_identity(agent_id)?
@@ -893,9 +869,11 @@ impl SubjectLoopState {
             prepared_model: None,
             hooks: None,
             max_tokens: None,
+            require_output_end: false,
             previous_input_tokens,
             previous_input_binding,
             previous_estimated_input_tokens,
+            previous_window_id,
             model_capabilities: None,
             context_registry,
             context_preparer: None,
@@ -959,6 +937,12 @@ impl SubjectLoopState {
 
     pub(super) fn context_effort(&self) -> Option<shenko_broker::effort::ProviderEffort> {
         self.prepared_model.as_ref().and_then(|model| model.effort)
+    }
+
+    /// 为新交互 S0 启用模型显式结束行；已封存的请求使用自己的合同。
+    pub fn with_output_end_required(mut self, required: bool) -> Self {
+        self.require_output_end = required;
+        self
     }
 
     pub fn with_max_tokens(mut self, max_tokens: Option<u64>) -> Self {
@@ -1349,7 +1333,7 @@ async fn run_subject_loop_owned(
                     Err(primary) => {
                         // A failed recovery read supplements the original
                         // error; it cannot replace its type or its details.
-                        retry_state_error = Some(unreadable);
+                        retry_state_error = Some(("durable retry state unreadable", unreadable));
                         primary
                     }
                     Ok(_) => unreadable,
@@ -1364,7 +1348,7 @@ async fn run_subject_loop_owned(
             RetryDecision::Stopped(fault) => {
                 break Err(match outcome {
                     Err(primary) => {
-                        retry_state_error = Some(fault);
+                        retry_state_error = Some(("retry stopped by sealed evidence", fault));
                         primary
                     }
                     Ok(_) => fault,
@@ -1450,7 +1434,7 @@ async fn run_subject_loop_owned(
 fn journal_subject_loop_error(
     state: &SubjectLoopState,
     error: &ShenkoError,
-    retry_state_error: Option<&ShenkoError>,
+    retry_state_error: Option<&(&str, ShenkoError)>,
 ) {
     let (mut message, mut extra) = match error {
         ShenkoError::Protocol(protocol) => {
@@ -1467,9 +1451,9 @@ fn journal_subject_loop_error(
         }
         _ => (format!("subject loop stopped on error: {error}"), serde_json::json!({})),
     };
-    if let Some(secondary) = retry_state_error {
+    if let Some((reason, secondary)) = retry_state_error {
         let secondary_message = secondary.to_string();
-        message.push_str("; durable retry state unreadable: ");
+        message.push_str(&format!("; {reason}: "));
         message.push_str(&secondary_message);
         extra["retry_state_error"] = match secondary {
             ShenkoError::Protocol(protocol) => serde_json::json!({
@@ -1728,8 +1712,15 @@ fn observed_input_tokens(
     // Older normalized outcomes may contain a fabricated zero. Only the raw
     // field selected by the sealed S0 provider binding can substantiate it.
     let raw = match binding? {
-        ProviderBinding::Local { .. } => serde_json::from_str::<Response<LocalUsage>>(&outcome.raw_response)
-            .ok()?.usage?.prompt_tokens?,
+        ProviderBinding::Local { .. } => {
+            let prompt_tokens = |json: &str| {
+                serde_json::from_str::<Response<LocalUsage>>(json).ok()?.usage?.prompt_tokens
+            };
+            prompt_tokens(&outcome.raw_response).or_else(|| {
+                shenko_types::subject::raw_response_frames(&outcome.raw_response)
+                    .rev().find_map(prompt_tokens)
+            })?
+        }
         ProviderBinding::Anthropic { .. } => serde_json::from_str::<Response<AnthropicUsage>>(&outcome.raw_response)
             .ok()?.usage?.input_tokens?,
         ProviderBinding::Stub { .. } => return None,
@@ -1742,11 +1733,18 @@ fn observed_input_tokens(
     u32::try_from(raw).ok()
 }
 
+#[derive(Default)]
+struct PreviousProjection {
+    binding: Option<shenko_broker::request::ProviderBinding>,
+    estimated: Option<u32>,
+    window: Option<EntityId>,
+}
+
 fn sealed_previous_projection(
     store: &shenko_store::store::Store,
     step: &SubjectStep,
-) -> Result<(Option<shenko_broker::request::ProviderBinding>, Option<u32>), ShenkoError> {
-    let Some(object) = &step.input_plan_ref else { return Ok((None, None)) };
+) -> Result<PreviousProjection, ShenkoError> {
+    let Some(object) = &step.input_plan_ref else { return Ok(PreviousProjection::default()) };
     let input: serde_json::Value = serde_json::from_slice(&read_sealed(store, object)?)?;
     if !matches!(
         input.get("schema_version").and_then(serde_json::Value::as_u64),
@@ -1754,7 +1752,7 @@ fn sealed_previous_projection(
     ) {
         // Older committed history can still be read, but its prior usage is
         // not silently bound to this new projection.
-        return Ok((None, None));
+        return Ok(PreviousProjection::default());
     }
     let binding = input.get("provider_binding").cloned()
         .ok_or_else(|| ShenkoError::conflict("sealed provider binding missing"))
@@ -1767,7 +1765,8 @@ fn sealed_previous_projection(
             estimate_payload_tokens(&serde_json::from_value(payload)?, 0)
         }
     };
-    Ok((binding, estimated))
+    let window = input.pointer("/context/source/window_id").cloned().map(serde_json::from_value).transpose()?;
+    Ok(PreviousProjection { binding, estimated, window })
 }
 
 
@@ -1882,7 +1881,7 @@ async fn execute_step(
             } else {
                 let probe = tokio::select! {
                     _ = cancel.cancelled() => return Ok(None),
-                    _probe = selected.probe_binding() => _probe.map_err(|error|
+                    _probe = selected.probe_binding(shenko_broker::ProbeScope::Full) => _probe.map_err(|error|
                         ShenkoError::conflict(format!("selected model metadata failed: {error:#}")))?,
                 };
                 if probe.binding != *selected.binding()
@@ -2059,6 +2058,7 @@ async fn execute_step(
             AwaitingRecovery::RetryRecorded => return Ok(None),
         }
     }
+    let mut legacy_reasoning_result = false;
     let (model_output, stop_reason) = if let Some((output, stop_reason)) = recovered {
         (Some(output), stop_reason)
     } else if step.state == SubjectStepState::ResultRecorded {
@@ -2068,13 +2068,28 @@ async fn execute_step(
             .as_ref()
             .ok_or_else(|| ShenkoError::conflict("missing recorded result"))?;
         let outcome = store.recorded_model_outcome(&step)?;
-        (
-            Some(
-                String::from_utf8(read_sealed(&store, object)?)
-                    .map_err(|e| ShenkoError::storage(e.to_string()))?,
-            ),
-            outcome.stop_reason,
-        )
+        let sealed = String::from_utf8(read_sealed(&store, object)?)
+            .map_err(|e| ShenkoError::storage(e.to_string()))?;
+        if !sealed.trim().is_empty() {
+            // 旧版可能把原生思考写进了非空 result。按原 request 对账，保留该引用供 R0 使用。
+            if let Some(attempt) = store.subject_request_attempt(outcome.request_id)?
+                && let Some(result) = crate::subject_receipt::read_terminal_result(&store, &attempt)
+                    .map_err(|error| ShenkoError::storage(error.to_string()))?
+                && let Some(response) = result.response
+            {
+                if attempt.step_id != step_id || attempt.agent_id != state.agent_id
+                    || Some(&attempt.input_plan_ref) != step.input_plan_ref.as_ref()
+                    || response.raw_response != outcome.raw_response || response.stop_reason != outcome.stop_reason
+                { return Err(ShenkoError::conflict("recorded model response differs from its request receipt")); }
+                legacy_reasoning_result = response.content.trim().is_empty();
+                if (legacy_reasoning_result && response.reasoning.as_deref() != Some(sealed.as_str()))
+                    || (!legacy_reasoning_result && response.content != sealed)
+                { return Err(ShenkoError::conflict("recorded model text differs from its request receipt")); }
+            } else {
+                legacy_reasoning_result = outcome.chat_reasoning_only();
+            }
+        }
+        (Some(sealed), outcome.stop_reason)
     } else {
         if step.state == SubjectStepState::Preparing {
             if let Some(reg) = &hooks_ref {
@@ -2397,16 +2412,31 @@ async fn execute_step(
     // delegation intent + unique successor before the ledger write.
     let complete = matches!(stop_reason.as_str(), "stop" | "end_turn" | "stop_sequence");
     let output = if complete {
-        crate::output::parse_output(
-            step_id,
-            step.model_result_ref
-                .clone()
-                .ok_or_else(|| ShenkoError::conflict("missing model result"))?,
-            model_output.as_deref().unwrap_or(""),
-            &state.identity_service,
-            &state.channels,
-            input.semantic_wait.as_ref().map(|wait| wait.wait_id),
-        )
+        let visible = model_output.as_deref().unwrap_or("");
+        // 无新输入的纯思考可以前进，但原生思考从不授权控制行。
+        let idle_thought = visible.trim().is_empty() && input.events.is_empty()
+            && store.recorded_model_outcome(&step)?.extract_reasoning().is_some();
+        if legacy_reasoning_result || (visible.trim().is_empty() && !idle_thought) {
+            Err(ShenkoError::Protocol(shenko_types::error::ProtocolError::new(
+                "MODEL_RESULT_EMPTY",
+                shenko_types::error::ErrorScope::Request,
+                shenko_types::error::RetryStrategy::NewRevision,
+            ).with_details(serde_json::json!({
+                "reason": "本轮没有收到可见正文。请在 content 中直接写下完整结论与自己选择的控制行。原生思考已经保留。"
+            }))))
+        } else {
+            crate::output::parse_turn_output(
+                step_id,
+                step.model_result_ref
+                    .clone()
+                    .ok_or_else(|| ShenkoError::conflict("missing model result"))?,
+                visible,
+                &state.identity_service,
+                &state.channels,
+                input.semantic_wait.as_ref().map(|wait| wait.wait_id),
+                input.context.payload_layout.as_ref().is_some_and(|layout| layout.require_output_end),
+            )
+        }
     } else {
         Err(ShenkoError::Protocol(incomplete_model_result_error(
             &stop_reason,
@@ -2588,7 +2618,7 @@ async fn execute_step(
         Err(ShenkoError::Protocol(error))
             if matches!(
                 error.code.as_str(),
-                "CONTROL_PROTOCOL_INVALID" | "MODEL_RESULT_INCOMPLETE"
+                "CONTROL_PROTOCOL_INVALID" | "MODEL_RESULT_INCOMPLETE" | "MODEL_RESULT_EMPTY"
             ) =>
         {
             replace_rejected_output(state, input, model_output.as_deref().unwrap_or(""), error, cancel).await?;
@@ -2951,6 +2981,7 @@ async fn execute_step(
             state.previous_input_tokens = observed_input_tokens(&store.recorded_model_outcome(&step)?, input.provider_binding.as_ref());
             state.previous_input_binding = input.provider_binding.clone();
             state.previous_estimated_input_tokens = input.context.estimated_input_tokens;
+            state.previous_window_id = Some(input.context.source.window_id);
             state.semantic_wait = store.semantic_wait(state.agent_id)?;
             state.semantic_wait_receipt = store.semantic_wait_receipt(step_id)?;
 
@@ -3030,7 +3061,8 @@ async fn replace_rejected_output(
         .model_result_ref
         .clone()
         .ok_or_else(|| ShenkoError::conflict("rejection missing recorded result"))?;
-    let correction = store.control_output_correction(&state.head, &retired)?;
+    let page_limit = state.attention_budget().max_events_per_step;
+    let correction = store.control_output_correction(&state.head, &retired, page_limit)?;
     let reselect = matches!(correction.replacement, ControlOutputReplacement::ReselectInput { .. });
     let replacement_id = EntityId::new();
     let rejection = ControlOutputRejection {
@@ -3055,11 +3087,16 @@ async fn replace_rejected_output(
     if !reselect {
         let parent_ref = retired.input_plan_ref.as_ref()
             .ok_or_else(|| ShenkoError::conflict("rejection missing original input seal"))?;
-        let observed = observed_input_tokens(&store.recorded_model_outcome(&retired)?, input.provider_binding.as_ref());
+        let outcome = store.recorded_model_outcome(&retired)?;
+        let observed = observed_input_tokens(&outcome, input.provider_binding.as_ref());
+        let native_reasoning = input.context.payload_layout.as_ref()
+            .filter(|layout| layout.native_history_reasoning)
+            .and_then(|_| outcome.chat_reasoning_for_result(raw_output));
         let prepared = match prepare_corrected_context(state, CorrectionInput {
+            parent_step_id: retired.step_id,
             parent_ref, parent_payload: &input.payload, parent_context: &input.context,
             contribution_tokens: input.contribution_tokens, observed_input_tokens: observed,
-            raw_output, feedback: shenko_store::control_rejection_feedback(&rejection),
+            raw_output, native_reasoning, feedback: shenko_store::control_rejection_feedback(&rejection),
         }) {
             Ok(Some(prepared)) => prepared,
             Ok(None) => {
@@ -3123,7 +3160,7 @@ async fn replace_rejected_output(
     retired.state = SubjectStepState::Retired;
     retired.retry_reason_ref = Some(reason_ref);
     retired.record_revision = RecordRevision(retired.record_revision.0 + 1);
-    let receipt = match store.reject_output_and_replace_step(&retired, &state.head, &replacement) {
+    let receipt = match store.reject_output_and_replace_step(&retired, &state.head, &replacement, page_limit) {
         Ok(receipt) => receipt,
         Err(ShenkoError::ResnapshotRequired { reason }) => {
             tracing::debug!(%reason, "R0 CAS refused a moved correction observation; original result retained");
@@ -3241,6 +3278,13 @@ fn admit_model_result(
         InferenceStatus::Success => {
             return Err(ShenkoError::conflict("successful model result lacks provider terminal evidence"));
         }
+        InferenceStatus::Failed if result.termination.kind == TerminationKind::Unknown => {
+            // 已结束本地观察，远端结果仍未知。同一笔请求只开放原有的显式对账入口。
+            record_retry(state, InferenceRetryFact::DispatchLost {
+                reason: "local observation ended without a conclusive provider outcome".into(),
+            })?;
+            return Err(ShenkoError::other("model outcome unknown; original dispatch requires reconciliation"));
+        }
         _ => {
             return Err(ShenkoError::other("model outcome not conclusive; preserve original awaiting_model for reconciliation"));
         }
@@ -3348,10 +3392,10 @@ fn record_model_evidence(
         .response
         .as_ref()
         .ok_or_else(|| ShenkoError::other("successful model result missing response"))?;
-    // A reasoning backend can answer with the visible content empty and the
-    // whole reply in its native reasoning field. The sealed result is what
-    // the model actually said, so a reasoning-only turn is not an empty turn.
-    let output = response.visible_answer().to_string();
+    // Only visible content is executable subject output. Native reasoning is
+    // retained in raw_response as evidence, but must never authorize actions:
+    // a thought that mentions [reply:...] is not a reply control.
+    let output = response.content.clone();
     step.model_result_ref = Some(seal_step_object(
         store,
         seq,

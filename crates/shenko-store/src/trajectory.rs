@@ -68,6 +68,8 @@ pub struct StepPerturbation {
     pub kind: String,
     pub source: String,
     pub timestamp: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<&'static str>,
     pub preview: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw: Option<Value>,
@@ -851,16 +853,17 @@ impl Store {
         };
 
         // 1. Model outcome -> stop_reason, usage, verbatim reasoning (separate from prose).
-        let (stop_reason, usage, reasoning) = step
+        let (stop_reason, usage, reasoning, reasoning_only) = step
             .model_outcome_ref
             .as_ref()
             .and_then(|reference| self.read_cas_verified(reference, 4 * 1024 * 1024))
             .and_then(|bytes| serde_json::from_slice::<shenko_types::subject::SubjectModelOutcome>(&bytes).ok())
             .map(|outcome| {
                 let reasoning = outcome.extract_reasoning();
-                (Some(outcome.stop_reason), outcome.usage, reasoning)
+                let reasoning_only = reasoning.is_some() && outcome.chat_reasoning_only();
+                (Some(outcome.stop_reason), outcome.usage, reasoning, reasoning_only)
             })
-            .unwrap_or((None, None, None));
+            .unwrap_or((None, None, None, false));
 
         // 2. Decision or model_result -> visible output & structured controls.
         let (visible_output, controls) = if let Some(decision_ref) = step.decision_ref.as_ref()
@@ -920,7 +923,7 @@ impl Store {
             stop_reason,
             has_reasoning: reasoning.is_some(),
             reasoning,
-            visible_output,
+            visible_output: if reasoning_only { Some(String::new()) } else { visible_output },
             usage,
             inputs,
             system_prompts,
@@ -1052,11 +1055,14 @@ fn extract_step_s0_facts(frozen: &Value) -> (Vec<StepPerturbation>, Vec<StepSyst
                 .and_then(Value::as_str)
                 .unwrap_or("unknown")
                 .to_string();
-            let timestamp = event
+            let message_time = <shenko_types::inbox::InboxEvent as serde::Deserialize>::deserialize(event)
+                .ok().and_then(|e| e.message_time());
+            let timestamp = message_time.map(|(_, at)| at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+                .or_else(|| event
                 .get("created_at")
                 .or_else(|| event.get("timestamp"))
                 .and_then(Value::as_str)
-                .map(str::to_owned);
+                .map(str::to_owned));
             // Extract human-readable preview from either JSON object or JSON string payload.
             let payload_val = event.get("payload");
             let (preview, raw) = match payload_val {
@@ -1104,6 +1110,7 @@ fn extract_step_s0_facts(frozen: &Value) -> (Vec<StepPerturbation>, Vec<StepSyst
                 kind,
                 source,
                 timestamp,
+                label: message_time.map(|(label, _)| label),
                 preview,
                 raw,
             });

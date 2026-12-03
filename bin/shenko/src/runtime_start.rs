@@ -348,10 +348,12 @@ pub(crate) async fn start(
         let channel_registry = channel_services.registry.clone();
         let capabilities = capabilities.clone();
         let outbox_tx = outbox_tx.clone();
+        let require_output_end = std::env::var("SHENKO_SUBJECT_REQUIRE_OUTPUT_END").as_deref() == Ok("1");
         move || Ok(shenko_subject::loop_runner::SubjectLoopState::new(
             agent_id, Arc::clone(&inbox), Arc::clone(&store),
             identity_context.clone(), channel_registry.clone(),
         )?
+        .with_output_end_required(require_output_end)
         .with_broker(broker_handle.clone())
         .with_model_capabilities(capabilities.clone())
         .with_awareness(Arc::clone(&cognition))

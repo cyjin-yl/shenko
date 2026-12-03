@@ -115,18 +115,37 @@ impl ContextPolicy for BudgetCompact {
             .take_while(|u| items[u.start..u.end].iter().all(|i| i.kind == ItemKind::System))
             .count();
 
-        // Recent tail of whole units, newest first, within the tail budget.
-        let tail_budget = (input.caps.max_context as f32 * self.config.recent_ratio) as u32;
+        // 先为系统、未完成调用及每段历史指针留位。近期单元只使用剩余空间。
+        let mandatory: Vec<bool> = units.iter().enumerate().map(|(i, range)| {
+            i < system_units || unit_is_unfinished(&items[range.clone()], &unresolved)
+        }).collect();
+        let mut mandatory_cost = 0_u32;
+        let mut at = 0;
+        while at < units.len() {
+            if mandatory[at] {
+                for item in &items[units[at].clone()] {
+                    mandatory_cost = mandatory_cost.saturating_add(item.tokens);
+                }
+                at += 1;
+            } else {
+                let first = items[units[at].start].at.seq;
+                while at < units.len() && !mandatory[at] { at += 1; }
+                let last = items[units[at - 1].end - 1].at.seq;
+                mandatory_cost = mandatory_cost.saturating_add(pointer(first, last).tokens());
+            }
+        }
+        let tail_budget = ((input.caps.max_context as f32 * self.config.recent_ratio) as u32)
+            .min(input.caps.max_context.saturating_sub(mandatory_cost));
         let mut tail_start = units.len();
         let mut tail_tokens = 0u32;
         while tail_start > system_units {
-            let unit = &units[tail_start - 1];
-            let tokens: u32 = items[unit.clone()].iter().map(|i| i.tokens).sum();
-            if tail_tokens + tokens > tail_budget && tail_start < units.len() {
-                break;
-            }
-            tail_tokens += tokens;
-            tail_start -= 1;
+            let index = tail_start - 1;
+            let unit_cost = if mandatory[index] { 0 } else {
+                items[units[index].clone()].iter().fold(0_u32, |used, item| used.saturating_add(item.tokens))
+            };
+            if tail_tokens.saturating_add(unit_cost) > tail_budget { break; }
+            tail_tokens = tail_tokens.saturating_add(unit_cost);
+            tail_start = index;
         }
 
         let verbatim = |entries: &mut Vec<WindowEntry>, range: std::ops::Range<usize>| {
@@ -137,9 +156,7 @@ impl ContextPolicy for BudgetCompact {
         let mut entries = Vec::new();
         let mut dropped: Option<(u64, u64)> = None;
         for (index, unit) in units.iter().enumerate() {
-            let keep = index < system_units
-                || index >= tail_start
-                || unit_is_unfinished(&items[unit.clone()], &unresolved);
+            let keep = mandatory[index] || index >= tail_start;
             if keep {
                 if let Some((from, to)) = dropped.take() {
                     entries.push(pointer(from, to));

@@ -104,7 +104,7 @@ impl RuntimeModelHealth {
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => return,
-            _completed_probe = tokio::time::timeout(PROBE_DEADLINE, handle.probe_binding()) => _completed_probe,
+            _completed_probe = tokio::time::timeout(PROBE_DEADLINE, handle.probe_binding(shenko_broker::ProbeScope::ModelMetadata)) => _completed_probe,
         };
         let observed = match result {
             Ok(Ok(probe)) => self.retain(probe.usability, ModelUsabilitySource::CapabilityProbe,
