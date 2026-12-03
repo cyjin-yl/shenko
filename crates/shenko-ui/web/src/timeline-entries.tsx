@@ -95,33 +95,46 @@ function SubjectPart({ node, emit, name, continued, stepInfo, liveSource }: {
   const entryRef = React.useRef<HTMLElement>(null);
   const [fetchedStep, setFetchedStep] = React.useState<StepInspectDto>();
   const stepId = part.step_id;
-  const detailNeeded = liveSource && state.committed && stepInfo?.inputs === undefined && fetchedStep?.step_id !== stepId;
+  const detailKey = JSON.stringify([stepId, part.request_id, state.committed ? part.commit_ref : null]);
+  const fetchedKey = React.useRef<string | undefined>(undefined);
+  const [detailError, setDetailError] = React.useState<string>();
+  const [reload, setReload] = React.useState(0);
+  const sameRequest = (detail: StepInspectDto) => (!part.request_id || detail.request_id === part.request_id)
+    && (!part.attempt_id || detail.attempt_id === part.attempt_id);
+  const fullStep = stepInfo && sameRequest(stepInfo) && stepInfo?.inputs !== undefined && stepInfo.system_prompts !== undefined &&
+    (stepInfo.inputs.length > 0 || stepInfo.system_prompts.length > 0) && (!state.committed || stepInfo.state === 'committed');
   React.useEffect(() => {
     const entry = entryRef.current;
-    if (!detailNeeded || !stepId || !entry) return;
+    if (!liveSource || !stepId || !entry || fullStep || fetchedKey.current === detailKey) return;
     const abort = new AbortController();
+    let loading = false;
     const load = async () => {
+      if (loading) return;
+      loading = true;
       try {
         const response = await fetch(`/api/steps/${encodeURIComponent(stepId)}`, { cache: 'no-store', signal: abort.signal });
-        if (!response.ok) return;
         const data = await response.json();
-        if (!abort.signal.aborted && data.available === true && data.step?.step_id === stepId) {
+        if (!response.ok || !data.available || data.step?.step_id !== stepId) throw new Error(data.error ?? `HTTP ${response.status}`);
+        if (!sameRequest(data.step)) return;
+        if (!abort.signal.aborted) {
+          fetchedKey.current = detailKey;
           setFetchedStep(data.step);
+          setDetailError(undefined);
         }
-      } catch { /* Committed timeline text remains readable; re-entry can retry. */ }
+      } catch (error) {
+        if (!abort.signal.aborted) setDetailError(error instanceof Error ? error.message : String(error));
+      } finally { loading = false; }
     };
-    let loading = false;
-    const observer = new IntersectionObserver((entries) => {
-      if (!loading && entries.some((item) => item.isIntersecting)) {
-        loading = true;
-        void load().finally(() => { loading = false; });
-      }
+    if (typeof IntersectionObserver === 'undefined') { void load(); return () => abort.abort(); }
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(item => item.isIntersecting)) void load();
     });
     observer.observe(entry);
     return () => { observer.disconnect(); abort.abort(); };
-  }, [detailNeeded, stepId]);
+  }, [liveSource, fullStep, detailKey, stepId, reload]);
 
-  const effectiveStep = fetchedStep?.step_id === stepId ? fetchedStep : stepInfo;
+  const effectiveStep = fullStep ? stepInfo : fetchedKey.current === detailKey ? fetchedStep :
+    stepInfo && (sameRequest(stepInfo) || !stepInfo.inputs) ? stepInfo : undefined;
   const displayStep = effectiveStep?.cumulative_step_no ?? part.step;
   const displayTime = timelinePartTime(part, effectiveStep);
   const canonicalText = state.committed && (part.part_id === 'text/0' || part.part_id === `text/0@${part.commit_ref}`);
@@ -156,6 +169,8 @@ function SubjectPart({ node, emit, name, continued, stepInfo, liveSource }: {
       data-entry-key={node.node_id}
       data-message-id={part.message_id}
       data-part-id={part.part_id}
+      data-request-id={part.request_id}
+      data-attempt-id={part.attempt_id}
       data-part-revision={part.part_revision}
       data-next-chunk-seq={part.next_chunk_seq}
       data-commit-ref={part.commit_ref}
@@ -175,6 +190,9 @@ function SubjectPart({ node, emit, name, continued, stepInfo, liveSource }: {
           {part.gap && <span className="tag tag-warn">{t('timeline.gap')}</span>}
           {usageSummary && <span className="tag tag-quiet">{usageSummary}</span>}
         </header>
+        {detailError && !effectiveStep?.inputs?.length && <p className="entry-meta" role="status">{detailError}
+          <button type="button" className="im-link" onClick={() => setReload(value => value + 1)}>{t('common.retry')}</button>
+        </p>}
         {beforeFacets.map((facet) => <React.Fragment key={facet.id}>{facet.render(facetCtx)}</React.Fragment>)}
         {reasoningOnly && <p className="entry-meta">{t('inspect.noVisibleAnswer')}</p>}
         {prose && (

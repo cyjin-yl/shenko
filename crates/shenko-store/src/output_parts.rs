@@ -44,6 +44,8 @@ CREATE TABLE IF NOT EXISTS subject_output_parts (
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     PRIMARY KEY (agent_id, stream_id, message_id, part_id, chunk_seq)
 );
+CREATE INDEX IF NOT EXISTS idx_subject_output_parts_origin
+    ON subject_output_parts(agent_id, message_id, request_id, attempt_id, stream_id);
 CREATE INDEX IF NOT EXISTS idx_subject_output_parts_replay
     ON subject_output_parts(agent_id, commit_seq, stream_id, message_id, part_id, chunk_seq);
 DROP INDEX IF EXISTS idx_subject_output_parts_cursor;
@@ -405,25 +407,64 @@ impl Store {
     }
 }
 
+/// 原请求和实际保存的流。导入的历史步骤可能只保留请求身份。
+#[derive(Debug, Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct OutputOrigin {
+    pub request_id: Option<EntityId>,
+    pub attempt_id: Option<EntityId>,
+    pub stream_id: Option<EntityId>,
+}
+
 impl Store {
-    /// The replay position of one (message, part), if any chunks were stored.
+    pub fn step_output_origin(&self, agent: EntityId, step: &shenko_types::subject::SubjectStep) -> Result<OutputOrigin, ShenkoError> {
+        let mut origin = OutputOrigin { request_id: step.active_request_id, ..Default::default() };
+        let Some(request) = origin.request_id else { return Ok(origin) };
+        if let Some(attempt) = self.subject_request_attempt(request)? {
+            if attempt.agent_id != agent || attempt.step_id != step.step_id || step.input_plan_ref.as_ref() != Some(&attempt.input_plan_ref)
+                || step.active_attempt_id.is_some_and(|id| id != attempt.attempt_id) {
+                return Err(ShenkoError::conflict("output attempt differs from the sealed step"));
+            }
+            origin.attempt_id = Some(attempt.attempt_id);
+        } else {
+            origin.attempt_id = step.active_attempt_id;
+        }
+        if let Some(attempt) = origin.attempt_id {
+            let conn = self.ledger.conn.lock();
+            let mut query = conn.prepare_cached("SELECT stream_id FROM subject_output_parts
+                WHERE agent_id=?1 AND message_id=?2 AND request_id=?3 AND attempt_id=?4
+                UNION SELECT stream_id FROM inspect_reasoning_parts
+                WHERE agent_id=?1 AND message_id=?2 AND request_id=?3 AND attempt_id=?4 LIMIT 2").map_err(storage_error)?;
+            let mut rows = query.query(params![agent.to_string(), step.step_id.to_string(), request.to_string(), attempt.to_string()]).map_err(storage_error)?;
+            if let Some(row) = rows.next().map_err(storage_error)? {
+                let stream: String = row.get(0).map_err(storage_error)?;
+                if rows.next().map_err(storage_error)?.is_none() {
+                    origin.stream_id = Some(stream.parse().map_err(|e| ShenkoError::storage(format!("invalid stream id: {e}")))?);
+                }
+            }
+        }
+        Ok(origin)
+    }
+
+    /// 只对同一次生成的正文计算前缀。
     pub fn output_part_state(
         &self,
         agent_id: EntityId,
         message_id: EntityId,
         part_id: &str,
+        origin: OutputOrigin,
     ) -> Result<Option<OutputPartState>, ShenkoError> {
+        let (Some(request), Some(attempt), Some(stream)) = (origin.request_id, origin.attempt_id, origin.stream_id) else { return Ok(None) };
         let conn = self.ledger.conn.lock();
         let mut stmt = conn
             .prepare_cached(
                 "SELECT chunk_seq, content FROM subject_output_parts
-                 WHERE agent_id=?1 AND message_id=?2 AND part_id=?3
+                 WHERE agent_id=?1 AND message_id=?2 AND part_id=?3 AND request_id=?4 AND attempt_id=?5 AND stream_id=?6
                  ORDER BY chunk_seq",
             )
             .map_err(storage_error)?;
         let rows = stmt
             .query_map(
-                params![agent_id.to_string(), message_id.to_string(), part_id],
+                params![agent_id.to_string(), message_id.to_string(), part_id, request.to_string(), attempt.to_string(), stream.to_string()],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
             )
             .map_err(storage_error)?
@@ -468,7 +509,7 @@ pub struct InspectReasoningPart {
 }
 
 /// 只有四项均匹配，推理增量才属于同一条消息的同一次执行。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct InspectStreamIdentity {
     pub message: EntityId,
     pub request: EntityId,

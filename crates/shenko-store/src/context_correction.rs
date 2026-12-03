@@ -86,7 +86,21 @@ fn sealed_json(store: &Store, reference: &ObjectRef) -> Result<Value, ShenkoErro
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+#[derive(serde::Deserialize)]
+struct SelectedEvent { event_id: EntityId }
+#[derive(serde::Deserialize)]
+struct CorrectionOrigin { parent_input_ref: ObjectRef }
+#[derive(serde::Deserialize, Default)]
+struct CorrectionContext { correction_observation: Option<CorrectionOrigin> }
+#[derive(serde::Deserialize)]
+struct CorrectionParent { schema_version: u64, events: Vec<SelectedEvent>, #[serde(default)] context: CorrectionContext }
+
 impl Store {
+    fn correction_parent(&self, reference: &ObjectRef) -> Result<CorrectionParent, ShenkoError> {
+        let bytes = self.obligation_object_bytes(reference).map_err(storage_error)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
     /// Plan R0 using durable input and exact parent-seal provenance. The
     /// atomic replacement validates this observation again under its lock.
     pub fn control_output_correction(&self, head: &SubjectBranchHead, previous: &SubjectStep, page_limit: usize)
@@ -103,20 +117,16 @@ impl Store {
             return Err(invalid("unknown/nonterminal model outcome cannot replace its step"));
         }
         let parent_ref = previous.input_plan_ref.as_ref().ok_or_else(|| invalid("parent seal missing"))?;
-        let parent = sealed_json(self, parent_ref)?;
-        let current_format = matches!(parent["schema_version"].as_u64(), Some(14..=18));
-        let mut observed = parent.clone();
+        let parent = self.correction_parent(parent_ref)?;
+        let current_format = matches!(parent.schema_version, 14..=18);
+        let mut observation = parent.context.correction_observation;
         let mut prior_pinned_corrections = 0;
         while prior_pinned_corrections < MAX_PINNED_CONTROL_CORRECTIONS {
-            let Some(reference) = observed.pointer("/context/correction_observation/parent_input_ref") else { break; };
-            let reference: ObjectRef = serde_json::from_value(reference.clone())?;
-            observed = sealed_json(self, &reference)?;
+            let Some(previous) = observation else { break };
+            observation = self.correction_parent(&previous.parent_input_ref)?.context.correction_observation;
             prior_pinned_corrections += 1;
         }
-        let selected: Vec<EntityId> = parent.get("events").and_then(Value::as_array)
-            .ok_or_else(|| invalid("selected input identities missing"))?.iter()
-            .map(|event| serde_json::from_value(event["event_id"].clone()).map_err(ShenkoError::from))
-            .collect::<Result<_, _>>()?;
+        let selected: Vec<_> = parent.events.iter().map(|event| event.event_id).collect();
         // 只有能在原批次恢复后进入下一页的交互输入，才会打断固定补写。
         let fresh: Option<String> = conn.prepare_cached(&format!("{}
             SELECT event_id FROM page WHERE priority=0
@@ -139,10 +149,8 @@ impl Store {
 
     pub(crate) fn requeue_rejected_inputs(&self, tx: &Transaction<'_>,
         head: &SubjectBranchHead, previous: &SubjectStep) -> Result<(), ShenkoError> {
-        let parent = sealed_json(self, previous.input_plan_ref.as_ref()
-            .ok_or_else(|| invalid("reselected parent seal missing"))?)?;
-        let selected = parent.get("events").and_then(Value::as_array)
-            .ok_or_else(|| invalid("reselected event identities missing"))?;
+        let parent = self.correction_parent(previous.input_plan_ref.as_ref().ok_or_else(|| invalid("reselected parent seal missing"))?)?;
+        let selected: Vec<_> = parent.events.iter().map(|event| event.event_id).collect();
         // Staging's consumed flag is only a delivery checkpoint, never an
         // acknowledgement. Re-open it atomically when its owner is retired;
         // already terminal dispositions remain terminal and raw is unchanged.
@@ -156,13 +164,13 @@ impl Store {
             )
             UPDATE inbox_events SET consumed=0
             WHERE agent_id=?1 AND event_id IN (
-                SELECT json_extract(value,'$.event_id') FROM json_each(?3))
+                SELECT value FROM json_each(?3))
               AND NOT EXISTS (SELECT 1 FROM subject_event_dispositions d
                 JOIN lineage l ON l.branch_id = d.branch_id
                 WHERE d.event_id=inbox_events.event_id
                   AND d.disposition!='\"deferred\"'
                   AND COALESCE(json_extract(d.disposition,'$.disposition'),'')!='deferred')",
-            params![head.agent_id.to_string(), head.branch_id.0.to_string(), serde_json::to_string(selected)?])
+            params![head.agent_id.to_string(), head.branch_id.0.to_string(), serde_json::to_string(&selected)?])
             .map_err(storage_error)?;
         Ok(())
     }

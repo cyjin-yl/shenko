@@ -37,7 +37,7 @@ impl Fixture {
             request_id: EntityId::new(), attempt_id: EntityId::new(), agent_id: agent,
             step_id: step.step_id, send_id: None, state: SubjectRequestState::Armed,
             input_plan_ref: plan, payload_digest: Digest::blake3(b"original request"),
-            provider_binding_digest: Digest::blake3(b"original provider"), terminal: None,
+            provider_binding_digest: Digest::blake3(b"original provider"), terminal: None, resolved_terminal: None,
             created_commit: head.committed_at };
         let old_revision = step.record_revision;
         step.state = SubjectStepState::AwaitingModel;

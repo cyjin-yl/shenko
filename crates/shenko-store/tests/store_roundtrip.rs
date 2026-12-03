@@ -1842,7 +1842,7 @@ fn channel_conversations_interleave_publications_with_recorded_message_times() -
     assert_eq!(messages.iter().map(|message| message.direction).collect::<Vec<_>>(),
         vec!["unknown", "outbound", "unknown"],
         "historical envelopes without ownership facts do not assert a counterpart");
-    assert!(messages.iter().all(|message| message.thread_key == "qq:10001|group|123456789"));
+    assert!(messages.iter().all(|message| message.thread_key == r#"["qq","qq:10001",null,"group","123456789"]"#));
     drop(store);
     let reopened = Store::open(dir.join("head.db"), dir.join("cas")).unwrap();
     assert_eq!(reopened.channel_conversation_messages(agent, 10)?.into_iter()
@@ -2752,8 +2752,9 @@ fn channel_conversation_reads_staged_messages_and_hides_publication_echoes() -> 
 
     let rows: Vec<_> = all_rows
         .iter()
-        .filter(|row| row.thread_key == "qq:10001|group|123456789")
+        .filter(|row| row.thread_key == r#"["qq","qq:10001",null,"group","123456789"]"#)
         .collect();
+    assert!(!rows.iter().any(|row| row.message_id == other_provider.event_id.to_string()));
     let lines: Vec<_> = rows.iter().map(|row| (row.direction, row.text.as_str())).collect();
     assert!(lines.contains(&("inbound", "有人在吗")), "{lines:?}");
     assert!(lines.contains(&("own", "手机上补一句")), "{lines:?}");
@@ -5063,7 +5064,8 @@ fn branch_fork_preserves_committed_lineage_monotonic_steps_dispositions_and_insp
         },
         "payload": {
             "system_prompt": "SYSTEM FRAME TEST",
-            "messages": [{"role": "user", "parts": [{"text": "S0 CONTEXT PROMPT"}]}],
+            "messages": [{"role": "user", "parts": [{"text": "S0 CONTEXT PROMPT"}]},
+                         {"role": "assistant", "parts": [{"text": "a".repeat(8 * 1024 * 1024)}]}],
             "max_tokens": 4096,
             "tools": []
         }
@@ -5280,7 +5282,7 @@ fn branch_fork_preserves_committed_lineage_monotonic_steps_dispositions_and_insp
     assert_eq!(inspect.inputs.len(), 1);
     assert_eq!(inspect.inputs[0].preview, "你好..");
     assert!(inspect.system_prompts.iter().any(|p| p.kind == "system_prompt" && p.text == "SYSTEM FRAME TEST"));
-    assert!(inspect.system_prompts.iter().any(|p| p.kind == "step_context" && p.text == "S0 CONTEXT PROMPT"));
+    assert!(!inspect.system_prompts.iter().any(|p| p.kind == "step_context" && p.text == "S0 CONTEXT PROMPT"), "codec 12 did not record the source of this user message");
     assert!(inspect.committed_at.is_some());
     assert!(store.step_timestamps(step1.step_id)?.and_then(|(_, c)| c).is_some());
     Ok(())

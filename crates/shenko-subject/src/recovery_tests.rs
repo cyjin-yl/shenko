@@ -488,8 +488,18 @@ async fn idle_history_reopens_as_new_anthropic_turn_not_assistant_prefill() {
     assert!(tool_text.contains("runtime tool_result") && tool_text.contains("observed tool output"));
 }
 
-fn sealed_preparing_step(subject: &mut SubjectLoopState) -> SubjectStep {
-    let prepared = crate::context_projection::prepare_context(subject, &[]).unwrap().expect("fixture projection must fit");
+/// 构造已落盘的旧文本协议 S0。调用方在第一次提交前决定原事件和结束约定。
+fn sealed_preparing_step(subject: &mut SubjectLoopState, events: &[shenko_types::inbox::InboxEvent], require_end: bool) -> SubjectStep {
+    let mut prepared = crate::context_projection::prepare_context(subject, events).unwrap().expect("fixture projection must fit");
+    prepared.payload.tools.clear();
+    if require_end {
+        let layout = prepared.context.payload_layout.as_mut().unwrap();
+        assert!(layout.fresh_turn_boundary);
+        layout.require_output_end = true;
+        *prepared.payload.messages.last_mut().unwrap() = shenko_broker::request::InferenceMessage::text(
+            "user", "写完可见正文和本轮所有控制行后，最后单独一行写 [end] 表示已经写完。结束行从行首开始，放在代码块和引用之外。",
+        );
+    }
     let mut step = subject.step.clone();
     let input = super::FrozenStepInput {
         direct_input_ids: Vec::new(),
@@ -959,7 +969,7 @@ async fn personality_stays_out_of_the_tool_contract() {
 async fn late_history_change_rejects_s0_seal_without_advancing_step() {
     let (_dir, store, agent) = fixture();
     let mut subject = state(store.clone(), agent).unwrap();
-    let step = sealed_preparing_step(&mut subject);
+    let step = sealed_preparing_step(&mut subject, &[], false);
     let late_id = EntityId::new();
     store.append_subject_raw_fact(&subject.head, late_id, "user",
         &serde_json::json!({"v":1,"text":"arrived between projection and seal"})).unwrap();
@@ -972,7 +982,7 @@ async fn late_history_change_rejects_s0_seal_without_advancing_step() {
 
     // An execution-only commit can change a call's outcome without changing
     // the raw leaf. It must invalidate the projected request just the same.
-    let step = sealed_preparing_step(&mut subject);
+    let step = sealed_preparing_step(&mut subject, &[], false);
     let scope = EntityId(subject.head.branch_id.0);
     let leaf = store.session_leaf_seq(scope).unwrap();
     store.commit(shenko_types::store::WriteBatch::new()).unwrap();
@@ -1121,7 +1131,7 @@ fn rejected_s0_does_not_consume_a_prepared_contribution() {
     let (_dir, store, agent) = fixture();
     let mut subject = state(store.clone(), agent).unwrap();
     let (registry, scope, item) = prepared_contribution(&mut subject);
-    let rejected = sealed_preparing_step(&mut subject);
+    let rejected = sealed_preparing_step(&mut subject, &[], false);
     let input = super::frozen_input(&store, &rejected).unwrap();
     store.append_subject_raw_fact(&subject.head, EntityId::new(), "user",
         &serde_json::json!({"v":1,"text":"late input"})).unwrap();
@@ -1131,7 +1141,7 @@ fn rejected_s0_does_not_consume_a_prepared_contribution() {
     assert_eq!(registry.collect(&scope, 2).contributions, vec![item.clone()]);
     assert!(registry.usage(&input.request_id).is_none());
 
-    let accepted = sealed_preparing_step(&mut subject);
+    let accepted = sealed_preparing_step(&mut subject, &[], false);
     let input = super::frozen_input(&store, &accepted).unwrap();
     super::commit_s0(&mut subject, accepted, &input).unwrap();
     assert_eq!(subject.step.state, SubjectStepState::Preparing);
@@ -1164,7 +1174,7 @@ fn expiring_pma_material_reaches_s0_once_and_stays_consumed_after_reopen() {
     subject.refresh_contributions().unwrap();
     let registration = registry.register_publisher(provider.manifest());
     registry.publish(registry.begin_publication(registration, &scope).unwrap(), vec![item.clone()]).unwrap();
-    let accepted = sealed_preparing_step(&mut subject);
+    let accepted = sealed_preparing_step(&mut subject, &[], false);
     let input = super::frozen_input(&store, &accepted).unwrap();
     let text = reminder.content.as_ref().unwrap();
     assert!(input.payload.messages.iter().flat_map(|message| &message.parts).any(|part| {
@@ -2180,7 +2190,7 @@ fn correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail()
             binding: handle.binding().clone(), max_context_tokens: Some(limit), vision: None,
         }));
         // 用旧格式生成这个 Planned step 的第一份 S0。已提交的 seal 不可替换。
-        let mut step = sealed_preparing_step(&mut subject);
+        let mut step = sealed_preparing_step(&mut subject, &[], false);
         let parent = super::frozen_input(&store, &step)?;
         let mut legacy_parent = serde_json::to_value(&parent)?;
         legacy_parent["context"]["payload_layout"].as_object_mut().unwrap().remove("fresh_input_tokens");
@@ -3124,7 +3134,8 @@ fn record_result(
     subject: &mut SubjectLoopState,
     raw: &str,
 ) -> shenko_types::ids::EntityId {
-    record_result_with_response(store, subject, raw, r#"{"fixture":true,"stop_reason":"end_turn"}"#)
+    let body = serde_json::json!({"choices":[{"message":{"role":"assistant","content":raw},"finish_reason":"stop"}]}).to_string();
+    record_result_with_response(store, subject, raw, &body)
 }
 
 fn record_result_with_response(
@@ -3133,8 +3144,18 @@ fn record_result_with_response(
     let head = subject.head.clone();
     let mut step = subject.step.clone();
     let step_id = step.step_id;
+    let input = super::frozen_input(store, &step).unwrap();
+    let response = shenko_broker::compat::parse_response(shenko_broker::compat::ApiProtocol::OpenAiCompletions,
+        provider_response.to_owned(), None, Vec::new()).unwrap().response;
+    let version = if input.offered_tools.is_some() {
+        assert_eq!(raw, response.content);
+        3
+    } else {
+        assert!(response.tool_calls.is_empty());
+        2
+    };
     step.state = SubjectStepState::AwaitingModel;
-    step.active_request_id = Some(EntityId::new());
+    step.active_request_id = Some(input.request_id);
     let revision = step.record_revision;
     step.record_revision = RecordRevision(revision.0 + 1);
     store.upsert_step(&step, &head, revision).unwrap();
@@ -3150,18 +3171,18 @@ fn record_result_with_response(
             .cas
             .seal_object(
                 &serde_json::to_vec(&SubjectModelOutcome {
-                    schema_version: 2,
-                    tool_calls: vec![], request_id: step.active_request_id.unwrap(),
+                    schema_version: version,
+                    tool_calls: response.tool_calls, request_id: input.request_id,
                     result_ref: raw_ref,
-                    stop_reason: "end_turn".into(),
-                    raw_response: provider_response.into(),
+                    stop_reason: response.stop_reason,
+                    raw_response: response.raw_response,
                     usage: None,
                 })
                 .unwrap(),
                 "application/json",
                 "model_outcomes",
                 "SubjectModelOutcome",
-                2,
+                version,
             )
             .unwrap()
             .object,

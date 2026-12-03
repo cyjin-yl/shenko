@@ -110,12 +110,18 @@ pub async fn establish_runtime(
             while !heartbeat_cancel.is_cancelled() {
                 let path = data_dir.clone();
                 let candidate = configured.then(|| eligibility.read().candidate(runtime_id, &profile_digest, None)).flatten();
-                tokio::task::spawn_blocking(move || {
+                let observation = tokio::task::spawn_blocking(move || {
                     Node::open(&path.join("node"))?.refresh_component_runtime(runtime_id, candidate)
-                })
-                .await
-                .context("runtime observation task failed")?
-                .context("runtime observation could not be renewed")?;
+                }).await.context("runtime observation task failed")?;
+                if let Err(error) = observation {
+                    if !error.downcast_ref::<rusqlite::Error>().is_some_and(|e| matches!(
+                        e.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                    )) {
+                        return Err(error.context("runtime observation could not be renewed"));
+                    }
+                    // 上次观察按原期限失效。正常刷新仍会核对当前 runtime 与主节点权属。
+                    tracing::warn!(%error, "node database busy while renewing runtime observation");
+                }
                 tokio::select! {
                     _ = heartbeat_cancel.cancelled() => break,
                     _ = tokio::time::sleep(Duration::from_secs(5)) => {},

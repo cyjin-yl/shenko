@@ -8,7 +8,6 @@ use crate::Store;
 
 #[derive(Deserialize)]
 pub(crate) struct NativePlan {
-    request_id: EntityId,
     #[serde(default)]
     events: Vec<shenko_types::inbox::InboxEvent>,
     #[serde(default)]
@@ -50,7 +49,7 @@ impl Store {
         let output = &decision.output;
         let catalog: HashMap<_, _> = plan.offered_tools.iter().map(|tool| (tool.name.as_str(), tool)).collect();
         let invalid = || ShenkoError::conflict("native decision differs from sealed request, provider calls or resulting intents");
-        if outcome.schema_version != 3 || outcome.request_id != plan.request_id || outcome.result_ref != output.raw_ref
+        if outcome.schema_version != 3 || outcome.result_ref != output.raw_ref
             || output.raw_ref.digest != Digest::blake3(output.text.as_bytes()) || output.raw_ref.bytes != output.text.len() as u64
             || output.direct_input_ids != plan.direct_input_ids || output.controls.len() != outcome.tool_calls.len()
             || catalog.len() != plan.offered_tools.len()
@@ -63,7 +62,7 @@ impl Store {
         for (control, call) in output.controls.iter().zip(&outcome.tool_calls) {
             let id = control.action_id;
             if control.tool_call.as_ref() != Some(call) || call.id.trim().is_empty() || !seen.insert(id)
-                || id != call.action_id(plan.request_id) || !control.spans.is_empty() { return Err(invalid()); }
+                || id != call.action_id(outcome.request_id) || !control.spans.is_empty() { return Err(invalid()); }
             if let OutputAction::ToolError { reason } = &control.action {
                 if reason.trim().is_empty() { return Err(invalid()); }
                 continue;

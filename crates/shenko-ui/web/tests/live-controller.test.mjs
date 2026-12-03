@@ -459,14 +459,21 @@ test('Inspect replays reasoning before the first text chunk and absorbs the atte
   hello(next);
   assert.ok(next.sent.some(m => m.type === 'inspect_subscription' && m.enabled));
   next.receive(reasoning(0, '先思考'));
-  next.receive(reasoning(1, '再回答'));
+  next.receive(reasoning(2, '答'));
+  next.receive(reasoning(2, '答'));
+  next.receive(reasoning(1, '再回'));
   const literal = '[reply:web_ui] 示例\n[end]';
   next.receive({...identity, schema_version: 2, type: 'stream_part', role: 'subject', content: literal,
     part_id: 'text/0', part_revision: 'r1', chunk_seq: 0, terminal: false, committed_only: true,
     step: 0, commit_ref: 'ledger/15'});
   assert.deepEqual(rows().map(p => [p.reasoning,p.content]), [['先思考再回答',literal]]);
-  next.receive(committedPart('s', 1, literal));
-  next.receive(reasoning(2, '迟到'));
+  const previous = { ...reasoning(0, '旧请求的思考'), part: { ...reasoning(0, '旧请求的思考').part, request_id: 'old', attempt_id: 'old-a', stream_id: 'old' } };
+  next.receive(previous);
+  assert.equal(new Set(timelineNode(controller).children.map(n => n.node_id)).size, 2);
+  next.receive({type:'stream_retired', schema_version:2, message_id:'s', request_id:'old', attempt_id:'old-a', stream_id:'old', reason:'attempt_superseded'});
+  next.receive(previous);
+  next.receive({...committedPart('s', 1, literal), ...identity});
+  next.receive(reasoning(3, '迟到'));
   assert.deepEqual(rows().map(p => [p.committed,p.content,p.reasoning]), [[true,literal,'先思考再回答']]);
   controller.inspectReasoning(false);
   assert.deepEqual(next.sent.at(-1), {schema_version: 2, type: 'inspect_subscription', enabled: false});
@@ -503,7 +510,7 @@ test('a streamed prefix is not labelled committed and is replaced by the committ
   // this part's own step: the view must not present it as a committed step.
   assert.equal(entry().props.part.step, 4);
 
-  socket.receive(committedPart('step-5', 5, '正在生成并提交的完整正文'));
+  socket.receive({...committedPart('step-5', 5, '正在生成并提交的完整正文'), stream_id:'stream-1', request_id:'req-1', attempt_id:'att-1'});
   // The committed full text supersedes the streamed prefix in place: one
   // entry, no duplicate, and no truncated committed text.
   assert.deepEqual(

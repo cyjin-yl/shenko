@@ -114,6 +114,8 @@ struct RecentStepRow {
 /// ledger rows and CAS objects (zero fabrication; reasoning kept separate from prose).
 #[derive(Debug, Clone, Serialize)]
 pub struct StepInspect {
+    #[serde(flatten)]
+    pub origin: crate::output_parts::OutputOrigin,
     pub step_id: String,
     pub branch_id: String,
     pub step_no: u64,
@@ -757,13 +759,13 @@ impl Store {
             };
             (raw, segment.cumulative_step_offset)
         };
-        Ok(Some(self.build_step_inspect(row, offset)?))
+        Ok(Some(self.build_step_inspect(agent_id, row, offset)?))
     }
 
     /// Recent subject steps across the active lineage with full inspect detail.
     pub fn list_step_inspects(&self, agent_id: EntityId, limit: usize) -> Result<Vec<StepInspect>> {
         self.recent_step_rows(agent_id, limit)?.into_iter()
-            .map(|row| self.build_step_inspect(row.data, row.offset)).collect()
+            .map(|row| self.build_step_inspect(agent_id, row.data, row.offset)).collect()
     }
 
     /// Timeline chronology uses only ledger positions and timestamps. No CAS material is read.
@@ -881,6 +883,7 @@ impl Store {
 
     fn build_step_inspect(
         &self,
+        agent_id: EntityId,
         row: (String, i64, String, String, String, Option<String>),
         cumulative_offset: u64,
     ) -> Result<StepInspect> {
@@ -933,13 +936,13 @@ impl Store {
         };
 
         // 3. Frozen S0 input -> external perturbations & system-injected prompts.
-        let (inputs, system_prompts) = step
-            .input_plan_ref
-            .as_ref()
-            .and_then(|reference| self.read_cas_verified(reference, 4 * 1024 * 1024))
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .map(|frozen| extract_step_s0_facts(&frozen))
-            .unwrap_or_default();
+        let (inputs, system_prompts) = match &step.input_plan_ref {
+            Some(reference) => {
+                let bytes = self.obligation_object_bytes(reference)?;
+                extract_step_s0_facts(serde_json::from_slice(&bytes)?)?
+            }
+            None => Default::default(),
+        };
 
         // 4. Runtime errors tied to this branch and step_no.
         let runtime_errors = {
@@ -961,6 +964,7 @@ impl Store {
         };
 
         Ok(StepInspect {
+            origin: self.step_output_origin(agent_id, &step)?,
             step_id: step.step_id.to_string(),
             branch_id,
             step_no,
@@ -1082,6 +1086,8 @@ fn parse_runtime_error(event_id: String, data: &str, created_at: &str) -> StepRu
     }
 }
 
+mod historical_prompt;
+
 fn append_prompt_sections(output: &mut Vec<StepSystemPrompt>, kind: &str, label: &str, text: &str, source: Option<&Value>) {
     use shenko_types::subject::SystemPromptSection;
     let sections = source.and_then(|s| serde_json::from_value::<Vec<SystemPromptSection>>(s.clone()).ok());
@@ -1097,10 +1103,39 @@ fn append_prompt_sections(output: &mut Vec<StepSystemPrompt>, kind: &str, label:
     }
 }
 
-fn extract_step_s0_facts(frozen: &Value) -> (Vec<StepPerturbation>, Vec<StepSystemPrompt>) {
+// 只解码 Inspect 展示的消息。图片和长历史留在已核验的原件里。
+#[derive(Deserialize)]
+struct InspectInput<'a> {
+    #[serde(default)] schema_version: u32,
+    #[serde(default)] identity_provider_revision: String,
+    #[serde(default)] identity: Option<shenko_types::identity::IdentityProfile>,
+    #[serde(default)] obligations: Vec<shenko_types::subject::PendingObligation>,
+    #[serde(default)] events: Vec<Value>,
+    #[serde(default, borrow)] payload: InspectPayload<'a>,
+    #[serde(default)] context: InspectContext,
+    #[serde(default)] semantic_wait: Option<Value>,
+    #[serde(default)] contributions: Vec<Value>,
+}
+
+#[derive(Default, Deserialize)]
+struct InspectPayload<'a> {
+    #[serde(default)] system_prompt: String,
+    #[serde(default, borrow)] messages: Vec<&'a serde_json::value::RawValue>,
+}
+
+#[derive(Default, Deserialize)]
+struct InspectContext { payload_layout: Option<Value> }
+
+impl InspectPayload<'_> {
+    fn message(&self, index: u64) -> Result<Option<Value>> {
+        let raw = usize::try_from(index).ok().and_then(|index| self.messages.get(index));
+        Ok(raw.map(|raw| serde_json::from_str(raw.get())).transpose()?)
+    }
+}
+
+fn extract_step_s0_facts(frozen: InspectInput<'_>) -> Result<(Vec<StepPerturbation>, Vec<StepSystemPrompt>)> {
     let mut inputs = Vec::new();
-    if let Some(events) = frozen.get("events").and_then(Value::as_array) {
-        for event in events {
+    for event in &frozen.events {
             let event_id = event
                 .get("event_id")
                 .and_then(Value::as_str)
@@ -1176,26 +1211,28 @@ fn extract_step_s0_facts(frozen: &Value) -> (Vec<StepPerturbation>, Vec<StepSyst
                 raw,
             });
         }
-    }
 
     let mut system_prompts = Vec::new();
-    if let Some(sys) = frozen.pointer("/payload/system_prompt").and_then(Value::as_str)
-        && !sys.trim().is_empty()
-    {
-        append_prompt_sections(&mut system_prompts, "system_prompt", "系统提示", sys,
-            frozen.pointer("/context/payload_layout/system_sections"));
+    let sys = &frozen.payload.system_prompt;
+    if !sys.is_empty() {
+        let sections = frozen.context.payload_layout.as_ref().and_then(|layout| layout.get("system_sections"));
+        if sections.is_none() && (1..=16).contains(&frozen.schema_version) {
+            system_prompts = historical_prompt::sections(&frozen, &inputs);
+        } else {
+            append_prompt_sections(&mut system_prompts, "system_prompt", "系统提示", sys, sections);
+        }
     }
     // A selected chat message or a correction is not the runtime's own turn boundary.
-    if let Some(messages) = frozen.pointer("/payload/messages").and_then(Value::as_array)
-        && let Some(layout) = frozen.pointer("/context/payload_layout")
+    if let Some(layout) = &frozen.context.payload_layout
         && let Some(history) = layout.get("history_message_count").and_then(Value::as_u64)
     {
         let idle = layout.get("idle_message_count").and_then(Value::as_u64).unwrap_or(0);
         let contributions = layout.get("contribution_message_count").and_then(Value::as_u64).unwrap_or(0);
         let sections = layout.get("step_context_sections").filter(|value| value.as_array().is_some_and(|array| !array.is_empty()));
         if let Some(sections) = sections
-            && let Some(index) = history.checked_add(idle).and_then(|i| usize::try_from(i).ok())
-            && let Some(msg) = messages.get(index).filter(|msg| msg["role"] == "user")
+            && let Some(index) = history.checked_add(idle)
+            && let Some(msg) = frozen.payload.message(index)?
+            && msg["role"] == "user"
             && let Some(text) = msg.pointer("/parts/0/text").and_then(Value::as_str)
         {
             append_prompt_sections(&mut system_prompts, "step_context", "本轮运行记录", text, Some(sections));
@@ -1206,7 +1243,7 @@ fn extract_step_s0_facts(frozen: &Value) -> (Vec<StepPerturbation>, Vec<StepSyst
             history.checked_add(u64::from(sections.is_some())).and_then(|i| i.checked_add(contributions)).map(|idx| (idx, "本轮结束边界", "shenko-subject · context_projection"))
         } else { None };
         if let Some((index, label, source)) = section
-            && let Some(msg) = usize::try_from(index).ok().and_then(|i| messages.get(i))
+            && let Some(msg) = frozen.payload.message(index)?
             && msg.get("role").and_then(Value::as_str) == Some("user")
             && let Some(parts) = msg.get("parts").and_then(Value::as_array)
         {
@@ -1217,7 +1254,7 @@ fn extract_step_s0_facts(frozen: &Value) -> (Vec<StepPerturbation>, Vec<StepSyst
             }
         }
     }
-    if let Some(wait) = frozen.get("semantic_wait").filter(|v| !v.is_null())
+    if let Some(wait) = &frozen.semantic_wait
         && let Ok(pretty) = serde_json::to_string_pretty(wait)
     {
         system_prompts.push(StepSystemPrompt {
@@ -1227,8 +1264,7 @@ fn extract_step_s0_facts(frozen: &Value) -> (Vec<StepPerturbation>, Vec<StepSyst
             inserted_by: Some("Store · semantic_wait".into()), reason: None,
         });
     }
-    if let Some(contribs) = frozen.get("contributions").and_then(Value::as_array) {
-        for (idx, contrib) in contribs.iter().enumerate() {
+    for (idx, contrib) in frozen.contributions.iter().enumerate() {
             let source = contrib.pointer("/source/plugin_id").and_then(Value::as_str)
                 .zip(contrib.pointer("/source/plugin_version").and_then(Value::as_str))
                 .map(|(id, version)| format!("{id}@{version}"))
@@ -1249,15 +1285,70 @@ fn extract_step_s0_facts(frozen: &Value) -> (Vec<StepPerturbation>, Vec<StepSyst
                     reason: contrib.get("reason").and_then(Value::as_str).map(str::to_owned),
                 });
             }
+    }
+    Ok((inputs, system_prompts))
+}
+
+/// 渠道原消息中的顺序。UI 只接收已封存对象的引用，定位器由渠道插件持有。
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConversationPart {
+    Text { text: String },
+    Attachment { id: String, file: crate::web_attachment::WebAttachment },
+    Unavailable { id: String, name: String },
+}
+
+fn conversation_parts(store: &Store, envelope: &shenko_types::channel::ChannelEnvelope) -> Vec<ConversationPart> {
+    use shenko_types::channel::ChannelAttachment;
+    if envelope.attachments.is_empty() && envelope.content.segments.iter().all(|part| part.attachment_id.is_none()) {
+        return Vec::new();
+    }
+    let attachment_part = |id: &str, attachment: Option<&ChannelAttachment>| {
+        let name = attachment.and_then(|item| item.name.as_deref()).filter(|name| !name.is_empty()).unwrap_or(id).to_owned();
+        match attachment.and_then(|item| item.object.as_ref()) {
+            Some(object) => {
+                let mut media_type = crate::web_attachment::normalise_media_type(Some(&object.media_type));
+                if media_type == "application/octet-stream" {
+                    match store.cas.read_prefix(&object.digest, 32) {
+                        Ok(bytes) => {
+                            media_type = crate::web_attachment::raster_media_type(&bytes).map(str::to_owned)
+                                .unwrap_or_else(|| crate::web_attachment::normalise_media_type(attachment.and_then(|a| a.mime.as_deref())));
+                        }
+                        Err(_) => return ConversationPart::Unavailable { id: id.to_owned(), name },
+                    }
+                }
+                ConversationPart::Attachment { id: id.to_owned(), file: crate::web_attachment::WebAttachment {
+                    digest: object.digest.clone(), bytes: object.bytes, name, media_type,
+                } }
+            }
+            None => ConversationPart::Unavailable { id: id.to_owned(), name },
+        }
+    };
+    let mut parts = Vec::new();
+    let mut referenced = std::collections::HashSet::new();
+    for segment in &envelope.content.segments {
+        if let Some(id) = segment.attachment_id.as_deref() {
+            referenced.insert(id);
+            parts.push(attachment_part(id, envelope.attachments.iter().find(|item| item.attachment_id == id)));
+        } else if let Some(text) = segment.text.as_ref().filter(|text| !text.is_empty()) {
+            parts.push(ConversationPart::Text { text: text.clone() });
         }
     }
-    (inputs, system_prompts)
+    if envelope.content.segments.is_empty() && !envelope.content.text.is_empty() {
+        parts.push(ConversationPart::Text { text: envelope.content.text.clone() });
+    }
+    for item in &envelope.attachments {
+        if !referenced.contains(item.attachment_id.as_str()) {
+            parts.push(attachment_part(&item.attachment_id, Some(item)));
+        }
+    }
+    parts
 }
 
 /// One message of a channel conversation, from the subject's own records:
 /// an inbound event whose payload is a classified [`ChannelEnvelope`], or a
 /// committed publication the subject addressed to that audience. Threads are
-/// keyed by the reply audience (`account|kind|id`), the same identity a
+/// keyed by channel, account, tenant and reply audience, the same identity a
 /// publication target carries, so both directions meet in one thread.
 ///
 /// Every channel plugin reaches this view the same way: an IM platform, a
@@ -1268,6 +1359,7 @@ fn extract_step_s0_facts(frozen: &Value) -> (Vec<StepPerturbation>, Vec<StepSyst
 #[derive(Debug, Clone, Serialize)]
 pub struct ConversationMessage {
     pub thread_key: String,
+    pub audience_id: String,
     /// The plugin's human label for the audience, when it gave one.
     pub thread_label: Option<String>,
     pub thread_kind: String,
@@ -1284,6 +1376,8 @@ pub struct ConversationMessage {
     /// The sender holds an owner-set administrative grant on this channel.
     pub sender_admin: bool,
     pub text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<ConversationPart>,
     /// When the platform says an inbound line happened; for a publication,
     /// the receipt observation, recorded task creation, or deciding step time.
     pub at: Option<String>,
@@ -1342,10 +1436,11 @@ impl Store {
         };
 
         let mut out = Vec::new();
-        let mut published_targets: std::collections::HashMap<
-            String,
-            Vec<shenko_types::output::PublicationTarget>,
-        > = std::collections::HashMap::new();
+        // 平台的 ID 和账号都可以含分隔符，以结构化元组作为可逆的键。
+        let thread_key = |channel: &str, account: &str, tenant: Option<&str>, kind: &str, id: &str| {
+            serde_json::to_string(&(channel, account, tenant, kind, id))
+        };
+        let mut published_targets = std::collections::HashSet::new();
         for row in publications {
             let publication: shenko_types::subject::PublicationIntent =
                 serde_json::from_str(&row.payload)?;
@@ -1371,8 +1466,11 @@ impl Store {
                 None => row.recorded_at.as_deref().map(utc_timestamp).transpose()?,
             };
             let target = &publication.target;
+            let key = thread_key(&target.channel, &target.account, target.tenant.as_deref(), &target.kind, &target.id)?;
+            if let Some(provider_id) = provider_id { published_targets.insert((provider_id, key.clone())); }
             out.push(ConversationMessage {
-                thread_key: format!("{}|{}|{}", target.account, target.kind, target.id),
+                thread_key: key,
+                audience_id: target.id.clone(),
                 thread_label: None,
                 thread_kind: target.kind.clone(),
                 thread_shape: None,
@@ -1383,15 +1481,10 @@ impl Store {
                 sender_name: None,
                 sender_admin: false,
                 text: publication.content.clone(),
+                parts: Vec::new(),
                 at,
                 state: Some(row.state),
             });
-            if let Some(provider_id) = provider_id {
-                published_targets
-                    .entry(provider_id)
-                    .or_default()
-                    .push(publication.target);
-            }
         }
         // A channel message is a staged input of the step that took it
         // (`{"v":1,"inbox_event":…}`), not an `inbox_events` row. Deferred
@@ -1434,23 +1527,15 @@ impl Store {
             let Some(target) = envelope.reply_target.as_ref() else {
                 continue;
             };
-            if envelope.actor.own_account == Some(true)
-                && published_targets
-                    .get(&envelope.message_id)
-                    .is_some_and(|targets| {
-                        targets.iter().any(|published| {
-                            published.channel == envelope.provider
-                                && published.account == target.account
-                                && published.kind == target.kind
-                                && published.id == target.id
-                        })
-                    })
+            let key = thread_key(&envelope.provider, &target.account, target.tenant.as_deref().or(envelope.tenant.as_deref()), &target.kind, &target.id)?;
+            if envelope.actor.own_account == Some(true) && published_targets.contains(&(envelope.message_id.clone(), key.clone()))
             {
                 continue;
             }
             seen.insert(event_id.clone());
             out.push(ConversationMessage {
-                thread_key: format!("{}|{}|{}", target.account, target.kind, target.id),
+                thread_key: key,
+                audience_id: target.id.clone(),
                 thread_label: Some(target.label.clone()).filter(|label| !label.is_empty()),
                 thread_kind: target.kind.clone(),
                 thread_shape: target.shape,
@@ -1469,6 +1554,7 @@ impl Store {
                     .or_else(|| envelope.actor.alias.clone()),
                 sender_admin: envelope.actor.role_grant_ref.is_some(),
                 text: envelope.content.text.clone(),
+                parts: conversation_parts(self, &envelope),
                 at: Some(
                     envelope
                         .occurred_at

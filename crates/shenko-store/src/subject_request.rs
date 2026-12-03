@@ -80,7 +80,16 @@ pub struct SubjectRequestAttempt {
     pub payload_digest: Digest,
     pub provider_binding_digest: Digest,
     pub terminal: Option<SubjectRequestTerminal>,
+    /// 同一 request 在 Unknown 之后收到的确定回执。两次观察各有自己的提交。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_terminal: Option<SubjectRequestTerminal>,
     pub created_commit: CommitRef,
+}
+
+impl SubjectRequestAttempt {
+    pub fn latest_terminal(&self) -> Option<&SubjectRequestTerminal> {
+        self.resolved_terminal.as_ref().or(self.terminal.as_ref())
+    }
 }
 
 fn request_owns_step(
@@ -245,8 +254,6 @@ impl Store {
         authority.with_mutation(&self.ledger,
             || self.try_transition_subject_request(
                 request_id,
-                SubjectRequestState::Armed,
-                SubjectRequestState::Dispatched,
                 None,
                 Some(&authority),
             ),
@@ -263,31 +270,7 @@ impl Store {
         terminal: &SubjectRequestTerminal,
     ) -> Result<CommitRef, ShenkoError> {
         self.ledger.with_factual_mutation(
-            || {
-                self.try_transition_subject_request(
-                    request_id,
-                    SubjectRequestState::Dispatched,
-                    SubjectRequestState::Terminal,
-                    Some(terminal),
-                    None,
-                )
-                .or_else(|error| {
-                    // The send boundary and the terminal evidence can race a
-                    // crash either way; arming evidence for an Armed row is
-                    // still the same original request, never a second send.
-                    if matches!(error, ShenkoError::Conflict(_)) {
-                        self.try_transition_subject_request(
-                            request_id,
-                            SubjectRequestState::Armed,
-                            SubjectRequestState::Terminal,
-                            Some(terminal),
-                    None,
-                        )
-                    } else {
-                        Err(error)
-                    }
-                })
-            },
+            || self.try_transition_subject_request(request_id, Some(terminal), None),
             |e| matches!(e, ShenkoError::Storage(_)),
         )
     }
@@ -295,8 +278,6 @@ impl Store {
     fn try_transition_subject_request(
         &self,
         request_id: EntityId,
-        from: SubjectRequestState,
-        to: SubjectRequestState,
         terminal: Option<&SubjectRequestTerminal>,
         authority: Option<&crate::authority::AuthorityReservation>,
     ) -> Result<CommitRef, ShenkoError> {
@@ -307,10 +288,33 @@ impl Store {
         let mut attempt = self
             .read_subject_request_tx(&tx, request_id)?
             .ok_or_else(|| ShenkoError::not_found("subject request attempt"))?;
-        if attempt.state != from {
-            return Err(ShenkoError::conflict(
-                "subject request is not in the expected state",
-            ));
+        let late = attempt.state == SubjectRequestState::Terminal;
+        if let Some(incoming) = terminal {
+            if late {
+                for recorded in [attempt.terminal.as_ref(), attempt.resolved_terminal.as_ref()].into_iter().flatten() {
+                    if incoming.outcome == recorded.outcome && incoming.result_ref == recorded.result_ref {
+                        return Ok(recorded.recorded_commit);
+                    }
+                }
+                let original_unknown = attempt.terminal.as_ref().and_then(|t| t.outcome.pointer("/termination/kind"))
+                    .and_then(|kind| kind.as_str()) == Some("unknown");
+                if !original_unknown || attempt.resolved_terminal.is_some()
+                    || incoming.outcome.pointer("/termination/kind").and_then(|v| v.as_str()) != Some("provider_terminal")
+                    || incoming.outcome["status"] != "success" {
+                    return Err(ShenkoError::conflict("conflicting terminal evidence for subject request"));
+                }
+                let reference = incoming.result_ref.as_ref().ok_or_else(|| ShenkoError::conflict("late provider result is absent"))?;
+                let bytes = self.cas.read_object(&reference.digest)?;
+                let result: serde_json::Value = serde_json::from_slice(&bytes)?;
+                if reference.bytes != bytes.len() as u64 || Digest::blake3(&bytes) != reference.digest
+                    || result["request_id"] != serde_json::to_value(request_id)?
+                    || result["status"] != incoming.outcome["status"] || result["termination"] != incoming.outcome["termination"]
+                    || !result["response"].is_object() {
+                    return Err(ShenkoError::conflict("late provider result differs from original request"));
+                }
+            }
+        } else if attempt.state != SubjectRequestState::Armed {
+            return Err(ShenkoError::conflict("subject request already crossed its dispatch boundary"));
         }
         if let Some(authority) = authority {
             authority.check(&tx, self.capabilities.incarnation, Some(attempt.agent_id))?;
@@ -323,12 +327,18 @@ impl Store {
         }
         let seq = self.ledger.allocate_seq(&tx)?;
         let commit = CommitRef::new(self.ledger.ledger_id(), seq);
-        attempt.state = to;
         if let Some(mut terminal) = terminal.cloned() {
             // The commit that records this terminal IS the terminal's commit:
             // the receipt and its commit reference are one fact.
             terminal.recorded_commit = commit;
-            attempt.terminal = Some(terminal);
+            if late {
+                attempt.resolved_terminal = Some(terminal);
+            } else {
+                attempt.terminal = Some(terminal);
+            }
+            attempt.state = SubjectRequestState::Terminal;
+        } else {
+            attempt.state = SubjectRequestState::Dispatched;
         }
         let changed = tx
             .execute(
@@ -392,7 +402,7 @@ impl Store {
             .collect()
     }
 
-    fn read_subject_request_tx(
+    pub(crate) fn read_subject_request_tx(
         &self,
         conn: &rusqlite::Connection,
         request_id: EntityId,

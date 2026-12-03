@@ -184,6 +184,9 @@ export interface StepRuntimeErrorDto {
 
 export interface StepInspectDto {
   step_id: string;
+  request_id?: string | null;
+  attempt_id?: string | null;
+  stream_id?: string | null;
   branch_id?: string;
   step_no?: number;
   cumulative_step_no?: number;
@@ -780,7 +783,8 @@ function addAction(
 
 function entryNodes(state: UiState, actions: Record<string, UiAction>): UiNode[] {
   const subjectRows = state.timeline.filter((part) => part.content.length > 0 || Boolean(part.reasoning) || state.steps_inspect[part.step_id]?.has_reasoning).map((part) => {
-    const identity = JSON.stringify([part.message_id, part.part_id]);
+    const identity = JSON.stringify(part.request_id ? [part.message_id, part.part_id, part.request_id, part.attempt_id, part.stream_id]
+      : [part.message_id, part.part_id]);
     const copyAction = addAction(
       actions,
       `part.copy.${identity}`,

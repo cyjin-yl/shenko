@@ -210,7 +210,7 @@ fn same_physical_model_endpoint(
     }
 }
 
-fn operator_reconciled_needs_capability_reseal(
+fn reconciled_needs_capability_reseal(
     input: &FrozenStepInput,
     binding: &shenko_broker::request::ProviderBinding,
     live_capabilities: Option<&shenko_broker::request::ProviderCapabilities>,
@@ -247,7 +247,7 @@ fn operator_reconciled_needs_capability_reseal(
     false
 }
 
-fn rebind_operator_reconciled_input(
+fn rebind_reconciled_input(
     input: &mut FrozenStepInput,
     new_binding: &shenko_broker::request::ProviderBinding,
     configured_max_tokens: Option<u64>,
@@ -339,7 +339,7 @@ fn rebind_operator_reconciled_input(
     }
 }
 
-fn step_retry_is_operator_reconciled(
+fn step_retry_is_reconciled(
     store: &shenko_store::store::Store,
     step: &SubjectStep,
 ) -> Result<bool, ShenkoError> {
@@ -354,12 +354,7 @@ fn step_retry_is_operator_reconciled(
     };
     let bytes = read_sealed(store, object)?;
     let evidence: SubjectRetryEvidence = serde_json::from_slice(&bytes)?;
-    Ok(evidence.request_id == original_request_id
-        && matches!(
-            &evidence.fact,
-            InferenceRetryFact::OperatorReconciled { reason }
-                if !reason.trim().is_empty()
-        ))
+    Ok(evidence.reconciled(Some(original_request_id)))
 }
 
 /// An active semantic wait continues the exact model that started it. Its
@@ -655,24 +650,11 @@ fn retry_pacing(attempts: usize) -> std::time::Duration {
     BASE.saturating_mul(1 << doublings).min(CAP)
 }
 
-/// Read the durable retry state of the step this loop owns.
-///
-/// Returns the pacing and durable attempt count when the step is
-/// `retry_pending` with sealed evidence that permits a new attempt of the
-/// SAME step. The head is never advanced and no successor is created by a
-/// retry. Anything that moved under us — a different step, branch, epoch or
-/// generation — is not a continuation and is left to the caller's
-/// reconciliation. Unknown outcomes are not retry-permitted, so they can
-/// never enter this path.
-///
-/// `Stopped` is distinct from "no pacing": the durable step holds a fault or
-/// unreconciled debt, so the live loop must stop instead of arming another
-/// request for the same sealed step.
+/// 在同一分支和步骤中核查原始回执和已落盘的效果，再决定能否准入新请求。
 enum RetryDecision {
     /// The step is not retry-pending, or a real resource wait may be paced.
     Continue(Option<(std::time::Duration, usize)>),
-    /// A durable retry fact forbids another attempt here; stop for explicit
-    /// reconciliation and keep the original request and its debt.
+    /// 本次检查无法准入；监督器在现场变化或退避期满后重新核查。
     Stopped(ShenkoError),
 }
 
@@ -690,31 +672,49 @@ fn retry_continuation(
     {
         return Ok(RetryDecision::Continue(None));
     }
-    // A step that was ALREADY retry-pending entered this invocation and came
-    // back with the same evidence did not record a new conclusive failure: the
-    // sealed request cannot even be resumed. That is a persistent fault, not a
-    // resource wait, and it must stop for reconciliation instead of pacing
-    // against a wall that will not move.
-    if seal_at_entry.is_some_and(|seal| step.retry_reason_ref.as_ref() == Some(seal)) {
-        return Ok(RetryDecision::Stopped(ShenkoError::conflict(
-            "the sealed request cannot be resumed; reconcile the original attempt explicitly",
-        )));
-    }
-    let object = step
-        .retry_reason_ref
-        .as_ref()
-        .ok_or_else(|| ShenkoError::conflict("retry_pending step has no retry evidence"))?;
-    let evidence: SubjectRetryEvidence = serde_json::from_slice(&read_sealed(&state.store, object)?)?;
-    if step.active_attempt_id.is_some() || !evidence.permits_retry(step.active_request_id) {
-        return Ok(RetryDecision::Stopped(ShenkoError::conflict(format!(
-            "subject step {} holds unreconciled dispatch debt; reconcile the original request before another attempt",
-            step.step_no
-        ))));
-    }
     if state.store.open_subject_quiesce(state.agent_id)?.is_some() {
-        return Ok(RetryDecision::Stopped(ShenkoError::conflict(
-            "subject pause requested at a retry boundary; cancel the pending pause before another attempt",
-        )));
+        return Ok(RetryDecision::Stopped(ShenkoError::conflict("subject pause requested at a retry boundary")));
+    }
+    let object = step.retry_reason_ref.as_ref().ok_or_else(|| ShenkoError::conflict("retry_pending step has no retry evidence"))?;
+    let evidence: SubjectRetryEvidence = serde_json::from_slice(&read_sealed(&state.store, object)?)?;
+    if step.active_attempt_id.is_some() || !evidence.valid_for_pending(step.active_request_id) {
+        return Ok(RetryDecision::Stopped(ShenkoError::conflict("retry evidence differs from the active request")));
+    }
+    let mut step = step;
+    let lost = matches!(evidence.fact, InferenceRetryFact::DispatchLost { .. });
+    if lost || evidence.reconciled(step.active_request_id) {
+        let attempt = state.store.subject_request_attempt(evidence.request_id)?
+            .ok_or_else(|| ShenkoError::conflict("original inference attempt missing"))?;
+        if attempt.step_id != step.step_id || attempt.agent_id != state.agent_id || Some(&attempt.input_plan_ref) != step.input_plan_ref.as_ref() {
+            return Err(ShenkoError::conflict("interrupted attempt differs from its frozen input"));
+        }
+        let receipt = crate::subject_receipt::read_terminal_result(&state.store, &attempt)
+            .map_err(|error| ShenkoError::storage(format!("{error:#}")))?;
+        if let Some(result) = receipt.filter(|result| result.termination.kind != shenko_broker::request::TerminationKind::Unknown) {
+            let input = frozen_input(&state.store, &step)?;
+            if matches!(result.status, shenko_broker::request::InferenceStatus::Success) {
+                admit_model_result(state, &input, &result, attempt.send_id)?;
+                let seq = step.step_no;
+                record_model_evidence(&state.store, &mut step, &head, seq, attempt.request_id, &result)?;
+                state.step = step;
+                state.head = head;
+                return Ok(RetryDecision::Continue(Some((std::time::Duration::ZERO, 1))));
+            }
+            if lost && matches!(result.status, shenko_broker::request::InferenceStatus::Rejected { http_status: 400 }) {
+                let changed = state.broker.as_ref().is_some_and(|broker| broker.serves_model(broker.binding().model()) &&
+                    (input.provider_binding.as_ref() != Some(broker.binding()) || reconciled_needs_capability_reseal(&input, broker.binding(), state.model_capabilities.as_deref())));
+                if !changed { return Ok(RetryDecision::Stopped(ShenkoError::conflict("provider rejected the sealed input; checking for updated capabilities"))); }
+            }
+        }
+        if lost {
+            step = state.store.reconcile_interrupted_inference(&head, &step, attempt.attempt_id)?;
+        }
+    }
+    if state.broker.as_ref().is_some_and(|broker| !broker.accepts_submissions()) {
+        return Ok(RetryDecision::Stopped(ShenkoError::conflict("broker queue is closed; awaiting a usable runtime")));
+    }
+    if !lost && seal_at_entry.is_some_and(|seal| step.retry_reason_ref.as_ref() == Some(seal)) {
+        return Ok(RetryDecision::Stopped(ShenkoError::conflict("sealed inference is waiting for a usable provider or a revised input")));
     }
     let attempts = state
         .store
@@ -1319,8 +1319,7 @@ async fn run_subject_loop_owned(
             Ok(events) => events,
             Err(error) => break Err(error),
         };
-        // A step already holding unreconciled DispatchLost debt must stay halted
-        // across restarts until explicitly reconciled to OperatorReconciled.
+        // 活动步骤可以在恢复时读回原终局，或自行核对后开启新推理。
         if state.step.state == SubjectStepState::RetryPending {
             match retry_continuation(&mut state, None) {
                 Ok(RetryDecision::Continue(_)) => {}
@@ -2169,19 +2168,19 @@ async fn execute_step(
         // Resolve this exact seal, including on reopen with another configured
         // default. Selection and capability discovery run only for Planned S0;
         // an original request is never routed through the current policy.
-        // Only an explicitly operator-reconciled RetryPending step may re-bind
+        // A reconciled RetryPending step may re-bind
         // its new attempt's S0 to the currently installed broker (leaving all
         // historical attempt rows and their sealed S0 plans immutable).
         let selected_broker;
         let broker = if configured_broker.binding() == &binding {
-            if step_retry_is_operator_reconciled(&store, &step)?
-                && operator_reconciled_needs_capability_reseal(
+            if step_retry_is_reconciled(&store, &step)?
+                && reconciled_needs_capability_reseal(
                     &input,
                     configured_broker.binding(),
                     state.model_capabilities.as_deref(),
                 )
             {
-                rebind_operator_reconciled_input(
+                rebind_reconciled_input(
                     &mut input,
                     configured_broker.binding(),
                     state.max_tokens,
@@ -2210,8 +2209,8 @@ async fn execute_step(
                     &selected_broker
                 }
                 Err(error) => {
-                    if step_retry_is_operator_reconciled(&store, &step)? {
-                        rebind_operator_reconciled_input(
+                    if step_retry_is_reconciled(&store, &step)? {
+                        rebind_reconciled_input(
                             &mut input,
                             configured_broker.binding(),
                             state.max_tokens,
@@ -2290,7 +2289,7 @@ async fn execute_step(
             input_plan_ref,
             payload_digest: Digest::blake3(&serde_json::to_vec(&input.payload)?),
             provider_binding_digest: Digest::blake3(&serde_json::to_vec(&input.provider_binding)?),
-            terminal: None,
+            terminal: None, resolved_terminal: None,
             created_commit: CommitRef::new(EntityId::nil(), LedgerSeq::ZERO),
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -2370,35 +2369,33 @@ async fn execute_step(
                     identity,
                     Some(Arc::clone(journal)),
                     public.clone(),
-                    sink,
+                    sink.clone(),
                 )
             }
-            (None, _) => broker.submit_recorded(req, sink),
+            (None, _) => broker.submit_recorded(req, sink.clone()),
         };
         if let Err(error) = submitted {
-            // An admission error is not authority to claim the request never
-            // left: the broker owns the send boundary. The request stays
-            // recoverable debt and the step is reconciled, never replayed
-            // under the same identity.
-            let recovery = broker.recover_unknown(request_id);
-            let retry_record = record_retry(
-                state,
-                InferenceRetryFact::DispatchLost {
-                    reason: format!("broker admission rejected: {error}"),
-                },
-            );
-            // The send-boundary failure remains primary even if retaining its
-            // charge or journalling the retry fact also failed. Neither
-            // cleanup failure supplies evidence that the request was unsent.
+            let unsent = error.downcast_ref::<ProtocolError>().is_some_and(|cause| {
+                matches!(cause.code.as_str(), "BROKER_ADMISSION_CLOSED" | "BROKER_HANDOFF_CLOSED")
+                    && cause.details["request_id"] == serde_json::json!(request_id)
+                    && cause.details["enqueued"].as_bool() == Some(false)
+            });
+            let (fact, recovery) = if unsent {
+                (InferenceRetryFact::NeverDispatched, Ok(()))
+            } else {
+                let fact = InferenceRetryFact::DispatchLost { reason: format!("broker admission rejected: {error:#}") };
+                (fact, broker.register_recovered(sink))
+            };
+            let recorded = record_retry(state, fact);
             return Err(ProtocolError::new(
                 "BROKER_ADMISSION_REJECTED", ErrorScope::Request, RetryStrategy::AfterReconcile,
             ).with_details(serde_json::json!({
                 "request_id": request_id,
                 "admission_error": format!("{error:#}"),
-                "outcome": "unknown",
-                "unknown_charge_restored": recovery.is_ok(),
+                "outcome": if unsent { "never_dispatched" } else { "unknown" },
+                "unknown_charge_restored": !unsent && recovery.is_ok(),
                 "recovery_error": recovery.err().map(|error| format!("{error:#}")),
-                "retry_record_error": retry_record.err().map(|error| format!("{error:#}")),
+                "retry_record_error": recorded.err().map(|error| format!("{error:#}")),
             })).into());
         }
         let result = tokio::select! {
@@ -3048,6 +3045,7 @@ async fn execute_step(
             if model_output.is_some() {
                 if let Some(tx) = &state.outbox_tx {
                     let _ = tx.send(OutboxMessage {
+                        origin: store.step_output_origin(state.agent_id, &step)?,
                         kind: crate::outbox::content_kind(&decision.output).into(),
                         step: seq,
                         step_id,
@@ -3324,7 +3322,7 @@ fn admit_model_result(
             return Err(ShenkoError::conflict("successful model result lacks provider terminal evidence"));
         }
         InferenceStatus::Failed if result.termination.kind == TerminationKind::Unknown => {
-            // 已结束本地观察，远端结果仍未知。同一笔请求只开放原有的显式对账入口。
+            // 保留本地观察终止的原始事实，恢复时重新核对该请求的回执。
             record_retry(state, InferenceRetryFact::DispatchLost {
                 reason: "local observation ended without a conclusive provider outcome".into(),
             })?;

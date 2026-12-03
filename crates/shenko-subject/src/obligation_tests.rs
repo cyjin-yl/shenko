@@ -170,7 +170,7 @@ async fn obligation_s1_rejects_spoofed_unsealed_foreign_and_duplicate_changes() 
         commit_output(&store,&mut subject,1,&[],"[obligation] {\"description\":\"keep this promise\"}").await;
         let obligation=store.open_subject_obligations(agent).unwrap().remove(0);
         if defect=="body" {
-            let mut preparing=sealed_preparing_step(&mut subject);
+            let mut preparing=sealed_preparing_step(&mut subject, &[], false);
             let mut input=runner::frozen_input(&store,&preparing).unwrap();
             input.obligations[0].description="forged snapshot body".into();
             preparing.input_plan_ref=Some(store.cas.seal_object(&serde_json::to_vec(&input).unwrap(),
@@ -259,7 +259,7 @@ async fn obligation_late_sealed_request_rejects_without_discarding_other_actions
     // Supply the retained open body as the actual next S0, using the same
     // renderer and Store seal admission. This isolates stale settlement;
     // it does not claim a physical concurrent-writer execution.
-    let mut preparing=sealed_preparing_step(&mut subject);
+    let mut preparing=sealed_preparing_step(&mut subject, &[], false);
     let mut input=runner::frozen_input(&store,&preparing).unwrap();
     input.obligations=vec![obligation.clone()];
     input.payload.system_prompt=runner::build_system_prompt(&subject,&[],&input.obligations);

@@ -626,23 +626,32 @@ pub enum InferenceRetryFact {
     /// The original request attempt and its `Unknown` evidence remain
     /// immutable; only a fresh request identity may be armed.
     OperatorReconciled { reason: String },
+    /// 运行时核对了原派发及当前步骤。旧请求的 provider 结果和配额记账独立保留。
+    RuntimeReconciled { attempt_id: EntityId, dispatch_lost_ref: ObjectRef },
 }
 
 impl SubjectRetryEvidence {
+    pub fn reconciled(&self, request_id: Option<EntityId>) -> bool {
+        request_id == Some(self.request_id) && match &self.fact {
+            InferenceRetryFact::OperatorReconciled { reason } => !reason.trim().is_empty(),
+            InferenceRetryFact::RuntimeReconciled { .. } => true,
+            _ => false,
+        }
+    }
+
     pub fn valid_for_pending(&self, request_id: Option<EntityId>) -> bool {
         self.permits_retry(request_id)
             || (request_id == Some(self.request_id) && matches!(self.fact, InferenceRetryFact::DispatchLost { .. }))
     }
 
     pub fn permits_retry(&self, request_id: Option<EntityId>) -> bool {
-        request_id == Some(self.request_id)
+        self.reconciled(request_id) || request_id == Some(self.request_id)
             && matches!(
                 self.fact,
                 InferenceRetryFact::NeverDispatched
                     | InferenceRetryFact::ProviderRejected {
                         http_status: 429 | 502 | 503 | 504
                     }
-                    | InferenceRetryFact::OperatorReconciled { .. }
             )
     }
 }

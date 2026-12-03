@@ -362,17 +362,8 @@ fn split_parent_and_leaf(path: &str) -> Result<(PathBuf, OsString), &'static str
 /// Sniff MIME conservatively from header bytes + filename extension.
 /// Never returns an active document MIME (HTML/SVG) as an inline browser type.
 pub fn detect_mime(name: &str, head: &[u8]) -> (String, String, bool) {
-    if head.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
-        return ("image/png".into(), "image/png".into(), true);
-    }
-    if head.starts_with(&[0xff, 0xd8, 0xff]) {
-        return ("image/jpeg".into(), "image/jpeg".into(), true);
-    }
-    if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
-        return ("image/gif".into(), "image/gif".into(), true);
-    }
-    if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP" {
-        return ("image/webp".into(), "image/webp".into(), true);
+    if let Some(media) = shenko_store::web_attachment::raster_media_type(head) {
+        return (media.into(), media.into(), true);
     }
     if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
         return ("audio/wav".into(), "audio/wav".into(), true);
@@ -399,9 +390,6 @@ pub fn detect_mime(name: &str, head: &[u8]) -> (String, String, bool) {
     }
     if head.len() >= 12 && &head[4..8] == b"ftyp" {
         let brand = &head[8..12];
-        if brand == b"avif" || brand == b"avis" {
-            return ("image/avif".into(), "image/avif".into(), true);
-        }
         let lower = name.to_ascii_lowercase();
         if brand == b"M4A " || lower.ends_with(".m4a") {
             return ("audio/mp4".into(), "audio/mp4".into(), true);

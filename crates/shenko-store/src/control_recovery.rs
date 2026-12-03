@@ -57,6 +57,27 @@ pub struct PreparedStepRecovery {
     pub unresolved: Vec<PreparedStepDebt>,
 }
 
+fn has_control_reconciliation(conn: &rusqlite::Connection, grant: &CommitAuthorityGrant) -> Result<bool> {
+    let event_id = EntityId::derived("control-reconciliation-v1", grant.grant_id.as_bytes());
+    let old: Option<(String, String, String, String)> = conn.query_row(
+        "SELECT agent_id,kind,source,data FROM inbox_events WHERE event_id=?1",
+        [event_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).optional()?;
+    if let Some((agent, kind, source, data)) = old {
+        let event: InboxEvent = serde_json::from_str(&data)?;
+        let original: CommitAuthorityGrant = serde_json::from_value(event.payload["grant"].clone())?;
+        ensure!(agent == grant.admission.subject_id.to_string() && kind == "system_event"
+            && source == CONTROL_RECONCILIATION_SOURCE && event.source == source
+            && event.kind == InboxEventKind::SystemEvent && event.event_id == event_id
+            && event.payload["kind"] == "authority.reconciliation_required"
+            && original.grant_id == grant.grant_id && original.admission == grant.admission
+            && original.proof == grant.proof,
+            "chosen action reconciliation identity conflicts with its retained fact");
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 impl Store {
     pub(crate) fn retain_prepared_step_debt(
         &self, admission: &CommitAdmission, grant: Option<&CommitAuthorityGrant>, reason: &str,
@@ -115,6 +136,13 @@ impl Store {
     /// stronger guarantee.
     pub fn control_admission_applied_here(&self, admission: &CommitAdmission) -> Result<bool, ShenkoError> {
         admission_materialized(&self.ledger.conn.lock(), admission)
+    }
+
+    /// 同一历史分支的原始对账回执可跨启动复用，分支重新成为当前分支时仍走正常恢复。
+    pub fn historical_reconciliation_retained(&self, grant: &CommitAuthorityGrant) -> Result<bool> {
+        let conn = self.ledger.conn.lock();
+        let (head, _) = crate::store::read_subject(&conn, grant.admission.subject_id)?;
+        Ok(head.branch_id != grant.admission.branch_id && has_control_reconciliation(&conn, grant)?)
     }
 
     pub fn recover_control_admission(
@@ -249,21 +277,7 @@ impl Store {
             let mut conn = self.ledger.conn.lock();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if admission_materialized(&tx, &grant.admission)? { return Ok(()); }
-            let old: Option<(String, String, String, String)> = tx.query_row(
-                "SELECT agent_id,kind,source,data FROM inbox_events WHERE event_id=?1",
-                [event_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            ).optional()?;
-            if let Some((agent, kind, source, data)) = old {
-                let event: InboxEvent = serde_json::from_str(&data)?;
-                let original: CommitAuthorityGrant = serde_json::from_value(event.payload["grant"].clone())?;
-                ensure!(agent == grant.admission.subject_id.to_string() && kind == "system_event"
-                    && source == CONTROL_RECONCILIATION_SOURCE && event.source == source
-                    && event.kind == InboxEventKind::SystemEvent && event.event_id == event_id
-                    && event.payload["kind"] == "authority.reconciliation_required"
-                    && original.grant_id == grant.grant_id && original.admission == grant.admission,
-                    "chosen action reconciliation identity conflicts with its retained fact");
-                return Ok(());
-            }
+            if has_control_reconciliation(&tx, grant)? { return Ok(()); }
             let original_effect_observation = if let Some(operation_id) = grant.admission.operation_id {
                 let data: Option<String> = tx.query_row("SELECT data FROM operations WHERE operation_id=?1",
                     [operation_id.to_string()], |row| row.get(0)).optional()?;
@@ -280,7 +294,7 @@ impl Store {
                 data.map(|data| -> Result<serde_json::Value> {
                     let attempt: crate::SubjectRequestAttempt = serde_json::from_str(&data)?;
                     Ok(serde_json::json!({"request_id":attempt.request_id,"attempt_id":attempt.attempt_id,
-                        "state":attempt.state,"terminal":attempt.terminal}))
+                        "state":attempt.state,"terminal":attempt.terminal,"resolved_terminal":attempt.resolved_terminal}))
                 }).transpose()?
             } else { None };
             let commit = CommitRef::new(self.ledger.ledger_id(), self.ledger.allocate_seq(&tx)?);

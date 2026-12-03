@@ -19,6 +19,8 @@ pub struct OutboxMessage {
     /// The subject step number that produced it.
     pub step: u64,
     pub step_id: shenko_types::ids::EntityId,
+    #[serde(flatten)]
+    pub origin: shenko_store::output_parts::OutputOrigin,
     pub commit_ref: shenko_types::commit::CommitRef,
     /// Receiver-local commit sequence used only for durable replay. Together
     /// with `step_id` it pages steps imported in one commit without confusing
@@ -94,6 +96,7 @@ pub fn committed_after(
                 kind: content_kind(&decision.output).into(),
                 step: step.step_no,
                 step_id: step.step_id,
+                origin: store.step_output_origin(subject_id, &step)?,
                 commit_ref: step
                     .commit_ref
                     .ok_or_else(|| anyhow::anyhow!("missing committed ref"))?,

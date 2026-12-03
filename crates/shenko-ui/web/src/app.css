@@ -1448,6 +1448,8 @@ code.row-sub, code.row-title { font-size: 12px; }
 /* Sent attachments: photos stand alone, files are cards. */
 .im-attachments { display: flex; flex-direction: column; gap: 4px; margin-bottom: 4px; max-width: min(72%, 320px); }
 .im-msg.is-self .im-attachments { align-items: flex-end; }
+.im-msg .im-photo { display: block; max-width: min(100%, 360px); }
+.im-msg .im-unavailable { display: block; font-size: .875em; }
 .im-photo img { display: block; max-width: 100%; max-height: 320px; border-radius: 18px; object-fit: cover; box-shadow: 0 0 0 0.5px var(--line); }
 .im-file {
   display: flex; align-items: center; gap: 10px; min-width: 200px; padding: 10px 14px 10px 10px; border-radius: 18px;

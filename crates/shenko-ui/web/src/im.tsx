@@ -675,12 +675,16 @@ export function Messages({ messages, viewer, group, renderAttachment, emit, onOp
             {message.attachments.map((file) => <AttachmentView key={file.digest} file={file} />)}
           </div>
         )}
-        {(message.text || attachment || message.tone === 'pending' || !message.attachments?.length) && <div className="im-line">
+        {(message.text || message.parts?.length || attachment || message.tone === 'pending' || !message.attachments?.length) && <div className="im-line">
           {!self && group && <span className="im-avatar-slot">{tail && <span className={`monogram role-${message.from.role}`}>{initials(message.from.name)}</span>}</span>}
           {attachment ?? (
             <MessageBubble side={self ? 'self' : 'other'} tail={tail} tone={message.tone ?? 'plain'}>
               {message.tag && <span className="bubble-tag">{message.tone === 'steer' && <Icon name="steer" size={12} />}{message.tag}</span>}
-              {message.tone === 'pending' && !message.text
+              {message.parts?.length ? message.parts.map((part, index) => {
+                if (part.kind === 'text') return <span key={index} className="bubble-text">{part.text}</span>;
+                if (part.kind === 'attachment') return <AttachmentView key={index} file={part.file} />;
+                return <span key={index} className="im-unavailable">{t('channel.attachmentUnavailable', { name: part.name })}</span>;
+              }) : message.tone === 'pending' && !message.text
                 ? <span className="typing" aria-label={t('timeline.streaming')}><i /><i /><i /></span>
                 : message.from.role === 'owner' || message.from.role === 'person'
                   ? <span className="bubble-text">{message.text}</span>

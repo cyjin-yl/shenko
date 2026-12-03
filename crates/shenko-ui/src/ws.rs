@@ -19,6 +19,7 @@ use axum::{
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use shenko_store::output_parts::InspectStreamIdentity;
 use shenko_subject::outbox::OutboxMessage;
 use shenko_types::ids::EntityId;
 use tokio::sync::broadcast;
@@ -97,11 +98,9 @@ fn committed_timeline_message(out: OutboxMessage, replayed: bool) -> TimelineMes
         commit_ref,
         commit_seq: out.replay_seq,
         terminal: Some(true),
-        // The current OutboxMessage has no stream/request/attempt binding.
-        // They remain absent rather than being inferred from the step number.
-        stream_id: None,
-        request_id: None,
-        attempt_id: None,
+        stream_id: out.origin.stream_id.map(|id| id.to_string()),
+        request_id: out.origin.request_id.map(|id| id.to_string()),
+        attempt_id: out.origin.attempt_id.map(|id| id.to_string()),
     }
 }
 
@@ -129,7 +128,7 @@ fn committed_timeline_messages(state: &WsState, out: OutboxMessage, replayed: bo
     if out.commit_ref.ledger_id == store.ledger.ledger_id() {
         base.commit_seq = out.commit_ref.seq.0;
     }
-    match store.output_part_state(subject_id, out.step_id, TEXT_PART_ID) {
+    match store.output_part_state(subject_id, out.step_id, TEXT_PART_ID, out.origin) {
         Ok(Some(position)) if !out.text.starts_with(position.content.as_str()) => {
             // Streamed content diverges from the committed decision text —
             // a producer contract violation. The committed truth wins under
@@ -199,6 +198,9 @@ struct StreamRetiredMessage {
     kind: &'static str,
     message_id: String,
     reason: &'static str,
+    request_id: EntityId,
+    attempt_id: EntityId,
+    stream_id: EntityId,
 }
 
 /// Lightweight ledger-change notification so open browsers refresh `/api/tasks`
@@ -225,20 +227,20 @@ pub(crate) enum StreamStepDisposition {
 pub(crate) fn stream_part_disposition(
     store: &shenko_store::Store,
     subject_id: EntityId,
-    message_id: EntityId,
+    origin: InspectStreamIdentity,
 ) -> StreamStepDisposition {
     use shenko_types::subject::SubjectStepState;
     let Ok((head, current_step)) = store.load_subject(subject_id) else {
         return StreamStepDisposition::Emit;
     };
-    if message_id == head.next_step_id
-        && matches!(
-            current_step.state,
-            SubjectStepState::Planned
-                | SubjectStepState::Preparing
-                | SubjectStepState::AwaitingModel
-                | SubjectStepState::ResultRecorded
-        )
+    if origin.message == head.next_step_id
+        && matches!(current_step.state, SubjectStepState::AwaitingModel | SubjectStepState::ResultRecorded)
+        && current_step.active_request_id == Some(origin.request)
+        && match current_step.active_attempt_id {
+            Some(id) => id == origin.attempt,
+            None => store.subject_request_attempt(origin.request).ok().flatten().is_some_and(|a|
+                a.agent_id == subject_id && a.step_id == origin.message && a.attempt_id == origin.attempt),
+        }
     {
         StreamStepDisposition::EmitLive
     } else {
@@ -252,16 +254,18 @@ pub(crate) fn stream_part_disposition(
 fn is_stream_retired_or_superseded(
     store: &shenko_store::Store,
     subject_id: EntityId,
-    step_id: EntityId,
+    origin: InspectStreamIdentity,
 ) -> Option<&'static str> {
     use shenko_types::subject::SubjectStepState;
     let Ok((head, current_step)) = store.load_subject(subject_id) else {
         return None;
     };
+    let step_id = origin.message;
     if step_id == head.next_step_id {
         return match current_step.state {
             SubjectStepState::Retired => Some("retired"),
             SubjectStepState::RetryPending => Some("retry_pending"),
+            _ if current_step.active_request_id.is_some_and(|id| id != origin.request) => Some("attempt_superseded"),
             _ => None,
         };
     }
@@ -569,7 +573,7 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
     let mut inspect_ready = false;
     let mut inspect_wake = state.stream.as_ref().map(|sink| sink.subscribe_reasoning());
     let mut stream_history = std::collections::VecDeque::new();
-    let mut active_stream_messages = std::collections::HashSet::<EntityId>::new();
+    let mut active_stream_messages = std::collections::HashSet::<InspectStreamIdentity>::new();
     let mut last_read_model_fp = match (&state.store, state.subject_id) {
         (Some(store), Some(subject_id)) => store.trajectory_revision(subject_id).ok(),
         _ => None,
@@ -597,7 +601,7 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
             out = recv_committed(&state, &mut committed_cursor, &mut committed_history, &mut committed_caught_up, &mut outbox_rx) => {
                 match out {
                     Some((out, replayed)) => {
-                        active_stream_messages.remove(&out.step_id);
+                        active_stream_messages.retain(|origin| origin.message != out.step_id);
                         if out.identity_revision.is_some() && out.identity_revision != identity_revision {
                             identity_revision = out.identity_revision;
                             let note = serde_json::json!({ "type": "identity", "revision": identity_revision });
@@ -652,9 +656,11 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
             chunk = recv_stream(&state, &mut stream_cursor, &mut stream_history, &mut stream_rx) => {
                 match chunk {
                     Some(chunk) => {
+                        let origin = InspectStreamIdentity { message: chunk.part.message_id, request: chunk.part.request_id,
+                            attempt: chunk.part.attempt_id, stream: chunk.part.stream_id };
                         let disposition = match (&state.store, state.subject_id) {
                             (Some(store), Some(subject_id)) => {
-                                stream_part_disposition(store, subject_id, chunk.part.message_id)
+                                stream_part_disposition(store, subject_id, origin)
                             }
                             _ => StreamStepDisposition::Emit,
                         };
@@ -662,7 +668,7 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
                             continue;
                         }
                         if disposition == StreamStepDisposition::EmitLive {
-                            active_stream_messages.insert(chunk.part.message_id);
+                            active_stream_messages.insert(origin);
                         }
                         if let Ok(json) = serde_json::to_string(&crate::stream::StreamChunkDto::from(chunk))
                             && socket.send(Message::Text(json.into())).await.is_err()
@@ -693,7 +699,8 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
                                 let frame = serde_json::json!({"type":"inspect_reasoning", "schema_version":2,
                                     "part":part, "commit_ref":commit_ref.to_string()});
                                 if !send_json(&mut socket, &frame).await { return; }
-                                active_stream_messages.insert(part.message_id);
+                                active_stream_messages.insert(InspectStreamIdentity { message: part.message_id, request: part.request_id,
+                                    attempt: part.attempt_id, stream: part.stream_id });
                                 inspect_cursor = part.commit_seq;
                             }
                         }
@@ -704,20 +711,22 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
             _ = state_poll.tick(), if state.store.is_some() && state.subject_id.is_some() => {
                 if let (Some(store), Some(subject_id)) = (&state.store, state.subject_id) {
                     if !active_stream_messages.is_empty() {
-                        let retired: Vec<(EntityId, &'static str)> = active_stream_messages
-                            .iter()
-                            .filter_map(|step_id| {
-                                is_stream_retired_or_superseded(store, subject_id, *step_id)
-                                    .map(|reason| (*step_id, reason))
+                        let retired: Vec<_> = active_stream_messages.iter()
+                            .filter_map(|origin| {
+                                is_stream_retired_or_superseded(store, subject_id, *origin)
+                                    .map(|reason| (*origin, reason))
                             })
                             .collect();
                         let mut failed = false;
-                        for (step_id, reason) in retired {
-                            active_stream_messages.remove(&step_id);
+                        for (origin, reason) in retired {
+                            active_stream_messages.remove(&origin);
                             let notice = StreamRetiredMessage {
                                 schema_version: 2,
                                 kind: "stream_retired",
-                                message_id: step_id.to_string(),
+                                message_id: origin.message.to_string(),
+                                request_id: origin.request,
+                                attempt_id: origin.attempt,
+                                stream_id: origin.stream,
                                 reason,
                             };
                             if !send_json(&mut socket, &notice).await {
@@ -1356,7 +1365,9 @@ mod tests {
     fn committed_projection_reuses_message_part_identity() {
         let step_id = EntityId::new();
         let commit_ref = CommitRef::new(EntityId::new(), LedgerSeq(700));
+        let origin = shenko_store::output_parts::OutputOrigin { request_id: Some(EntityId::new()), attempt_id: Some(EntityId::new()), stream_id: Some(EntityId::new()) };
         let out = OutboxMessage {
+            origin,
             kind: "thought".into(),
             step: 3,
             step_id,
@@ -1367,6 +1378,8 @@ mod tests {
             identity_revision: None,
         };
         let state = WsState::new();
+        let historical = committed_timeline_message(OutboxMessage { origin: Default::default(), ..out.clone() }, true);
+        assert!(historical.stream_id.is_none() && historical.request_id.is_none() && historical.attempt_id.is_none());
         let messages = committed_timeline_messages(&state, out, true);
         assert_eq!(messages.len(), 1);
         let first = &messages[0];
@@ -1378,8 +1391,9 @@ mod tests {
         assert_eq!(first.chunk_seq, 0);
         assert_eq!(first.terminal, Some(true));
         assert!(first.committed_only);
-        assert!(first.request_id.is_none());
-        assert!(first.attempt_id.is_none());
+        assert_eq!(first.request_id, origin.request_id.map(|id| id.to_string()));
+        assert_eq!(first.attempt_id, origin.attempt_id.map(|id| id.to_string()));
+        assert_eq!(first.stream_id, origin.stream_id.map(|id| id.to_string()));
     }
 
     #[test]
@@ -1402,6 +1416,7 @@ mod tests {
         let step1_id = EntityId::new();
         let step2_retired_id = EntityId::new();
         let step2_active_id = EntityId::new();
+        let active = InspectStreamIdentity { message: step2_active_id, request: EntityId::new(), attempt: EntityId::new(), stream: EntityId::new() };
 
         {
             let store = shenko_store::Store::open(db.clone(), cas.clone())?;
@@ -1464,9 +1479,9 @@ mod tests {
                 (step2_active_id, "正在进行的第二轮"),
             ] {
                 store.append_output_part(agent, &OutputPart {
-                    stream_id: EntityId::new(),
-                    request_id: EntityId::new(),
-                    attempt_id: EntityId::new(),
+                    stream_id: active.stream,
+                    request_id: active.request,
+                    attempt_id: active.attempt,
                     message_id: msg_id,
                     part_id: TEXT_PART_ID.into(),
                     part_revision: "r1".into(),
@@ -1527,6 +1542,8 @@ mod tests {
                 step_id: step2_active_id,
                 step_no: 2,
                 state: SubjectStepState::AwaitingModel,
+                active_request_id: Some(active.request),
+                active_attempt_id: Some(active.attempt),
                 expected_parent_commit: commit1,
                 record_revision: RecordRevision(0),
                 ..step1.clone()
@@ -1566,12 +1583,15 @@ mod tests {
         let server = crate::server::UiServer::new(0).with_store(Arc::clone(&reopened));
         assert_eq!(server.ws_state().live.last_step(), Some(1), "reopen must retain persisted step count");
         assert!(server.ws_state().live.last_outbox_observed_at().is_none(), "reopen must not fabricate observed_at");
-        assert_eq!(stream_part_disposition(&reopened, agent, step1_id), StreamStepDisposition::Suppress);
-        assert_eq!(stream_part_disposition(&reopened, agent, step2_retired_id), StreamStepDisposition::Suppress);
-        assert_eq!(stream_part_disposition(&reopened, agent, step2_active_id), StreamStepDisposition::EmitLive);
-        assert_eq!(is_stream_retired_or_superseded(&reopened, agent, step2_retired_id), Some("retired"));
-        assert_eq!(is_stream_retired_or_superseded(&reopened, agent, step1_id), None);
-        assert_eq!(is_stream_retired_or_superseded(&reopened, agent, step2_active_id), None);
+        assert_eq!(stream_part_disposition(&reopened, agent, InspectStreamIdentity { message: step1_id, ..active }), StreamStepDisposition::Suppress);
+        assert_eq!(stream_part_disposition(&reopened, agent, InspectStreamIdentity { message: step2_retired_id, ..active }), StreamStepDisposition::Suppress);
+        assert_eq!(stream_part_disposition(&reopened, agent, active), StreamStepDisposition::EmitLive);
+        assert_eq!(is_stream_retired_or_superseded(&reopened, agent, InspectStreamIdentity { message: step2_retired_id, ..active }), Some("retired"));
+        assert_eq!(is_stream_retired_or_superseded(&reopened, agent, InspectStreamIdentity { message: step1_id, ..active }), None);
+        assert_eq!(is_stream_retired_or_superseded(&reopened, agent, active), None);
+        let previous = InspectStreamIdentity { request: EntityId::new(), ..active };
+        assert_eq!(stream_part_disposition(&reopened, agent, previous), StreamStepDisposition::Suppress);
+        assert_eq!(is_stream_retired_or_superseded(&reopened, agent, previous), Some("attempt_superseded"));
         let cursor = reopened.live_output_replay_start(agent)?.context("current stream cursor")?;
         let current = reopened.output_parts_after(agent, Some(&cursor), 10)?;
         assert_eq!(current.len(), 1);

@@ -943,19 +943,18 @@ impl Store {
     ) -> Result<(), ShenkoError> {
         let object = step.input_plan_ref.as_ref()
             .ok_or_else(|| ShenkoError::conflict("S0 input plan missing"))?;
-        let input: serde_json::Value = serde_json::from_slice(&self.cas.read_object(&object.digest)?)?;
-        if !crate::store::admitted_input_plan_schema(
-            input.get("schema_version").and_then(serde_json::Value::as_u64),
-        )
-            || input.get("step_id") != Some(&serde_json::to_value(step.step_id)?)
-            || input.get("step_no").and_then(serde_json::Value::as_u64) != Some(step.step_no)
-        {
+        #[derive(serde::Deserialize)]
+        struct Context { source: SubjectContextRef, profile_digest: shenko_types::object::Digest }
+        #[derive(serde::Deserialize)]
+        struct Input {
+            schema_version: u64, step_id: EntityId, step_no: u64, semantic_wait: serde_json::Value,
+            provider_binding: Option<serde_json::Value>, context: Context, events: Vec<serde_json::Value>,
+        }
+        let input: Input = serde_json::from_slice(&self.cas.read_object(&object.digest)?)?;
+        if !crate::store::admitted_input_plan_schema(Some(input.schema_version)) || input.step_id != step.step_id || input.step_no != step.step_no {
             return Err(ShenkoError::conflict("S0 schema/step identity mismatch"));
         }
-        let frozen_wait: Option<shenko_types::subject::SemanticWait> = serde_json::from_value(
-            input.get("semantic_wait").cloned()
-                .ok_or_else(|| ShenkoError::conflict("S0 semantic wait snapshot missing"))?,
-        )?;
+        let frozen_wait: Option<shenko_types::subject::SemanticWait> = serde_json::from_value(input.semantic_wait)?;
         let current_wait = crate::semantic_wait::read_latest(tx, head.agent_id)?;
         if frozen_wait != current_wait {
             return Err(ShenkoError::ResnapshotRequired {
@@ -963,7 +962,7 @@ impl Store {
             });
         }
         if let Some(wait) = current_wait.as_ref().filter(|wait| wait.is_active()) {
-            let binding = input.get("provider_binding")
+            let binding = input.provider_binding.as_ref()
                 .ok_or_else(|| ShenkoError::conflict("S0 semantic wait provider binding missing"))?;
             if shenko_types::object::Digest::blake3(&serde_json::to_vec(binding)?)
                 != wait.model_binding_digest
@@ -971,10 +970,7 @@ impl Store {
                 return Err(ShenkoError::conflict("S0 semantic wait model binding changed"));
             }
         }
-        let context: SubjectContextRef = serde_json::from_value(
-            input.pointer("/context/source").cloned()
-                .ok_or_else(|| ShenkoError::conflict("S0 context source missing"))?
-        )?;
+        let context = input.context.source;
         let source_commit_seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq),0) FROM commit_log", [], |row| row.get(0),
         ).map_err(storage_error)?;
@@ -994,7 +990,7 @@ impl Store {
             data.get("inbox_event").cloned()
                 .ok_or_else(|| ShenkoError::conflict("staged original inbox event missing"))
         }).collect::<Result<Vec<_>, ShenkoError>>()?;
-        if input.get("events").and_then(serde_json::Value::as_array) != Some(&originals) {
+        if input.events != originals {
             return Err(ShenkoError::conflict("S0 original inbox facts changed"));
         }
         let leaf = crate::subject_branches::history_leaf_conn(tx, context.scope_id)?;
@@ -1009,10 +1005,7 @@ impl Store {
             "SELECT model_generation,profile_digest FROM context_window_scopes WHERE scope_id = ?1",
             params![context.scope_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional().map_err(storage_error)?.unwrap_or((0, None));
-        let profile: shenko_types::object::Digest = serde_json::from_value(
-            input.pointer("/context/profile_digest").cloned()
-                .ok_or_else(|| ShenkoError::conflict("S0 context profile missing"))?
-        )?;
+        let profile = input.context.profile_digest;
         let window = window.map(|(id, generation, body)| -> Result<(String, i64, u64), ShenkoError> {
             let body: serde_json::Value = serde_json::from_str(&body)?;
             let model_generation = body.get("model_generation").and_then(serde_json::Value::as_u64)
