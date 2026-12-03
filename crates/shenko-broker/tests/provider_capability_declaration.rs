@@ -65,6 +65,7 @@ fn fixture_profile() -> ProviderProfile {
         engine_incarnation: None,
         default_max_tokens: 8192,
         serializer_revision: 1,
+        local_request_timeout_ms: None,
         process_generation: None,
         api_protocol: None,
         compat: None,

@@ -49,6 +49,8 @@ pub use wire::{
 };
 
 use anyhow::Result;
+use std::time::Duration;
+use tokio::time::Instant;
 
 use crate::anthropic_rules::ANTHROPIC_API_VERSION;
 use crate::capability::BackendCapabilitySnapshot;
@@ -193,9 +195,10 @@ impl<'a> ProviderAdapter<'a> {
         payload: &InferencePayload,
         model: &str,
         publisher: &BoundedStreamPublisher,
+        idle_window: Option<Duration>,
     ) -> Result<StreamOutcome> {
         let projected = self.project_request(payload, model, true)?;
-        let resp = apply_extra_headers(
+        let request = apply_extra_headers(
             apply_profile_auth(
                 transport
                     .client
@@ -206,12 +209,12 @@ impl<'a> ProviderAdapter<'a> {
             &projected.extra_headers,
         )
         .header("content-type", "application/json")
-        .json(&projected.body)
-        .send()
-        .await?;
-        let (resp, ratelimit_headers) =
-            check_http_response(resp, transport.provider_label).await?;
-        drive_sse_stream(resp, self, publisher, ratelimit_headers).await
+        .json(&projected.body);
+        let mut progress = StreamProgressDeadline::new(idle_window);
+        let (resp, ratelimit_headers) = progress.wait(async {
+            check_http_response(request.send().await?, transport.provider_label).await
+        }).await??;
+        drive_sse_stream(resp, self, publisher, ratelimit_headers, &mut progress).await
     }
 }
 
@@ -229,14 +232,8 @@ pub const HTTP_TCP_KEEPALIVE_SECS: u64 = 30;
 /// Bounded TCP/TLS connect timeout for provider HTTP connections.
 pub const HTTP_CONNECT_TIMEOUT_SECS: u64 = 30;
 
-pub(crate) fn http_client_transport_settings(
-    timeout_ms: u64,
-) -> (std::time::Duration, std::time::Duration, std::time::Duration) {
-    let request_timeout = std::time::Duration::from_millis(timeout_ms);
-    let connect_timeout =
-        request_timeout.min(std::time::Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS));
-    let keepalive = std::time::Duration::from_secs(HTTP_TCP_KEEPALIVE_SECS);
-    (request_timeout, connect_timeout, keepalive)
+fn http_connect_timeout(window: Duration) -> Duration {
+    window.min(Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
 }
 
 /// Build one redirect-disabled HTTP client bound to a sealed provider endpoint.
@@ -246,15 +243,18 @@ pub(crate) fn build_http_client(
     timeout_ms: u64,
     allow_invalid_certs: bool,
 ) -> Result<reqwest::Client> {
-    let (request_timeout, connect_timeout, keepalive) = http_client_transport_settings(timeout_ms);
+    let timeout = Duration::from_millis(timeout_ms);
+    Ok(http_client_builder(timeout, allow_invalid_certs).timeout(timeout).build()?)
+}
+
+pub(crate) fn http_client_builder(window: Duration, allow_invalid_certs: bool) -> reqwest::ClientBuilder {
     let mut builder = reqwest::Client::builder()
-        .timeout(request_timeout)
-        .connect_timeout(connect_timeout)
-        .tcp_keepalive(Some(keepalive));
+        .connect_timeout(http_connect_timeout(window))
+        .tcp_keepalive(Some(Duration::from_secs(HTTP_TCP_KEEPALIVE_SECS)));
     if allow_invalid_certs {
         builder = builder.danger_accept_invalid_certs(true);
     }
-    Ok(builder.redirect(reqwest::redirect::Policy::none()).build()?)
+    builder.redirect(reqwest::redirect::Policy::none())
 }
 
 /// Resolve an explicit effort name ONLY from a declared (or pinned version)
@@ -422,20 +422,53 @@ async fn read_bounded_error_body(mut response: reqwest::Response) -> Option<Stri
     }
 }
 
+/// The same absolute deadline covers headers, prefill and all bytes up to the
+/// first decoded model output. Framing and keepalives never move that deadline.
+pub(crate) struct StreamProgressDeadline(Option<(Duration, Instant)>);
+
+#[derive(Debug, thiserror::Error)]
+#[error("no new model output for {} ms", .0.as_millis())]
+pub(crate) struct StreamIdleTimeout(Duration);
+
+impl StreamProgressDeadline {
+    pub(crate) fn new(window: Option<Duration>) -> Self {
+        Self(window.map(|window| (window, Instant::now() + window)))
+    }
+
+    pub(crate) fn renew(&mut self) {
+        if let Some((window, deadline)) = &mut self.0 {
+            *deadline = Instant::now() + *window;
+        }
+    }
+
+    pub(crate) async fn wait<F: Future>(&self, operation: F) -> Result<F::Output, StreamIdleTimeout> {
+        if let Some((window, deadline)) = self.0 {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => Err(StreamIdleTimeout(window)),
+                _result = operation => Ok(_result),
+            }
+        } else {
+            Ok(operation.await)
+        }
+    }
+}
+
 /// Read an HTTP SSE body chunk-by-chunk, feed frames through [`SseDecoder`]
 /// and [`StreamAccumulator`], publish events to [`BoundedStreamPublisher`],
 /// and produce the final [`StreamOutcome`].
-pub(crate) async fn drive_sse_stream(
+async fn drive_sse_stream(
     mut response: reqwest::Response,
     adapter: &ProviderAdapter<'_>,
     publisher: &BoundedStreamPublisher,
     ratelimit_headers: Vec<(String, String)>,
+    progress: &mut StreamProgressDeadline,
 ) -> Result<StreamOutcome> {
     let mut decoder = SseDecoder::new();
     let mut accumulator = adapter.stream_accumulator();
     let mut buffer: Vec<u8> = Vec::new();
 
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = progress.wait(response.chunk()).await?? {
         buffer.extend_from_slice(&chunk);
         while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
             let line: Vec<u8> = buffer.drain(..=position).collect();
@@ -443,7 +476,9 @@ pub(crate) async fn drive_sse_stream(
             let Some(frame) = decoder.feed_line(&line) else {
                 continue;
             };
-            accumulator.push_frame(&frame, publisher, now_ms())?;
+            if accumulator.push_frame(&frame, publisher, now_ms())? {
+                progress.renew();
+            }
         }
     }
 
@@ -473,16 +508,8 @@ mod transport_tests {
 
     #[test]
     fn http_client_builder_applies_keepalive_and_bounded_connect_timeout() -> Result<()> {
-        let (req_to, conn_to, keepalive) = http_client_transport_settings(600_000);
-        assert_eq!(req_to, Duration::from_secs(600));
-        assert_eq!(conn_to, Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS));
-        assert_eq!(keepalive, Duration::from_secs(HTTP_TCP_KEEPALIVE_SECS));
-
-        // Short probe timeouts cap connect_timeout to request_timeout.
-        let (short_req, short_conn, short_ka) = http_client_transport_settings(5_000);
-        assert_eq!(short_req, Duration::from_secs(5));
-        assert_eq!(short_conn, Duration::from_secs(5));
-        assert_eq!(short_ka, Duration::from_secs(30));
+        assert_eq!(http_connect_timeout(Duration::from_secs(600)), Duration::from_secs(30));
+        assert_eq!(http_connect_timeout(Duration::from_secs(5)), Duration::from_secs(5));
 
         // Real reqwest::Client builds cleanly with keep-alive + connect timeout + no redirects.
         let _client = build_http_client(120_000, false)?;

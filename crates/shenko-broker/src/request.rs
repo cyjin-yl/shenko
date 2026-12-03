@@ -24,8 +24,8 @@ pub enum ProviderBinding {
         allow_invalid_certs: bool,
         serializer_revision: u32,
         default_max_tokens: u64,
-        /// Total HTTP observation limit, frozen before dispatch. Absence is
-        /// the original 180-second limit and keeps historical seals intact.
+        /// HTTP observation window. Revision 5 renews it on streamed output.
+        /// Earlier revisions retain their original total HTTP deadline.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_timeout_ms: Option<u64>,
     },
@@ -158,13 +158,14 @@ impl ProviderBinding {
         }
     }
 
-    /// The local transport's total observation limit. Reaching it never
+    /// The local transport's sealed observation window. Reaching it never
     /// proves that the remote generation stopped or permits a replay.
     pub fn local_request_timeout_ms(&self) -> Option<u64> {
         match self {
             Self::Local { request_timeout_ms, .. } => {
                 Some(request_timeout_ms.unwrap_or(DEFAULT_LOCAL_REQUEST_TIMEOUT_MS))
             }
+            Self::Profile { profile, .. } => profile.local_request_timeout_ms,
             _ => None,
         }
     }
@@ -421,6 +422,9 @@ impl InferenceMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InferencePart {
+    /// 原生调用和回执按原始 provider ID 配对。参数是已解码的 JSON，原始字节另存于 provider 回执。
+    ToolCall { id: String, name: String, arguments: serde_json::Value },
+    ToolResult { tool_call_id: String, tool_name: String, content: String, is_error: bool },
     /// 来自已核验模型回执的原生思考，历史回放保持为独立通道。
     Thinking { text: String },
     Text {

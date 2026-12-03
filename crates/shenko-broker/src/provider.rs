@@ -343,7 +343,7 @@ impl AnthropicProvider {
             provider_label: "Anthropic API",
         };
         adapter
-            .execute_stream(&transport, &req.payload, model, publisher)
+            .execute_stream(&transport, &req.payload, model, publisher, None)
             .await
     }
 }
@@ -411,6 +411,7 @@ fn anthropic_profile(
         engine_incarnation: None,
         default_max_tokens: crate::request::DEFAULT_MAX_TOKENS,
         serializer_revision: SERIALIZER_REVISION,
+        local_request_timeout_ms: None,
         process_generation: None,
         api_protocol: None,
         compat: None,

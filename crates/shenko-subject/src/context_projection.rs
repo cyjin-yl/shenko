@@ -928,16 +928,28 @@ fn same_source_delivery(left: &InboxEvent, right: &InboxEvent) -> bool {
         && left.payload == right.payload && left.source == right.source
 }
 
+fn json_tokens(value: &impl serde::Serialize) -> u32 {
+    serde_json::to_string(value).map_or(u32::MAX, |json| estimate_tokens(&json))
+}
+
+fn tool_envelope_tokens(payload: &InferencePayload) -> u32 {
+    let tools = if payload.tools.is_empty() { 0 } else { json_tokens(&payload.tools) };
+    if payload.native_options.is_empty() { tools } else {
+        tools.saturating_add(json_tokens(&payload.native_options))
+    }
+}
+
 pub(super) fn estimate_payload_tokens(payload: &InferencePayload, vision_tokens: u32) -> Option<u32> {
-    let mut estimate = estimate_tokens(&payload.system_prompt);
+    let mut estimate = estimate_tokens(&payload.system_prompt).saturating_add(tool_envelope_tokens(payload));
     let mut has_image = false;
     for part in payload.messages.iter().flat_map(|message| &message.parts) {
         match part {
             InferencePart::Text { text } | InferencePart::Thinking { text } => estimate = estimate.saturating_add(estimate_tokens(text)),
             InferencePart::Image { .. } => has_image = true,
-            InferencePart::Document { .. }
-            | InferencePart::Citation { .. }
-            | InferencePart::SearchResult { .. } => {}
+            InferencePart::ToolCall { .. } | InferencePart::ToolResult { .. }
+            | InferencePart::Document { .. } | InferencePart::Citation { .. } | InferencePart::SearchResult { .. } => {
+                estimate = estimate.saturating_add(json_tokens(part));
+            }
         }
     }
     if has_image {
@@ -980,7 +992,6 @@ pub(super) fn reserved_output_tokens_for(
 
 struct ProjectedPayload {
     payload: InferencePayload,
-    estimated_input_tokens: Option<u32>,
     unfinished_call_ids: Vec<String>,
     payload_layout: FrozenPayloadLayout,
 }
@@ -1181,12 +1192,10 @@ fn project_payload(
         tools: Vec::new(), native_options: Default::default() };
     let image_charge = frame_tokens.checked_add(attachment_tokens)
         .ok_or_else(|| ShenkoError::conflict("combined image charge overflow"))?;
-    let estimate = estimate_payload_tokens(&payload, image_charge);
     let vision_tokens = if payload.messages.iter().flat_map(|message| &message.parts)
         .any(InferencePart::is_image) { image_charge } else { 0 };
     Ok(ProjectedPayload {
         payload,
-        estimated_input_tokens: estimate,
         unfinished_call_ids: unfinished.into_iter().collect(),
         payload_layout: FrozenPayloadLayout {
             system_prefix_bytes, history_message_count, idle_message_count,
@@ -1298,7 +1307,6 @@ fn budget_tokens(current: u32, previous: Option<(u32, u32)>) -> u32 {
 
 pub(super) struct StableProjection {
     payload: InferencePayload,
-    estimated_input_tokens: Option<u32>,
     unfinished_call_ids: Vec<String>,
     source_commit_seq: u64,
     payload_layout: FrozenPayloadLayout,
@@ -1318,7 +1326,6 @@ pub(super) fn project_payload_stable(
     let source_commit_seq = store.current_commit_seq()?;
     let ProjectedPayload {
         payload,
-        estimated_input_tokens,
         unfinished_call_ids,
         payload_layout,
     } = project_payload(
@@ -1337,7 +1344,6 @@ pub(super) fn project_payload_stable(
     }
     Ok(StableProjection {
         payload,
-        estimated_input_tokens,
         unfinished_call_ids,
         source_commit_seq,
         payload_layout,
@@ -1408,7 +1414,8 @@ fn preparation_reservation(
         ))
         .saturating_add(rendered_contribution.max(contribution_tokens))
         .saturating_add(text_message_tokens(&payload.messages[contribution_end..]))
-        .saturating_add(estimate_tokens(&payload.system_prompt));
+        .saturating_add(estimate_tokens(&payload.system_prompt))
+        .saturating_add(tool_envelope_tokens(payload));
     let mut preparation_caps = caps.clone();
     preparation_caps.max_context = preparation_caps.max_context.saturating_sub(immutable);
     if let Some(vision) = &mut preparation_caps.vision {
@@ -1630,23 +1637,6 @@ fn select_context_window(
 }
 
 fn correction_estimate(payload: &InferencePayload, vision_tokens: u32) -> Result<u32, ShenkoError> {
-    if !payload.tools.is_empty()
-        || !payload.native_options.is_empty()
-        || payload
-            .messages
-            .iter()
-            .flat_map(|message| &message.parts)
-            .any(|part| {
-                !matches!(
-                    part,
-                    InferencePart::Text { .. } | InferencePart::Thinking { .. } | InferencePart::Image { .. }
-                )
-            })
-    {
-        return Err(ShenkoError::conflict(
-            "correction budget cannot count this frozen native/document payload; explicit reconciliation required; no dispatch",
-        ));
-    }
     estimate_payload_tokens(payload, vision_tokens).ok_or_else(|| {
         ShenkoError::conflict(
             "correction budget has no trustworthy frozen image charge; no dispatch",
@@ -1660,7 +1650,8 @@ fn text_message_tokens(messages: &[InferenceMessage]) -> u32 {
         .flat_map(|message| &message.parts)
         .fold(0_u32, |tokens, part| match part {
             InferencePart::Text { text } | InferencePart::Thinking { text } => tokens.saturating_add(estimate_tokens(text)),
-            _ => tokens,
+            InferencePart::Image { .. } => tokens,
+            _ => tokens.saturating_add(json_tokens(part)),
         })
 }
 
@@ -2251,12 +2242,11 @@ pub(super) fn prepare_context(
     let mut trigger_at_entry = None;
     let (payload, estimated_input_tokens, selected_budget_input_tokens,
         budget_provenance, unfinished_call_ids, source_commit_seq, payload_layout) = loop {
-        let StableProjection { mut payload, estimated_input_tokens, unfinished_call_ids,
-            source_commit_seq, mut payload_layout } = project_payload_stable(
+        let StableProjection { mut payload, unfinished_call_ids,
+            source_commit_seq, mut payload_layout, .. } = project_payload_stable(
             &state.store, scope_id, &window, &history, system_prompt.clone(), &input_raw_event_ids,
             PayloadProjectionOptions { caps: caps.as_ref(), max_tokens, idle_text: recovered.is_empty().then_some(idle_text.as_str()), message_timestamps: true, native_history_reasoning },
         )?;
-        let estimated = estimated_input_tokens.ok_or_else(|| ShenkoError::conflict("current projection has no trustworthy token estimate"))?;
         if let Some(effort) = state.context_effort() {
             effort.apply(&mut payload.native_options).map_err(|error|
                 ShenkoError::conflict(format!("selected effort cannot enter the request: {error}")))?;
@@ -2266,15 +2256,13 @@ pub(super) fn prepare_context(
             payload_layout.contribution_message_count += 1;
         }
         let declared = u32::try_from(contribution_tokens).unwrap_or(u32::MAX);
-        let mut estimated = estimated;
         if !recovered.is_empty() {
             payload.messages.push(InferenceMessage::text("user", turn_boundary.as_str()));
             payload_layout.fresh_turn_boundary = true;
             payload_layout.require_output_end = state.require_output_end;
-            estimated = estimated.saturating_add(estimate_tokens(&turn_boundary));
         }
-        let final_estimate = estimated.saturating_add(contribution_estimate);
-        let charged = estimated.saturating_add(contribution_estimate.max(declared));
+        let final_estimate = correction_estimate(&payload, payload_layout.vision_tokens)?;
+        let charged = final_estimate.saturating_add(declared.saturating_sub(contribution_estimate));
         let anchor = if adopted || switched { None } else { previous_anchor };
         let budget = budget_tokens(charged, anchor);
         let trigger = budget;

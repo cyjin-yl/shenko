@@ -3,8 +3,7 @@
  * Shenko <-> pi-ai data-plane bridge (JSONL over stdio, schema v1).
  *
  * Delegates cross-provider wire dialect smoothing and SSE parsing to a real
- * `pi-ai` package (`@earendil-works/pi-ai`, `@mariozechner/pi-ai`, or an
- * explicit module specified via `SHENKO_PI_AI_MODULE`) while keeping Shenko's
+ * 固定版本的 `@earendil-works/pi-ai` 或配置的模块，并保留 Shenko 的
  * engine telemetry (KV slots via `/metrics`, `/v1/models`, 1Cat diagnostics),
  * request sealing, effort gating, and `ResourceDomain`/`KvPoolState` accounting
  * in Rust.
@@ -20,8 +19,8 @@
  * - Usage obeys Shenko §13.5: raw unsubtracted `input_tokens`, and undeclared
  *   or absent cache counters remain `null` (never coerced to `0`).
  * - Allowlisted `anthropic-ratelimit-*` headers and bounded error bodies are
- *   captured directly from the underlying HTTP response without buffering 2xx
- *   SSE streams.
+ *   captured directly from the underlying HTTP response. The successful response
+ *   body is read concurrently with its stream for the original terminal receipt.
  */
 
 import { pathToFileURL } from "node:url";
@@ -226,6 +225,8 @@ function convertPartsToPiAi(parts) {
   for (const part of parts || []) {
     if (part.type === "text") {
       out.push({ type: "text", text: part.text });
+    } else if (part.type === "tool_call") {
+      out.push({ type: "toolCall", id: part.id, name: part.name, arguments: part.arguments });
     } else if (part.type === "thinking") {
       out.push({ type: "thinking", thinking: part.text });
     } else if (part.type === "image") {
@@ -249,7 +250,7 @@ function convertMessages(messages, model) {
     if (msg.role === "assistant") {
       out.push({
         role: "assistant",
-        content: parts.filter((p) => p.type === "text" || p.type === "thinking"),
+        content: parts.filter((p) => ["text", "thinking", "toolCall"].includes(p.type)),
         api: model.api,
         provider: model.provider,
         model: model.id,
@@ -261,18 +262,21 @@ function convertMessages(messages, model) {
           totalTokens: 0,
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
         },
-        stopReason: "stop",
+        stopReason: parts.some((part) => part.type === "toolCall") ? "toolUse" : "stop",
         timestamp: now,
       });
     } else if (msg.role === "tool") {
-      out.push({
-        role: "toolResult",
-        toolCallId: "",
-        toolName: "",
-        content: parts,
-        isError: false,
-        timestamp: now,
-      });
+      for (const result of msg.parts) {
+        if (result.type !== "tool_result" || !result.tool_call_id || !result.tool_name) {
+          throw makeWireError("invalid_tool_result", "tool result requires its original call ID and name");
+        }
+        out.push({
+          role: "toolResult", toolCallId: result.tool_call_id, toolName: result.tool_name,
+          content: [{ type: "text", text: result.content }], isError: result.is_error, timestamp: now,
+        });
+      }
+    } else if (msg.role === "system" || msg.role === "developer") {
+      out.push({ role: "system", content: parts.map((p) => p.text).join("\n"), timestamp: now });
     } else {
       const content =
         parts.length === 1 && parts[0].type === "text" ? parts[0].text : parts;
@@ -363,45 +367,19 @@ function normalizeUsageForShenko(piUsage, request) {
   };
 }
 
-async function loadPiAiModule() {
-  const explicit = process.env.SHENKO_PI_AI_MODULE;
-  const candidates = explicit
-    ? [explicit]
-    : ["@earendil-works/pi-ai", "@mariozechner/pi-ai"];
-  const errors = [];
-  for (const specifier of candidates) {
-    try {
-      const target =
-        specifier.startsWith("/") || specifier.startsWith(".")
-          ? pathToFileURL(path.resolve(specifier)).href
-          : specifier;
-      return await import(target);
-    } catch (error) {
-      errors.push(`${specifier}: ${error?.message || String(error)}`);
-    }
+// 使用被冻结的协议选择上游驱动和上下文规范化器。桥接测试可以注入相同流接口。
+async function loadStream(api) {
+  const module = process.env.SHENKO_PI_AI_MODULE || "@earendil-works/pi-ai";
+  const entry = module.startsWith("/") || module.startsWith(".")
+    ? pathToFileURL(path.resolve(module)).href : import.meta.resolve(module);
+  const pi = await import(entry);
+  if (typeof pi.normalizeContext === "function" && typeof pi.createModels === "function") {
+    const driver = await import(new URL(`./api/${api}.js`, entry));
+    return (model, context, options) => driver.stream(model, pi.normalizeContext(context), options);
   }
-  throw new Error(
-    `unable to load pi-ai module (tried ${candidates.join(", ")}): ${errors.join("; ")}`
-  );
-}
-
-function resolveStreamFn(piAi) {
-  if (typeof piAi.streamSimple === "function") {
-    return (model, context, options) => piAi.streamSimple(model, context, options);
-  }
-  if (typeof piAi.stream === "function") {
-    return (model, context, options) => piAi.stream(model, context, options);
-  }
-  if (typeof piAi.createModels === "function") {
-    const models = piAi.createModels();
-    if (typeof models?.streamSimple === "function") {
-      return (model, context, options) => models.streamSimple(model, context, options);
-    }
-    if (typeof models?.stream === "function") {
-      return (model, context, options) => models.stream(model, context, options);
-    }
-  }
-  throw new Error("loaded pi-ai module exports neither streamSimple, stream, nor createModels()");
+  const stream = pi.stream ?? pi.streamSimple;
+  if (typeof stream !== "function") throw new Error("pi-ai module has no provider stream");
+  return stream;
 }
 
 async function readStdinAll() {
@@ -423,18 +401,20 @@ async function main() {
   }
 
   const apiKey = process.env.SHENKO_PI_AI_API_KEY || undefined;
-  const piAi = await loadPiAiModule();
-  const invokeStream = resolveStreamFn(piAi);
+  const api = mapApiProtocol(request.api_protocol);
+  const invokeStream = await loadStream(api);
 
   let onPayloadCalled = false;
   let lastRatelimitHeaders = [];
   let lastHttpFailure = null;
+  let rawResponseBody;
   let wireErrorCaptured = null;
 
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (input, init = {}) => {
     const nextInit = { ...init, redirect: "manual" };
-    const headers = new Headers(nextInit.headers || undefined);
+    const headers = new Headers(input instanceof Request ? input.headers : undefined);
+    new Headers(nextInit.headers).forEach((value, key) => headers.set(key, value));
     if (request.auth_method === "none") {
       headers.delete("authorization");
       headers.delete("x-api-key");
@@ -482,7 +462,10 @@ async function main() {
     if (quotaHeaders.length > 0) {
       lastRatelimitHeaders = quotaHeaders;
     }
-    if (!response.ok) {
+    if (response.ok) {
+      rawResponseBody = response.clone().text();
+      rawResponseBody.catch(() => {});
+    } else {
       const rawBody = await readBoundedErrorBody(response);
       lastHttpFailure = {
         http_status: response.status,
@@ -505,9 +488,10 @@ async function main() {
   const model = {
     id: request.model,
     name: request.model,
-    api: mapApiProtocol(request.api_protocol),
+    api,
     provider: request.backend_family || "openai-compatible",
-    baseUrl: request.base_url,
+    baseUrl: api.startsWith("openai-") && !request.base_url.endsWith("/v1")
+      ? `${request.base_url}/v1` : request.base_url,
     reasoning: Boolean(
       mappedCompat?.supportsReasoningEffort || mappedCompat?.thinkingFormat
     ),
@@ -519,18 +503,27 @@ async function main() {
     ...(mappedCompat ? { compat: mappedCompat } : {}),
   };
 
+  const tools = convertTools(request.tools);
   const context = {
     systemPrompt: request.system_prompt || undefined,
     messages: convertMessages(request.messages, model),
-    ...(convertTools(request.tools) ? { tools: convertTools(request.tools) } : {}),
+    ...(tools ? { tools } : {}),
   };
 
   const options = {
-    apiKey: apiKey ?? (request.auth_method === "none" ? "" : undefined),
-    maxTokens: request.max_tokens,
+    // OpenAI SDK 在构造客户端时要求一个值。无鉴权绑定在 fetch 处移除整个请求头。
+    apiKey: apiKey ?? (request.auth_method === "none" ? "unused" : undefined),
+    maxRetries: 0,
+    fetch: globalThis.fetch,
+    maxTokens: request.max_tokens ?? undefined,
     headers: Object.keys(modelHeaders).length > 0 ? modelHeaders : undefined,
     onPayload: (payload) => {
       onPayloadCalled = true;
+      if (request.max_tokens == null && api.startsWith("openai-")) {
+        delete payload.max_tokens;
+        delete payload.max_completion_tokens;
+        delete payload.max_output_tokens;
+      }
       try {
         return mergeNativeOptions(payload, request.native_options);
       } catch (err) {
@@ -565,25 +558,27 @@ async function main() {
             emit({ event: "reasoning_delta", text: event.delta });
           }
           break;
-        case "toolcall_start": {
-          const idx = Number.isInteger(event.contentIndex) ? event.contentIndex : activeToolCalls.size;
-          const block = event.partial?.content?.[idx];
-          const id = typeof block?.id === "string" ? block.id : `tool_${idx}`;
-          const name = typeof block?.name === "string" ? block.name : "";
-          activeToolCalls.set(idx, { id, name });
-          emit({ event: "tool_use_start", index: idx, id, name });
-          break;
-        }
-        case "toolcall_delta": {
-          const idx = Number.isInteger(event.contentIndex) ? event.contentIndex : 0;
-          if (typeof event.delta === "string" && event.delta.length > 0) {
+        case "toolcall_start":
+        case "toolcall_delta":
+        case "toolcall_end": {
+          const idx = event.contentIndex;
+          if (!Number.isSafeInteger(idx) || idx < 0) throw new Error("pi-ai tool call without contentIndex");
+          const block = event.toolCall ?? event.partial?.content?.[idx];
+          const call = activeToolCalls.get(idx) ?? { id: "", name: "", arguments: "" };
+          if ((call.id && block?.id && call.id !== block.id) || (call.name && block?.name && call.name !== block.name)) {
+            throw new Error("pi-ai changed the identity of an active tool call");
+          }
+          if ((block?.id && !call.id) || (block?.name && !call.name)) {
+            call.id ||= block.id ?? "";
+            call.name ||= block.name ?? "";
+            emit({ event: "tool_use_start", index: idx, id: call.id, name: call.name });
+          }
+          if (event.type === "toolcall_delta" && event.delta) {
+            call.arguments += event.delta;
             emit({ event: "tool_use_delta", index: idx, partial_json: event.delta });
           }
-          break;
-        }
-        case "toolcall_end": {
-          const idx = Number.isInteger(event.contentIndex) ? event.contentIndex : 0;
-          emit({ event: "tool_use_stop", index: idx });
+          if (event.type === "toolcall_end") emit({ event: "tool_use_stop", index: idx });
+          activeToolCalls.set(idx, call);
           break;
         }
         case "done":
@@ -677,7 +672,12 @@ async function main() {
     content: accumulatedText,
     reasoning: accumulatedReasoning.length > 0 ? accumulatedReasoning : null,
     usage,
-    raw_response: JSON.stringify(finalMessage),
+    // 以 SDK 终局确定成员和身份，保留参数原字节供主体执行前严格校验。
+    tool_calls: finalBlocks.flatMap((block, index) => block.type === "toolCall" ? [{
+      id: block.id, name: block.name,
+      arguments: activeToolCalls.get(index)?.arguments || JSON.stringify(block.arguments),
+    }] : []),
+    raw_response: rawResponseBody ? await rawResponseBody : JSON.stringify(finalMessage),
     ratelimit_headers: lastRatelimitHeaders,
     citations: [],
   });

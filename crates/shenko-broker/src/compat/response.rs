@@ -1306,20 +1306,27 @@ impl StreamAccumulator {
     }
 
     /// Feed one decoded SSE frame, publish its normalized events to `publisher`,
-    /// and retain its verbatim raw payload.
+    /// and retain its verbatim raw payload. Returns true when the model produced output.
     pub fn push_frame(
         &mut self,
         frame: &SseFrame,
         publisher: &BoundedStreamPublisher,
         now_ms: i64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let mut progressed = false;
         self.raw_frames.push(frame.data.clone());
         self.capture_anthropic_citation_delta(frame);
         for event in parse_stream_frame_with_profile(self.protocol, frame, self.profile.as_ref())? {
             self.events += 1;
             match &event {
-                StreamEvent::TextDelta { text } => self.content.push_str(text),
-                StreamEvent::ReasoningDelta { text } => self.reasoning.push_str(text),
+                StreamEvent::TextDelta { text } => {
+                    progressed |= !text.is_empty();
+                    self.content.push_str(text);
+                }
+                StreamEvent::ReasoningDelta { text } => {
+                    progressed |= !text.is_empty();
+                    self.reasoning.push_str(text);
+                }
                 StreamEvent::ToolUseStart { index, id, name } => {
                     self.saw_tool_calls = true;
                     let entry = self.tool_calls.entry(*index).or_insert_with(|| ProviderToolCall {
@@ -1327,6 +1334,7 @@ impl StreamAccumulator {
                         name: String::new(),
                         arguments: String::new(),
                     });
+                    progressed |= (!id.is_empty() && entry.id != *id) || (!name.is_empty() && entry.name != *name);
                     if !id.is_empty() {
                         entry.id = id.clone();
                     }
@@ -1344,6 +1352,7 @@ impl StreamAccumulator {
                         name: String::new(),
                         arguments: String::new(),
                     });
+                    progressed |= !partial_json.is_empty();
                     entry.arguments.push_str(partial_json);
                 }
                 StreamEvent::MessageStop { stop_reason } => {
@@ -1359,7 +1368,7 @@ impl StreamAccumulator {
             publisher.push(event, now_ms)?;
             self.batches += 1;
         }
-        Ok(())
+        Ok(progressed)
     }
 
     fn capture_anthropic_citation_delta(&mut self, frame: &SseFrame) {

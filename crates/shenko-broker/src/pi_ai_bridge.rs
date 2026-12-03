@@ -253,7 +253,7 @@ impl PiAiBridgeProvider {
             }
         };
 
-        let profile = ProviderProfile {
+        let mut profile = ProviderProfile {
             profile_id: format!("pi_ai.{}", backend_family.as_str()),
             revision: 1,
             backend_family,
@@ -261,7 +261,8 @@ impl PiAiBridgeProvider {
             endpoint_origin: base_url,
             model_id: model,
             api_version: is_anthropic.then(|| ANTHROPIC_API_VERSION.to_string()),
-            sdk: None,
+            sdk: Some(crate::profile::SdkBinding { name: "@earendil-works/pi-ai".into(), version: "1.7.0".into(),
+                default_auth: if is_anthropic { AuthMethod::ApiKeyHeader } else { AuthMethod::Bearer } }),
             request_schema_revision: 1,
             response_schema_revision: 1,
             gateway_profile: None,
@@ -273,7 +274,8 @@ impl PiAiBridgeProvider {
             resource_domain_id: "unclassified.pi_ai".into(),
             engine_incarnation: None,
             default_max_tokens: DEFAULT_MAX_TOKENS,
-            serializer_revision: 1,
+            serializer_revision: 2,
+            local_request_timeout_ms: None,
             process_generation: None,
             api_protocol,
             compat: None,
@@ -287,12 +289,13 @@ impl PiAiBridgeProvider {
         {
             config = config.with_pi_ai_module(module);
         }
-        if let Ok(raw_timeout) = std::env::var("SHENKO_PI_AI_TIMEOUT_MS") {
+        if let Ok(raw_timeout) = std::env::var("SHENKO_PI_AI_TIMEOUT_MS").or_else(|_| std::env::var("SHENKO_LOCAL_MODEL_REQUEST_TIMEOUT_MS")) {
             let timeout_ms: u64 = raw_timeout
                 .parse()
                 .context("SHENKO_PI_AI_TIMEOUT_MS must be integer milliseconds")?;
             config = config.with_timeout_ms(timeout_ms)?;
         }
+        profile.local_request_timeout_ms = Some(config.timeout_ms);
         Self::new(profile, api_key, config)
     }
 
@@ -352,9 +355,7 @@ impl PiAiBridgeProvider {
     ) -> BridgeRequest {
         let protocol = ApiProtocol::from_profile(&self.profile);
         let auth_method = self.profile.effective_auth();
-        let max_tokens = payload
-            .max_tokens
-            .unwrap_or(self.profile.default_max_tokens);
+        let max_tokens = self.binding().effective_wire_max_tokens(payload.max_tokens);
         BridgeRequest {
             schema_version: BRIDGE_SCHEMA_VERSION,
             mode: mode.to_string(),
@@ -438,253 +439,253 @@ impl PiAiBridgeProvider {
             .take()
             .ok_or_else(|| anyhow!("pi-ai bridge stderr pipe unavailable"))?;
 
-        let timeout = Duration::from_millis(self.config.timeout_ms);
-        let run = async {
+        let mut progress = crate::compat::StreamProgressDeadline::new(Some(Duration::from_millis(self.config.timeout_ms)));
+        progress.wait(async {
             stdin.write_all(serialized_request.as_bytes()).await?;
             stdin.write_all(b"\n").await?;
             stdin.shutdown().await?;
-            drop(stdin);
+            Ok::<(), std::io::Error>(())
+        }).await??;
+        drop(stdin);
 
-            let mut stdout_lines = BufReader::new(stdout).lines();
-            let mut stderr_bytes: Vec<u8> = Vec::new();
-            let mut stderr_buf = [0u8; 1024];
-            let mut stderr_open = true;
+        let mut stdout_lines = BufReader::new(stdout).lines();
+        let mut stderr_bytes: Vec<u8> = Vec::new();
+        let mut stderr_buf = [0u8; 1024];
+        let mut stderr_open = true;
 
-            let mut streamed_content = String::new();
-            let mut streamed_reasoning = String::new();
-            let mut streamed_tool_calls: std::collections::BTreeMap<u32, crate::request::ProviderToolCall> =
-                std::collections::BTreeMap::new();
-            let mut latest_usage: Option<TokenUsage> = None;
-            let mut done_payload: Option<BridgeDone> = None;
-            let mut events: u64 = 0;
-            let mut batches: u64 = 0;
+        let mut streamed_content = String::new();
+        let mut streamed_reasoning = String::new();
+        let mut streamed_tool_calls: std::collections::BTreeMap<u32, crate::request::ProviderToolCall> =
+            std::collections::BTreeMap::new();
+        let mut latest_usage: Option<TokenUsage> = None;
+        let mut done_payload: Option<BridgeDone> = None;
+        let mut events: u64 = 0;
+        let mut batches: u64 = 0;
 
-            loop {
-                tokio::select! {
-                    _line = stdout_lines.next_line() => {
-                        let Some(line) = _line? else {
-                            break;
-                        };
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
-                            continue;
+        loop {
+            tokio::select! {
+                _line = progress.wait(stdout_lines.next_line()) => {
+                    let Some(line) = _line?? else {
+                        break;
+                    };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let event: BridgeEvent = serde_json::from_str(trimmed)
+                        .context("pi-ai bridge emitted invalid JSONL frame")?;
+                    match event {
+                        BridgeEvent::TextDelta { text } => {
+                            if !text.is_empty() { progress.renew(); }
+                            streamed_content.push_str(&text);
+                            events += 1;
+                            if let Some(pub_sink) = publisher {
+                                pub_sink.push(StreamEvent::TextDelta { text }, now_ms())?;
+                                batches += 1;
+                            }
                         }
-                        let event: BridgeEvent = serde_json::from_str(trimmed)
-                            .context("pi-ai bridge emitted invalid JSONL frame")?;
-                        match event {
-                            BridgeEvent::TextDelta { text } => {
-                                streamed_content.push_str(&text);
-                                events += 1;
-                                if let Some(pub_sink) = publisher {
-                                    pub_sink.push(StreamEvent::TextDelta { text }, now_ms())?;
-                                    batches += 1;
-                                }
+                        BridgeEvent::ReasoningDelta { text } => {
+                            if !text.is_empty() { progress.renew(); }
+                            streamed_reasoning.push_str(&text);
+                            events += 1;
+                            if let Some(pub_sink) = publisher {
+                                pub_sink.push(StreamEvent::ReasoningDelta { text }, now_ms())?;
+                                batches += 1;
                             }
-                            BridgeEvent::ReasoningDelta { text } => {
-                                streamed_reasoning.push_str(&text);
-                                events += 1;
-                                if let Some(pub_sink) = publisher {
-                                    pub_sink.push(StreamEvent::ReasoningDelta { text }, now_ms())?;
-                                    batches += 1;
+                        }
+                        BridgeEvent::ToolUseStart { index, id, name } => {
+                            let entry = streamed_tool_calls.entry(index).or_insert_with(|| {
+                                crate::request::ProviderToolCall {
+                                    id: String::new(),
+                                    name: String::new(),
+                                    arguments: String::new(),
                                 }
+                            });
+                            ensure!((entry.id.is_empty() || id.is_empty() || id == entry.id)
+                                && (entry.name.is_empty() || name.is_empty() || name == entry.name),
+                                "pi-ai bridge changed an active tool identity");
+                            if (!id.is_empty() && id != entry.id) || (!name.is_empty() && name != entry.name) { progress.renew(); }
+                            if !id.is_empty() {
+                                entry.id = id.clone();
                             }
-                            BridgeEvent::ToolUseStart { index, id, name } => {
-                                let entry = streamed_tool_calls.entry(index).or_insert_with(|| {
-                                    crate::request::ProviderToolCall {
-                                        id: String::new(),
-                                        name: String::new(),
-                                        arguments: String::new(),
-                                    }
-                                });
-                                if !id.is_empty() {
-                                    entry.id = id.clone();
+                            if !name.is_empty() {
+                                entry.name = name.clone();
+                            }
+                            events += 1;
+                            if let Some(pub_sink) = publisher {
+                                pub_sink.push(
+                                    StreamEvent::ToolUseStart { index, id, name },
+                                    now_ms(),
+                                )?;
+                                batches += 1;
+                            }
+                        }
+                        BridgeEvent::ToolUseDelta { index, partial_json } => {
+                            let entry = streamed_tool_calls.entry(index).or_insert_with(|| {
+                                crate::request::ProviderToolCall {
+                                    id: String::new(),
+                                    name: String::new(),
+                                    arguments: String::new(),
                                 }
-                                if !name.is_empty() {
-                                    entry.name = name.clone();
-                                }
+                            });
+                            if !partial_json.is_empty() { progress.renew(); }
+                            entry.arguments.push_str(&partial_json);
+                            events += 1;
+                            if let Some(pub_sink) = publisher {
+                                pub_sink.push(
+                                    StreamEvent::ToolUseDelta { index, partial_json },
+                                    now_ms(),
+                                )?;
+                                batches += 1;
+                            }
+                        }
+                        BridgeEvent::ToolUseStop { index } => {
+                            events += 1;
+                            if let Some(pub_sink) = publisher {
+                                pub_sink.push(StreamEvent::ToolUseStop { index }, now_ms())?;
+                                batches += 1;
+                            }
+                        }
+                        BridgeEvent::Usage { usage } => {
+                            let sanitized = sanitize_usage(&self.profile, usage);
+                            latest_usage = Some(sanitized.clone());
+                            events += 1;
+                            if let Some(pub_sink) = publisher {
+                                pub_sink.push(StreamEvent::Usage { usage: sanitized }, now_ms())?;
+                                batches += 1;
+                            }
+                        }
+                        BridgeEvent::Warning { code, detail } => {
+                            events += 1;
+                            if let Some(pub_sink) = publisher {
+                                pub_sink.push(StreamEvent::Warning { code, detail }, now_ms())?;
+                                batches += 1;
+                            }
+                        }
+                        BridgeEvent::WireError { code, detail } => {
+                            return Err(map_bridge_wire_error(&code, detail).into());
+                        }
+                        BridgeEvent::HttpRejection {
+                            http_status,
+                            raw_body,
+                            ratelimit_headers,
+                        } => {
+                            let headers = filter_quota_headers(ratelimit_headers);
+                            if let Ok(status) = reqwest::StatusCode::from_u16(http_status)
+                                && let Some(rejection) = ProviderRejection::from_status_with_body(
+                                    status,
+                                    headers,
+                                    raw_body.clone(),
+                                )
+                            {
+                                return Err(rejection.into());
+                            }
+                            return Err(ProviderHttpError {
+                                provider: "pi-ai bridge",
+                                http_status,
+                                raw_body,
+                            }
+                            .into());
+                        }
+                        BridgeEvent::HttpError {
+                            http_status,
+                            raw_body,
+                        } => {
+                            return Err(ProviderHttpError {
+                                provider: "pi-ai bridge",
+                                http_status,
+                                raw_body,
+                            }
+                            .into());
+                        }
+                        BridgeEvent::Done(done) => {
+                            if !done.stop_reason.is_empty() {
                                 events += 1;
                                 if let Some(pub_sink) = publisher {
                                     pub_sink.push(
-                                        StreamEvent::ToolUseStart { index, id, name },
+                                        StreamEvent::MessageStop {
+                                            stop_reason: done.stop_reason.clone(),
+                                        },
                                         now_ms(),
                                     )?;
                                     batches += 1;
                                 }
                             }
-                            BridgeEvent::ToolUseDelta { index, partial_json } => {
-                                let entry = streamed_tool_calls.entry(index).or_insert_with(|| {
-                                    crate::request::ProviderToolCall {
-                                        id: String::new(),
-                                        name: String::new(),
-                                        arguments: String::new(),
-                                    }
-                                });
-                                entry.arguments.push_str(&partial_json);
-                                events += 1;
-                                if let Some(pub_sink) = publisher {
-                                    pub_sink.push(
-                                        StreamEvent::ToolUseDelta { index, partial_json },
-                                        now_ms(),
-                                    )?;
-                                    batches += 1;
-                                }
-                            }
-                            BridgeEvent::ToolUseStop { index } => {
-                                events += 1;
-                                if let Some(pub_sink) = publisher {
-                                    pub_sink.push(StreamEvent::ToolUseStop { index }, now_ms())?;
-                                    batches += 1;
-                                }
-                            }
-                            BridgeEvent::Usage { usage } => {
-                                let sanitized = sanitize_usage(&self.profile, usage);
-                                latest_usage = Some(sanitized.clone());
-                                events += 1;
-                                if let Some(pub_sink) = publisher {
-                                    pub_sink.push(StreamEvent::Usage { usage: sanitized }, now_ms())?;
-                                    batches += 1;
-                                }
-                            }
-                            BridgeEvent::Warning { code, detail } => {
-                                events += 1;
-                                if let Some(pub_sink) = publisher {
-                                    pub_sink.push(StreamEvent::Warning { code, detail }, now_ms())?;
-                                    batches += 1;
-                                }
-                            }
-                            BridgeEvent::WireError { code, detail } => {
-                                return Err(map_bridge_wire_error(&code, detail).into());
-                            }
-                            BridgeEvent::HttpRejection {
-                                http_status,
-                                raw_body,
-                                ratelimit_headers,
-                            } => {
-                                let headers = filter_quota_headers(ratelimit_headers);
-                                if let Ok(status) = reqwest::StatusCode::from_u16(http_status)
-                                    && let Some(rejection) = ProviderRejection::from_status_with_body(
-                                        status,
-                                        headers,
-                                        raw_body.clone(),
-                                    )
-                                {
-                                    return Err(rejection.into());
-                                }
-                                return Err(ProviderHttpError {
-                                    provider: "pi-ai bridge",
-                                    http_status,
-                                    raw_body,
-                                }
-                                .into());
-                            }
-                            BridgeEvent::HttpError {
-                                http_status,
-                                raw_body,
-                            } => {
-                                return Err(ProviderHttpError {
-                                    provider: "pi-ai bridge",
-                                    http_status,
-                                    raw_body,
-                                }
-                                .into());
-                            }
-                            BridgeEvent::Done(done) => {
-                                if !done.stop_reason.is_empty() {
-                                    events += 1;
-                                    if let Some(pub_sink) = publisher {
-                                        pub_sink.push(
-                                            StreamEvent::MessageStop {
-                                                stop_reason: done.stop_reason.clone(),
-                                            },
-                                            now_ms(),
-                                        )?;
-                                        batches += 1;
-                                    }
-                                }
-                                done_payload = Some(*done);
-                            }
+                            ensure!(done_payload.is_none(), "pi-ai bridge sent duplicate terminals");
+                            done_payload = Some(*done);
                         }
                     }
-                    _read = stderr.read(&mut stderr_buf), if stderr_open => {
-                        match _read {
-                            Ok(0) | Err(_) => stderr_open = false,
-                            Ok(n) => {
-                                let remaining = MAX_STDERR_BYTES.saturating_sub(stderr_bytes.len());
-                                if remaining > 0 {
-                                    stderr_bytes.extend_from_slice(&stderr_buf[..n.min(remaining)]);
-                                }
+                }
+                _read = stderr.read(&mut stderr_buf), if stderr_open => {
+                    match _read {
+                        Ok(0) | Err(_) => stderr_open = false,
+                        Ok(n) => {
+                            let remaining = MAX_STDERR_BYTES.saturating_sub(stderr_bytes.len());
+                            if remaining > 0 {
+                                stderr_bytes.extend_from_slice(&stderr_buf[..n.min(remaining)]);
                             }
                         }
                     }
                 }
             }
+        }
 
-            let status = child.wait().await?;
-            let stderr_note = String::from_utf8_lossy(&stderr_bytes);
-            if !stderr_note.trim().is_empty() {
-                debug!(
-                    exit_code = ?status.code(),
-                    stderr_bytes = stderr_bytes.len(),
-                    "pi-ai bridge wrote stderr diagnostics"
-                );
-            }
+        let status = progress.wait(child.wait()).await??;
+        let stderr_note = String::from_utf8_lossy(&stderr_bytes);
+        if !stderr_note.trim().is_empty() {
+            debug!(
+                exit_code = ?status.code(),
+                stderr_bytes = stderr_bytes.len(),
+                "pi-ai bridge wrote stderr diagnostics"
+            );
+        }
 
-            let Some(done) = done_payload else {
-                warn!(
-                    exit_code = ?status.code(),
-                    "pi-ai bridge ended without terminal done event"
-                );
-                return Err(anyhow!(
-                    "pi-ai bridge exited ({status}) without a terminal done event"
-                ));
-            };
-            if !status.success() {
-                return Err(anyhow!(
-                    "pi-ai bridge exited with non-zero status ({status}) after done event"
-                ));
-            }
-
-            let content = if !streamed_content.is_empty() {
-                streamed_content
-            } else {
-                done.content.unwrap_or_default()
-            };
-            let reasoning = if !streamed_reasoning.is_empty() {
-                Some(streamed_reasoning)
-            } else {
-                done.reasoning.filter(|text| !text.is_empty())
-            };
-            let usage = done
-                .usage
-                .map(|usage| sanitize_usage(&self.profile, usage))
-                .or(latest_usage);
-            let ratelimit_headers = filter_quota_headers(done.ratelimit_headers);
-
-            let response = InferenceResponse {
-                content,
-                reasoning,
-                stop_reason: done.stop_reason,
-                raw_response: done.raw_response,
-                usage,
-                ratelimit_headers,
-                citations: done.citations,
-                tool_calls: streamed_tool_calls.into_values().collect(),
-            };
-            Ok(BridgeRunOutcome {
-                response,
-                events,
-                batches,
-            })
+        let Some(done) = done_payload else {
+            warn!(
+                exit_code = ?status.code(),
+                "pi-ai bridge ended without terminal done event"
+            );
+            return Err(anyhow!(
+                "pi-ai bridge exited ({status}) without a terminal done event"
+            ));
         };
+        if !status.success() {
+            return Err(anyhow!(
+                "pi-ai bridge exited with non-zero status ({status}) after done event"
+            ));
+        }
 
-        tokio::time::timeout(timeout, run)
-            .await
-            .map_err(|_| {
-                anyhow!(
-                    "pi-ai bridge timed out after {} ms; remote completion is unknown",
-                    self.config.timeout_ms
-                )
-            })?
+        let content = if !streamed_content.is_empty() {
+            streamed_content
+        } else {
+            done.content.unwrap_or_default()
+        };
+        let reasoning = if !streamed_reasoning.is_empty() {
+            Some(streamed_reasoning)
+        } else {
+            done.reasoning.filter(|text| !text.is_empty())
+        };
+        let usage = done
+            .usage
+            .map(|usage| sanitize_usage(&self.profile, usage))
+            .or(latest_usage);
+        let ratelimit_headers = filter_quota_headers(done.ratelimit_headers);
+
+        let response = InferenceResponse {
+            content,
+            reasoning,
+            stop_reason: done.stop_reason,
+            raw_response: done.raw_response,
+            usage,
+            ratelimit_headers,
+            citations: done.citations,
+            tool_calls: done.tool_calls.unwrap_or_else(|| streamed_tool_calls.into_values().collect()),
+        };
+        Ok(BridgeRunOutcome {
+            response,
+            events,
+            batches,
+        })
     }
 }
 
@@ -829,7 +830,7 @@ struct BridgeRequest {
     has_cache_write_mapping: bool,
     system_prompt: String,
     messages: Vec<BridgeMessage>,
-    max_tokens: u64,
+    max_tokens: Option<u64>,
     tools: Vec<serde_json::Value>,
     native_options: BTreeMap<String, serde_json::Value>,
 }
@@ -852,6 +853,8 @@ impl BridgeMessage {
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum BridgePart {
+    ToolCall { id: String, name: String, arguments: serde_json::Value },
+    ToolResult { tool_call_id: String, tool_name: String, content: String, is_error: bool },
     Thinking { text: String },
     Text {
         text: String,
@@ -883,6 +886,12 @@ enum BridgePart {
 impl BridgePart {
     fn from_inference(part: &InferencePart) -> Self {
         match part {
+            InferencePart::ToolCall { id, name, arguments } => Self::ToolCall {
+                id: id.clone(), name: name.clone(), arguments: arguments.clone(),
+            },
+            InferencePart::ToolResult { tool_call_id, tool_name, content, is_error } => Self::ToolResult {
+                tool_call_id: tool_call_id.clone(), tool_name: tool_name.clone(), content: content.clone(), is_error: *is_error,
+            },
             InferencePart::Text { text } => Self::Text { text: text.clone() },
             InferencePart::Thinking { text } => Self::Thinking { text: text.clone() },
             InferencePart::Image { media_type, bytes } => Self::Image {
@@ -928,6 +937,8 @@ impl BridgePart {
 
 #[derive(Debug, Deserialize)]
 struct BridgeDone {
+    #[serde(default)]
+    tool_calls: Option<Vec<crate::request::ProviderToolCall>>,
     stop_reason: String,
     #[serde(default)]
     content: Option<String>,

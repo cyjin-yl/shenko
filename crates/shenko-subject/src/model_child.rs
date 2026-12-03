@@ -1448,38 +1448,19 @@ impl ModelChildHandler {
         }
         // The transcript stays bounded: the oldest exchange is dropped first,
         // the opening goal is never dropped.
-        let mut total: usize = messages
-            .iter()
-            .map(|message| {
-                message
-                    .parts
-                    .iter()
-                    .map(|part| match part {
-                        InferencePart::Text { text } | InferencePart::Thinking { text } => text.len(),
-                        InferencePart::Image { .. } => 0,
-                        InferencePart::Document { .. }
-                        | InferencePart::Citation { .. }
-                        | InferencePart::SearchResult { .. } => 0,
-                    })
-                    .sum::<usize>()
-            })
-            .sum();
-        let mut index = 1;
-        while total > MAX_TRANSCRIPT_BYTES && index < messages.len() {
-            total = total.saturating_sub(
-                messages[index]
-                    .parts
-                    .iter()
-                    .map(|part| match part {
-                        InferencePart::Text { text } | InferencePart::Thinking { text } => text.len(),
-                        InferencePart::Image { .. } => 0,
-                        InferencePart::Document { .. }
-                        | InferencePart::Citation { .. }
-                        | InferencePart::SearchResult { .. } => 0,
-                    })
-                    .sum::<usize>(),
-            );
-            messages.remove(index);
+        let message_bytes = |message: &InferenceMessage| message.parts.iter().map(|part| match part {
+            InferencePart::Text { text } | InferencePart::Thinking { text } => text.len(),
+            InferencePart::ToolCall { .. } | InferencePart::ToolResult { .. } =>
+                serde_json::to_vec(part).map_or(MAX_TRANSCRIPT_BYTES + 1, |bytes| bytes.len()),
+            _ => 0,
+        }).sum::<usize>();
+        let mut total: usize = messages.iter().map(message_bytes).sum();
+        while total > MAX_TRANSCRIPT_BYTES && messages.len() > 1 {
+            total = total.saturating_sub(message_bytes(&messages.remove(1)));
+            // 调用和它的所有回执属于同一轮历史，一起移出窗口。
+            while messages.get(1).is_some_and(|message| message.role == "tool") {
+                total = total.saturating_sub(message_bytes(&messages.remove(1)));
+            }
         }
         messages
     }

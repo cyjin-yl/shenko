@@ -100,7 +100,7 @@ export function streamSimple(model, context, options = {}) {
     if (options.apiKey) {
       headers.authorization = `Bearer ${options.apiKey}`;
     }
-    const response = await fetch(`${model.baseUrl}/v1/chat/completions`, {
+    const response = await fetch(`${model.baseUrl}/chat/completions`, {
       method: "POST",
       headers,
       body: JSON.stringify(payload),

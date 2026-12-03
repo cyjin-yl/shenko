@@ -795,6 +795,7 @@ mod tests {
             engine_incarnation: incarnation.map(str::to_string),
             default_max_tokens: 1024,
             serializer_revision: 1,
+            local_request_timeout_ms: None,
             process_generation: None,
             api_protocol: None,
             compat: None,

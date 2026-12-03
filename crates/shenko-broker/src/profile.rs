@@ -278,6 +278,9 @@ pub struct ProviderProfile {
     pub default_max_tokens: u64,
     #[serde(default)]
     pub serializer_revision: u32,
+    /// Explicit local HTTP observation window, including for a declared compat profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_request_timeout_ms: Option<u64>,
     /// Present only for a binding executed by an installed Code provider
     /// process. It is compared with every other field of this profile, so two
     /// installations that share transport metadata cannot serve one another.
@@ -374,6 +377,7 @@ impl ProviderProfile {
             && self.engine_incarnation == other.engine_incarnation
             && self.default_max_tokens == other.default_max_tokens
             && self.serializer_revision == other.serializer_revision
+            && self.local_request_timeout_ms == other.local_request_timeout_ms
             && self.process_generation == other.process_generation
             && self.api_protocol == other.api_protocol
             && self.compat == other.compat
@@ -544,6 +548,7 @@ pub mod native_backends {
             engine_incarnation: None,
             default_max_tokens: super::default_max_tokens(),
             serializer_revision: 1,
+            local_request_timeout_ms: None,
             process_generation: None,
             api_protocol: None,
             compat: None,
