@@ -41,8 +41,8 @@ use crate::{
 const CODEC: &str = "store-native-arm-transition";
 
 /// 从首个 claim 准入的 T1 只检查该任务自己的发布意图。
-pub(crate) fn uses_publication_predicate(reference: &ObjectRef) -> bool {
-    reference.codec.name == CODEC && matches!(reference.codec.major, 8 | 9)
+pub(crate) fn uses_publication_predicate(codec: &shenko_types::object::SchemaRef) -> bool {
+    codec.name == CODEC && matches!(codec.major, 8 | 9)
 }
 
 /// Only new direct T1 codecs may follow ordinary S1 progress. Retained plans
@@ -282,7 +282,7 @@ fn json_row<T: serde::de::DeserializeOwned>(
 impl ArmTransition {
     fn read_selectors(&self, reference: &ObjectRef) -> Vec<NativeReadSelector> {
         if self.rows.schema_version == NATIVE_DIRECT_COMPLETION_READ_SCHEMA {
-            self.plan.direct_read_selectors(&self.rows.original_head, uses_publication_predicate(reference))
+            self.plan.direct_read_selectors(&self.rows.original_head, uses_publication_predicate(&reference.codec))
         } else {
             self.plan.read_selectors().to_vec()
         }

@@ -95,7 +95,7 @@ pub(crate) fn validate_manifest_schema(manifest: &CognitionManifest) -> Result<(
         object.codec.name == crate::native_transition::CODEC
             && object.codec.major == crate::native_transition::DIRECT_COMPLETION_CODEC_MAJOR),
         "schema-{} archive cannot carry direct native T2 codec 6", manifest.schema);
-    ensure!(manifest.schema >= 16 || !manifest.objects.iter().any(crate::arming_transition::uses_publication_predicate),
+    ensure!(manifest.schema >= 16 || !manifest.objects.iter().any(|object| crate::arming_transition::uses_publication_predicate(&object.codec)),
         "schema-{} archive cannot carry native arm codec 8/9", manifest.schema);
     // Flags preserve historical duplicate declarations without allocating or
     // mistaking a repeated class for its missing companion.
