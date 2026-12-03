@@ -758,15 +758,18 @@ impl NativeChildService {
     /// frozen kind/version. The registry supplies the callable address even
     /// when the handler's usage text omits it.
     pub fn installed_prompt_sections(&self) -> Vec<String> {
+        self.prompt_definitions().into_iter().map(|(_, section)| section).collect()
+    }
+
+    pub(crate) fn prompt_definitions(&self) -> Vec<(String, String)> {
         let registry = self.registry.read();
         registry.current.iter().filter_map(|((kind, version), digest)| {
                 let registered = registry.handlers.get(&(kind.clone(), *version, digest.clone()))?;
                 let descriptor = &registered.descriptor;
                 descriptor.prompt_section.as_ref().map(|section| {
-                    format!(
-                        "[delegate:{}:{}] 后接该定义的 JSON 输入。\n{section}",
-                        descriptor.kind, descriptor.definition_version
-                    )
+                    let source = format!("{}@{}", descriptor.kind, descriptor.definition_version);
+                    (source, format!("[delegate:{}:{}] 后接该定义的 JSON 输入。\n{section}",
+                        descriptor.kind, descriptor.definition_version))
                 })
             })
             .collect()

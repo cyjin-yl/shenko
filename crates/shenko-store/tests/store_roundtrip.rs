@@ -4812,7 +4812,7 @@ fn s1_dialogue_inbox_decode_failure_rolls_back_ordinary_and_captured_writes() ->
                 intent_id: EntityId::new(), target_task_id, message: message.into(),
                 in_reply_to: None, direction: DialogueDirection::ToChild,
             };
-            decision.output.controls.push(OutputControl {
+            decision.output.controls.push(OutputControl { tool_call: None,
                 action_id: intent.intent_id, spans: vec![],
                 action: OutputAction::Dialogue { spec: DialogueSpec {
                     target_task_id, message: message.into(), in_reply_to: None,
@@ -5086,7 +5086,7 @@ fn branch_fork_preserves_committed_lineage_monotonic_steps_dispositions_and_insp
     let sse_raw = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"思考过程A\"}}]}\ndata: [DONE]\n";
     let outcome = SubjectModelOutcome {
         schema_version: 2,
-        request_id: req_id,
+        tool_calls: vec![], request_id: req_id,
         result_ref: res_ref.clone(),
         stop_reason: "stop".into(),
         raw_response: sse_raw.into(),
@@ -5249,7 +5249,7 @@ fn branch_fork_preserves_committed_lineage_monotonic_steps_dispositions_and_insp
     let child_out_ref = store.cas.seal_object(
         &serde_json::to_vec(&SubjectModelOutcome {
             schema_version: 2,
-            request_id: child_req,
+            tool_calls: vec![], request_id: child_req,
             result_ref: child_res_ref.clone(),
             stop_reason: "end_turn".into(),
             raw_response: r#"{"stop_reason":"end_turn"}"#.into(),

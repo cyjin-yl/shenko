@@ -1,4 +1,5 @@
 import { text as t } from './messages';
+import { timelinePartTime } from './projection';
 import type { Submission, TaskSummary, TimelinePart, UiNode, UiProjection, WebAttachmentRef } from './projection';
 
 /**
@@ -197,14 +198,12 @@ registerThreadSource({
         const part = entry.props.part as TimelinePart;
         if (part.committed && replySteps.has(part.step_id)) {
           flushQuiet();
-          // observed_at is transport/replay arrival, not when the subject
-          // wrote this message. No historical wall clock is supplied here.
-          messages.push({ key: entry.node_id, from: subject, kind: 'message', text: part.content, node: entry });
+          messages.push({ key: entry.node_id, from: subject, kind: 'message', at: timelinePartTime(part, projection.steps_inspect?.[part.step_id]), text: part.content, node: entry });
         } else if (!part.committed && part.stream_id && !part.terminal && (replySteps.has(part.step_id) || hasPendingDirectSubmission)) {
           // Real durable streamed text for an owner direct reply only; background
           // or external-channel streams stay in Inspect and never leak into the
           // owner direct chat preview.
-          messages.push({ key: entry.node_id, from: subject, kind: 'message', text: part.content, tone: 'pending', node: entry });
+          messages.push({ key: entry.node_id, from: subject, kind: 'message', at: timelinePartTime(part, projection.steps_inspect?.[part.step_id]), text: part.content, tone: 'pending', node: entry });
         } else {
           quiet += 1;
           quietKey = entry.node_id;

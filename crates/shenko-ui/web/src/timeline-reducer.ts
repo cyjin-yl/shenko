@@ -74,6 +74,8 @@ export class TimelineReducer {
       // task list behind the IM threads and Inspect branches follows it.
       this.effects.scheduleTaskRefresh();
     }
+    const recordedAt = typeof data.recorded_at === 'string' && Number.isFinite(Date.parse(data.recorded_at))
+      ? data.recorded_at : undefined;
     const stepId = typeof data.step_id === 'string' ? data.step_id : data.message_id;
     const correction = data.part_id === 'text/0' ? this.state.timeline.find((part) =>
       part.committed && this.isCorrectedText(part) &&
@@ -126,6 +128,7 @@ export class TimelineReducer {
           // render a committed step with its tail missing.
           streamed.content = data.content;
           streamed.next_chunk_seq = Math.max(streamed.next_chunk_seq, 1);
+          streamed.recorded_at = recordedAt;
           streamed.commit_ref = data.commit_ref;
           if (validRevision(data.commit_seq)) streamed.commit_seq = data.commit_seq;
           streamed.part_revision = data.part_revision;
@@ -144,6 +147,7 @@ export class TimelineReducer {
         // supersedes it, never appends to it.
         streamed.content = data.content;
         streamed.next_chunk_seq = Math.max(streamed.next_chunk_seq, data.chunk_seq + 1);
+        streamed.recorded_at = recordedAt;
         streamed.commit_ref = data.commit_ref;
         if (validRevision(data.commit_seq)) streamed.commit_seq = data.commit_seq;
         streamed.part_revision = data.part_revision;
@@ -183,7 +187,10 @@ export class TimelineReducer {
       return;
     }
     const chunkSeq = data.chunk_seq;
-    if (existing && !isStream && validRevision(data.commit_seq)) existing.commit_seq = data.commit_seq;
+    if (existing && !isStream) {
+      if (validRevision(data.commit_seq)) existing.commit_seq = data.commit_seq;
+      if (recordedAt) existing.recorded_at = recordedAt;
+    }
     if (existing && chunkSeq < existing.next_chunk_seq) {
       // Committed replay and reconnect duplicates are idempotent. No
       // browser-visible step counter substitutes for message/part identity.
@@ -235,6 +242,7 @@ export class TimelineReducer {
         commit_ref: data.commit_ref,
         ...(validRevision(data.commit_seq) ? { commit_seq: data.commit_seq } : {}),
         observed_at: typeof data.observed_at === 'string' ? data.observed_at : '',
+        recorded_at: recordedAt,
         ...(typeof data.reasoning === 'string' ? { reasoning: data.reasoning } : {}),
         ...(typeof data.stream_id === 'string' ? { stream_id: data.stream_id } : {}),
         ...(typeof data.request_id === 'string' ? { request_id: data.request_id } : {}),

@@ -1892,7 +1892,7 @@ fn paused_catchup_preserves_source_creation_times_for_a_later_successor() {
     ).unwrap().object;
     step.model_result_ref = Some(raw.clone());
     step.model_outcome_ref = Some(seal(&fixture.store, &serde_json::to_value(SubjectModelOutcome {
-        schema_version: 2, request_id: step.active_request_id.unwrap(), result_ref: raw.clone(),
+        schema_version: 2, tool_calls: vec![], request_id: step.active_request_id.unwrap(), result_ref: raw.clone(),
         stop_reason: "end_turn".into(), raw_response: "fixture result".into(), usage: None,
     }).unwrap()));
     step.state = SubjectStepState::ResultRecorded;
@@ -2724,7 +2724,7 @@ async fn ab_takeover_and_rollback_preserves_b_facts_verifies_sealed_custody_and_
     ).unwrap().object;
     step.model_result_ref = Some(raw.clone());
     step.model_outcome_ref = Some(seal(&store_b, &serde_json::to_value(SubjectModelOutcome {
-        schema_version: 2, request_id: step.active_request_id.unwrap(), result_ref: raw.clone(),
+        schema_version: 2, tool_calls: vec![], request_id: step.active_request_id.unwrap(), result_ref: raw.clone(),
         stop_reason: "end_turn".into(), raw_response: "fixture result".into(), usage: None,
     }).unwrap()));
     step.state = SubjectStepState::ResultRecorded;

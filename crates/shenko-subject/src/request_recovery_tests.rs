@@ -368,7 +368,7 @@ async fn operator_reconciled_retry_rebinds_s0_across_local_timeout_and_max_token
     let (wires_tx, mut wires_rx) = tokio::sync::mpsc::unbounded_channel();
     let server = tokio::spawn(serve(listener, vec![("200 OK", observing_body())], wires_tx));
 
-    // Pre-upgrade Local binding (request_timeout_ms: None, serializer_revision: 3)
+    // Original Local binding with the default observation window
     // with bounded max_tokens = Some(8192) and live-probed capabilities (as on doesagent).
     let old_provider = LocalModelProvider::new(endpoint.clone(), "reconcile-upgrade".into());
     let old_binding = old_provider.binding();
@@ -419,7 +419,7 @@ async fn operator_reconciled_retry_rebinds_s0_across_local_timeout_and_max_token
     assert_eq!(reconciled.state, SubjectStepState::RetryPending);
     assert_eq!(reconciled.input_plan_ref.as_ref(), Some(&old_plan_ref));
 
-    // Upgraded Local binding (request_timeout_ms: Some(600000), serializer_revision: 4)
+    // Upgraded Local binding (request_timeout_ms: Some(600000), serializer_revision: 5)
     // and unbounded subject max_tokens = None.
     let upgraded_provider = LocalModelProvider::new(endpoint, "reconcile-upgrade".into())
         .with_request_timeout_ms(600_000)
@@ -744,7 +744,7 @@ async fn s1_commit_skips_already_terminally_disposed_lineage_events_in_frozen_s0
         .seal_object(
             &serde_json::to_vec(&SubjectModelOutcome {
                 schema_version: 2,
-                request_id: req_id,
+                tool_calls: vec![], request_id: req_id,
                 result_ref: raw_ref.clone(),
                 stop_reason: "stop".into(),
                 raw_response: r#"{"stop_reason":"stop"}"#.into(),
@@ -843,7 +843,7 @@ async fn s1_commit_skips_already_terminally_disposed_lineage_events_in_frozen_s0
         .seal_object(
             &serde_json::to_vec(&SubjectModelOutcome {
                 schema_version: 2,
-                request_id: strict_input.request_id,
+                tool_calls: vec![], request_id: strict_input.request_id,
                 result_ref: strict_raw_ref.clone(),
                 stop_reason: "stop".into(),
                 raw_response: r#"{"stop_reason":"stop"}"#.into(),

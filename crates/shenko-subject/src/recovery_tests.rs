@@ -181,7 +181,7 @@ fn legacy_zero_without_a_bound_raw_input_count_is_not_observed() {
         .unwrap().object;
     let outcome = SubjectModelOutcome {
         schema_version: 2,
-        request_id: EntityId::new(),
+        tool_calls: vec![], request_id: EntityId::new(),
         result_ref,
         stop_reason: "stop".into(),
         raw_response: raw.into(),
@@ -1442,7 +1442,7 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
     step.model_result_ref = Some(store.cas.seal_object(format!("batch understood\n{acknowledged}").as_bytes(),
         "text/plain", "model_results", "text", 1).unwrap().object);
     step.model_outcome_ref = Some(store.cas.seal_object(&serde_json::to_vec(&SubjectModelOutcome {
-        schema_version: 2, request_id: step.active_request_id.unwrap(),
+        schema_version: 2, tool_calls: vec![], request_id: step.active_request_id.unwrap(),
         result_ref: step.model_result_ref.clone().unwrap(), stop_reason: "end_turn".into(),
         raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(), usage: None,
     }).unwrap(), "application/json", "model_outcomes", "SubjectModelOutcome", 2).unwrap().object);
@@ -2590,7 +2590,7 @@ async fn frozen_input_survives_shutdown_rejection_and_recorded_result_reopen() -
             .seal_object(
                 &serde_json::to_vec(&shenko_types::subject::SubjectModelOutcome {
                     schema_version: 2,
-                    request_id: corrected.active_request_id.unwrap(),
+                    tool_calls: vec![], request_id: corrected.active_request_id.unwrap(),
                     result_ref: corrected.model_result_ref.clone().unwrap(),
                     stop_reason: "end_turn".into(),
                     raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(),
@@ -2710,7 +2710,7 @@ async fn identity_s1_crash_and_concurrent_editor_keep_durable_decision() -> anyh
             .seal_object(
                 &serde_json::to_vec(&shenko_types::subject::SubjectModelOutcome {
                     schema_version: 2,
-                    request_id: step.active_request_id.unwrap(),
+                    tool_calls: vec![], request_id: step.active_request_id.unwrap(),
                     result_ref: step.model_result_ref.clone().unwrap(),
                     stop_reason: "end_turn".into(),
                     raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(),
@@ -2907,7 +2907,7 @@ async fn identity_s1_crash_and_concurrent_editor_keep_durable_decision() -> anyh
             .seal_object(
                 &serde_json::to_vec(&shenko_types::subject::SubjectModelOutcome {
                     schema_version: 2,
-                    request_id: step.active_request_id.unwrap(),
+                    tool_calls: vec![], request_id: step.active_request_id.unwrap(),
                     result_ref: step.model_result_ref.clone().unwrap(),
                     stop_reason: "end_turn".into(),
                     raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(),
@@ -3075,7 +3075,7 @@ async fn native_identity_replacement_is_bound_to_sealed_request() {
             .seal_object(
                 &serde_json::to_vec(&shenko_types::subject::SubjectModelOutcome {
                     schema_version: 2,
-                    request_id: step.active_request_id.unwrap(),
+                    tool_calls: vec![], request_id: step.active_request_id.unwrap(),
                     result_ref: step.model_result_ref.clone().unwrap(),
                     stop_reason: "end_turn".into(),
                     raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(),
@@ -3145,7 +3145,7 @@ fn record_result_with_response(
             .seal_object(
                 &serde_json::to_vec(&SubjectModelOutcome {
                     schema_version: 2,
-                    request_id: step.active_request_id.unwrap(),
+                    tool_calls: vec![], request_id: step.active_request_id.unwrap(),
                     result_ref: raw_ref,
                     stop_reason: "end_turn".into(),
                     raw_response: provider_response.into(),
@@ -5162,7 +5162,7 @@ async fn commit_step_with_policy(
             .seal_object(
                 &serde_json::to_vec(&shenko_types::subject::SubjectModelOutcome {
                     schema_version: 2,
-                    request_id: step.active_request_id.unwrap(),
+                    tool_calls: vec![], request_id: step.active_request_id.unwrap(),
                     result_ref: step.model_result_ref.clone().unwrap(),
                     stop_reason: "end_turn".into(),
                     raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(),
@@ -5372,7 +5372,9 @@ async fn a_policy_request_is_unbound_and_visible_not_blocked() -> anyhow::Result
     );
 
     // And the subject sees it: the next step's material names the gap.
-    let suffix = crate::loop_runner::system_prompt_suffix(&subject, &[], &[]);
+    let mut prompt = crate::loop_runner::SystemPrompt::default();
+    crate::loop_runner::system_prompt_suffix(&subject, &[], &[], &mut prompt);
+    let suffix = prompt.text;
     assert!(
         suffix.contains("你提出过、但本机还没有装上对应能力的意图"),
         "the subject is told which capabilities are missing: {suffix}"

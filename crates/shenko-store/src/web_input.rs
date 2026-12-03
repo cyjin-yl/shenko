@@ -21,6 +21,29 @@ use shenko_types::subject::{SubjectStep, SubjectStepState};
 
 use crate::store::{Store, storage_error};
 
+// Receipt reads only need the selection proof. Serde skips the model payload, including images.
+#[derive(serde::Deserialize)]
+struct WebSelectionPlan {
+    schema_version: u64,
+    step_id: EntityId,
+    step_no: u64,
+    events: Vec<serde_json::Value>,
+    #[serde(default)]
+    context: WebSelectionContext,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct WebSelectionContext {
+    #[serde(default)]
+    source: WebSelectionSource,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct WebSelectionSource {
+    #[serde(default)]
+    input_raw_event_ids: Vec<String>,
+}
+
 /// Source label recorded on InboxEvent rows admitted through the WebUI.
 pub use shenko_types::inbox::WEB_INPUT_SOURCE;
 
@@ -546,28 +569,25 @@ impl Store {
         agent_id: EntityId,
         event_id: EntityId,
     ) -> Result<Option<EntityId>, ShenkoError> {
-        let conn = self.ledger.conn.lock();
-        let mut stmt = conn.prepare_cached(
-            "SELECT s.data, r.raw_event_id, i.data FROM subject_raw_inputs r
-             JOIN subject_steps s ON s.step_id = r.step_id
-             JOIN subject_branch_heads h ON h.branch_id = s.branch_id
-             JOIN inbox_events i ON i.event_id = r.source_event_id
-               AND i.agent_id = h.agent_id
-             WHERE h.agent_id = ?1 AND r.source_event_id = ?2
-               AND s.state != 'planned'
-             ORDER BY r.commit_seq DESC, r.seq DESC",
-        ).map_err(storage_error)?;
-        let mut rows = stmt.query(params![agent_id.to_string(), event_id.to_string()])
-            .map_err(storage_error)?;
-        while let Some(row) = rows.next().map_err(storage_error)? {
-            let step: SubjectStep = serde_json::from_str(&row.get::<_, String>(0).map_err(storage_error)?)?;
-            if step.state == SubjectStepState::Planned {
-                continue;
-            }
-            let raw_id: String = row.get(1).map_err(storage_error)?;
-            let original: serde_json::Value = serde_json::from_str(
-                &row.get::<_, String>(2).map_err(storage_error)?,
-            )?;
+        let candidates = {
+            let conn = self.ledger.conn.lock();
+            let mut stmt = conn.prepare_cached(
+                "SELECT s.data, r.raw_event_id, i.data FROM subject_raw_inputs r
+                 JOIN subject_steps s ON s.step_id = r.step_id
+                 JOIN subject_branch_heads h ON h.branch_id = s.branch_id
+                 JOIN inbox_events i ON i.event_id = r.source_event_id AND i.agent_id = h.agent_id
+                 WHERE h.agent_id = ?1 AND r.source_event_id = ?2 AND s.state != 'planned'
+                 ORDER BY r.commit_seq DESC, r.seq DESC",
+            ).map_err(storage_error)?;
+            stmt.query_map(params![agent_id.to_string(), event_id.to_string()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            }).map_err(storage_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(storage_error)?
+        };
+        // CAS objects are immutable. Hashing and decoding a large S0 must leave the writer free to run.
+        for (step_data, raw_id, event) in candidates {
+            let step: SubjectStep = serde_json::from_str(&step_data)?;
+            if step.state == SubjectStepState::Planned { continue; }
+            let original: serde_json::Value = serde_json::from_str(&event)?;
             let object = step.input_plan_ref.as_ref()
                 .ok_or_else(|| ShenkoError::conflict("sealed web-input step has no input plan"))?;
             let bytes = self.cas.read_object(&object.digest)?;
@@ -577,21 +597,13 @@ impl Store {
             {
                 return Err(ShenkoError::ObjectClosureIncomplete { missing_count: 1 });
             }
-            let plan: serde_json::Value = serde_json::from_slice(&bytes)?;
-            if !crate::store::admitted_input_plan_schema(
-                plan.get("schema_version").and_then(serde_json::Value::as_u64),
-            )
-                || plan.get("step_id") != Some(&serde_json::to_value(step.step_id)?)
-                || plan.get("step_no").and_then(serde_json::Value::as_u64) != Some(step.step_no)
+            let plan: WebSelectionPlan = serde_json::from_slice(&bytes)?;
+            if !crate::store::admitted_input_plan_schema(Some(plan.schema_version))
+                || plan.step_id != step.step_id || plan.step_no != step.step_no
             {
                 return Err(ShenkoError::conflict("sealed web-input plan identity mismatch"));
             }
-            let raw_is_selected = plan.pointer("/context/source/input_raw_event_ids")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(raw_id.as_str())));
-            let event_is_selected = plan.get("events").and_then(serde_json::Value::as_array)
-                .is_some_and(|events| events.contains(&original));
-            if raw_is_selected && event_is_selected {
+            if plan.context.source.input_raw_event_ids.contains(&raw_id) && plan.events.contains(&original) {
                 return Ok(Some(step.step_id));
             }
         }

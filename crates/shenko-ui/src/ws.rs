@@ -51,6 +51,8 @@ pub struct TimelineMessage {
     pub chunk_seq: u64,
     pub committed_only: bool,
     pub observed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_at: Option<String>,
     pub step: u64,
     pub step_id: String,
     pub commit_ref: String,
@@ -86,6 +88,7 @@ fn committed_timeline_message(out: OutboxMessage, replayed: bool) -> TimelineMes
         // Never stamp `Utc::now()` onto replayed historical steps on reload;
         // persisted step timestamps come from `/api/steps` (or future Outbox).
         observed_at: if replayed { String::new() } else { Utc::now().to_rfc3339() },
+        recorded_at: None,
         step: out.step,
         step_id,
         commit_ref,
@@ -119,6 +122,10 @@ fn committed_timeline_messages(state: &WsState, out: OutboxMessage, replayed: bo
     let Some(subject_id) = state.subject_id else {
         return vec![base];
     };
+    base.recorded_at = store.step_timestamps(out.step_id).ok().flatten().and_then(|(_, at)| at);
+    if out.commit_ref.ledger_id == store.ledger.ledger_id() {
+        base.commit_seq = out.commit_ref.seq.0;
+    }
     match store.output_part_state(subject_id, out.step_id, TEXT_PART_ID) {
         Ok(Some(position)) if !out.text.starts_with(position.content.as_str()) => {
             // Streamed content diverges from the committed decision text —
@@ -264,37 +271,6 @@ fn is_stream_retired_or_superseded(
     }
 }
 
-pub(crate) fn read_model_fingerprint(
-    store: &shenko_store::Store,
-    subject_id: EntityId,
-) -> Option<String> {
-    let tasks = store.list_task_summaries(subject_id, 64).ok()?;
-    let conversations = store
-        .channel_conversation_messages(subject_id, 64)
-        .unwrap_or_default();
-    let mut fp = String::new();
-    for task in &tasks {
-        fp.push_str(&task.task_id);
-        fp.push(':');
-        fp.push_str(&task.state);
-        fp.push(':');
-        if let Some(term) = &task.terminal_at {
-            fp.push_str(term);
-        }
-        fp.push(';');
-    }
-    fp.push('|');
-    for msg in &conversations {
-        fp.push_str(&msg.message_id);
-        fp.push(':');
-        if let Some(state) = &msg.state {
-            fp.push_str(state);
-        }
-        fp.push(';');
-    }
-    Some(fp)
-}
-
 /// Live facts shared by the WS layer and the read-only `/api/self` endpoint.
 #[derive(Debug)]
 pub struct LiveStatus {
@@ -419,6 +395,11 @@ pub struct WsState {
 }
 
 impl WsState {
+    pub(crate) fn timeline_head(&self) -> Option<(EntityId, EntityId)> {
+        let (head, _) = self.store.as_ref()?.load_subject(self.subject_id?).ok()?;
+        Some((EntityId(head.branch_id.0), head.next_step_id))
+    }
+
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(256);
         Self {
@@ -531,9 +512,13 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
     });
     let mut caps_revision = 0u64;
 
+    let head = state.timeline_head();
     let hello = serde_json::json!({
         "schema_version": 2,
         "type": "hello",
+        "subject_id": state.subject_id,
+        "branch_id": head.map(|(branch, _)| branch),
+        "active_step_id": head.map(|(_, step)| step),
         "server_version": env!("CARGO_PKG_VERSION"),
         "capabilities": {
             "append": state.input.is_some(),
@@ -560,11 +545,17 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
     // `client_hello` re-degrades its documents for the renegotiated surface,
     // so a richer client is not left holding the baseline fallback.
     let mut last_committed: Option<OutboxMessage> = None;
-    let mut stream_cursor = None;
+    let mut stream_cursor = match (&state.store, state.subject_id) {
+        (Some(store), Some(subject)) => store.live_output_replay_start(subject).unwrap_or_else(|error| {
+            warn!(%error, "live replay start unavailable; replaying durable stream from beginning");
+            None
+        }),
+        _ => None,
+    };
     let mut stream_history = std::collections::VecDeque::new();
     let mut active_stream_messages = std::collections::HashSet::<EntityId>::new();
     let mut last_read_model_fp = match (&state.store, state.subject_id) {
-        (Some(store), Some(subject_id)) => read_model_fingerprint(store, subject_id),
+        (Some(store), Some(subject_id)) => store.trajectory_revision(subject_id).ok(),
         _ => None,
     };
     let mut state_poll = tokio::time::interval(std::time::Duration::from_millis(1000));
@@ -692,7 +683,7 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
                         }
                         if failed { break; }
                     }
-                    let next_fp = read_model_fingerprint(store, subject_id);
+                    let next_fp = store.trajectory_revision(subject_id).ok();
                     if next_fp.is_some() && next_fp != last_read_model_fp {
                         last_read_model_fp = next_fp;
                         let notice = TasksChangedMessage {
@@ -733,7 +724,12 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
                                 && !query.submission_id.is_empty()
                             {
                                 match &state.input {
-                                    Some(input) => input.get(&query.submission_id, &query.subject_id, query.send_epoch),
+                                    Some(input) => {
+                                        let input = Arc::clone(input);
+                                        let unavailable = SubmissionView::unavailable(&query.submission_id, query.send_epoch);
+                                        tokio::task::spawn_blocking(move || input.get(&query.submission_id, &query.subject_id, query.send_epoch))
+                                            .await.unwrap_or(unavailable)
+                                    }
                                     None => SubmissionView {
                                         result: "temporarily_unavailable",
                                         ..SubmissionView::unavailable(&query.submission_id, query.send_epoch)
@@ -1527,6 +1523,12 @@ mod tests {
         assert_eq!(is_stream_retired_or_superseded(&reopened, agent, step2_retired_id), Some("retired"));
         assert_eq!(is_stream_retired_or_superseded(&reopened, agent, step1_id), None);
         assert_eq!(is_stream_retired_or_superseded(&reopened, agent, step2_active_id), None);
+        let cursor = reopened.live_output_replay_start(agent)?.context("current stream cursor")?;
+        let current = reopened.output_parts_after(agent, Some(&cursor), 10)?;
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].part.message_id, step2_active_id);
+        assert_eq!(crate::stream::StreamChunkDto::from(current[0].clone()).recorded_at.as_deref(), Some(current[0].created_at.as_str()));
+        assert!(reopened.live_output_replay_start(EntityId::new())?.is_none());
         // Raw subject_output_parts facts remain intact on disk (never deleted).
         assert_eq!(reopened.output_parts_after(agent, None, 10)?.len(), 3);
         // Committed step still replays cleanly after reopen.
@@ -1534,7 +1536,7 @@ mod tests {
         assert_eq!(committed.len(), 1);
         assert_eq!(committed[0].step, 1);
         assert_eq!(committed[0].text, "第一轮已提交");
-        assert!(read_model_fingerprint(&reopened, agent).is_some());
+        assert!(reopened.trajectory_revision(agent).is_ok());
         std::fs::remove_dir_all(&dir).ok();
         Ok(())
     }

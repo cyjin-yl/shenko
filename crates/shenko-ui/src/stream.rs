@@ -42,6 +42,8 @@ pub struct StreamChunkDto {
     pub terminal: bool,
     pub committed_only: bool,
     pub observed_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recorded_at: Option<String>,
     pub step: u64,
     pub stream_id: String,
     pub request_id: String,
@@ -71,6 +73,7 @@ impl From<StoredOutputPart> for StreamChunkDto {
             // Never fabricate wall-clock `Utc::now()` for durable replay rows;
             // live publishes stamp real observation time in `StreamSink::dto`.
             observed_at: String::new(),
+            recorded_at: Some(stored.created_at),
             step: 0,
             stream_id: part.stream_id.to_string(),
             request_id: part.request_id.to_string(),
@@ -142,6 +145,7 @@ impl StreamSink {
             // Durable before visible: this chunk is a committed ledger fact.
             committed_only: true,
             observed_at: chrono::Utc::now().to_rfc3339(),
+            recorded_at: None,
             step,
             stream_id: part.stream_id.to_string(),
             request_id: part.request_id.to_string(),

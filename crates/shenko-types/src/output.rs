@@ -730,10 +730,29 @@ pub enum OutputAction {
     },
 }
 
+/// One structured tool call emitted by a provider (blocking or streamed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+impl ProviderToolCall {
+    /// 同一供应商可在不同请求中复用 ID。账本身份绑定请求与原始 ID。
+    pub fn action_id(&self, request_id: EntityId) -> EntityId {
+        let mut key = request_id.0.as_bytes().to_vec();
+        key.extend_from_slice(self.id.as_bytes());
+        EntityId::derived("shenko.provider-tool-call.v1", &key)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutputControl {
     pub action_id: EntityId,
     pub spans: Vec<OutputSpan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call: Option<ProviderToolCall>,
     pub action: OutputAction,
 }
 

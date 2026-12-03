@@ -24,6 +24,7 @@ import { LiveReadModels } from './live-read-models';
 import { TimelineReducer } from './timeline-reducer';
 import { InputReducer } from './input-reducer';
 import { UiApi } from './ui-api';
+import { readTimelineHistory, saveTimelineHistory } from './timeline-history';
 
 const RECEIPT_REFRESH_MS = 2000;
 const VALID_VIEWS: Record<ViewName, true> = { timeline: true, tasks: true, memory: true, config: true, playground: true };
@@ -52,6 +53,8 @@ class LiveController implements ProjectionController {
   private readonly inputs: InputReducer;
   private readonly transport: SocketTransport;
   private disposed = false;
+  private historyScope = document.documentElement.dataset.timelineScope || '';
+  private historyTimer: number | null = null;
   private receiptTimer: number | null = null;
   /// One durable origin identity per (key, exact desired bytes): pressing save
   /// again for the same value resolves the original change instead of
@@ -66,6 +69,22 @@ class LiveController implements ProjectionController {
   private editing: Submission | undefined;
 
   constructor() {
+    const history = readTimelineHistory(this.historyScope);
+    if (history) {
+      this.state.timeline = history.parts;
+      const rows = new Map(this.state.submissions.map(row => [row.payload.submission_id, row]));
+      for (const row of history.inputs) {
+        const id = row.payload.submission_id;
+        const pending = rows.get(id);
+        if (!pending) rows.set(id, row);
+        else if (pending.receipt === 'unknown' && pending.payload.subject_id === row.payload.subject_id
+          && pending.payload.message_id === row.payload.message_id && pending.payload.content === row.payload.content
+          && pending.payload.mode === row.payload.mode) {
+          Object.assign(pending, row, { send_epoch: Math.max(row.send_epoch, pending.send_epoch) });
+        }
+      }
+      this.state.submissions = [...rows.values()];
+    }
     this.inputs = new InputReducer(this.state, this.localOutbox, this.pendingActions,
       () => this.emit(), () => this.scheduleReceiptRefresh(), (submission) => this.restoreEdit(submission));
     this.readModels = new LiveReadModels(this.state, this.api, () => this.emit(), {
@@ -90,9 +109,9 @@ class LiveController implements ProjectionController {
     document.documentElement.classList.toggle('light', this.state.display.theme === 'light');
     this.cached = buildProjection(this.state, ++this.revision);
     this.transport.connect();
+    void this.readModels.loadSelf();
     void this.readModels.loadConfig();
     void this.readModels.loadConfigEntries();
-    void this.readModels.loadSelf();
     void this.readModels.loadTasks();
     void this.readModels.loadMemory();
     void this.readModels.loadStepsInspect();
@@ -112,6 +131,7 @@ class LiveController implements ProjectionController {
   }
 
   private emit(): void {
+    this.queueHistorySave();
     this.cached = buildProjection(this.state, ++this.revision);
     this.listeners.forEach((listener) => listener());
   }
@@ -664,6 +684,15 @@ class LiveController implements ProjectionController {
     }
   }
 
+  private queueHistorySave(): void {
+    if (this.historyTimer !== null || !this.historyScope || !this.state.subject_id
+      || this.historyScope.split('/')[0] !== this.state.subject_id) return;
+    this.historyTimer = window.setTimeout(() => {
+      this.historyTimer = null;
+      saveTimelineHistory(this.historyScope, this.state);
+    }, 300);
+  }
+
   private onOpen(): void {
       // Attest this connection's display facts so the server degrades
       // documents to what THIS surface can actually render.
@@ -683,10 +712,13 @@ class LiveController implements ProjectionController {
         // itself is still usable for committed replay and input receipts.
       }
       this.refreshSubmissions();
-      void this.readModels.loadSelf();
+      if (!this.state.subject_id && !this.historyScope) void this.readModels.loadSelf();
   }
 
   private onClose(): void {
+      this.state.append_available = false;
+      this.state.durable_receipts = false;
+      for (const key of Object.keys(this.state.capabilities) as (keyof ServerCapabilities)[]) this.state.capabilities[key] = false;
       if (this.receiptTimer !== null) window.clearTimeout(this.receiptTimer);
       this.receiptTimer = null;
       for (const submission of this.state.submissions) {
@@ -729,6 +761,27 @@ class LiveController implements ProjectionController {
           committed_replay: capabilities.committed_replay === true,
           streaming: capabilities.streaming === true,
         };
+        if (data.subject_id === null || typeof data.subject_id === 'string' && data.subject_id.length > 0) {
+          this.state.subject_id = data.subject_id;
+        }
+        if (Object.hasOwn(data, 'branch_id')) {
+          const scope = typeof data.subject_id === 'string' && typeof data.branch_id === 'string'
+            ? `${data.subject_id}/${data.branch_id}` : '';
+          if (scope !== this.historyScope) {
+            this.timeline.dispose();
+            this.state.timeline = [];
+            this.state.steps_inspect = {};
+            this.state.documents = [];
+            this.state.document_errors = [];
+            this.state.submission_history = undefined;
+            this.state.submissions = this.state.submissions.filter(row => this.localOutbox.has(row.payload.submission_id)
+              && row.payload.subject_id === data.subject_id);
+            this.historyScope = scope;
+          }
+          if (typeof data.active_step_id === 'string') {
+            this.state.timeline = this.state.timeline.filter(part => part.committed || part.step_id === data.active_step_id);
+          }
+        }
         this.state.capabilities = caps;
         if (isObject(data.surface)) this.state.surface = data.surface;
         this.state.append_available = capabilities.append === true;
@@ -1039,6 +1092,11 @@ class LiveController implements ProjectionController {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.historyTimer !== null) {
+      clearTimeout(this.historyTimer);
+      this.historyTimer = null;
+      saveTimelineHistory(this.historyScope, this.state);
+    }
     this.transport.dispose();
     this.readModels.dispose();
     this.timeline.dispose();

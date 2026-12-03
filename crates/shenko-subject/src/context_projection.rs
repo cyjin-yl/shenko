@@ -61,6 +61,8 @@ const FRESH_TURN_BOUNDARY: &str = "[运行时：本轮输入已呈现完毕] 现
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct FrozenPayloadLayout {
     pub system_prefix_bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub system_sections: Vec<shenko_types::subject::SystemPromptSection>,
     pub history_message_count: u64,
     pub idle_message_count: u64,
     pub contribution_message_count: u64,
@@ -1011,6 +1013,7 @@ fn project_payload(
     let PayloadProjectionOptions { caps, max_tokens, idle_text, message_timestamps, native_history_reasoning } = options;
     let system_prefix_bytes = base_system_prompt.len() as u64;
     let mut system_prompt = base_system_prompt;
+    let mut system_sections = Vec::new();
     let mut messages = Vec::new();
     let mut unfinished = std::collections::BTreeSet::new();
     let mut attachments = subject_attachment::AttachmentProjection::new(store, scope, caps);
@@ -1079,6 +1082,9 @@ fn project_payload(
                     ItemKind::System => {
                         system_prompt.push_str("\n\n");
                         system_prompt.push_str(&item.text);
+                        system_sections.push(shenko_types::subject::SystemPromptSection {
+                            label: "历史系统事件".into(), source: item.at.event_id.to_string(), end_byte: system_prompt.len(),
+                        });
                         continue;
                     }
                     ItemKind::User => {
@@ -1203,7 +1209,7 @@ fn project_payload(
         estimated_input_tokens: estimate,
         unfinished_call_ids: unfinished.into_iter().collect(),
         payload_layout: FrozenPayloadLayout {
-            system_prefix_bytes, history_message_count, idle_message_count,
+            system_sections, system_prefix_bytes, history_message_count, idle_message_count,
             contribution_message_count: 0, fresh_turn_boundary: false, require_output_end: false, message_timestamps, native_history_reasoning,
             vision_tokens,
             fresh_input_tokens: Some(fresh_text_tokens.saturating_add(fresh_vision_tokens)),
@@ -1739,6 +1745,7 @@ fn project_correction(
     payload.max_tokens = parent_payload.max_tokens;
     payload.tools = parent_payload.tools.clone();
     payload.native_options = parent_payload.native_options.clone();
+    layout.system_sections.clone_from(&parent_layout.system_sections);
     layout.fresh_turn_boundary = parent_layout.fresh_turn_boundary;
     layout.require_output_end = parent_layout.require_output_end;
     layout.idle_message_count = parent_layout.idle_message_count;
@@ -2143,10 +2150,11 @@ pub(super) fn prepare_context(
     // The once-per-window reminder is READ here and answered by the commit of
     // the request that carries it. Reading it twice is idempotent.
     state.pending_reminder = state.context_registry.pending_rollover_reminder();
-    let mut system_prompt = stable_system_prompt(state);
-    let stable_prefix_len = system_prompt.len();
-    system_prompt.push_str(&system_prompt_suffix(state, &awareness, &[]));
-    system_prompt.push_str(&attitude_application.text);
+    let mut prompt = stable_system_prompt(state);
+    let stable_prefix_len = prompt.text.len();
+    system_prompt_suffix(state, &awareness, &[], &mut prompt);
+    prompt.text.push_str(&attitude_application.text);
+    prompt.finish_section("本轮态度", "shenko-subject · attitude_application");
     // Leave three quarters of the remaining known input budget to raw input,
     // recovery controls and working history. The normal final budget check
     // still accounts for the whole payload, including this frontier.
@@ -2157,7 +2165,7 @@ pub(super) fn prepare_context(
     )?;
     let frontier_tokens = state.context_model_capabilities().as_deref()
         .and_then(|capabilities| input_model_caps(capabilities, reserved_output_tokens))
-        .map(|caps| caps.max_context.saturating_sub(estimate_tokens(&system_prompt)) / 4);
+        .map(|caps| caps.max_context.saturating_sub(estimate_tokens(&prompt.text)) / 4);
     let mut obligation_text = obligation_frontier_text(&frontier)?;
     while frontier_tokens.is_some_and(|budget| estimate_tokens(&obligation_text) > budget)
         && !frontier.obligations.is_empty() {
@@ -2168,18 +2176,21 @@ pub(super) fn prepare_context(
         obligation_text = format!("\n义务开放 {}；本轮预算只容纳查询指针，完整记录仍可用 history.query 的 obligations/read_obligation 读取。\n", frontier.total_open);
     }
     let obligations = frontier.obligations;
-    system_prompt.push_str(&obligation_text);
+    prompt.text.push_str(&obligation_text);
+    prompt.finish_section("义务摘要", "Store · subject_obligation_frontier");
     // Unmistakable S0 selectable-event boundary: prevents models from guessing
     // historical event IDs in `[dispose]` and triggering CONTROL_PROTOCOL_INVALID.
     if recovered.is_empty() {
-        system_prompt.push_str("\n[本轮待处置事件] 无（切勿输出 [dispose]）。\n");
+        prompt.text.push_str("\n[本轮待处置事件] 无（切勿输出 [dispose]）。\n");
     } else {
         let ids: Vec<String> = recovered.iter().map(|e| e.event_id.to_string()).collect();
-        system_prompt.push_str(&format!(
+        prompt.text.push_str(&format!(
             "\n[本轮待处置事件] 仅以下 event_id 属于本轮（仅可对这些 ID 使用 [dispose]）：{}\n",
             ids.join(", ")
         ));
     }
+    prompt.finish_section("本轮事件边界", "shenko-subject · context_projection");
+    let system_prompt = prompt.text;
     let registry = Arc::clone(&state.context_registry);
     let binding = state.context_binding();
     let native_history_reasoning = match binding {
@@ -2307,6 +2318,9 @@ pub(super) fn prepare_context(
             None if adopted => "selected compacted heuristic".to_string(),
             None => "final charged estimate; no matching previous provider/estimate anchor".to_string(),
         };
+        let mut sections = prompt.sections;
+        sections.append(&mut payload_layout.system_sections);
+        payload_layout.system_sections = sections;
         break (payload, Some(final_estimate), budget, provenance, unfinished_call_ids, source_commit_seq, payload_layout);
     };
     Ok(Some(PreparedContextInput {

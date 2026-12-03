@@ -157,28 +157,28 @@
     "react": "19.3.1",
     "react_dom": "19.3.1"
   },
-  "web_root": "/tank/shared/projects/shenko/worktrees/pupu-context-recovery-20261203/crates/shenko-ui/web",
-  "built_at": "2026-12-03T00:14:40.330Z",
+  "web_root": "/tmp/pupu-inspect-build-20261203/crates/shenko-ui/web",
+  "built_at": "2026-12-03T07:25:56.219Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1417157,
-      "sha256": "f4a9c65a2adc00190ef722700babaad2fda11966fb32ca3486d0e12a4c9e4898"
+      "bytes": 1421479,
+      "sha256": "c5f3a9312c907d9946f2f0d3c07c4c1a6f4d0960cdf85b75b99fa0da0a318319"
     },
-    "chunks/chunk-GBBQMHPJ.js": {
-      "bytes": 84677,
-      "sha256": "97c1394ad1f2ed7055daf4c653b504abb0257a1d3705aa7e94e0f962fd15c6b0"
+    "chunks/chunk-DIBUMSRL.js": {
+      "bytes": 84466,
+      "sha256": "e8c996025cbcd1baaf9e239015ff07675266633c13572466e660a6b0881c8de9"
     },
-    "chunks/demo-controller-IAYF75VS.js": {
+    "chunks/demo-controller-EXK2RFAL.js": {
       "bytes": 30612,
-      "sha256": "3a0c0a177274fb4a40c3fdcbd55d84ea98b6ccd166cc56c0e6cd8b7bee1f82f1"
+      "sha256": "8d105803fdf5c2f8976312adddeb58de1559416f41dc6a7140db3c906042dceb"
     },
     "app.css": {
-      "bytes": 112970,
-      "sha256": "3f8deb16be90283c50a6fc64b9b292cf9a35b7068b919b077b3b3ad348a77f62"
+      "bytes": 112530,
+      "sha256": "f0e152cbdc9d66ad3ccc1fd6a7116c0da6295e854a053df51eea22664b1cb3da"
     },
     "proto-ui-style.css": {
       "bytes": 294,

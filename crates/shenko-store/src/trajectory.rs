@@ -82,6 +82,10 @@ pub struct StepSystemPrompt {
     pub kind: String,
     pub label: String,
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inserted_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// One durable `runtime_error` fact recorded on the subject's raw session.
@@ -96,6 +100,14 @@ pub struct StepRuntimeError {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extra: Option<Value>,
+}
+
+struct RecentStepRow {
+    commit_seq: i64,
+    number: u64,
+    id: String,
+    data: (String, i64, String, String, String, Option<String>),
+    offset: u64,
 }
 
 /// Full inspect projection for one subject step, assembled strictly from durable
@@ -502,6 +514,24 @@ impl Store {
         }
     }
 
+    /// Durable change coordinates used by live readers. Read only row revisions;
+    /// expanding task results and channel conversations belongs to their views.
+    pub fn trajectory_revision(&self, agent_id: EntityId) -> Result<[i64; 6]> {
+        let conn = self.ledger.conn.lock();
+        let revisions = conn.query_row(
+            "SELECT (SELECT COALESCE(MAX(updated_commit_seq),0) FROM tasks WHERE json_extract(data,'$.agent_id')=?1),
+                    (SELECT COALESCE(MAX(updated_seq),0) FROM subject_intents WHERE agent_id=?1),
+                    (SELECT COALESCE(MAX(commit_seq),0) FROM task_results WHERE agent_id=?1),
+                    (SELECT COALESCE(MAX(e.rowid),0) FROM session_events e JOIN raw_sessions r USING(session_id)
+                     WHERE r.agent_id=?1 AND e.event_type='user'),
+                    (SELECT COALESCE(MAX(e.updated_commit_seq),0) FROM evidence_receipts e JOIN subject_intents i
+                     ON i.intent_id=e.operation_id WHERE i.agent_id=?1 AND i.kind='publication'),
+                    (SELECT COALESCE(MAX(updated_commit_seq),0) FROM subject_branch_heads WHERE agent_id=?1)",
+            [agent_id.to_string()], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?]),
+        )?;
+        Ok(revisions)
+    }
+
     /// Recent tasks with their parent and creating step, newest first.
     pub fn list_task_summaries(&self, agent_id: EntityId, limit: usize) -> Result<Vec<TaskSummary>> {
         let rows = {
@@ -663,7 +693,8 @@ impl Store {
         let row: Option<(String, String, Option<String>)> = conn
             .query_row(
                 "SELECT s.created_at, s.state, \
-                    (SELECT cl.created_at FROM commit_log cl WHERE cl.seq = s.updated_commit_seq LIMIT 1) \
+                    (SELECT cl.created_at FROM commit_log cl WHERE cl.seq=json_extract(s.data,'$.commit_ref.seq') \
+                         AND cl.ledger_id=json_extract(s.data,'$.commit_ref.ledger_id') LIMIT 1) \
                  FROM subject_steps s WHERE s.step_id = ?1",
                 [step_id.to_string()],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -674,7 +705,7 @@ impl Store {
             Some((created_at, state, commit_at)) => {
                 let created = utc_timestamp(&created_at)?;
                 let committed = if state == "committed" {
-                    commit_at.as_deref().map(utc_timestamp).transpose()?.or_else(|| Some(created.clone()))
+                    commit_at.as_deref().map(utc_timestamp).transpose()?
                 } else {
                     None
                 };
@@ -701,7 +732,8 @@ impl Store {
             let Some(raw) = conn
                 .query_row(
                     "SELECT s.branch_id, s.step_no, s.state, s.data, s.created_at, \
-                        (SELECT cl.created_at FROM commit_log cl WHERE cl.seq = s.updated_commit_seq LIMIT 1) \
+                        (SELECT cl.created_at FROM commit_log cl WHERE cl.seq=json_extract(s.data,'$.commit_ref.seq') \
+                         AND cl.ledger_id=json_extract(s.data,'$.commit_ref.ledger_id') LIMIT 1) \
                      FROM subject_steps s WHERE s.step_id=?1",
                     [step_id.to_string()],
                     |r| {
@@ -728,10 +760,26 @@ impl Store {
         Ok(Some(self.build_step_inspect(row, offset)?))
     }
 
-    /// Recent subject steps across the active branch lineage, newest first,
-    /// carrying persisted timestamps, verbatim reasoning, S0 inputs/prompts,
-    /// and runtime errors.
+    /// Recent subject steps across the active lineage with full inspect detail.
     pub fn list_step_inspects(&self, agent_id: EntityId, limit: usize) -> Result<Vec<StepInspect>> {
+        self.recent_step_rows(agent_id, limit)?.into_iter()
+            .map(|row| self.build_step_inspect(row.data, row.offset)).collect()
+    }
+
+    /// Timeline chronology uses only ledger positions and timestamps. No CAS material is read.
+    pub fn list_step_chronology(&self, agent_id: EntityId, limit: usize) -> Result<Vec<Value>> {
+        self.recent_step_rows(agent_id, limit)?.into_iter().map(|row| {
+            let (branch, step_no, state, _, created, committed) = row.data;
+            let created = utc_timestamp(&created)?;
+            let committed = if state == "committed" {
+                committed.as_deref().map(utc_timestamp).transpose()?
+            } else { None };
+            Ok(serde_json::json!({"step_id": row.id, "branch_id": branch, "step_no": step_no,
+                "cumulative_step_no": row.number, "state": state, "created_at": created, "committed_at": committed}))
+        }).collect()
+    }
+
+    fn recent_step_rows(&self, agent_id: EntityId, limit: usize) -> Result<Vec<RecentStepRow>> {
         let limit = limit.clamp(1, 200);
         let rows = {
             let conn = self.ledger.conn.lock();
@@ -750,7 +798,8 @@ impl Store {
             for segment in &lineage {
                 let mut stmt = conn.prepare_cached(
                     "SELECT s.branch_id, s.step_no, s.state, s.data, s.created_at, \
-                        (SELECT cl.created_at FROM commit_log cl WHERE cl.seq = s.updated_commit_seq LIMIT 1), \
+                        (SELECT cl.created_at FROM commit_log cl WHERE cl.seq=json_extract(s.data,'$.commit_ref.seq') \
+                         AND cl.ledger_id=json_extract(s.data,'$.commit_ref.ledger_id') LIMIT 1), \
                         s.updated_commit_seq, s.step_id \
                      FROM subject_steps s \
                      WHERE s.branch_id=?1 \
@@ -782,16 +831,14 @@ impl Store {
                     {
                         continue;
                     }
-                    collected.push((commit_seq, offset.saturating_add(step_no), step_id, row, offset));
+                    collected.push(RecentStepRow { commit_seq, number: offset.saturating_add(step_no), id: step_id, data: row, offset });
                 }
             }
-            collected.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| b.2.cmp(&a.2)));
+            collected.sort_by(|a, b| (b.commit_seq, b.number, &b.id).cmp(&(a.commit_seq, a.number, &a.id)));
             collected.truncate(limit);
             collected
         };
-        rows.into_iter()
-            .map(|(_, _, _, row, offset)| self.build_step_inspect(row, offset))
-            .collect()
+        Ok(rows)
     }
 
     /// Recent durable `runtime_error` events across the subject's active branch lineage.
@@ -847,7 +894,6 @@ impl Store {
                 .as_deref()
                 .map(utc_timestamp)
                 .transpose()?
-                .or_else(|| Some(created_at.clone()))
         } else {
             None
         };
@@ -1121,35 +1167,44 @@ fn extract_step_s0_facts(frozen: &Value) -> (Vec<StepPerturbation>, Vec<StepSyst
     if let Some(sys) = frozen.pointer("/payload/system_prompt").and_then(Value::as_str)
         && !sys.trim().is_empty()
     {
-        system_prompts.push(StepSystemPrompt {
-            kind: "system_prompt".into(),
-            label: "System Prompt".into(),
-            text: sys.to_string(),
-        });
-    }
-    if let Some(messages) = frozen.pointer("/payload/messages").and_then(Value::as_array) {
-        // The final user message carries the S0 step context / idle continuation prompt.
-        if let Some(last_user) = messages
-            .iter()
-            .rev()
-            .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
-            && let Some(parts) = last_user.get("parts").and_then(Value::as_array)
-        {
-            let mut buf = String::new();
-            for part in parts {
-                if let Some(text) = part.get("text").and_then(Value::as_str) {
-                    if !buf.is_empty() {
-                        buf.push('\n');
-                    }
-                    buf.push_str(text);
-                }
+        let sections = frozen.pointer("/context/payload_layout/system_sections")
+            .and_then(|value| serde_json::from_value::<Vec<shenko_types::subject::SystemPromptSection>>(value.clone()).ok());
+        let mut start = 0;
+        if let Some(sections) = sections {
+            for section in sections {
+                let Some(text) = sys.get(start..section.end_byte).filter(|part| !part.is_empty()) else { break };
+                system_prompts.push(StepSystemPrompt { kind: "system_prompt".into(), label: section.label,
+                    inserted_by: Some(section.source), text: text.into(), reason: None });
+                start = section.end_byte;
             }
-            if !buf.trim().is_empty() {
-                system_prompts.push(StepSystemPrompt {
-                    kind: "step_context".into(),
-                    label: "S0 Step Context".into(),
-                    text: buf,
-                });
+        }
+        if start != sys.len() {
+            system_prompts.clear();
+            system_prompts.push(StepSystemPrompt { kind: "system_prompt".into(), label: "系统提示".into(),
+                text: sys.into(), inserted_by: None, reason: None });
+        }
+    }
+    // A selected chat message or a correction is not the runtime's own turn boundary.
+    if let Some(messages) = frozen.pointer("/payload/messages").and_then(Value::as_array)
+        && let Some(layout) = frozen.pointer("/context/payload_layout")
+        && let Some(history) = layout.get("history_message_count").and_then(Value::as_u64)
+    {
+        let idle = layout.get("idle_message_count").and_then(Value::as_u64).unwrap_or(0);
+        let contributions = layout.get("contribution_message_count").and_then(Value::as_u64).unwrap_or(0);
+        let section = if idle == 1 {
+            Some((history, "空闲续推", "shenko-subject · idle_perception"))
+        } else if layout.get("fresh_turn_boundary") == Some(&Value::Bool(true)) {
+            history.checked_add(contributions).map(|idx| (idx, "本轮结束边界", "shenko-subject · context_projection"))
+        } else { None };
+        if let Some((index, label, source)) = section
+            && let Some(msg) = usize::try_from(index).ok().and_then(|i| messages.get(i))
+            && msg.get("role").and_then(Value::as_str) == Some("user")
+            && let Some(parts) = msg.get("parts").and_then(Value::as_array)
+        {
+            let text = parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n");
+            if !text.is_empty() {
+                system_prompts.push(StepSystemPrompt { kind: "step_context".into(), label: label.into(),
+                    text, inserted_by: Some(source.into()), reason: None });
             }
         }
     }
@@ -1160,15 +1215,16 @@ fn extract_step_s0_facts(frozen: &Value) -> (Vec<StepPerturbation>, Vec<StepSyst
             kind: "semantic_wait".into(),
             label: "Semantic Wait".into(),
             text: pretty,
+            inserted_by: Some("Store · semantic_wait".into()), reason: None,
         });
     }
     if let Some(contribs) = frozen.get("contributions").and_then(Value::as_array) {
         for (idx, contrib) in contribs.iter().enumerate() {
-            let label = contrib
-                .get("producer")
-                .or_else(|| contrib.get("id"))
-                .and_then(Value::as_str)
-                .map(|s| format!("Contribution · {s}"))
+            let source = contrib.pointer("/source/plugin_id").and_then(Value::as_str)
+                .zip(contrib.pointer("/source/plugin_version").and_then(Value::as_str))
+                .map(|(id, version)| format!("{id}@{version}"))
+                .or_else(|| contrib.get("producer").and_then(Value::as_str).map(str::to_owned));
+            let label = contrib.get("key").and_then(Value::as_str).map(str::to_owned)
                 .unwrap_or_else(|| format!("Contribution #{}", idx + 1));
             let text = contrib
                 .get("text")
@@ -1180,7 +1236,8 @@ fn extract_step_s0_facts(frozen: &Value) -> (Vec<StepPerturbation>, Vec<StepSyst
                 system_prompts.push(StepSystemPrompt {
                     kind: "contribution".into(),
                     label,
-                    text: truncate_chars(&text, 4000),
+                    text, inserted_by: source,
+                    reason: contrib.get("reason").and_then(Value::as_str).map(str::to_owned),
                 });
             }
         }

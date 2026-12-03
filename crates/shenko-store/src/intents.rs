@@ -1142,11 +1142,11 @@ impl Store {
                 let mut q = c.prepare_cached(
                     "SELECT updated_commit_seq, step_no, step_id, data
                      FROM subject_steps
-                     WHERE branch_id=?1 AND state='committed'
+                     WHERE branch_id=?1 AND state='committed' AND updated_commit_seq>=?2
                      ORDER BY updated_commit_seq, step_no, step_id",
                 )?;
                 let step_rows = q
-                    .query_map([segment.branch_id.to_string()], |r| {
+                    .query_map(rusqlite::params![segment.branch_id.to_string(), i64::try_from(seq)?], |r| {
                         Ok((
                             r.get::<_, i64>(0)?,
                             r.get::<_, i64>(1)?,

@@ -1770,7 +1770,9 @@ impl Store {
             return Err(ShenkoError::ObjectClosureIncomplete { missing_count: 1 });
         }
         let outcome: shenko_types::subject::SubjectModelOutcome = serde_json::from_slice(&bytes)?;
-        if outcome.schema_version != 2
+        if !matches!(outcome.schema_version, 2 | 3)
+            || (outcome.schema_version == 3) != step.input_plan_ref.as_ref().is_some_and(|plan| plan.codec.name == "subject_step_input" && plan.codec.major >= 17)
+            || (outcome.schema_version == 2 && !outcome.tool_calls.is_empty())
             || Some(outcome.request_id) != step.active_request_id
             || Some(&outcome.result_ref) != step.model_result_ref.as_ref()
         {

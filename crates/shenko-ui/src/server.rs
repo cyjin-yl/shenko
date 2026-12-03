@@ -122,13 +122,8 @@ impl UiServer {
             }
         };
         if let Some(subject_id) = self.state.subject_id {
-            if let Ok((head, _)) = store.load_subject(subject_id) {
-                self.state.live.seed_committed_step(head.committed_step_no);
-            }
-            if let Ok(committed) = shenko_subject::outbox::committed_after(&store, subject_id, 0, None, 500)
-                && let Some(last) = committed.last()
-            {
-                self.state.live.seed_committed_step(last.step);
+            if let Ok(step) = store.cumulative_committed_step_no(subject_id) {
+                self.state.live.seed_committed_step(step);
             }
         }
         self.state.store = Some(Arc::clone(&store));

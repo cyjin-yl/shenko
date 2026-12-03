@@ -287,6 +287,10 @@ impl Store {
                 return Err(invalid("original message projection changed"));
             }
         }
+        let sections = "/context/payload_layout/system_sections";
+        if parent.pointer(sections) != next.pointer(sections) {
+            return Err(invalid("pinned system prompt provenance changed"));
+        }
         let boundary = "/context/payload_layout/fresh_turn_boundary";
         if parent.pointer(boundary).and_then(Value::as_bool).unwrap_or(false)
             != next.pointer(boundary).and_then(Value::as_bool).unwrap_or(false)

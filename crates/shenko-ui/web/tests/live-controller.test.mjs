@@ -24,6 +24,7 @@ function environment(t) {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   const storage = new Map();
   const sockets = [];
+  const tabStorage = new Map();
   class TestSocket {
     static OPEN = 1;
     readyState = 0;
@@ -53,6 +54,7 @@ function environment(t) {
       key: (index) => [...storage.keys()][index] ?? null,
       get length() { return storage.size; },
     },
+    sessionStorage: { getItem: key => tabStorage.get(key) ?? null, setItem: (key, value) => tabStorage.set(key, value) },
     WebSocket: TestSocket,
     fetch: async (path) => ({
       ok: true,
@@ -230,6 +232,41 @@ function committedPart(stepId, step, content) {
     terminal: true,
   };
 }
+
+test('同一标签页断线和刷新保留双方记录，实时绑定后按原身份去重', async (t) => {
+  const { sockets } = environment(t);
+  document.documentElement.dataset.timelineScope = 'fixture-subject/branch-a';
+  const first = createLiveController();
+  await setImmediate();
+  const socket = sockets[0];
+  open(socket);
+  const hello = { type: 'hello', subject_id: 'fixture-subject', branch_id: 'branch-a', active_step_id: 'next',
+    capabilities: { append: true, durable_input_receipts: true, streaming: true } };
+  socket.receive(hello);
+  intent(first, 'composer', 'composer.draft', {value: '已接纳的消息'});
+  intent(first, 'composer', 'composer.append');
+  const input = socket.sent.find(row => row.type === 'submit');
+  view(socket, input, 'selected', { selected_step_id: 'step-a' });
+  const body = { ...committedPart('step-a', 2, '封存正文'), recorded_at: '2026-12-03T06:42:51Z' };
+  socket.receive(body);
+  socket.close();
+  assert.deepEqual(timelineNode(first).children.map(row => row.kind), ['user_submission', 'subject_part']);
+  first.dispose();
+  const reopened = createLiveController();
+  t.after(() => reopened.dispose());
+  assert.equal(submission(reopened).receipt, 'selected');
+  const retained = timelineNode(reopened).children.find(row => row.kind === 'subject_part').props.part;
+  assert.equal(retained.recorded_at, body.recorded_at);
+  assert.equal(retained.content, body.content);
+  assert.equal(reopened.projection().actions['composer.append'].enabled, false);
+  sockets[1].open();
+  sockets[1].receive(hello);
+  sockets[1].receive(body);
+  assert.equal(timelineNode(reopened).children.filter(row => row.kind === 'subject_part').length, 1);
+  assert.equal(sockets[1].sent.some(row => row.type === 'submit'), false);
+  sockets[1].receive({ ...hello, branch_id: 'branch-b' });
+  assert.equal(timelineNode(reopened).children.filter(row => row.kind === 'subject_part').length, 0);
+});
 
 test('a degraded document renders beside the committed step that carried it', async (t) => {
   const { sockets } = environment(t);
