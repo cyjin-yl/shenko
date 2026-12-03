@@ -926,6 +926,7 @@ mod tests {
     use shenko_exec_host::build_provider::BuildProvider;
     use shenko_kernel::task::{ChildToolCall, NativeTaskHandler};
     use shenko_subject::{NativeChildPlugin, NativeChildService, NativeTaskHandlerPlugin};
+    use shenko_wasm::ToolSource;
     use shenko_types::commit::CommitRef;
     use shenko_types::ids::{BranchId, ControllerEpoch, LedgerSeq, RecordRevision};
     use shenko_types::operation::{AuthorityRef, OperationOutcome, OperationState};
