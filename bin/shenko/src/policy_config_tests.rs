@@ -352,3 +352,57 @@ fn runtime_namespaces_publish_schemas_enforce_read_only_and_apply_workspace_prof
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Record one context preference in its own database.
+fn record_context_preference(store: &Arc<Store>, desired: Value) -> Result<()> {
+    let registry = Arc::new(PolicyRegistry::new());
+    registry.install(Arc::new(shenko_compact_budget::BudgetCompact::new(
+        Default::default(),
+    )))?;
+    registry.install(Arc::new(shenko_compact_snap::SnapCompact::new(
+        Default::default(),
+    )))?;
+    let service = ConfigService::new(Arc::clone(store));
+    service.register(Arc::new(ContextPreferenceNamespace::open(
+        Arc::clone(store),
+        Arc::clone(&registry),
+    )?));
+    let applied = service.apply(request(CONTEXT_NAMESPACE, PREFERENCE_KEY, desired, 0))?;
+    ensure!(applied.change.state == "applied" && applied.change.adopted.len() == 1);
+    Ok(())
+}
+
+#[test]
+fn offline_context_inspection_reads_the_selected_live_slot() -> Result<()> {
+    // A retired root database and the selected slot both exist, and the
+    // launcher pointer names the slot. Offline inspection must report the
+    // slot's own recorded adoption: reading the retired root would report a
+    // generation that no longer holds authority.
+    let root = std::env::temp_dir().join(format!("shenko-policy-config-slot-{}", EntityId::new()));
+    crate::runtime_bootstrap::create_data_directory(&root)?;
+    let retired_desired = json!([shenko_compact_snap::POLICY_ID]);
+    {
+        let retired = Arc::new(Store::open(root.join("shenko.db"), root.join("cas"))?);
+        record_context_preference(&retired, retired_desired.clone())?;
+    }
+    let slot = root.join("versions").join("selected");
+    crate::runtime_bootstrap::create_data_directory(&slot)?;
+    let live_desired = json!([
+        shenko_compact_budget::POLICY_ID,
+        shenko_compact_snap::POLICY_ID
+    ]);
+    {
+        let live = Arc::new(Store::open(slot.join("shenko.db"), root.join("cas"))?);
+        record_context_preference(&live, live_desired.clone())?;
+    }
+    shenko_update::slots::publish_current_slot(&root, &slot)?;
+    let inspected = inspect_context_preference(&root, &[])?;
+    ensure!(
+        inspected["preference"] == live_desired,
+        "offline inspection read the retired root database instead of the selected slot: {inspected}"
+    );
+    ensure!(inspected["desired_revision"] == 1);
+    ensure!(inspected["runtime_observed"] == false);
+    std::fs::remove_dir_all(&root)?;
+    Ok(())
+}

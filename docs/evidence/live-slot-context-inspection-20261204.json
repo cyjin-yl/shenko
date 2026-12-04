@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-04",
+  "branch": "fix/live-slot-context-inspection-20261204",
+  "base": "2320350680f3290f6ca73ae5dfcc900491c8b328",
+  "scope": ["R110"],
+  "issues": ["https://github.com/cyjin-yl/shenko/issues/325"],
+  "source_sha256": {
+    "bin/shenko/src/policy_config.rs": "2f47923bcae1a8391af4b91aa9837924a4d5e718f3347db2cd3dd3772182f475",
+    "bin/shenko/src/policy_config_tests.rs": "9d4785c98a71f99bd9a60c604ed0ccaa918c86f2ab651c504abeff4d832e2670"
+  },
+  "tests": [],
+  "verification": {
+    "command": "cargo test -p shenko --bin shenko policy_config_tests::offline_context_inspection_reads_the_selected_live_slot",
+    "runner": "branch CI job `rust` (cargo test --workspace --features shenko/compat-poppy --locked --no-fail-fast)",
+    "status": "pending"
+  },
+  "limits": [
+    "The repaired route is the offline/CLI context-preference inspection only. It reads the live slot named by the launcher pointer; it still never observes a live registry and never changes the installation.",
+    "The pointer is a convenience route, not authority: this slice does not claim the activation selector was verified here, and it does not change the rule that a caller claiming the current selection must verify the committed selector and its sealed route.",
+    "Issue #325's other open items (inference fault isolation, trustworthy cognition trials, node execution eligibility, implementation identity and stop barrier, canonical transition cost) remain open and are not claimed by this change."
+  ]
+}
