@@ -2287,14 +2287,18 @@
         "crates/shenko-update/src/handoff.rs#UpdateService::prepare_built_candidate",
         "crates/shenko-update/src/handoff.rs#UpdateService::finish_committed_handoff",
         "crates/shenko-update/src/handoff.rs#UpdateService::converge_observing_activation",
-        "crates/shenko-store/src/raw_session.rs#Store::append_update_build_observation"
+        "crates/shenko-store/src/raw_session.rs#Store::append_update_build_observation",
+        "bin/shenko/src/policy_config.rs#inspect_context_preference",
+        "bin/shenko/src/runtime_bootstrap.rs#installation_db_path",
+        "bin/shenko/src/policy_config_tests.rs#offline_context_inspection_reads_the_selected_live_slot"
       ],
       "evidence_refs": [
-        "docs/evidence/merged-components-342-20261120.json"
+        "docs/evidence/merged-components-342-20261120.json",
+        "docs/evidence/live-slot-context-inspection-20261204.json"
       ],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；2026-11-20 #339–#342 追加源码绑定的 paused-build, receipt-scope 组件观察及各自 protected CI 引用；见 docs/evidence/merged-components-342-20261120.json。分阶段/组合候选、原失败与后续通过分别保留，完整 canonical case 未因此通过。；trace backfill 2026-11-30: state/refs from static source reading in R110.json; not accepted (satisfied stays false)"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；2026-11-20 #339–#342 追加源码绑定的 paused-build, receipt-scope 组件观察及各自 protected CI 引用；见 docs/evidence/merged-components-342-20261120.json。分阶段/组合候选、原失败与后续通过分别保留，完整 canonical case 未因此通过。；trace backfill 2026-11-30: state/refs from static source reading in R110.json; not accepted (satisfied stays false)；2026-12-04: 离线 context preference 检查改走 installation_db_path（当前 live slot），不再读退役 root shenko.db；新增 offline_context_inspection_reads_the_selected_live_slot 证明指针发布后检查读到所选 slot 的记录；见 docs/evidence/live-slot-context-inspection-20261204.json。#325 安装写入权威的该入口残留已修复，其余复选项仍待各自证据，R110 仍 implemented 且未 satisfied"
     },
     {
       "requirement_id": "R111",

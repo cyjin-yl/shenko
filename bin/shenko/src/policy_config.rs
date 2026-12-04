@@ -284,11 +284,11 @@ fn read_context_value(
 /// Offline/CLI inspection reports saved intent and recorded adoption, never
 /// inventing a live registry observation or changing the installation.
 pub fn inspect_context_preference(data_dir: &std::path::Path, default: &[String]) -> Result<Value> {
-    let snapshot = Store::inspect_config(
-        &data_dir.join("shenko.db"),
-        CONTEXT_NAMESPACE,
-        PREFERENCE_KEY,
-    )?;
+    // The installation route names the live slot. After a handoff the root
+    // database is the retired generation: reading it would report a
+    // preference the selected generation never adopted.
+    let db_path = crate::runtime_bootstrap::installation_db_path(data_dir)?;
+    let snapshot = Store::inspect_config(&db_path, CONTEXT_NAMESPACE, PREFERENCE_KEY)?;
     let desired_revision = snapshot.entry.as_ref().map(|entry| entry.desired_revision);
     let desired_reference = snapshot
         .entry
