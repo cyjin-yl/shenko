@@ -5327,7 +5327,80 @@ async fn a_pause_that_ended_releases_the_held_fact() -> anyhow::Result<()> {
     );
     assert_eq!(kept[0].event_id, event.event_id);
     store.retain_inbox_event(agent, &event)?;
-    assert_eq!(store.pending_inbox_events(agent, 1)?[0].0, event.event_id);
+    assert!(store.pending_inbox_events(agent, 8)?.iter().any(|(event_id, _)| *event_id == event.event_id));
+    Ok(())
+}
+
+/// AW14/R108: expiry is one durable `dnd.ended` fact. It snapshots the
+/// originals held during the decision, keeps them pending, and is not
+/// duplicated by another poll or a reopen.
+#[tokio::test]
+async fn an_expired_pause_emits_one_durable_summary_without_acknowledging_inputs() -> anyhow::Result<()> {
+    use shenko_types::inbox::{DND_ENDED_KIND, SUBJECT_ATTENTION_SOURCE};
+
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let authoring = message("先安静十分钟");
+    let intent_id = EntityId::new();
+    let created_step_id = subject.step.step_id;
+    let review_after = chrono::Utc::now() + chrono::Duration::seconds(2);
+    commit_attention_policy(
+        &mut subject,
+        &authoring,
+        AttentionPolicy {
+            intent_id,
+            state: AttentionState::Off,
+            sources: vec!["napcat".to_string()],
+            reason: "集中处理当前任务".into(),
+            review_after: Some(review_after),
+            created_step_id,
+        },
+    )
+    .await;
+    let held = shenko_types::inbox::InboxEvent {
+        event_id: EntityId::new(),
+        kind: shenko_types::inbox::InboxEventKind::Message,
+        payload: serde_json::json!({
+            "v": 1,
+            "text": "期间消息",
+            "attachments": [{"id": "image-1", "kind": "image"}],
+        }),
+        source: "napcat".into(),
+        created_at: chrono::Utc::now(),
+    };
+    store.retain_inbox_event(agent, &held)?;
+    assert!(store.pending_inbox_events(agent, 8)?.iter().all(|(event_id, _)| *event_id != held.event_id));
+
+    tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+    assert!(crate::loop_runner::hold_paused_sources(&mut subject, Vec::new())?.is_empty());
+    let expiry_id = EntityId::derived(
+        "subject-attention/dnd-ended/v1",
+        format!("{agent}:{intent_id}").as_bytes(),
+    );
+    let expiry = store.inbox_event_original(agent, expiry_id)?.expect("expiry notice is durable");
+    assert_eq!(expiry.kind, shenko_types::inbox::InboxEventKind::SystemEvent);
+    assert_eq!(expiry.source, SUBJECT_ATTENTION_SOURCE);
+    assert_eq!(expiry.payload["kind"], DND_ENDED_KIND);
+    assert_eq!(expiry.payload["policy_intent_id"], intent_id.to_string());
+    assert_eq!(expiry.payload["count"], 1);
+    assert_eq!(expiry.payload["source_counts"]["napcat"], 1);
+    assert_eq!(expiry.payload["attachment_count"], 1);
+    assert_eq!(expiry.payload["attachment_events"], 1);
+    assert_eq!(expiry.payload["range"]["oldest_event_id"], held.event_id.to_string());
+    assert_eq!(expiry.payload["range"]["newest_event_id"], held.event_id.to_string());
+    assert_eq!(expiry.payload["range"]["limit"], 32);
+    assert_eq!(store.inbox_event_original(agent, held.event_id)?.as_ref(), Some(&held));
+
+    assert!(crate::loop_runner::hold_paused_sources(&mut subject, Vec::new())?.is_empty());
+    assert_eq!(store.inbox_event_original(agent, expiry_id)?.as_ref(), Some(&expiry));
+    let pending = store.pending_inbox_events(agent, 8)?;
+    assert!(pending.iter().any(|(event_id, _)| *event_id == expiry_id));
+    assert!(pending.iter().any(|(event_id, _)| *event_id == held.event_id));
+    let page = store.inbox_events_after(agent, Some(held.event_id), 1)?;
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].0, expiry_id);
+    assert!(store.inbox_events_after(agent, Some(expiry_id), 1)?.is_empty());
+    assert!(store.inbox_events_after(agent, Some(EntityId::new()), 1).is_err());
     Ok(())
 }
 

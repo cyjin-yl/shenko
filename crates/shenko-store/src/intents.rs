@@ -406,11 +406,20 @@ impl Store {
             .map_err(|e| ShenkoError::storage(e.to_string()))?;
         }
         if let Some(policy) = &decision.attention_policy {
+            let queue_cursor: Option<i64> = if historical {
+                None
+            } else {
+                Some(tx.query_row(
+                    "SELECT COALESCE(MAX(rowid),0) FROM inbox_events WHERE agent_id=?1",
+                    params![head.agent_id.to_string()],
+                    |row| row.get(0),
+                ).map_err(|e| ShenkoError::storage(e.to_string()))?)
+            };
             tx.execute(
                 "INSERT INTO subject_attention_policies
                     (intent_id,agent_id,step_id,state,sources,reason,review_after,
-                     decision_ref,created_seq,updated_seq)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)",
+                     decision_ref,queue_cursor,created_seq,updated_seq)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)",
                 params![
                     policy.intent_id.to_string(),
                     head.agent_id.to_string(),
@@ -420,6 +429,7 @@ impl Store {
                     policy.reason,
                     policy.review_after.map(|review| review.to_rfc3339()),
                     serde_json::to_string(decision_ref)?,
+                    queue_cursor,
                     commit.seq.0 as i64,
                 ],
             )

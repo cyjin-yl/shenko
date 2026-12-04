@@ -607,6 +607,10 @@ fn hold_paused_sources(
     state: &mut SubjectLoopState,
     events: Vec<InboxEvent>,
 ) -> Result<Vec<InboxEvent>, ShenkoError> {
+    // Expiry is a durable subject fact, not a volatile timer callback. The
+    // deterministic event id makes reopen/replay idempotent, while the
+    // original queued inputs remain untouched until the subject handles them.
+    state.store.ensure_subject_attention_expiry(state.agent_id)?;
     let policy = state.store.current_subject_attention(state.agent_id)?;
     let paused_sources: Option<Vec<String>> = match policy.as_ref() {
         Some(policy) if policy.state == shenko_types::subject::AttentionState::Off => {

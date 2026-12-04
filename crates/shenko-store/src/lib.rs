@@ -103,6 +103,7 @@ pub use receipt_admission::{ConflictIdentity, EvidenceReceiptConflict};
 
 pub mod child;
 pub use child::{NativeTaskClaim, TaskCancellation};
+pub mod message_filter;
 mod model_child_budget;
 pub use model_child_budget::{ModelChildBudgetExceeded, ModelChildBudgetUsage};
 

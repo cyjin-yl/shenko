@@ -11,7 +11,7 @@ pub(super) fn object_column(table: &str, column: &str) -> bool {
     matches!((table, column),
         ("research_epochs", "constraints_ref" | "budget_ref" | "effects_ref" | "environment_ref" | "brief_ref")
         | ("research_candidates", "artifact_ref" | "environment_ref")
-        | ("subject_intents" | "subject_obligations" | "subject_attention_policies", "decision_ref")
+        | ("subject_intents" | "subject_obligations" | "subject_attention_policies" | "message_filter_rules" | "child_subject_dialogue", "decision_ref")
         | ("subject_request_attempts", "input_plan_ref")
         | ("control_prepared_transitions", "transition_ref")
         | ("cognition_contents", "object_json")

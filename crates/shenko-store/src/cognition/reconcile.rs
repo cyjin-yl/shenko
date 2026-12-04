@@ -466,6 +466,9 @@ fn unit_key_for<'a>(
         "subject_request_attempts" => Some(format!("request/{}", row.key)),
         "subject_obligations" => Some(format!("obligation/{}", row.key)),
         "subject_attention_policies" => Some(format!("attention/{}", row.key)),
+        "message_filter_rules" => Some(format!("message_filter_rule/{}", row.key)),
+        "message_filter_events" => Some(format!("message_filter_event/{}", row.key)),
+        "child_subject_dialogue" => Some(format!("child_subject_dialogue/{}", row.key)),
         "person_claims" => Some(format!(
             "person/{}/{}",
             row.value("agent_id").unwrap_or_default(),
@@ -558,6 +561,9 @@ pub(super) fn is_unit_table(table: &str) -> bool {
             | "subject_request_attempts"
             | "subject_obligations"
             | "subject_attention_policies"
+            | "message_filter_rules"
+            | "message_filter_events"
+            | "child_subject_dialogue"
     )
 }
 

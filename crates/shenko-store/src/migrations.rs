@@ -139,6 +139,10 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     // obligations it is still carrying and its own attention decision.
     // Additive, own tables only.
     conn.execute_batch(crate::subject_state::SCHEMA)?;
+    // Plugin-owned external message rules and their durable evaluation /
+    // quarantine facts. Additive: originals stay in inbox_events and a rule
+    // can be disabled or its quarantined events released without deletion.
+    conn.execute_batch(crate::message_filter::SCHEMA)?;
     // Evidence-based forgetting (SPEC §51.7): append-only evidence and
     // receipt records plus the local deduplication key. Additive, own tables
     // only; the durable deletion tombstone uses the replicated
@@ -195,6 +199,10 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     // schema is the sum of all domains, so the tables exist on every store
     // regardless of which module first asked for them.
     conn.execute_batch(AGGREGATE_DOMAIN_SCHEMA)?;
+    // The attention queue cursor is the inbox rowid frontier captured when a
+    // decision commits. It lets an expiry notice name exactly the inputs held
+    // during that decision without rewriting or deleting any original.
+    ensure_column(conn, "subject_attention_policies", "queue_cursor", "INTEGER")?;
     conn.execute_batch(crate::activation::SCHEMA)?;
     conn.execute_batch(crate::cognitive_root::COGNITIVE_ROOT_SCHEMA)?;
     // Seat schema v1 → v2 cutover: ONE explicit step.

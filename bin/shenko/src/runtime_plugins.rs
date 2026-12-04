@@ -167,6 +167,11 @@ pub(crate) async fn install_native_definitions(
     let _native_memory_plugin = supervisor
         .spawn(shenko_subject::NativeTaskHandlerPlugin, memory_handler)
         .await?;
+    let message_filter_handler: Arc<dyn shenko_kernel::task::NativeTaskHandler> =
+        Arc::new(shenko_exec_host::MessageFilterHandler::new(Arc::clone(store)));
+    let _native_message_filter_plugin = supervisor
+        .spawn(shenko_subject::NativeTaskHandlerPlugin, message_filter_handler)
+        .await?;
     for handler in shenko_exec_host::research_handlers(Arc::clone(store)) {
         supervisor.spawn(shenko_subject::NativeTaskHandlerPlugin, handler).await?;
     }

@@ -13,14 +13,18 @@
 //!   review time is refused at S1 admission, not here.
 
 use rusqlite::{OptionalExtension, params};
+use serde_json::json;
 
 use shenko_types::error::ShenkoError;
 use shenko_types::ids::EntityId;
+use shenko_types::inbox::{DND_ENDED_KIND, INTERRUPTION_PAGE_SIZE, SUBJECT_ATTENTION_SOURCE, InboxEvent, InboxEventKind};
 use shenko_types::subject::{AttentionPolicy, AttentionState, PendingObligation, StepDecision, SubjectBranchHead, SubjectStep, PolicyKind, ObligationTerminalChange, ObligationTerminalOutcome, ObligationTerminalReceipt, ObligationTerminalState};
 use shenko_types::{commit::CommitRef, output::OutputAction};
 use std::collections::HashSet;
 
 use crate::store::Store;
+
+type AttentionPolicyRow = (String, String, Option<String>, String, Option<i64>);
 
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS subject_obligations(
@@ -36,7 +40,7 @@ CREATE INDEX IF NOT EXISTS subject_obligations_due
 CREATE TABLE IF NOT EXISTS subject_attention_policies(
  intent_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, step_id TEXT NOT NULL,
  state TEXT NOT NULL, sources TEXT NOT NULL, reason TEXT NOT NULL,
- review_after TEXT, decision_ref TEXT NOT NULL,
+ review_after TEXT, decision_ref TEXT NOT NULL, queue_cursor INTEGER,
  created_seq INTEGER NOT NULL, updated_seq INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS subject_attention_agent
  ON subject_attention_policies(agent_id,created_seq,intent_id);
@@ -481,6 +485,175 @@ impl Store {
             review_after: review_after.as_deref().map(parse_timestamp).transpose()?,
             created_step_id: parse_entity_id(&step_id)?,
         }))
+    }
+
+    /// Materialize the one recoverable `dnd.ended` notice for an expired
+    /// subject attention decision. The notice is a snapshot of the originals
+    /// queued between the decision's durable inbox cursor and its review time;
+    /// it never acknowledges those originals or advances their handled cursor.
+    pub fn ensure_subject_attention_expiry(
+        &self,
+        agent_id: EntityId,
+    ) -> Result<bool, ShenkoError> {
+        let now = chrono::Utc::now();
+        let event = {
+            let conn = self.ledger.conn.lock();
+            let row: Option<AttentionPolicyRow> = conn
+                .query_row(
+                    "SELECT intent_id,state,review_after,sources,queue_cursor
+                     FROM subject_attention_policies WHERE agent_id=?1
+                     ORDER BY created_seq DESC,intent_id DESC LIMIT 1",
+                    params![agent_id.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                )
+                .optional()
+                .map_err(storage)?;
+            let Some((intent_id, state, review_after, sources, queue_cursor)) = row else {
+                return Ok(false);
+            };
+            let state: AttentionState = serde_json::from_str(&state).map_err(ShenkoError::Serde)?;
+            if state != AttentionState::Off {
+                return Ok(false);
+            }
+            let Some(review_after) = review_after else {
+                return Ok(false);
+            };
+            let review_after = parse_timestamp(&review_after)?;
+            if review_after > now {
+                return Ok(false);
+            }
+            let event_id = EntityId::derived(
+                "subject-attention/dnd-ended/v1",
+                format!("{agent_id}:{intent_id}").as_bytes(),
+            );
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM inbox_events WHERE agent_id=?1 AND event_id=?2)",
+                    params![agent_id.to_string(), event_id.to_string()],
+                    |row| row.get(0),
+                )
+                .map_err(storage)?;
+            if exists {
+                return Ok(false);
+            }
+            let sources: Vec<String> = serde_json::from_str(&sources).map_err(ShenkoError::Serde)?;
+            let sources_json = serde_json::to_string(&sources)?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "WITH RECURSIVE
+                     lineage(branch_id,depth) AS (
+                         SELECT h.branch_id,0 FROM subject_branch_heads h WHERE h.agent_id=?1
+                         UNION ALL
+                         SELECT f.parent_branch_id,l.depth+1 FROM subject_branch_forks f
+                         JOIN lineage l ON l.branch_id=f.branch_id WHERE l.depth<64
+                     ),
+                     effective_disp AS (
+                         SELECT d.event_id,d.disposition,d.commit_seq
+                         FROM subject_event_dispositions d
+                         JOIN lineage l ON l.branch_id=d.branch_id
+                         WHERE l.depth=(
+                             SELECT MIN(l2.depth) FROM subject_event_dispositions d2
+                             JOIN lineage l2 ON l2.branch_id=d2.branch_id
+                             WHERE d2.event_id=d.event_id
+                         )
+                     )
+                     SELECT i.source,COUNT(*),
+                            COALESCE(SUM(CASE
+                                WHEN json_type(i.data,'$.attachments')='array'
+                                  THEN json_array_length(i.data,'$.attachments')
+                                WHEN json_type(i.data,'$.payload.attachments')='array'
+                                  THEN json_array_length(i.data,'$.payload.attachments')
+                                ELSE 0 END),0),
+                            COALESCE(SUM(CASE
+                                WHEN json_type(i.data,'$.attachments')='array'
+                                  AND json_array_length(i.data,'$.attachments')>0 THEN 1
+                                WHEN json_type(i.data,'$.payload.attachments')='array'
+                                  AND json_array_length(i.data,'$.payload.attachments')>0 THEN 1
+                                ELSE 0 END),0),
+                            MIN(i.rowid),MAX(i.rowid)
+                     FROM inbox_events i
+                     LEFT JOIN effective_disp d ON d.event_id=i.event_id
+                     WHERE i.agent_id=?1 AND i.rowid>?2
+                       AND julianday(i.created_at)<=julianday(?3)
+                       AND (json_array_length(?4)=0 OR EXISTS (
+                           SELECT 1 FROM json_each(?4) s WHERE s.value=i.source))
+                       AND (i.kind<>'system_event' OR i.source<>'commit-authority')
+                       AND NOT EXISTS (
+                           SELECT 1 FROM web_input_withdrawals w
+                           WHERE w.agent_id=i.agent_id AND w.event_id=i.event_id
+                             AND w.result='\"withdrawn_before_presentation\"')
+                       AND (i.consumed=0 OR d.disposition='\"deferred\"'
+                            OR json_extract(d.disposition,'$.disposition')='deferred')
+                       AND (d.disposition IS NULL OR d.disposition='\"deferred\"'
+                            OR json_extract(d.disposition,'$.disposition')='deferred')
+                       AND (json_extract(d.disposition,'$.review_after') IS NULL
+                            OR julianday(json_extract(d.disposition,'$.review_after'))<=julianday(?3))
+                     GROUP BY i.source",
+                )
+                .map_err(storage)?;
+            let rows = stmt
+                .query_map(
+                    params![agent_id.to_string(), queue_cursor.unwrap_or(0), review_after.to_rfc3339(), sources_json],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?, row.get::<_, i64>(4)?, row.get::<_, i64>(5)?)),
+                )
+                .map_err(storage)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(storage)?;
+            let mut total = 0i64;
+            let mut attachment_count = 0i64;
+            let mut attachment_events = 0i64;
+            let mut source_counts = std::collections::BTreeMap::new();
+            let mut oldest_rowid = None;
+            let mut newest_rowid = None;
+            for (source, count, attachments, attachment_rows, min_rowid, max_rowid) in rows {
+                total += count;
+                attachment_count += attachments;
+                attachment_events += attachment_rows;
+                source_counts.insert(source, count);
+                oldest_rowid = Some(oldest_rowid.map_or(min_rowid, |current: i64| current.min(min_rowid)));
+                newest_rowid = Some(newest_rowid.map_or(max_rowid, |current: i64| current.max(max_rowid)));
+            }
+            let (oldest_event_id, newest_event_id) = match (oldest_rowid, newest_rowid) {
+                (Some(oldest), Some(newest)) => {
+                    let (oldest_id, newest_id): (String, String) = conn
+                        .query_row(
+                            "SELECT (SELECT event_id FROM inbox_events WHERE rowid=?1),
+                                    (SELECT event_id FROM inbox_events WHERE rowid=?2)",
+                            params![oldest, newest],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .map_err(storage)?;
+                    (Some(oldest_id), Some(newest_id))
+                }
+                _ => (None, None),
+            };
+            InboxEvent {
+                event_id,
+                kind: InboxEventKind::SystemEvent,
+                payload: json!({
+                    "schema_version": 1,
+                    "kind": DND_ENDED_KIND,
+                    "policy_intent_id": intent_id,
+                    "review_after": review_after,
+                    "sources": sources,
+                    "count": total,
+                    "source_counts": source_counts,
+                    "attachment_count": attachment_count,
+                    "attachment_events": attachment_events,
+                    "range": {
+                        "after_event_id": null,
+                        "limit": INTERRUPTION_PAGE_SIZE,
+                        "oldest_event_id": oldest_event_id,
+                        "newest_event_id": newest_event_id,
+                    },
+                }),
+                created_at: now,
+                source: SUBJECT_ATTENTION_SOURCE.to_string(),
+            }
+        };
+        self.retain_inbox_event(agent_id, &event)?;
+        Ok(true)
     }
 }
 
