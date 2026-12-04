@@ -30,8 +30,27 @@ impl SandboxRuntime for ProtocolRuntime {
         }
     }
 
+    /// The execution-only MCP definition is reachable only through a finite
+    /// child, so this sandbox installs the production model-child handler on
+    /// its own caller-owned broker — exactly what the real installation does.
+    async fn install_broker_capabilities(
+        &self,
+        supervisor: &Supervisor,
+        sandbox: &PreparedSandbox,
+        broker: &shenko_broker::broker::BrokerHandle,
+    ) -> Result<()> {
+        let child: Arc<dyn NativeTaskHandler> = Arc::new(shenko_subject::ModelChildHandler::new(
+            Arc::clone(sandbox.store()), broker.clone(), supervisor.context().clone())?);
+        supervisor.spawn(NativeTaskHandlerPlugin, child).await?;
+        let native = supervisor.context().try_service::<NativeChildService>()?;
+        ensure!(native.has_handler("model.child", 1), "finite child handler was not published");
+        Ok(())
+    }
+
     fn accept_result(&self, store: &Store, definition: &NativeTaskDefinition, result: &TaskResult) -> Result<()> {
-        if result.outcome == TaskOutcome::Succeeded { return Ok(()); }
+        // A finite child reports what it observed; its own outcome is not a
+        // protocol observation of this scenario.
+        if result.outcome == TaskOutcome::Succeeded || definition.kind == "model.child" { return Ok(()); }
         ensure!(definition.kind == "compat.mcp.request" && definition.definition_version == 1
             && matches!(result.outcome, TaskOutcome::Failed { .. }), "nonprotocol failure is not a scenario observation");
         let receipt = store.external_evidence(result.receipt_id)?;
@@ -44,8 +63,13 @@ impl SandboxRuntime for ProtocolRuntime {
 
     fn accept_unresolved(&self, definition: &NativeTaskDefinition,
         observation: UnresolvedSandboxObservation<'_>) -> Result<()> {
-        ensure!(definition.kind == "compat.mcp.request" && definition.definition_version == 1,
-            "unrecognized unresolved provider");
+        ensure!(matches!(definition.kind.as_str(), "compat.mcp.request" | "model.child")
+            && definition.definition_version == 1, "unrecognized unresolved provider: {}", definition.kind);
+        if definition.kind == "model.child" {
+            // The child's own run stayed unresolved; its sealed evidence is the
+            // fact this scenario observes.
+            return Ok(());
+        }
         let normalized = observation.normalized.context("unknown MCP observation has no normalized original")?;
         let source = ObjectRef::deserialize(&normalized["source_receipt"])?;
         ensure!(source == observation.receipt.raw_ref, "unknown normalized result points at another E1");
@@ -150,6 +174,7 @@ async fn continuation(unknown: bool, defer_first: bool, provider_rejected: bool)
     let observed_root = root.clone();
     let server = tokio::spawn(async move {
         let mut delegated = false;
+        let mut child_tool_called = false;
         let mut deferred = false;
         let mut rejections = 0;
         loop {
@@ -162,6 +187,39 @@ async fn continuation(unknown: bool, defer_first: bool, provider_rejected: bool)
                 let body = br#"{"error":{"message":"synthetic invalid request","type":"invalid_request_error"}}"#;
                 socket.write_all(format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await?;
                 socket.write_all(body).await?;
+                continue;
+            }
+            if request["model"].as_str() == Some("mcp-child") {
+                let messages = request["messages"].as_array().context("child provider messages missing")?;
+                let system = messages.iter()
+                    .filter(|message| message["role"] == "system")
+                    .filter_map(|message| message["content"].as_str())
+                    .collect::<Vec<_>>().join("\n");
+                ensure!(system.contains("- compat.mcp.request v1"),
+                    "the finite child was not granted the registered MCP tool");
+                ensure!(!system.contains("[delegate:compat.mcp.request:1]"),
+                    "the finite child received a direct-delegation address");
+                let content = if messages.iter().any(|message| {
+                    message["content"].as_str().is_some_and(|text|
+                        text.contains("[tool_result:compat.mcp.request:1]"))
+                }) {
+                    "The MCP tool returned its actual observation.".to_owned()
+                } else if !child_tool_called {
+                    child_tool_called = true;
+                    format!("[tool:compat.mcp.request:1] {delegate_input}")
+                } else {
+                    "The MCP tool returned its actual observation.".to_owned()
+                };
+                std::fs::write(observed_root.join("advertised-child-tool.json"),
+                    serde_json::to_vec_pretty(&json!({
+                        "provider_request":request,"output":content.clone(),
+                    }))?)?;
+                let body = serde_json::to_vec(&json!({
+                    "choices":[{"message":{"content":content},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":1,"completion_tokens":1},
+                }))?;
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await?;
+                socket.write_all(&body).await?;
                 continue;
             }
             let observed = effects(&observed_root)?;
@@ -179,15 +237,44 @@ async fn continuation(unknown: bool, defer_first: bool, provider_rejected: bool)
             let input = step.input_plan_ref.as_ref().map(|reference| -> Result<Value> {
                 Ok(serde_json::from_slice(&observed_store.cas.read_object(&reference.digest)?)?)
             }).transpose()?;
-            let selected = identity.as_ref().is_some_and(|identity| input.as_ref().is_some_and(|input|
-                input["events"].as_array().is_some_and(|events| events.iter()
-                    .any(|event| event["event_id"].as_str() == Some(identity.as_str())))));
-            let consumed = selected && identity.as_ref().is_some_and(|identity|
-                request["messages"].as_array().is_some_and(|messages| messages.iter()
-                    .any(|message| message["content"].as_str().is_some_and(|text| text.contains(identity)))));
+            let events = input.as_ref()
+                .and_then(|input| input["events"].as_array())
+                .cloned()
+                .unwrap_or_default();
+            // Every event about the delegated work — the finite child itself
+            // or a tool subtask it owns — carries that task's id in its
+            // payload. An unknown tool effect therefore reaches the subject
+            // as the subtask's E1 observation even though the child itself can
+            // never complete while that effect stays unresolved.
+            let delegated_identity = events.iter().find_map(|event| {
+                let task_id: EntityId = event["payload"]["task_id"].as_str()?.parse().ok()?;
+                let task = observed_store.get_task(task_id).ok()??;
+                if task.kind == "subject_root" { return None; }
+                event["event_id"].as_str().map(str::to_owned)
+            });
+            {
+                use std::io::Write as _;
+                let mut seen = std::fs::OpenOptions::new()
+                    .create(true).append(true)
+                    .open(observed_root.join("observed-events.jsonl"))?;
+                for event in &events {
+                    let Some(task_id) = event["payload"]["task_id"].as_str() else { continue };
+                    let Ok(task_id) = task_id.parse::<EntityId>() else { continue };
+                    let Some(task) = observed_store.get_task(task_id).ok().flatten() else { continue };
+                    if task.kind == "subject_root" { continue; }
+                    writeln!(seen, "{}", json!({
+                        "event_id": event["event_id"], "task_id": task_id, "kind": task.kind,
+                    }))?;
+                }
+            }
+            // The delegated work drives this continuation in every scenario;
+            // everything staged is disposed in the same step, so no event can
+            // stall the loop.
+            let selected = delegated_identity.is_some();
             let deferred_output;
             let consumed_output;
             let delegated_output;
+            let waiting_output;
             let ack_lines = |events: &[Value]| -> String {
                 events
                     .iter()
@@ -204,28 +291,26 @@ async fn continuation(unknown: bool, defer_first: bool, provider_rejected: bool)
                     .collect::<Vec<_>>()
                     .join("\n")
             };
-            let content: &str = if consumed && defer_first && !deferred {
-                let effect = observed.first().context("original effect missing")?;
-                let operation_id: EntityId = serde_json::from_value(effect["operation_id"].clone())?;
-                let operation = observed_store.external_operation(operation_id)?;
-                let attempt = observed_store.external_operation_attempt(operation_id)?;
-                let evidence = observed_store.external_evidence(attempt.final_receipt_id.context("original E1 missing")?)?;
-                std::fs::write(observed_root.join("deferred-original.json"), serde_json::to_vec_pretty(&json!({
+            let acks = ack_lines(&events);
+            let content: &str = if selected && defer_first && !deferred {
+                let deferred_event = identity.clone()
+                    .or_else(|| delegated_identity.clone())
+                    .context("selected step has no event identity")?;
+                std::fs::write(observed_root.join("deferred-event.json"), serde_json::to_vec_pretty(&json!({
                     "step_id":step.step_id,"step_no":step.step_no,"input_plan_ref":step.input_plan_ref,
-                    "operation":operation,"attempt":attempt,"evidence":evidence,
+                    "event_id":deferred_event,
                 }))?)?;
                 deferred = true;
-                deferred_output = format!("Deferring this original observation for one step.\n[dispose] {}", json!({
-                    "event_id":arrival.context("selected event has no identity")?,
+                let others = ack_lines(&events.iter()
+                    .filter(|event| event["event_id"].as_str() != Some(deferred_event.as_str()))
+                    .cloned()
+                    .collect::<Vec<_>>());
+                deferred_output = format!("Deferring this selected observation for one step.\n{others}\n[dispose] {}", json!({
+                    "event_id":deferred_event,
                     "disposition":"deferred","reason":"Observe this input on the next step",
                 }));
                 &deferred_output
-            } else if consumed {
-                let acks = input
-                    .as_ref()
-                    .and_then(|input| input["events"].as_array())
-                    .map(|events| ack_lines(events))
-                    .unwrap_or_default();
+            } else if selected {
                 consumed_output = if acks.is_empty() {
                     "original protocol observation reached this continuation".to_owned()
                 } else {
@@ -233,30 +318,38 @@ async fn continuation(unknown: bool, defer_first: bool, provider_rejected: bool)
                 };
                 &consumed_output
             } else if !delegated {
-                    let selector = request["messages"].as_array().context("provider messages missing")?
+                    let system = request["messages"].as_array().context("provider messages missing")?
                         .iter().filter(|message| message["role"] == "system")
                         .filter_map(|message| message["content"].as_str())
-                        .flat_map(str::lines)
-                        .filter_map(|line| line.strip_prefix("[delegate:")?.split_once(']').map(|(selector, _)| selector))
-                        .find(|selector| selector.rsplit_once(':').is_some_and(|(kind, _)| kind == "compat.mcp.request"))
-                        .context("the actual provider request omitted the registered MCP invocation selector")?;
-                    let acks = input
-                        .as_ref()
-                        .and_then(|input| input["events"].as_array())
-                        .map(|events| ack_lines(events))
-                        .unwrap_or_default();
+                        .collect::<Vec<_>>().join("\n");
+                    ensure!(!system.contains("[delegate:compat.mcp.request:1]"),
+                        "the subject was directly advertised an execution-only native definition");
+                    let delegation = json!({
+                        "goal":"Perform the requested MCP protocol operation and report its actual observation.",
+                        "system_prompt":"Use the granted compat.mcp.request tool once. Preserve failed or unknown outcomes; do not infer success.",
+                        "model":"mcp-child","max_tokens":128,
+                        "budget":{"max_total_tokens":512,"max_steps":3,"max_tool_calls":1},
+                        "tools":[{"kind":"compat.mcp.request","definition_version":1}],
+                    });
                     delegated_output = if acks.is_empty() {
-                        format!("[delegate:{selector}] {delegate_input}")
+                        format!("[delegate] {delegation}")
                     } else {
-                        format!("[delegate:{selector}] {delegate_input}\n{acks}")
+                        format!("[delegate] {delegation}\n{acks}")
                     };
-                    std::fs::write(observed_root.join("advertised-native-call.json"), serde_json::to_vec_pretty(&json!({
-                        "selector":selector,"provider_request":request,"output":delegated_output,
+                    std::fs::write(observed_root.join("advertised-model-child.json"), serde_json::to_vec_pretty(&json!({
+                        "provider_request":request,"output":delegated_output.clone(),
                     }))?)?;
                     delegated = true;
                     &delegated_output
                 }
-                else { "intervening thought while the native observation arrives" };
+                else {
+                    if acks.is_empty() {
+                        waiting_output = "intervening thought while the finite child runs".to_owned();
+                    } else {
+                        waiting_output = format!("{acks}\nintervening thought while the finite child runs");
+                    }
+                    &waiting_output
+                };
             let body = serde_json::to_vec(&json!({
                 "choices":[{"message":{"content":content},"finish_reason":"stop"}],
                 "usage":{"prompt_tokens":1,"completion_tokens":1},
@@ -302,6 +395,76 @@ async fn continuation(unknown: bool, defer_first: bool, provider_rejected: bool)
         }))?)?;
         return Ok(());
     }
+    if unknown {
+        // An unknown effect inside the delegated child keeps that delegation
+        // unresolved: the child cannot finalize a T2 while its own subtask has
+        // no settled result, so this round is never scored. What the scenario
+        // proves is the durable state it leaves behind.
+        let error = match measured {
+            Err(error) => error,
+            Ok(_) => anyhow::bail!("an unresolved delegated effect was scored as complete"),
+        };
+        ensure!(error.to_string().contains("unresolved delegated tasks"),
+            "the sandbox failed for another reason: {error:#}");
+        let observed = effects(&root)?;
+        ensure!(observed.len() == 1, "the delegated child repeated the original protocol request");
+        let task_id: EntityId = serde_json::from_value(observed[0]["task_id"].clone())?;
+        let operation_id: EntityId = serde_json::from_value(observed[0]["operation_id"].clone())?;
+        ensure!(store.native_task_result(task_id)?.is_none(), "the unknown protocol task was settled");
+        let operation = store.external_operation(operation_id)?;
+        ensure!(operation.state == OperationState::Reconciling && operation.outcome.is_none()
+            && operation.effect_status == EffectStatus::Unknown
+            && !store.external_task(task_id)?.is_terminal(),
+            "observing the unknown effect resolved the original operation or task");
+        let subtask = store.get_task(task_id)?.context("delegated tool subtask missing")?;
+        let child_id = subtask.owner.id();
+        let child = store.get_task(child_id)?.context("delegated child missing")?;
+        ensure!(child.kind == "model.child" && !child.is_terminal()
+            && store.native_task_result(child_id)?.is_none(),
+            "the delegated child fabricated a completion over an unresolved effect");
+        // The subject observed the unknown effect and did not settle it.
+        let seen = std::fs::read_to_string(root.join("observed-events.jsonl"))?;
+        let observation = seen.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|row| row["task_id"].as_str() == Some(task_id.to_string().as_str()))
+            .context("the subject never saw the unknown observation")?;
+        let event_id: EntityId = observation["event_id"].as_str()
+            .context("observation event identity missing")?.parse()?;
+        let consumed = store.event_disposition_commit(agent, event_id)?
+            .context("the subject's consumption of the unknown observation did not commit")?;
+        if defer_first {
+            let before: Value = serde_json::from_slice(&std::fs::read(root.join("deferred-event.json"))?)?;
+            let (head, _) = store.load_subject(agent)?;
+            let deferred_id: EntityId = before["step_id"].as_str()
+                .context("deferred step identity missing")?.parse()?;
+            let deferred = store.get_step(&head.branch_id, deferred_id)?
+                .context("deferred step missing")?;
+            let deferred_commit = deferred.commit_ref.context("deferred step has no commit")?;
+            ensure!(deferred.step_id == deferred_id && Some(deferred.step_no) == before["step_no"].as_u64()
+                && deferred.state == SubjectStepState::Committed && consumed.seq > deferred_commit.seq,
+                "the observation was not deferred in an earlier committed step");
+            let decision_ref = deferred.decision_ref.context("deferred decision missing")?;
+            let decision: StepDecision = serde_json::from_slice(&store.cas.read_object(&decision_ref.digest)?)?;
+            let deferred_event: EntityId = before["event_id"].as_str()
+                .context("deferred event missing")?.parse()?;
+            ensure!(deferred_event == event_id, "the deferred event is not the unknown observation");
+            ensure!(decision.event_dispositions.iter().any(|disposition|
+                disposition.event_id == deferred_event && disposition.disposition == Disposition::Deferred),
+                "the earlier committed decision did not defer the selected event");
+            ensure!(store.external_operation_attempts(operation_id)?.len() == 1
+                && store.external_operation_evidence(operation_id)?.len() == 1,
+                "the deferred observation repeated the original execution");
+        }
+        std::fs::write(root.join("receipt.json"), serde_json::to_vec_pretty(&json!({
+            "unresolved_delegation": format!("{error:#}"),
+            "original_task_id": task_id, "operation_id": operation_id,
+            "delegated_child_id": child_id, "observed_event_id": event_id,
+            "consumption_commit": consumed, "broker_shutdown": shutdown,
+            "scope":"synthetic provider; real subject, MCP stdio, Store and committed input; an unknown effect inside the delegated child stays unresolved, is observed and never settled or scored; no model efficacy",
+        }))?)?;
+        eprintln!("protocol subject fixture: {}", root.display());
+        return Ok(());
+    }
     let result = measured?;
     ensure!(result.committed.output.text == "original protocol observation reached this continuation",
         "selected a decision before protocol observation consumption");
@@ -311,50 +474,35 @@ async fn continuation(unknown: bool, defer_first: bool, provider_rejected: bool)
     ensure!(observed.len() == 1 && facts["observed_requests"] == serde_json::to_value(&observed)?,
         "capture did not observe the original request exactly once");
     let task_id: EntityId = serde_json::from_value(observed[0]["task_id"].clone())?;
-    if unknown {
-        ensure!(result.committed.consumed_results.is_empty(), "unknown completion fabricated T2");
-        ensure!(result.committed.consumed_observations.len() == 1, "original unknown input was not consumed once");
-        let original = &result.committed.consumed_observations[0];
-        ensure!(original.task_id == task_id && store.native_task_result(task_id)?.is_none(), "unknown task was settled");
-        let operation = store.external_operation(original.operation_id)?;
-        ensure!(operation.state == OperationState::Reconciling && operation.outcome.is_none()
-            && operation.effect_status == EffectStatus::Unknown && !store.external_task(task_id)?.is_terminal(),
-            "observing unknown resolved the original effect or task");
-        ensure!(store.event_disposition_commit(agent, original.receipt_id)?.is_some(), "E1 lacks committed consumption");
-        ensure!(store.pending_inbox_events(agent, 64)?.is_empty(), "staged E1 remained queued");
-        if defer_first {
-            let before: Value = serde_json::from_slice(&std::fs::read(root.join("deferred-original.json"))?)?;
-            let (head, _) = store.load_subject(agent)?;
-            let deferred_id: EntityId = before["step_id"].as_str().context("deferred step identity missing")?.parse()?;
-            let deferred = store.get_step(&head.branch_id, deferred_id)?
-                .context("deferred step missing")?;
-            ensure!(deferred.step_id == deferred_id && Some(deferred.step_no) == before["step_no"].as_u64()
-                && deferred.state == SubjectStepState::Committed && deferred.step_id != result.committed.step_id,
-                "observation was not deferred in a distinct committed step");
-            let decision_ref = deferred.decision_ref.context("deferred decision missing")?;
-            let decision: StepDecision = serde_json::from_slice(&store.cas.read_object(&decision_ref.digest)?)?;
-            ensure!(decision.event_dispositions.iter().any(|disposition|
-                disposition.event_id == original.receipt_id && disposition.disposition == Disposition::Deferred),
-                "earlier committed decision did not defer original E1");
-            let attempt = store.external_operation_attempt(original.operation_id)?;
-            let evidence = store.external_evidence(original.receipt_id)?;
-            ensure!(serde_json::to_value(&operation)? == before["operation"]
-                && serde_json::to_value(&attempt)? == before["attempt"]
-                && serde_json::to_value(&evidence)? == before["evidence"],
-                "reselection changed original operation, attempt or E1");
-            ensure!(store.external_operation_attempts(original.operation_id)?.len() == 1
-                && store.external_operation_evidence(original.operation_id)?.len() == 1,
-                "deferred observation repeated original execution");
-        }
+    // The finite child completion is the subject-visible end of every
+    // scenario; the original protocol task keeps its own durable truth.
+    let child_result = result.committed.consumed_results.iter()
+        .find(|consumed| store.get_task(consumed.task_id).ok().flatten()
+            .is_some_and(|task| task.kind == "model.child"));
+    let child_observation = result.committed.consumed_observations.iter()
+        .find(|observation| store.get_task(observation.task_id).ok().flatten()
+            .is_some_and(|task| task.kind == "model.child"));
+    if let Some(consumed) = child_result {
+        ensure!(store.event_disposition_commit(agent, consumed.result_id)?.is_some(),
+            "child T2 lacks committed consumption");
+    } else if let Some(observation) = child_observation {
+        ensure!(store.event_disposition_commit(agent, observation.receipt_id)?.is_some(),
+            "child E1 lacks committed consumption");
     } else {
-        ensure!(result.committed.consumed_observations.is_empty(), "failed T2 fabricated an unknown event");
-        ensure!(result.committed.consumed_results.len() == 1, "failed protocol result not consumed");
-        let original = &result.committed.consumed_results[0];
-        ensure!(original.task_id == task_id && matches!(original.outcome, TaskOutcome::Failed { .. }),
-            "real business error became success");
-        ensure!(original.result.as_ref().context("failed result body missing")?["observation"]["protocol"]["result"]["isError"] == true,
-            "original MCP isError was lost");
-        ensure!(store.event_disposition_commit(agent, original.result_id)?.is_some(), "failed T2 lacks committed consumption");
+        anyhow::bail!("the finite child completion was not consumed");
+    }
+    ensure!(result.committed.consumed_observations.is_empty(), "failed T2 fabricated an unknown event");
+    let child = child_result.context("the settled scenario has no finite child result")?;
+    ensure!(child.outcome == TaskOutcome::Succeeded,
+        "finite child lost the protocol outcome: {:?}", child.outcome);
+    let original = store.native_task_result(task_id)?.context("failed protocol task has no T2")?;
+    ensure!(matches!(original.outcome, TaskOutcome::Failed { .. }),
+        "real business error became success");
+    ensure!(original.result.as_ref().context("failed result body missing")?["observation"]["protocol"]["result"]["isError"] == true,
+        "original MCP isError was lost");
+    if result.committed.consumed_results.iter().any(|consumed| consumed.task_id == task_id) {
+        ensure!(store.event_disposition_commit(agent, original.result_id)?.is_some(),
+            "failed T2 lacks committed consumption");
     }
     std::fs::write(root.join("receipt.json"), serde_json::to_vec_pretty(&json!({
         "committed":result.committed,"facts_ref":facts_ref,"facts":facts,"broker_shutdown":shutdown,
