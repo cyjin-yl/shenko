@@ -12,7 +12,7 @@
     "bin/shenko/src/recovery_integration_tests.rs": "d99ff774bd1820fdb052ed3197b3f61d3e5591b3f75e90ec1e4e7a9bb9ab574c",
     "crates/shenko-compat-mcp/tests/plugin_lifecycle/sandbox_execution.rs": "38b4cb767b7a81f6297ec9ed4460d1c7b9a553a9dd7b477bc5754c72194aa807",
     "crates/shenko-exec-host/src/cognition_trial.rs": "e8437918ea7b555d62980f8253a83e3bf3e7b05dce1888e72088e72fd8395627",
-    "docs/state/coverage.json": "28868635d4dbaa6e83ab5f6af6dcd5749b27f4ae5f8e7ff04c24edea38786b01"
+    "docs/state/coverage.json": "9e84be807599411b6fb10b978411eef911c13678acea40b0095513c52e2278d9"
   },
   "tests": [
     {
