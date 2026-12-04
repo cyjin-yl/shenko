@@ -2244,7 +2244,7 @@
       "crates/shenko-store/src/message_filter.rs#Store::apply_message_filters",
       "crates/shenko-store/src/message_filter.rs#Store::message_filter_health",
       "crates/shenko-exec-host/src/message_filter_task.rs#MessageFilterHandler",
-      "bin/shenko/src/runtime_plugins.rs#install_runtime_plugins",
+      "bin/shenko/src/runtime_plugins.rs#install_native_definitions",
       "crates/shenko-store/tests/store_roundtrip.rs#message_filter_dry_run_quarantine_health_and_replay_are_durable"
       ],
       "evidence_refs": ["docs/evidence/dialogue-interruption-closure-20261204.json"],

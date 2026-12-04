@@ -25,7 +25,7 @@
     "crates/shenko-subject/src/model_child_tests.rs": "adf840b0d33378ca99755155c31aadb0aaf3434d87fd0b573beb766be06eadf3",
     "crates/shenko-subject/src/recovery_tests.rs": "a605c9f16a3cce1eb833a01946ec664b2442eae3dbe8ee4797fc07838bc70cfe",
     "crates/shenko-types/src/inbox.rs": "8d4a8f6495682c96b2122f3ce68d531abd4715d93121aa073e7723d53cc7fdd",
-    "docs/state/coverage.json": "843dfd4195a2390a760c16dfe9ef5b74c9a19ec41839b1a4fba3d9838c1be5fd"
+    "docs/state/coverage.json": "48c9cd262be0526f9365f35f7d7d00f88d4799682298702073e06ffd01fe4b7d"
   },
   "tests": [
     {
