@@ -650,6 +650,13 @@ pub struct PolicySpec {
     pub kind: PolicyRequestKind,
     /// What it wants, in its own words.
     pub description: String,
+    /// Optional compare-and-apply revision for automatic KV preferences.
+    #[serde(default)]
+    pub target_revision: Option<u64>,
+    /// Typed preferences for `resource_share`; prose is never parsed into
+    /// executable policy values.
+    #[serde(default)]
+    pub resource_share: Option<crate::subject::ResourceShareChange>,
 }
 
 /// The policy requests a subject may make.

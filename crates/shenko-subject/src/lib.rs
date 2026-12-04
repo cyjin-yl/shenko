@@ -11,6 +11,7 @@ pub mod outbox;
 pub mod model_child;
 pub mod intervention;
 mod quota_gate;
+mod resource_policy;
 mod subject_receipt;
 pub mod quota_runtime;
 pub mod quota_strategies;

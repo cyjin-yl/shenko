@@ -455,6 +455,7 @@ fn attach_wait(
         },
         description: "subject semantic wait".into(),
         target_revision: None,
+        resource_share: None,
     });
     step.decision_ref = Some(
         store

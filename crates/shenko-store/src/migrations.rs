@@ -93,6 +93,7 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         tracing::warn!(error = %e, "FTS5 unavailable; memory search will use LIKE fallback");
     }
     conn.execute_batch(crate::intents::SCHEMA)?;
+    conn.execute_batch(crate::capability::SCHEMA)?;
     // Step 4 (memory v3): open knowledge kinds separate from the operation
     // kind, provenance/applicability/confidence, supersession, Git knowledge
     // refs and the full request envelope.

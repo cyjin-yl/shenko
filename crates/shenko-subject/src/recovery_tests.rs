@@ -5364,6 +5364,7 @@ async fn a_policy_request_is_unbound_and_visible_not_blocked() -> anyhow::Result
             kind: PolicyKind::ResourceShare,
             description: "把更多算力分给探索任务".into(),
             target_revision: None,
+            resource_share: None,
         }],
     )
     .await;
@@ -5397,6 +5398,89 @@ async fn a_policy_request_is_unbound_and_visible_not_blocked() -> anyhow::Result
         suffix.contains("resource_share") || suffix.contains("policy"),
         "the gap names the policy contract: {suffix}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn typed_resource_share_updates_broker_and_returns_a_visible_revision() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let (_broker, handle) = shenko_broker::broker::Broker::with_local_provider(
+        shenko_broker::local_provider::LocalModelProvider::new(
+            "http://127.0.0.1:1".into(),
+            "resource-policy-fixture".into(),
+        ),
+        1,
+    )?;
+    let identity = handle.domain().identity();
+    handle
+        .domains()
+        .observe_incarnation(&identity.domain_id, "resource-policy-fixture-inc")?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let event = shenko_types::inbox::InboxEvent {
+        event_id: EntityId::new(),
+        kind: shenko_types::inbox::InboxEventKind::Message,
+        payload: serde_json::json!({"v": 1, "text": "把更多算力分给探索任务"}),
+        source: "napcat".into(),
+        created_at: chrono::Utc::now(),
+    };
+    let step_id = subject.step.step_id;
+    let intent_id = EntityId::new();
+    commit_step_with_policy(
+        &mut subject,
+        &event,
+        AttentionPolicy {
+            intent_id: EntityId::new(),
+            state: AttentionState::Active,
+            sources: vec![],
+            reason: "这一轮只处理资源分配".into(),
+            review_after: None,
+            created_step_id: step_id,
+        },
+        vec![PolicyIntent {
+            intent_id,
+            kind: PolicyKind::ResourceShare,
+            description: "提高主体上下文的重建权重".into(),
+            target_revision: Some(0),
+            resource_share: Some(ResourceShareChange {
+                subject_rebuild_weight: Some(4),
+                children_rebuild_weight: Some(1),
+                reset: false,
+            }),
+        }],
+    )
+    .await;
+
+    assert_eq!(
+        crate::resource_policy::dispatch_ready_resource_policies(&store, Some(&handle))?,
+        1
+    );
+    let snapshot = handle.kv_allocation_snapshot();
+    assert_eq!(snapshot.revision, 1);
+    assert_eq!(snapshot.preferences.subject_rebuild_weight, 4);
+    assert_eq!(snapshot.preferences.children_rebuild_weight, 1);
+    let intent = store
+        .committed_intent(intent_id)?
+        .context("resource-share intent missing")?;
+    assert_eq!(intent.state, "settled");
+    assert!(
+        intent
+            .result_ref
+            .as_deref()
+            .unwrap_or_default()
+            .contains("resource-share:revision:1"),
+        "the durable receipt names the applied revision"
+    );
+    let suffix = crate::loop_runner::system_prompt_suffix(&subject, &[], &[]);
+    assert!(
+        suffix.contains("revision=1"),
+        "the next step sees the current revision: {suffix}"
+    );
+    assert!(
+        suffix.contains("resource-share:revision:1"),
+        "the next step sees the receipt: {suffix}"
+    );
+    handle.request_stop();
     Ok(())
 }
 
@@ -5434,6 +5518,44 @@ fn the_policy_control_line_parses_into_a_policy_request() {
         shenko_types::output::PolicyRequestKind::ResourceShare
     );
     assert_eq!(policy.description, "把更多算力分给探索任务");
+}
+
+#[test]
+fn the_policy_control_line_parses_typed_resource_share() {
+    let (_dir, store, agent) = fixture();
+    let subject = state(Arc::clone(&store), agent).unwrap();
+    let raw = "[policy] {\"kind\":\"resource_share\",\"description\":\"提高主体重建权重\",\"target_revision\":7,\"resource_share\":{\"subject_rebuild_weight\":4,\"children_rebuild_weight\":1}}";
+    let raw_ref = store
+        .cas
+        .seal_object(raw.as_bytes(), "text/plain", "model_results", "text", 1)
+        .unwrap()
+        .object;
+    let output = crate::output::parse_output(
+        EntityId::new(),
+        raw_ref,
+        raw,
+        &subject.identity_service,
+        &subject.channels,
+        None,
+    )
+    .unwrap();
+    let policy = output
+        .controls
+        .iter()
+        .find_map(|control| match &control.action {
+            shenko_types::output::OutputAction::Policy { spec } => Some(spec),
+            _ => None,
+        })
+        .expect("typed resource-share request is parsed");
+    assert_eq!(policy.target_revision, Some(7));
+    assert_eq!(
+        policy.resource_share,
+        Some(ResourceShareChange {
+            subject_rebuild_weight: Some(4),
+            children_rebuild_weight: Some(1),
+            reset: false,
+        })
+    );
 }
 
 /// AW13: the attention budget is the subject's own setting. The

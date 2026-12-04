@@ -5,6 +5,13 @@ pub use build_provider::*;
 
 pub mod native_task;
 pub use native_task::*;
+mod recorded;
+#[cfg(test)]
+mod test_fixture;
+pub mod plugin_learning;
+pub use plugin_learning::*;
+pub mod capability_growth;
+pub use capability_growth::*;
 
 pub mod workspace_tools;
 

@@ -1602,6 +1602,37 @@ pub(super) fn system_prompt_suffix(
         }
     }
 
+    if let Some(broker) = &state.broker {
+        let snapshot = broker.kv_allocation_snapshot();
+        prompt.push_str("\n\n当前 KV 自动分配偏好（权重是相对重建成本，不是固定比例或硬上限）：\n");
+        prompt.push_str(&format!(
+            "revision={} domain={} subject_rebuild_weight={} children_rebuild_weight={} applicable={}\n",
+            snapshot.revision,
+            snapshot.domain.domain_id,
+            snapshot.preferences.subject_rebuild_weight,
+            snapshot.preferences.children_rebuild_weight,
+            snapshot.applicable
+        ));
+    }
+
+    let policy_receipts = state
+        .store
+        .committed_intents(Some("policy"), Some("settled"), 8)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|intent| intent.contract == shenko_store::intents::RESOURCE_SHARE_CONTRACT)
+        .collect::<Vec<_>>();
+    if !policy_receipts.is_empty() {
+        prompt.push_str("\n\n已生效的资源政策回执：\n");
+        for intent in policy_receipts {
+            prompt.push_str(&format!(
+                "- {}：{}\n",
+                intent.intent_id,
+                intent.result_ref.as_deref().unwrap_or("settled")
+            ));
+        }
+    }
+
     if !state.goals.is_empty() {
         prompt.push_str("\n\n当前关注的方向：\n");
         for g in &state.goals {
@@ -2725,6 +2756,7 @@ async fn execute_step(
                     kind: PolicyKind::SemanticWait { change: change.clone() },
                     description: "subject semantic wait".into(),
                     target_revision: None,
+                    resource_share: None,
                 });
             }
             OutputAction::ObligationTerminal { change } => {
@@ -2733,6 +2765,7 @@ async fn execute_step(
                     kind: PolicyKind::ObligationTerminal { change: change.clone() },
                     description: "subject obligation terminal change".into(),
                     target_revision: None,
+                    resource_share: None,
                 });
             }
             OutputAction::Dispose { spec } => {
@@ -2789,7 +2822,8 @@ async fn execute_step(
                     intent_id: control.action_id,
                     kind,
                     description: spec.description.clone(),
-                    target_revision: None,
+                    target_revision: spec.target_revision,
+                    resource_share: spec.resource_share.clone(),
                 });
             }
             OutputAction::Reconcile { spec } => {
@@ -3035,6 +3069,12 @@ async fn execute_step(
                     .await;
                 debug!(seq, hooks=%dispatch.results.len(), graph=%reg.graph_digest(), "PostEffect hooks ran");
             }
+
+            crate::resource_policy::dispatch_ready_resource_policies(
+                &store,
+                state.broker.as_ref(),
+            )
+            .map_err(|error| ShenkoError::other(format!("{error:#}")))?;
 
             Ok(Some(receipt.commit_ref))
         }

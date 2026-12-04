@@ -179,6 +179,15 @@ impl ResourceDomain {
         if !allocator.accepts_automatic_preferences() {
             return Err(AllocationPreferenceError::UnsupportedPolicy);
         }
+        // A subject intent may have changed the broker and then crashed before
+        // its Store receipt settled. Re-applying the identical accepted
+        // preference is a read-only retry, not a second policy revision.
+        if pool.allocation_preferences_applicable()
+            && pool.allocation_preferences.domain.as_ref() == Some(&identity)
+            && pool.allocation_preferences.preferences == preferences
+        {
+            return Ok(Self::kv_allocation_snapshot_locked(&identity, &pool));
+        }
         let revision = expected_revision.checked_add(1)
             .ok_or(AllocationPreferenceError::RevisionExhausted)?;
         pool.allocation_preferences = KvPreferenceState {

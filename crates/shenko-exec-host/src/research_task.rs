@@ -30,7 +30,7 @@ use std::sync::Arc;
 // Shared operation/evidence boilerplate.
 // ---------------------------------------------------------------------------
 
-fn seal(store: &Store, value: &impl Serialize, schema: &str) -> Result<ObjectRef> {
+pub(crate) fn seal(store: &Store, value: &impl Serialize, schema: &str) -> Result<ObjectRef> {
     match store.cas.seal_object(
         &serde_json::to_vec(value)?,
         "application/json",
@@ -48,7 +48,7 @@ fn seal(store: &Store, value: &impl Serialize, schema: &str) -> Result<ObjectRef
 
 /// The operation/attempt pair every research handler arms before its write.
 #[allow(clippy::too_many_arguments)]
-fn operation_parts(
+pub(crate) fn operation_parts(
     store: &Store,
     invocation: &NativeTaskInvocation,
     contract: &[u8],
