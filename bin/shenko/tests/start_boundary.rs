@@ -1053,3 +1053,109 @@ fn provider_refusal_isolates_the_subject_without_replaying_the_request() -> Resu
     fs::remove_dir_all(&root)?;
     Ok(())
 }
+
+/// Start an installation with no inference provider at all, so the broker
+/// answers in its typed unavailable mode.
+fn start_without_model(
+    root: &Path,
+    data_dir: &Path,
+    port: u16,
+    label: &str,
+) -> Result<OwnedRuntime> {
+    let log = fs::File::create(root.join(format!("{label}.log")))?;
+    let mut command = command(data_dir, "info");
+    command.arg("start").arg("--port").arg(port.to_string());
+    Ok(OwnedRuntime(
+        command
+            .stdout(Stdio::from(log.try_clone()?))
+            .stderr(Stdio::from(log))
+            .process_group(0)
+            .spawn()?,
+    ))
+}
+
+/// Provider unavailability is the second class named by issue #325's first
+/// item. With no provider configured the installation must still start, keep
+/// answering its UI/query surface, stop on request and reopen; what it may not
+/// do is close. The observed `/api/self` projection is retained as a receipt
+/// so the evidence reports what the installation actually said.
+#[test]
+fn unavailable_provider_keeps_the_installation_serving() -> Result<()> {
+    let root =
+        std::env::temp_dir().join(format!("shenko-unavailable-isolation-{}", EntityId::new()));
+    fs::create_dir(&root)?;
+    let data_dir = root.join("installation");
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    drop(listener);
+    let mut runtime = start_without_model(&root, &data_dir, port, "unavailable")?;
+    let first = ready(&mut runtime, port).with_context(|| runtime_log(&root, "unavailable"))?;
+    ensure!(
+        first["model_configured"] == false,
+        "the installation did not report its missing provider: {first}"
+    );
+    // The subject gets its own bounded window to reach the typed unavailable
+    // answer; the query surface must answer throughout it.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut observed = first.clone();
+    while Instant::now() < deadline {
+        observed = wait_for_self(&mut runtime, port, Duration::from_secs(5), None)
+            .with_context(|| runtime_log(&root, "unavailable"))?;
+        ensure!(
+            runtime.0.try_wait()?.is_none(),
+            "an unavailable provider closed the running installation"
+        );
+        if observed["status"] == "blocked" {
+            break;
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    ensure!(
+        observed["status"] == "blocked",
+        "the installation never reported a blocked primary: {observed}"
+    );
+    ensure!(
+        observed["subject_id"] == first["subject_id"],
+        "the blocked installation changed its subject"
+    );
+    runtime.signal_group(libc::SIGINT)?;
+    let first_status = runtime
+        .wait_for(Duration::from_secs(30))
+        .with_context(|| runtime_log(&root, "unavailable"))?;
+    drop(runtime);
+
+    // Deterministic recovery still serves the same installation.
+    let mut reopened = start_without_model(&root, &data_dir, port, "unavailable-reopened")?;
+    let again =
+        ready(&mut reopened, port).with_context(|| runtime_log(&root, "unavailable-reopened"))?;
+    ensure!(
+        again["subject_id"] == first["subject_id"],
+        "the reopened installation changed its subject"
+    );
+    reopened.signal_group(libc::SIGINT)?;
+    let reopened_status = reopened
+        .wait_for(Duration::from_secs(30))
+        .with_context(|| runtime_log(&root, "unavailable-reopened"))?;
+    drop(reopened);
+
+    // Best effort: a missing evidence directory must never turn an observation
+    // into a failure.
+    let receipt = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../.ci/evidence/start-boundary"
+    );
+    let _ = fs::create_dir_all(receipt);
+    let _ = fs::write(
+        Path::new(receipt).join("unavailable-provider.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "case": "unavailable_provider_keeps_the_installation_serving",
+            "first_self": first,
+            "observed_self": observed,
+            "first_stop_exit": first_status.code(),
+            "reopened_stop_exit": reopened_status.code(),
+        }))?,
+    );
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
