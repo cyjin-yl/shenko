@@ -259,12 +259,17 @@
       "acceptance_case_ids": [],
       "implementation_refs": [
         "crates/shenko-kernel/src/supervisor.rs#Supervisor",
-        "crates/shenko-kernel/src/lifecycle.rs#LifecycleState"
+        "crates/shenko-kernel/src/lifecycle.rs#LifecycleState",
+        "crates/shenko-kernel/src/resident.rs#resident_bytes",
+        "crates/shenko-kernel/tests/resident_footprint.rs#the_control_framework_reports_a_bounded_resident_burden",
+        "crates/shenko-kernel/tests/cordis_lifecycle.rs#native_failure_isolation_panic_containment_and_unknown_cleanup_latch"
       ],
-      "evidence_refs": [],
+      "evidence_refs": [
+        "docs/evidence/resident-footprint-20261204.json"
+      ],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R011.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver; trace backfill 2026-11-30: recovered 2 resolver-valid refs from R011.json"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R011.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver; trace backfill 2026-11-30: recovered 2 resolver-valid refs from R011.json；2026-12-04: 新增 shenko_kernel::resident_bytes（/proc/self/status VmRSS）使控制框架常驻负担可测，并由 the_control_framework_reports_a_bounded_resident_burden 以 16 个真实 plugin 的有界增长断言与实测收据固定；故障范围沿用既有 native_failure_isolation_panic_containment_and_unknown_cleanup_latch；见 docs/evidence/resident-footprint-20261204.json。实测数值来自 CI 运行收据，R011 仍 partial 且未 satisfied"
     },
     {
       "requirement_id": "R012",
