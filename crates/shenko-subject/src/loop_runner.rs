@@ -1541,10 +1541,10 @@ pub(super) fn stable_system_prompt(state: &SubjectLoopState) -> String {
     };
 
     let native_sections = state.plugin_context.try_service::<crate::NativeChildService>()
-        .map(|registry| registry.installed_prompt_sections())
+        .map(|registry| registry.subject_installed_prompt_sections())
         .unwrap_or_default();
     if !native_sections.is_empty() {
-        prompt.push_str("\n\n当前实际注册的 native definitions：\n");
+        prompt.push_str("\n\n当前实际注册且主体可直接委派的 native definitions：\n");
         for section in native_sections {
             prompt.push_str(&section);
             prompt.push('\n');
@@ -2619,11 +2619,31 @@ async fn execute_step(
         let mut delegations = Vec::new();
         for control in &output.controls {
             let intent = match &control.action {
-                OutputAction::Delegate { text, definition } => Some(DelegationIntent {
-                    intent_id: control.action_id, goal: text.clone(), system_prompt: text.clone(),
-                    model: None, capabilities: vec![], budget_hint: None, reply_grant: None,
-                    definition: definition.clone(),
-                }),
+                OutputAction::Delegate { text, definition } => {
+                    let definition = definition.as_ref().ok_or_else(|| ShenkoError::Protocol(
+                        ProtocolError::new(
+                            "CONTROL_PROTOCOL_INVALID", ErrorScope::Request, RetryStrategy::NewRevision,
+                        ).with_details(serde_json::json!({
+                            "line": control.spans.first().map(|span| span.line),
+                            "reason": "native delegation is missing its typed definition",
+                        }))
+                    ))?;
+                    if !crate::output::subject_delegable_kind(&definition.kind) {
+                        return Err(ShenkoError::Protocol(
+                            ProtocolError::new(
+                                "CONTROL_PROTOCOL_INVALID", ErrorScope::Request, RetryStrategy::NewRevision,
+                            ).with_details(serde_json::json!({
+                                "line": control.spans.first().map(|span| span.line),
+                                "reason": "native definition is not subject-delegable; delegate a model child instead",
+                            }))
+                        ));
+                    }
+                    Some(DelegationIntent {
+                        intent_id: control.action_id, goal: text.clone(), system_prompt: text.clone(),
+                        model: None, capabilities: vec![], budget_hint: None, reply_grant: None,
+                        definition: Some(definition.clone()),
+                    })
+                }
                 OutputAction::DelegateModel { spec } => {
                     let prepared = input.provider_binding.as_ref()
                         .ok_or_else(|| anyhow::anyhow!("model child requires a sealed provider transport"))

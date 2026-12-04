@@ -1130,16 +1130,20 @@
         "B03"
       ],
       "specification_state": "specified",
-      "implementation_state": "partial",
+      "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [],
       "implementation_refs": [
-        "crates/shenko-exec-host/src/build_provider.rs#BuildProvider"
+        "crates/shenko-subject/src/output.rs#SUBJECT_DELEGABLE_KINDS",
+        "crates/shenko-subject/src/output.rs#subject_delegable_kind",
+        "crates/shenko-subject/src/child.rs#NativeChildService::subject_installed_prompt_sections",
+        "crates/shenko-subject/src/loop_runner.rs#stable_system_prompt",
+        "crates/shenko-subject/src/output.rs#delegation_boundary_tests"
       ],
-      "evidence_refs": [],
+      "evidence_refs": ["docs/evidence/subject-delegation-boundary-20261204.json"],
       "blockers": [],
       "satisfied": false,
-      "note": "BuildProvider: git worktree isolation, cargo check/build/test, patch",
+      "note": "2026-12-04: the subject's direct native delegation surface is a host-enforced allowlist of bounded reads and policy definitions. The output parser and S1 admission reject execution kinds, and the stable prompt advertises only the same safe subset; finite children retain the full registry. Deterministic boundary tests pass; satisfied remains false until real-model acceptance is recorded.",
       "reference_migration": {
         "implementation_refs": [
           "crates/shenko-exec-host/src/build_provider.rs"
@@ -1153,17 +1157,20 @@
         "B03"
       ],
       "specification_state": "specified",
-      "implementation_state": "partial",
+      "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [],
       "implementation_refs": [
         "crates/shenko-store/src/store.rs#Store::commit_step_and_advance_head",
-        "crates/shenko-store/src/raw_session.rs#Store::append_subject_raw_fact"
+        "crates/shenko-store/src/raw_session.rs#Store::append_subject_raw_fact",
+        "crates/shenko-subject/src/output.rs#subject_delegable_kind",
+        "crates/shenko-subject/src/child.rs#NativeChildService::subject_installed_prompt_sections",
+        "crates/shenko-subject/src/child.rs#subject_prompt_tests"
       ],
-      "evidence_refs": [],
+      "evidence_refs": ["docs/evidence/subject-delegation-boundary-20261204.json"],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R052.json; not accepted (satisfied stays false)"
+      "note": "2026-12-04: host persistence remains separate from model authority, and the subject can no longer use the generic native delegation route as a file/exec bypass. Parser, S1 admission and prompt projection enforce the same safe subset while children keep execution capabilities. Deterministic tests pass; satisfied remains false until real-model acceptance is recorded."
     },
     {
       "requirement_id": "R053",

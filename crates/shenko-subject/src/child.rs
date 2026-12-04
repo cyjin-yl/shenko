@@ -772,6 +772,35 @@ impl NativeChildService {
             .collect()
     }
 
+    /// The narrower direct-delegation surface advertised to the continuous
+    /// subject. Finite children still receive the full installed registry;
+    /// the subject only sees definitions admitted by the host allowlist.
+    pub fn subject_installed_prompt_sections(&self) -> Vec<String> {
+        let registry = self.registry.read();
+        registry.current.iter().filter_map(|((kind, version), digest)| {
+                let registered = registry.handlers.get(&(kind.clone(), *version, digest.clone()))?;
+                let descriptor = &registered.descriptor;
+                let section = descriptor.prompt_section.as_ref()?;
+                if kind == "model.child" {
+                    // The finite-child authoring schema stays visible: it
+                    // documents the `[delegate] {json}` form the parser
+                    // accepts, including tool grants and budgets. Its direct
+                    // `[delegate:model.child:…]` address is never advertised
+                    // and the parser rejects that address, so this cannot
+                    // widen the subject's direct execution surface.
+                    return Some(format!("[model.child 定义] {section}"));
+                }
+                if !crate::output::subject_delegable_kind(kind) {
+                    return None;
+                }
+                Some(format!(
+                    "[delegate:{}:{}] 后接该定义的 JSON 输入。\n{section}",
+                    descriptor.kind, descriptor.definition_version
+                ))
+            })
+            .collect()
+    }
+
     /// The registered `(kind, definition_version)` pairs, ordered. This is the
     /// same registry the prompt sections come from, surfaced so self-knowledge
     /// can report what this instance can actually execute.
@@ -1959,4 +1988,66 @@ fn bind_egress_declarations(
         return Err(std::io::Error::other(error));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod subject_prompt_tests {
+    use super::*;
+    use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
+    use shenko_types::task::ImplementationRef;
+
+    struct FakeHandler {
+        kind: &'static str,
+    }
+
+    #[async_trait]
+    impl NativeTaskHandler for FakeHandler {
+        fn descriptor(&self) -> Result<NativeTaskDescriptor> {
+            Ok(NativeTaskDescriptor {
+                kind: self.kind.into(),
+                definition_version: 1,
+                implementation_ref: ImplementationRef {
+                    plugin_id: EntityId::new(),
+                    artifact_digest: Digest::blake3(self.kind.as_bytes()),
+                    registry_revision: 0,
+                },
+                role_revision: "fixture".into(),
+                authority_refs: vec![],
+                prompt_section: Some(format!("fixture help for {}", self.kind)),
+            })
+        }
+
+        async fn execute(&self, _invocation: NativeTaskInvocation) -> Result<OperationRecord> {
+            Err(anyhow::anyhow!("prompt fixture never executes"))
+        }
+
+        async fn reconcile(&self, _task: &TaskRecord, _operation_id: EntityId) -> Result<OperationRecord> {
+            Err(anyhow::anyhow!("prompt fixture never reconciles"))
+        }
+    }
+
+    #[test]
+    fn subject_prompt_hides_execution_definitions_but_children_keep_them() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-subject-prompt-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+        let service = Arc::new(NativeChildService::new(store.clone(), RuntimeGeneration::new("fixture")));
+        service.install(Arc::new(FakeHandler { kind: "history.query" }))?;
+        service.install(Arc::new(FakeHandler { kind: "wasi.exec" }))?;
+        service.install(Arc::new(FakeHandler { kind: "model.child" }))?;
+        let subject = service.subject_installed_prompt_sections();
+        assert_eq!(subject.len(), 2);
+        assert!(subject.iter().any(|section| section.contains("[delegate:history.query:1]")));
+        // The finite-child authoring schema stays visible without its direct
+        // delegation address, which the parser rejects.
+        assert!(subject.iter().any(|section| section.contains("[model.child 定义]")
+            && section.contains("fixture help for model.child")));
+        assert!(!subject.iter().any(|section| section.contains("wasi.exec")));
+        assert!(!subject.iter().any(|section| section.contains("[delegate:model.child:1]")));
+        assert_eq!(service.installed_prompt_sections().len(), 3);
+        drop(service);
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 }

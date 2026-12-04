@@ -665,6 +665,19 @@ pub trait SandboxRuntime: Sync {
         catalog: &Arc<CognitionCatalog>,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
 
+    /// Install capabilities that need this sandbox's own inference broker.
+    /// Called after `install` and before the dispatcher starts. The default
+    /// adds nothing; a runtime that wants finite model children registers the
+    /// production handler here, because the broker stays caller-owned.
+    fn install_broker_capabilities(
+        &self,
+        _supervisor: &Supervisor,
+        _sandbox: &PreparedSandbox,
+        _broker: &BrokerHandle,
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+
     /// Prepare the real subject's context after its capabilities are installed,
     /// but before the scenario input or any inference is started. Raw history
     /// stays in the Store; callers may commit a normal, bound context window.
@@ -1013,6 +1026,7 @@ pub async fn run_prepared_sandbox<R: SandboxRuntime>(
             .map_err(|error| anyhow!("context policy: {error}"))?);
         supervisor.spawn(NativeChildPlugin, (Arc::clone(store), generation)).await?;
         runtime.install(&supervisor, &prepared, &catalog).await?;
+        runtime.install_broker_capabilities(&supervisor, &prepared, broker).await?;
         let native = ctx.try_service::<NativeChildService>()
             .map_err(|error| anyhow!("native child service: {error}"))?;
         store.start_subject_dispatcher()?;
