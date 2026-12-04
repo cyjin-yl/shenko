@@ -2052,14 +2052,18 @@
       "acceptance_case_ids": [],
       "implementation_refs": [
         "crates/shenko-store/src/external.rs#Store::external_operation_attempt",
-        "crates/shenko-exec-host/src/document_task.rs#DocumentParseHandler::recover_main"
+        "crates/shenko-exec-host/src/document_task.rs#DocumentParseHandler::recover_main",
+        "crates/shenko-ui/src/config_service.rs#ConfigService::compensate",
+        "crates/shenko-ui/src/config_task.rs#ConfigHandler::observe",
+        "crates/shenko-ui/src/config_task.rs#ConfigHandler::effect_contracts"
       ],
       "evidence_refs": [
-        "docs/evidence/merged-components-342-20261120.json"
+        "docs/evidence/merged-components-342-20261120.json",
+        "docs/evidence/config-compensation-20261204.json"
       ],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；2026-11-20 #339–#342 追加源码绑定的 installed-recovery 组件观察及各自 protected CI 引用；见 docs/evidence/merged-components-342-20261120.json。分阶段/组合候选、原失败与后续通过分别保留，完整 canonical case 未因此通过。；trace backfill 2026-11-30: state/refs from static source reading in R099.json; not accepted (satisfied stays false)"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；2026-11-20 #339–#342 追加源码绑定的 installed-recovery 组件观察及各自 protected CI 引用；见 docs/evidence/merged-components-342-20261120.json。分阶段/组合候选、原失败与后续通过分别保留，完整 canonical case 未因此通过。；trace backfill 2026-11-30: state/refs from static source reading in R099.json; not accepted (satisfied stays false)；2026-12-04: config.manage compensation slice implements a linked new operation that restores the original sealed base as a new revision; focused verification pending, R099 remains partial and unsatisfied"
     },
     {
       "requirement_id": "R100",
