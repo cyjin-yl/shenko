@@ -12,7 +12,7 @@
   "spec_clause": "docs/specs/subject-runtime.md#subject-interactive-ingress-20261117: model/request failures stop one subject incarnation; durable input, UI, configuration, queries and reconciliation keep their own lifetimes; status reports the blocked reason; recovery reopens the existing step from new durable facts and never resends an Unknown merely because a timer elapsed.",
   "ledger_mapping": "No requirement row in docs/requirements/requirements.json maps this clause (R152 covers the §57.3/B58 deferred-disposition contract, not incarnation isolation), so this slice changes no ledger row and binds its evidence here.",
   "source_sha256": {
-    "bin/shenko/tests/start_boundary.rs": "3e82783d58d0abe6371580af13434a3026ef8a3bffbbb233ce20f92da18b2e48"
+    "bin/shenko/tests/start_boundary.rs": "7e32dde906f5f00569d9baa67929b7d0e0d4a0ae0e44e30be9e878313788a2d2"
   },
   "tests": [
     "bin/shenko/tests/start_boundary.rs#provider_refusal_isolates_the_subject_without_replaying_the_request"
@@ -33,6 +33,13 @@
   "limits": [
     "The case proves the non-429 rejection class only; the inference-fault-isolation checkbox in issue #325 stays open until the invalid-request and provider-unavailable classes carry the same evidence.",
     "The refusing provider is a local HTTP stub answering the real local-provider route; it proves the runtime's isolation, not any provider's own behaviour.",
-    "It observes one installation, one refusal and one reopen. It measures no latency, no provider-client retry policy and no behaviour under concurrent ingress load."
+    "It observes one installation, one refusal, one reconstruction and one reopen. It measures no latency, no provider-client retry policy and no behaviour under concurrent ingress load."
+  ],
+  "observed_semantics": [
+    "The subject blocks and /api/self keeps answering with status \"blocked\", status_source \"subject supervisor\" and the same subject identity while the process stays alive.",
+    "Once the binding loses fresh model usability evidence the runtime authority requests reconstruction, so a replacement incarnation may start while the subject stays blocked; no second request reached the provider during that window.",
+    "An owned stop must retain the refusal: the process exits non-zero and reports PROVIDER_REJECTED. A zero exit would erase the original failure, the same rule recovery_stop_during_owned_teardown enforces for a typed authority failure.",
+    "After the stop the durable step is still AwaitingModel with the original request identity, a transport_rejected receipt carrying Rejected{http_status:401}, and no committed decision; any additional attempt row must be Armed, i.e. provably never dispatched.",
+    "Reopening the same installation keeps that exact attempt and receipt and sends nothing."
   ]
 }

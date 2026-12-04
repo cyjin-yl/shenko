@@ -886,6 +886,13 @@ impl Drop for RefusingObserver {
 /// answers with the supervisor's own reason, deterministic recovery keeps the
 /// original debt, and the refused request stays the only one this
 /// installation ever dispatched.
+///
+/// Recovery itself is expected here: once the binding loses fresh model
+/// usability evidence the runtime authority requests reconstruction, so a
+/// replacement incarnation may start while the subject stays blocked. An
+/// owned stop must retain the refusal — a zero exit would erase it, exactly
+/// as `recovery_stop_during_owned_teardown` requires for a typed authority
+/// failure.
 #[test]
 fn provider_refusal_isolates_the_subject_without_replaying_the_request() -> Result<()> {
     let root = std::env::temp_dir().join(format!("shenko-refusal-isolation-{}", EntityId::new()));
@@ -929,9 +936,21 @@ fn provider_refusal_isolates_the_subject_without_replaying_the_request() -> Resu
         observer.requests.try_recv().is_err(),
         "the refused request was replayed while the subject was blocked"
     );
-    runtime
-        .stop()
+    // The refusal stays a typed failure of this installation. An owned stop
+    // must retain it, and the host must still exit.
+    runtime.signal_group(libc::SIGINT)?;
+    let status = runtime
+        .wait_for(Duration::from_secs(30))
         .with_context(|| runtime_log(&root, "refused"))?;
+    ensure!(
+        !status.success() && status.code().is_some(),
+        "stop erased the retained refusal: {status}"
+    );
+    let refused_log = fs::read_to_string(root.join("refused.log"))?;
+    ensure!(
+        refused_log.contains("PROVIDER_REJECTED"),
+        "the retained refusal was not reported: {refused_log}"
+    );
     drop(runtime);
 
     // The original request keeps its identity and its refusal receipt; no
@@ -951,10 +970,24 @@ fn provider_refusal_isolates_the_subject_without_replaying_the_request() -> Resu
         let request_id = step.active_request_id.context("refused request identity")?;
         let attempts = store.subject_request_attempts_for_step(agent, step.step_id)?;
         ensure!(
-            attempts.len() == 1,
-            "the refusal produced {} attempts; the original request must stay the only one",
-            attempts.len()
+            attempts
+                .iter()
+                .any(|attempt| attempt.request_id == request_id),
+            "the original refusal attempt disappeared"
         );
+        // Reconstruction may re-arm this step. Only a row that provably never
+        // passed the dispatch boundary is admissible, and the provider already
+        // proved no second request reached the wire.
+        for other in attempts
+            .iter()
+            .filter(|attempt| attempt.request_id != request_id)
+        {
+            ensure!(
+                other.state == shenko_store::subject_request::SubjectRequestState::Armed,
+                "recovery created a second dispatched attempt after the refusal: {:?}",
+                other.state
+            );
+        }
         let attempt = store
             .subject_request_attempt(request_id)?
             .context("refused request attempt")?;
@@ -998,8 +1031,11 @@ fn provider_refusal_isolates_the_subject_without_replaying_the_request() -> Resu
         observer.requests.try_recv().is_err(),
         "reopening replayed the refused request"
     );
+    // The reopened installation retains the same typed failure, so its owned
+    // stop is observed rather than assumed to be clean.
+    reopened.signal_group(libc::SIGINT)?;
     reopened
-        .stop()
+        .wait_for(Duration::from_secs(30))
         .with_context(|| runtime_log(&root, "reopened"))?;
     drop(reopened);
     let store = shenko_store::Store::open(data_dir.join("shenko.db"), data_dir.join("cas"))?;
