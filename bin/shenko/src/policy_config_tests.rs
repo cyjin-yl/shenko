@@ -354,7 +354,7 @@ fn runtime_namespaces_publish_schemas_enforce_read_only_and_apply_workspace_prof
 }
 
 /// Record one context preference in its own database.
-fn record_context_preference(store: &Arc<Store>, desired: Value) -> Result<()> {
+fn record_context_preference(store: &Arc<Store>, desired: Value, base: u64) -> Result<()> {
     let registry = Arc::new(PolicyRegistry::new());
     registry.install(Arc::new(shenko_compact_budget::BudgetCompact::new(
         Default::default(),
@@ -367,7 +367,7 @@ fn record_context_preference(store: &Arc<Store>, desired: Value) -> Result<()> {
         Arc::clone(store),
         Arc::clone(&registry),
     )?));
-    let applied = service.apply(request(CONTEXT_NAMESPACE, PREFERENCE_KEY, desired, 0))?;
+    let applied = service.apply(request(CONTEXT_NAMESPACE, PREFERENCE_KEY, desired, base))?;
     ensure!(applied.change.state == "applied" && applied.change.adopted.len() == 1);
     Ok(())
 }
@@ -379,24 +379,35 @@ fn offline_context_inspection_reads_the_selected_live_slot() -> Result<()> {
     // slot's own recorded adoption: reading the retired root would report a
     // generation that no longer holds authority.
     let root = std::env::temp_dir().join(format!("shenko-policy-config-slot-{}", EntityId::new()));
-    crate::runtime_bootstrap::create_data_directory(&root)?;
-    let retired_desired = json!([shenko_compact_snap::POLICY_ID]);
-    {
-        let retired = Arc::new(Store::open(root.join("shenko.db"), root.join("cas"))?);
-        record_context_preference(&retired, retired_desired.clone())?;
-    }
+    std::fs::create_dir_all(&root)?;
+    let root_db = root.join(shenko_update::SLOT_DB_FILENAME);
     let slot = root.join("versions").join("selected");
-    crate::runtime_bootstrap::create_data_directory(&slot)?;
+    let slot_db = slot.join(shenko_update::SLOT_DB_FILENAME);
     let live_desired = json!([
         shenko_compact_budget::POLICY_ID,
         shenko_compact_snap::POLICY_ID
     ]);
+    // The selected generation is built the way the updater builds a slot: the
+    // source database is copied with the SQLite backup API. Only the root
+    // position ever takes a writer in this fixture.
     {
-        let live = Arc::new(Store::open(slot.join("shenko.db"), root.join("cas"))?);
-        record_context_preference(&live, live_desired.clone())?;
+        let source = Arc::new(Store::open(root_db.clone(), root.join("cas"))?);
+        record_context_preference(&source, live_desired.clone(), 0)?;
     }
-    shenko_update::slots::publish_current_slot(&root, &slot)?;
-    let inspected = inspect_context_preference(&root, &[])?;
+    std::fs::create_dir_all(&slot)?;
+    shenko_update::slots::backup_database(&root_db, &slot_db)
+        .context("the selected slot is a backup copy of the source database")?;
+    // The retired root then records a different preference, so a reader that
+    // still opens the root database reports the retired generation.
+    let retired_desired = json!([shenko_compact_snap::POLICY_ID]);
+    {
+        let retired = Arc::new(Store::open(root_db.clone(), root.join("cas"))?);
+        record_context_preference(&retired, retired_desired.clone(), 1)?;
+    }
+    shenko_update::slots::publish_current_slot(&root, &slot)
+        .context("the launcher pointer names the selected slot")?;
+    let inspected =
+        inspect_context_preference(&root, &[]).context("offline inspection of the installation")?;
     ensure!(
         inspected["preference"] == live_desired,
         "offline inspection read the retired root database instead of the selected slot: {inspected}"
