@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-04",
+  "branch": "test/ilink-capability-20261204",
+  "base": "2320350680f3290f6ca73ae5dfcc900491c8b328",
+  "scope": ["R035"],
+  "source_sha256": {
+    "crates/shenko-channel-adapters/src/ilink/capability_tests.rs": "ccc8e5e7b638e19d9b16ec98b88408ceed14c2d0a2e7f26188e6a7a9436f871b",
+    "crates/shenko-channel-adapters/src/ilink/plugin.rs": "1f4068973f550e50f5fc43b5831100ac32564c0c72aa38d19473afdbaf203436"
+  },
+  "tests": [],
+  "verification": {
+    "command": "cargo test -p shenko-channel-adapters --lib ilink::capability_tests",
+    "runner": "branch CI job `rust` (cargo test --workspace --features shenko/compat-poppy --locked --no-fail-fast)",
+    "status": "pending"
+  },
+  "limits": [
+    "These are deterministic plugin-contract cases over the iLink adapter's own capability table, dispatch description and classifier. They prove the adapter refuses what the protocol cannot do; they are not a live iLink platform acceptance.",
+    "R035 asks for iLinkBot, QQ official, NapCat/napcat-cli and Feishu ingress. All four plugins exist and are registered, but live acceptance is recorded only for QQ official and Discord; iLink, Feishu and NapCat live acceptance remains unrecorded, so R035 stays partial and unsatisfied.",
+    "No media download, long-poll ingress or QR login path is exercised here; the CDN descriptor is asserted only as the provider's own captured parameter."
+  ]
+}
