@@ -14,6 +14,7 @@ use shenko_store::subject_request::{
 };
 use shenko_types::authority::is_authority_fenced;
 use shenko_types::commit::CommitRef;
+use shenko_types::error::{ErrorScope, ShenkoError};
 use shenko_types::ids::{EntityId, LedgerSeq};
 use shenko_types::object::{Digest, ObjectRef};
 use shenko_update::{SLOT_DB_FILENAME, slots};
@@ -90,10 +91,16 @@ fn a_retired_generation_refuses_new_dispatch_and_still_keeps_its_original_late_e
         is_authority_fenced(&error),
         "the refusal is not an authority fence: {error:#}"
     );
-    let message = format!("{error:#}");
+    // The typed Display keeps the protocol code only; the original reason is
+    // the structured detail the fence carries.
+    let ShenkoError::Protocol(protocol) = &error else {
+        panic!("the refusal is not a protocol fence: {error:#}");
+    };
+    assert_eq!(protocol.scope, ErrorScope::Writer);
+    let reason = protocol.details["reason"].as_str().unwrap_or_default();
     assert!(
-        message.contains("retired or unselected installation slot"),
-        "the refusal does not name the retired slot: {message}"
+        reason.contains("retired or unselected installation slot"),
+        "the refusal does not name the retired slot: {reason}"
     );
 
     // The original attempt's late evidence is still admitted: a retired

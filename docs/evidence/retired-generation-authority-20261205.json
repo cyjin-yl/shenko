@@ -11,7 +11,7 @@
   ],
   "clause": "安装写入权威: 安装级许可约束旧 generation 的新写入与派发，仍接受原尝试真实晚到 E1",
   "source_sha256": {
-    "crates/shenko-update/tests/retired_generation_authority.rs": "1298aad98e4f9a356a47b04d0469a61a95d9259cf256161901c2d135f561ef3c"
+    "crates/shenko-update/tests/retired_generation_authority.rs": "b15738e9cb52c4a962680d119314e2cdeff69abb6448667868a2d258684d5b5a"
   },
   "tests": [
     "crates/shenko-update/tests/retired_generation_authority.rs#a_retired_generation_refuses_new_dispatch_and_still_keeps_its_original_late_evidence",
