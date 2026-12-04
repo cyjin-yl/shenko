@@ -18,6 +18,21 @@ pub const SELF_WAKE_KIND: &str = "self_wake";
 /// subject produces this fact about itself, no external channel does).
 pub const SUBJECT_WAKE_SOURCE: &str = "subject";
 
+/// The inbox source of the subject's own do-not-disturb expiry notice.
+pub const SUBJECT_ATTENTION_SOURCE: &str = "subject-attention";
+
+/// The payload kind of a recoverable do-not-disturb expiry notice.
+pub const DND_ENDED_KIND: &str = "dnd.ended";
+
+/// The inbox source of a finite child's durable dialogue to its subject.
+pub const CHILD_DIALOGUE_SOURCE: &str = "model-child";
+
+/// The internal control source for independent filter-health evidence.
+pub const FILTER_HEALTH_SOURCE: &str = "subject-filter-health";
+
+/// Default bounded page size for reading the originals held by DND.
+pub const INTERRUPTION_PAGE_SIZE: usize = 32;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxEvent {
     pub event_id: EntityId,

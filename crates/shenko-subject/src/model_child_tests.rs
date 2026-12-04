@@ -1452,7 +1452,13 @@ async fn a_child_question_is_answered_by_the_same_discussion_after_reopen_body()
     }));
     let stop_before_generation = tokio_util::sync::CancellationToken::new();
     stop_before_generation.cancel();
-    execute_step(2, &[], &mut subject, &stop_before_generation).await?;
+    let question_id = shenko_types::ids::EntityId::derived(
+        "shenko.model-child.subject-question",
+        format!("{}:0", task.task_id).as_bytes(),
+    );
+    let question = reopened.inbox_event_original(agent, question_id)?
+        .expect("the child's question is durable before the owner answers it");
+    execute_step(2, &[question], &mut subject, &stop_before_generation).await?;
     record_result(&reopened, &mut subject, &format!("{continuation}\n{continuation}"));
     assert!(execute_step(2, &[], &mut subject, &tokio_util::sync::CancellationToken::new()).await?.is_none(),
         "two continuations cannot both receive the same remainder");
@@ -1569,6 +1575,73 @@ async fn a_child_question_is_answered_by_the_same_discussion_after_reopen_body()
     let _ = run.await;
     server.abort();
     let _ = server.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_child_question_is_delivered_to_the_subject_inbox() -> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let (wire_tx, mut wire_rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let (mut socket, wire) = read_wire(&listener).await;
+        wire_tx.send(wire).unwrap();
+        let raw = serde_json::json!({
+            "choices":[{"message":{"role":"assistant","content":"[ask] 要观察哪个数据集？"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":12,"completion_tokens":7},
+        }).to_string();
+        socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{raw}", raw.len()).as_bytes()).await.unwrap();
+        socket.shutdown().await.unwrap();
+    });
+    let (broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint, "subject-model".into()), 1,
+    )?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let task = {
+        commit_output(
+            &store,
+            &mut subject,
+            1,
+            &[],
+            &delegation("question-inbox-child", "只报告观察事实。", "观察一次实验并交回结论。", 64),
+        ).await;
+        store.native_task_candidates_after(None, 8)?.pop().unwrap().1
+    };
+    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let run = tokio::spawn(broker.run());
+    drive_until(
+        &native,
+        || store.native_task_result(task.task_id).unwrap().is_some(),
+        || format!("candidates={:?}", store.native_task_candidates_after(None, 8).map(|rows| rows.len())),
+    ).await;
+    let wire = wire_rx.recv().await.unwrap();
+    assert_eq!(wire["model"], "question-inbox-child");
+    let result = store.native_task_result(task.task_id)?.unwrap();
+    assert_eq!(result.result.as_ref().unwrap()["termination"], "needs_decision");
+    let question_id = shenko_types::ids::EntityId::derived(
+        "shenko.model-child.subject-question",
+        format!("{}:0", task.task_id).as_bytes(),
+    );
+    let dialogue = store.inbox_event_original(agent, question_id)?
+        .expect("the child's question is a durable subject inbox message");
+    assert_eq!(dialogue.source, shenko_types::inbox::CHILD_DIALOGUE_SOURCE);
+    assert_eq!(dialogue.payload["message"], "要观察哪个数据集？");
+    assert_eq!(dialogue.payload["sender_task_id"], task.task_id.to_string());
+    assert_eq!(dialogue.payload["state"], "delivered");
+    assert_eq!(dialogue.payload["state_history"], serde_json::json!(["received", "delivered"]));
+    native.close_and_join(0).await;
+    drop(native);
+    drop(subject);
+    drop(handle);
+    run.abort();
+    let _ = run.await;
+    server.abort();
+    let _ = server.await;
+    drop(store);
+    let reopened = Store::open(dir.join("store.db"), dir.join("cas"))?;
+    assert!(reopened.inbox_event_original(agent, question_id)?.is_some());
     Ok(())
 }
 

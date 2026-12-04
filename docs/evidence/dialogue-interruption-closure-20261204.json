@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-04",
+  "branch": "feat/dialogue-interruption-closure-20261204",
+  "base": "314c3e295ffc4c7528fd1e74dc70369f5e921e20",
+  "scope": ["R097", "R108", "R109"],
+  "source_sha256": {
+    "bin/shenko/src/runtime_plugins.rs": "08269e47243372f3f48d26e340dec6a4ab17a79b64c28b39986e226beb25c0dd",
+    "crates/shenko-exec-host/src/lib.rs": "ff205eb719c351ac5d1cd2fb222c57b21c032918b5d3ea8825a954ddde5f00aa",
+    "crates/shenko-exec-host/src/message_filter_task.rs": "624ea28fb949aaacdffa8f00d4ae405b10b5bb30683e6d6b7a27bba06bf248fc",
+    "crates/shenko-store/src/child.rs": "5a245e115c5f3648d9c46eb60d27da983c2e1543265a50b47d014ea411eec496",
+    "crates/shenko-store/src/cognition/reconcile.rs": "2e8a5adf565924141333be3681a1132ba857bd34022c5be4a079060a7a3c8864",
+    "crates/shenko-store/src/cognition/rows.rs": "38df78e94c874b1a1727ae4e453e06c5e29722eb963cfc5bc169573d4fe0880f",
+    "crates/shenko-store/src/intents.rs": "46a7f67d314ffcbc86c764ab41f017395f39fbaa19a1504557db944982683c4b",
+    "crates/shenko-store/src/lib.rs": "5d825921303892acb319f06418c44c6217d2792c9330d75198a9b482101345a6",
+    "crates/shenko-store/src/message_filter.rs": "b39eb260f87f95d863ab51c595a84c15d118729c4c85416ac56b5c7748efbe95",
+    "crates/shenko-store/src/migrations.rs": "db182f8efe09f22ab279d79d9fccd519ee88f5a974006525180e297e455583da",
+    "crates/shenko-store/src/raw_session.rs": "7670cbc094bf76ea26d59467b345740028e7b18929ceb591ba23ddce303dfd99",
+    "crates/shenko-store/src/retained_objects/carriers.rs": "f843eabfba2ef18fb1250c304bfd783cc6bd631bdf53f96bf3042ff94157428b",
+    "crates/shenko-store/src/store.rs": "d7f1765023d94d4481bbe9b922569c543db8567d62757e97b22f319ace9a72c2",
+    "crates/shenko-store/src/subject_state.rs": "728cc39c6df66a308cf830f91f61deab2e987f4c2d8c49de242487734280ef85",
+    "crates/shenko-store/tests/store_roundtrip.rs": "4ba0e24cce17e741e3338cf85127b7a9d3021881e8316f0ec339c29c0c00f83c",
+    "crates/shenko-subject/src/loop_runner.rs": "bfd63bbdbfb378fc95ba5b46874298387eab88996275b6e8a671587a2af49512",
+    "crates/shenko-subject/src/model_child.rs": "0af29933e0f8a7b0dc53bf5b1d437df0f63dfeac1bd89482604f97d8ea545464",
+    "crates/shenko-subject/src/model_child_tests.rs": "adf840b0d33378ca99755155c31aadb0aaf3434d87fd0b573beb766be06eadf3",
+    "crates/shenko-subject/src/recovery_tests.rs": "a605c9f16a3cce1eb833a01946ec664b2442eae3dbe8ee4797fc07838bc70cfe",
+    "crates/shenko-types/src/inbox.rs": "8d4a8f6495682c96b2122f3ce68d531abd4715d93121aa073e7723d53cc7fdd",
+    "docs/state/coverage.json": "843dfd4195a2390a760c16dfe9ef5b74c9a19ec41839b1a4fba3d9838c1be5fd"
+  },
+  "tests": [
+    {
+      "command": "cargo test -p shenko-store --test store_roundtrip message_filter -- --nocapture",
+      "log": "build/dialogue-interruption-closure-20261204/store-filter-r4.log",
+      "exit": 0,
+      "passed": 2
+    },
+    {
+      "command": "cargo test -p shenko-store --test store_roundtrip child_subject_dialogue -- --nocapture",
+      "log": "build/dialogue-interruption-closure-20261204/store-dialogue-r5.log",
+      "exit": 0,
+      "passed": 2
+    },
+    {
+      "command": "cargo test -p shenko-subject --lib loop_runner::recovery_tests::an_expired_pause_emits_one_durable_summary_without_acknowledging_inputs -- --exact --nocapture",
+      "log": "build/dialogue-interruption-closure-20261204/subject-dnd-expiry-r5.log",
+      "exit": 0,
+      "passed": 1
+    },
+    {
+      "command": "cargo test -p shenko-subject --lib loop_runner::recovery_tests::a_pause -- --nocapture",
+      "log": "build/dialogue-interruption-closure-20261204/subject-dnd-existing-r5.log",
+      "exit": 0,
+      "passed": 2
+    },
+    {
+      "command": "cargo test -p shenko-subject --lib loop_runner::recovery_tests::model_child_tests::a_child_question_is_answered_by_the_same_discussion_after_reopen -- --exact --nocapture",
+      "log": "build/dialogue-interruption-closure-20261204/subject-child-question-r10.log",
+      "exit": 0,
+      "passed": 1
+    },
+    {
+      "command": "cargo test -p shenko-subject --lib loop_runner::recovery_tests::model_child_tests::a_child_question_is_delivered_to_the_subject_inbox -- --exact --nocapture",
+      "log": "build/dialogue-interruption-closure-20261204/subject-child-inbox-r3.log",
+      "exit": 0,
+      "passed": 1
+    },
+    {
+      "command": "cargo test -p shenko-subject --lib model_child::grant_account_tests::parsed_child_display_keeps_literals_separate_from_controls -- --exact --nocapture",
+      "log": "build/dialogue-interruption-closure-20261204/subject-child-parser-r8.log",
+      "exit": 0,
+      "passed": 1
+    },
+    {
+      "command": "cargo check -p shenko-store -p shenko-subject -p shenko-exec-host -p shenko --all-targets --locked",
+      "log": "build/dialogue-interruption-closure-20261204/final-check-r1.log",
+      "exit": 0
+    }
+  ],
+  "limits": [
+    "Deterministic tests do not prove real-model natural-task efficacy; R097/R108/R109 remain unsatisfied in the formal ledger.",
+    "R108 still lacks task-scoped DND and authored penetration rules.",
+    "R109 still lacks provider-native ingress counters and broader coverage instrumentation."
+  ]
+}

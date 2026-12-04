@@ -311,11 +311,21 @@ pub(super) const PENDING_INBOX_PAGE: &str = "WITH RECURSIVE
                  WHERE agent_id=?1 ORDER BY created_seq DESC,intent_id DESC LIMIT 1
              ), eligible AS (
                  SELECT i.event_id, i.rowid AS queued, i.source, d.commit_seq,
-                        CASE WHEN i.kind IN ('message','media_priority') AND d.disposition IS NULL
+                        CASE WHEN (i.kind IN ('message','media_priority')
+                                   OR (i.kind='system_event' AND i.source IN ('subject-attention','model-child')))
+                             AND d.disposition IS NULL
                              THEN 0 ELSE 1 END AS priority
                  FROM inbox_events i LEFT JOIN effective_disp d ON d.event_id=i.event_id
              WHERE i.agent_id=?1
                AND (i.kind<>'system_event' OR i.source<>'commit-authority')
+               AND NOT (i.kind='system_event' AND i.source='model-child' AND EXISTS (
+                   SELECT 1 FROM child_subject_dialogue d
+                   WHERE d.message_id=i.event_id AND d.agent_id=i.agent_id AND d.state='superseded'
+               ))
+               AND NOT EXISTS (
+                   SELECT 1 FROM message_filter_events f
+                   WHERE f.agent_id=i.agent_id AND f.event_id=i.event_id AND f.state='quarantined'
+               )
                AND NOT EXISTS (
                    SELECT 1 FROM web_input_withdrawals w
                    WHERE w.agent_id=i.agent_id AND w.event_id=i.event_id
@@ -989,6 +999,47 @@ impl Store {
         }).transpose()
     }
 
+    /// Read a bounded page of original inbox facts in durable arrival order.
+    /// This is deliberately independent of consumption and attention state:
+    /// an expiry/filter-health reader must be able to inspect the exact
+    /// originals without acknowledging them or making them eligible for S0.
+    pub fn inbox_events_after(
+        &self,
+        agent_id: EntityId,
+        after_event_id: Option<EntityId>,
+        limit: usize,
+    ) -> Result<Vec<(EntityId, String)>, ShenkoError> {
+        if limit == 0 || limit > 256 {
+            return Err(ShenkoError::conflict("inbox page limit must be between 1 and 256"));
+        }
+        let conn = self.ledger.conn.lock();
+        let after_rowid: Option<i64> = match after_event_id {
+            Some(event_id) => {
+                let rowid: Option<i64> = conn.query_row(
+                    "SELECT rowid FROM inbox_events WHERE agent_id=?1 AND event_id=?2",
+                    params![agent_id.to_string(), event_id.to_string()],
+                    |row| row.get(0),
+                ).optional().map_err(storage_error)?;
+                Some(rowid.ok_or_else(|| ShenkoError::not_found("inbox page cursor"))?)
+            }
+            None => None,
+        };
+        let mut stmt = conn.prepare_cached(
+            "SELECT event_id,data FROM inbox_events
+             WHERE agent_id=?1 AND (?2 IS NULL OR rowid>?2)
+             ORDER BY rowid LIMIT ?3",
+        ).map_err(storage_error)?;
+        let rows = stmt.query_map(params![agent_id.to_string(), after_rowid, limit as i64], |row|
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(storage_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(storage_error)?;
+        rows.into_iter().map(|(event_id, data)| {
+            let event_id = event_id.parse::<EntityId>().map_err(|error| ShenkoError::storage(error.to_string()))?;
+            Ok((event_id, data))
+        }).collect()
+    }
+
     /// Persist a wake's original before it competes for the bounded attention
     /// window. Native results have a durable result identity but their old
     /// delivery projection used a fresh timestamp; preserve its FIRST timestamp
@@ -1052,6 +1103,10 @@ impl Store {
         agent_id: EntityId,
         limit: usize,
     ) -> Result<Vec<(EntityId, String)>, ShenkoError> {
+        // Filtering is a durable evaluation, not a silent SELECT-side guess.
+        // Run it before the bounded page so quarantined originals cannot
+        // starve newer legal input and health readers can audit every match.
+        self.apply_message_filters(agent_id)?;
         let limit = i64::try_from(limit)
             .map_err(|_| ShenkoError::conflict("pending input limit is too large"))?;
         let conn = self.ledger.conn.lock();

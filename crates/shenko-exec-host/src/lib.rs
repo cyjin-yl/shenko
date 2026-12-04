@@ -40,6 +40,9 @@ pub use net_fixture::*;
 pub mod memory_task;
 pub use memory_task::*;
 
+pub mod message_filter_task;
+pub use message_filter_task::*;
+
 pub mod runtime_error;
 pub use runtime_error::*;
 

@@ -1362,6 +1362,9 @@ impl Store {
                 ));
             }
         }
+        self.settle_child_subject_dialogue(
+            tx, &head, &step, &decision.event_dispositions, seq.0,
+        )?;
         self.enqueue_subject_intents(tx, &head, &step, &decision, commit_ref, false)?;
         // The raw tool call facts of the committed intents are written in the
         // SAME transaction as the intent rows themselves, so a rolled back S1

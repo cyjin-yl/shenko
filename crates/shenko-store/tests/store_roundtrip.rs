@@ -1467,6 +1467,240 @@ fn peer_dialogue_fences_fresh_invocations_but_replays_recorded_outcomes() -> Res
 }
 
 #[test]
+fn child_subject_dialogue_is_durable_and_processed_only_by_subject_disposition() -> Result<()> {
+    use shenko_store::child::ChildSubjectMessage;
+    use shenko_types::{ids::EntityId, inbox::{CHILD_DIALOGUE_SOURCE, InboxEvent}, subject::StepDecision};
+
+    let (dir, store, agent) = initialized_subject();
+    let claim = claimed_native_task(&store, agent);
+    let message = ChildSubjectMessage {
+        message_id: EntityId::new(),
+        sender_task_id: claim.task.task_id,
+        sender_step_id: claim.operation_id,
+        sender_role_revision: "model-child/tool-agent@2".into(),
+        step_index: 0,
+        in_reply_to: None,
+        supersedes: None,
+        message: "Which source should I inspect?".into(),
+        attachments: vec![],
+    };
+    let sent = store.deliver_child_subject_dialogue(&claim.invocation, &message)?;
+    assert_eq!(sent.state, "delivered");
+    assert_eq!(store.subject_outbox(claim.task.task_id)?.len(), 1);
+    let pending = store.pending_inbox_events(agent, 8)?;
+    let event: InboxEvent = serde_json::from_str(
+        &pending.into_iter().find(|(id, _)| *id == message.message_id).expect("question is pending").1,
+    )?;
+    assert_eq!(event.source, CHILD_DIALOGUE_SOURCE);
+    assert_eq!(event.payload["message"], message.message);
+    assert_eq!(event.payload["state"], "delivered");
+
+    let mut stale = claim.invocation.clone();
+    stale.invocation_id = EntityId::new();
+    assert_eq!(store.deliver_child_subject_dialogue(&stale, &message)?, sent);
+
+    let (head, step) = store.load_subject(agent)?;
+    let recorded = recorded_result(&store, &head, step)?;
+    let next = EntityId::new();
+    let mut candidate = committed_candidate(&store, recorded, next);
+    let mut decision: StepDecision = serde_json::from_slice(
+        &store.cas.read_object(&candidate.decision_ref.as_ref().unwrap().digest)?,
+    )?;
+    decision.event_dispositions[0].event_id = message.message_id;
+    candidate.decision_ref = Some(store.cas.seal_object(
+        &serde_json::to_vec(&decision)?, "application/json", "test", "StepDecision", 8,
+    )?.object);
+    store.commit_step_and_advance_head(&candidate, &head, next)?;
+    let conn = rusqlite::Connection::open(dir.join("head.db"))?;
+    let state: String = conn.query_row(
+        "SELECT state FROM child_subject_dialogue WHERE message_id=?1",
+        rusqlite::params![message.message_id.to_string()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(state, "processed");
+    drop(conn);
+    drop(store);
+
+    let reopened = Store::open(dir.join("head.db"), dir.join("cas"))?;
+    assert_eq!(reopened.deliver_child_subject_dialogue(&stale, &message)?, sent);
+    assert!(reopened.pending_inbox_events(agent, 8)?.iter().all(|(id, _)| *id != message.message_id));
+    Ok(())
+}
+
+#[test]
+fn child_subject_dialogue_supersedes_only_an_unprocessed_question() -> Result<()> {
+    use shenko_store::child::ChildSubjectMessage;
+    use shenko_types::ids::EntityId;
+
+    let (dir, store, agent) = initialized_subject();
+    let claim = claimed_native_task(&store, agent);
+    let first = ChildSubjectMessage {
+        message_id: EntityId::new(),
+        sender_task_id: claim.task.task_id,
+        sender_step_id: claim.operation_id,
+        sender_role_revision: "model-child/tool-agent@2".into(),
+        step_index: 0,
+        in_reply_to: None,
+        supersedes: None,
+        message: "Which source?".into(),
+        attachments: vec![],
+    };
+    let second = ChildSubjectMessage {
+        message_id: EntityId::new(),
+        step_index: 1,
+        supersedes: Some(first.message_id),
+        message: "Revised question: which dataset?".into(),
+        ..first.clone()
+    };
+    store.deliver_child_subject_dialogue(&claim.invocation, &first)?;
+    store.deliver_child_subject_dialogue(&claim.invocation, &second)?;
+    let conn = rusqlite::Connection::open(dir.join("head.db"))?;
+    let state: String = conn.query_row(
+        "SELECT state FROM child_subject_dialogue WHERE message_id=?1",
+        rusqlite::params![first.message_id.to_string()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(state, "superseded");
+    let pending = store.pending_inbox_events(agent, 8)?;
+    assert!(pending.iter().any(|(id, _)| *id == second.message_id));
+    assert!(pending.iter().all(|(id, _)| *id != first.message_id));
+    assert_eq!(store.subject_outbox(claim.task.task_id)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn message_filter_dry_run_quarantine_health_and_replay_are_durable() -> Result<()> {
+    use shenko_store::message_filter::MessageFilterCandidate;
+    use shenko_types::{ids::EntityId, inbox::{FILTER_HEALTH_SOURCE, InboxEvent, InboxEventKind}};
+
+    let (_dir, store, agent) = initialized_subject();
+    let mut spam_ids = Vec::new();
+    for index in 0..12 {
+        let id = EntityId::new();
+        spam_ids.push(id);
+        let event = InboxEvent {
+            event_id: id,
+            kind: InboxEventKind::Message,
+            payload: serde_json::json!({"text": format!("spam {index}")}),
+            source: "napcat".into(),
+            created_at: chrono::Utc::now(),
+        };
+        store.admit_inbox_event(id, agent, "message", "napcat", &serde_json::to_value(&event)?)?;
+    }
+    let mut legal_ids = Vec::new();
+    for index in 0..2 {
+        let id = EntityId::new();
+        legal_ids.push(id);
+        let event = InboxEvent {
+            event_id: id,
+            kind: InboxEventKind::Message,
+            payload: serde_json::json!({"text": format!("legal {index}")}),
+            source: "web_ui".into(),
+            created_at: chrono::Utc::now(),
+        };
+        store.admit_inbox_event(id, agent, "message", "web_ui", &serde_json::to_value(&event)?)?;
+    }
+    let candidate = MessageFilterCandidate {
+        name: "spam filter".into(),
+        source_glob: Some("napcat".into()),
+        sender_glob: None,
+        contains: Some("spam".into()),
+    };
+    let preview = store.preview_message_filter(agent, &candidate, 8)?;
+    assert_eq!(preview.len(), 8);
+    assert!(preview.iter().all(|sample| sample.source == "napcat" && sample.text_preview.contains("spam")));
+    assert_eq!(store.message_filter_rules(agent)?.len(), 0);
+
+    let rule_id = EntityId::new();
+    let decision_ref = store.cas.seal_object(
+        &serde_json::to_vec(&candidate)?, "application/json", "test", "MessageFilterDecision", 1,
+    )?.object;
+    store.upsert_message_filter_rule(agent, rule_id, &candidate, &decision_ref)?;
+    let pending = store.pending_inbox_events(agent, 32)?;
+    assert!(pending.iter().all(|(id, _)| !spam_ids.contains(id)));
+    assert!(legal_ids.iter().all(|id| pending.iter().any(|(pending_id, _)| pending_id == id)));
+
+    let health = store.message_filter_health(agent, 4)?;
+    assert_eq!(health.total_messages, 14);
+    assert_eq!(health.evaluated_messages, 14);
+    assert_eq!(health.quarantined_messages, 12);
+    assert_eq!(health.coverage, 1.0);
+    assert!(health.match_rate > 0.85);
+    assert_eq!(health.source_counts["napcat"], 12);
+    assert_eq!(health.quarantined_source_counts["napcat"], 12);
+    assert_eq!(health.samples.len(), 4);
+    assert!(!health.anomalous, "a mixed 12/14 match rate is not the 100% anomaly clue");
+    assert!(!store.emit_message_filter_health(&health)?);
+
+    let catch_all = MessageFilterCandidate {
+        name: "catch all".into(),
+        source_glob: Some("*".into()),
+        sender_glob: None,
+        contains: None,
+    };
+    let catch_all_id = EntityId::new();
+    let catch_all_ref = store.cas.seal_object(
+        &serde_json::to_vec(&catch_all)?, "application/json", "test", "MessageFilterDecision", 1,
+    )?.object;
+    store.upsert_message_filter_rule(agent, catch_all_id, &catch_all, &catch_all_ref)?;
+    assert!(store.pending_inbox_events(agent, 32)?.is_empty());
+    let health = store.message_filter_health(agent, 4)?;
+    assert_eq!(health.quarantined_messages, 14);
+    assert!(health.anomalous);
+    assert!(store.emit_message_filter_health(&health)?);
+    assert!(!store.emit_message_filter_health(&health)?);
+    let pending = store.pending_inbox_events(agent, 32)?;
+    assert!(pending.iter().any(|(_, data)| {
+        serde_json::from_str::<InboxEvent>(data).is_ok_and(|event| event.source == FILTER_HEALTH_SOURCE)
+    }));
+
+    assert!(store.disable_message_filter_rule(agent, catch_all_id)?);
+    assert!(store.disable_message_filter_rule(agent, rule_id)?);
+    let pending = store.pending_inbox_events(agent, 32)?;
+    assert!(spam_ids.iter().all(|id| pending.iter().any(|(pending_id, _)| pending_id == id)));
+    assert!(!store.disable_message_filter_rule(agent, rule_id)?);
+    Ok(())
+}
+
+#[test]
+fn message_filter_release_replays_only_the_named_originals() -> Result<()> {
+    use shenko_store::message_filter::MessageFilterCandidate;
+    use shenko_types::{ids::EntityId, inbox::{InboxEvent, InboxEventKind}};
+
+    let (_dir, store, agent) = initialized_subject();
+    let mut ids = Vec::new();
+    for index in 0..3 {
+        let id = EntityId::new();
+        ids.push(id);
+        let event = InboxEvent {
+            event_id: id,
+            kind: InboxEventKind::Message,
+            payload: serde_json::json!({"text": format!("blocked {index}")}),
+            source: "napcat".into(),
+            created_at: chrono::Utc::now(),
+        };
+        store.admit_inbox_event(id, agent, "message", "napcat", &serde_json::to_value(&event)?)?;
+    }
+    let candidate = MessageFilterCandidate {
+        name: "blocked".into(),
+        source_glob: Some("napcat".into()),
+        sender_glob: None,
+        contains: Some("blocked".into()),
+    };
+    let decision_ref = store.cas.seal_object(
+        &serde_json::to_vec(&candidate)?, "application/json", "test", "MessageFilterDecision", 1,
+    )?.object;
+    store.upsert_message_filter_rule(agent, EntityId::new(), &candidate, &decision_ref)?;
+    assert!(store.pending_inbox_events(agent, 8)?.is_empty());
+    assert_eq!(store.release_message_filter_events(agent, &[ids[1]])?, 1);
+    let pending = store.pending_inbox_events(agent, 8)?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].0, ids[1]);
+    assert_eq!(store.release_message_filter_events(agent, &[ids[1]])?, 0);
+    Ok(())
+}
+
+#[test]
 fn peer_dialogue_bounds_inbox_bodies_and_preserves_old_outcomes() -> Result<()> {
     use shenko_store::child::{MAX_CHILD_DIALOGUE_BYTES, PeerMessage};
     use shenko_types::ids::EntityId;
