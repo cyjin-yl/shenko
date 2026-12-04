@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-04",
+  "branch": "fix/cognition-write-provides-20261204",
+  "base": "d9fe88547e1c66dc755c471813e5889f1326f732",
+  "scope": ["R165"],
+  "source_sha256": {
+    "crates/shenko-exec-host/src/cognition_task.rs": "8207b7d8a6dabf096bd10fef25e3b35a0a4346fe101fd718d850d76b06194b3e",
+    "crates/shenko-exec-host/src/cognition_judge/tests.rs": "73160bb928b092f9732595296f5a2cf928ae0915062a49b6bb04f1daff423e92",
+    "docs/state/coverage.json": "d0a12fd3d621ed663de726e0e4e2c8b143ded1f53bfcc5545dde5b00d5e5b265"
+  },
+  "tests": [
+    {
+      "command": "cargo test -p shenko-exec-host --lib cognition_task::tests::provides_are_trimmed_deduplicated_and_bounded",
+      "log": "build/dialogue-interruption-closure-20261204/cognition-provides-r4.log",
+      "exit": 0,
+      "passed": 1
+    },
+    {
+      "command": "cargo test -p shenko-exec-host --lib cognition_judge::tests::a_written_unit_can_provide_the_child_role_frame",
+      "log": "build/dialogue-interruption-closure-20261204/cognition-provides-r4.log",
+      "exit": 0,
+      "passed": 1
+    },
+    {
+      "command": "build/dialogue-interruption-closure-20261204/docs-venv/bin/python scripts/check_docs.py --verify-migration",
+      "log": "build/dialogue-interruption-closure-20261204/cognition-docs-migration-r1.log",
+      "exit": 0,
+      "errors": 0
+    },
+    {
+      "command": "cargo check -p shenko-exec-host --all-targets",
+      "log": "build/dialogue-interruption-closure-20261204/cognition-provides-r4.log",
+      "exit": 0
+    }
+  ],
+  "limits": [
+    "The regression proves the real write/install/capability-resolution path for one unit; it does not prove the full same-directory plugin and subject-revision journey.",
+    "R165 remains partial and unsatisfied until that full path has current acceptance evidence."
+  ]
+}

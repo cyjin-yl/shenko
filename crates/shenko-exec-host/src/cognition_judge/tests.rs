@@ -737,3 +737,43 @@ async fn a_refused_judgement_leaves_the_installed_version_visible() -> Result<()
     assert_eq!(read.body, "没有测量就不算采用。");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_written_unit_can_provide_the_child_role_frame() -> Result<()> {
+    let fixture = Fixture::new();
+    let unit = format!("child-frame-{}", EntityId::new());
+    let result = fixture
+        .write_request(serde_json::json!({
+            "unit_id": unit,
+            "revision": "1",
+            "kind": "awareness",
+            "title": "Child role frame",
+            "capability_card": "one bounded worker",
+            "body": "You are a worker. Do only the assigned work.",
+            "provides": ["cap.child-role-frame"],
+            "enabled": true,
+        }))
+        .await?;
+    assert_eq!(result["status"], "ok", "write failed: {result}");
+    let artifact = result["artifact_digest"]
+        .as_str()
+        .expect("artifact digest")
+        .to_string();
+    let installed = fixture.version(&unit, "1", &artifact);
+    assert_eq!(installed.provides, vec!["cap.child-role-frame"]);
+    let read = fixture.catalog.read(&unit, "1")?;
+    assert!(read.entry_text.contains("provides: [\"cap.child-role-frame\"]"));
+    match fixture.catalog.capability_unit("cap.child-role-frame")? {
+        shenko_awareness_core::CapabilityUnit::Installed {
+            unit_id,
+            revision,
+            body,
+        } => {
+            assert_eq!(unit_id, unit);
+            assert_eq!(revision, "1");
+            assert_eq!(body, "You are a worker. Do only the assigned work.");
+        }
+        other => panic!("the written unit did not provide the child role frame: {other:?}"),
+    }
+    Ok(())
+}

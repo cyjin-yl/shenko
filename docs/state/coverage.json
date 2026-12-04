@@ -3921,22 +3921,26 @@
       ],
       "implementation_refs": [
         "crates/shenko-subject/src/model_child.rs#ModelChildHandler::role_frame",
-        "crates/shenko-awareness-core/src/cognition.rs#CAP_CHILD_ROLE_FRAME"
+        "crates/shenko-awareness-core/src/cognition.rs#CAP_CHILD_ROLE_FRAME",
+        "crates/shenko-exec-host/src/cognition_task.rs#CognitionWriteHandler::package"
       ],
       "evidence_refs": [
         "shenko-subject --lib the_childs_role_frame_comes_from_the_installed_unit: 单元正文成为孩子角色前缀，编译合同被替换而非追加；无目录时回退到编译合同",
         "shenko-subject --lib the_cognition_directory_travels_only_when_it_exists: 目录只在存在时随行，未回归",
-        "shenko-awareness-core: 15 passed"
+        "shenko-awareness-core: 15 passed",
+        "shenko-exec-host cognition_judge::tests::a_written_unit_can_provide_the_child_role_frame: cognition.unit.write 保留 provides，安装后的 cap.child-role-frame 解析到该单元正文",
+        "shenko-exec-host cognition_task::tests::provides_are_trimmed_deduplicated_and_bounded: provides 规范化、去重、空名、非法字符、长度与数量边界通过"
       ],
       "blockers": [
         "AW15 只覆盖角色前缀机制；同一目录、插件体系与主体修订的完整路径未验证。"
       ],
       "satisfied": false,
-      "note": "AW15 保留 child 角色前缀、回退与停用解析的单元级机制通过记录；这只是本需求的一部分。同一能力目录、插件体系以及主体修订 child 角色框的完整行为尚缺证据，implementation_state 维持 partial，satisfied=false。",
+      "note": "AW15 保留 child 角色前缀、回退与停用解析的单元级机制通过记录；cognition.unit.write 现在保留 provides 并可通过真实安装路径提供 cap.child-role-frame。同一能力目录、插件体系以及主体修订 child 角色框的完整行为尚缺证据，implementation_state 维持 partial，satisfied=false。",
       "reference_migration": {
         "implementation_refs": [
           "crates/shenko-subject/src/model_child.rs::ModelChildHandler::role_frame",
-          "crates/shenko-awareness-core/src/cognition.rs::CAP_CHILD_ROLE_FRAME"
+          "crates/shenko-awareness-core/src/cognition.rs::CAP_CHILD_ROLE_FRAME",
+          "crates/shenko-exec-host/src/cognition_task.rs::CognitionWriteHandler::package"
         ],
         "coverage_schema_version": 1
       }
