@@ -24,7 +24,7 @@ const OUTPUT_CONTRACT_SUFFIX: &str = "\n\
 每个 child 可选择不同 system_prompt/model；省略 profile_id 时在本轮原 provider 通路上请求，显式 profile_id 只能精确选择本轮冻结的已安装 provider 绑定。模型名称不会推断供应商、endpoint 或账号，不改变你的主模型或授予额外工具；provider 是否提供该模型以真实回执为准。\n\
 child 是多步有界运行：可用所授 tools 调用已注册能力；有 reply_grant 才能向其固定目标外发。tools/context/budget/reply_grant 及继续运行的完整形状见当前注册的 model.child 定义。\n\
 任务资料与完成条件写入 goal。max_tokens 为正整数，受 child 自己的总预算和实际 provider 资源约束，不由主体本步输出上限截断；plain text 的旧委派不执行。\n\
-[delegate:已注册kind:版本] 后在同一行写完整 JSON 输入，仅用于显式 deterministic native definition，由 child handler 执行。\n\
+[delegate:已注册kind:版本] 后在同一行写完整 JSON 输入，仅用于当前主体安全清单中的确定性只读/策略定义，由 child handler 执行；文件、shell、SSH、WASI、REPL、桌面、浏览器等执行能力必须委派模型 child，不能由主体直接调用。\n\
 语义等待用 [wait] {\"condition\":\"语义退出条件\",\"max_wait_secs\":120} 开始，等待时长为 1..600 的整数秒；\n\
 等待操作自动绑定本轮冻结的当前等待，不需要输出或复制任何 ID；一次结果最多一个等待控制。\n\
 [wait:continue] 独立一行表示继续；[wait:end] 结束理由 表示结束当前等待。\n\
@@ -201,6 +201,27 @@ fn parse_wait_replace(value: &str, line_no: u64, wait_id: EntityId) -> Result<Se
 
 /// 只在 S0 明确要求时，独立末行才具有结束本轮的含义。
 pub(crate) const TURN_END: &str = "[end]";
+
+/// Native definitions the continuous subject may delegate directly. This is
+/// a host-enforced allowlist, not prompt advice. Execution, filesystem,
+/// network, desktop and arbitrary-code definitions stay available to finite
+/// children but never enter the subject's direct delegation surface.
+pub(crate) const SUBJECT_DELEGABLE_KINDS: &[&str] = &[
+    "memory.query",
+    "history.query",
+    "errors.read",
+    "self.knowledge.query",
+    "cognition.unit.read",
+    "cognition.unit.list",
+    "cognition.unit.evidence",
+    "node.capabilities.query",
+    "message.filter",
+    "config.manage",
+];
+
+pub(crate) fn subject_delegable_kind(kind: &str) -> bool {
+    SUBJECT_DELEGABLE_KINDS.contains(&kind)
+}
 
 /// Decode an unframed result against its complete archived source.
 pub fn parse_output(
@@ -426,6 +447,10 @@ pub(super) fn parse_turn_output(
                         if !valid_kind {
                             return Err(invalid(line_no, "invalid native definition kind"));
                         }
+                        if !subject_delegable_kind(kind) {
+                            return Err(invalid(line_no,
+                                "native definition is not subject-delegable; delegate a model child instead"));
+                        }
                         let definition_version = version
                             .parse::<u32>()
                             .ok()
@@ -473,5 +498,53 @@ pub(super) fn parse_turn_output(
             .with_details(serde_json::json!({"reason": "本轮只有协议行。请在 content 中写出可见正文，再结束本轮。"})).into());
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod delegation_boundary_tests {
+    use super::*;
+    use shenko_types::object::Digest;
+    use std::sync::Arc;
+
+    fn parse(raw: &str) -> Result<ParsedOutput, ShenkoError> {
+        let identity = IdentityService::new(Arc::new(shenko_identity::DefaultIdentityPolicy));
+        let raw_ref = ObjectRef {
+            digest: Digest::blake3(raw.as_bytes()),
+            bytes: raw.len() as u64,
+            media_type: "text/plain".into(),
+            store_namespace: "test".into(),
+            locator: "test".into(),
+            codec: shenko_types::object::SchemaRef {
+                name: "text".into(),
+                major: 1,
+                digest: Digest::blake3(b"text"),
+            },
+        };
+        parse_output(EntityId::new(), raw_ref, raw, &identity, &ChannelRegistry::default(), None)
+    }
+
+    #[test]
+    fn subject_cannot_directly_delegate_execution_kinds() {
+        for kind in ["wasi.exec", "workspace.write", "repl.run", "ssh.exec", "browser.page", "host.printf"] {
+            let error = parse(&format!("[delegate:{kind}:1] {{}}\n")).unwrap_err();
+            let ShenkoError::Protocol(protocol) = error else { panic!("expected protocol rejection") };
+            assert_eq!(protocol.code, "CONTROL_PROTOCOL_INVALID");
+            assert!(protocol.details["reason"].as_str().is_some_and(|reason| reason.contains("not subject-delegable")), "{kind}: {protocol:?}");
+        }
+    }
+
+    #[test]
+    fn subject_can_directly_delegate_only_named_reads_and_policies() {
+        for kind in ["history.query", "memory.query", "errors.read", "cognition.unit.read", "message.filter", "config.manage"] {
+            let parsed = parse(&format!("[delegate:{kind}:1] {{}}\n")).unwrap();
+            let shenko_types::output::OutputAction::Delegate { definition: Some(definition), .. } = &parsed.controls[0].action else {
+                panic!("expected native delegation");
+            };
+            assert_eq!(definition.kind, kind);
+        }
+        assert!(!subject_delegable_kind("document.parse"));
+        assert!(!subject_delegable_kind("net.probe"));
+        assert!(!subject_delegable_kind("playground.manage"));
+    }
 }
 
