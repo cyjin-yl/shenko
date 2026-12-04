@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-04",
+  "branch": "feat/config-compensation-20261204",
+  "base": "d9fe88547e1c66dc755c471813e5889f1326f732",
+  "scope": ["R099"],
+  "source_sha256": {
+    "crates/shenko-ui/src/config_service.rs": "bd50a2a88bb53b77854390880b471e2e2266ae701a5b6a9cdbb54b413b7ff205",
+    "crates/shenko-ui/src/config_task.rs": "34d48ed0539c2fc9685ac887effde5dd0ac0ac2bd39178cf0b9a562a5cc0c40f",
+    "crates/shenko-ui/src/config_tests.rs": "adc537acbb90b56a2ff96a768aa5880d28123d6d476ff720e8d0c93786da9a19"
+  },
+  "checks": [
+    {
+      "command": "rustfmt --edition 2024 --emit stdout <each source> >/dev/null (parse-only; the restored baseline is not rustfmt-clean and is deliberately left unformatted)",
+      "exit": 0
+    },
+    {
+      "command": "git diff --check -- crates/shenko-ui/src/config_service.rs crates/shenko-ui/src/config_task.rs crates/shenko-ui/src/config_tests.rs docs/evidence/config-compensation-20261204.json docs/state/coverage.json",
+      "exit": 0
+    },
+    {
+      "command": "python3 -m json.tool docs/state/coverage.json && python3 -m json.tool docs/evidence/config-compensation-20261204.json",
+      "exit": 0
+    }
+  ],
+  "limits": [
+    "No local compile or test run of this slice has completed on the authoring host; compilation and the three focused tests are verified by the pull request's workspace CI run.",
+    "This is a configuration compensation slice of R099; it does not complete the broader durable-task acceptance A33/E07/DX10.",
+    "The original apply and receipt remain immutable; compensation is a new revision and may fail or remain unknown.",
+    "A compensation identity must live in the config-compensation namespace; compensating a compensation is refused."
+  ]
+}

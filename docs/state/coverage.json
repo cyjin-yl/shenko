@@ -2059,14 +2059,18 @@
       "acceptance_case_ids": [],
       "implementation_refs": [
         "crates/shenko-store/src/external.rs#Store::external_operation_attempt",
-        "crates/shenko-exec-host/src/document_task.rs#DocumentParseHandler::recover_main"
+        "crates/shenko-exec-host/src/document_task.rs#DocumentParseHandler::recover_main",
+        "crates/shenko-ui/src/config_service.rs#ConfigService::compensate",
+        "crates/shenko-ui/src/config_task.rs#ConfigHandler::observe",
+        "crates/shenko-ui/src/config_task.rs#<ConfigHandler as NativeTaskHandler>::effect_contracts"
       ],
       "evidence_refs": [
-        "docs/evidence/merged-components-342-20261120.json"
+        "docs/evidence/merged-components-342-20261120.json",
+        "docs/evidence/config-compensation-20261204.json"
       ],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；2026-11-20 #339–#342 追加源码绑定的 installed-recovery 组件观察及各自 protected CI 引用；见 docs/evidence/merged-components-342-20261120.json。分阶段/组合候选、原失败与后续通过分别保留，完整 canonical case 未因此通过。；trace backfill 2026-11-30: state/refs from static source reading in R099.json; not accepted (satisfied stays false)"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；2026-11-20 #339–#342 追加源码绑定的 installed-recovery 组件观察及各自 protected CI 引用；见 docs/evidence/merged-components-342-20261120.json。分阶段/组合候选、原失败与后续通过分别保留，完整 canonical case 未因此通过。；trace backfill 2026-11-30: state/refs from static source reading in R099.json; not accepted (satisfied stays false)；2026-12-04: config.manage compensation slice implements a linked new operation that restores the original sealed base as a new revision; focused verification pending, R099 remains partial and unsatisfied"
     },
     {
       "requirement_id": "R100",
@@ -3928,22 +3932,26 @@
       ],
       "implementation_refs": [
         "crates/shenko-subject/src/model_child.rs#ModelChildHandler::role_frame",
-        "crates/shenko-awareness-core/src/cognition.rs#CAP_CHILD_ROLE_FRAME"
+        "crates/shenko-awareness-core/src/cognition.rs#CAP_CHILD_ROLE_FRAME",
+        "crates/shenko-exec-host/src/cognition_task.rs#CognitionWriteHandler::package"
       ],
       "evidence_refs": [
         "shenko-subject --lib the_childs_role_frame_comes_from_the_installed_unit: 单元正文成为孩子角色前缀，编译合同被替换而非追加；无目录时回退到编译合同",
         "shenko-subject --lib the_cognition_directory_travels_only_when_it_exists: 目录只在存在时随行，未回归",
-        "shenko-awareness-core: 15 passed"
+        "shenko-awareness-core: 15 passed",
+        "shenko-exec-host cognition_judge::tests::a_written_unit_can_provide_the_child_role_frame: cognition.unit.write 保留 provides，安装后的 cap.child-role-frame 解析到该单元正文",
+        "shenko-exec-host cognition_task::tests::provides_are_trimmed_deduplicated_and_bounded: provides 规范化、去重、空名、非法字符、长度与数量边界通过"
       ],
       "blockers": [
         "AW15 只覆盖角色前缀机制；同一目录、插件体系与主体修订的完整路径未验证。"
       ],
       "satisfied": false,
-      "note": "AW15 保留 child 角色前缀、回退与停用解析的单元级机制通过记录；这只是本需求的一部分。同一能力目录、插件体系以及主体修订 child 角色框的完整行为尚缺证据，implementation_state 维持 partial，satisfied=false。",
+      "note": "AW15 保留 child 角色前缀、回退与停用解析的单元级机制通过记录；cognition.unit.write 现在保留 provides 并可通过真实安装路径提供 cap.child-role-frame。同一能力目录、插件体系以及主体修订 child 角色框的完整行为尚缺证据，implementation_state 维持 partial，satisfied=false。",
       "reference_migration": {
         "implementation_refs": [
           "crates/shenko-subject/src/model_child.rs::ModelChildHandler::role_frame",
-          "crates/shenko-awareness-core/src/cognition.rs::CAP_CHILD_ROLE_FRAME"
+          "crates/shenko-awareness-core/src/cognition.rs::CAP_CHILD_ROLE_FRAME",
+          "crates/shenko-exec-host/src/cognition_task.rs::CognitionWriteHandler::package"
         ],
         "coverage_schema_version": 1
       }
