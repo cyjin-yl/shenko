@@ -312,26 +312,32 @@ fn wasi_tool_config(
     }
 }
 
+struct SpawnAndPublishWasiTool<'a> {
+    supervisor: &'a Supervisor,
+    store: &'a Store,
+    identity: &'a PluginRootIdentity,
+    config: WasiToolPluginConfig,
+    runtime_generation: &'a RuntimeGeneration,
+    artifact: PluginArtifactBinding,
+    reason: String,
+    evidence: Vec<ObjectRef>,
+}
+
 /// Prepare, publish and attach one verified WASI tool on the live runtime.
 /// The caller owns the returned fiber; a publication failure withdraws it
 /// before returning so no unattached provider remains discoverable.
 async fn spawn_and_publish_wasi_tool(
-    supervisor: &Supervisor,
-    store: &Store,
-    identity: &PluginRootIdentity,
-    config: WasiToolPluginConfig,
-    runtime_generation: &RuntimeGeneration,
-    artifact: PluginArtifactBinding,
-    reason: impl Into<String>,
-    evidence: Vec<ObjectRef>,
+    request: SpawnAndPublishWasiTool<'_>,
 ) -> Result<(EntityId, FiberHandle)> {
+    let SpawnAndPublishWasiTool { supervisor, store, identity, config, runtime_generation,
+        artifact, reason, evidence } = request;
     let installation_id = identity.installation_id();
     store.prepare_plugin_root(
         identity,
         &PluginPrepareRequest {
             runtime_generation: runtime_generation.clone(),
             artifact,
-            reason: reason.into(),
+            reason,
             evidence: evidence.clone(),
         },
     )?;
@@ -509,19 +515,21 @@ pub async fn install_live_wasi_plugin(
         implementation,
     );
     let (installation_id, fiber) = spawn_and_publish_wasi_tool(
-        supervisor,
-        store,
-        &identity,
-        config,
-        &runtime_generation,
-        PluginArtifactBinding::StoreCas {
-            object: installed.cas_object.clone(),
+        SpawnAndPublishWasiTool {
+            supervisor,
+            store,
+            identity: &identity,
+            config,
+            runtime_generation: &runtime_generation,
+            artifact: PluginArtifactBinding::StoreCas {
+                object: installed.cas_object.clone(),
+            },
+            reason: format!(
+                "verified WASI preview1 artifact {}@{} in CAS ({})",
+                installed.name, installed.version, installed.digest
+            ),
+            evidence,
         },
-        format!(
-            "verified WASI preview1 artifact {}@{} in CAS ({})",
-            installed.name, installed.version, installed.digest
-        ),
-        evidence,
     )
     .await?;
 
@@ -735,17 +743,19 @@ async fn publish_installed_wasi_plugin(
     let provider_id = config.provider_id.clone();
     let capability_id = config.capability_id.clone();
     let (installation_id, fiber) = spawn_and_publish_wasi_tool(
-        supervisor,
-        store,
-        &identity,
-        config,
-        &runtime_generation,
-        PluginArtifactBinding::InstallationUnit { retained: true },
-        format!(
-            "Node loader verified selected WASI tool {}@{} ({})",
-            record.name, record.version, identity.implementation.artifact.digest
-        ),
-        vec![load_receipt],
+        SpawnAndPublishWasiTool {
+            supervisor,
+            store,
+            identity: &identity,
+            config,
+            runtime_generation: &runtime_generation,
+            artifact: PluginArtifactBinding::InstallationUnit { retained: true },
+            reason: format!(
+                "Node loader verified selected WASI tool {}@{} ({})",
+                record.name, record.version, identity.implementation.artifact.digest
+            ),
+            evidence: vec![load_receipt],
+        },
     )
     .await?;
     Ok(InstalledWasiPluginHandle {

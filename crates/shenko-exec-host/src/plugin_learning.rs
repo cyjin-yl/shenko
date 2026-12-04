@@ -23,14 +23,13 @@ use shenko_types::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 
-use crate::recorded::run_recorded_async;
+use crate::recorded::{RecordedAsync, run_recorded_async};
 
 const CONTRACT: &[u8] = b"shenko.plugin.learning/v1: bounded discovery, version-bound guides and native-use audit; no external effects";
 const MAX_LIMIT: usize = 128;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
-#[allow(clippy::large_enum_variant)] // bounded native input DTO; Teach carries the version-bound guide
 enum LearningInput {
     List {
         #[serde(default)]
@@ -45,35 +44,39 @@ enum LearningInput {
         #[serde(default)]
         artifact_digest: Option<Digest>,
     },
-    Teach {
-        #[serde(default)]
-        guide_id: Option<EntityId>,
-        #[serde(default)]
-        expected_revision: Option<u64>,
-        plugin_kind: String,
-        definition_version: u32,
-        artifact_digest: Digest,
-        title: String,
-        purpose: String,
-        #[serde(default)]
-        use_when: Vec<String>,
-        #[serde(default)]
-        not_when: Vec<String>,
-        #[serde(default)]
-        examples: Vec<String>,
-        #[serde(default)]
-        limitations: Vec<String>,
-        #[serde(default)]
-        recovery: Vec<String>,
-        #[serde(default)]
-        verification_scope: serde_json::Value,
-        #[serde(default)]
-        source_refs: Vec<ObjectRef>,
-    },
+    Teach(Box<TeachInput>),
     Audit {
         #[serde(default)]
         limit: Option<usize>,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeachInput {
+    #[serde(default)]
+    guide_id: Option<EntityId>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+    plugin_kind: String,
+    definition_version: u32,
+    artifact_digest: Digest,
+    title: String,
+    purpose: String,
+    #[serde(default)]
+    use_when: Vec<String>,
+    #[serde(default)]
+    not_when: Vec<String>,
+    #[serde(default)]
+    examples: Vec<String>,
+    #[serde(default)]
+    limitations: Vec<String>,
+    #[serde(default)]
+    recovery: Vec<String>,
+    #[serde(default)]
+    verification_scope: serde_json::Value,
+    #[serde(default)]
+    source_refs: Vec<ObjectRef>,
 }
 
 pub struct PluginLearningHandler {
@@ -92,9 +95,7 @@ impl PluginLearningHandler {
     }
 
     fn plugin_id() -> EntityId {
-        "7d957cbb-0ad4-4f8f-9d77-5e846d848f30"
-            .parse()
-            .expect("fixed plugin-learning UUID")
+        EntityId(uuid::Uuid::from_u128(0x7d957cbb0ad44f8f9d775e846d848f30))
     }
 
     fn guide(
@@ -219,8 +220,8 @@ impl PluginLearningHandler {
         }))
     }
 
-    fn teach(&self, agent_id: EntityId, input: LearningInput) -> Result<serde_json::Value> {
-        let LearningInput::Teach {
+    fn teach(&self, agent_id: EntityId, input: TeachInput) -> Result<serde_json::Value> {
+        let TeachInput {
             guide_id,
             expected_revision,
             plugin_kind,
@@ -235,10 +236,7 @@ impl PluginLearningHandler {
             recovery,
             verification_scope,
             source_refs,
-        } = input
-        else {
-            unreachable!()
-        };
+        } = input;
         let now = Utc::now();
         let (guide_id, revision, created_at) = if let Some(guide_id) = guide_id {
             let existing = self
@@ -331,7 +329,7 @@ impl PluginLearningHandler {
                 definition_version,
                 artifact_digest.as_ref(),
             ),
-            LearningInput::Teach { .. } => self.teach(agent_id, input),
+            LearningInput::Teach(input) => self.teach(agent_id, *input),
             LearningInput::Audit { limit } => self.audit(agent_id, limit.unwrap_or(128)),
         }
     }
@@ -384,15 +382,17 @@ impl NativeTaskHandler for PluginLearningHandler {
         );
         let agent_id = invocation.task.agent_id;
         run_recorded_async(
-            &self.store,
-            &invocation,
-            CONTRACT,
-            Self::plugin_id(),
-            "plugin.learning.v1",
-            "plugin.learning.execute",
-            "plugin-learning-input-v1",
-            "store_only",
-            &input,
+            RecordedAsync {
+                store: &self.store,
+                invocation: &invocation,
+                contract: CONTRACT,
+                plugin_id: Self::plugin_id(),
+                operation_name: "plugin.learning.v1",
+                symbol: "plugin.learning.execute",
+                schema_name: "plugin-learning-input-v1",
+                capability_level: "store_only",
+                frozen: &input,
+            },
             move |frozen| {
                 let frozen = frozen.clone();
                 async move {
@@ -481,7 +481,7 @@ mod tests {
         let digest = Digest::blake3(b"test-plugin-artifact");
         let taught = handler.teach(
             agent_id,
-            LearningInput::Teach {
+            TeachInput {
                 guide_id: None,
                 expected_revision: None,
                 plugin_kind: "test.plugin".into(),

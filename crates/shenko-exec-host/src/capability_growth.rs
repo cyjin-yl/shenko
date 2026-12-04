@@ -29,7 +29,7 @@ use shenko_types::{
 use std::{path::PathBuf, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
-use crate::recorded::run_recorded_async;
+use crate::recorded::{RecordedAsync, run_recorded_async};
 
 const CONTRACT: &[u8] = b"shenko.capability.growth/v1: durable gap records, replaceable plans, isolated build/install and original-task verification";
 const MAX_LIMIT: usize = 128;
@@ -71,7 +71,6 @@ pub struct CapabilityGrowthBuildRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
-#[allow(clippy::large_enum_variant)] // bounded native input DTO; Record/BuildInstall carry structured requests
 enum GrowthInput {
     Record {
         #[serde(default)]
@@ -102,7 +101,7 @@ enum GrowthInput {
     },
     BuildInstall {
         gap_id: EntityId,
-        request: CapabilityGrowthBuildRequest,
+        request: Box<CapabilityGrowthBuildRequest>,
     },
     Verify {
         gap_id: EntityId,
@@ -183,9 +182,7 @@ impl CapabilityGrowthHandler {
     }
 
     fn plugin_id() -> EntityId {
-        "f7d7c455-0f2d-4f0f-9a51-7f6f7f7f7f7f"
-            .parse()
-            .expect("fixed capability-growth UUID")
+        EntityId(uuid::Uuid::from_u128(0xf7d7c4550f2d4f0f9a517f6f7f7f7f7f))
     }
 
     fn load_gap(&self, agent_id: EntityId, gap_id: EntityId) -> Result<CapabilityGapRecord> {
@@ -442,15 +439,17 @@ impl NativeTaskHandler for CapabilityGrowthHandler {
         let authority = invocation.authority.clone();
         let cancellation = invocation.cancellation.clone();
         run_recorded_async(
-            &self.store,
-            &invocation,
-            CONTRACT,
-            Self::plugin_id(),
-            "capability.growth.v1",
-            "capability.growth.execute",
-            "capability-growth-input-v1",
-            "local_build_and_native_verification",
-            &input,
+            RecordedAsync {
+                store: &self.store,
+                invocation: &invocation,
+                contract: CONTRACT,
+                plugin_id: Self::plugin_id(),
+                operation_name: "capability.growth.v1",
+                symbol: "capability.growth.execute",
+                schema_name: "capability-growth-input-v1",
+                capability_level: "local_build_and_native_verification",
+                frozen: &input,
+            },
             move |frozen| {
                 let frozen = frozen.clone();
                 async move {
@@ -585,7 +584,7 @@ mod tests {
 
         let built = apply(GrowthInput::BuildInstall {
             gap_id,
-            request: CapabilityGrowthBuildRequest {
+            request: Box::new(CapabilityGrowthBuildRequest {
                 repo_root: dir.clone(),
                 plugin_name: "candidate".into(),
                 version: "0.1.0".into(),
@@ -604,7 +603,7 @@ mod tests {
                 capabilities: serde_json::to_value(shenko_node::PackageDeclaration::unrecorded())?,
                 sync_environment: true,
                 description: "candidate".into(),
-            },
+            }),
         })
         .await?;
         assert_eq!(built["gap"]["state"], "verifying");
