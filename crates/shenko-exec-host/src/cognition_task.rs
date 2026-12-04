@@ -212,6 +212,9 @@ struct WriteInput {
     knowledge: Vec<String>,
     #[serde(default)]
     provenance_refs: Vec<String>,
+    /// Capability or topic names this unit declares it provides.
+    #[serde(default)]
+    provides: Vec<String>,
     /// Where this insight came from. Without it the unit is an authored
     /// material, not a lesson.
     #[serde(default)]
@@ -260,11 +263,35 @@ struct FrozenWrite {
     applicability: Option<String>,
     knowledge: Vec<String>,
     provenance_refs: Vec<String>,
+    #[serde(default)]
+    provides: Vec<String>,
     derived_from: Option<DerivedFrom>,
     body: String,
     enabled: Option<bool>,
     supersedes: Vec<SupersedesInput>,
     judgement: Option<Judgement>,
+}
+
+/// Normalize the capability/topic declarations carried by a written unit.
+fn normalize_provides(items: Vec<String>) -> Result<Vec<String>> {
+    ensure!(items.len() <= MAX_LIST, "too many provides entries");
+    let mut provides = Vec::with_capacity(items.len());
+    for item in items {
+        let name = item.trim();
+        ensure!(!name.is_empty(), "provides entries must not be empty");
+        ensure!(name.len() <= 128, "a provides entry exceeds 128 characters");
+        ensure!(
+            name.as_bytes()[0].is_ascii_alphanumeric()
+                && name.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'/' | b':')
+                }),
+            "a provides entry must start with a letter or digit and use only letters, digits, '-', '.', '_', '/' or ':'"
+        );
+        if !provides.iter().any(|existing| existing == name) {
+            provides.push(name.to_string());
+        }
+    }
+    Ok(provides)
 }
 
 /// Read one installed unit version.
@@ -659,6 +686,7 @@ impl CognitionWriteHandler {
             input.cues.len() <= MAX_LIST && input.negative_cues.len() <= MAX_LIST,
             "too many cues"
         );
+        let provides = normalize_provides(input.provides)?;
         Ok(FrozenWrite {
             schema_version: 1,
             unit_id,
@@ -672,6 +700,7 @@ impl CognitionWriteHandler {
             applicability: input.applicability,
             knowledge: input.knowledge,
             provenance_refs: input.provenance_refs,
+            provides,
             derived_from: input.derived_from,
             body,
             enabled: input.enabled,
@@ -846,13 +875,19 @@ impl CognitionWriteHandler {
             "code" => UnitKind::Code,
             _ => UnitKind::Awareness,
         };
+        let provides = if frozen.provides.is_empty() {
+            String::new()
+        } else {
+            format!("provides: {}\n", serde_json::to_string(&frozen.provides)?)
+        };
         let entry_text = format!(
-            "---\nid: {}\nversion: {}\nkind: {}\ntitle: {}\ncapability_card: {}\n---\n\n{}\n",
+            "---\nid: {}\nversion: {}\nkind: {}\ntitle: {}\ncapability_card: {}\n{}---\n\n{}\n",
             frozen.unit_id,
             frozen.revision,
             frozen.kind,
             frozen.title,
             frozen.capability_card,
+            provides,
             frozen.body
         );
         let package = CognitionPackage {
@@ -877,7 +912,7 @@ impl CognitionWriteHandler {
                     reason: relation.reason.clone(),
                 })
                 .collect(),
-            provides: Vec::new(),
+            provides: frozen.provides.clone(),
             dependencies: Vec::new(),
             body: frozen.body.clone(),
             entry_text,
@@ -1066,7 +1101,7 @@ impl NativeTaskHandler for CognitionWriteHandler {
             role_revision: "native-cognition-writer/1".into(),
             authority_refs: vec!["cognition_unit.write/v1".into()],
             prompt_section: Some(
-                "cognition.unit.write/v1 把一条你确实学到的东西写成一个可独立安装的单元。未采纳候选的写法：[delegate:cognition.unit.write:1] {\"unit_id\":\"...\",\"revision\":\"...\",\"kind\":\"awareness\",\"title\":\"...\",\"capability_card\":\"...\",\"body\":\"...\",\"derived_from\":{\"kind\":\"cas_object\",\"reference\":\"operation:...\",\"digest\":\"blake3:...\"},\"enabled\":false}。回执提供 learning_source 时，derived_from 使用它的完整对象：kind、reference、digest 的值各自原样保留；reference 是来源标识，digest 是内容摘要。仅保存未采纳候选时省略 judgement 或设为 null；candidate 是学习状态，不是 judgement.decision。只有作出采纳、拒绝或退役判断时才提供 judgement，decision 只接受 adopt、reject、retire；例如有真实沙箱比较证据时可附加 \"judgement\":{\"decision\":\"adopt\",\"method\":\"sandbox_comparison\",\"evidence\":[{\"kind\":\"trial_attempt\",\"attempt_id\":\"...\"}]}。正文写原则与理由，不写具体动作脚本；来源要指向真实发生过的观察（derived_from.kind 写 cas_object 时给 digest，写 observation 时给本机登记的观测 digest；无法核实的来源会保持“声称”，单元也就只是候选）。判断与证据由你给出：evidence 只能引用本机真实存在的记录——cognition.unit.trial 跑出来的 attempt_id，或 cognition.unit.evidence 读到的观测 digest；内核只记录并核对，不会替你编造证据。"
+                "cognition.unit.write/v1 把一条你确实学到的东西写成一个可独立安装的单元。未采纳候选的写法：[delegate:cognition.unit.write:1] {\"unit_id\":\"...\",\"revision\":\"...\",\"kind\":\"awareness\",\"title\":\"...\",\"capability_card\":\"...\",\"body\":\"...\",\"derived_from\":{\"kind\":\"cas_object\",\"reference\":\"operation:...\",\"digest\":\"blake3:...\"},\"enabled\":false}。若单元声明能力或主题，附加 provides 数组，例如 \"provides\":[\"cap.child-role-frame\"]；名称只参与安装后的能力解析。回执提供 learning_source 时，derived_from 使用它的完整对象：kind、reference、digest 的值各自原样保留；reference 是来源标识，digest 是内容摘要。仅保存未采纳候选时省略 judgement 或设为 null；candidate 是学习状态，不是 judgement.decision。只有作出采纳、拒绝或退役判断时才提供 judgement，decision 只接受 adopt、reject、retire；例如有真实沙箱比较证据时可附加 \"judgement\":{\"decision\":\"adopt\",\"method\":\"sandbox_comparison\",\"evidence\":[{\"kind\":\"trial_attempt\",\"attempt_id\":\"...\"}]}。正文写原则与理由，不写具体动作脚本；来源要指向真实发生过的观察（derived_from.kind 写 cas_object 时给 digest，写 observation 时给本机登记的观测 digest；无法核实的来源会保持“声称”，单元也就只是候选）。判断与证据由你给出：evidence 只能引用本机真实存在的记录——cognition.unit.trial 跑出来的 attempt_id，或 cognition.unit.evidence 读到的观测 digest；内核只记录并核对，不会替你编造证据。"
                     .into(),
             ),
         })
@@ -1094,5 +1129,29 @@ impl NativeTaskHandler for CognitionWriteHandler {
         }
         let frozen = self.frozen(&operation)?;
         self.observe(&operation, &attempt, &frozen)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provides_are_trimmed_deduplicated_and_bounded() -> Result<()> {
+        assert_eq!(
+            normalize_provides(vec![
+                " cap.child-role-frame ".into(),
+                "cap.child-role-frame".into(),
+                "topic.network".into(),
+                "capability/example".into(),
+            ])?,
+            vec!["cap.child-role-frame", "topic.network", "capability/example"]
+        );
+        assert!(normalize_provides(vec![String::new()]).is_err());
+        assert!(normalize_provides(vec!["Bad Name".into()]).is_err());
+        assert!(normalize_provides(vec!["bad,name".into()]).is_err());
+        assert!(normalize_provides(vec!["a".repeat(129)]).is_err());
+        assert!(normalize_provides((0..=MAX_LIST).map(|_| "topic.x".into()).collect()).is_err());
+        Ok(())
     }
 }
