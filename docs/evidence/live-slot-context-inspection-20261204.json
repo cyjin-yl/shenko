@@ -26,5 +26,6 @@
     "The pointer is a convenience route, not authority: this slice does not claim the activation selector was verified here, and it does not change the rule that a caller claiming the current selection must verify the committed selector and its sealed route.",
     "Issue #325's other open items (inference fault isolation, trustworthy cognition trials, node execution eligibility, implementation identity and stop barrier, canonical transition cost) remain open and are not claimed by this change.",
     "The fixture builds the selected slot the way the updater does, by copying the source database with the SQLite backup API, and only the root position ever takes a writer; it does not exercise an installed-slot writer or a live runtime authority."
-  ]
+  ],
+  "first_run_diagnosis": "The first CI run failed inside the configuration apply with a writer-scoped runtime_authority_fenced. The original fixture opened a second Store over a slot-position database and applied configuration before `current-slot` named it; Ledger::check_installation_selection fences a runtime mutation whose database slot is not the selected slot (\"writer belongs to a retired or unselected installation slot\"). The fixture therefore writes only at the root position and builds the selected slot with the updater's SQLite backup copy."
 }
