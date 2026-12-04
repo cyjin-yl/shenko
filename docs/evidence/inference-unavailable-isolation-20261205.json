@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-05",
+  "branch": "test/inference-unavailable-isolation-20261205",
+  "base": "d97cd1314f73fb1bd74e90aaaaad39037e7f5c0f",
+  "scope": [
+    "issue-325-item-1"
+  ],
+  "issues": [
+    "https://github.com/cyjin-yl/shenko/issues/325"
+  ],
+  "spec_clause": "docs/specs/subject-runtime.md#subject-interactive-ingress-20261117: model/request failures stop one subject incarnation; durable input, UI, configuration, queries and reconciliation keep their own lifetimes; status reports the blocked reason; recovery reopens the existing step from new durable facts and never resends an Unknown merely because a timer elapsed.",
+  "ledger_mapping": "No requirement row in docs/requirements/requirements.json maps this clause (R152 covers the §57.3/B58 deferred-disposition contract), so this slice changes no ledger row.",
+  "source_sha256": {
+    "bin/shenko/tests/start_boundary.rs": "a5b705c1d92f2e91842c8df808904ef1d6a43b4bb645f5bfc96c43b876c61168"
+  },
+  "tests": [
+    "bin/shenko/tests/start_boundary.rs#unavailable_provider_keeps_the_installation_serving"
+  ],
+  "covered_classes": [
+    "provider unavailable (no inference provider configured; the broker answers in its typed unavailable mode)"
+  ],
+  "uncovered_classes": [
+    "invalid request (ProviderWireError) — the only local-provider wire error is BindingMismatch, which needs a request sealed against one endpoint and executed against another; whether recovery re-seals the frozen input decides whether that is observable end to end, so it is not claimed here",
+    "non-429 rejection — covered by docs/evidence/inference-refusal-isolation-20261204.json",
+    "Unknown — covered by the existing start_boundary journey"
+  ],
+  "observation_receipt": ".ci/evidence/start-boundary/unavailable-provider.json (retained by the rust job's rust-evidence artifact)",
+  "verification": {
+    "command": "cargo test -p shenko --test start_boundary unavailable_provider_keeps_the_installation_serving",
+    "runner": "branch CI job `rust`",
+    "status": "pending"
+  },
+  "limits": [
+    "This proves the installation starts, keeps answering its UI/query surface, stops on request and reopens with no provider configured. It does not prove a subject incarnation's blocked path for this class, because a missing provider may not qualify a thinking primary at all; the receipt records which status source the installation reported.",
+    "One installation, no provider, one reopen: no latency, no concurrent ingress load, no model behaviour."
+  ]
+}
