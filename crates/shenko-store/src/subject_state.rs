@@ -24,6 +24,8 @@ use std::collections::HashSet;
 
 use crate::store::Store;
 
+type AttentionPolicyRow = (String, String, Option<String>, String, Option<i64>);
+
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS subject_obligations(
  obligation_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, step_id TEXT NOT NULL,
@@ -496,7 +498,7 @@ impl Store {
         let now = chrono::Utc::now();
         let event = {
             let conn = self.ledger.conn.lock();
-            let row: Option<(String, String, Option<String>, String, Option<i64>)> = conn
+            let row: Option<AttentionPolicyRow> = conn
                 .query_row(
                     "SELECT intent_id,state,review_after,sources,queue_cursor
                      FROM subject_attention_policies WHERE agent_id=?1

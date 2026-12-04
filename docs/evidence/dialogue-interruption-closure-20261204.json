@@ -7,7 +7,7 @@
   "source_sha256": {
     "bin/shenko/src/runtime_plugins.rs": "08269e47243372f3f48d26e340dec6a4ab17a79b64c28b39986e226beb25c0dd",
     "crates/shenko-exec-host/src/lib.rs": "ff205eb719c351ac5d1cd2fb222c57b21c032918b5d3ea8825a954ddde5f00aa",
-    "crates/shenko-exec-host/src/message_filter_task.rs": "624ea28fb949aaacdffa8f00d4ae405b10b5bb30683e6d6b7a27bba06bf248fc",
+    "crates/shenko-exec-host/src/message_filter_task.rs": "de908796b0365a9d6acb650e9c80589ccf57501356229da9235b0f381cdcc5b5",
     "crates/shenko-store/src/child.rs": "5a245e115c5f3648d9c46eb60d27da983c2e1543265a50b47d014ea411eec496",
     "crates/shenko-store/src/cognition/reconcile.rs": "2e8a5adf565924141333be3681a1132ba857bd34022c5be4a079060a7a3c8864",
     "crates/shenko-store/src/cognition/rows.rs": "38df78e94c874b1a1727ae4e453e06c5e29722eb963cfc5bc169573d4fe0880f",
@@ -18,7 +18,7 @@
     "crates/shenko-store/src/raw_session.rs": "7670cbc094bf76ea26d59467b345740028e7b18929ceb591ba23ddce303dfd99",
     "crates/shenko-store/src/retained_objects/carriers.rs": "f843eabfba2ef18fb1250c304bfd783cc6bd631bdf53f96bf3042ff94157428b",
     "crates/shenko-store/src/store.rs": "d7f1765023d94d4481bbe9b922569c543db8567d62757e97b22f319ace9a72c2",
-    "crates/shenko-store/src/subject_state.rs": "728cc39c6df66a308cf830f91f61deab2e987f4c2d8c49de242487734280ef85",
+    "crates/shenko-store/src/subject_state.rs": "071ebab3d941c3dc1f8113459adffcbf4db84c5f8eef24b8aeeccfc1cb7f74ab",
     "crates/shenko-store/tests/store_roundtrip.rs": "4ba0e24cce17e741e3338cf85127b7a9d3021881e8316f0ec339c29c0c00f83c",
     "crates/shenko-subject/src/loop_runner.rs": "bfd63bbdbfb378fc95ba5b46874298387eab88996275b6e8a671587a2af49512",
     "crates/shenko-subject/src/model_child.rs": "0af29933e0f8a7b0dc53bf5b1d437df0f63dfeac1bd89482604f97d8ea545464",

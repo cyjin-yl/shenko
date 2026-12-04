@@ -9,7 +9,7 @@ use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInv
 use shenko_store::Store;
 use shenko_store::message_filter::MessageFilterCandidate;
 use shenko_types::ids::*;
-use shenko_types::object::{Digest, ObjectRef};
+use shenko_types::object::Digest;
 use shenko_types::operation::{OperationOutcome, OperationRecord};
 use shenko_types::task::{ImplementationRef, TaskRecord};
 use std::sync::Arc;
