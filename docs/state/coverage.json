@@ -2006,7 +2006,7 @@
       "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。"
     },
     {
-    "requirement_id": "R097",
+      "requirement_id": "R097",
       "behaviors": [
         "B03",
         "B25"
@@ -2016,10 +2016,10 @@
       "evidence_state": [],
       "acceptance_case_ids": [],
       "implementation_refs": [
-      "crates/shenko-store/src/child.rs#Store::deliver_child_subject_dialogue",
-      "crates/shenko-store/src/child.rs#Store::settle_child_subject_dialogue",
-      "crates/shenko-subject/src/model_child.rs#ModelChildHandler::deliver_subject_turns",
-      "crates/shenko-subject/src/model_child_tests.rs#a_child_question_is_delivered_to_the_subject_inbox"
+        "crates/shenko-store/src/child.rs#Store::deliver_child_subject_dialogue",
+        "crates/shenko-store/src/child.rs#Store::settle_child_subject_dialogue",
+        "crates/shenko-subject/src/model_child.rs#ModelChildHandler::deliver_subject_turns",
+        "crates/shenko-subject/src/model_child_tests.rs#a_child_question_is_delivered_to_the_subject_inbox"
       ],
       "evidence_refs": ["docs/evidence/dialogue-interruption-closure-20261204.json"],
       "blockers": [],
@@ -2213,7 +2213,7 @@
       "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R107.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver"
     },
     {
-    "requirement_id": "R108",
+      "requirement_id": "R108",
       "behaviors": [
         "B21"
       ],
@@ -2222,9 +2222,9 @@
       "evidence_state": [],
       "acceptance_case_ids": [],
       "implementation_refs": [
-      "crates/shenko-store/src/subject_state.rs#Store::ensure_subject_attention_expiry",
-      "crates/shenko-store/src/raw_session.rs#Store::inbox_events_after",
-      "crates/shenko-subject/src/recovery_tests.rs#an_expired_pause_emits_one_durable_summary_without_acknowledging_inputs"
+        "crates/shenko-store/src/subject_state.rs#Store::ensure_subject_attention_expiry",
+        "crates/shenko-store/src/raw_session.rs#Store::inbox_events_after",
+        "crates/shenko-subject/src/recovery_tests.rs#an_expired_pause_emits_one_durable_summary_without_acknowledging_inputs"
       ],
       "evidence_refs": ["docs/evidence/dialogue-interruption-closure-20261204.json"],
       "blockers": [],
@@ -2232,7 +2232,7 @@
       "note": "2026-12-04: DND now captures a durable inbox cursor and emits one idempotent dnd.ended event with count, source, attachment and paged-original range; originals remain pending until actually disposed. Task-scoped DND and authored penetration rules remain, so implementation is partial and satisfied stays false."
     },
     {
-    "requirement_id": "R109",
+      "requirement_id": "R109",
       "behaviors": [
         "B21"
       ],
@@ -2241,11 +2241,11 @@
       "evidence_state": [],
       "acceptance_case_ids": [],
       "implementation_refs": [
-      "crates/shenko-store/src/message_filter.rs#Store::apply_message_filters",
-      "crates/shenko-store/src/message_filter.rs#Store::message_filter_health",
-      "crates/shenko-exec-host/src/message_filter_task.rs#MessageFilterHandler",
-      "bin/shenko/src/runtime_plugins.rs#install_native_definitions",
-      "crates/shenko-store/tests/store_roundtrip.rs#message_filter_dry_run_quarantine_health_and_replay_are_durable"
+        "crates/shenko-store/src/message_filter.rs#Store::apply_message_filters",
+        "crates/shenko-store/src/message_filter.rs#Store::message_filter_health",
+        "crates/shenko-exec-host/src/message_filter_task.rs#MessageFilterHandler",
+        "bin/shenko/src/runtime_plugins.rs#install_native_definitions",
+        "crates/shenko-store/tests/store_roundtrip.rs#message_filter_dry_run_quarantine_health_and_replay_are_durable"
       ],
       "evidence_refs": ["docs/evidence/dialogue-interruption-closure-20261204.json"],
       "blockers": [],
