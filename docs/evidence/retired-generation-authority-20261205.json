@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-05",
+  "branch": "test/inference-unavailable-isolation-20261205",
+  "base": "be2cfd9e4c2b54be1f96cce73b603fbb53affbd5",
+  "scope": [
+    "issue-325-item-2"
+  ],
+  "issues": [
+    "https://github.com/cyjin-yl/shenko/issues/325"
+  ],
+  "clause": "安装写入权威: 安装级许可约束旧 generation 的新写入与派发，仍接受原尝试真实晚到 E1",
+  "source_sha256": {
+    "crates/shenko-update/tests/retired_generation_authority.rs": "1298aad98e4f9a356a47b04d0469a61a95d9259cf256161901c2d135f561ef3c"
+  },
+  "tests": [
+    "crates/shenko-update/tests/retired_generation_authority.rs#a_retired_generation_refuses_new_dispatch_and_still_keeps_its_original_late_evidence",
+    "crates/shenko-update/tests/retired_generation_authority.rs#the_live_slot_admits_new_work_before_any_pointer_exists"
+  ],
+  "covered": [
+    "A retired slot's new dispatch is refused: Store::arm_subject_request reserves authority with selection enforced, so it returns an authority fence naming the retired slot.",
+    "The original attempt's late terminal evidence is still admitted on the retired slot through Store::record_subject_request_terminal, and retains its sealed result reference.",
+    "The selected generation still arms new work after the pointer moved, and the live slot admits new work before any pointer exists."
+  ],
+  "bounds": [
+    "The original attempt is Armed rather than Dispatched: marking a request dispatched requires a real subject step that owns it (request_owns_step), so this case exercises the Armed-to-Terminal transition. The Dispatched-to-Terminal transition runs through the same factual path.",
+    "This is Store-level admission evidence. It does not exercise a running installation's handoff, a live broker dispatch from a retired generation, or the update service's cutover sequencing."
+  ],
+  "verification": {
+    "command": "cargo test -p shenko-update --test retired_generation_authority",
+    "runner": "branch CI job `rust` (cargo test --workspace --features shenko/compat-poppy --locked --no-fail-fast)",
+    "status": "pending"
+  }
+}
