@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-04",
+  "branch": "fix/subject-delegation-boundary-20261204",
+  "base": "d9fe88547e1c66dc755c471813e5889f1326f732",
+  "scope": ["R051", "R052"],
+  "source_sha256": {
+    "crates/shenko-subject/src/output.rs": "aa6163645d2ee6093d67b8da37c9db9098ebd4aed4bfb3ad8209249c0698ee13",
+    "crates/shenko-subject/src/child.rs": "8ebeb32ba3fac3ec790026f22070b6b5b90d4a62aebb1579106a596655623364",
+    "crates/shenko-subject/src/loop_runner.rs": "cb2a270b59d238123cccf354903642045b16045f14a5a53963a873d5e320d486",
+    "crates/shenko-subject/src/recovery_tests.rs": "1e27ca7f44a5e82482dd93ece1dab8fa4572f42656c41522cba1b3aa9e0c6a54",
+    "bin/shenko/src/recovery_integration_tests.rs": "d99ff774bd1820fdb052ed3197b3f61d3e5591b3f75e90ec1e4e7a9bb9ab574c",
+    "crates/shenko-compat-mcp/tests/plugin_lifecycle/sandbox_execution.rs": "38b4cb767b7a81f6297ec9ed4460d1c7b9a553a9dd7b477bc5754c72194aa807",
+    "crates/shenko-exec-host/src/cognition_trial.rs": "e8437918ea7b555d62980f8253a83e3bf3e7b05dce1888e72088e72fd8395627",
+    "docs/state/coverage.json": "1497c8686cecb7166dd09f5fe192013056d81d60ee3a9dc3160a54324e742467"
+  },
+  "tests": [
+    {
+      "command": "cargo test -p shenko-subject --lib delegation_boundary_tests",
+      "log": "build/dialogue-interruption-closure-20261204/boundary-tests-r5.log",
+      "exit": 0,
+      "passed": 2
+    },
+    {
+      "command": "cargo test -p shenko-subject --lib child::subject_prompt_tests",
+      "log": "build/dialogue-interruption-closure-20261204/boundary-tests-r5.log",
+      "exit": 0,
+      "passed": 1
+    },
+    {
+      "command": "nine exact loop_runner::recovery_tests cases using the rebuilt subject test harness",
+      "log": "build/dialogue-interruption-closure-20261204/boundary-subject-migrated-r4.log; build/dialogue-interruption-closure-20261204/boundary-subject-unreadable-r5.log",
+      "exit": 0,
+      "passed": 9,
+      "note": "Gated fixtures use the subject-safe cognition.unit.read definition; the unreadable-dialogue case ran separately with a 600-second outer bound."
+    },
+    {
+      "command": "python scripts/ci/clippy_ratchet.py --base d9fe88547e1c66dc755c471813e5889f1326f732",
+      "log": "build/dialogue-interruption-closure-20261204/boundary-clippy-ratchet-r3.log",
+      "exit": 0
+    },
+    {
+      "command": "build/dialogue-interruption-closure-20261204/docs-venv/bin/python scripts/check_docs.py --verify-migration",
+      "log": "build/dialogue-interruption-closure-20261204/boundary-docs-migration-r6.log",
+      "exit": 0,
+      "errors": 0
+    }
+  ],
+  "limits": [
+    "An unknown effect inside a delegated finite child keeps that delegation unresolved: the child cannot finalize a T2 while its own tool subtask has no settled result, so the sandbox never scores such a round. The unknown MCP scenarios assert the durable state instead — one original effect, the original operation still Reconciling/Unknown without T2, the child never terminal, and the subject's committed consumption of the unknown E1 observation.",
+    "Deterministic parser/prompt tests do not prove real-model behaviour; R051/R052 remain unsatisfied until natural-task acceptance is recorded.",
+    "The allowlist is deliberately narrow; new safe direct definitions require an explicit host policy change.",
+    "The finite-child authoring schema stays in the subject prompt as plain text; its direct delegation address is not advertised and the parser rejects it."
+  ]
+}

@@ -930,7 +930,7 @@ async fn personality_stays_out_of_the_tool_contract() {
     let native = supervisor.context().try_service::<crate::NativeChildService>().unwrap();
     let _publication = subject.plugin_context.provide(native).unwrap();
     let before = crate::context_projection::prepare_context(&mut subject, &[]).unwrap().unwrap();
-    let tool_address = "[delegate:fixture.gated:1]";
+    let tool_address = "[delegate:cognition.unit.read:1]";
     assert!(!before.payload.system_prompt.contains(tool_address));
 
     supervisor.spawn(crate::NativeTaskHandlerPlugin, Arc::new(GatedHandler {
@@ -3717,7 +3717,7 @@ impl shenko_kernel::task::NativeTaskHandler for GatedHandler {
 
     fn descriptor(&self) -> anyhow::Result<shenko_kernel::task::NativeTaskDescriptor> {
         Ok(shenko_kernel::task::NativeTaskDescriptor {
-            kind: "fixture.gated".into(),
+            kind: "cognition.unit.read".into(),
             definition_version: 1,
             implementation_ref: shenko_types::task::ImplementationRef {
                 plugin_id: Self::plugin_id(),
@@ -3845,7 +3845,7 @@ async fn a_slow_child_never_blocks_a_finished_childs_result_projection() {
         &mut subject,
         1,
         &[],
-        "[delegate:fixture.gated:1] {\"hold\":true}\n[delegate:fixture.gated:1] {\"hold\":false}\n已分别委派两个有限 child。",
+        "[delegate:cognition.unit.read:1] {\"hold\":true}\n[delegate:cognition.unit.read:1] {\"hold\":false}\n已分别委派两个有限 child。",
     )
     .await;
     // Identify the two committed children by their frozen definition input;
@@ -3973,7 +3973,7 @@ async fn an_unresolved_reconciliation_wave_cannot_starve_a_later_ready_child() {
     store.start_subject_dispatcher().unwrap();
     let mut subject = state(store.clone(), agent).unwrap();
     let wave = (0..8)
-        .map(|n| format!("[delegate:fixture.gated:1] {{\"unresolved\":true,\"n\":{n}}}"))
+        .map(|n| format!("[delegate:cognition.unit.read:1] {{\"unresolved\":true,\"n\":{n}}}"))
         .collect::<Vec<_>>()
         .join("\n");
     commit_output(&store, &mut subject, 1, &[], &format!("{wave}\n八个 child 持续对账中。"))
@@ -3986,7 +3986,7 @@ async fn an_unresolved_reconciliation_wave_cannot_starve_a_later_ready_child() {
         &mut subject,
         2,
         &[],
-        "[delegate:fixture.gated:1] {\"hold\":false}\n再委派一个立即可完成的 child。",
+        "[delegate:cognition.unit.read:1] {\"hold\":false}\n再委派一个立即可完成的 child。",
     )
     .await;
 
@@ -4117,7 +4117,7 @@ async fn stop_joins_workers_even_while_a_service_handle_is_retained() {
         &mut subject,
         1,
         &[],
-        &format!("[delegate:fixture.gated:1] {}\n委派一个会被门控的 child。", serde_json::json!({
+        &format!("[delegate:cognition.unit.read:1] {}\n委派一个会被门控的 child。", serde_json::json!({
             "hold":true, "blocking_stop_marker":stopped,
         })),
     )
@@ -4212,7 +4212,7 @@ async fn catalog_publication_does_not_recover_or_fence_a_live_dispatcher() {
     store.start_subject_dispatcher().unwrap();
     let mut subject = state(store.clone(), agent).unwrap();
     commit_output(&store, &mut subject, 1, &[],
-        "[delegate:fixture.gated:1] {\"hold\":true}\nRetain this live effect during discovery.").await;
+        "[delegate:cognition.unit.read:1] {\"hold\":true}\nRetain this live effect during discovery.").await;
     let task = store.native_task_candidates_after(None, 8).unwrap()[0].1.task_id;
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
@@ -4265,7 +4265,7 @@ async fn same_fiber_restart_recovers_aborted_claims_and_reopens_dispatch() {
         &mut subject,
         1,
         &[],
-        "[delegate:fixture.gated:1] {\"hold\":true}\n再起動で中断される child。",
+        "[delegate:cognition.unit.read:1] {\"hold\":true}\n再起動で中断される child。",
     )
     .await;
     let gated = store
@@ -4357,7 +4357,7 @@ async fn same_fiber_restart_recovers_aborted_claims_and_reopens_dispatch() {
         &mut subject,
         2,
         &[],
-        "[delegate:fixture.gated:1] {\"hold\":false}\n再起動後の新規 child。",
+        "[delegate:cognition.unit.read:1] {\"hold\":false}\n再起動後の新規 child。",
     )
     .await;
     let fresh = store
@@ -4415,7 +4415,7 @@ async fn a_single_gated_reconciliation_cannot_block_a_later_ready_child() {
         &mut subject,
         1,
         &[],
-        "[delegate:fixture.gated:1] {\"unresolved\":true}\n先派一个持续对账的 child。",
+        "[delegate:cognition.unit.read:1] {\"unresolved\":true}\n先派一个持续对账的 child。",
     )
     .await;
     let reconciler = store
@@ -4471,7 +4471,7 @@ async fn a_single_gated_reconciliation_cannot_block_a_later_ready_child() {
         &mut subject,
         2,
         &[],
-        "[delegate:fixture.gated:1] {\"hold\":false}\n再派一个立即可完成的 child。",
+        "[delegate:cognition.unit.read:1] {\"hold\":false}\n再派一个立即可完成的 child。",
     )
     .await;
     let ready = store
@@ -4522,10 +4522,10 @@ async fn an_empty_upper_read_with_inserted_page_still_bounds_the_round() -> anyh
     store.start_subject_dispatcher().unwrap();
     let mut subject = state(store.clone(), agent)?;
     let wave = (0..8)
-        .map(|n| format!("[delegate:fixture.gated:1] {{\"unresolved\":true,\"n\":{n}}}"))
+        .map(|n| format!("[delegate:cognition.unit.read:1] {{\"unresolved\":true,\"n\":{n}}}"))
         .collect::<Vec<_>>()
         .join("\n");
-    commit_output(&store, &mut subject, 1, &[], &format!("{wave}\n[delegate:fixture.gated:1] {{\"unresolved\":true,\"n\":8}}\n插入期间到达的一页。"))
+    commit_output(&store, &mut subject, 1, &[], &format!("{wave}\n[delegate:cognition.unit.read:1] {{\"unresolved\":true,\"n\":8}}\n插入期间到达的一页。"))
         .await;
 
     let service = Arc::new(crate::NativeChildService::new(
@@ -5696,8 +5696,8 @@ async fn unreadable_child_dialogue_preserves_turns_and_rolls_back_delivery_and_s
         let (dir, store, agent) = fixture();
         let mut subject = state(store.clone(), agent)?;
         commit_output(&store, &mut subject, 1, &[], concat!(
-            "[delegate:fixture.gated:1] {\"hold\":false,\"endpoint\":\"first\"}\n",
-            "[delegate:fixture.gated:1] {\"hold\":false,\"endpoint\":\"second\"}\n",
+            "[delegate:cognition.unit.read:1] {\"hold\":false,\"endpoint\":\"first\"}\n",
+            "[delegate:cognition.unit.read:1] {\"hold\":false,\"endpoint\":\"second\"}\n",
         )).await;
         let tasks = store.native_task_candidates_after(None, 8)?;
         assert_eq!(tasks.len(), 2);
