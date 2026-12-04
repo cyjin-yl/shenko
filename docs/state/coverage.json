@@ -2055,7 +2055,7 @@
         "crates/shenko-exec-host/src/document_task.rs#DocumentParseHandler::recover_main",
         "crates/shenko-ui/src/config_service.rs#ConfigService::compensate",
         "crates/shenko-ui/src/config_task.rs#ConfigHandler::observe",
-        "crates/shenko-ui/src/config_task.rs#ConfigHandler::effect_contracts"
+        "crates/shenko-ui/src/config_task.rs#<ConfigHandler as NativeTaskHandler>::effect_contracts"
       ],
       "evidence_refs": [
         "docs/evidence/merged-components-342-20261120.json",
