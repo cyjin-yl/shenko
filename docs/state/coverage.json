@@ -779,14 +779,23 @@
         "B22"
       ],
       "specification_state": "specified",
-      "implementation_state": "not_assessed",
+      "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
-      "implementation_refs": [],
-      "evidence_refs": [],
+      "implementation_refs": [
+        "crates/shenko-channel-adapters/src/ilink/plugin.rs#<ILinkChannel as ChannelPlugin>::capabilities",
+        "crates/shenko-channel-adapters/src/ilink/plugin.rs#<ILinkChannel as ChannelPlugin>::describe",
+        "crates/shenko-channel-adapters/src/ilink/plugin.rs#<ILinkChannel as ChannelPlugin>::resolve_reply",
+        "crates/shenko-channel-adapters/src/ilink/events.rs#classify",
+        "crates/shenko-channel-adapters/src/ilink/events.rs#context_token",
+        "crates/shenko-channel-adapters/src/ilink/plugin.rs#ILinkChannel"
+      ],
+      "evidence_refs": [
+        "docs/evidence/ilink-capability-20261204.json"
+      ],
       "blockers": [],
       "satisfied": false,
-      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R035.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver"
+      "note": "规格存在；接手者按完整要求选择适用验收与所需真实证据。本字段不声称产品已实现。；trace backfill 2026-11-30: state/refs from static source reading in R035.json; not accepted (satisfied stays false); trace backfill 2026-11-30: reverted, no reference survives the document resolver；2026-12-04: iLink 通道补齐 capability/classification 测试（crates/shenko-channel-adapters/src/ilink/capability_tests.rs，14 例）：可达动作表、群目标与跨账号拒绝、缺 context_token 与超出回复窗口的拒绝、已记住 context_token 的发送参数、入站分类与未知 item 不编造、管理员来自 owner 列表；iLink/飞书/NapCat 的真实平台验收仍缺，R035 仍 partial 且未 satisfied"
     },
     {
       "requirement_id": "R036",
