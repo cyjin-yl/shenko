@@ -459,6 +459,17 @@ fn required_root_membership_preserves_historical_format_boundaries() -> Result<(
     combined_seven.fact_classes.retain(|class| !ROOT_FACT_CLASSES.contains(&class.as_str()));
     combined_seven.fact_classes.extend(["dialogue_endpoints".into(), "dialogue_messages".into()]);
     assert!(validate_manifest_schema(&combined_seven).is_err());
+    // Only schema 16 and later may carry control predecessor codec 3.
+    let mut paged = current.clone();
+    paged.objects.push(crate::cognition_archive::CognitionObjectDescriptor {
+        digest: Digest::blake3(b"paged predecessor"), bytes: 17, media_type: "application/json".into(),
+        store_namespace: "commit-authority".into(), codec: shenko_types::object::SchemaRef {
+            name: "store-control-predecessor".into(), major: 3,
+            digest: Digest::blake3(b"store-control-predecessor") },
+    });
+    validate_manifest_schema(&paged)?;
+    paged.schema = ARCHIVE_SCHEMA - 1;
+    assert!(validate_manifest_schema(&paged).is_err());
     let mut preceding = current;
     preceding.schema = ROOT_FACT_SCHEMA;
     validate_manifest_schema(&preceding)?;
