@@ -137,6 +137,9 @@ fn bootstrap_identity_survives_reopen_without_an_index_and_rejects_divergence() 
     drop(store);
     let reopened = Store::open(dir.join("head.db"), dir.join("cas"))?;
     assert_eq!(reopened.installation_id_for_subject(agent)?, installation);
+    let versions: i64 = rusqlite::Connection::open(dir.join("head.db"))?
+        .query_row("SELECT COUNT(*) FROM schema_version", [], |row| row.get(0))?;
+    assert_eq!(versions, 2, "reopening must not append schema_version rows");
     // This storage fixture records the seed caller's evidence boundary; the
     // actual filesystem preparation is exercised by the seed/CLI journeys.
     let local_home = reopened.cas.seal_object(&serde_json::to_vec(&serde_json::json!({

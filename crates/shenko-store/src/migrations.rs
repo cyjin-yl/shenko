@@ -883,12 +883,15 @@ fn fts_index_is_stale(conn: &Connection, table: &str) -> bool {
 }
 
 const SCHEMA_V1: &str = r#"
+-- `version` has no unique constraint in installed databases, so `OR IGNORE`
+-- never ignored and every open appended rows. Existing duplicates stay.
 CREATE TABLE IF NOT EXISTS schema_version (
     version INTEGER NOT NULL,
     applied_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
-INSERT OR IGNORE INTO schema_version (version) VALUES (1);
+INSERT INTO schema_version (version)
+    SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM schema_version WHERE version = 1);
 
 CREATE TABLE IF NOT EXISTS commit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1051,7 +1054,8 @@ CREATE TABLE IF NOT EXISTS memory_intents (
 );
 CREATE INDEX IF NOT EXISTS idx_memory_intents_state ON memory_intents(state, created_at_ms);
 
-INSERT OR IGNORE INTO schema_version (version) VALUES (2);
+INSERT INTO schema_version (version)
+    SELECT 2 WHERE NOT EXISTS (SELECT 1 FROM schema_version WHERE version = 2);
 "#;
 
 /// Exact object-reference identity for newly admitted library memory intents.
