@@ -288,7 +288,9 @@ original semantics. This is an explicit format change, not a retry or a rewrite
 of a previously chosen action, its E1, or its execution permit.
 
 The root gains O(object_count) digest metadata without introducing another page
-tree for the expanded object inventory. Snapshot construction, complete graph
+tree for the expanded object inventory. Codec 3 later moves that inventory into
+a shared page tree; see the
+[predecessor design](control-predecessor-publication.md#paged-inventory-in-control-predecessor-codec-3). Snapshot construction, complete graph
 integrity checks, ancestry/child verification and retained-history growth remain.
 The [predecessor design](control-predecessor-publication.md#frozen-membership-in-control-predecessor-codec-2)
 records the exact format and regression boundary; this fix claims no measured

@@ -26,7 +26,10 @@ use crate::cognition_archive::{CognitionDerivative, CognitionManifest, Cognition
 
 const PAGE_CAPACITY: usize = 32;
 const PAGE_CODEC: &str = "store-control-page";
-const ROOT_CODEC: &str = "store-control-predecessor";
+pub(crate) const ROOT_CODEC: &str = "store-control-predecessor";
+/// Codec 3 keeps codec 2's frozen membership in hash-partitioned pages.
+pub(crate) const PAGED_INVENTORY_MAJOR: u32 = 3;
+const INVENTORY_KIND: &str = "inventory";
 
 pub(crate) struct HistoricalControlPredecessor {
     pub head: SubjectBranchHead,
@@ -177,13 +180,27 @@ struct Edge {
     child: ObjectRef,
 }
 
+/// A tree page holds keyed entries for rows, roots and derivatives, and bare
+/// digests for a codec-3 object inventory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Page {
+struct Page<T> {
     schema_version: u32,
     kind: String,
-    entries: Vec<Entry>,
+    entries: Vec<T>,
     children: Vec<Edge>,
+}
+
+trait TreeKey {
+    fn tree_key(&self) -> &str;
+}
+
+impl TreeKey for Entry {
+    fn tree_key(&self) -> &str { &self.key }
+}
+
+impl TreeKey for Digest {
+    fn tree_key(&self) -> &str { &self.0 }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -200,6 +217,11 @@ struct Predecessor {
     /// Codec 1 retains its original live-discovery reader and has no such field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     object_inventory: Option<Vec<Digest>>,
+    /// Codec 3 keeps the same membership in an `inventory` page tree, so
+    /// successive captures share every unchanged page instead of repeating
+    /// the whole list in each root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inventory: Option<ObjectRef>,
     root_count: usize,
     derivative_count: usize,
     rows: ObjectRef,
@@ -412,9 +434,8 @@ impl Store {
         ensure!(inventory.len() == object_count, "snapshot repeats an object identity");
         let derivative_count = manifest.derivatives.len();
         // Page-index direct references, not the expanded object inventory.
-        // Codec 2 separately retains its digest membership without creating
-        // another tree of wrapper pages. That root metadata still grows with
-        // object count; this is a frozen-evidence fix, not constant-cost capture.
+        // The frozen digest membership has its own page tree, so a capture
+        // only writes the pages whose digests changed.
         let mut roots = BTreeMap::new();
         for mut reference in self.roots_in_inventory(declared_roots, external, &inventory) {
             reference.locator.clear();
@@ -426,7 +447,7 @@ impl Store {
         // The partially moved export retains its publication lease through
         // this entire call. Pending child references stay inside the graph
         // builder; the ordinary durable root seal follows the child barrier.
-        Ok(self.cas.seal_graph_root("application/json", "commit-authority", ROOT_CODEC, 2, |graph| {
+        Ok(self.cas.seal_graph_root("application/json", "commit-authority", ROOT_CODEC, PAGED_INVENTORY_MAJOR, |graph| {
             let rows = std::mem::take(&mut manifest.rows).into_iter().map(|row| {
                 Ok(Entry { key: format!("{}\u{1f}{}", row.table, row.key),
                     value: write_control_value(graph, &row, "store-control-row")? })
@@ -437,9 +458,9 @@ impl Store {
                     value: write_control_value(graph, &frame, "store-control-derivative")? })
             }).collect::<Result<Vec<_>>>()?;
             let root = Predecessor {
-                schema_version: 2, head: head.clone(), manifest,
-                row_count, object_count, root_count, derivative_count,
-                object_inventory: Some(inventory.into_iter().collect()),
+                schema_version: PAGED_INVENTORY_MAJOR, head: head.clone(), manifest,
+                row_count, object_count, root_count, derivative_count, object_inventory: None,
+                inventory: Some(write_control_tree(graph, INVENTORY_KIND, inventory.into_iter().collect(), 0)?),
                 rows: write_control_tree(graph, "rows", rows, 0)?,
                 roots: write_control_tree(graph, "roots", roots, 0)?,
                 derivatives: write_control_tree(graph, "derivatives", derivatives, 0)?,
@@ -486,7 +507,7 @@ impl Store {
             operation_id: admission.operation_id, attempt_id: admission.attempt_id,
             ..Default::default()
         });
-        ensure!(reference.codec.name == ROOT_CODEC && matches!(reference.codec.major, 1 | 2)
+        ensure!(reference.codec.name == ROOT_CODEC && matches!(reference.codec.major, 1..=PAGED_INVENTORY_MAJOR)
             && reference.media_type == "application/json", "unsupported snapshot object type");
         let root: Predecessor = serde_json::from_slice(&self.verified_control_bytes(reference)?)?;
         ensure!(root.schema_version == reference.codec.major && admission.schema_version == 1
@@ -496,13 +517,21 @@ impl Store {
             && admission.expected_parent.is_none_or(|parent| parent == root.head.committed_at)
             && admission.expected_head_revision.is_none_or(|revision| revision == root.head.record_revision),
             "snapshot does not bind the original ordered action");
-        let inventory = match (root.schema_version, root.object_inventory.as_ref()) {
-            (1, None) => None,
-            (2, Some(objects)) => {
+        let inventory = match (root.schema_version, root.object_inventory.as_ref(), root.inventory.as_ref()) {
+            (1, None, None) => None,
+            (2, Some(objects), None) => {
                 ensure!(root.manifest.schema >= 13 && objects.len() == root.object_count
                     && objects.windows(2).all(|pair| pair[0] < pair[1]),
                     "snapshot inventory count, order or capability differs");
                 Some(objects.iter().cloned().collect::<BTreeSet<_>>())
+            }
+            // The tree reader already refuses a repeated, misplaced or
+            // missing digest against the exact object count.
+            (PAGED_INVENTORY_MAJOR, None, Some(tree)) => {
+                ensure!(root.manifest.schema >= crate::cognition_archive::PAGED_INVENTORY_SCHEMA,
+                    "snapshot inventory capability differs");
+                Some(self.read_control_tree::<Digest>(INVENTORY_KIND, tree, root.object_count)?
+                    .into_iter().collect::<BTreeSet<_>>())
             }
             _ => anyhow::bail!("snapshot inventory does not match its codec"),
         };
@@ -510,12 +539,12 @@ impl Store {
         ensure!(manifest.rows.is_empty() && manifest.objects.is_empty() && manifest.derivatives.is_empty()
             && manifest.files.is_empty() && manifest.file_origins.is_empty() && manifest.git_history.is_none(),
             "control snapshot has an inline or filesystem payload");
-        manifest.rows = self.read_control_tree("rows", &root.rows, root.row_count)?.into_iter().map(|entry| {
+        manifest.rows = self.read_control_tree::<Entry>("rows", &root.rows, root.row_count)?.into_iter().map(|entry| {
             let row: CognitionRow = self.read_control_value(&entry.value, "store-control-row")?;
             ensure!(entry.key == format!("{}\u{1f}{}", row.table, row.key), "row tree key differs from its body");
             Ok(row)
         }).collect::<Result<Vec<_>>>()?;
-        let roots = self.read_control_tree("roots", &root.roots, root.root_count)?.into_iter().map(|entry| {
+        let roots = self.read_control_tree::<Entry>("roots", &root.roots, root.root_count)?.into_iter().map(|entry| {
             ensure!(entry.key == Digest::blake3(&serde_json::to_vec(&entry.value)?).0,
                 "root tree key differs from its typed reference");
             Ok(entry.value)
@@ -541,7 +570,7 @@ impl Store {
             objects.iter().map(|object| &object.digest).eq(expected.iter())),
             "snapshot object identities differ from the frozen inventory");
         manifest.objects = objects;
-        manifest.derivatives = self.read_control_tree("derivatives", &root.derivatives, root.derivative_count)?.into_iter().map(|entry| {
+        manifest.derivatives = self.read_control_tree::<Entry>("derivatives", &root.derivatives, root.derivative_count)?.into_iter().map(|entry| {
             let frame: CognitionDerivative = self.read_control_value(&entry.value, "store-control-derivative")?;
             ensure!(entry.key == format!("{}\u{1f}{}", frame.window_id, frame.idx), "derivative tree key differs from its body");
             ensure!(Digest::blake3(&frame.bytes).0 == frame.blake3, "derivative bytes differ from their digest");
@@ -594,22 +623,22 @@ impl Store {
         Ok(serde_json::from_slice(&self.verified_control_bytes(reference)?)?)
     }
 
-    fn read_control_tree(&self, kind: &str, reference: &ObjectRef, count: usize) -> Result<Vec<Entry>> {
+    fn read_control_tree<T: TreeKey + DeserializeOwned>(&self, kind: &str, reference: &ObjectRef, count: usize) -> Result<Vec<T>> {
         let mut out = Vec::new();
         let mut keys = BTreeSet::new();
         let mut pages = BTreeSet::new();
         let mut pending = vec![(reference.clone(), Vec::<u8>::new())];
         while let Some((reference, path)) = pending.pop() {
             ensure!(pages.insert(reference.digest.0.clone()), "repeated snapshot page");
-            let page: Page = self.read_control_value(&reference, PAGE_CODEC)?;
+            let page: Page<T> = self.read_control_value(&reference, PAGE_CODEC)?;
             ensure!(page.schema_version == 1 && page.kind == kind && path.len() <= 64
                 && (page.children.is_empty() || page.entries.is_empty())
                 && page.children.len() <= 16
                 && (page.entries.len() <= PAGE_CAPACITY || path.len() == 64), "invalid snapshot page");
             ensure!(page.children.windows(2).all(|pair| pair[0].nibble < pair[1].nibble), "unordered snapshot children");
             for entry in page.entries {
-                ensure!(out.len() < count && keys.insert(entry.key.clone())
-                    && key_matches_path(&entry.key, &path), "snapshot count, key or path differs");
+                ensure!(out.len() < count && keys.insert(entry.tree_key().to_owned())
+                    && key_matches_path(entry.tree_key(), &path), "snapshot count, key or path differs");
                 out.push(entry);
             }
             for edge in page.children {
@@ -628,24 +657,24 @@ fn write_control_value(graph: &mut PendingObjectGraph<'_>, value: &impl Serializ
     Ok(graph.write_object(&serde_json::to_vec(value)?, "application/json", "commit-authority", codec, 1)?)
 }
 
-fn write_control_tree(
-    graph: &mut PendingObjectGraph<'_>, kind: &str, mut entries: Vec<Entry>, depth: usize,
+fn write_control_tree<T: TreeKey + Serialize>(
+    graph: &mut PendingObjectGraph<'_>, kind: &str, mut entries: Vec<T>, depth: usize,
 ) -> Result<ObjectRef> {
-    entries.sort_by(|left, right| left.key.cmp(&right.key));
-    ensure!(entries.windows(2).all(|pair| pair[0].key != pair[1].key), "duplicate snapshot item identity");
-    let hashed: Vec<([u8; 32], Entry)> = entries
+    entries.sort_by(|left, right| left.tree_key().cmp(right.tree_key()));
+    ensure!(entries.windows(2).all(|pair| pair[0].tree_key() != pair[1].tree_key()), "duplicate snapshot item identity");
+    let hashed: Vec<([u8; 32], T)> = entries
         .into_iter()
-        .map(|entry| (*blake3::hash(entry.key.as_bytes()).as_bytes(), entry))
+        .map(|entry| (*blake3::hash(entry.tree_key().as_bytes()).as_bytes(), entry))
         .collect();
     write_hashed_control_tree(graph, kind, hashed, depth)
 }
 
-fn write_hashed_control_tree(
-    graph: &mut PendingObjectGraph<'_>, kind: &str, hashed: Vec<([u8; 32], Entry)>, depth: usize,
+fn write_hashed_control_tree<T: Serialize>(
+    graph: &mut PendingObjectGraph<'_>, kind: &str, hashed: Vec<([u8; 32], T)>, depth: usize,
 ) -> Result<ObjectRef> {
     let mut children = Vec::new();
     let entries = if hashed.len() > PAGE_CAPACITY && depth < 64 {
-        let mut buckets: [Vec<([u8; 32], Entry)>; 16] = std::array::from_fn(|_| Vec::new());
+        let mut buckets: [Vec<([u8; 32], T)>; 16] = std::array::from_fn(|_| Vec::new());
         for (hash, entry) in hashed {
             buckets[hash_nibble(&hash, depth) as usize].push((hash, entry));
         }
@@ -833,22 +862,20 @@ mod tests {
         // its inventory) while `manifest.rows` still declares it must be refused!
         let mut tampered: Predecessor = serde_json::from_slice(&store.cas.read_object(&pred_ref.digest)?)?;
         let kept_roots: Vec<Entry> = store
-            .read_control_tree("roots", &tampered.roots, tampered.root_count)?
+            .read_control_tree::<Entry>("roots", &tampered.roots, tampered.root_count)?
             .into_iter()
             .filter(|entry| entry.value.digest != parent_ref.digest)
             .collect();
-        let kept_inv: Vec<Digest> = tampered
-            .object_inventory
-            .clone()
-            .unwrap()
+        let kept_inv: Vec<Digest> = store
+            .read_control_tree::<Digest>(INVENTORY_KIND, tampered.inventory.as_ref().context("paged inventory")?, tampered.object_count)?
             .into_iter()
             .filter(|d| *d != parent_ref.digest && *d != child_ref.digest)
             .collect();
         tampered.root_count = kept_roots.len();
         tampered.object_count = kept_inv.len();
-        tampered.object_inventory = Some(kept_inv);
-        let tampered_ref = store.cas.seal_graph_root("application/json", "commit-authority", ROOT_CODEC, 2, |graph| {
+        let tampered_ref = store.cas.seal_graph_root("application/json", "commit-authority", ROOT_CODEC, PAGED_INVENTORY_MAJOR, |graph| {
             tampered.roots = write_control_tree(graph, "roots", kept_roots, 0)?;
+            tampered.inventory = Some(write_control_tree(graph, INVENTORY_KIND, kept_inv, 0)?);
             Ok(serde_json::to_vec(&tampered)?)
         })?.object;
         assert!(

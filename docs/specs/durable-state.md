@@ -90,7 +90,7 @@ this physical proof.
 
 ## Cognition archive ([§5.4](nodes.md#spec-5-4)、[§36](durable-state.md#spec-36))
 
-`ARCHIVE_SCHEMA` is 15 (updated sequentially from 13 through 14 and 15 below). Readers recognize exactly versions 2–7 and 10–15 and apply the
+`ARCHIVE_SCHEMA` is 17. Readers recognize exactly versions 2–7 and 10–17 and apply the
 original version's format and fact ownership before reporting recovery. Two
 historical writers independently used 7: one declares both `dialogue_endpoints`
 and `dialogue_messages`, the other both `subject_branch_forks` and
@@ -187,6 +187,18 @@ schema 9 at manifest admission because its required fact families differ.
 Schema 15 retains schema 14's fact families and admits direct native T2 codec 6.
 Older archive readers refuse the schema-15 manifest before payload publication.
 The current reader continues to admit schema 14 with its original codecs.
+
+Schema 16 retains schema 15's fact families and admits `store-control-predecessor/3`.
+Codec 3 keeps codec 2's frozen digest inventory, with the same exact count, set
+and optional-hint rules, in an `inventory` page tree under the root instead of
+inline in the root. Successive captures share every unchanged page, so one
+capture adds only the pages whose digests changed instead of the whole
+O(object_count) list again; pupu's codec-2 roots had reached 8.8 MB each.
+An archive below schema 16 that carries a codec-3 root is refused, and older
+readers refuse the schema-16 manifest before payload publication. Codec 2 and
+codec 1 roots keep their readers and meaning.
+
+另一条开发历史曾以 schema 16 写入 T1 codec 8/9 的发布读见证。读取时保留两种历史格式各自的含义。新写入的 schema 17 同时支持分页 predecessor 和发布读见证，允许两者出现在同一归档。
 
 **Membership is declared, not assumed.** Every archive carries the list of
 fact classes it was taken from (`CognitionManifest.fact_classes`). The

@@ -71,10 +71,12 @@ pub const ARCHIVE_MAGIC: &str = "shenko-cognition-archive/1";
 /// 10 through 13 keep their original format, membership and fingerprint rules.
 /// Schema 15 adds the reader for an original direct T2 whose materialization
 /// follows a later S1 on the same subject branch and authority.
-/// Schema 16 声明 T1 codec 8/9 的发布意图读取范围。
-pub const ARCHIVE_SCHEMA: u32 = 16;
+/// 第 16 版有两种独立写入的历史：分页 predecessor 或 T1 发布读见证。
+/// 第 17 版允许同一归档同时携带两者。
+pub const ARCHIVE_SCHEMA: u32 = 17;
 pub(crate) const ROOT_FACT_SCHEMA: u32 = 14;
 const DIRECT_COMPLETION_SCHEMA: u32 = 15;
+pub(crate) const PAGED_INVENTORY_SCHEMA: u32 = 16;
 
 pub(crate) const ROOT_FACT_CLASSES: &[&str] = &[
     "evidence_receipt_conflicts", "cognitive_root_nodes", "cognitive_root_requests",
@@ -95,8 +97,17 @@ pub(crate) fn validate_manifest_schema(manifest: &CognitionManifest) -> Result<(
         object.codec.name == crate::native_transition::CODEC
             && object.codec.major == crate::native_transition::DIRECT_COMPLETION_CODEC_MAJOR),
         "schema-{} archive cannot carry direct native T2 codec 6", manifest.schema);
-    ensure!(manifest.schema >= 16 || !manifest.objects.iter().any(|object| crate::arming_transition::uses_publication_predicate(&object.codec)),
+    let paged = manifest.objects.iter().any(|object|
+        object.codec.name == crate::control_predecessor::ROOT_CODEC
+            && object.codec.major == crate::control_predecessor::PAGED_INVENTORY_MAJOR);
+    let publication = manifest.objects.iter().any(|object|
+        crate::arming_transition::uses_publication_predicate(&object.codec));
+    ensure!(manifest.schema >= PAGED_INVENTORY_SCHEMA || !paged,
+        "schema-{} archive cannot carry control predecessor codec 3", manifest.schema);
+    ensure!(manifest.schema >= 16 || !publication,
         "schema-{} archive cannot carry native arm codec 8/9", manifest.schema);
+    ensure!(manifest.schema != 16 || !(paged && publication),
+        "schema-16 archive combines two distinct producer formats");
     // Flags preserve historical duplicate declarations without allocating or
     // mistaking a repeated class for its missing companion.
     let mut dialogue = 0u8;
