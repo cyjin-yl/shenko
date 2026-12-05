@@ -642,12 +642,14 @@ pub(crate) fn object_closure_with(
 }
 
 /// Single-pass verified closure that retains verified raw bytes for callers
-/// (such as `Store::admission_objects`) that must ship every verified object
-/// without reading and BLAKE3-hashing the closure a second time.
+/// (such as `Store::admission_objects`) that must ship verified objects
+/// without reading and BLAKE3-hashing the closure a second time. Every object
+/// is still verified; bytes of an object in `held` are not retained.
 pub(crate) fn object_closure_with_bytes(
     cas: &ContentStore,
     roots: Vec<ObjectRef>,
     bytes_out: &mut HashMap<Digest, Vec<u8>>,
+    held: &HashSet<Digest>,
     on_verified: impl FnMut(&ObjectRef, bool),
 ) -> RootObjects {
     let mut budget = ClosureBudget::default();
@@ -657,6 +659,7 @@ pub(crate) fn object_closure_with_bytes(
         &mut budget,
         ClosureVisitOptions {
             bytes_out: Some(bytes_out),
+            bytes_held: Some(held),
             ..Default::default()
         },
         on_verified,
@@ -827,6 +830,9 @@ struct ClosureVisitOptions<'a> {
     optional_inventory: Option<&'a BTreeSet<Digest>>,
     verified_out: Option<&'a mut HashMap<Digest, (u64, u8)>>,
     bytes_out: Option<&'a mut HashMap<Digest, Vec<u8>>>,
+    /// Objects whose bytes the caller already has elsewhere: still verified,
+    /// never retained in `bytes_out`.
+    bytes_held: Option<&'a HashSet<Digest>>,
 }
 
 fn object_closure_visit(
@@ -842,7 +848,9 @@ fn object_closure_visit(
         optional_inventory,
         verified_out,
         mut bytes_out,
+        bytes_held,
     } = options;
+    let held = |digest: &Digest| bytes_held.is_some_and(|held| held.contains(digest));
     let mut out = RootObjects::default();
     if !exact_aliases && !budget.queue(roots.len()) { return out; }
     // A later declared schema can reveal more roots than an earlier opaque
@@ -883,7 +891,7 @@ fn object_closure_visit(
             continue;
         }
         if expansion == 0 {
-            if let Some(retained) = bytes_out.as_deref_mut() {
+            if let Some(retained) = bytes_out.as_deref_mut().filter(|_| !held(&object.digest)) {
                 let bytes = match cas.read_object(&object.digest) {
                     Ok(bytes) if bytes.len() as u64 == object.bytes
                         && Digest::blake3(&bytes) == object.digest => bytes,
@@ -960,7 +968,7 @@ fn object_closure_visit(
                     }
                 }
             }
-            if let Some(retained) = bytes_out.as_deref_mut() {
+            if let Some(retained) = bytes_out.as_deref_mut().filter(|_| !held(&object.digest)) {
                 retained.entry(object.digest).or_insert(bytes);
             }
             continue;
@@ -975,7 +983,7 @@ fn object_closure_visit(
         out.digests.insert(object.digest.clone());
         let entry = verified.entry(object.digest.clone()).or_insert((object.bytes, 0));
         entry.1 |= expansion;
-        if let Some(retained) = bytes_out.as_deref_mut() {
+        if let Some(retained) = bytes_out.as_deref_mut().filter(|_| !held(&object.digest)) {
             retained.entry(object.digest.clone()).or_insert(bytes);
         }
         if expansion == 2 {

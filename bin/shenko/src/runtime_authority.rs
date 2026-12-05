@@ -425,9 +425,15 @@ impl CommitAuthorityProvider for RuntimeAuthority {
             .store
             .upgrade()
             .ok_or_else(|| authority_fenced("authority Store was disposed"))?;
-        let objects = store
-            .admission_objects(&admission.payload_ref)
+        // The closure spans the whole cognition snapshot. Carry only the
+        // bytes this Node does not hold yet; it verifies the closure itself.
+        let held = Node::open(&self.data_dir.join("node"))
+            .and_then(|node| node.object_digests())
             .map_err(|error| self.failure(error, term))?;
+        let objects = store
+            .admission_objects_excluding(&admission.payload_ref, &held)
+            .map_err(|error| self.failure(error, term))?;
+        drop(held);
         let grant = crate::node_sync::commit_admission(
             &self.data_dir,
             &store,
