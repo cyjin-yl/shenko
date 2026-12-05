@@ -2072,7 +2072,7 @@ fn channel_conversations_interleave_publications_with_recorded_message_times() -
         .find(|task| task.task_id == publication.intent_id.to_string())
         .context("the committed publication must have a task summary")?;
     let published = DateTime::parse_from_rfc3339(&task.created_at)?.to_utc();
-    let admit = |text: &str, at: chrono::DateTime<chrono::Utc>| -> Result<EntityId> {
+    let admit = |text: &str, at: chrono::DateTime<chrono::Utc>, stage: bool| -> Result<EntityId> {
         let event_id = EntityId::new();
         let envelope: ChannelEnvelope = serde_json::from_value(serde_json::json!({
             "schema_version": 1, "provider": "qq", "account": "qq:10001",
@@ -2086,6 +2086,10 @@ fn channel_conversations_interleave_publications_with_recorded_message_times() -
             event_id, kind: InboxEventKind::Message, payload: serde_json::to_value(envelope)?,
             created_at: at, source: "channel/qq".into(),
         };
+        let prior = store.conversation_inbox_revision(agent)?;
+        store.retain_inbox_event(agent, &event)?;
+        assert!(store.conversation_inbox_revision(agent)? > prior);
+        if !stage { return Ok(event_id); }
         let (head, planned) = store.load_subject(agent)?;
         store.stage_subject_inputs(&head, &planned, &[shenko_store::raw_session::SubjectHistoryInput {
             event_id, event_type: "user".into(),
@@ -2095,8 +2099,8 @@ fn channel_conversations_interleave_publications_with_recorded_message_times() -
     };
     // A delayed delivery can precede an already committed publication in
     // event time. The later message must follow that same publication.
-    let before = admit("较早的来信", published - Duration::seconds(1))?;
-    let after = admit("较后的来信", published + Duration::seconds(1))?;
+    let before = admit("较早的来信", published - Duration::seconds(1), true)?;
+    let after = admit("较后的来信", published + Duration::seconds(1), false)?;
     let expected = vec![before.to_string(), publication.intent_id.to_string(), after.to_string()];
     let messages = store.channel_conversation_messages(agent, 10)?;
     assert_eq!(messages.iter().map(|message| message.message_id.clone()).collect::<Vec<_>>(), expected);

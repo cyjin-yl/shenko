@@ -1136,7 +1136,7 @@
       "implementation_refs": [
         "crates/shenko-subject/src/output.rs#SUBJECT_DELEGABLE_KINDS",
         "crates/shenko-subject/src/output.rs#subject_delegable_kind",
-        "crates/shenko-subject/src/child.rs#NativeChildService::subject_installed_prompt_sections",
+        "crates/shenko-subject/src/child.rs#NativeChildService::offered_tools",
         "crates/shenko-subject/src/loop_runner.rs#stable_system_prompt",
         "crates/shenko-subject/src/output.rs#delegation_boundary_tests"
       ],
@@ -1164,7 +1164,7 @@
         "crates/shenko-store/src/store.rs#Store::commit_step_and_advance_head",
         "crates/shenko-store/src/raw_session.rs#Store::append_subject_raw_fact",
         "crates/shenko-subject/src/output.rs#subject_delegable_kind",
-        "crates/shenko-subject/src/child.rs#NativeChildService::subject_installed_prompt_sections",
+        "crates/shenko-subject/src/child.rs#NativeChildService::offered_tools",
         "crates/shenko-subject/src/child.rs#subject_prompt_tests"
       ],
       "evidence_refs": ["docs/evidence/subject-delegation-boundary-20261204.json"],

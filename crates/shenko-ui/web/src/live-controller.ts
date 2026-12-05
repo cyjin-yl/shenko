@@ -802,6 +802,7 @@ class LiveController implements ProjectionController {
         // Streaming is real only when the server advertises a durable sink;
         // the client never fabricates a typewriter from this flag alone.
         this.state.streaming = caps.streaming;
+        this.state.conversations_revision += 1;
         this.refreshSubmissions();
         void this.readModels.loadSubmissionHistory();
         this.scheduleReceiptRefresh();
@@ -876,6 +877,11 @@ class LiveController implements ProjectionController {
       }
       if (data.type === 'stream_retired') {
         this.timeline.handleStreamRetired(data);
+        return;
+      }
+      if (data.type === 'conversations_changed') {
+        this.state.conversations_revision += 1;
+        this.emit();
         return;
       }
       if (data.type === 'tasks_changed') {

@@ -128,7 +128,7 @@ export function ImView({
       <span className="im-row-text">
         <span className="im-row-top">
           <span className="im-row-title">{item.title}</span>
-          <time className="im-row-time">{shortWhen(item.updated_at)}</time>
+          <time className="im-row-time" dateTime={item.updated_at}>{shortWhen(item.updated_at)}</time>
         </span>
         <span className="im-row-preview">{item.preview}</span>
         {item.active && <span className="sr-only">{item.state ?? t('taskState.running')}</span>}
@@ -634,17 +634,16 @@ export function Messages({ messages, viewer, group, renderAttachment, emit, onOp
   onOpenInspect: () => void;
 }) {
   const out: React.ReactNode[] = [];
-  let lastAt = 0;
   let lastDay = '';
+  const localTimestamp = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
   messages.forEach((message, index) => {
     const at = message.at ? Date.parse(message.at) : NaN;
-    // Messages prints the time above a message after a quiet gap.
-    if (Number.isFinite(at) && (at - lastAt > 15 * 60_000)) {
+    const timestamp = Number.isFinite(at) ? localTimestamp.format(at) : undefined;
+    if (timestamp && message.kind === 'message') {
       const day = dayLabel(message.at ?? null);
-      out.push(<p className="im-time" key={`time-${message.key}`}>{day === lastDay ? formatTime(message.at) : `${day} ${formatTime(message.at)}`}</p>);
+      if (day !== lastDay) out.push(<p className="im-time" key={`day-${message.key}`}>{day}</p>);
       lastDay = day;
     }
-    if (Number.isFinite(at)) lastAt = at;
     if (message.kind === 'system') {
       out.push(
         <p className="im-system" key={message.key} data-message-key={message.key}>
@@ -692,8 +691,9 @@ export function Messages({ messages, viewer, group, renderAttachment, emit, onOp
             </MessageBubble>
           )}
         </div>}
-        {(message.meta || actions.length > 0) && (
+        {(timestamp || message.meta || actions.length > 0) && (
           <div className="im-meta">
+            {timestamp && <time dateTime={message.at} title={timestamp}>{formatTime(message.at)}</time>}
             {message.meta && <span>{message.meta}</span>}
             {actions.map((action) => (
               <button key={action.id} type="button" className="im-link" data-action-id={action.id} onClick={() => message.node && emit(message.node.node_id, action.id)}>

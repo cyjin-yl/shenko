@@ -534,6 +534,17 @@ impl Store {
         Ok(revisions)
     }
 
+    /// 这项坐标只随本主体的新渠道收件前进，消费和 S0 暂存无关。
+    pub fn conversation_inbox_revision(&self, agent_id: EntityId) -> Result<i64> {
+        let conn = self.ledger.conn.lock();
+        Ok(conn.query_row(
+            "SELECT COALESCE((SELECT rowid FROM inbox_events WHERE agent_id=?1
+             AND kind IN ('message','media_priority') AND json_type(data,'$.payload.reply_target')='object'
+             ORDER BY rowid DESC LIMIT 1),0)",
+            [agent_id.to_string()], |row| row.get(0),
+        )?)
+    }
+
     /// Recent tasks with their parent and creating step, newest first.
     pub fn list_task_summaries(&self, agent_id: EntityId, limit: usize) -> Result<Vec<TaskSummary>> {
         let rows = {
@@ -1397,7 +1408,7 @@ struct PublicationRow {
 impl Store {
     /// The subject's recent channel conversation messages, oldest first.
     ///
-    /// Publications keep their most recent `limit` rows. Staged inputs are
+    /// Publications keep their most recent `limit` rows. Original inputs are
     /// scanned newest first until `limit` unique, classified messages with a
     /// reply audience have been admitted, or the history is exhausted. An
     /// own-account line that echoes a publication in that window is omitted
@@ -1486,39 +1497,40 @@ impl Store {
                 state: Some(row.state),
             });
         }
-        // A channel message is a staged input of the step that took it
-        // (`{"v":1,"inbox_event":…}`), not an `inbox_events` row. Deferred
-        // inputs can appear in many later steps. Stream the durable rows so
-        // neither those copies nor inapplicable inputs consume the window;
-        // retaining only admitted event ids bounds memory by the limit. The
-        // immutable owning raw session, not the envelope's channel account,
-        // determines which subject may read the input.
+        // 收件原件在 S0 之前就对会话可见。旧库可能只保留 raw session 中的暂存副本。
+        // 合并时只排序行坐标，按各自持久归属读取正文；两个表的 rowid 不能互相比较。
         let conn = self.ledger.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT json_extract(e.data,'$.inbox_event.event_id'), \
-                    json_extract(e.data,'$.inbox_event.payload') \
-             FROM session_events e \
-             WHERE e.event_type='user' \
-               AND json_extract(e.data,'$.inbox_event.kind')='message' \
-               AND EXISTS (SELECT 1 FROM raw_sessions r \
-                           WHERE r.session_id = e.session_id AND r.agent_id = ?1) \
-             ORDER BY e.rowid DESC",
+        let mut stmt = conn.prepare_cached(
+            "WITH arrivals(arrived, original, pos) AS (
+                SELECT i.created_at, 1, i.rowid FROM inbox_events i
+                WHERE i.agent_id=?1 AND i.kind IN ('message','media_priority')
+                  AND json_type(i.data,'$.payload.reply_target')='object'
+                UNION ALL
+                SELECT e.created_at, 0, e.rowid FROM session_events e JOIN raw_sessions r USING(session_id)
+                WHERE r.agent_id=?1 AND e.event_type='user'
+                  AND json_extract(e.data,'$.inbox_event.kind') IN ('message','media_priority')
+                  AND json_type(e.data,'$.inbox_event.payload.reply_target')='object'
+                  AND NOT EXISTS (SELECT 1 FROM inbox_events i WHERE i.agent_id=?1
+                    AND i.event_id=json_extract(e.data,'$.inbox_event.event_id')
+                    AND json_type(i.data,'$.payload.reply_target')='object')
+             ) SELECT original,pos FROM arrivals
+               ORDER BY julianday(arrived) DESC, original DESC, pos DESC",
         )?;
+        let mut admitted = conn.prepare_cached("SELECT event_id, json_extract(data,'$.payload') FROM inbox_events WHERE rowid=?1")?;
+        let mut staged = conn.prepare_cached("SELECT json_extract(data,'$.inbox_event.event_id'), json_extract(data,'$.inbox_event.payload') FROM session_events WHERE rowid=?1")?;
         let mut inbound = stmt.query([agent_key.as_str()])?;
         let mut seen = std::collections::HashSet::new();
         while seen.len() < limit {
             let Some(row) = inbound.next()? else {
                 break;
             };
-            let Some(event_id) = row.get::<_, Option<String>>(0)? else {
-                continue;
-            };
-            if seen.contains(&event_id) {
-                continue;
-            }
-            let Some(payload) = row.get::<_, Option<String>>(1)? else {
-                continue;
-            };
+            let original: bool = row.get(0)?;
+            let pos: i64 = row.get(1)?;
+            let source = if original { &mut admitted } else { &mut staged };
+            let (event_id, payload): (Option<String>, String) =
+                source.query_row([pos], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let Some(event_id) = event_id else { continue; };
+            if seen.contains(&event_id) { continue; }
             // Only classified envelopes carry a reply audience; other inputs
             // (the owner's web input, unclassified frames) are not channel threads.
             let Ok(envelope) = serde_json::from_str::<ChannelEnvelope>(&payload) else {

@@ -157,16 +157,16 @@
     "react": "19.3.1",
     "react_dom": "19.3.1"
   },
-  "web_root": "/var/idw-target/pupu-464-web-H9rzcI/evidence/source/web",
-  "built_at": "2026-12-05T15:26:22.547Z",
+  "web_root": "/var/idw-target/pupu-im-timestamps-sf_xky5u/web",
+  "built_at": "2026-12-05T16:53:36.057Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1431703,
-      "sha256": "059eaa0b2c2191e64441b323c85d1d412c50876d933bdfd62d0bc38afe343587"
+      "bytes": 1432001,
+      "sha256": "706badc9de47c34b9aca747110495bee347941a7e85f3a44c9494b5da1cd4eaa"
     },
     "chunks/chunk-G3LVLLSR.js": {
       "bytes": 87130,

@@ -1018,7 +1018,9 @@ and the UI's adoption action selects the newest retained candidate.
 
 ## Conversation publication facts
 
-Channel conversations combine canonically staged inbox envelopes with committed publication intents. Each direction selects its newest bounded history. A publication's displayed time uses its receipt observation when available, then the task created in the same S1 transaction, then the recorded deciding step time. The task fallback also covers publications created by a delegated child. Imported metadata keeps its recorded time; a publication without any of these recorded times retains an unknown time. Messages use normalized UTC timestamps and stable message identities for ordering. Existing inbox rows do not carry a cross-table commit sequence, so the projection does not infer a causal order from unrelated row numbers.
+渠道会话从本主体已接纳且带回复受众的原始信封与已提交发布意图读取，各方向分别限制最近条数。入站在 S0 选入前即可见，旧库中的暂存副本按原事件身份去重。WebSocket 在新收件时通知已打开的会话，重连时浏览器重新读取快照。每条气泡按浏览器本地时区显示平台发生时刻，平台未给出时采用持久化的收件时刻。
+
+ A publication's displayed time uses its receipt observation when available, then the task created in the same S1 transaction, then the recorded deciding step time. The task fallback also covers publications created by a delegated child. Imported metadata keeps its recorded time; a publication without any of these recorded times retains an unknown time. Messages use normalized UTC timestamps and stable message identities for ordering. Existing inbox rows do not carry a cross-table commit sequence, so the projection does not infer a causal order from unrelated row numbers.
 
 Publication labels follow the actual `ready`, `claimed`, `acknowledged`, `settled`, `blocked` and `unknown` ledger states. `settled` is displayed as an ended operation: cancellation can settle a publication that was never dispatched, so this state alone does not prove that a message was sent or read.
 

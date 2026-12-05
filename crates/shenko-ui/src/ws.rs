@@ -529,6 +529,10 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
     let mut caps_revision = 0u64;
 
     let head = state.timeline_head();
+    // 先取坐标，再发 hello。浏览器收到 hello 会读取快照，这样连接间隙的收件也能追回。
+    let subject_store = state.store.as_ref().zip(state.subject_id);
+    let mut inbox_revision = subject_store.and_then(|(store, id)| store.conversation_inbox_revision(id).ok());
+    let mut last_read_model_fp = subject_store.and_then(|(store, id)| store.trajectory_revision(id).ok());
     let hello = serde_json::json!({
         "schema_version": 2,
         "type": "hello",
@@ -574,10 +578,6 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
     let mut inspect_wake = state.stream.as_ref().map(|sink| sink.subscribe_reasoning());
     let mut stream_history = std::collections::VecDeque::new();
     let mut active_stream_messages = std::collections::HashSet::<InspectStreamIdentity>::new();
-    let mut last_read_model_fp = match (&state.store, state.subject_id) {
-        (Some(store), Some(subject_id)) => store.trajectory_revision(subject_id).ok(),
-        _ => None,
-    };
     let mut state_poll = tokio::time::interval(std::time::Duration::from_millis(1000));
     state_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -735,6 +735,13 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
                             }
                         }
                         if failed { break; }
+                    }
+                    if let Ok(next) = store.conversation_inbox_revision(subject_id)
+                        && inbox_revision != Some(next)
+                    {
+                        inbox_revision = Some(next);
+                        let notice = serde_json::json!({ "schema_version": 2, "type": "conversations_changed" });
+                        if !send_json(&mut socket, &notice).await { break; }
                     }
                     let next_fp = store.trajectory_revision(subject_id).ok();
                     if next_fp.is_some() && next_fp != last_read_model_fp {
