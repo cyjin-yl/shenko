@@ -5200,22 +5200,13 @@ async fn an_expired_pause_emits_one_durable_summary_without_acknowledging_inputs
     let (_dir, store, agent) = fixture();
     let mut subject = state(store.clone(), agent)?;
     let authoring = message("先安静十分钟");
-    let intent_id = EntityId::new();
-    let created_step_id = subject.step.step_id;
     let review_after = chrono::Utc::now() + chrono::Duration::seconds(2);
-    commit_attention_policy(
-        &mut subject,
-        &authoring,
-        AttentionPolicy {
-            intent_id,
-            state: AttentionState::Off,
-            sources: vec!["napcat".to_string()],
-            reason: "集中处理当前任务".into(),
-            review_after: Some(review_after),
-            created_step_id,
-        },
-    )
-    .await;
+    let arguments = serde_json::json!({"state":"off", "sources":["napcat"],
+        "reason":"集中处理当前任务", "review_after":review_after});
+    let request_id = commit_tools(&store, &mut subject, 1, &[authoring], "", &[("dnd", arguments.clone())]).await;
+    let intent_id = shenko_types::output::ProviderToolCall {
+        id: "call_0".into(), name: "dnd".into(), arguments: arguments.to_string(),
+    }.action_id(request_id);
     let held = shenko_types::inbox::InboxEvent {
         event_id: EntityId::new(),
         kind: shenko_types::inbox::InboxEventKind::Message,
@@ -5341,32 +5332,12 @@ async fn typed_resource_share_updates_broker_and_returns_a_visible_revision() ->
         source: "napcat".into(),
         created_at: chrono::Utc::now(),
     };
-    let step_id = subject.step.step_id;
-    let intent_id = EntityId::new();
-    commit_step_with_policy(
-        &mut subject,
-        &event,
-        AttentionPolicy {
-            intent_id: EntityId::new(),
-            state: AttentionState::Active,
-            sources: vec![],
-            reason: "这一轮只处理资源分配".into(),
-            review_after: None,
-            created_step_id: step_id,
-        },
-        vec![PolicyIntent {
-            intent_id,
-            kind: PolicyKind::ResourceShare,
-            description: "提高主体上下文的重建权重".into(),
-            target_revision: Some(0),
-            resource_share: Some(ResourceShareChange {
-                subject_rebuild_weight: Some(4),
-                children_rebuild_weight: Some(1),
-                reset: false,
-            }),
-        }],
-    )
-    .await;
+    let arguments = serde_json::json!({"kind":"resource_share", "description":"提高主体上下文的重建权重",
+        "target_revision":0, "resource_share":{"subject_rebuild_weight":4,"children_rebuild_weight":1,"reset":false}});
+    let request_id = commit_tools(&store, &mut subject, 1, &[event], "", &[("policy", arguments.clone())]).await;
+    let intent_id = shenko_types::output::ProviderToolCall {
+        id: "call_0".into(), name: "policy".into(), arguments: arguments.to_string(),
+    }.action_id(request_id);
 
     assert_eq!(
         crate::resource_policy::dispatch_ready_resource_policies(&store, Some(&handle))?,
@@ -5388,7 +5359,9 @@ async fn typed_resource_share_updates_broker_and_returns_a_visible_revision() ->
             .contains("resource-share:revision:1"),
         "the durable receipt names the applied revision"
     );
-    let suffix = crate::loop_runner::system_prompt_suffix(&subject, &[], &[]);
+    let mut prompt = crate::loop_runner::SystemPrompt::default();
+    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt);
+    let suffix = prompt.text;
     assert!(
         suffix.contains("revision=1"),
         "the next step sees the current revision: {suffix}"
