@@ -466,11 +466,12 @@ impl ComponentCertificate {
 /// Its owner must stop before an unrenewed observation reaches this age.
 pub const COMPONENT_PRESENCE_FRESH_SECS: i64 = 30;
 
-/// SQLITE_BUSY/LOCKED after the connection's busy timeout: another local
-/// connection held the Node file. A later attempt can succeed; this is not a
-/// refused or superseded observation and not invalid durable data.
+/// SQLITE_BUSY/LOCKED after the connection's busy timeout, or an admission
+/// wait that expired: another local connection or opener held the Node file.
+/// A later attempt can succeed; this is not a refused or superseded
+/// observation and not invalid durable data.
 pub fn node_contention(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| matches!(
+    error.chain().any(|cause| cause.is::<crate::NodeBusy>() || matches!(
         cause.downcast_ref::<rusqlite::Error>(),
         Some(rusqlite::Error::SqliteFailure(failure, _))
             if matches!(failure.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
