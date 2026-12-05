@@ -58,7 +58,7 @@ impl Store {
             }
             _ => gaps.extend(self.verify_manifest_closure(manifest)),
         }
-        ensure!(!gaps.iter().any(|gap| gap.blocking), "control predecessor has an incomplete required fact closure: {gaps:?}");
+        ensure_no_blocking_gaps(&gaps)?;
         Ok(())
     }
 
@@ -75,7 +75,7 @@ impl Store {
         ensure!(!LOCAL_CONTROL_CLASSES.iter().any(|class| manifest.fact_classes.iter().any(|declared| declared == *class)
             || manifest.rows.iter().any(|row| row.table == **class)), "control predecessor carries installation-local control");
         validate_cognition_row_layouts_and_branches(manifest)?;
-        ensure!(!manifest.gaps.iter().any(|gap| gap.blocking), "control predecessor has an incomplete required fact closure: {:?}", manifest.gaps);
+        ensure_no_blocking_gaps(&manifest.gaps)?;
         Ok(())
     }
 
@@ -144,6 +144,14 @@ const QUOTA_EVENT_CAUSES: &[(&str, &str, &str)] = &[
     ("decision_id", "quota_decisions", "decision_id"),
     ("policy_id", "quota_policies", "policy_id"),
 ];
+
+/// Refuse a predecessor with any blocking gap, naming only those. Advisory
+/// gaps can number in the thousands and would bury the actual failure.
+fn ensure_no_blocking_gaps(gaps: &[CognitionGap]) -> Result<()> {
+    let blocking: Vec<&CognitionGap> = gaps.iter().filter(|gap| gap.blocking).collect();
+    ensure!(blocking.is_empty(), "control predecessor has an incomplete required fact closure ({} blocking of {} gaps): {blocking:?}", blocking.len(), gaps.len());
+    Ok(())
+}
 
 pub(super) fn is_local_control_class(table: &str) -> bool {
     LOCAL_CONTROL_CLASSES.contains(&table)
