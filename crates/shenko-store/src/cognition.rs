@@ -74,6 +74,7 @@ mod reconcile;
 mod root_facts;
 mod rows;
 mod snapshot;
+pub(crate) use snapshot::FingerprintMemo;
 mod tasks;
 
 pub(crate) use closure::{
@@ -126,12 +127,6 @@ CREATE TABLE IF NOT EXISTS cognition_receipts (
     conflicts INTEGER NOT NULL,
     received_at TEXT NOT NULL DEFAULT (datetime('now')),
     PRIMARY KEY (peer_id, fingerprint)
-);
-CREATE TABLE IF NOT EXISTS cognition_state (
-    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-    fingerprint TEXT,
-    high_water INTEGER,
-    computed_at TEXT
 );
 CREATE TABLE IF NOT EXISTS cognition_export_order (
     singleton INTEGER PRIMARY KEY CHECK(singleton=1),

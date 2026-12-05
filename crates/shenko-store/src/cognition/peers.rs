@@ -338,25 +338,6 @@ impl Store {
         Ok(())
         }, super::storage_failure)
     }
-
-    pub(super) fn store_local_fingerprint(&self, fingerprint: &Digest, high_water: LedgerSeq) -> Result<()> {
-        let _permit = self.ledger.acquire_installation(false)?;
-        let conn = self.ledger.conn.lock();
-        conn.execute(
-            "INSERT INTO cognition_state(singleton,fingerprint,high_water,computed_at)
-             VALUES(1,?1,?2,?3)
-             ON CONFLICT(singleton) DO UPDATE SET
-                fingerprint=excluded.fingerprint,
-                high_water=excluded.high_water,
-                computed_at=excluded.computed_at",
-            params![
-                fingerprint.to_string(),
-                high_water.0 as i64,
-                chrono::Utc::now().to_rfc3339(),
-            ],
-        )?;
-        Ok(())
-    }
 }
 
 /// Record where an imported subject came from.
