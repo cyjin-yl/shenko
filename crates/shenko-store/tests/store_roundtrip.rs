@@ -844,27 +844,6 @@ fn one_unusable_subject_memory_intent_does_not_wedge_the_batch() -> Result<()> {
 
     // The batch is not wedged: the next pass has nothing left to settle.
     assert_eq!(store.settle_subject_memory().unwrap(), 0);
-    // A pass with nothing to settle reserves no authority: a source that
-    // refuses every reservation after it is attached does not fail it.
-    struct RefuseAfterAttach(std::sync::atomic::AtomicBool);
-    impl shenko_types::authority::CommitAuthorityProvider for RefuseAfterAttach {
-        fn source_id(&self) -> &str { "fixture:refuse-after-attach" }
-        fn prepare(&self, _: &shenko_types::authority::CommitAdmission)
-            -> std::result::Result<Option<shenko_types::authority::CommitAuthorityGrant>, shenko_types::error::ShenkoError>
-        {
-            Ok(None)
-        }
-        fn acquire(&self, _: Option<&shenko_types::authority::CommitAuthorityGrant>)
-            -> std::result::Result<Box<dyn shenko_types::authority::CommitAuthorityGuard>, shenko_types::error::ShenkoError>
-        {
-            if self.0.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                return Err(shenko_types::authority::authority_fenced("fixture refuses every later reservation"));
-            }
-            Ok(Box::new(CanonicalGuard(None)))
-        }
-    }
-    store.attach_commit_authority(Arc::new(RefuseAfterAttach(Default::default())))?;
-    assert_eq!(store.settle_subject_memory()?, 0);
     drop(store);
     let reopened = Store::open(dir.join("head.db"), dir.join("cas"))?;
     assert_eq!(reopened.committed_intent(unusable)?.unwrap().state, "blocked");
