@@ -22,8 +22,9 @@ struct InstallationSourceRegistrations {
     installed: Option<(PerceptionBinding, EntityId)>,
 }
 impl InstallationSourceRegistrations {
-    fn reconcile(&mut self, facts: &[shenko_node::InstalledUnitFact]) -> Result<()> {
-        let wanted = facts.iter().find(|fact| fact.enabled
+    /// `fact` is the current installation of the `INSTALLATION_UNITS` unit.
+    fn reconcile(&mut self, fact: Option<&shenko_node::InstalledUnitFact>) -> Result<()> {
+        let wanted = fact.filter(|fact| fact.enabled
             && fact.kind == shenko_node::UnitKind::Perception
             && fact.unit_id == INSTALLATION_UNITS).map(PerceptionBinding::of);
         if self.installed.as_ref().map(|(binding, _)| binding) == wanted.as_ref() {
@@ -90,9 +91,11 @@ fn prepare_observation(
     cancel: &PreparationCancellation,
 ) -> Result<()> {
     cancel.checkpoint()?;
-    let facts = sources.catalog.node().lock().installed_unit_facts()?;
+    // Binding needs only this one unit. The full installed-unit read belongs
+    // to the observation itself, which the bound source makes once.
+    let fact = sources.catalog.node().lock().installed_unit_fact(INSTALLATION_UNITS)?;
     cancel.checkpoint()?;
-    sources.reconcile(&facts)?;
+    sources.reconcile(fact.as_ref())?;
     if let Some((binding, _)) = &sources.installed {
         cancel.checkpoint()?;
         // Failed acquisition is cached as Unavailable, never replaced by an
@@ -100,8 +103,8 @@ fn prepare_observation(
         sources.catalog.perception().observe(binding);
         // An admitted archive can finish after replacement/disable. Retain its
         // old-version history while withdrawing only this owner's old cache.
-        let current = sources.catalog.node().lock().installed_unit_facts()?;
-        sources.reconcile(&current)?;
+        let current = sources.catalog.node().lock().installed_unit_fact(INSTALLATION_UNITS)?;
+        sources.reconcile(current.as_ref())?;
     }
     Ok(())
 }
