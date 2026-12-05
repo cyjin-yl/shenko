@@ -475,7 +475,25 @@ fn minority_agreement_survives_reopen_and_supersession_fences_original_branch() 
         .context("observed runtime missing")?;
     let replacement_runtime = EntityId::new();
     a.advertise_component_runtime(replacement_runtime, None)?;
-    assert!(a.refresh_component_runtime(old_runtime, None).is_err());
+    let superseded = a
+        .refresh_component_runtime(old_runtime, None)
+        .err()
+        .context("superseded renewal accepted")?;
+    assert!(
+        !shenko_node::node_contention(&superseded),
+        "supersession stops its runtime"
+    );
+    // Another local connection holding the Node file past the busy timeout
+    // is retryable contention, not a refused observation.
+    let holder = rusqlite::Connection::open(root.path().join("0").join("node.sqlite3"))?;
+    holder.execute_batch("BEGIN EXCLUSIVE")?;
+    let busy = a
+        .refresh_component_runtime(replacement_runtime, None)
+        .err()
+        .context("renewal wrote through a held Node file")?;
+    assert!(shenko_node::node_contention(&busy), "{busy:#}");
+    holder.execute_batch("ROLLBACK")?;
+    a.refresh_component_runtime(replacement_runtime, None)?;
     assert_eq!(
         a.component_presence()?.runtime_id,
         Some(replacement_runtime)
