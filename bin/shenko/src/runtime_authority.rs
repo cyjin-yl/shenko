@@ -186,17 +186,20 @@ impl RuntimeAuthority {
         let mut node = crate::node_sync::open_node(&self.data_dir, &store)?;
         let mut unresolved = None;
         for grant in node.committed_admissions(0)? {
-            if grant.admission.subject_id != snapshot.identity.agent_id
-                || store.control_admission_applied_here(&grant.admission)?
-            {
+            if grant.admission.subject_id != snapshot.identity.agent_id {
                 continue;
             }
             let current_branch = grant.admission.branch_id.0 == snapshot.identity.branch_id.0;
-            let objects = node.admission_objects(&grant.admission.payload_ref)?;
-            if store.recover_control_admission(&grant, &objects, selected_here && current_branch)?
-                == shenko_store::ControlRecoveryOutcome::ReconciliationRequired
-                && current_branch
-            {
+            // A closure can span the subject's whole state. Only an action
+            // whose outcome is still open ships it from the Node again.
+            let outcome = match store.settled_control_recovery(&grant)? {
+                Some(outcome) => outcome,
+                None => {
+                    let objects = node.admission_objects(&grant.admission.payload_ref)?;
+                    store.recover_control_admission(&grant, &objects, selected_here && current_branch)?
+                }
+            };
+            if outcome == shenko_store::ControlRecoveryOutcome::ReconciliationRequired && current_branch {
                 unresolved.get_or_insert(grant.grant_id);
             }
         }
