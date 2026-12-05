@@ -1,12 +1,13 @@
-//! Recurring passive observations of the installed cognition catalogue.
-//! Acquisition and archival belong to one retained preparation worker; S0
-//! only selects already prepared facts for its independently read revision.
-use std::{sync::Arc, time::Duration};
+//! Recurring passive observations by the sources this build ships: the
+//! installed cognition catalogue and this host's clock. Acquisition and
+//! archival belong to one retained preparation worker; S0 only selects
+//! already prepared facts for its independently read revision.
+use std::{sync::Arc, time::{Duration, Instant}};
 
 use anyhow::Result;
 use shenko_awareness_core::{
-    CognitionCatalog, InstallationFactsSource, INSTALLATION_UNITS, PerceptionBinding,
-    PerceptionSourceId,
+    CognitionCatalog, HOST_CLOCK, HostClockSource, InstallationFactsSource, INSTALLATION_UNITS,
+    PerceptionBinding, PerceptionObserver, PerceptionSourceId,
 };
 use shenko_kernel::preparation::{ContextPreparation, PreparationCancellation};
 use shenko_types::ids::EntityId;
@@ -15,40 +16,71 @@ use tokio::sync::oneshot;
 // External Node writers have no local change notification. Skip missed ticks
 // and keep a single original blocking worker, never overlapping archive batches.
 const OBSERVATION_REFRESH: Duration = Duration::from_millis(250);
+// The clock archives every reading (`HostClockSource`), so it is read on its
+// own cadence: 1,440 archived readings a day instead of 345,600. A reading up
+// to a minute old still dates input that waited hours.
+const CLOCK_REFRESH: Duration = Duration::from_secs(60);
 
-/// Exact registrations created by this worker, never another owner's source.
-struct InstallationSourceRegistrations {
-    catalog: Arc<CognitionCatalog>,
+type BuildSource = fn(&CognitionCatalog, PerceptionBinding) -> Result<Arc<dyn PerceptionObserver>>;
+
+/// One shipped unit this worker speaks for, and its exact registration.
+struct ShippedSource {
+    unit_id: &'static str,
+    build: BuildSource,
+    refresh: Duration,
     installed: Option<(PerceptionBinding, EntityId)>,
+    next: Option<Instant>,
 }
-impl InstallationSourceRegistrations {
-    /// `fact` is the current installation of the `INSTALLATION_UNITS` unit.
-    fn reconcile(&mut self, fact: Option<&shenko_node::InstalledUnitFact>) -> Result<()> {
+impl ShippedSource {
+    fn new(unit_id: &'static str, build: BuildSource, refresh: Duration) -> Self {
+        Self { unit_id, build, refresh, installed: None, next: None }
+    }
+
+    /// `fact` is the current installation of this source's unit.
+    fn reconcile(&mut self, catalog: &CognitionCatalog, fact: Option<&shenko_node::InstalledUnitFact>) -> Result<()> {
         let wanted = fact.filter(|fact| fact.enabled
             && fact.kind == shenko_node::UnitKind::Perception
-            && fact.unit_id == INSTALLATION_UNITS).map(PerceptionBinding::of);
+            && fact.unit_id == self.unit_id).map(PerceptionBinding::of);
         if self.installed.as_ref().map(|(binding, _)| binding) == wanted.as_ref() {
             return Ok(());
         }
         if let Some((_, id)) = self.installed.take() {
-            self.catalog.perception().unbind(id);
+            catalog.perception().unbind(id);
         }
         if let Some(binding) = wanted {
-            let source = Arc::new(InstallationFactsSource::new(
-                Arc::clone(self.catalog.node()), binding.clone())?);
+            let source = (self.build)(catalog, binding.clone())?;
             // Strict collision admission: a duplicate owner is not silently
             // adopted, and retirement can only withdraw the ID created here.
-            let id = self.catalog.perception().bind_source(
+            let id = catalog.perception().bind_source(
                 binding.clone(), PerceptionSourceId::builtin(), source)?;
             self.installed = Some((binding, id));
         }
         Ok(())
     }
 }
-impl Drop for InstallationSourceRegistrations {
+
+/// Exact registrations created by this worker, never another owner's source.
+struct ShippedSourceRegistrations {
+    catalog: Arc<CognitionCatalog>,
+    sources: Vec<ShippedSource>,
+}
+impl ShippedSourceRegistrations {
+    fn new(catalog: Arc<CognitionCatalog>) -> Self {
+        let sources = vec![
+            ShippedSource::new(INSTALLATION_UNITS, |catalog, binding| Ok(Arc::new(
+                InstallationFactsSource::new(Arc::clone(catalog.node()), binding)?)), OBSERVATION_REFRESH),
+            ShippedSource::new(HOST_CLOCK, |catalog, binding| Ok(Arc::new(
+                HostClockSource::new(Arc::clone(catalog.node()), binding)?)), CLOCK_REFRESH),
+        ];
+        Self { catalog, sources }
+    }
+}
+impl Drop for ShippedSourceRegistrations {
     fn drop(&mut self) {
-        if let Some((_, id)) = self.installed.take() {
-            self.catalog.perception().unbind(id);
+        for source in &mut self.sources {
+            if let Some((_, id)) = source.installed.take() {
+                self.catalog.perception().unbind(id);
+            }
         }
     }
 }
@@ -87,24 +119,31 @@ impl cordis_core::Plugin for RuntimePerceptionPlugin {
 }
 
 fn prepare_observation(
-    sources: &mut InstallationSourceRegistrations,
+    registrations: &mut ShippedSourceRegistrations,
     cancel: &PreparationCancellation,
 ) -> Result<()> {
-    cancel.checkpoint()?;
-    // Binding needs only this one unit. The full installed-unit read belongs
-    // to the observation itself, which the bound source makes once.
-    let fact = sources.catalog.node().lock().installed_unit_fact(INSTALLATION_UNITS)?;
-    cancel.checkpoint()?;
-    sources.reconcile(fact.as_ref())?;
-    if let Some((binding, _)) = &sources.installed {
+    let now = Instant::now();
+    let catalog = Arc::clone(&registrations.catalog);
+    for source in registrations.sources.iter_mut()
+        .filter(|source| source.next.is_none_or(|next| now >= next))
+    {
         cancel.checkpoint()?;
-        // Failed acquisition is cached as Unavailable, never replaced by an
-        // earlier healthy result. An unprepared exact revision stays Unknown.
-        sources.catalog.perception().observe(binding);
-        // An admitted archive can finish after replacement/disable. Retain its
-        // old-version history while withdrawing only this owner's old cache.
-        let current = sources.catalog.node().lock().installed_unit_fact(INSTALLATION_UNITS)?;
-        sources.reconcile(current.as_ref())?;
+        // Binding needs only this one unit. A full installed-unit read
+        // belongs to an observation itself, which its bound source makes.
+        let fact = catalog.node().lock().installed_unit_fact(source.unit_id)?;
+        cancel.checkpoint()?;
+        source.reconcile(&catalog, fact.as_ref())?;
+        if let Some(binding) = source.installed.as_ref().map(|(binding, _)| binding.clone()) {
+            cancel.checkpoint()?;
+            // Failed acquisition is cached as Unavailable, never replaced by an
+            // earlier healthy result. An unprepared exact revision stays Unknown.
+            catalog.perception().observe(&binding);
+            // An admitted archive can finish after replacement/disable. Retain its
+            // old-version history while withdrawing only this owner's old cache.
+            let current = catalog.node().lock().installed_unit_fact(source.unit_id)?;
+            source.reconcile(&catalog, current.as_ref())?;
+        }
+        source.next = Some(now + source.refresh);
     }
     Ok(())
 }
@@ -115,7 +154,7 @@ fn observe_runtime(
     cancel: &PreparationCancellation,
     ready: oneshot::Sender<std::result::Result<(), String>>,
 ) -> Result<()> {
-    let mut sources = InstallationSourceRegistrations { catalog, installed: None };
+    let mut sources = ShippedSourceRegistrations::new(catalog);
     let initial = prepare_observation(&mut sources, cancel);
     let _ = ready.send(initial.as_ref().map(|_| ()).map_err(|error| format!("{error:#}")));
     initial?;

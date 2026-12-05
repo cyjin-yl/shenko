@@ -131,8 +131,17 @@ registration IDs. Kernel stop retires preparation scopes before their remaining
 plugin dependencies. Cancelling a stop observer does not cancel the original
 retirement or discard its native error/panic payload.
 
-This production slice observes the installation catalogue. Other passive
-providers can use `PerceptionObserver`, exact named registry registrations and
+The same worker also binds the shipped `perception.host-clock` unit when it is
+installed and enabled, through `HostClockSource` under its exact revision.
+Every clock reading is archived (an older reading is a fact about its own
+instant), so the clock is read initially and then every 60 s instead of every
+250 ms: about 1,440 retained readings a day. Its card states the reading's own
+`observed_at`; a reading up to a minute old still dates input that waited
+hours. Before this, the installed unit had no production source and its card
+read Unknown on every step.
+
+This production slice observes the installation catalogue and the host clock.
+Other passive providers can use `PerceptionObserver`, exact named registry registrations and
 `ArchivedPerceptionSource` under the same preparation lifecycle. Adding recurring
 resource, desktop-session or role readers requires their actual APIs and owned
 registration wiring; none is installed by this slice. Observation grants no
