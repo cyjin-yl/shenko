@@ -633,7 +633,8 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
     let grant: CommitAuthorityGrant = serde_json::from_value(debts[0].payload["grant"].clone())?;
     assert!(grant.replayed);
     assert!(!store.control_admission_applied_here(&grant.admission)?);
-    assert!(!node.admission_objects(&grant.admission.payload_ref)?.is_empty());
+    let objects = node.admission_objects(&grant.admission.payload_ref)?;
+    assert!(!objects.is_empty());
     // A retained debt of a branch this Store no longer runs is settled. Its
     // closure can span the whole subject state; later startups never read
     // it, so even a damaged Node copy cannot stop them.
@@ -647,6 +648,35 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
     assert!(!runtime.recover_before_consumers()?);
     raw.execute("UPDATE objects SET bytes=?1 WHERE digest=?2", rusqlite::params![original, digest])?;
     assert!(store.pending_inbox_events(agent, 100)?.iter().any(|(id, _)| *id == debts[0].event_id));
+    // Without that debt the historical action still has only one outcome.
+    // Evidence that no longer verifies is retained with its actual error
+    // instead of stopping this and every later start.
+    rusqlite::Connection::open(fixture.0.join("shenko.db"))?
+        .execute("DELETE FROM inbox_events WHERE event_id=?1", [debts[0].event_id.to_string()])?;
+    assert_eq!(store.settled_control_recovery(&grant)?, None);
+    raw.execute("UPDATE objects SET bytes=x'00' WHERE digest=?1", [digest])?;
+    assert!(!runtime.recover_before_consumers()?);
+    raw.execute("UPDATE objects SET bytes=?1 WHERE digest=?2", rusqlite::params![original, digest])?;
+    let retained = store.pending_control_reconciliations(agent)?;
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].event_id, debts[0].event_id);
+    assert_eq!(retained[0].payload["reason"], "historical admission evidence unverifiable");
+    assert!(retained[0].payload["evidence_error"].as_str()
+        .is_some_and(|error| error.contains("invalid control admission object")));
+    assert!(retained[0].payload["predecessor_fingerprint"].is_null());
+    assert_eq!(store.settled_control_recovery(&grant)?,
+        Some(shenko_store::ControlRecoveryOutcome::ReconciliationRequired));
+    // The same holds when the closure arrives but fails the Store's checks.
+    rusqlite::Connection::open(fixture.0.join("shenko.db"))?
+        .execute("DELETE FROM inbox_events WHERE event_id=?1", [debts[0].event_id.to_string()])?;
+    let mut tampered = objects.clone();
+    tampered[0].bytes.push(0);
+    assert_eq!(store.recover_control_admission(&grant, &tampered, false)?,
+        shenko_store::ControlRecoveryOutcome::ReconciliationRequired);
+    let retained = store.pending_control_reconciliations(agent)?;
+    assert_eq!(retained.len(), 1);
+    assert!(retained[0].payload["evidence_error"].as_str()
+        .is_some_and(|error| error.contains("does not match its declared identity")));
     assert!(matches!(store.get_task(task.task_id)?.context("parent task missing")?.state, TaskState::Pending { .. }));
     assert!(!store.native_task_candidates_after(None, 100)?.iter().any(|(_, candidate)| candidate.task_id == task.task_id));
     let original = store.subject_request_attempt(original_request.request_id)?.context("parent request missing")?;

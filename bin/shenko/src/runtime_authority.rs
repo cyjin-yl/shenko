@@ -194,10 +194,10 @@ impl RuntimeAuthority {
             // whose outcome is still open ships it from the Node again.
             let outcome = match store.settled_control_recovery(&grant)? {
                 Some(outcome) => outcome,
-                None => {
-                    let objects = node.admission_objects(&grant.admission.payload_ref)?;
-                    store.recover_control_admission(&grant, &objects, selected_here && current_branch)?
-                }
+                None => match node.admission_objects(&grant.admission.payload_ref) {
+                    Ok(objects) => store.recover_control_admission(&grant, &objects, selected_here && current_branch)?,
+                    Err(error) => store.retain_unreadable_control_admission(&grant, error)?,
+                },
             };
             if outcome == shenko_store::ControlRecoveryOutcome::ReconciliationRequired && current_branch {
                 unresolved.get_or_insert(grant.grant_id);
