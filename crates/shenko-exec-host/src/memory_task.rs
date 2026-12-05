@@ -24,7 +24,7 @@ const MAX_FILTER_VALUE_BYTES: usize = 64;
 const MAX_LIMIT: usize = 50;
 const MAX_NORMALIZED_BYTES: usize = 480 * 1024;
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum MemoryOp {
     Search,
@@ -32,7 +32,7 @@ enum MemoryOp {
     Lineage,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MemoryInput {
     op: MemoryOp,
@@ -491,6 +491,10 @@ impl MemoryHandler {
 
 #[async_trait]
 impl NativeTaskHandler for MemoryHandler {
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<MemoryInput>()
+    }
+
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "memory.query".into(),

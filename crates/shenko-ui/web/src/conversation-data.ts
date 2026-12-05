@@ -5,7 +5,7 @@ import type { ConversationRow } from './threads';
 const UNSETTLED_PUBLICATION_STATES = new Set(['ready', 'claimed', 'acknowledged']);
 
 /// Channel conversations, re-read on committed steps, WS task/publication
-/// notifications, and bounded convergence while any outbound message is unsettled.
+/// notifications, new channel arrivals and each successful WS reconnection.
 export function useConversations(
   live: boolean,
   step: number | null,
@@ -38,7 +38,11 @@ export function useConversations(
             pollTimer = window.setTimeout(() => { if (current) load(); }, 2500);
           }
         })
-        .catch((failure) => { if (current) setError(failure instanceof Error ? failure.message : t('conversation.unavailable')); });
+        .catch((failure) => {
+          if (!current) return;
+          setError(failure instanceof Error ? failure.message : t('conversation.unavailable'));
+          pollTimer = window.setTimeout(load, 2500);
+        });
     };
     load();
     return () => {

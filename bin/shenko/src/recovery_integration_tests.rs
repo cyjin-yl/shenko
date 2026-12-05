@@ -289,6 +289,7 @@ async fn reopen_reconciles_spool_from_committed_subject_disposition() -> Result<
             .cas
             .seal_object(
                 &serde_json::to_vec(&shenko_types::subject::SubjectModelOutcome {
+                    tool_calls: Vec::new(),
                     schema_version: 2,
                     request_id: step.active_request_id.unwrap(),
                     result_ref: step.model_result_ref.clone().unwrap(),
@@ -491,6 +492,7 @@ fn native_fixture_output(
                 .unwrap_or_else(|| panic!("native fixture delegation has a version"));
             controls.push(OutputControl {
                 action_id: EntityId::new(),
+                tool_call: None,
                 spans: vec![OutputSpan {
                     start,
                     end: offset,
@@ -514,6 +516,7 @@ fn native_fixture_output(
     }
     ParsedOutput {
         schema_version: 5,
+        direct_input_ids: Vec::new(),
         step_id,
         raw_ref,
         text,
@@ -552,6 +555,7 @@ fn commit_native_fixture_step(
             .cas
             .seal_object(
                 &serde_json::to_vec(&SubjectModelOutcome {
+                    tool_calls: Vec::new(),
                     schema_version: 2,
                     request_id: step.active_request_id.unwrap(),
                     result_ref: object.clone(),

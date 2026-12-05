@@ -15,6 +15,7 @@ use shenko_types::{
     error::ShenkoError,
     ids::{ControllerEpoch, EntityId, RuntimeGeneration},
     inbox::{InboxEvent, InboxEventKind},
+    object::ObjectRef,
     subject::{SubjectBranchHead, SubjectMode, SubjectStep},
     task::{TaskOwner, TaskRecord},
 };
@@ -403,7 +404,14 @@ impl Store {
     /// Seal the proposal before network consensus. The caller must revalidate
     /// all expected rows in its final Store transaction under the reservation.
     pub(crate) fn reserve_admission<T: Serialize>(
+        &self, head: &SubjectBranchHead, position: AdmissionPosition, payload: &T,
+    ) -> Result<AuthorityReservation, ShenkoError> {
+        self.reserve_admission_with_predecessor(head, position, payload, None)
+    }
+
+    pub(crate) fn reserve_admission_with_predecessor<T: Serialize>(
         &self, head: &SubjectBranchHead, mut position: AdmissionPosition, payload: &T,
+        prepared_predecessor: Option<ObjectRef>,
     ) -> Result<AuthorityReservation, ShenkoError> {
         if self.ledger.authority.provider.read().is_none() { return self.reserve_authority(); }
         {
@@ -414,8 +422,11 @@ impl Store {
         position.aliases.sort(); position.aliases.dedup();
         position.reads.sort(); position.reads.dedup();
         let snapshot_tasks = position.expected_tasks.iter().chain(&position.snapshot_tasks).cloned().collect::<Vec<_>>();
-        let predecessor_ref = self.prepare_control_predecessor_for_admission(
-            head, &snapshot_tasks, &position.expected_steps)?;
+        let predecessor_ref = match prepared_predecessor {
+            Some(reference) => reference,
+            None => self.prepare_control_predecessor_for_admission(
+                head, &snapshot_tasks, &position.expected_steps)?,
+        };
         let payload_ref = self.cas.seal_object(&serde_json::to_vec(&serde_json::json!({
             "schema_version": 1, "kind": "store.control_admission", "head": head,
             "source_ledger_id": self.ledger.ledger_id(), "predecessor_ref": predecessor_ref,
@@ -607,6 +618,31 @@ impl Store {
         let (objects, missing) = self.collect_closure_with_bytes(std::slice::from_ref(root))?;
         anyhow::ensure!(missing.is_empty(), "admission CAS closure is incomplete");
         Ok(objects)
+    }
+
+    /// Verify the complete Store closure before proposing an admission. Keep
+    /// only its descriptors in memory. The Node rechecks each payload it reads
+    /// from this iterator inside the transaction that retains the proposal.
+    pub fn admission_object_stream(
+        &self, root: &ObjectRef,
+    ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<shenko_types::authority::CommitAdmissionObject>> + use<>> {
+        let (objects, missing) = self.collect_closure(std::slice::from_ref(root))?;
+        anyhow::ensure!(missing.is_empty(), "admission CAS closure is incomplete");
+        let cas = Arc::clone(&self.cas);
+        Ok(objects.into_iter().map(move |object| {
+            let bytes = cas.read_object(&object.digest)?;
+            Ok(shenko_types::authority::CommitAdmissionObject {
+                reference: ObjectRef {
+                    digest: object.digest,
+                    bytes: object.bytes,
+                    media_type: object.media_type,
+                    store_namespace: object.store_namespace,
+                    locator: String::new(),
+                    codec: object.codec,
+                },
+                bytes,
+            })
+        }))
     }
 
     /// Streaming verification of an admission closure when the caller only

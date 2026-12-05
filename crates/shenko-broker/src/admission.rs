@@ -109,6 +109,9 @@ impl AdmissionGuard {
         self.release_with_evidence();
     }
 
+    /// 已观察到引擎无在途计算。原始推理的结果仍由持久回执决定。
+    pub(crate) fn release_idle_compute(self) { self.release_with_evidence(); }
+
     fn release_with_evidence(mut self) {
         self.released = true;
     }

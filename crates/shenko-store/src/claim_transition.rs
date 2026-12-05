@@ -177,7 +177,8 @@ impl ClaimPlan {
         {
             return Err(invalid("native executable recovery root differs from implementation"));
         }
-        if !first_delegation(task)
+        if (task.implementation_ref.plugin_id != EntityId::nil() && task.implementation_ref != self.implementation)
+            || !first_delegation(task)
             || task.memos.contains_key(COGNITION_IMPORTED)
             || task.agent_id != head.agent_id
             || task.conversation_id != head.agent_id

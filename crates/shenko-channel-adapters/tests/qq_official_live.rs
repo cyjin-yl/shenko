@@ -945,8 +945,9 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
                 interaction.kind
             )
         })?;
+    let send_content = format!("shenko live acceptance {run_id} / single chat send");
     let send_dispatch = channel
-        .describe(&send_target)
+        .describe(&send_target, &send_content)
         .map_err(|error| format!("the plugin cannot describe its own single-chat send: {error}"))?;
     assert_eq!(
         send_dispatch.action,
@@ -967,7 +968,6 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
         "a passive reply carries exactly the platform message id of the event it answers, and an \
          active message carries none"
     );
-    let send_content = format!("shenko live acceptance {run_id} / single chat send");
     let (send_outcome, send_answer, send_verdict) = classify_dispatch(
         tokio::time::timeout(
             env.timeout,
@@ -1177,7 +1177,7 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
         )
     } else {
         match channel.resolve_reply(QQ_OFFICIAL_KIND_RETRACT, &interaction.conversation) {
-            Some(retract_target) => match channel.describe(&retract_target) {
+            Some(retract_target) => match channel.describe(&retract_target, "") {
                 Ok(retract_dispatch) => {
                     let (outcome, answer, verdict) = classify_dispatch(
                         tokio::time::timeout(env.timeout, channel.dispatch(&retract_dispatch, ""))

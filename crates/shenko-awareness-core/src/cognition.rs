@@ -498,6 +498,10 @@ pub fn seed_packages() -> Result<Vec<CognitionPackage>> {
             include_str!("../seed-awareness/capability-gap/AWARENESS.md"),
         ),
         (
+            "seed-awareness/participation/AWARENESS.md",
+            include_str!("../seed-awareness/participation/AWARENESS.md"),
+        ),
+        (
             "seed-awareness/general-principles/AWARENESS.md",
             include_str!("../seed-awareness/general-principles/AWARENESS.md"),
         ),

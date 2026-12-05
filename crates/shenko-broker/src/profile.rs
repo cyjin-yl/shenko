@@ -470,10 +470,7 @@ impl ProviderProfile {
 
     /// The credential method actually used on the wire.
     pub fn effective_auth(&self) -> AuthMethod {
-        match self.auth.method {
-            AuthMethod::None => self.sdk.as_ref().map(|sdk| sdk.default_auth).unwrap_or(AuthMethod::None),
-            method => method,
-        }
+        self.auth.method
     }
 
     /// Read the token counters this backend actually reported. A path that is

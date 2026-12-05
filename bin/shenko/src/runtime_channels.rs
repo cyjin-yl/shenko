@@ -15,7 +15,7 @@ pub(crate) struct ChannelConfig {
 
 pub(crate) struct ChannelServices {
     pub(crate) registry: shenko_types::channel::ChannelRegistry,
-    _contacts_plugin: Option<cordis_core::FiberHandle>,
+    _napcat_queries: Vec<cordis_core::FiberHandle>,
     _encounter_listener: Option<cordis_core::FiberHandle>,
 }
 
@@ -45,7 +45,7 @@ pub(crate) async fn install(input: ChannelInstall<'_>) -> Result<ChannelServices
     // register into this registry once their connector exists.
     let mut channel_registry = shenko_types::channel::ChannelRegistry::new();
 
-    let contacts_plugin = runtime_napcat::install(runtime_napcat::NapCatInstall {
+    let napcat_queries = runtime_napcat::install(runtime_napcat::NapCatInstall {
         supervisor, store, data_dir, agent_id, subject_inbox,
         channel_registry: &mut channel_registry, consumer_cancel, options: config.napcat,
     }).await?;
@@ -88,7 +88,7 @@ pub(crate) async fn install(input: ChannelInstall<'_>) -> Result<ChannelServices
 
     Ok(ChannelServices {
         registry: channel_registry,
-        _contacts_plugin: contacts_plugin,
+        _napcat_queries: napcat_queries,
         _encounter_listener: encounter_listener,
     })
 }

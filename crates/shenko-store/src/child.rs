@@ -1111,6 +1111,9 @@ impl Store {
                     || (matches!(task.dispatch_eligibility, DispatchEligibility::Parked { .. })
                         && matches!(park_reason(&task), Some("handler_unavailable" | "reconciling"))))
             { return Ok(None); }
+            if !memo_flag(&task, NATIVE_CHILD) && task.implementation_ref.plugin_id != EntityId::nil() {
+                ensure!(task.implementation_ref == implementation, "native_implementation_changed_since_offer");
+            }
             if memo_flag(&task, NATIVE_CHILD) {
                 ensure!(task.implementation_ref.plugin_id == implementation.plugin_id
                     && task.implementation_ref.artifact_digest == implementation.artifact_digest,
@@ -1168,6 +1171,9 @@ impl Store {
             || !task.memos.contains_key(NATIVE_INPUT)
         {
             return Ok(None);
+        }
+        if !memo_flag(&task, NATIVE_CHILD) && task.implementation_ref.plugin_id != EntityId::nil() {
+            ensure!(&task.implementation_ref == implementation, "native_implementation_changed_since_offer");
         }
         if memo_flag(&task, NATIVE_CHILD) {
             ensure!(
@@ -1967,15 +1973,18 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<(EntityId, String)>> {
         let conn = self.ledger.conn.lock();
-        let mut query = conn.prepare(
+        let pending_disposition = crate::input_disposition::pending_disposition_sql("d.disposition");
+        let sql = format!(
             "SELECT i.event_id,i.data FROM inbox_events i
              JOIN subject_branch_heads h ON h.agent_id=i.agent_id
              LEFT JOIN subject_event_dispositions d
                ON d.branch_id=h.branch_id AND d.event_id=i.event_id
              WHERE i.agent_id=?1 AND i.kind='task_result' AND i.source='native-child'
-               AND (d.disposition IS NULL OR d.disposition='\"deferred\"'
-                    OR json_extract(d.disposition,'$.disposition')='deferred')
-             ORDER BY i.rowid LIMIT ?2",
+               AND {pending_disposition}
+             ORDER BY i.rowid LIMIT ?2"
+        );
+        let mut query = conn.prepare(
+            &sql,
         )?;
         let rows = query
             .query_map(params![agent_id.to_string(), limit as i64], |row| {

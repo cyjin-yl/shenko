@@ -110,6 +110,8 @@ pub struct StreamBatch {
 /// One public text chunk for the reader surface.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PublicTextChunk {
+    #[serde(default)]
+    pub web_content: Option<bool>,
     pub request_id: EntityId,
     /// The message identity allocated when the request was armed.
     pub message_id: String,
@@ -173,6 +175,9 @@ pub trait PublicStreamSink: Send + Sync {
 /// The identity a streamed request publishes under.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamIdentity {
+    /// 本轮 S0 采用原生工具，可见正文直接交付给读者。
+    pub literal_content: bool,
+    pub direct_content: bool,
     /// The message identity allocated when the request was armed.
     pub message_id: String,
     /// The part identity inside that message.
@@ -186,6 +191,8 @@ pub struct StreamIdentity {
 impl Default for StreamIdentity {
     fn default() -> Self {
         Self {
+            literal_content: false,
+            direct_content: false,
             message_id: String::new(),
             part_id: "text/0".into(),
             stream_id: EntityId::nil(),
@@ -424,11 +431,14 @@ impl BoundedStreamPublisher {
             }
         }
         if let StreamEvent::TextDelta { text } = &event {
-            let pieces = state.gate.push(text);
+            let pieces = if self.identity.literal_content {
+                if text.is_empty() { Vec::new() } else { vec![text.clone()] }
+            } else { state.gate.push(text) };
             let chunk_seq = state.chunk_seq;
             let mut published = Vec::with_capacity(pieces.len());
             for (offset, piece) in pieces.into_iter().enumerate() {
                 published.push(PublicTextChunk {
+                    web_content: self.identity.literal_content.then_some(self.identity.direct_content),
                     request_id: self.request_id,
                     message_id: self.identity.message_id.clone(),
                     part_id: self.identity.part_id.clone(),

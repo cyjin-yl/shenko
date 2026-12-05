@@ -140,18 +140,10 @@ async function readBoundedErrorBody(response) {
 }
 
 function mapApiProtocol(protocol) {
-  switch (protocol) {
-    case "openai_completions":
-      return "openai-completions";
-    case "openai_responses":
-      return "openai-responses";
-    case "anthropic_messages":
-      return "anthropic-messages";
-    case "google_generative_ai":
-      return "google-generative-ai";
-    default:
-      return "openai-completions";
+  if (["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"].includes(protocol)) {
+    return protocol;
   }
+  throw makeWireError("unsupported_api_protocol", String(protocol));
 }
 
 function mapStopReasonToWire(protocol, stopReason) {
@@ -159,22 +151,22 @@ function mapStopReasonToWire(protocol, stopReason) {
     return "";
   }
   switch (protocol) {
-    case "anthropic_messages":
+    case "anthropic-messages":
       if (stopReason === "stop") return "end_turn";
       if (stopReason === "length") return "max_tokens";
       if (stopReason === "toolUse") return "tool_use";
       return String(stopReason);
-    case "openai_responses":
+    case "openai-responses":
       if (stopReason === "stop") return "completed";
       if (stopReason === "length") return "max_output_tokens";
       if (stopReason === "toolUse") return "tool_calls";
       return String(stopReason);
-    case "google_generative_ai":
+    case "google-generative-ai":
       if (stopReason === "stop") return "STOP";
       if (stopReason === "length") return "MAX_TOKENS";
       if (stopReason === "toolUse") return "STOP";
       return String(stopReason);
-    case "openai_completions":
+    case "openai-completions":
     default:
       if (stopReason === "stop") return "stop";
       if (stopReason === "length") return "length";
@@ -327,7 +319,7 @@ function normalizeUsageForShenko(piUsage, request) {
   // itself separates input_tokens from cache_read_input_tokens.
   let inputTokens = null;
   if (hasInput) {
-    if (request.api_protocol === "anthropic_messages") {
+    if (request.api_protocol === "anthropic-messages") {
       inputTokens = Math.max(0, Math.trunc(piUsage.input));
     } else {
       const cached = hasCacheRead ? Math.max(0, Math.trunc(piUsage.cacheRead)) : 0;
@@ -415,17 +407,14 @@ async function main() {
     const nextInit = { ...init, redirect: "manual" };
     const headers = new Headers(input instanceof Request ? input.headers : undefined);
     new Headers(nextInit.headers).forEach((value, key) => headers.set(key, value));
-    if (request.auth_method === "none") {
-      headers.delete("authorization");
-      headers.delete("x-api-key");
+    // SDK 的默认认证和网关实际要求可以不同，只发送这份绑定指定的凭据头。
+    for (const name of ["authorization", "x-api-key", "x-goog-api-key"]) headers.delete(name);
+    if (request.auth_method === "bearer" && apiKey) {
+      headers.set("authorization", `Bearer ${apiKey}`);
     } else if (request.auth_method === "api_key_header" && apiKey) {
-      const headerName = request.auth_header || "x-api-key";
-      headers.set(headerName, apiKey);
-      if (headerName.toLowerCase() !== "authorization") {
-        headers.delete("authorization");
-      }
+      headers.set(request.auth_header || "x-api-key", apiKey);
     }
-    if (request.api_protocol === "anthropic_messages" && request.api_version) {
+    if (request.api_protocol === "anthropic-messages" && request.api_version) {
       headers.set("anthropic-version", request.api_version);
     }
     nextInit.headers = headers;
@@ -477,7 +466,7 @@ async function main() {
   };
 
   const modelHeaders = {};
-  if (request.api_protocol === "anthropic_messages" && request.api_version) {
+  if (request.api_protocol === "anthropic-messages" && request.api_version) {
     modelHeaders["anthropic-version"] = request.api_version;
   }
   if (request.auth_method === "api_key_header" && apiKey) {

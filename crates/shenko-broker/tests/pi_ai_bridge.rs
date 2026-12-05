@@ -71,6 +71,7 @@ const PI_AI_FIXTURE_MJS: &str = r#"
 export function streamSimple(model, context, options = {}) {
   const events = [];
   const run = async () => {
+    if (!options.apiKey) throw new Error("SDK client requires an API key option");
     let payload = {
       model: model.id,
       messages: [
@@ -410,7 +411,12 @@ async fn pi_ai_bridge_combines_native_kv_probe_on_payload_residency_and_streamin
     let (base_url, recorded) = start_mock_engine(reply).await;
     let fixture = TempModuleGuard::new("pi-ai-fixture", PI_AI_FIXTURE_MJS);
 
-    let profile = native_backends::vllm(&base_url, "qwen3-32b", "domain.vllm.bridge");
+    let mut profile = native_backends::vllm(&base_url, "qwen3-32b", "domain.vllm.bridge");
+    profile.sdk = Some(shenko_broker::profile::SdkBinding {
+        name: "@earendil-works/pi-ai".into(),
+        version: "1.7.0".into(),
+        default_auth: shenko_broker::profile::AuthMethod::Bearer,
+    });
     let config = PiAiBridgeConfig::node_script(bridge_script_path().to_string_lossy())
         .with_pi_ai_module(fixture.path.to_string_lossy())
         .with_timeout_ms(15_000)
@@ -472,6 +478,8 @@ async fn pi_ai_bridge_combines_native_kv_probe_on_payload_residency_and_streamin
                 request,
             },
             StreamIdentity {
+                literal_content: false,
+                direct_content: false,
                 message_id: "msg-1".into(),
                 part_id: "text/0".into(),
                 stream_id: EntityId::new(),

@@ -304,6 +304,11 @@ impl ProviderRuntime for LocalModelProvider {
         self.probe_scope(crate::ProbeScope::Full).await
     }
 
+    async fn idle_compute_evidence(&self, model: &str) -> Option<Vec<String>> {
+        let client = self.client().ok()?;
+        crate::capability::idle_compute_evidence(&client, &self.profile, &self.base_url, self.api_key.as_deref(), model).await
+    }
+
     async fn probe_scope(&self, scope: crate::ProbeScope) -> Result<BackendCapabilitySnapshot> {
         let client = self.client()?;
         probe_http_backend(&client, &self.profile, &self.base_url, self.api_key.as_deref(), scope).await

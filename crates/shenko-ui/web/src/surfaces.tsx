@@ -15,6 +15,7 @@ import type {
   UiProjection,
 } from './projection';
 import { ConfigEntries } from './config-panel';
+import { InferenceEndpoints } from './inference-endpoints';
 import { TaskHierarchy, PendingDecisionBanner, type PendingDecisionNotice } from './inspector-trees';
 import { PlaygroundWidgets } from './playground-widgets';
 import type { DemoWidgetPreview, TrajectoryResponse } from './threads';
@@ -542,6 +543,7 @@ export function ConfigSurface({ node, projection, emit }: { node?: UiNode; proje
         </div>
       </dl>
 
+      {projection.source !== 'demo' && <Group title={t('endpoint.title')}><InferenceEndpoints /></Group>}
       <Group title={t('config.entries')}>
         <ConfigEntries node={node} emit={emit} />
       </Group>

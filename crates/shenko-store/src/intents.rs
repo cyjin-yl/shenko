@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS subject_intents(
  created_seq INTEGER NOT NULL, updated_seq INTEGER NOT NULL, result_ref TEXT);
 CREATE INDEX IF NOT EXISTS subject_intents_ready ON subject_intents(state,kind,created_seq,intent_id);
 CREATE INDEX IF NOT EXISTS subject_intents_continued_child ON subject_intents(kind,json_extract(payload,'$.definition.kind'),json_extract(payload,'$.definition.input.continued_from'));
+CREATE INDEX IF NOT EXISTS subject_intents_participation ON subject_intents(agent_id,contract,created_seq) WHERE contract='subject.participation/v1';
 CREATE TABLE IF NOT EXISTS subject_dispatch_owner(singleton INTEGER PRIMARY KEY CHECK(singleton=1), owner TEXT NOT NULL);
 "#;
 
@@ -222,6 +223,8 @@ impl Store {
                     params![intent.intent_id.to_string(),head.agent_id.to_string(),intent.scope,content,object.locator,chrono::Utc::now().timestamp_millis()]).map_err(|e|ShenkoError::storage(e.to_string()))?;
             }
         }
+        let native_plan = (decision.output.schema_version == 6 && !historical)
+            .then(|| self.native_plan(decision)).transpose()?;
         for intent in &decision.delegated_task_intents {
             if !historical && intent.definition.as_ref().is_some_and(|definition| definition.kind == "model.child") {
                 self.validate_model_child_intent(tx, head, step, decision, intent, commit)?;
@@ -245,6 +248,18 @@ impl Store {
                 // A durable handoff is NOT a claim that a child/seat has run.
                 let mut task = self.intent_task(head, step, intent.intent_id, "delegation", commit);
                 if let Some(definition) = &intent.definition {
+                    if let Some(plan) = &native_plan {
+                        let name = decision.output.controls.iter().find(|c| c.action_id == intent.intent_id)
+                            .and_then(|c| c.tool_call.as_ref()).map(|c| c.name.as_str());
+                        let executor = plan.offered_tools.iter().find(|t| Some(t.name.as_str()) == name).map(|t| &t.executor);
+                        let Some(shenko_types::tool::ToolExecutor::Native { kind, definition_version, implementation }) = executor else {
+                            return Err(ShenkoError::conflict("native delegation requires its S0 implementation"));
+                        };
+                        if kind != &definition.kind || *definition_version != definition.definition_version {
+                            return Err(ShenkoError::conflict("native task definition differs from S0"));
+                        }
+                        task.implementation_ref = implementation.clone();
+                    }
                     task.kind = definition.kind.clone();
                     task.definition_version = definition.definition_version;
                     task.memos.insert(
@@ -338,6 +353,7 @@ impl Store {
                 shenko_types::subject::PolicyKind::SemanticWait { .. } => {
                     crate::semantic_wait::SEMANTIC_WAIT_CONTRACT
                 }
+                PolicyKind::Participation { .. } => crate::channel::PARTICIPATION_CONTRACT,
                 PolicyKind::ObligationTerminal { .. } => crate::subject_state::OBLIGATION_TERMINAL_CONTRACT,
                 PolicyKind::ResourceShare if intent.resource_share.is_some() => RESOURCE_SHARE_CONTRACT,
                 _ => "unbound/policy/1",
@@ -348,6 +364,12 @@ impl Store {
                 contract,
                 serde_json::to_value(intent)?,
             )?;
+            if let PolicyKind::Participation { spec, target } = &intent.kind {
+                if decision.output.schema_version != 6 { return Err(ShenkoError::conflict("参与约定需要原生 S1")); }
+                let receipt = serde_json::json!({"state":spec.state,"event_id":spec.event_id,"target":target,"commit":commit});
+                tx.execute("UPDATE subject_intents SET state='settled',result_ref=?2 WHERE intent_id=?1",
+                    params![intent.intent_id.to_string(),receipt.to_string()]).map_err(crate::store::storage_error)?;
+            }
         }
         // The subject's own obligations and attention decision are durable
         // commitments, not notes: they are written in the SAME transaction
@@ -442,7 +464,7 @@ impl Store {
             // surfaces it), while the reason now says plainly that the
             // capability is missing and that the subject may install it or
             // carry the intent forward (G57).
-            tx.execute("UPDATE subject_intents SET state='blocked',result_ref='capability not installed: this installation has no dispatcher for the frozen contract; the subject may install it or carry the intent forward' WHERE step_id=?1 AND ((kind IN ('dialogue','policy') AND contract NOT IN (?2,?3,?4,?5)) OR (kind='memory' AND json_extract(payload,'$.kind')!='save'))",params![step.step_id.to_string(),crate::semantic_wait::SEMANTIC_WAIT_CONTRACT,crate::child::CHILD_DIALOGUE_CONTRACT,crate::subject_state::OBLIGATION_TERMINAL_CONTRACT,RESOURCE_SHARE_CONTRACT]).map_err(|e|ShenkoError::storage(e.to_string()))?;
+            tx.execute("UPDATE subject_intents SET state='blocked',result_ref='capability not installed: this installation has no dispatcher for the frozen contract; the subject may install it or carry the intent forward' WHERE step_id=?1 AND ((kind IN ('dialogue','policy') AND contract NOT IN (?2,?3,?4,?5,?6)) OR (kind='memory' AND json_extract(payload,'$.kind')!='save'))",params![step.step_id.to_string(),crate::semantic_wait::SEMANTIC_WAIT_CONTRACT,crate::child::CHILD_DIALOGUE_CONTRACT,crate::subject_state::OBLIGATION_TERMINAL_CONTRACT,crate::channel::PARTICIPATION_CONTRACT,RESOURCE_SHARE_CONTRACT]).map_err(|e|ShenkoError::storage(e.to_string()))?;
         }
         // The subject's explicit acceptance of an unknown external effect is
         // committed with the decision itself (X11): it turns the
@@ -533,7 +555,7 @@ impl Store {
         }).ok_or_else(invalid)?;
         let plan: serde_json::Value = serde_json::from_slice(&self.cas.read_object(&decision.input_plan_ref.digest)?)?;
         let plan_schema = plan.get("schema_version").and_then(serde_json::Value::as_u64);
-        let frozen_routes = if plan_schema == Some(15) {
+        let frozen_routes = if matches!(plan_schema, Some(15..=18)) {
             let routes = plan.get("child_provider_bindings")
                 .and_then(serde_json::Value::as_array).ok_or_else(invalid)?;
             let mut profiles = std::collections::BTreeSet::new();
@@ -936,6 +958,18 @@ impl Store {
             .collect()
     }
 
+    pub fn settled_resource_policy_receipts(&self, branch: &shenko_types::ids::BranchId, limit: u32)
+        -> Result<Vec<(String, Option<String>)>> {
+        let conn = self.ledger.conn.lock();
+        let mut query = conn.prepare_cached("SELECT i.intent_id,i.result_ref FROM subject_intents i
+            JOIN subject_steps s ON s.step_id=i.step_id
+            WHERE s.branch_id=?1 AND i.kind='policy' AND i.state='settled' AND i.contract=?2
+            ORDER BY i.created_seq DESC,i.intent_id LIMIT ?3")?;
+        let rows = query.query_map(params![branch.0.to_string(), RESOURCE_SHARE_CONTRACT, limit],
+            |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn committed_intents(
         &self,
         kind: Option<&str>,
@@ -1204,11 +1238,11 @@ impl Store {
                 let mut q = c.prepare_cached(
                     "SELECT updated_commit_seq, step_no, step_id, data
                      FROM subject_steps
-                     WHERE branch_id=?1 AND state='committed'
+                     WHERE branch_id=?1 AND state='committed' AND updated_commit_seq>=?2
                      ORDER BY updated_commit_seq, step_no, step_id",
                 )?;
                 let step_rows = q
-                    .query_map([segment.branch_id.to_string()], |r| {
+                    .query_map(rusqlite::params![segment.branch_id.to_string(), i64::try_from(seq)?], |r| {
                         Ok((
                             r.get::<_, i64>(0)?,
                             r.get::<_, i64>(1)?,

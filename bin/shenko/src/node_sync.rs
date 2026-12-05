@@ -292,6 +292,7 @@ fn options(data_dir: &Path, workspace_roots: Vec<PathBuf>) -> CognitionSnapshotO
         include_git_history: true,
         // Peer exports do not carry the complete local boundary database.
         local_boundary_preserved: false,
+        ..Default::default()
     }
 }
 
@@ -868,11 +869,11 @@ pub fn commit_admission(
     data_dir: &Path,
     store: &Store,
     admission: &shenko_types::authority::CommitAdmission,
-    objects: &[shenko_types::authority::CommitAdmissionObject],
+    objects: impl Iterator<Item = Result<shenko_types::authority::CommitAdmissionObject>>,
     cancel: &CancellationToken,
 ) -> Result<shenko_types::authority::CommitAuthorityGrant> {
     let mut node = open_node(data_dir, store)?;
-    let proposed = node.propose_admission(admission, objects)?;
+    let proposed = node.propose_admission_stream(admission, objects)?;
     if let Some(grant) = proposed.grant {
         return Ok(grant);
     }

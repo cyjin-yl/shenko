@@ -237,6 +237,7 @@ impl ChannelPlugin for FeishuChannel {
             thread: true,
             guild_channel: false,
             rich_text: true,
+            message_reference: false,
             attachments: true,
             edit: true,
             retract: true,
@@ -356,7 +357,7 @@ impl ChannelPlugin for FeishuChannel {
         Some(target)
     }
 
-    fn describe(&self, target: &PublicationTarget) -> Result<ChannelDispatch, ChannelError> {
+    fn describe(&self, target: &PublicationTarget, _content: &str) -> Result<ChannelDispatch, ChannelError> {
         if target.channel != FEISHU_CHANNEL_ID {
             return Err(ChannelError::UnsupportedTarget {
                 channel: target.channel.clone(),

@@ -1136,7 +1136,7 @@
       "implementation_refs": [
         "crates/shenko-subject/src/output.rs#SUBJECT_DELEGABLE_KINDS",
         "crates/shenko-subject/src/output.rs#subject_delegable_kind",
-        "crates/shenko-subject/src/child.rs#NativeChildService::subject_installed_prompt_sections",
+        "crates/shenko-subject/src/child.rs#NativeChildService::offered_tools",
         "crates/shenko-subject/src/loop_runner.rs#stable_system_prompt",
         "crates/shenko-subject/src/output.rs#delegation_boundary_tests"
       ],
@@ -1164,7 +1164,7 @@
         "crates/shenko-store/src/store.rs#Store::commit_step_and_advance_head",
         "crates/shenko-store/src/raw_session.rs#Store::append_subject_raw_fact",
         "crates/shenko-subject/src/output.rs#subject_delegable_kind",
-        "crates/shenko-subject/src/child.rs#NativeChildService::subject_installed_prompt_sections",
+        "crates/shenko-subject/src/child.rs#NativeChildService::offered_tools",
         "crates/shenko-subject/src/child.rs#subject_prompt_tests"
       ],
       "evidence_refs": ["docs/evidence/subject-delegation-boundary-20261204.json"],
@@ -3791,7 +3791,7 @@
       ],
       "implementation_refs": [
         "crates/shenko-subject/src/output.rs#OUTPUT_CONTRACT_SUFFIX",
-        "crates/shenko-subject/src/loop_runner.rs#system_prompt_suffix",
+        "crates/shenko-subject/src/loop_runner.rs#append_step_context",
         "crates/shenko-subject/src/loop_runner.rs#execute_step"
       ],
       "evidence_refs": [],
@@ -11475,7 +11475,7 @@
         "docs/specs/subject-runtime.md#spec-57-1",
         "docs/specs/subject-runtime.md#spec-6"
       ],
-      "crates/shenko-subject/src/loop_runner.rs#system_prompt_suffix": [
+      "crates/shenko-subject/src/loop_runner.rs#append_step_context": [
         "docs/specs/subject-runtime.md#spec-57-8"
       ],
       "crates/shenko-subject/src/model_child.rs#ModelChildHandler::call_nested_child": [
@@ -38761,7 +38761,7 @@
       },
       "878034d3af9c55cd75e616bc47dfb8219164222596894b5aa274e3e227f67453": {
         "symbol_refs": [
-          "crates/shenko-subject/src/loop_runner.rs#system_prompt_suffix"
+          "crates/shenko-subject/src/loop_runner.rs#append_step_context"
         ],
         "binding_scope": "enclosing_declaration",
         "citation_locations": {}

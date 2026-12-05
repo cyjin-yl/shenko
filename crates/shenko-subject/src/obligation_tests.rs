@@ -115,10 +115,10 @@ async fn obligations_reach_model_and_retire_with_exact_creation_provenance() {
     let frozen = runner::frozen_input(&store, &subject.step).unwrap();
     assert_eq!(frozen.obligations, open);
     for obligation in &open {
-        assert!(frozen.payload.system_prompt.contains(&obligation.obligation_id.to_string()));
-        assert!(frozen.payload.system_prompt.contains(&obligation.description));
+        assert!(frozen.context.payload_layout.as_ref().unwrap().step_context(&frozen.payload).unwrap().contains(&obligation.obligation_id.to_string()));
+        assert!(frozen.context.payload_layout.as_ref().unwrap().step_context(&frozen.payload).unwrap().contains(&obligation.description));
     }
-    assert!(frozen.payload.system_prompt.contains("body_digest"));
+    assert!(frozen.context.payload_layout.as_ref().unwrap().step_context(&frozen.payload).unwrap().contains("body_digest"));
     assert_eq!(frozen.context.profile_digest, profile);
     let payload = serde_json::to_vec(&frozen.payload).unwrap();
     drop((subject, store));
@@ -154,7 +154,7 @@ async fn obligations_reach_model_and_retire_with_exact_creation_provenance() {
     assert_eq!(store.settle_subject_memory().unwrap(),1);
     let next = crate::context_projection::prepare_context(&mut subject,&[]).unwrap().unwrap();
     assert!(next.obligations.is_empty());
-    assert!(!next.payload.system_prompt.contains(&open[0].obligation_id.to_string()));
+    assert!(!next.context.payload_layout.as_ref().unwrap().step_context(&next.payload).unwrap().contains(&open[0].obligation_id.to_string()));
     assert_eq!(next.context.profile_digest,profile,"volatile obligations do not rebind the profile");
     drop((subject,store));
     let reopened = Store::open(dir.join("store.db"),dir.join("cas")).unwrap();
@@ -171,7 +171,7 @@ async fn obligation_s1_rejects_spoofed_unsealed_foreign_and_duplicate_changes() 
         commit_output(&store,&mut subject,1,&[],"[obligation] {\"description\":\"keep this promise\"}").await;
         let obligation=store.open_subject_obligations(agent).unwrap().remove(0);
         if defect=="body" {
-            let mut preparing=sealed_preparing_step(&mut subject);
+            let mut preparing=sealed_preparing_step(&mut subject, &[], false);
             let mut input=runner::frozen_input(&store,&preparing).unwrap();
             input.obligations[0].description="forged snapshot body".into();
             preparing.input_plan_ref=Some(store.cas.seal_object(&serde_json::to_vec(&input).unwrap(),
@@ -260,7 +260,7 @@ async fn obligation_late_sealed_request_rejects_without_discarding_other_actions
     // Supply the retained open body as the actual next S0, using the same
     // renderer and Store seal admission. This isolates stale settlement;
     // it does not claim a physical concurrent-writer execution.
-    let mut preparing=sealed_preparing_step(&mut subject);
+    let mut preparing=sealed_preparing_step(&mut subject, &[], false);
     let mut input=runner::frozen_input(&store,&preparing).unwrap();
     input.obligations=vec![obligation.clone()];
     input.payload.system_prompt=runner::build_system_prompt(&subject,&[],&input.obligations);
@@ -294,9 +294,9 @@ async fn obligation_projection_keeps_full_bodies_and_charges_the_normal_context_
     let prepared=crate::context_projection::prepare_context(&mut subject,&[]).unwrap().unwrap();
     assert_eq!(prepared.obligations[0].description.len(),65536);
     assert_eq!(prepared.obligations[0].resume_condition,resume);
-    assert!(!prepared.payload.system_prompt.contains(&description));
-    assert!(!prepared.payload.system_prompt.contains(&resume));
-    let frontier = prepared.payload.system_prompt.split("持久义务工作前沿").nth(1).unwrap();
+    assert!(!prepared.context.payload_layout.as_ref().unwrap().step_context(&prepared.payload).unwrap().contains(&description));
+    assert!(!prepared.context.payload_layout.as_ref().unwrap().step_context(&prepared.payload).unwrap().contains(&resume));
+    let frontier = prepared.context.payload_layout.as_ref().unwrap().step_context(&prepared.payload).unwrap().split("持久义务工作前沿").nth(1).unwrap();
     assert!(frontier.len() <= 8 * 1024);
     assert!(frontier.contains("body_digest") && frontier.contains("read_obligation"));
     assert!(frontier.contains(&prepared.obligations[0].obligation_id.to_string()));
@@ -339,9 +339,9 @@ async fn obligation_projection_survives_real_history_compaction() -> anyhow::Res
     let compacted=crate::context_projection::prepare_context(&mut subject,&[]).unwrap().unwrap();
     assert!(matches!(compacted.context.selection,crate::context_projection::ContextSelection::Compacted { .. }));
     assert_eq!(compacted.obligations,open);
-    assert!(compacted.payload.system_prompt.contains(&open[0].obligation_id.to_string()));
-    assert!(compacted.payload.system_prompt.contains(&open[0].description));
-    assert!(compacted.payload.system_prompt.contains("body_digest"));
+    assert!(compacted.context.payload_layout.as_ref().unwrap().step_context(&compacted.payload).unwrap().contains(&open[0].obligation_id.to_string()));
+    assert!(compacted.context.payload_layout.as_ref().unwrap().step_context(&compacted.payload).unwrap().contains(&open[0].description));
+    assert!(compacted.context.payload_layout.as_ref().unwrap().step_context(&compacted.payload).unwrap().contains("body_digest"));
     assert_eq!(compacted.context.profile_digest,before.context.profile_digest);
     drop(offline);
     Ok(())
@@ -997,7 +997,7 @@ async fn obligation_frontier_is_bounded_rotates_and_preserves_complete_recovery(
     assert_eq!(first.obligations.len(), 12);
     assert_eq!(first.obligations[0], original[0]);
     let prepared = crate::context_projection::prepare_context(&mut subject, &[]).unwrap().unwrap();
-    let text = prepared.payload.system_prompt.split("持久义务工作前沿").nth(1).unwrap();
+    let text = prepared.context.payload_layout.as_ref().unwrap().step_context(&prepared.payload).unwrap().split("持久义务工作前沿").nth(1).unwrap();
     assert!(text.len() <= 8 * 1024);
     assert!(text.contains("开放总数 30") && text.contains("read_obligation"));
     let rotated = store.subject_obligation_frontier(agent, 29, &[ids[20]], 12).unwrap();

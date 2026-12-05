@@ -49,6 +49,7 @@ pub struct UiServer {
     config: Option<std::sync::Arc<ConfigService>>,
     /// Ownership state for the claim and authenticated-actor routes.
     owner: Option<OwnerState>,
+    endpoints: Option<Arc<crate::endpoints::Endpoints>>,
     file_mounts: Option<Arc<crate::files::FileMounts>>,
     file_peers: Option<Vec<crate::files::FilePeer>>,
     /// Launcher/owner of long-lived artifact backend services. The runtime
@@ -76,6 +77,7 @@ impl UiServer {
             media_runtime: None,
             config: None,
             owner: None,
+            endpoints: None,
             file_mounts: None,
             file_peers: None,
             artifact_services: None,
@@ -121,15 +123,9 @@ impl UiServer {
                 None
             }
         };
-        if let Some(subject_id) = self.state.subject_id {
-            if let Ok((head, _)) = store.load_subject(subject_id) {
-                self.state.live.seed_committed_step(head.committed_step_no);
-            }
-            if let Ok(committed) = shenko_subject::outbox::committed_after(&store, subject_id, 0, None, 500)
-                && let Some(last) = committed.last()
-            {
-                self.state.live.seed_committed_step(last.step);
-            }
+        if let Some(subject_id) = self.state.subject_id
+            && let Ok(step) = store.cumulative_committed_step_no(subject_id) {
+            self.state.live.seed_committed_step(step);
         }
         self.state.store = Some(Arc::clone(&store));
         self.store = Some(store);
@@ -206,6 +202,11 @@ impl UiServer {
         outbox_tx: tokio::sync::broadcast::Sender<shenko_subject::outbox::OutboxMessage>,
     ) -> Self {
         self.state = self.state.with_outbox(outbox_tx);
+        self
+    }
+
+    pub fn with_endpoints(mut self, endpoints: Arc<crate::endpoints::Endpoints>) -> Self {
+        self.endpoints = Some(endpoints);
         self
     }
 
@@ -315,6 +316,7 @@ impl UiServer {
         }
 
         let mut api_state = ApiState::new();
+        api_state.endpoints = self.endpoints.clone();
         if let Some(store) = self.store.clone() {
             api_state = api_state.with_store(store);
         }

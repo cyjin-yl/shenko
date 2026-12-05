@@ -19,13 +19,22 @@ use shenko_types::output::{
     SteerSpec,
 };
 use shenko_types::subject::{AttentionState, Disposition, ObligationTerminalChange};
-fn invalid(line: u64, reason: &str) -> ShenkoError {
+pub(super) trait ControlLocation: Copy {
+    fn rejection(self, reason: &str) -> serde_json::Value;
+}
+impl ControlLocation for u64 {
+    fn rejection(self, reason: &str) -> serde_json::Value { serde_json::json!({"line":self,"reason":reason,"protocol":3}) }
+}
+impl ControlLocation for &shenko_types::output::ProviderToolCall {
+    fn rejection(self, reason: &str) -> serde_json::Value { serde_json::json!({"tool_call_id":self.id,"tool":self.name,"reason":reason}) }
+}
+fn invalid(line: impl ControlLocation, reason: &str) -> ShenkoError {
     ProtocolError::new(
         "CONTROL_PROTOCOL_INVALID",
         ErrorScope::Request,
         RetryStrategy::NewRevision,
     )
-    .with_details(serde_json::json!({"line":line,"reason":reason,"protocol":3}))
+    .with_details(line.rejection(reason))
     .into()
 }
 
@@ -36,7 +45,7 @@ fn invalid(line: u64, reason: &str) -> ShenkoError {
 /// identical to the direct `from_str` calls.
 fn parse_json<T: serde::de::DeserializeOwned>(
     value: &str,
-    line_no: u64,
+    line_no: impl ControlLocation,
     control: &str,
 ) -> Result<T, ShenkoError> {
     serde_json::from_str(value).map_err(|error| {
@@ -52,7 +61,7 @@ fn parse_json<T: serde::de::DeserializeOwned>(
 
 /// `[dispose] {"event_id":..., ...}` — the subject's authored disposition of
 /// one input event selected into this step's S0.
-pub(super) fn parse_disposition(value: &str, line_no: u64) -> Result<DispositionSpec, ShenkoError> {
+pub(super) fn parse_disposition(value: &str, line_no: impl ControlLocation) -> Result<DispositionSpec, ShenkoError> {
     let spec: DispositionSpec = parse_json(value, line_no, "dispose")?;
     if spec.event_id == EntityId::nil() {
         return Err(invalid(line_no, "dispose requires the durable event id"));
@@ -76,7 +85,7 @@ pub(super) fn parse_disposition(value: &str, line_no: u64) -> Result<Disposition
 
 /// `[obligation] {...}` — a durable obligation read back into later S0
 /// projections until completed or cancelled.
-pub(super) fn parse_obligation(value: &str, line_no: u64) -> Result<ObligationSpec, ShenkoError> {
+pub(super) fn parse_obligation(value: &str, line_no: impl ControlLocation) -> Result<ObligationSpec, ShenkoError> {
     let spec: ObligationSpec = parse_json(value, line_no, "obligation")?;
     if spec.description.trim().is_empty() {
         return Err(invalid(line_no, "obligation description must not be blank"));
@@ -90,7 +99,7 @@ pub(super) fn parse_obligation(value: &str, line_no: u64) -> Result<ObligationSp
 /// Explicit terminal change of one obligation shown in this step’s S0.
 pub(super) fn parse_obligation_terminal(
     value: &str,
-    line_no: u64,
+    line_no: impl ControlLocation,
 ) -> Result<ObligationTerminalChange, ShenkoError> {
     let change: ObligationTerminalChange = parse_json(value, line_no, "obligation:terminal")?;
     if change.obligation_id == EntityId::nil() || change.reason.trim().is_empty() {
@@ -100,7 +109,7 @@ pub(super) fn parse_obligation_terminal(
 }
 
 /// `[dialogue] {...}` — an authored turn to a durable task.
-pub(super) fn parse_dialogue(value: &str, line_no: u64) -> Result<DialogueSpec, ShenkoError> {
+pub(super) fn parse_dialogue(value: &str, line_no: impl ControlLocation) -> Result<DialogueSpec, ShenkoError> {
     let spec: DialogueSpec = parse_json(value, line_no, "dialogue")?;
     if spec.target_task_id == EntityId::nil() {
         return Err(invalid(line_no, "dialogue requires the target task id"));
@@ -126,7 +135,7 @@ pub(super) fn parse_dialogue(value: &str, line_no: u64) -> Result<DialogueSpec, 
 /// `[dnd] {...}` — the subject's own attention switch. Off is bounded:
 /// it names the silenced sources and a review time, never an unbounded
 /// silent switch.
-pub(super) fn parse_dnd(value: &str, line_no: u64) -> Result<AttentionSpec, ShenkoError> {
+pub(super) fn parse_dnd(value: &str, line_no: impl ControlLocation) -> Result<AttentionSpec, ShenkoError> {
     let spec: AttentionSpec = parse_json(value, line_no, "dnd")?;
     if spec.reason.trim().is_empty() {
         return Err(invalid(line_no, "attention decision requires a reason"));
@@ -146,7 +155,7 @@ pub(super) fn parse_dnd(value: &str, line_no: u64) -> Result<AttentionSpec, Shen
 /// steer carried into this step. The submission key must be a real one; the
 /// loop binds it to the selected event and the store re-checks that binding
 /// at S1, so a fabricated key cannot enter the decision.
-pub(super) fn parse_steer(value: &str, line_no: u64) -> Result<SteerSpec, ShenkoError> {
+pub(super) fn parse_steer(value: &str, line_no: impl ControlLocation) -> Result<SteerSpec, ShenkoError> {
     let spec: SteerSpec = parse_json(value, line_no, "steer")?;
     if spec.submission_id.trim().is_empty() {
         return Err(invalid(line_no, "steer requires the submission key"));
@@ -161,7 +170,7 @@ pub(super) fn parse_steer(value: &str, line_no: u64) -> Result<SteerSpec, Shenko
 ///
 /// The request is durable and visible; whether this installation can serve
 /// it is a fact the subject sees in its next step.
-pub(super) fn parse_policy(value: &str, line_no: u64) -> Result<PolicySpec, ShenkoError> {
+pub(super) fn parse_policy(value: &str, line_no: impl ControlLocation) -> Result<PolicySpec, ShenkoError> {
     let spec: PolicySpec = parse_json(value, line_no, "policy")?;
     if spec.description.trim().is_empty() {
         return Err(invalid(line_no, "policy request requires a description"));
@@ -187,7 +196,7 @@ pub(super) fn parse_policy(value: &str, line_no: u64) -> Result<PolicySpec, Shen
     Ok(spec)
 }
 
-pub(super) fn parse_reconcile(value: &str, line_no: u64) -> Result<ReconcileSpec, ShenkoError> {
+pub(super) fn parse_reconcile(value: &str, line_no: impl ControlLocation) -> Result<ReconcileSpec, ShenkoError> {
     let spec: ReconcileSpec = parse_json(value, line_no, "reconcile")?;
     if spec.case_id == EntityId::nil() {
         return Err(invalid(line_no, "reconcile requires the case id"));

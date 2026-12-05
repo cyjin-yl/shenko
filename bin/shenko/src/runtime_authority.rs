@@ -185,28 +185,32 @@ impl RuntimeAuthority {
         drop(guard);
         let mut node = crate::node_sync::open_node(&self.data_dir, &store)?;
         let mut unresolved = None;
-        for grant in node.committed_admissions(0)? {
+        node.visit_committed_admissions(0, |index, grant| {
             if grant.admission.subject_id != snapshot.identity.agent_id {
-                continue;
+                return Ok(());
             }
             let current_branch = grant.admission.branch_id.0 == snapshot.identity.branch_id.0;
-            // A closure can span the subject's whole state. Only an action
-            // whose outcome is still open ships it from the Node again.
             let outcome = match store.settled_control_recovery(&grant)? {
                 Some(outcome) => outcome,
                 None => {
-                    let objects = node.admission_objects(&grant.admission.payload_ref)?;
-                    store.recover_control_admission(&grant, &objects, selected_here && current_branch)?
+                    node.visit_admission_objects(&grant.admission.payload_ref, |object| {
+                        store.seal_control_recovery_object(&object)
+                    }).with_context(|| format!("control recovery objects at index {index} for {}", grant.admission.action_id))?;
+                    store.recover_verified_control_admission(&grant, selected_here && current_branch)
+                        .with_context(|| format!("control recovery at index {index} for {}", grant.admission.action_id))?
                 }
             };
             if outcome == shenko_store::ControlRecoveryOutcome::ReconciliationRequired && current_branch {
                 unresolved.get_or_insert(grant.grant_id);
             }
-        }
+            Ok(())
+        })?;
         let owns_current_branch = allow_preparation && (selected_here || is_availability(&snapshot));
         let mut local_preparation = false;
         if unresolved.is_none() && owns_current_branch && !self.active.load(Ordering::Acquire) {
+            eprintln!("control recovery resuming prepared step commits");
             let prepared = store.resume_prepared_step_commits(snapshot.identity.agent_id)?;
+            eprintln!("control recovery prepared recovery applied={} unresolved={}", prepared.applied, prepared.unresolved.len());
             if let Some(debt) = prepared.unresolved.into_iter().next() {
                 local_preparation = debt.grant_id.is_none();
                 unresolved = Some(debt.grant_id.unwrap_or_else(|| format!("prepared:{}", debt.action_id)));
@@ -426,13 +430,13 @@ impl CommitAuthorityProvider for RuntimeAuthority {
             .upgrade()
             .ok_or_else(|| authority_fenced("authority Store was disposed"))?;
         let objects = store
-            .admission_objects(&admission.payload_ref)
+            .admission_object_stream(&admission.payload_ref)
             .map_err(|error| self.failure(error, term))?;
         let grant = crate::node_sync::commit_admission(
             &self.data_dir,
             &store,
             admission,
-            &objects,
+            objects,
             &self.cancel,
         )
         .map_err(|error| self.failure(error, term))?;

@@ -53,6 +53,7 @@ repository = "https://github.com/cyjin-yl/shenko"
 rust-version = "1.98.1"
 
 [workspace.dependencies]
+schemars = { version = "=1.2.2", features = ["chrono04", "uuid1"] }
 # Async runtime
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["codec", "io"] }

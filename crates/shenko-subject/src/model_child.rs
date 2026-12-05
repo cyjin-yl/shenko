@@ -3348,6 +3348,10 @@ impl InferenceRecoverySource for ChildStepSink {
 impl NativeTaskHandler for ModelChildHandler {
     fn joins_execution_on_cancel(&self) -> bool { true }
 
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<ModelChildSpec>()
+    }
+
     fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: MODEL_CHILD_KIND.into(),

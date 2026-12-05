@@ -20,6 +20,8 @@ export function saveSubmission(submission: Submission): boolean {
       payload: submission.payload,
       created_at: submission.created_at,
       receipt: submission.receipt,
+      event_id: submission.event_id, accepted_commit: submission.accepted_commit,
+      accepted_seq: submission.accepted_seq, selected_step_id: submission.selected_step_id, committed_at: submission.committed_at,
       send_epoch: submission.send_epoch,
       ...(submission.edit ? { edit: submission.edit } : {}),
     }));
@@ -106,6 +108,12 @@ export function storedSubmissions(): Submission[] {
             ? edit.state : 'pending',
           draft: { content: edit.draft.content, attachment_refs: edit.draft.attachment_refs },
         } : undefined;
+      const accepted = typeof saved.event_id === 'string' && saved.event_id.length > 0
+        && typeof saved.accepted_commit === 'string' && saved.accepted_commit.length > 0;
+      const receipt = saved.receipt === 'conflict' || saved.receipt === 'rejected' ? saved.receipt
+        : accepted && saved.receipt === 'committed' && typeof saved.committed_at === 'string' ? 'committed'
+        : accepted && saved.receipt === 'selected' && typeof saved.selected_step_id === 'string' ? 'selected'
+        : accepted ? 'accepted' : 'unknown';
       restored.push({
         payload: {
           schema_version: 2, type: 'submit', mode: payload.mode,
@@ -116,13 +124,13 @@ export function storedSubmissions(): Submission[] {
             ? { observed_step_id: payload.observed_step_id } : {}),
         },
         created_at: saved.created_at,
-        receipt: saved.receipt === 'conflict' ? 'conflict'
-          : saved.receipt === 'rejected' ? 'rejected' : 'unknown',
-        detail: saved.receipt === 'conflict'
-          ? m('restore.conflict')
-          : saved.receipt === 'rejected'
-          ? m('restore.rejected')
-          : m('restore.submission'),
+        receipt,
+        ...(accepted ? { event_id: String(saved.event_id), accepted_commit: String(saved.accepted_commit) } : {}),
+        ...(accepted && validRevision(saved.accepted_seq) ? { accepted_seq: saved.accepted_seq } : {}),
+        ...(accepted && typeof saved.selected_step_id === 'string' ? { selected_step_id: saved.selected_step_id } : {}),
+        ...(receipt === 'committed' ? { committed_at: String(saved.committed_at) } : {}),
+        detail: receipt === 'conflict' ? m('restore.conflict') : receipt === 'rejected' ? m('restore.rejected')
+          : receipt === 'unknown' ? m('restore.submission') : undefined,
         send_epoch: validRevision(saved.send_epoch) ? saved.send_epoch : 0,
         ...(restoredEdit ? { edit: restoredEdit } : {}),
       });
