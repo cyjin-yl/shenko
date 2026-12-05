@@ -212,8 +212,9 @@ The owned observation worker cancels its runtime on renewal or task failure,
 and its original error is joined before teardown. Durable authority does not
 expire with presence, so this explicit local stop is required; it does not
 prove that an already admitted external effect stopped. Node file contention
-(SQLite busy/locked after the connection's busy timeout) is not a refused
-renewal: another local connection held the file. The worker retries it only
+(SQLite busy/locked after the connection's busy timeout, or an admission wait
+for the Node directory or file that expired) is not a refused renewal: another
+local connection held the file. The worker retries it only
 while its last renewed observation stays at least ten seconds inside the
 30-second presence freshness window and stops once that margin is gone. Any
 other renewal error, including a superseded observation, still stops at once.

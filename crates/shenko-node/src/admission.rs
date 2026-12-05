@@ -21,6 +21,19 @@ use std::{
 
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 
+/// Another local opener or SQLite writer held the Node directory or file for
+/// the whole admission wait. A later attempt can succeed.
+#[derive(Debug)]
+pub struct NodeBusy(&'static str);
+
+impl std::fmt::Display for NodeBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for NodeBusy {}
+
 pub(super) struct InitializationLock {
     _directory: File,
 }
@@ -39,7 +52,7 @@ pub(super) fn lock_initialization(dir: &Path) -> Result<InitializationLock> {
         if !matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) {
             return Err(error.into());
         }
-        ensure!(Instant::now() < deadline, "node initialization is busy");
+        if Instant::now() >= deadline { return Err(NodeBusy("node initialization is busy").into()); }
         thread::sleep(Duration::from_millis(10));
     }
 }
@@ -58,22 +71,24 @@ pub(super) fn validate_existing(db: &Path) -> Result<()> {
         return recover_private(db)
             .with_context(|| "node sidecar admission failed");
     }
-    let immutable = (|| -> Result<()> {
-        let mut connection = Connection::open_with_flags(
-            super::readonly_uri(db)?,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        let tx = connection.transaction()?;
-        super::validate_installation(&tx)?;
-        tx.commit()?;
-        Ok(())
-    })();
-    let Err(original_error) = immutable else { return Ok(()) };
+    let Err(original_error) = validate_immutable(db) else { return Ok(()) };
     // A pre-existing writer can commit between failed immutable admission and
     // this fallback, including deleting its DELETE journal. Sample presence
     // only after acquiring the same SQLite file exclusion that stops writers.
     recover_private(db)
         .with_context(|| format!("immutable node admission failed ({original_error}); private recovery rejected"))
+}
+
+/// Validate the main file as written, without SQLite locks or journal replay.
+fn validate_immutable(db: &Path) -> Result<()> {
+    let mut connection = Connection::open_with_flags(
+        super::readonly_uri(db)?,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    let tx = connection.transaction()?;
+    super::validate_installation(&tx)?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn sidecar(db: &Path, suffix: &str) -> PathBuf {
@@ -149,7 +164,7 @@ impl SqliteSource {
             let released = unsafe { unlock(self.file.as_ptr(), ffi::SQLITE_LOCK_NONE) };
             if code != ffi::SQLITE_BUSY { sqlite_ok(code, "lock source")?; }
             sqlite_ok(released, "release contended source lock")?;
-            ensure!(Instant::now() < deadline, "node recovery source is busy");
+            if Instant::now() >= deadline { return Err(NodeBusy("node recovery source is busy").into()); }
             thread::sleep(Duration::from_millis(10));
         }
     }
@@ -196,6 +211,13 @@ impl SqliteSource {
         self.check_path()?;
         Ok(digest.finalize())
     }
+
+    fn first_byte(&self) -> Result<u8> {
+        let read = self.methods()?.xRead.context("SQLite VFS xRead unavailable")?;
+        let mut byte = 0u8;
+        sqlite_ok(unsafe { read(self.file.as_ptr(), (&mut byte as *mut u8).cast(), 1, 0) }, "read source")?;
+        Ok(byte)
+    }
 }
 
 impl Drop for SqliteSource {
@@ -211,14 +233,27 @@ impl Drop for SqliteSource {
     }
 }
 
-fn journal_to(journal: &Path, db: &Path, output: &mut impl Write) -> Result<blake3::Hash> {
+fn journal_source(journal: &Path, db: &Path) -> Result<SqliteSource> {
     let main = std::fs::symlink_metadata(db)?;
     let meta = std::fs::symlink_metadata(journal)?;
     ensure!(meta.is_file() && meta.nlink() == 1 && !meta.file_type().is_symlink()
         && (meta.dev(), meta.ino()) != (main.dev(), main.ino()),
         "recovery journal must be a separate single-link regular file");
-    let input = SqliteSource::open(journal, false)?;
-    input.copy_to(output)
+    SqliteSource::open(journal, false)
+}
+
+fn journal_to(journal: &Path, db: &Path, output: &mut impl Write) -> Result<blake3::Hash> {
+    journal_source(journal, db)?.copy_to(output)
+}
+
+/// SQLite replays a rollback journal only when it is hot: present, non-empty
+/// and starting with a non-zero byte while no connection holds RESERVED. A
+/// writer stopped before its first journal sync leaves a zeroed header, which
+/// the pager ignores; a live writer's journal is gone once EXCLUSIVE is held.
+fn journal_hot(journal: &Path, db: &Path) -> Result<bool> {
+    if !sidecar_present(journal)? { return Ok(false); }
+    let source = journal_source(journal, db)?;
+    Ok(std::fs::symlink_metadata(journal)?.len() > 0 && source.first_byte()? != 0)
 }
 
 fn private_file(path: &Path) -> Result<File> {
@@ -245,6 +280,13 @@ fn recover_private(db: &Path) -> Result<()> {
     // deciding whether an otherwise unrecognized source belongs to Node.
     ensure!(sidecar_meta(&sidecar(db, "-wal"))?.is_none() && sidecar_meta(&sidecar(db, "-shm"))?.is_none(),
         "rollback admission does not ignore WAL sidecars");
+    // Writers are excluded here. Without a hot journal SQLite reads the main
+    // file exactly as it stands, so it is validated in place: staging a copy
+    // of a multi-GB Node on every overlap with an ordinary write is the cost
+    // this avoids. Only a genuinely interrupted writer reaches the stage.
+    if !journal_hot(&journal, db)? {
+        return validate_immutable(db);
+    }
     let stage = tempfile::Builder::new().prefix("shenko-node-recovery-").tempdir()?;
     let copied = stage.path().canonicalize()?.join("node.sqlite3");
     let main_digest = source.copy_to(&mut private_file(&copied)?)?;
@@ -433,13 +475,23 @@ mod tests {
 
         let busy = super::super::Node::open(&node_dir).err().context("admitted a contended source")?;
         assert!(format!("{busy:#}").contains("node recovery source is busy"), "{busy:#}");
+        assert!(crate::node_contention(&busy), "an expired admission wait is retryable contention");
         transaction.rollback()?;
         drop(writer);
 
         let invalid = super::super::Node::open(&node_dir).err().context("admitted a multiply linked journal")?;
         assert!(format!("{invalid:#}").contains("recovery journal must be a separate single-link regular file"), "{invalid:#}");
         assert_eq!(std::fs::read(&unrelated)?, b"unrelated fixture bytes");
-        std::fs::rename(journal, fixture.path().join("retained-journal-link"))?;
+        std::fs::rename(&journal, fixture.path().join("retained-journal-link"))?;
+        drop(super::super::Node::open(&node_dir)?);
+
+        // A writer stopped before its first journal sync leaves a zeroed
+        // header (this shape is pupu's, after SIGTERM). SQLite never replays
+        // it, so admission is not a recovery and is decided in place.
+        let mut unsynced = vec![0u8; 4616];
+        unsynced[12..16].copy_from_slice(&[0xd7, 0x2e, 0x63, 0x8b]);
+        std::fs::write(&journal, &unsynced)?;
+        assert!(!journal_hot(&journal, &db)?);
         drop(super::super::Node::open(&node_dir)?);
         Ok(())
     }
