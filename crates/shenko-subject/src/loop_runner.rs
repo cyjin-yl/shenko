@@ -3530,6 +3530,15 @@ fn recover_awaiting_model(
         else {
             return Err(ShenkoError::conflict("terminal request has no sealed result"));
         };
+        // A broker that stopped before the send boundary seals `cancelled`
+        // with never_dispatched evidence. That is the same proof as an
+        // Armed-only row, so it gets the same retry under a new identity.
+        if result.status == shenko_broker::request::InferenceStatus::Cancelled
+            && result.termination.kind == shenko_broker::request::TerminationKind::NeverDispatched
+        {
+            record_retry(state, InferenceRetryFact::NeverDispatched)?;
+            return Ok(AwaitingRecovery::RetryRecorded);
+        }
         if result.termination.kind != shenko_broker::request::TerminationKind::Unknown {
         admit_model_result(state, input, &result, attempt.send_id)?;
         let (output, stop_reason) = record_model_evidence(
