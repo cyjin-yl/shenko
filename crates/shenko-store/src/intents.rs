@@ -26,6 +26,9 @@ CREATE INDEX IF NOT EXISTS subject_intents_participation ON subject_intents(agen
 CREATE TABLE IF NOT EXISTS subject_dispatch_owner(singleton INTEGER PRIMARY KEY CHECK(singleton=1), owner TEXT NOT NULL);
 "#;
 
+/// Automatic KV resource-share policy dispatched by the subject runtime.
+pub const RESOURCE_SHARE_CONTRACT: &str = "shenko.policy/resource-share/1";
+
 /// Read the selector identity without replacing any of the frozen transport,
 /// credential, revision or physical-resource fields. The broker owns the typed
 /// provider contract; Store compares the complete admitted JSON binding.
@@ -352,6 +355,7 @@ impl Store {
                 }
                 PolicyKind::Participation { .. } => crate::channel::PARTICIPATION_CONTRACT,
                 PolicyKind::ObligationTerminal { .. } => crate::subject_state::OBLIGATION_TERMINAL_CONTRACT,
+                PolicyKind::ResourceShare if intent.resource_share.is_some() => RESOURCE_SHARE_CONTRACT,
                 _ => "unbound/policy/1",
             };
             insert(
@@ -424,11 +428,20 @@ impl Store {
             .map_err(|e| ShenkoError::storage(e.to_string()))?;
         }
         if let Some(policy) = &decision.attention_policy {
+            let queue_cursor: Option<i64> = if historical {
+                None
+            } else {
+                Some(tx.query_row(
+                    "SELECT COALESCE(MAX(rowid),0) FROM inbox_events WHERE agent_id=?1",
+                    params![head.agent_id.to_string()],
+                    |row| row.get(0),
+                ).map_err(|e| ShenkoError::storage(e.to_string()))?)
+            };
             tx.execute(
                 "INSERT INTO subject_attention_policies
                     (intent_id,agent_id,step_id,state,sources,reason,review_after,
-                     decision_ref,created_seq,updated_seq)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)",
+                     decision_ref,queue_cursor,created_seq,updated_seq)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)",
                 params![
                     policy.intent_id.to_string(),
                     head.agent_id.to_string(),
@@ -438,6 +451,7 @@ impl Store {
                     policy.reason,
                     policy.review_after.map(|review| review.to_rfc3339()),
                     serde_json::to_string(decision_ref)?,
+                    queue_cursor,
                     commit.seq.0 as i64,
                 ],
             )
@@ -450,7 +464,7 @@ impl Store {
             // surfaces it), while the reason now says plainly that the
             // capability is missing and that the subject may install it or
             // carry the intent forward (G57).
-            tx.execute("UPDATE subject_intents SET state='blocked',result_ref='capability not installed: this installation has no dispatcher for the frozen contract; the subject may install it or carry the intent forward' WHERE step_id=?1 AND ((kind IN ('dialogue','policy') AND contract NOT IN (?2,?3,?4,?5)) OR (kind='memory' AND json_extract(payload,'$.kind')!='save'))",params![step.step_id.to_string(),crate::semantic_wait::SEMANTIC_WAIT_CONTRACT,crate::child::CHILD_DIALOGUE_CONTRACT,crate::subject_state::OBLIGATION_TERMINAL_CONTRACT,crate::channel::PARTICIPATION_CONTRACT]).map_err(|e|ShenkoError::storage(e.to_string()))?;
+            tx.execute("UPDATE subject_intents SET state='blocked',result_ref='capability not installed: this installation has no dispatcher for the frozen contract; the subject may install it or carry the intent forward' WHERE step_id=?1 AND ((kind IN ('dialogue','policy') AND contract NOT IN (?2,?3,?4,?5,?6)) OR (kind='memory' AND json_extract(payload,'$.kind')!='save'))",params![step.step_id.to_string(),crate::semantic_wait::SEMANTIC_WAIT_CONTRACT,crate::child::CHILD_DIALOGUE_CONTRACT,crate::subject_state::OBLIGATION_TERMINAL_CONTRACT,crate::channel::PARTICIPATION_CONTRACT,RESOURCE_SHARE_CONTRACT]).map_err(|e|ShenkoError::storage(e.to_string()))?;
         }
         // The subject's explicit acceptance of an unknown external effect is
         // committed with the decision itself (X11): it turns the
@@ -944,6 +958,18 @@ impl Store {
             .collect()
     }
 
+    pub fn settled_resource_policy_receipts(&self, branch: &shenko_types::ids::BranchId, limit: u32)
+        -> Result<Vec<(String, Option<String>)>> {
+        let conn = self.ledger.conn.lock();
+        let mut query = conn.prepare_cached("SELECT i.intent_id,i.result_ref FROM subject_intents i
+            JOIN subject_steps s ON s.step_id=i.step_id
+            WHERE s.branch_id=?1 AND i.kind='policy' AND i.state='settled' AND i.contract=?2
+            ORDER BY i.created_seq DESC,i.intent_id LIMIT ?3")?;
+        let rows = query.query_map(params![branch.0.to_string(), RESOURCE_SHARE_CONTRACT, limit],
+            |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn committed_intents(
         &self,
         kind: Option<&str>,
@@ -1014,6 +1040,54 @@ impl Store {
             },
         )
         .transpose()
+    }
+
+    /// Settle one dispatched resource-share intent with the broker receipt or
+    /// an honest blocked reason. The ready/revision predicate prevents a late
+    /// worker from overwriting a newer settlement.
+    pub fn settle_resource_policy_intent(
+        &self,
+        intent_id: EntityId,
+        expected_revision: u64,
+        state: &str,
+        result_ref: &str,
+    ) -> anyhow::Result<()> {
+        if !matches!(state, "settled" | "blocked") {
+            return Err(ShenkoError::conflict(
+                "resource policy intent state must be settled or blocked",
+            )
+            .into());
+        }
+        let authority = self.reserve_authority()?;
+        authority.with_mutation(
+            &self.ledger,
+            || {
+                let mut conn = self.ledger.conn.lock();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                authority.check(&tx, self.capabilities.incarnation, None)?;
+                self.check_dispatch_owner(&tx)?;
+                let seq = self.ledger.allocate_seq(&tx)?;
+                let updated = tx.execute(
+                    "UPDATE subject_intents SET state=?2,owner=NULL,revision=revision+1,updated_seq=?3,result_ref=?4 \
+                     WHERE intent_id=?1 AND kind='policy' AND contract=?5 AND state='ready' AND revision=?6",
+                    params![
+                        intent_id.to_string(),
+                        state,
+                        seq.0 as i64,
+                        result_ref,
+                        RESOURCE_SHARE_CONTRACT,
+                        expected_revision
+                    ],
+                )?;
+                if updated != 1 {
+                    return Err(ShenkoError::conflict("stale resource policy intent").into());
+                }
+                self.intent_log(&tx, CommitRef::new(self.ledger.ledger_id(), seq))?;
+                tx.commit()?;
+                Ok(())
+            },
+            storage_failure,
+        )
     }
 
     /// Deterministic memory worker: same DB transaction as its progress/result.

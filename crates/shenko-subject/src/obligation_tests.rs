@@ -68,6 +68,7 @@ fn candidate(store: &Store, subject: &SubjectLoopState, raw: &str, next: EntityI
             OutputAction::ObligationTerminal { change } => decision.policy_intents.push(PolicyIntent {
                 intent_id:control.action_id, kind:PolicyKind::ObligationTerminal { change:change.clone() },
                 description:"subject obligation terminal change".into(), target_revision:None,
+                resource_share:None,
             }),
             OutputAction::Obligation { spec } => decision.pending_obligations.push(PendingObligation {
                 obligation_id:control.action_id, description:spec.description.clone(),

@@ -646,6 +646,18 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
     assert!(grant.replayed);
     assert!(!store.control_admission_applied_here(&grant.admission)?);
     assert!(!node.admission_objects(&grant.admission.payload_ref)?.is_empty());
+    // A retained debt of a branch this Store no longer runs is settled. Its
+    // closure can span the whole subject state; later startups never read
+    // it, so even a damaged Node copy cannot stop them.
+    assert_eq!(store.settled_control_recovery(&grant)?,
+        Some(shenko_store::ControlRecoveryOutcome::ReconciliationRequired));
+    drop(node);
+    let raw = rusqlite::Connection::open(fixture.0.join("node").join("node.sqlite3"))?;
+    let digest = &grant.admission.payload_ref.digest.0;
+    let original: Vec<u8> = raw.query_row("SELECT bytes FROM objects WHERE digest=?1", [digest], |row| row.get(0))?;
+    raw.execute("UPDATE objects SET bytes=x'00' WHERE digest=?1", [digest])?;
+    assert!(!runtime.recover_before_consumers()?);
+    raw.execute("UPDATE objects SET bytes=?1 WHERE digest=?2", rusqlite::params![original, digest])?;
     assert!(store.pending_inbox_events(agent, 100)?.iter().any(|(id, _)| *id == debts[0].event_id));
     assert!(matches!(store.get_task(task.task_id)?.context("parent task missing")?.state, TaskState::Pending { .. }));
     assert!(!store.native_task_candidates_after(None, 100)?.iter().any(|(_, candidate)| candidate.task_id == task.task_id));

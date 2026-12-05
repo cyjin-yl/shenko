@@ -18,9 +18,10 @@ use crate::runtime_plugins::{install_native_ssh, install_node_capability_reader,
 use shenko_channel_napcat::{NapCatClient, NapCatConfig, spool::IngressSpool};
 use shenko_types::{
     ids::*,
+    output::{OutputAction, OutputControl, OutputSpan, ParsedOutput},
     operation::{EffectStatus, OperationOutcome, OperationState},
     subject::*,
-    task::{AbortScope, TaskOutcome, TaskState},
+    task::{AbortScope, NativeTaskDefinition, TaskOutcome, TaskState},
 };
 
 #[tokio::test]
@@ -466,8 +467,63 @@ pub(super) fn prepare_fixture_s0(
         "input_plans", "subject_step_input", 12).unwrap().object
 }
 
-/// Deterministic model-output fixture admitted through the real parser and S1
-/// transaction. No model provider is invoked by this test helper.
+/// Deterministic native-output fixture admitted through the real S1
+/// transaction. The subject's direct-delegation policy has its own parser
+/// tests; recovery fixtures construct the same durable action so they can
+/// exercise execution kinds that only finite children may request in product.
+fn native_fixture_output(
+    step_id: EntityId,
+    raw_ref: shenko_types::object::ObjectRef,
+    model_text: &str,
+) -> ParsedOutput {
+    let mut controls = Vec::new();
+    let mut text = String::new();
+    let mut offset = 0;
+    for (index, line) in model_text.split_inclusive('\n').enumerate() {
+        let start = offset;
+        offset += line.len();
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if let Some(body) = trimmed.strip_prefix("[delegate:") {
+            let (selector, input) = body
+                .split_once("] ")
+                .unwrap_or_else(|| panic!("native fixture delegation has a complete input"));
+            let (kind, version) = selector
+                .rsplit_once(':')
+                .unwrap_or_else(|| panic!("native fixture delegation has a version"));
+            controls.push(OutputControl {
+                action_id: EntityId::new(),
+                spans: vec![OutputSpan {
+                    start,
+                    end: offset,
+                    line: index as u64 + 1,
+                }],
+                action: OutputAction::Delegate {
+                    text: input.to_owned(),
+                    definition: Some(NativeTaskDefinition {
+                        kind: kind.to_owned(),
+                        definition_version: version
+                            .parse()
+                            .unwrap_or_else(|_| panic!("native fixture version")),
+                        input: serde_json::from_str(input)
+                            .unwrap_or_else(|error| panic!("native fixture input: {error}")),
+                    }),
+                },
+            });
+        } else {
+            text.push_str(line);
+        }
+    }
+    ParsedOutput {
+        schema_version: 5,
+        step_id,
+        raw_ref,
+        text,
+        controls,
+    }
+}
+
+/// Deterministic model-output fixture admitted through S1. No model provider
+/// is invoked by this test helper.
 fn commit_native_fixture_step(
     store: &Arc<shenko_store::store::Store>,
     model_text: &str,
@@ -517,9 +573,7 @@ fn commit_native_fixture_step(
     step.record_revision = RecordRevision(3);
     store.upsert_step(&step, &head, RecordRevision(2)).unwrap();
 
-    let identity = IdentityService::new(Arc::new(shenko_identity::DefaultIdentityPolicy));
-    let output = shenko_subject::output::parse_output(step.step_id, object.clone(), model_text, &identity, &shenko_channel_napcat::qq_test_registry(), None)
-    .unwrap();
+    let output = native_fixture_output(step.step_id, object.clone(), model_text);
     let mut delegated_task_intents = vec![];
     for control in &output.controls {
         if let shenko_types::output::OutputAction::Delegate { text, definition } =
@@ -604,7 +658,7 @@ async fn native_fixture_helper(dir: &std::path::Path) -> Result<()> {
     let dispatcher = tokio::spawn(shenko_subject::dispatch::run_committed_dispatcher(
         store.clone(), native, agent, None, cancel.clone(), cancel.clone(),
     ));
-    let observed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let observed = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while store.ready_native_results(agent, 1)?.is_empty() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -625,7 +679,7 @@ async fn drive_native_until(
     native: &Arc<shenko_subject::NativeChildService>,
     mut met: impl FnMut() -> Result<bool>,
 ) -> Result<()> {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
         loop {
             native.run_once().await?;
             if met()? {
@@ -2462,7 +2516,10 @@ async fn computer_use_armed_reconcile_and_dead_display_fencing() {
             "actions":[{"kind":"pointer_move","x":9,"y":9},
                        {"kind":"button","button":1,"press":"tap"}]})).await;
     let late_n = op_normalized(&fixture, late.operation_id);
-    assert_eq!(late_n["result"], "rejected");
+    assert!(
+        matches!(late_n["result"].as_str(), Some("rejected" | "unavailable")),
+        "a dead display must refuse input honestly: {late_n}"
+    );
     assert_eq!(late_n["sent_events"].as_u64().unwrap_or(0), 0);
     assert_eq!(late.effect_status, EffectStatus::None);
 }

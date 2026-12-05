@@ -13,6 +13,7 @@ pub(crate) struct RuntimeState {
     pub(crate) authority_heartbeat: Option<tokio::task::JoinHandle<Result<()>>>,
     pub(crate) model_health_monitor: Option<tokio::task::JoinHandle<()>>,
     pub(crate) hook_pump: Option<tokio::task::JoinHandle<()>>,
+    pub(crate) installed_wasi_watcher: Option<tokio::task::JoinHandle<Result<()>>>,
     pub(crate) inference: Option<crate::runtime_inference::InferenceTask>,
     pub(crate) native_child: Option<Arc<shenko_subject::NativeChildService>>,
     pub(crate) startup_pause_applied: bool,
@@ -87,6 +88,14 @@ pub(crate) async fn run(
                 Err(error) => error.context(format!("{name} teardown also failed: {cleanup}")),
             });
         }
+    }
+    if let Some(worker) = state.installed_wasi_watcher.take()
+        && let Err(cleanup) = worker.await
+    {
+        result = Err(match result {
+            Ok(()) => anyhow::Error::from(cleanup).context("installed WASI watcher teardown failed"),
+            Err(error) => error.context(format!("installed WASI watcher teardown also failed: {cleanup:#}")),
+        });
     }
     // Start's cancellation guard has stopped observations on every normal or
     // error exit. Join their last blocking write before runtime/owner teardown.

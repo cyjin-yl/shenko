@@ -1,4 +1,4 @@
-//! `config.manage` — configuration through conversation (R133).
+//! `config.manage` — configuration through conversation (R133, R099).
 //!
 //! The subject changes its own configuration the same way the panel does:
 //! through the one [`ConfigService`], over the same durable change ledger, with
@@ -6,7 +6,8 @@
 //! saved desired revision from consumer adoption. Nothing here writes a second
 //! configuration store and nothing here asks a human to approve a change:
 //! `apply` commits the intent and records its receipt, and the consumers report
-//! what they actually run.
+//! what they actually run. `compensate` restores an earlier apply's sealed base
+//! as a new linked operation and revision; it never rewrites the original.
 //!
 //! The actor is derived from the delegated native task, never from the model's
 //! input. The origin identity is the operation, so a recovered attempt resolves
@@ -26,8 +27,9 @@ use shenko_kernel::task::{
 use shenko_types::{
     commit::CommitRef,
     effect::{
-        CheckpointContract, EffectContract, EffectContractBuilder, GuaranteeBasis,
-        IdempotencyGuarantee, LifecycleContract, ResourceAccess,
+        CheckpointContract, CompensationContract, EffectActionKind, EffectContract,
+        EffectContractBuilder, GuaranteeBasis, IdempotencyGuarantee, LifecycleContract,
+        ResourceAccess,
     },
     evidence::{DecodeStatus, EvidenceReceipt},
     ids::*,
@@ -37,10 +39,10 @@ use shenko_types::{
 };
 
 use crate::config_service::{
-    ConfigActor, ConfigApplyRequest, ConfigError, ConfigService,
+    ConfigActor, ConfigApplyRequest, ConfigCompensateRequest, ConfigError, ConfigService,
 };
 
-const CONTRACT: &[u8] = b"shenko.config.manage/v1: discover, read, preview and apply the installation's registered configuration namespaces through the one ConfigService; actor derived from the delegated native task; no second config store, no approval gate";
+const CONTRACT: &[u8] = b"shenko.config.manage/v1: discover, read, preview, apply and compensate the installation's registered configuration namespaces through the one ConfigService; compensation restores an earlier apply's sealed base as a new change; actor derived from the delegated native task; no second config store, no approval gate";
 const MAX_NORMALIZED_BYTES: usize = 480 * 1024;
 const MAX_NAME_BYTES: usize = 128;
 
@@ -72,6 +74,13 @@ pub enum ConfigOp {
         desired: Value,
         #[serde(default)]
         expected_base_revision: Option<u64>,
+    },
+    /// Restore the base snapshot of an earlier apply as a new change. The
+    /// original apply and its receipt remain immutable history.
+    Compensate {
+        namespace: String,
+        logical_key: String,
+        original_operation_id: EntityId,
     },
     /// Reconcile configuration intents whose apply lost its process. Nothing is
     /// re-applied: the namespace's handler is asked only what it runs now, and
@@ -148,11 +157,17 @@ impl ConfigHandler {
         let op: ConfigOp = serde_json::from_value(input).context("config_manage_input_invalid")?;
         validate_op(&op)?;
         let delegation_ref = self.seal(&invocation.authority, "config-delegation")?;
+        let origin_identity = match &op {
+            ConfigOp::Compensate { .. } => {
+                format!("config-compensation/{}", invocation.operation_id)
+            }
+            _ => format!("config-operation/{}", invocation.operation_id),
+        };
         Ok(FrozenConfigInput {
             schema_version: 1,
             agent_id: invocation.task.agent_id,
             task_id: invocation.task.task_id,
-            origin_identity: format!("config-operation/{}", invocation.operation_id),
+            origin_identity,
             delegation_ref,
             op,
         })
@@ -177,7 +192,15 @@ impl ConfigHandler {
         &self,
         invocation: &NativeTaskInvocation,
         input_ref: ObjectRef,
+        frozen: &FrozenConfigInput,
     ) -> Result<(OperationRecord, AttemptRecord)> {
+        let (operation_name, compensates) = match &frozen.op {
+            ConfigOp::Compensate {
+                original_operation_id,
+                ..
+            } => ("config.manage.compensate.v1", Some(*original_operation_id)),
+            _ => ("config.manage.v1", None),
+        };
         let artifact_digest = shenko_kernel::native_artifact::native_artifact_digest()?;
         let bindings = ResourceBindings {
             provider: "store.config_entries.write/delegated_subject/v1".into(),
@@ -216,7 +239,7 @@ impl ConfigHandler {
             record_revision: RecordRevision(0),
             task_id: invocation.task_invocation.task_id,
             logical_key: "native-handler".into(),
-            operation_name: "config.manage.v1".into(),
+            operation_name: operation_name.into(),
             input_schema_version: 1,
             output_schema_version: 1,
             input_digest: input_ref.digest.clone(),
@@ -237,7 +260,7 @@ impl ConfigHandler {
             outcome_conflict: false,
             effect_status: EffectStatus::None,
             retry_of: None,
-            compensates: None,
+            compensates,
             possible_duplicate_of: vec![],
             prepared_commit: zero,
             evidence_through: None,
@@ -322,6 +345,89 @@ impl ConfigHandler {
                     effect: EffectStatus::None,
                 },
             },
+            ConfigOp::Compensate {
+                namespace,
+                logical_key,
+                original_operation_id,
+            } => {
+                let request = ConfigCompensateRequest {
+                    namespace: namespace.clone(),
+                    logical_key: logical_key.clone(),
+                    original_origin_identity: format!(
+                        "config-operation/{}",
+                        original_operation_id
+                    ),
+                    origin_identity: frozen.origin_identity.clone(),
+                    actor: ConfigActor::Subject {
+                        task_id: frozen.task_id,
+                        delegation_ref: Some(frozen.delegation_ref.clone()),
+                    },
+                    coordinating_task_id: Some(frozen.task_id),
+                };
+                match self.service.compensate(request) {
+                    Ok(compensated) => {
+                        let state = compensated.change.state.clone();
+                        let effect = compensated.effect_status();
+                        let applied_cleanly = state == "applied";
+                        Observation {
+                            result: json!({
+                                "schema_version": 1,
+                                "status": if !applied_cleanly {
+                                    "recorded"
+                                } else if compensated.replayed {
+                                    "replayed"
+                                } else {
+                                    "compensated"
+                                },
+                                "op": "compensate",
+                                "replayed": compensated.replayed,
+                                "effect_status": effect,
+                                "original_operation_id": original_operation_id,
+                                "change": compensated.change,
+                                "next": if applied_cleanly {
+                                    "the base value is restored as a new revision; the original apply and its receipt remain unchanged"
+                                } else {
+                                    "the compensation's namespace effect is unknown: read or recover this compensation intent; do not compensate again to force a result"
+                                },
+                            }),
+                            outcome: if applied_cleanly {
+                                OperationOutcome::Succeeded
+                            } else {
+                                OperationOutcome::Failed
+                            },
+                            effect,
+                        }
+                    }
+                    Err(error) => {
+                        let effect = error.apply_effect_status();
+                        let refused = effect == EffectStatus::None;
+                        let change_id = match &error {
+                            ConfigError::ApplyUnsettled { change_id, .. } => Some(*change_id),
+                            _ => None,
+                        };
+                        Observation {
+                            result: if refused {
+                                rejected("compensate", &error)
+                            } else {
+                                json!({
+                                    "schema_version": 1, "status": "unknown", "op": "compensate",
+                                    "code": error.code(), "error": error.to_string(),
+                                    "change_id": change_id, "origin_identity": frozen.origin_identity,
+                                    "original_operation_id": original_operation_id,
+                                    "effect_status": effect,
+                                    "note": "the compensation's namespace effect could not be settled; preserve this operation and origin, read or recover its durable change, and do not compensate again",
+                                })
+                            },
+                            outcome: if refused {
+                                OperationOutcome::Succeeded
+                            } else {
+                                OperationOutcome::Failed
+                            },
+                            effect,
+                        }
+                    }
+                }
+            }
             ConfigOp::Apply {
                 namespace,
                 logical_key,
@@ -525,7 +631,8 @@ impl ConfigHandler {
             .context("config_task_origin_is_outside_current_subject_branch")?;
         let frozen = self.freeze(std::mem::take(&mut invocation.input), &invocation)?;
         let input_ref = self.seal(&frozen, "config-frozen-input")?;
-        let (mut operation, mut attempt) = self.operation_parts(&invocation, input_ref)?;
+        let (mut operation, mut attempt) =
+            self.operation_parts(&invocation, input_ref, &frozen)?;
         if let Some(existing) = self.store.arm_native_operation_for_dispatch(
             &invocation.task_invocation,
             &mut operation,
@@ -557,6 +664,11 @@ fn validate_op(op: &ConfigOp) -> Result<()> {
             validate_name("logical_key", logical_key)
         }
         ConfigOp::Preview {
+            namespace,
+            logical_key,
+            ..
+        }
+        | ConfigOp::Compensate {
             namespace,
             logical_key,
             ..
@@ -605,7 +717,7 @@ impl NativeTaskHandler for ConfigHandler {
             role_revision: "native-config-manager/1".into(),
             authority_refs: vec!["store.config_entries.write/delegated_subject/v1".into()],
             prompt_section: Some(
-                "config.manage/v1 管理安装自身的配置。{\"op\":\"discover\"} 列出已注册命名空间及其键；{\"op\":\"read\",\"namespace\":\"…\",\"logical_key\":\"…\"} 读保存的 desired、各消费者已采用的 revision、当前实际运行值，以及该键是否有被中断的 apply；{\"op\":\"preview\",\"namespace\":\"…\",\"logical_key\":\"…\",\"desired\":…} 只看候选，不保存；{\"op\":\"apply\",…,\"desired\":…,\"expected_base_revision\":N} 提交持久修改并取得回执与 adoption；{\"op\":\"recover\",…} 只对账被中断的 apply（可带 namespace 与 logical_key，或都不带），它不重新执行命名空间的 apply 合同。保存值、消费者采用值和健康是三个不同事实：apply 返回 applied 表示消费者已采用该 revision，不表示服务一定健康。同一意图重复提交返回原回执（replayed）。expected_base_revision 不匹配返回 BASE_CONFIG_STALE，应先重新读取再决定新值；不得擅自把 stale 当成覆盖许可。若返回 saved 但无回执，说明那次 apply 的进程已经消失而效果未知：先 read 或 recover 取得对账结果，消费者现在报告的值只是现状，不证明是那次修改造成的；不要靠重复同一意图去逼出结果，需要改变时用新的意图。对账结果 unknown 不填默认置信，也不冒充已生效。普通配置改动不需要人类审批；管理员身份与凭据不能由本工具设置。"
+                "config.manage/v1 管理安装自身的配置。{\"op\":\"discover\"} 列出已注册命名空间及其键；{\"op\":\"read\",\"namespace\":\"…\",\"logical_key\":\"…\"} 读保存的 desired、各消费者已采用的 revision、当前实际运行值，以及该键是否有被中断的 apply；{\"op\":\"preview\",\"namespace\":\"…\",\"logical_key\":\"…\",\"desired\":…} 只看候选，不保存；{\"op\":\"apply\",…,\"desired\":…,\"expected_base_revision\":N} 提交持久修改并取得回执与 adoption；{\"op\":\"compensate\",\"namespace\":\"…\",\"logical_key\":\"…\",\"original_operation_id\":\"…\"} 把一次既有 apply 封存的 base 作为新的修改恢复，它生成新的 revision 与回执，不改写原操作，也不能补偿另一条补偿；{\"op\":\"recover\",…} 只对账被中断的 apply（可带 namespace 与 logical_key，或都不带），它不重新执行命名空间的 apply 合同。保存值、消费者采用值和健康是三个不同事实：apply 返回 applied 表示消费者已采用该 revision，不表示服务一定健康。同一意图重复提交返回原回执（replayed）。expected_base_revision 不匹配返回 BASE_CONFIG_STALE，应先重新读取再决定新值；不得擅自把 stale 当成覆盖许可。若返回 saved 但无回执，说明那次 apply 的进程已经消失而效果未知：先 read 或 recover 取得对账结果，消费者现在报告的值只是现状，不证明是那次修改造成的；不要靠重复同一意图去逼出结果，需要改变时用新的意图。对账结果 unknown 不填默认置信，也不冒充已生效。普通配置改动不需要人类审批；管理员身份与凭据不能由本工具设置。"
                     .into(),
             ),
         })
@@ -645,6 +757,41 @@ impl NativeTaskHandler for ConfigHandler {
                 receipt_readable_after_removal: true,
             })
             .basis(GuaranteeBasis::ClaimOnly)
+            .action(EffectActionKind::Compensate)
+            .compensation(CompensationContract {
+                compensation_operation: "config.manage.compensate.v1".into(),
+                preconditions: vec![
+                    "the original apply and its sealed base snapshot remain readable".into(),
+                    "the original operation is an apply, never another compensation".into(),
+                ],
+                may_fail: true,
+                leaves_traces: true,
+            })
+            .build(),
+            EffectContractBuilder::new(
+                descriptor.implementation_ref.plugin_id,
+                descriptor.implementation(),
+                "config.manage.compensate.v1",
+                descriptor.definition_version,
+            )
+            .resource("store_config_entries", "installation", ResourceAccess::ReadWrite)
+            .idempotency(IdempotencyGuarantee::Strict {
+                key_namespace: "config-compensation".into(),
+                max_age_secs: 30 * 24 * 60 * 60,
+            })
+            .checkpoint(CheckpointContract {
+                capturable: vec!["the compensation revision and its change record".into()],
+                excluded: vec!["a consumer's in-memory value after a restart".into()],
+                coordinated: false,
+                consistency: "the compensation revision and its change record commit together".into(),
+            })
+            .lifecycle(LifecycleContract {
+                on_upgrade: "the definition is replaced; the original apply and the compensation stay readable".into(),
+                on_uninstall: "the definition is withdrawn; both revisions stay durable and consumers keep their adopted revision".into(),
+                on_crash: "a compensation commits together with the process that owns its apply attempt; once that owner is provably gone it is reconciled from the consumer's report into an unknown receipt, never by re-running the compensation contract".into(),
+                receipt_readable_after_removal: true,
+            })
+            .basis(GuaranteeBasis::ClaimOnly)
             .build(),
         ])
     }
@@ -660,7 +807,11 @@ impl NativeTaskHandler for ConfigHandler {
     ) -> Result<OperationRecord> {
         let operation = self.store.external_operation(operation_id)?;
         ensure!(
-            operation.task_id == task.task_id && operation.operation_name == "config.manage.v1",
+            operation.task_id == task.task_id
+                && matches!(
+                    operation.operation_name.as_str(),
+                    "config.manage.v1" | "config.manage.compensate.v1"
+                ),
             "original_operation_contract_mismatch"
         );
         if operation.state == OperationState::Resolved {

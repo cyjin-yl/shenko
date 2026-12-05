@@ -264,6 +264,22 @@ pub struct ConfigApplyRequest {
     pub coordinating_task_id: Option<EntityId>,
 }
 
+/// Restore the base snapshot of an earlier configuration apply as a new,
+/// independently identified change. The original change and receipt remain
+/// immutable history; compensation never rewrites them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigCompensateRequest {
+    pub namespace: String,
+    pub logical_key: String,
+    /// The original apply's durable origin identity.
+    pub original_origin_identity: String,
+    /// This compensation's own idempotency identity.
+    pub origin_identity: String,
+    pub actor: ConfigActor,
+    pub coordinating_task_id: Option<EntityId>,
+}
+
 /// The durable result of one apply attempt.
 ///
 /// `replayed` is the honest answer to a repeated intent: the pair
@@ -338,6 +354,12 @@ pub enum ConfigError {
     LogicalKeyReused(String),
     #[error("CONFIG_DENIED: {0}")]
     Denied(String),
+    #[error("CONFIG_COMPENSATION_UNKNOWN: {0}")]
+    CompensationUnknown(String),
+    #[error("CONFIG_COMPENSATION_BASE_MISSING: {0}")]
+    CompensationBaseMissing(String),
+    #[error("CONFIG_COMPENSATION_CHAINED: {0}")]
+    CompensationChained(String),
     #[error("CONFIG_INTERNAL: {0}")]
     Internal(String),
     #[error("CONFIG_APPLY_UNSETTLED: change {change_id}: {detail}")]
@@ -357,6 +379,9 @@ impl ConfigError {
             Self::BaseConfigStale(_) => "BASE_CONFIG_STALE",
             Self::LogicalKeyReused(_) => "CONFIG_LOGICAL_KEY_REUSED",
             Self::Denied(_) => "CONFIG_DENIED",
+            Self::CompensationUnknown(_) => "CONFIG_COMPENSATION_UNKNOWN",
+            Self::CompensationBaseMissing(_) => "CONFIG_COMPENSATION_BASE_MISSING",
+            Self::CompensationChained(_) => "CONFIG_COMPENSATION_CHAINED",
             Self::Internal(_) => "CONFIG_INTERNAL",
             Self::ApplyUnsettled { .. } => "CONFIG_APPLY_UNSETTLED",
         }
@@ -371,6 +396,9 @@ impl ConfigError {
             | Self::BaseConfigStale(_)
             | Self::LogicalKeyReused(_)
             | Self::Denied(_) => EffectStatus::None,
+            Self::CompensationUnknown(_)
+            | Self::CompensationBaseMissing(_)
+            | Self::CompensationChained(_) => EffectStatus::None,
             Self::ApplyUnsettled { effect_status: EffectStatus::None, .. } => EffectStatus::None,
             Self::Internal(_) | Self::ApplyUnsettled { .. } => EffectStatus::Unknown,
         }
@@ -786,6 +814,61 @@ impl ConfigService {
         Ok(ConfigApplyResult {
             change: settled,
             replayed: false,
+        })
+    }
+
+    /// Compensate one earlier apply by restoring its sealed base value.
+    ///
+    /// This is a new configuration intent, not a rollback of the original
+    /// row. It deliberately uses the ordinary apply path so revision,
+    /// adoption, receipt and crash semantics stay identical to every other
+    /// configuration change.
+    pub fn compensate(
+        &self,
+        request: ConfigCompensateRequest,
+    ) -> Result<ConfigApplyResult, ConfigError> {
+        if !request.origin_identity.starts_with("config-compensation/") {
+            return Err(ConfigError::Denied(format!(
+                "CONFIG_COMPENSATION_ORIGIN: a compensation identity must live in the config-compensation namespace, got '{}'",
+                request.origin_identity
+            )));
+        }
+        let original = self
+            .store
+            .config_change_by_origin(
+                &request.original_origin_identity,
+                &request.logical_key,
+            )?
+            .ok_or_else(|| {
+                ConfigError::CompensationUnknown(format!(
+                    "no apply exists for origin '{}' and key '{}/{}'",
+                    request.original_origin_identity, request.namespace, request.logical_key
+                ))
+            })?;
+        if original.namespace != request.namespace {
+            return Err(ConfigError::CompensationUnknown(
+                "the original apply belongs to another namespace".into(),
+            ));
+        }
+        if original.origin_identity.starts_with("config-compensation/") {
+            return Err(ConfigError::CompensationChained(
+                "a compensation cannot be compensated".into(),
+            ));
+        }
+        let base_ref = original.base_snapshot_ref.as_ref().ok_or_else(|| {
+            ConfigError::CompensationBaseMissing(
+                "the original apply did not seal a base value".into(),
+            )
+        })?;
+        let desired = self.read_sealed(base_ref)?;
+        self.apply(ConfigApplyRequest {
+            namespace: request.namespace,
+            logical_key: request.logical_key,
+            origin_identity: request.origin_identity,
+            actor: request.actor,
+            desired,
+            expected_base_revision: None,
+            coordinating_task_id: request.coordinating_task_id,
         })
     }
 

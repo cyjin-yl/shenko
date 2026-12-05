@@ -9,11 +9,13 @@ use shenko_types::{
     commit::CommitRef,
     evidence::EvidenceReceipt,
     ids::*,
+    inbox::{CHILD_DIALOGUE_SOURCE, InboxEvent, InboxEventKind},
     object::{Digest, ObjectRef},
     operation::*,
-    subject::{SubjectBranchHead, SubjectMode},
+    subject::{SubjectBranchHead, SubjectMode, SubjectStep},
     task::*,
 };
+use shenko_types::error::ShenkoError;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub(crate) const SCHEMA: &str = r#"
@@ -24,6 +26,12 @@ CREATE TABLE IF NOT EXISTS task_results(
 );
 CREATE INDEX IF NOT EXISTS task_results_agent ON task_results(agent_id,commit_seq,result_id);
 CREATE INDEX IF NOT EXISTS inbox_task_result_ready ON inbox_events(agent_id,kind,consumed,event_id);
+CREATE TABLE IF NOT EXISTS child_subject_dialogue(
+ message_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, event_id TEXT NOT NULL,
+ payload TEXT NOT NULL, decision_ref TEXT NOT NULL, state TEXT NOT NULL,
+ created_seq INTEGER NOT NULL, updated_seq INTEGER NOT NULL, result_ref TEXT);
+CREATE INDEX IF NOT EXISTS child_subject_dialogue_agent
+ ON child_subject_dialogue(agent_id,state,updated_seq,message_id);
 "#;
 
 pub const NATIVE_INPUT: &str = "native_input";
@@ -85,6 +93,9 @@ pub struct DialogueDelivery {
 /// delivers the same message twice.
 pub const PEER_OUTBOX: &str = "child_peer_outbox";
 
+/// The task memo that records child-to-subject dialogue outcomes.
+pub const SUBJECT_OUTBOX: &str = "child_subject_outbox";
+
 /// What became of one message a child sent to a peer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerSend {
@@ -121,6 +132,56 @@ pub struct PeerMessage {
     /// Why the name resolved to no recipient, as a reason code.
     pub unresolved_reason: Option<String>,
     pub message: String,
+}
+
+/// One message a finite child addresses to its subject. The runtime resolves
+/// no recipient: the sender's own task binding is the only possible subject.
+#[derive(Debug, Clone)]
+pub struct ChildSubjectMessage {
+    pub message_id: EntityId,
+    pub sender_task_id: EntityId,
+    /// The child's sealed step operation that authored the message.
+    pub sender_step_id: EntityId,
+    pub sender_role_revision: String,
+    pub step_index: u32,
+    pub in_reply_to: Option<EntityId>,
+    /// A prior question this message explicitly replaces. The prior fact is
+    /// retained and marked superseded only if the subject has not processed it.
+    pub supersedes: Option<EntityId>,
+    pub message: String,
+    pub attachments: Vec<ObjectRef>,
+}
+
+/// The durable envelope presented to the subject for one child message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubjectDialogueMessage {
+    pub schema_version: u32,
+    pub message_id: EntityId,
+    pub event_id: EntityId,
+    pub agent_id: EntityId,
+    pub sender_task_id: EntityId,
+    pub sender_step_id: EntityId,
+    pub sender_role_revision: String,
+    pub sender_task_revision: u64,
+    pub conversation_id: EntityId,
+    pub in_reply_to: Option<EntityId>,
+    pub supersedes: Option<EntityId>,
+    pub source: String,
+    pub attachments: Vec<ObjectRef>,
+    pub message: String,
+    /// `received`, `delivered`, `processed` or `superseded`.
+    pub state: String,
+    pub state_history: Vec<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// What became of one child-to-subject message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubjectSend {
+    pub message_id: EntityId,
+    /// `delivered`, or `undelivered` with a stable reason code.
+    pub state: String,
+    pub reason: Option<String>,
 }
 
 /// Atomic send-boundary transition recorded in the task ledger itself.
@@ -324,6 +385,224 @@ impl Store {
             .map(|value| serde_json::from_value(value.clone()))
             .transpose()?
             .unwrap_or_default())
+    }
+
+    /// What became of the messages this child sent to its subject.
+    pub fn subject_outbox(&self, task_id: EntityId) -> Result<Vec<SubjectSend>> {
+        let task = self.external_task(task_id)?;
+        Ok(task
+            .memos
+            .get(SUBJECT_OUTBOX)
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()?
+            .unwrap_or_default())
+    }
+
+    /// Deliver one finite child's message to its subject inbox and record the
+    /// outcome on the sender in the same transaction. The deterministic
+    /// message id is the idempotency key; the subject's later non-deferred
+    /// disposition is the only transition to `processed`.
+    pub fn deliver_child_subject_dialogue(
+        &self,
+        ctx: &TaskInvocation,
+        message: &ChildSubjectMessage,
+    ) -> Result<SubjectSend> {
+        if let Some(done) = self.subject_outbox(message.sender_task_id)?
+            .into_iter()
+            .find(|sent| sent.message_id == message.message_id)
+        {
+            return Ok(done);
+        }
+        ensure!(ctx.task_id == message.sender_task_id, "subject dialogue invocation task mismatch");
+        ensure!(!message.message.trim().is_empty(), "empty subject dialogue message");
+        ensure!(message.message.len() <= MAX_CHILD_DIALOGUE_BYTES, "subject dialogue message too large");
+        let sender = self.external_task(message.sender_task_id)?;
+        let dialogue = SubjectDialogueMessage {
+            schema_version: 1,
+            message_id: message.message_id,
+            event_id: message.message_id,
+            agent_id: sender.agent_id,
+            sender_task_id: message.sender_task_id,
+            sender_step_id: message.sender_step_id,
+            sender_role_revision: message.sender_role_revision.clone(),
+            sender_task_revision: sender.record_revision.0,
+            conversation_id: message.sender_task_id,
+            in_reply_to: message.in_reply_to,
+            supersedes: message.supersedes,
+            source: CHILD_DIALOGUE_SOURCE.to_string(),
+            attachments: message.attachments.clone(),
+            message: message.message.clone(),
+            state: "delivered".into(),
+            state_history: vec!["received".into(), "delivered".into()],
+            created_at: chrono::Utc::now(),
+        };
+        let event = InboxEvent {
+            event_id: message.message_id,
+            kind: InboxEventKind::SystemEvent,
+            payload: serde_json::to_value(&dialogue)?,
+            created_at: dialogue.created_at,
+            source: CHILD_DIALOGUE_SOURCE.to_string(),
+        };
+        let event_json = serde_json::to_value(&event)?;
+        crate::external::validate_original_event(
+            event.event_id,
+            "system_event",
+            CHILD_DIALOGUE_SOURCE,
+            &event_json,
+        )?;
+        let serialized_event = serde_json::to_string(&event_json)?;
+        let dialogue_ref = self.cas.seal_object(
+            &serde_json::to_vec(&dialogue)?,
+            "application/json",
+            "dialogues",
+            "ChildSubjectDialogue",
+            1,
+        )?.object;
+        let authority = self.reserve_task_control(
+            message.sender_task_id,
+            "subject-dialogue",
+            &serde_json::json!({
+                "kind": "native.subject_dialogue",
+                "invocation": ctx,
+                "message": dialogue,
+                "dialogue_ref": dialogue_ref,
+            }),
+        )?;
+        authority.with_mutation(
+            &self.ledger,
+            || {
+                let mut conn = self.ledger.conn.lock();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let Some(mut sender) = read_task(&tx, message.sender_task_id)? else {
+                    anyhow::bail!("subject dialogue sender does not exist");
+                };
+                let mut outbox: Vec<SubjectSend> = sender
+                    .memos
+                    .get(SUBJECT_OUTBOX)
+                    .map(|value| serde_json::from_value(value.clone()))
+                    .transpose()?
+                    .unwrap_or_default();
+                if let Some(done) = outbox.iter().find(|sent| sent.message_id == message.message_id) {
+                    return Ok(done.clone());
+                }
+                authority.check(&tx, self.capabilities.incarnation, Some(sender.agent_id))?;
+                ensure!(self.native_invocation_current_tx(&tx, &sender, ctx)?,
+                    "stale subject dialogue invocation");
+                ensure!(!memo_flag(&sender, NATIVE_SETTLEMENT_ONLY),
+                    "settlement invocation cannot send a subject dialogue message");
+                ensure!(!message.message.trim().is_empty(), "empty subject dialogue message");
+                ensure!(message.message.len() <= MAX_CHILD_DIALOGUE_BYTES,
+                    "subject dialogue message too large");
+                let seq = self.ledger.allocate_seq(&tx)?;
+                let commit = CommitRef::new(self.ledger.ledger_id(), seq);
+                if let Some(previous) = message.supersedes {
+                    tx.execute(
+                        "UPDATE child_subject_dialogue SET state='superseded',result_ref=?3,updated_seq=?4
+                         WHERE message_id=?1 AND agent_id=?2 AND state='delivered'",
+                        params![
+                            previous.to_string(),
+                            sender.agent_id.to_string(),
+                            format!("superseded by child message:{}", message.message_id),
+                            seq.0 as i64,
+                        ],
+                    )?;
+                }
+                let existing: Option<(String, String, String)> = tx
+                    .query_row(
+                        "SELECT agent_id,source,data FROM inbox_events WHERE event_id=?1",
+                        params![message.message_id.to_string()],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?;
+                if let Some((stored_agent, stored_source, stored_data)) = existing {
+                    ensure!(stored_agent == sender.agent_id.to_string()
+                        && stored_source == CHILD_DIALOGUE_SOURCE
+                        && stored_data == serialized_event,
+                        "subject dialogue event identity conflicts with its durable original");
+                } else {
+                    tx.execute(
+                        "INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data)
+                         VALUES(?1,?2,'system_event',?3,0,?4)",
+                        params![
+                            message.message_id.to_string(),
+                            sender.agent_id.to_string(),
+                            CHILD_DIALOGUE_SOURCE,
+                            serialized_event,
+                        ],
+                    )?;
+                }
+                let existing_dialogue: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT agent_id,payload FROM child_subject_dialogue WHERE message_id=?1",
+                        params![message.message_id.to_string()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                let payload = serde_json::to_string(&dialogue)?;
+                if let Some((stored_agent, stored_payload)) = existing_dialogue {
+                    ensure!(stored_agent == sender.agent_id.to_string() && stored_payload == payload,
+                        "subject dialogue intent identity conflicts with its durable original");
+                } else {
+                    tx.execute(
+                        "INSERT INTO child_subject_dialogue
+                         (message_id,agent_id,event_id,payload,decision_ref,state,created_seq,updated_seq,result_ref)
+                         VALUES(?1,?2,?1,?3,?4,'delivered',?5,?5,NULL)",
+                        params![
+                            message.message_id.to_string(),
+                            sender.agent_id.to_string(),
+                            payload,
+                            serde_json::to_string(&dialogue_ref)?,
+                            seq.0 as i64,
+                        ],
+                    )?;
+                }
+                let outcome = SubjectSend {
+                    message_id: message.message_id,
+                    state: "delivered".into(),
+                    reason: None,
+                };
+                outbox.push(outcome.clone());
+                sender.memos.insert(SUBJECT_OUTBOX.into(), serde_json::to_value(&outbox)?);
+                sender.record_revision = sender.record_revision.next();
+                sender.updated_commit = commit;
+                write_task(&tx, &sender)?;
+                authority.record_admission(&tx, commit)?;
+                child_log(&tx, self, commit, 1)?;
+                tx.commit()?;
+                authority.materialized();
+                Ok(outcome)
+            },
+            storage_failure,
+        )
+    }
+
+    /// Settle child-to-subject messages that this committed step actually
+    /// disposed. Deferred input remains delivered and selectable; a summary,
+    /// delegation or silence is never treated as processing the original.
+    pub(crate) fn settle_child_subject_dialogue(
+        &self,
+        tx: &Transaction<'_>,
+        head: &SubjectBranchHead,
+        step: &SubjectStep,
+        dispositions: &[shenko_types::subject::EventDisposition],
+        seq: u64,
+    ) -> Result<(), ShenkoError> {
+        for disposition in dispositions {
+            if disposition.disposition == shenko_types::subject::Disposition::Deferred {
+                continue;
+            }
+            tx.execute(
+                "UPDATE child_subject_dialogue SET state='processed',result_ref=?3,updated_seq=?4
+                 WHERE message_id=?1 AND agent_id=?2 AND state='delivered'",
+                params![
+                    disposition.event_id.to_string(),
+                    head.agent_id.to_string(),
+                    format!("processed by subject step:{}", step.step_id),
+                    seq as i64,
+                ],
+            ).map_err(crate::store::storage_error)?;
+        }
+        Ok(())
     }
 
     /// Deliver one message from a child to a peer, and record its outcome on

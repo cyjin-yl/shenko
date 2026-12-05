@@ -27,6 +27,7 @@ pub mod plugin_runtime;
 pub mod process_load;
 pub mod store;
 pub mod subject;
+pub mod capability;
 pub mod task;
 pub mod wasm_state;
 
@@ -48,6 +49,7 @@ pub use operation::*;
 pub use plugin_runtime::*;
 pub use store::*;
 pub use subject::*;
+pub use capability::*;
 pub use task::*;
 
 pub mod output;

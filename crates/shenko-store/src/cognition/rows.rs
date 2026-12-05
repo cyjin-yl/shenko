@@ -992,7 +992,35 @@ pub(super) const TABLES: &[TableSpec] = &[
         key: &["intent_id"],
         columns: &[
             "intent_id", "agent_id", "step_id", "state", "sources", "reason",
-            "review_after", "decision_ref", "created_seq",
+            "review_after", "decision_ref", "queue_cursor", "created_seq",
+        ],
+        local_seq: Some("updated_seq"),
+        kind: RowKind::Revisioned,
+    },
+    TableSpec {
+        name: "message_filter_rules",
+        key: &["rule_id"],
+        columns: &[
+            "rule_id", "agent_id", "name", "source_glob", "sender_glob", "contains",
+            "enabled", "decision_ref", "created_seq",
+        ],
+        local_seq: Some("updated_seq"),
+        kind: RowKind::Revisioned,
+    },
+    TableSpec {
+        name: "child_subject_dialogue",
+        key: &["message_id"],
+        columns: &[
+            "message_id", "agent_id", "event_id", "payload", "decision_ref", "state", "created_seq", "result_ref",
+        ],
+        local_seq: Some("updated_seq"),
+        kind: RowKind::Revisioned,
+    },
+    TableSpec {
+        name: "message_filter_events",
+        key: &["event_id"],
+        columns: &[
+            "event_id", "agent_id", "rule_id", "state", "evaluated_seq", "released_seq",
         ],
         local_seq: Some("updated_seq"),
         kind: RowKind::Revisioned,

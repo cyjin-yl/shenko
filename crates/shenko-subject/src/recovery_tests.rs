@@ -27,6 +27,9 @@ mod request_recovery_tests;
 #[path = "subject_attachment_tests.rs"]
 mod subject_attachment_tests;
 
+#[path = "s0_memory_tests.rs"]
+mod s0_memory_tests;
+
 fn fixture() -> (PathBuf, Arc<Store>, EntityId) {
     let dir = std::env::temp_dir().join(format!("shenko-recovery-{}", EntityId::new()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -934,7 +937,7 @@ async fn personality_stays_out_of_the_tool_contract() {
     let native = supervisor.context().try_service::<crate::NativeChildService>().unwrap();
     let _publication = subject.plugin_context.provide(native).unwrap();
     let before = crate::context_projection::prepare_context(&mut subject, &[]).unwrap().unwrap();
-    let name = shenko_types::tool::provider_tool_name("task", "fixture.gated", 1);
+    let name = shenko_types::tool::provider_tool_name("task", "cognition.unit.read", 1);
     let has_tool = |payload: &shenko_broker::request::InferencePayload| payload.tools.iter().any(|tool| tool["function"]["name"] == name);
     assert!(!has_tool(&before.payload));
 
@@ -3064,50 +3067,8 @@ async fn native_identity_replacement_is_bound_to_sealed_request() {
     );
     // The original live request retained its original service until S1, even
     // though Cordis withdrew that service from new consumers.
-    let head = subject.head.clone();
-    let mut step = subject.step.clone();
-    step.state = SubjectStepState::AwaitingModel;
-    step.active_request_id = Some(EntityId::new());
-    step.record_revision = RecordRevision(2);
-    store.upsert_step(&step, &head, RecordRevision(1)).unwrap();
-    step.state = SubjectStepState::ResultRecorded;
-    step.record_revision = RecordRevision(3);
-    step.model_result_ref = Some(
-        store
-            .cas
-            .seal_object(
-                "[identity:name] 岚".as_bytes(),
-                "text/plain",
-                "model_results",
-                "text",
-                1,
-            )
-            .unwrap()
-            .object,
-    );
-    step.model_outcome_ref = Some(
-        store
-            .cas
-            .seal_object(
-                &serde_json::to_vec(&shenko_types::subject::SubjectModelOutcome {
-                    schema_version: 2,
-                    tool_calls: vec![], request_id: step.active_request_id.unwrap(),
-                    result_ref: step.model_result_ref.clone().unwrap(),
-                    stop_reason: "end_turn".into(),
-                    raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(),
-                    usage: None,
-                })
-                .unwrap(),
-                "application/json",
-                "model_outcomes",
-                "SubjectModelOutcome",
-                2,
-            )
-            .unwrap()
-            .object,
-    );
-    store.upsert_step(&step, &head, RecordRevision(2)).unwrap();
-    subject.step = step;
+    let body = chat_body("", &[("identity", serde_json::json!({"field":"name","value":"岚"}))]);
+    record_result_with_response(&store, &mut subject, "", &body);
     execute_step(1, &[], &mut subject, &close)
         .await
         .unwrap();
@@ -3125,6 +3086,20 @@ async fn native_identity_replacement_is_bound_to_sealed_request() {
     assert!(!next.payload.system_prompt.contains("你还没有名字"));
     second.dispose().await.unwrap();
     assert!(ctx.try_service::<IdentityService>().is_err());
+}
+
+fn chat_body(text: &str, calls: &[(&str, serde_json::Value)]) -> String {
+    let calls: Vec<_> = calls.iter().enumerate().map(|(index, (name, arguments))| {
+        serde_json::json!({"id":format!("call_{index}"),"type":"function","function":{
+            "name":name,"arguments":arguments.to_string()}})
+    }).collect();
+    let mut message = serde_json::json!({"role":"assistant", "content":text});
+    let reason = if calls.is_empty() { "stop" } else {
+        message["tool_calls"] = calls.into();
+        "tool_calls"
+    };
+    serde_json::json!({"choices":[{"message":message,"finish_reason":reason}],
+        "usage":{"prompt_tokens":23,"completion_tokens":11}}).to_string()
 }
 
 /// Feed one already-recorded model result through the real S1 admission path.
@@ -3729,7 +3704,7 @@ impl shenko_kernel::task::NativeTaskHandler for GatedHandler {
 
     fn descriptor(&self) -> anyhow::Result<shenko_kernel::task::NativeTaskDescriptor> {
         Ok(shenko_kernel::task::NativeTaskDescriptor {
-            kind: "fixture.gated".into(),
+            kind: "cognition.unit.read".into(),
             definition_version: 1,
             implementation_ref: shenko_types::task::ImplementationRef {
                 plugin_id: Self::plugin_id(),
@@ -3857,7 +3832,7 @@ async fn a_slow_child_never_blocks_a_finished_childs_result_projection() {
         &mut subject,
         1,
         &[],
-        "[delegate:fixture.gated:1] {\"hold\":true}\n[delegate:fixture.gated:1] {\"hold\":false}\n已分别委派两个有限 child。",
+        "[delegate:cognition.unit.read:1] {\"hold\":true}\n[delegate:cognition.unit.read:1] {\"hold\":false}\n已分别委派两个有限 child。",
     )
     .await;
     // Identify the two committed children by their frozen definition input;
@@ -3985,7 +3960,7 @@ async fn an_unresolved_reconciliation_wave_cannot_starve_a_later_ready_child() {
     store.start_subject_dispatcher().unwrap();
     let mut subject = state(store.clone(), agent).unwrap();
     let wave = (0..8)
-        .map(|n| format!("[delegate:fixture.gated:1] {{\"unresolved\":true,\"n\":{n}}}"))
+        .map(|n| format!("[delegate:cognition.unit.read:1] {{\"unresolved\":true,\"n\":{n}}}"))
         .collect::<Vec<_>>()
         .join("\n");
     commit_output(&store, &mut subject, 1, &[], &format!("{wave}\n八个 child 持续对账中。"))
@@ -3998,7 +3973,7 @@ async fn an_unresolved_reconciliation_wave_cannot_starve_a_later_ready_child() {
         &mut subject,
         2,
         &[],
-        "[delegate:fixture.gated:1] {\"hold\":false}\n再委派一个立即可完成的 child。",
+        "[delegate:cognition.unit.read:1] {\"hold\":false}\n再委派一个立即可完成的 child。",
     )
     .await;
 
@@ -4129,7 +4104,7 @@ async fn stop_joins_workers_even_while_a_service_handle_is_retained() {
         &mut subject,
         1,
         &[],
-        &format!("[delegate:fixture.gated:1] {}\n委派一个会被门控的 child。", serde_json::json!({
+        &format!("[delegate:cognition.unit.read:1] {}\n委派一个会被门控的 child。", serde_json::json!({
             "hold":true, "blocking_stop_marker":stopped,
         })),
     )
@@ -4224,7 +4199,7 @@ async fn catalog_publication_does_not_recover_or_fence_a_live_dispatcher() {
     store.start_subject_dispatcher().unwrap();
     let mut subject = state(store.clone(), agent).unwrap();
     commit_output(&store, &mut subject, 1, &[],
-        "[delegate:fixture.gated:1] {\"hold\":true}\nRetain this live effect during discovery.").await;
+        "[delegate:cognition.unit.read:1] {\"hold\":true}\nRetain this live effect during discovery.").await;
     let task = store.native_task_candidates_after(None, 8).unwrap()[0].1.task_id;
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
@@ -4277,7 +4252,7 @@ async fn same_fiber_restart_recovers_aborted_claims_and_reopens_dispatch() {
         &mut subject,
         1,
         &[],
-        "[delegate:fixture.gated:1] {\"hold\":true}\n再起動で中断される child。",
+        "[delegate:cognition.unit.read:1] {\"hold\":true}\n再起動で中断される child。",
     )
     .await;
     let gated = store
@@ -4369,7 +4344,7 @@ async fn same_fiber_restart_recovers_aborted_claims_and_reopens_dispatch() {
         &mut subject,
         2,
         &[],
-        "[delegate:fixture.gated:1] {\"hold\":false}\n再起動後の新規 child。",
+        "[delegate:cognition.unit.read:1] {\"hold\":false}\n再起動後の新規 child。",
     )
     .await;
     let fresh = store
@@ -4427,7 +4402,7 @@ async fn a_single_gated_reconciliation_cannot_block_a_later_ready_child() {
         &mut subject,
         1,
         &[],
-        "[delegate:fixture.gated:1] {\"unresolved\":true}\n先派一个持续对账的 child。",
+        "[delegate:cognition.unit.read:1] {\"unresolved\":true}\n先派一个持续对账的 child。",
     )
     .await;
     let reconciler = store
@@ -4483,7 +4458,7 @@ async fn a_single_gated_reconciliation_cannot_block_a_later_ready_child() {
         &mut subject,
         2,
         &[],
-        "[delegate:fixture.gated:1] {\"hold\":false}\n再派一个立即可完成的 child。",
+        "[delegate:cognition.unit.read:1] {\"hold\":false}\n再派一个立即可完成的 child。",
     )
     .await;
     let ready = store
@@ -4534,10 +4509,10 @@ async fn an_empty_upper_read_with_inserted_page_still_bounds_the_round() -> anyh
     store.start_subject_dispatcher().unwrap();
     let mut subject = state(store.clone(), agent)?;
     let wave = (0..8)
-        .map(|n| format!("[delegate:fixture.gated:1] {{\"unresolved\":true,\"n\":{n}}}"))
+        .map(|n| format!("[delegate:cognition.unit.read:1] {{\"unresolved\":true,\"n\":{n}}}"))
         .collect::<Vec<_>>()
         .join("\n");
-    commit_output(&store, &mut subject, 1, &[], &format!("{wave}\n[delegate:fixture.gated:1] {{\"unresolved\":true,\"n\":8}}\n插入期间到达的一页。"))
+    commit_output(&store, &mut subject, 1, &[], &format!("{wave}\n[delegate:cognition.unit.read:1] {{\"unresolved\":true,\"n\":8}}\n插入期间到达的一页。"))
         .await;
 
     let service = Arc::new(crate::NativeChildService::new(
@@ -5136,125 +5111,18 @@ fn an_unmentioned_input_is_recorded_as_not_acted_on() {
 /// committed with the head, and the store writes the policy in that
 /// transaction. A test that reached for a private table would prove nothing
 /// about the contract the subject actually uses.
-async fn commit_attention_policy(
-    subject: &mut SubjectLoopState,
-    event: &shenko_types::inbox::InboxEvent,
-    policy: AttentionPolicy,
-) {
-    commit_step_with_policy(subject, event, policy, vec![]).await
-}
-
-/// Commit one real S1 step carrying an attention policy and any policy
-/// intents the subject asked for.
-async fn commit_step_with_policy(
-    subject: &mut SubjectLoopState,
-    event: &shenko_types::inbox::InboxEvent,
-    attention: AttentionPolicy,
-    policy_intents: Vec<PolicyIntent>,
-) {
-    let store = Arc::clone(&subject.store);
-    let close = tokio_util::sync::CancellationToken::new();
-    close.cancel();
-    execute_step(1, &[event.clone()], subject, &close).await.unwrap();
-    let head = subject.head.clone();
-    let mut step = subject.step.clone();
-    step.state = SubjectStepState::AwaitingModel;
-    step.active_request_id = Some(EntityId::new());
-    step.record_revision = RecordRevision(2);
-    store.upsert_step(&step, &head, RecordRevision(1)).unwrap();
-    // A real `[dnd]` control line: the grammar is one JSON object, and an
-    // `off` decision names the silenced sources and a review time.
-    let raw = format!(
-        "[dnd] {}",
-        serde_json::json!({
-            "state": match attention.state {
-                AttentionState::Off => "off",
-                AttentionState::Active => "active",
-            },
-            "sources": attention.sources,
-            "reason": attention.reason,
-            "review_after": attention.review_after,
-        })
-    );
-    let raw_ref = store
-        .cas
-        .seal_object(raw.as_bytes(), "text/plain", "model_results", "text", 1)
-        .unwrap()
-        .object;
-    step.state = SubjectStepState::ResultRecorded;
-    step.model_result_ref = Some(raw_ref.clone());
-    step.record_revision = RecordRevision(3);
-    step.model_outcome_ref = Some(
-        store
-            .cas
-            .seal_object(
-                &serde_json::to_vec(&shenko_types::subject::SubjectModelOutcome {
-                    schema_version: 2,
-                    tool_calls: vec![], request_id: step.active_request_id.unwrap(),
-                    result_ref: step.model_result_ref.clone().unwrap(),
-                    stop_reason: "end_turn".into(),
-                    raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(),
-                    usage: None,
-                })
-                .unwrap(),
-                "application/json",
-                "model_outcomes",
-                "SubjectModelOutcome",
-                2,
-            )
-            .unwrap()
-            .object,
-    );
-    store.upsert_step(&step, &head, RecordRevision(2)).unwrap();
-    let output = crate::output::parse_output(
-        step.step_id,
-        raw_ref.clone(),
-        &raw,
-        &subject.identity_service,
-        &subject.channels,
-        None,
-    )
-    .unwrap();
-    let next = EntityId::new();
-    let decision = StepDecision {
-        schema_version: 8,
-        step_id: step.step_id,
-        output,
-        identity_intent: None,
-        input_plan_ref: step.input_plan_ref.clone().unwrap(),
-        model_result_ref: step.model_result_ref.clone(),
-        applied_steering_refs: vec![],
-        event_dispositions: vec![],
-        delegated_task_intents: vec![],
-        child_dialogue_intents: vec![],
-        memory_intents: vec![],
-        publication_intents: vec![],
-        pending_obligations: vec![],
-        attention_policy: Some(attention),
-        policy_intents,
-        evidence_refs: vec![],
-        unknown_acknowledgements: vec![],
-        successor_step_id: next,
-    };
-    step.state = SubjectStepState::Committed;
-    step.record_revision = RecordRevision(4);
-    step.decision_ref = Some(
-        store
-            .cas
-            .seal_object(
-                &serde_json::to_vec(&decision).unwrap(),
-                "application/json",
-                "decisions",
-                "StepDecision",
-                8,
-            )
-            .unwrap()
-            .object,
-    );
-    store
-        .commit_step_and_advance_head(&step, &head, next)
-        .unwrap();
-    subject.head = store.load_subject(subject.agent_id).unwrap().0;
+async fn commit_tools(
+    store: &Arc<Store>, subject: &mut SubjectLoopState, seq: u64,
+    events: &[shenko_types::inbox::InboxEvent], text: &str, calls: &[(&str, serde_json::Value)],
+) -> EntityId {
+    let stop = tokio_util::sync::CancellationToken::new();
+    stop.cancel();
+    execute_step(seq, events, subject, &stop).await.unwrap();
+    let request = super::frozen_input(store, &subject.step).unwrap().request_id;
+    let body = chat_body(text, calls);
+    record_result_with_response(store, subject, text, &body);
+    execute_step(seq, &[], subject, &tokio_util::sync::CancellationToken::new()).await.unwrap().expect("原生工具决定应提交 S1");
+    request
 }
 
 /// AW14: the subject's own attention decision holds a source out of the
@@ -5276,20 +5144,10 @@ async fn a_paused_source_is_held_out_of_the_window() -> anyhow::Result<()> {
 
     // A pause over that source: the event does not enter the window, and the
     // fact is held instead of dropped.
-    let step_id = subject.step.step_id;
-    commit_attention_policy(
-        &mut subject,
-        &event,
-        AttentionPolicy {
-            intent_id: EntityId::new(),
-            state: AttentionState::Off,
-            sources: vec!["napcat".to_string()],
-            reason: "这一类先放着".into(),
-            review_after: Some(chrono::Utc::now() + chrono::Duration::minutes(10)),
-            created_step_id: step_id,
-        },
-    )
-    .await;
+    let review_after = chrono::Utc::now() + chrono::Duration::minutes(10);
+    commit_tools(&store, &mut subject, 1, &[], "", &[("dnd", serde_json::json!({
+        "state":"off", "sources":["napcat"], "reason":"这一类先放着", "review_after":review_after
+    }))]).await;
     let kept = crate::loop_runner::hold_paused_sources(&mut subject, vec![event.clone()]).unwrap();
     assert!(kept.is_empty(), "a paused source does not enter the window");
     assert_eq!(store.inbox_event_original(agent, event.event_id)?.as_ref(), Some(&event));
@@ -5316,21 +5174,10 @@ async fn a_pause_that_ended_releases_the_held_fact() -> anyhow::Result<()> {
         source: "napcat".into(),
         created_at: chrono::Utc::now(),
     };
-    let step_id = subject.step.step_id;
-    commit_attention_policy(
-        &mut subject,
-        &event,
-        AttentionPolicy {
-            intent_id: EntityId::new(),
-            state: AttentionState::Off,
-            sources: vec!["napcat".to_string()],
-            reason: "这一类先放着".into(),
-            // The review time already passed: the pause is over.
-            review_after: Some(chrono::Utc::now() - chrono::Duration::minutes(1)),
-            created_step_id: step_id,
-        },
-    )
-    .await;
+    let review_after = chrono::Utc::now() - chrono::Duration::minutes(1);
+    commit_tools(&store, &mut subject, 1, &[], "", &[("dnd", serde_json::json!({
+        "state":"off", "sources":["napcat"], "reason":"这一类先放着", "review_after":review_after
+    }))]).await;
     let kept = crate::loop_runner::hold_paused_sources(&mut subject, vec![event.clone()]).unwrap();
     assert_eq!(
         kept.len(),
@@ -5339,7 +5186,80 @@ async fn a_pause_that_ended_releases_the_held_fact() -> anyhow::Result<()> {
     );
     assert_eq!(kept[0].event_id, event.event_id);
     store.retain_inbox_event(agent, &event)?;
-    assert_eq!(store.pending_inbox_events(agent, 1)?[0].0, event.event_id);
+    assert!(store.pending_inbox_events(agent, 8)?.iter().any(|(event_id, _)| *event_id == event.event_id));
+    Ok(())
+}
+
+/// AW14/R108: expiry is one durable `dnd.ended` fact. It snapshots the
+/// originals held during the decision, keeps them pending, and is not
+/// duplicated by another poll or a reopen.
+#[tokio::test]
+async fn an_expired_pause_emits_one_durable_summary_without_acknowledging_inputs() -> anyhow::Result<()> {
+    use shenko_types::inbox::{DND_ENDED_KIND, SUBJECT_ATTENTION_SOURCE};
+
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let authoring = message("先安静十分钟");
+    let intent_id = EntityId::new();
+    let created_step_id = subject.step.step_id;
+    let review_after = chrono::Utc::now() + chrono::Duration::seconds(2);
+    commit_attention_policy(
+        &mut subject,
+        &authoring,
+        AttentionPolicy {
+            intent_id,
+            state: AttentionState::Off,
+            sources: vec!["napcat".to_string()],
+            reason: "集中处理当前任务".into(),
+            review_after: Some(review_after),
+            created_step_id,
+        },
+    )
+    .await;
+    let held = shenko_types::inbox::InboxEvent {
+        event_id: EntityId::new(),
+        kind: shenko_types::inbox::InboxEventKind::Message,
+        payload: serde_json::json!({
+            "v": 1,
+            "text": "期间消息",
+            "attachments": [{"id": "image-1", "kind": "image"}],
+        }),
+        source: "napcat".into(),
+        created_at: chrono::Utc::now(),
+    };
+    store.retain_inbox_event(agent, &held)?;
+    assert!(store.pending_inbox_events(agent, 8)?.iter().all(|(event_id, _)| *event_id != held.event_id));
+
+    tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+    assert!(crate::loop_runner::hold_paused_sources(&mut subject, Vec::new())?.is_empty());
+    let expiry_id = EntityId::derived(
+        "subject-attention/dnd-ended/v1",
+        format!("{agent}:{intent_id}").as_bytes(),
+    );
+    let expiry = store.inbox_event_original(agent, expiry_id)?.expect("expiry notice is durable");
+    assert_eq!(expiry.kind, shenko_types::inbox::InboxEventKind::SystemEvent);
+    assert_eq!(expiry.source, SUBJECT_ATTENTION_SOURCE);
+    assert_eq!(expiry.payload["kind"], DND_ENDED_KIND);
+    assert_eq!(expiry.payload["policy_intent_id"], intent_id.to_string());
+    assert_eq!(expiry.payload["count"], 1);
+    assert_eq!(expiry.payload["source_counts"]["napcat"], 1);
+    assert_eq!(expiry.payload["attachment_count"], 1);
+    assert_eq!(expiry.payload["attachment_events"], 1);
+    assert_eq!(expiry.payload["range"]["oldest_event_id"], held.event_id.to_string());
+    assert_eq!(expiry.payload["range"]["newest_event_id"], held.event_id.to_string());
+    assert_eq!(expiry.payload["range"]["limit"], 32);
+    assert_eq!(store.inbox_event_original(agent, held.event_id)?.as_ref(), Some(&held));
+
+    assert!(crate::loop_runner::hold_paused_sources(&mut subject, Vec::new())?.is_empty());
+    assert_eq!(store.inbox_event_original(agent, expiry_id)?.as_ref(), Some(&expiry));
+    let pending = store.pending_inbox_events(agent, 8)?;
+    assert!(pending.iter().any(|(event_id, _)| *event_id == expiry_id));
+    assert!(pending.iter().any(|(event_id, _)| *event_id == held.event_id));
+    let page = store.inbox_events_after(agent, Some(held.event_id), 1)?;
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].0, expiry_id);
+    assert!(store.inbox_events_after(agent, Some(expiry_id), 1)?.is_empty());
+    assert!(store.inbox_events_after(agent, Some(EntityId::new()), 1).is_err());
     Ok(())
 }
 
@@ -5358,27 +5278,11 @@ async fn a_policy_request_is_unbound_and_visible_not_blocked() -> anyhow::Result
         source: "napcat".into(),
         created_at: chrono::Utc::now(),
     };
-    let step_id = subject.step.step_id;
-    let intent_id = EntityId::new();
-    commit_step_with_policy(
-        &mut subject,
-        &event,
-        AttentionPolicy {
-            intent_id: EntityId::new(),
-            state: AttentionState::Active,
-            sources: vec![],
-            reason: "这一轮只处理资源分配".into(),
-            review_after: None,
-            created_step_id: step_id,
-        },
-        vec![PolicyIntent {
-            intent_id,
-            kind: PolicyKind::ResourceShare,
-            description: "把更多算力分给探索任务".into(),
-            target_revision: None,
-        }],
-    )
-    .await;
+    let spec = serde_json::json!({"kind":"resource_share", "description":"把更多算力分给探索任务"});
+    let request_id = commit_tools(&store, &mut subject, 1, &[event], "", &[("policy", spec.clone())]).await;
+    let intent_id = shenko_types::output::ProviderToolCall {
+        id: "call_0".into(), name: "policy".into(), arguments: spec.to_string(),
+    }.action_id(request_id);
 
     // The request is durable and names the gap.
     let unbound = store.unbound_subject_intents(agent, 8).unwrap();
@@ -5411,6 +5315,89 @@ async fn a_policy_request_is_unbound_and_visible_not_blocked() -> anyhow::Result
         suffix.contains("resource_share") || suffix.contains("policy"),
         "the gap names the policy contract: {suffix}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn typed_resource_share_updates_broker_and_returns_a_visible_revision() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let (_broker, handle) = shenko_broker::broker::Broker::with_local_provider(
+        shenko_broker::local_provider::LocalModelProvider::new(
+            "http://127.0.0.1:1".into(),
+            "resource-policy-fixture".into(),
+        ),
+        1,
+    )?;
+    let identity = handle.domain().identity();
+    handle
+        .domains()
+        .observe_incarnation(&identity.domain_id, "resource-policy-fixture-inc")?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let event = shenko_types::inbox::InboxEvent {
+        event_id: EntityId::new(),
+        kind: shenko_types::inbox::InboxEventKind::Message,
+        payload: serde_json::json!({"v": 1, "text": "把更多算力分给探索任务"}),
+        source: "napcat".into(),
+        created_at: chrono::Utc::now(),
+    };
+    let step_id = subject.step.step_id;
+    let intent_id = EntityId::new();
+    commit_step_with_policy(
+        &mut subject,
+        &event,
+        AttentionPolicy {
+            intent_id: EntityId::new(),
+            state: AttentionState::Active,
+            sources: vec![],
+            reason: "这一轮只处理资源分配".into(),
+            review_after: None,
+            created_step_id: step_id,
+        },
+        vec![PolicyIntent {
+            intent_id,
+            kind: PolicyKind::ResourceShare,
+            description: "提高主体上下文的重建权重".into(),
+            target_revision: Some(0),
+            resource_share: Some(ResourceShareChange {
+                subject_rebuild_weight: Some(4),
+                children_rebuild_weight: Some(1),
+                reset: false,
+            }),
+        }],
+    )
+    .await;
+
+    assert_eq!(
+        crate::resource_policy::dispatch_ready_resource_policies(&store, Some(&handle))?,
+        1
+    );
+    let snapshot = handle.kv_allocation_snapshot();
+    assert_eq!(snapshot.revision, 1);
+    assert_eq!(snapshot.preferences.subject_rebuild_weight, 4);
+    assert_eq!(snapshot.preferences.children_rebuild_weight, 1);
+    let intent = store
+        .committed_intent(intent_id)?
+        .context("resource-share intent missing")?;
+    assert_eq!(intent.state, "settled");
+    assert!(
+        intent
+            .result_ref
+            .as_deref()
+            .unwrap_or_default()
+            .contains("resource-share:revision:1"),
+        "the durable receipt names the applied revision"
+    );
+    let suffix = crate::loop_runner::system_prompt_suffix(&subject, &[], &[]);
+    assert!(
+        suffix.contains("revision=1"),
+        "the next step sees the current revision: {suffix}"
+    );
+    assert!(
+        suffix.contains("resource-share:revision:1"),
+        "the next step sees the receipt: {suffix}"
+    );
+    handle.request_stop();
     Ok(())
 }
 
@@ -5448,6 +5435,44 @@ fn the_policy_control_line_parses_into_a_policy_request() {
         shenko_types::output::PolicyRequestKind::ResourceShare
     );
     assert_eq!(policy.description, "把更多算力分给探索任务");
+}
+
+#[test]
+fn the_policy_control_line_parses_typed_resource_share() {
+    let (_dir, store, agent) = fixture();
+    let subject = state(Arc::clone(&store), agent).unwrap();
+    let raw = "[policy] {\"kind\":\"resource_share\",\"description\":\"提高主体重建权重\",\"target_revision\":7,\"resource_share\":{\"subject_rebuild_weight\":4,\"children_rebuild_weight\":1}}";
+    let raw_ref = store
+        .cas
+        .seal_object(raw.as_bytes(), "text/plain", "model_results", "text", 1)
+        .unwrap()
+        .object;
+    let output = crate::output::parse_output(
+        EntityId::new(),
+        raw_ref,
+        raw,
+        &subject.identity_service,
+        &subject.channels,
+        None,
+    )
+    .unwrap();
+    let policy = output
+        .controls
+        .iter()
+        .find_map(|control| match &control.action {
+            shenko_types::output::OutputAction::Policy { spec } => Some(spec),
+            _ => None,
+        })
+        .expect("typed resource-share request is parsed");
+    assert_eq!(policy.target_revision, Some(7));
+    assert_eq!(
+        policy.resource_share,
+        Some(ResourceShareChange {
+            subject_rebuild_weight: Some(4),
+            children_rebuild_weight: Some(1),
+            reset: false,
+        })
+    );
 }
 
 /// AW13: the attention budget is the subject's own setting. The
@@ -5515,8 +5540,8 @@ async fn unreadable_child_dialogue_preserves_turns_and_rolls_back_delivery_and_s
         let (dir, store, agent) = fixture();
         let mut subject = state(store.clone(), agent)?;
         commit_output(&store, &mut subject, 1, &[], concat!(
-            "[delegate:fixture.gated:1] {\"hold\":false,\"endpoint\":\"first\"}\n",
-            "[delegate:fixture.gated:1] {\"hold\":false,\"endpoint\":\"second\"}\n",
+            "[delegate:cognition.unit.read:1] {\"hold\":false,\"endpoint\":\"first\"}\n",
+            "[delegate:cognition.unit.read:1] {\"hold\":false,\"endpoint\":\"second\"}\n",
         )).await;
         let tasks = store.native_task_candidates_after(None, 8)?;
         assert_eq!(tasks.len(), 2);

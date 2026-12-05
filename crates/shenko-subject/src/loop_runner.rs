@@ -366,7 +366,8 @@ fn semantic_wait_route(
     broker: Option<&shenko_broker::broker::BrokerHandle>,
     wait: &SemanticWait,
 ) -> Result<QuotaRoute, ShenkoError> {
-    let input: serde_json::Value = serde_json::from_slice(&read_sealed(store, &wait.context_ref)?)?;
+    let input = shenko_store::sealed_json::select_fields(&read_sealed(store, &wait.context_ref)?,
+        &["schema_version", "step_id", "provider_binding"])?;
     if !matches!(input.get("schema_version").and_then(serde_json::Value::as_u64), Some(12..=18))
         || input.get("step_id") != Some(&serde_json::to_value(wait.created_step_id)?)
     {
@@ -610,6 +611,10 @@ fn hold_paused_sources(
     state: &mut SubjectLoopState,
     events: Vec<InboxEvent>,
 ) -> Result<Vec<InboxEvent>, ShenkoError> {
+    // Expiry is a durable subject fact, not a volatile timer callback. The
+    // deterministic event id makes reopen/replay idempotent, while the
+    // original queued inputs remain untouched until the subject handles them.
+    state.store.ensure_subject_attention_expiry(state.agent_id)?;
     let policy = state.store.current_subject_attention(state.agent_id)?;
     let paused_sources: Option<Vec<String>> = match policy.as_ref() {
         Some(policy) if policy.state == shenko_types::subject::AttentionState::Off => {
@@ -1622,6 +1627,37 @@ pub(super) fn append_step_context(
 
     prompt.finish_section("未绑定意图", "Store · unbound_subject_intents");
 
+    if let Some(broker) = &state.broker {
+        let snapshot = broker.kv_allocation_snapshot();
+        prompt.text.push_str("\n\n当前 KV 自动分配偏好（权重是相对重建成本，不是固定比例或硬上限）：\n");
+        prompt.text.push_str(&format!(
+            "revision={} domain={} subject_rebuild_weight={} children_rebuild_weight={} applicable={}\n",
+            snapshot.revision,
+            snapshot.domain.domain_id,
+            snapshot.preferences.subject_rebuild_weight,
+            snapshot.preferences.children_rebuild_weight,
+            snapshot.applicable
+        ));
+    }
+
+    prompt.finish_section("KV 分配偏好", "Broker · kv_allocation_snapshot");
+
+    let policy_receipts = state
+        .store
+        .settled_resource_policy_receipts(&state.head.branch_id, 8)
+        .unwrap_or_default();
+    if !policy_receipts.is_empty() {
+        prompt.text.push_str("\n\n已生效的资源政策回执：\n");
+        for (intent_id, result) in policy_receipts {
+            prompt.text.push_str(&format!(
+                "- {}：{}\n",
+                intent_id,
+                result.as_deref().unwrap_or("settled")
+            ));
+        }
+    }
+    prompt.finish_section("资源政策回执", "Store · settled_resource_policy_receipts");
+
     if !state.goals.is_empty() {
         prompt.text.push_str("\n\n当前关注的方向：\n");
         for g in &state.goals {
@@ -2622,11 +2658,31 @@ async fn execute_step(
         let mut delegations = Vec::new();
         for control in &output.controls {
             let intent = match &control.action {
-                OutputAction::Delegate { text, definition } => Some(DelegationIntent {
-                    intent_id: control.action_id, goal: text.clone(), system_prompt: text.clone(),
-                    model: None, capabilities: vec![], budget_hint: None, reply_grant: None,
-                    definition: definition.clone(),
-                }),
+                OutputAction::Delegate { text, definition } => {
+                    let definition = definition.as_ref().ok_or_else(|| ShenkoError::Protocol(
+                        ProtocolError::new(
+                            "CONTROL_PROTOCOL_INVALID", ErrorScope::Request, RetryStrategy::NewRevision,
+                        ).with_details(serde_json::json!({
+                            "line": control.spans.first().map(|span| span.line),
+                            "reason": "native delegation is missing its typed definition",
+                        }))
+                    ))?;
+                    if !crate::output::subject_delegable_kind(&definition.kind) {
+                        return Err(ShenkoError::Protocol(
+                            ProtocolError::new(
+                                "CONTROL_PROTOCOL_INVALID", ErrorScope::Request, RetryStrategy::NewRevision,
+                            ).with_details(serde_json::json!({
+                                "line": control.spans.first().map(|span| span.line),
+                                "reason": "native definition is not subject-delegable; delegate a model child instead",
+                            }))
+                        ));
+                    }
+                    Some(DelegationIntent {
+                        intent_id: control.action_id, goal: text.clone(), system_prompt: text.clone(),
+                        model: None, capabilities: vec![], budget_hint: None, reply_grant: None,
+                        definition: Some(definition.clone()),
+                    })
+                }
                 OutputAction::DelegateModel { spec } => {
                     let prepared = input.provider_binding.as_ref()
                         .ok_or_else(|| anyhow::anyhow!("model child requires a sealed provider transport"))
@@ -2763,6 +2819,7 @@ async fn execute_step(
                     kind: PolicyKind::SemanticWait { change: change.clone() },
                     description: "subject semantic wait".into(),
                     target_revision: None,
+                    resource_share: None,
                 });
             }
             OutputAction::ObligationTerminal { change } => {
@@ -2771,6 +2828,7 @@ async fn execute_step(
                     kind: PolicyKind::ObligationTerminal { change: change.clone() },
                     description: "subject obligation terminal change".into(),
                     target_revision: None,
+                    resource_share: None,
                 });
             }
             OutputAction::Dispose { spec } => {
@@ -2833,7 +2891,8 @@ async fn execute_step(
                     intent_id: control.action_id,
                     kind,
                     description: spec.description.clone(),
-                    target_revision: None,
+                    target_revision: spec.target_revision,
+                    resource_share: spec.resource_share.clone(),
                 });
             }
             OutputAction::Reconcile { spec } => {
@@ -3080,6 +3139,12 @@ async fn execute_step(
                     .await;
                 debug!(seq, hooks=%dispatch.results.len(), graph=%reg.graph_digest(), "PostEffect hooks ran");
             }
+
+            crate::resource_policy::dispatch_ready_resource_policies(
+                &store,
+                state.broker.as_ref(),
+            )
+            .map_err(|error| ShenkoError::other(format!("{error:#}")))?;
 
             Ok(Some(receipt.commit_ref))
         }

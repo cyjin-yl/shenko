@@ -211,7 +211,14 @@ durable data errors still fail instead of becoming endless network retries.
 The owned observation worker cancels its runtime on renewal or task failure,
 and its original error is joined before teardown. Durable authority does not
 expire with presence, so this explicit local stop is required; it does not
-prove that an already admitted external effect stopped.
+prove that an already admitted external effect stopped. Node file contention
+(SQLite busy/locked after the connection's busy timeout) is not a refused
+renewal: another local connection held the file. The worker retries it only
+while its last renewed observation stays at least ten seconds inside the
+30-second presence freshness window and stops once that margin is gone. Any
+other renewal error, including a superseded observation, still stops at once.
+The stop therefore still precedes stale presence, but a long local read of the
+shared Node file no longer turns into a runtime crash loop.
 
 A startup pause gates subject inference; it does not forbid read-only provider
 capability discovery. The local provider reads `/v1/models` and `/metrics`
@@ -460,6 +467,15 @@ rechecks selected authority and does not claim that the old mutation succeeded,
 rebase its epoch, or renew its external send permit. Full multi-node semantics
 still require canonical integration of those remaining boundaries and real
 multi-device fault acceptance.
+
+Startup recovery reads an admission's Node object closure only while its
+outcome is open. An exact local materialization, or a retained reconciliation
+debt whose branch the Store no longer runs, already fixes the outcome; no
+closure bytes, verification or retry can change it. Because a closure can span
+the whole subject state, re-reading it for every historical action on every
+start costs that state again per action. A debt on the live branch stays open:
+canonical recovery may still materialize it. Closure transport reads and hashes
+each digest once, and a repeated reference must declare the verified length.
 
 ## Actual availability branches
 

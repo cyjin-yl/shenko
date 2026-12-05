@@ -1428,6 +1428,9 @@ impl Store {
                 ));
             }
         }
+        self.settle_child_subject_dialogue(
+            tx, &head, &step, &decision.event_dispositions, seq.0,
+        )?;
         self.enqueue_subject_intents(tx, &head, &step, &decision, commit_ref, false)?;
         // The model result is a whole unit of the durable stream journal,
         // bound to its request/attempt identity and committed with the step:

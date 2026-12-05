@@ -480,3 +480,7 @@ fn new_client_id() -> String {
         .map(|bytes| hex::encode(bytes))
         .unwrap_or_else(|_| format!("{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)))
 }
+
+#[cfg(test)]
+#[path = "capability_tests.rs"]
+mod capability_tests;

@@ -105,26 +105,37 @@ pub async fn establish_runtime(
         // authority does not expire with presence, so worker failure must
         // cancel the runtime explicitly, including an unexpected task drop.
         let stop_runtime_on_exit = cancel.clone().drop_guard();
+        // Contention on the Node file is retried only while the last renewed
+        // observation is still well inside its freshness window, so the
+        // runtime stops before its presence could read as stale.
+        let contention_grace =
+            Duration::from_secs(shenko_node::COMPONENT_PRESENCE_FRESH_SECS.unsigned_abs().saturating_sub(10));
         tokio::spawn(async move {
             let _stop_runtime_on_exit = stop_runtime_on_exit;
+            let mut renewed = tokio::time::Instant::now();
             while !heartbeat_cancel.is_cancelled() {
                 let path = data_dir.clone();
                 let candidate = configured.then(|| eligibility.read().candidate(runtime_id, &profile_digest, None)).flatten();
-                let observation = tokio::task::spawn_blocking(move || {
+                let renewal = tokio::task::spawn_blocking(move || {
                     Node::open(&path.join("node"))?.refresh_component_runtime(runtime_id, candidate)
-                }).await.context("runtime observation task failed")?;
-                if let Err(error) = observation {
-                    if !error.downcast_ref::<rusqlite::Error>().is_some_and(|e| matches!(
-                        e.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
-                    )) {
-                        return Err(error.context("runtime observation could not be renewed"));
+                })
+                .await
+                .context("runtime observation task failed")?;
+                let pause = match renewal {
+                    Ok(()) => {
+                        renewed = tokio::time::Instant::now();
+                        Duration::from_secs(5)
                     }
-                    // 上次观察按原期限失效。正常刷新仍会核对当前 runtime 与主节点权属。
-                    tracing::warn!(%error, "node database busy while renewing runtime observation");
-                }
+                    Err(error) if shenko_node::node_contention(&error) && renewed.elapsed() < contention_grace => {
+                        tracing::warn!(error = format!("{error:#}"), since_renewal_ms = renewed.elapsed().as_millis(),
+                            "runtime observation met Node contention; retrying within its freshness window");
+                        Duration::from_secs(1)
+                    }
+                    Err(error) => return Err(error.context("runtime observation could not be renewed")),
+                };
                 tokio::select! {
                     _ = heartbeat_cancel.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {},
+                    _ = tokio::time::sleep(pause) => {},
                 }
             }
             Ok(())

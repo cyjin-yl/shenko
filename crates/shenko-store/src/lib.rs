@@ -30,6 +30,7 @@ pub use local_installation::{
     HomeInstallationBinding, LocalInstallationProvisioning, LOCAL_HOME_CODEC, LOCAL_HOME_NAMESPACE,
 };
 pub mod cas;
+pub mod sealed_json;
 /// Shared-CAS roots, publication leases and retained owner exclusions.
 pub mod roots;
 pub mod ledger;
@@ -103,10 +104,12 @@ pub use receipt_admission::{ConflictIdentity, EvidenceReceiptConflict};
 
 pub mod child;
 pub use child::{NativeTaskClaim, TaskCancellation};
+pub mod message_filter;
 mod model_child_budget;
 pub use model_child_budget::{ModelChildBudgetExceeded, ModelChildBudgetUsage};
 
 pub mod intents;
+pub mod capability;
 
 /// Channel publication facts, the shared channel operation ledger and the
 /// explicit publication-target migration.

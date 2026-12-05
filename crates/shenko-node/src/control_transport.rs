@@ -356,29 +356,45 @@ impl Node {
         let mut visited = BTreeSet::new();
         let mut objects = BTreeMap::new();
         while let Some(reference) = pending.pop() {
-            let bytes: Vec<u8> = conn
-                .query_row(
-                    "SELECT bytes FROM objects WHERE digest=?1",
-                    [&reference.digest.0],
-                    |row| row.get(0),
-                )
-                .with_context(|| {
-                    format!("control admission object missing: {}", reference.digest)
-                })?;
-            ensure!(
-                reference.bytes == u64::try_from(bytes.len())?
-                    && reference.digest == Digest::blake3(&bytes),
-                "invalid control admission object"
-            );
+            // A closure is a DAG whose shared blobs are referenced thousands
+            // of times. Each digest is read and hashed once; a repeated
+            // reference must still declare the verified length.
+            let object = match objects.entry(reference.digest.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry) => {
+                    let object: &mut CommitAdmissionObject = entry.into_mut();
+                    ensure!(
+                        object.reference.bytes == reference.bytes,
+                        "invalid control admission object"
+                    );
+                    object
+                }
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let bytes: Vec<u8> = conn
+                        .query_row(
+                            "SELECT bytes FROM objects WHERE digest=?1",
+                            [&reference.digest.0],
+                            |row| row.get(0),
+                        )
+                        .with_context(|| {
+                            format!("control admission object missing: {}", reference.digest)
+                        })?;
+                    ensure!(
+                        reference.bytes == u64::try_from(bytes.len())?
+                            && reference.digest == Digest::blake3(&bytes),
+                        "invalid control admission object"
+                    );
+                    entry.insert(CommitAdmissionObject {
+                        reference: reference.clone(),
+                        bytes,
+                    })
+                }
+            };
             if (reference.media_type == "application/json"
                 || reference.media_type.ends_with("+json"))
-                && visited.insert(reference.digest.clone())
+                && visited.insert(reference.digest)
             {
-                collect_admission_references(&serde_json::from_slice(&bytes)?, &mut pending);
+                collect_admission_references(&serde_json::from_slice(&object.bytes)?, &mut pending);
             }
-            objects
-                .entry(reference.digest.clone())
-                .or_insert(CommitAdmissionObject { reference, bytes });
         }
         Ok(objects.into_values().collect())
     }

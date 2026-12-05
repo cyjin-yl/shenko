@@ -24,7 +24,7 @@ pub(crate) const OUTPUT_CONTRACT_SUFFIX: &str = "\n\
 每个 child 可选择不同 system_prompt/model；省略 profile_id 时在本轮原 provider 通路上请求，显式 profile_id 只能精确选择本轮冻结的已安装 provider 绑定。模型名称不会推断供应商、endpoint 或账号，不改变你的主模型或授予额外工具；provider 是否提供该模型以真实回执为准。\n\
 child 是多步有界运行：可用所授 tools 调用已注册能力；有 reply_grant 才能向其固定目标外发。tools/context/budget/reply_grant 及继续运行的完整形状见当前注册的 model.child 定义。\n\
 任务资料与完成条件写入 goal。max_tokens 为正整数，受 child 自己的总预算和实际 provider 资源约束，不由主体本步输出上限截断；plain text 的旧委派不执行。\n\
-[delegate:已注册kind:版本] 后在同一行写完整 JSON 输入，仅用于显式 deterministic native definition，由 child handler 执行。\n\
+[delegate:已注册kind:版本] 后在同一行写完整 JSON 输入，仅用于当前主体安全清单中的确定性只读/策略定义，由 child handler 执行；文件、shell、SSH、WASI、REPL、桌面、浏览器等执行能力必须委派模型 child，不能由主体直接调用。\n\
 语义等待用 [wait] {\"condition\":\"语义退出条件\",\"max_wait_secs\":120} 开始，等待时长为 1..600 的整数秒；\n\
 等待操作自动绑定本轮冻结的当前等待，不需要输出或复制任何 ID；一次结果最多一个等待控制。\n\
 [wait:continue] 独立一行表示继续；[wait:end] 结束理由 表示结束当前等待。\n\
@@ -41,6 +41,7 @@ child 以 needs_decision 交回问题时，用 [delegate] 带上该 task_id 的 
 免打扰用 [dnd] {\"state\":\"off|active\",\"sources\":[\"来源…\"],\"reason\":\"理由\",\"review_after\":\"RFC3339\"}；state=off 必须列出静默的来源并给回顾时间，不是无限期静默开关。\n\
 采用一条实时插入用 [steer] {\"submission_id\":\"提交键\"}；只能采用本轮输入里真实存在的那条插入，其他键会被拒绝。\n\
 对自身的运行政策提出请求用 [policy] {\"kind\":\"resource_share|update_policy|network_policy\",\"description\":\"你想要什么\"}；请求会留档，本机若没有对应的执行能力，你会在下一轮看到这条未绑定的事实，可以装上能力再提或另行处置。\n\
+资源份额可给typed偏好：{\"kind\":\"resource_share\",\"description\":\"为什么调整\",\"target_revision\":0,\"resource_share\":{\"subject_rebuild_weight\":3,\"children_rebuild_weight\":1}}；权重是相对重建成本（1..1000），不是固定比例或硬上限。只给一个权重时另一个保持当前值；{\"reset\":true}恢复默认。target_revision 必须与本轮上下文显示的当前 revision 一致，避免覆盖更新。\n\
 外部效果仍未知时，接受这份不确定性继续别的工作用 [reconcile] {\"case_id\":\"本轮上下文里真实出现过的 case id\",\"reason_refs\":[\"该 case 已有的 evidence 收据 id\"],\"remaining_impact\":\"剩余影响与还需什么证据\"}；\
 它只记录你的判断，不会把效果改成成功、不会重发，也不删除原始回执；以后收到确定证据会重新评估。没有出现在本轮上下文里的 case 会被拒绝。\n\
 身份控制由身份能力说明提供。控制行不是可发布正文；引用/演示请放代码块或引用块。\n\
@@ -212,6 +213,27 @@ fn parse_wait_replace(value: &str, line_no: u64, wait_id: EntityId) -> Result<Se
 
 /// 只在 S0 明确要求时，独立末行才具有结束本轮的含义。
 pub(crate) const TURN_END: &str = "[end]";
+
+/// Native definitions the continuous subject may delegate directly. This is
+/// a host-enforced allowlist, not prompt advice. Execution, filesystem,
+/// network, desktop and arbitrary-code definitions stay available to finite
+/// children but never enter the subject's direct delegation surface.
+pub(crate) const SUBJECT_DELEGABLE_KINDS: &[&str] = &[
+    "memory.query",
+    "history.query",
+    "errors.read",
+    "self.knowledge.query",
+    "cognition.unit.read",
+    "cognition.unit.list",
+    "cognition.unit.evidence",
+    "node.capabilities.query",
+    "message.filter",
+    "config.manage",
+];
+
+pub(crate) fn subject_delegable_kind(kind: &str) -> bool {
+    SUBJECT_DELEGABLE_KINDS.contains(&kind)
+}
 
 /// Decode an unframed result against its complete archived source.
 pub fn parse_output(
@@ -437,6 +459,10 @@ pub(super) fn parse_turn_output(
                         if !valid_kind {
                             return Err(invalid(line_no, "invalid native definition kind"));
                         }
+                        if !subject_delegable_kind(kind) {
+                            return Err(invalid(line_no,
+                                "native definition is not subject-delegable; delegate a model child instead"));
+                        }
                         let definition_version = version
                             .parse::<u32>()
                             .ok()
@@ -484,5 +510,53 @@ pub(super) fn parse_turn_output(
             .with_details(serde_json::json!({"reason": "本轮只有协议行。请在 content 中写出可见正文，再结束本轮。"})).into());
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod delegation_boundary_tests {
+    use super::*;
+    use shenko_types::object::Digest;
+    use std::sync::Arc;
+
+    fn parse(raw: &str) -> Result<ParsedOutput, ShenkoError> {
+        let identity = IdentityService::new(Arc::new(shenko_identity::DefaultIdentityPolicy));
+        let raw_ref = ObjectRef {
+            digest: Digest::blake3(raw.as_bytes()),
+            bytes: raw.len() as u64,
+            media_type: "text/plain".into(),
+            store_namespace: "test".into(),
+            locator: "test".into(),
+            codec: shenko_types::object::SchemaRef {
+                name: "text".into(),
+                major: 1,
+                digest: Digest::blake3(b"text"),
+            },
+        };
+        parse_output(EntityId::new(), raw_ref, raw, &identity, &ChannelRegistry::default(), None)
+    }
+
+    #[test]
+    fn subject_cannot_directly_delegate_execution_kinds() {
+        for kind in ["wasi.exec", "workspace.write", "repl.run", "ssh.exec", "browser.page", "host.printf"] {
+            let error = parse(&format!("[delegate:{kind}:1] {{}}\n")).unwrap_err();
+            let ShenkoError::Protocol(protocol) = error else { panic!("expected protocol rejection") };
+            assert_eq!(protocol.code, "CONTROL_PROTOCOL_INVALID");
+            assert!(protocol.details["reason"].as_str().is_some_and(|reason| reason.contains("not subject-delegable")), "{kind}: {protocol:?}");
+        }
+    }
+
+    #[test]
+    fn subject_can_directly_delegate_only_named_reads_and_policies() {
+        for kind in ["history.query", "memory.query", "errors.read", "cognition.unit.read", "message.filter", "config.manage"] {
+            let parsed = parse(&format!("[delegate:{kind}:1] {{}}\n")).unwrap();
+            let shenko_types::output::OutputAction::Delegate { definition: Some(definition), .. } = &parsed.controls[0].action else {
+                panic!("expected native delegation");
+            };
+            assert_eq!(definition.kind, kind);
+        }
+        assert!(!subject_delegable_kind("document.parse"));
+        assert!(!subject_delegable_kind("net.probe"));
+        assert!(!subject_delegable_kind("playground.manage"));
+    }
 }
 

@@ -765,6 +765,49 @@ pub struct PolicyIntent {
     pub kind: PolicyKind,
     pub description: String,
     pub target_revision: Option<u64>,
+    /// Typed automatic-KV preferences for a resource-share request. The
+    /// description remains the subject's semantic rationale; execution never
+    /// infers weights from prose.
+    #[serde(default)]
+    pub resource_share: Option<ResourceShareChange>,
+}
+
+/// The subject's typed input to the automatic KV allocator. Weights are
+/// relative rebuild costs, not a fixed main/child ratio or an owner limit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceShareChange {
+    #[serde(default)]
+    pub subject_rebuild_weight: Option<u16>,
+    #[serde(default)]
+    pub children_rebuild_weight: Option<u16>,
+    #[serde(default)]
+    pub reset: bool,
+}
+
+impl ResourceShareChange {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.reset
+            && (self.subject_rebuild_weight.is_some() || self.children_rebuild_weight.is_some())
+        {
+            return Err("resource_share reset cannot be combined with explicit weights");
+        }
+        if !self.reset
+            && self.subject_rebuild_weight.is_none()
+            && self.children_rebuild_weight.is_none()
+        {
+            return Err("resource_share requires at least one weight or reset=true");
+        }
+        for weight in [self.subject_rebuild_weight, self.children_rebuild_weight]
+            .into_iter()
+            .flatten()
+        {
+            if !(1..=1000).contains(&weight) {
+                return Err("resource_share weights must be in 1..=1000");
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

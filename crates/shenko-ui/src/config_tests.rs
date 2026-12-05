@@ -1113,3 +1113,194 @@ fn concurrent_same_origin_claims_one_real_consumer_and_preserves_replay() -> any
     assert_eq!(restarted.current_value(UI_NAMESPACE, PAGE_LIMIT_KEY), Some(json!(41)));
     Ok(())
 }
+
+/// R099: compensating an apply restores that apply's sealed base as a NEW
+/// change. The original row, its receipt and its revision stay exactly as
+/// committed, so compensation never turns into a history rewrite.
+#[test]
+fn compensation_restores_the_sealed_base_as_a_new_linked_change() -> anyhow::Result<()> {
+    let (root, store) = store_fixture("compensation-service");
+    let service = ConfigService::new(Arc::clone(&store));
+    // The base snapshot exists only when the key already carried a saved
+    // desired value, so the compensated apply must be the second change.
+    let mut seed = request(PAGE_LIMIT_KEY, "compensation-seed", json!(DEFAULT_PAGE_LIMIT), None);
+    seed.namespace = UI_NAMESPACE.into();
+    service.apply(seed)?;
+    let mut original = request(PAGE_LIMIT_KEY, "compensation-original", json!(23), Some(1));
+    original.namespace = UI_NAMESPACE.into();
+    let applied = service.apply(original.clone())?;
+    assert_eq!(service.current_value(UI_NAMESPACE, PAGE_LIMIT_KEY), Some(json!(23)));
+    let original_change = store
+        .config_change_by_origin(&original.origin_identity, PAGE_LIMIT_KEY)?
+        .context("the original apply must be durable")?;
+    assert!(original_change.base_snapshot_ref.is_some(), "an apply must seal the base it replaced");
+    assert_eq!(applied.change.change_id, original_change.change_id);
+
+    let compensation = ConfigCompensateRequest {
+        namespace: UI_NAMESPACE.into(),
+        logical_key: PAGE_LIMIT_KEY.into(),
+        original_origin_identity: original.origin_identity.clone(),
+        origin_identity: "config-compensation/service-1".into(),
+        actor: ConfigActor::Subject {
+            task_id: EntityId::new(),
+            delegation_ref: None,
+        },
+        coordinating_task_id: None,
+    };
+    let restored = service.compensate(compensation.clone())?;
+    assert!(!restored.replayed);
+    assert_ne!(restored.change.change_id, original_change.change_id, "compensation is never the original row");
+    assert_eq!(
+        restored.change.desired_revision,
+        original_change.desired_revision + 1,
+        "compensation advances the revision instead of rewriting it",
+    );
+    assert_eq!(service.current_value(UI_NAMESPACE, PAGE_LIMIT_KEY), Some(json!(DEFAULT_PAGE_LIMIT)));
+
+    let durable_original = store
+        .config_change(original_change.change_id)?
+        .context("the original change disappeared")?;
+    assert_eq!(durable_original.desired_revision, original_change.desired_revision);
+    assert_eq!(durable_original.state, original_change.state);
+    assert_eq!(
+        durable_original.receipt.as_ref().map(|receipt| receipt.receipt_id),
+        original_change.receipt.as_ref().map(|receipt| receipt.receipt_id),
+        "compensation must not replace the original receipt",
+    );
+
+    let replay = service.compensate(compensation.clone())?;
+    assert!(replay.replayed, "the same compensation intent resolves its original change");
+    assert_eq!(replay.change.change_id, restored.change.change_id);
+
+    let mut unknown = compensation.clone();
+    unknown.original_origin_identity = "never-applied".into();
+    unknown.origin_identity = "config-compensation/service-2".into();
+    assert_eq!(service.compensate(unknown).unwrap_err().code(), "CONFIG_COMPENSATION_UNKNOWN");
+
+    let mut cross_namespace = compensation.clone();
+    cross_namespace.namespace = "test.counting".into();
+    cross_namespace.origin_identity = "config-compensation/service-3".into();
+    assert_eq!(service.compensate(cross_namespace).unwrap_err().code(), "CONFIG_COMPENSATION_UNKNOWN");
+
+    let mut chained = compensation.clone();
+    chained.original_origin_identity = "config-compensation/service-1".into();
+    chained.origin_identity = "config-compensation/service-4".into();
+    assert_eq!(service.compensate(chained).unwrap_err().code(), "CONFIG_COMPENSATION_CHAINED");
+
+    let mut foreign_origin = compensation;
+    foreign_origin.origin_identity = "config-operation/not-a-compensation".into();
+    assert_eq!(service.compensate(foreign_origin).unwrap_err().code(), "CONFIG_DENIED");
+    assert_eq!(service.current_value(UI_NAMESPACE, PAGE_LIMIT_KEY), Some(json!(DEFAULT_PAGE_LIMIT)));
+    drop(root);
+    Ok(())
+}
+
+/// R099: the compensation is a distinct declared operation, and the apply
+/// contract points at it instead of pretending it can undo itself.
+#[test]
+fn config_manage_declares_compensation_as_a_separate_linked_operation() -> anyhow::Result<()> {
+    use shenko_types::effect::{EffectActionKind, IdempotencyGuarantee};
+    let (root, store) = store_fixture("compensation-contracts");
+    let service = Arc::new(ConfigService::new(Arc::clone(&store)));
+    let handler = ConfigHandler::new(Arc::clone(&store), service);
+    let contracts = handler.effect_contracts()?;
+    let apply = contracts
+        .iter()
+        .find(|contract| contract.operation_name == "config.manage.v1")
+        .context("the apply contract is missing")?;
+    assert!(apply.supported_actions.contains(&EffectActionKind::Compensate));
+    let compensation = apply.compensation.as_ref().context("the apply contract declares no compensation")?;
+    assert_eq!(compensation.compensation_operation, "config.manage.compensate.v1");
+    assert!(compensation.may_fail && compensation.leaves_traces);
+    let linked = contracts
+        .iter()
+        .find(|contract| contract.operation_name == "config.manage.compensate.v1")
+        .context("the compensation operation contract is missing")?;
+    assert_eq!(
+        linked.idempotency,
+        IdempotencyGuarantee::Strict {
+            key_namespace: "config-compensation".into(),
+            max_age_secs: 30 * 24 * 60 * 60,
+        }
+    );
+    assert_eq!(
+        apply.idempotency,
+        IdempotencyGuarantee::Strict {
+            key_namespace: "config-operation".into(),
+            max_age_secs: 30 * 24 * 60 * 60,
+        }
+    );
+    drop(root);
+    Ok(())
+}
+
+/// R099 through the real native ledger: the compensation is its own
+/// operation, durably linked to the apply it repairs, and the apply keeps its
+/// own name, link and receipt.
+#[tokio::test]
+async fn config_manage_compensation_is_a_linked_native_operation() -> anyhow::Result<()> {
+    let (root, store, agent, step_id, root_task_id) = subject_fixture("native-compensation");
+    let service = Arc::new(ConfigService::new(Arc::clone(&store)));
+    let handler = ConfigHandler::new(Arc::clone(&store), Arc::clone(&service));
+    // A base snapshot exists only when the key already carried a saved desired
+    // value, so the compensated apply must not be the first change.
+    let (seed_invocation, seed_claim) = claimed_config_invocation(
+        &store, &handler, agent, step_id, root_task_id,
+        json!({"op": "apply", "namespace": UI_NAMESPACE, "logical_key": PAGE_LIMIT_KEY, "desired": DEFAULT_PAGE_LIMIT}),
+    )?;
+    let seeded = handler.execute(seed_invocation).await?;
+    assert!(store.complete_native_task(&seed_claim, &seeded)?.is_some());
+    let (apply_invocation, apply_claim) = claimed_config_invocation(
+        &store, &handler, agent, step_id, root_task_id,
+        json!({"op": "apply", "namespace": UI_NAMESPACE, "logical_key": PAGE_LIMIT_KEY, "desired": 23}),
+    )?;
+    let applied = handler.execute(apply_invocation).await?;
+    assert_eq!(applied.operation_name, "config.manage.v1");
+    assert_eq!(applied.compensates, None);
+    assert!(store.complete_native_task(&apply_claim, &applied)?.is_some());
+    assert_eq!(service.current_value(UI_NAMESPACE, PAGE_LIMIT_KEY), Some(json!(23)));
+    let original_change = store
+        .config_change_by_origin(&format!("config-operation/{}", applied.operation_id), PAGE_LIMIT_KEY)?
+        .context("the native apply must retain its change")?;
+
+    let (compensate_invocation, compensate_claim) = claimed_config_invocation(
+        &store, &handler, agent, step_id, root_task_id,
+        json!({
+            "op": "compensate",
+            "namespace": UI_NAMESPACE,
+            "logical_key": PAGE_LIMIT_KEY,
+            "original_operation_id": applied.operation_id,
+        }),
+    )?;
+    let compensated = handler.execute(compensate_invocation).await?;
+    assert_eq!(compensated.operation_name, "config.manage.compensate.v1");
+    assert_eq!(compensated.compensates, Some(applied.operation_id));
+    assert_eq!(compensated.state, OperationState::Resolved);
+    assert!(store.complete_native_task(&compensate_claim, &compensated)?.is_some());
+    assert_eq!(service.current_value(UI_NAMESPACE, PAGE_LIMIT_KEY), Some(json!(DEFAULT_PAGE_LIMIT)));
+
+    let original = store.external_operation(applied.operation_id)?;
+    assert_eq!(original.operation_name, "config.manage.v1");
+    assert_eq!(original.compensates, None, "the repaired operation must not be rewritten");
+    let durable_original = store
+        .config_change(original_change.change_id)?
+        .context("the original change disappeared")?;
+    assert_eq!(durable_original.desired_revision, original_change.desired_revision);
+    assert!(durable_original.receipt.is_some());
+
+    let compensation_change = store
+        .config_change_by_origin(&format!("config-compensation/{}", compensated.operation_id), PAGE_LIMIT_KEY)?
+        .context("the compensation must retain its own change")?;
+    assert_ne!(compensation_change.change_id, original_change.change_id);
+    assert_eq!(compensation_change.desired_revision, original_change.desired_revision + 1);
+
+    let evidence = store.external_operation_evidence(compensated.operation_id)?;
+    assert_eq!(evidence.len(), 1);
+    let observation: Value = serde_json::from_slice(&store.cas.read_object(&evidence[0].raw_ref.digest)?)?;
+    assert_eq!(observation["op"], "compensate");
+    assert_eq!(observation["status"], "compensated");
+    assert_eq!(observation["original_operation_id"], json!(applied.operation_id));
+    assert_eq!(observation["change"]["change_id"], json!(compensation_change.change_id));
+    drop(root);
+    Ok(())
+}

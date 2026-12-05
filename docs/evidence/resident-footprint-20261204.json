@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-04",
+  "branch": "test/resident-footprint-20261204",
+  "base": "82944798b9e03d231e44a9e2dfdf04e1124e4244",
+  "scope": [
+    "R011"
+  ],
+  "source_sha256": {
+    "crates/shenko-kernel/src/resident.rs": "534393846334729a4de6626eb0902230087ab359f06d533e1154ad9905c7d9ba",
+    "crates/shenko-kernel/src/lib.rs": "56c5ac2a8a49ebd0bfea06518301ba79db2f8d1380732b01232273f793f8e3af",
+    "crates/shenko-kernel/tests/resident_footprint.rs": "c07510ca64255fc1e90a42805b632cd331848f18bb0fea00ae625f666a80eab6"
+  },
+  "measurement": {
+    "method": "process resident set size from /proc/self/status VmRSS, sampled before the supervisor exists, after sixteen real plugins are installed and applied, and after uninstall plus supervisor stop",
+    "case": "crates/shenko-kernel/tests/resident_footprint.rs#the_control_framework_reports_a_bounded_resident_burden",
+    "receipt_path": ".ci/evidence/kernel/resident-footprint.json",
+    "growth_ceiling_bytes": 67108864,
+    "observed": {
+      "resident_bytes_before": 4927488,
+      "resident_bytes_after_install": 6057984,
+      "resident_bytes_growth": 1130496,
+      "resident_bytes_after_stop": 6070272,
+      "plugins": 16
+    },
+    "observed_source": "rust-evidence artifact of run 47354766134 (rust job 145116221156), member kernel/resident-footprint.json, recovered by ranged read of the 1.08 GB archive; the measured sources carry exactly the sha256 values in this file"
+  },
+  "tests": [],
+  "verification": {
+    "command": "cargo test -p shenko-kernel --test resident_footprint",
+    "runner": "branch CI job `rust` (cargo test --workspace --features shenko/compat-poppy --locked --no-fail-fast)",
+    "status": "observed green on run 47354766134 for the pre-re-merge head; this head re-runs the same case with byte-identical measured sources"
+  },
+  "limits": [
+    "This measures the control framework in a test process with sixteen trivial plugins. It is not a measurement of a running agent with channels, UI, native children or WASM guests, and it claims no production resident figure.",
+    "The ceiling is a generous bound that keeps the measurement a standing check; it is not a performance target and says nothing about throughput or latency.",
+    "Fault scope is not re-measured here: it stays covered by the existing kernel case native_failure_isolation_panic_containment_and_unknown_cleanup_latch.",
+    "resident_bytes returns None where the platform exposes no accounting; the case then reports that no measurement is claimed instead of asserting zero."
+  ]
+}

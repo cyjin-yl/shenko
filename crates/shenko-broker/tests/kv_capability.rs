@@ -533,6 +533,11 @@ fn automatic_preferences_cas_is_domain_bound_and_keeps_original_custody() -> any
     assert_eq!(adopted.pool.occupied_units(), 1200);
     assert_eq!(adopted.pool.capacity_units, Some(1000));
     assert_eq!(adopted.pool.unknown_reads["original-request"], "main");
+    let repeated = handle.compare_and_apply_kv_preferences(&identity, 1, weighted)?;
+    assert_eq!(
+        repeated, adopted,
+        "an identical retry must not advance the revision"
+    );
     for lease in adopted.pool.leases.values() {
         assert_eq!(lease.readers, 1);
         assert_eq!(lease.state, if lease.side == LeaseSide::Child {

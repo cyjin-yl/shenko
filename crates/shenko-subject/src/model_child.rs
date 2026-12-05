@@ -37,7 +37,7 @@ use shenko_broker::{
 };
 use shenko_store::{
     Store,
-    child::{DialogueDelivery, MAX_CHILD_DIALOGUE_BYTES, NATIVE_OPERATION_ID, PeerMessage, PeerSend, memo_uuid},
+    child::{ChildSubjectMessage, DialogueDelivery, MAX_CHILD_DIALOGUE_BYTES, NATIVE_OPERATION_ID, PeerMessage, PeerSend, memo_uuid},
     external::{
         InferenceSendBinding, MODEL_CHILD_KIND as STORE_MODEL_CHILD_KIND,
         MODEL_CHILD_CONTRIBUTION_STEP_SCHEMA, MODEL_CHILD_QUOTA_OUTPUT_STEP_SCHEMA, MODEL_CHILD_QUOTA_STEP_SCHEMA,
@@ -101,6 +101,8 @@ const ROLE_CONTRACT: &str = "运行角色：有明确任务边界的有限模型
 只有在你被明确授权外发时，才可以用 [reply] 正文发出一条消息；目标由授权固定，你不能选择或改投。\n\
 每一步有独立的输出预算，整个运行还有总步数、总工具调用和总 token 预算；预算用尽时如实说明还差什么，不要假装完成。\n\
 如果你缺少必须由 owner 决定的信息，用 [ask] 写下一个问题结束本轮；owner 的回答会作为同一讨论的下一条用户消息交回给你。\n\
+[ask] 会作为一条持久对话消息交给主体；主体处理后可回复同一消息，不要重复发送同一个问题。\n\
+需要向主体报告观察、能力缺口或方案时，用 [subject] 写一条持久对话消息；它不是最终结果，也不会替代任务验收。\n\
 你运行期间 owner 也可能直接发来 [owner 消息 …]；那是同一讨论里新的用户消息，读懂它再决定下一步，不要把它当成任务说明的重置或新的运行。\n\
 你的输出是交回 owner 的结果正文，不是主体控制协议；不得声称未实际执行的工具或外部动作已经完成。\n\
 以下是 owner 为你独立编写的完整语义 system prompt：";
@@ -111,6 +113,13 @@ const ROLE_CONTRACT: &str = "运行角色：有明确任务边界的有限模型
 struct ModelChildTell {
     to: String,
     message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ModelChildSubjectTurn {
+    Question { message: String },
+    Message { message: String },
 }
 
 /// The longest a child waits for a peer before it takes its next step.
@@ -467,6 +476,10 @@ struct ModelChildStepRecord {
     /// Messages this step addressed to team peers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tells: Vec<ModelChildTell>,
+    /// Ordered durable dialogue turns addressed to the subject. `question`
+    /// remains the termination fact; this vector preserves authorship order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    subject_turns: Vec<ModelChildSubjectTurn>,
     /// This step chose to wait for a peer before its next step; the text is
     /// what it waits for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -767,6 +780,7 @@ struct ModelChildOutput {
     reply: Option<ModelChildReply>,
     question: Option<String>,
     tells: Vec<ModelChildTell>,
+    subject_turns: Vec<ModelChildSubjectTurn>,
     wait: Option<String>,
     text: String,
     protocol_errors: Vec<String>,
@@ -781,6 +795,7 @@ fn parse_output(text: &str, in_team: bool) -> ModelChildOutput {
     let mut reply: Option<ModelChildReply> = None;
     let mut question: Option<String> = None;
     let mut tells: Vec<ModelChildTell> = Vec::new();
+    let mut subject_turns: Vec<ModelChildSubjectTurn> = Vec::new();
     let mut wait: Option<String> = None;
     let mut rest = String::new();
     let mut protocol_errors = Vec::new();
@@ -849,11 +864,24 @@ fn parse_output(text: &str, in_team: bool) -> ModelChildOutput {
         }
         if let Some(body) = trimmed.strip_prefix("[ask]") {
             if !body.trim().is_empty() && question.is_none() {
-                question = Some(body.trim().to_owned());
+                let message = body.trim().to_owned();
+                question = Some(message.clone());
+                subject_turns.push(ModelChildSubjectTurn::Question { message });
                 continue;
             }
             rest.push_str(line);
             protocol_errors.push(format!("byte {start}: [ask] requires one non-empty question and may occur only once"));
+            continue;
+        }
+        if let Some(body) = trimmed.strip_prefix("[subject]") {
+            if !body.trim().is_empty() {
+                subject_turns.push(ModelChildSubjectTurn::Message {
+                    message: body.trim().to_owned(),
+                });
+                continue;
+            }
+            rest.push_str(line);
+            protocol_errors.push(format!("byte {start}: [subject] requires one non-empty message"));
             continue;
         }
         if trimmed == "[tool]" {
@@ -866,6 +894,7 @@ fn parse_output(text: &str, in_team: bool) -> ModelChildOutput {
         reply,
         question,
         tells,
+        subject_turns,
         wait,
         text: rest,
         protocol_errors,
@@ -1003,6 +1032,21 @@ fn peer_message_id(task_id: EntityId, step_index: u32, index: usize) -> EntityId
             step_index.to_string().as_str(),
             index.to_string().as_str(),
         ],
+    )
+}
+
+/// The stable identity of the one subject question a child step may ask.
+fn subject_message_id(task_id: EntityId, step_index: u32) -> EntityId {
+    EntityId::derived(
+        "shenko.model-child.subject-question",
+        format!("{task_id}:{step_index}").as_bytes(),
+    )
+}
+
+fn subject_turn_message_id(task_id: EntityId, step_index: u32, index: usize) -> EntityId {
+    EntityId::derived(
+        "shenko.model-child.subject-turn",
+        format!("{task_id}:{step_index}:{index}").as_bytes(),
     )
 }
 
@@ -1266,6 +1310,61 @@ impl ModelChildHandler {
                 message: tell.message.clone(),
             })?;
             tracing::debug!(task_id = %contract.task_id, to = %tell.to, state = %sent.state, "peer message");
+        }
+        Ok(())
+    }
+
+    /// Deliver every sealed `[subject]` / `[ask]` turn to the subject exactly
+    /// once, in authored order. A later question explicitly supersedes an
+    /// earlier still-unprocessed question; the original remains durable and
+    /// readable, but no longer competes for the attention window.
+    fn deliver_subject_turns(
+        &self,
+        invocation: &NativeTaskInvocation,
+        contract: &FrozenModelChild,
+        records: &[ModelChildStepRecord],
+        operations: &BTreeMap<u32, OperationRecord>,
+    ) -> Result<()> {
+        let mut previous_question = None;
+        for record in records.iter().filter(|record| record.complete && record.protocol_errors.is_empty()) {
+            let mut turns = record.subject_turns.clone();
+            if turns.is_empty() && let Some(question) = &record.question {
+                turns.push(ModelChildSubjectTurn::Question { message: question.clone() });
+            }
+            let Some(operation) = operations.get(&record.step_index) else { continue };
+            for (index, turn) in turns.iter().enumerate() {
+                let (message_id, message, supersedes) = match turn {
+                    ModelChildSubjectTurn::Question { message } => (
+                        subject_message_id(contract.task_id, record.step_index),
+                        message,
+                        previous_question,
+                    ),
+                    ModelChildSubjectTurn::Message { message } => (
+                        subject_turn_message_id(contract.task_id, record.step_index, index),
+                        message,
+                        None,
+                    ),
+                };
+                let sent = self.store.deliver_child_subject_dialogue(
+                    &invocation.task_invocation,
+                    &ChildSubjectMessage {
+                        message_id,
+                        sender_task_id: contract.task_id,
+                        sender_step_id: operation.operation_id,
+                        sender_role_revision: ROLE.into(),
+                        step_index: record.step_index,
+                        in_reply_to: None,
+                        supersedes,
+                        message: message.clone(),
+                        attachments: vec![],
+                    },
+                )?;
+                tracing::debug!(task_id = %contract.task_id, message_id = %message_id,
+                    state = %sent.state, "subject dialogue message");
+                if matches!(turn, ModelChildSubjectTurn::Question { .. }) {
+                    previous_question = Some(message_id);
+                }
+            }
         }
         Ok(())
     }
@@ -1779,6 +1878,12 @@ impl ModelChildHandler {
                 }
             }
         }
+        self.deliver_subject_turns(
+            &invocation,
+            &contract,
+            &history.records[history.inherited_count..],
+            &history.operations,
+        )?;
         // The last finished step of THIS run already decided how the run
         // ends. A restart between that step's E1 and the run result settles
         // the same decision instead of sending a second generation: a child
@@ -1933,6 +2038,12 @@ impl ModelChildHandler {
             }
             let waits = record.wait.as_ref().map(|_| record.wait_from);
             history.records.push(record);
+            self.deliver_subject_turns(
+                &invocation,
+                &contract,
+                &history.records[history.inherited_count..],
+                &history.operations,
+            )?;
             if !conclusive {
                 // Keep failed/partial output as evidence, never as authority
                 // to publish a reply or dispatch tools.
@@ -3105,7 +3216,7 @@ impl InferenceReceiptSink for ChildStepSink {
         // Markdown classification depends on the complete original response:
         // a later reference definition can make an earlier header literal.
         // Retention must never manufacture an EOF before that definition.
-        let (tool_calls, reply, question, tells, wait, mut answer_text, protocol_errors) = match &result.response {
+        let (tool_calls, reply, question, tells, subject_turns, wait, mut answer_text, protocol_errors) = match &result.response {
             Some(response) => {
                 let parsed = parse_output(&response.content, self.contract.spec.team.is_some());
                 let mut calls = parsed.tool_calls;
@@ -3123,12 +3234,13 @@ impl InferenceReceiptSink for ChildStepSink {
                     parsed.reply,
                     parsed.question,
                     parsed.tells,
+                    parsed.subject_turns,
                     parsed.wait,
                     parsed.text,
                     parsed.protocol_errors,
                 )
             }
-            None => (vec![], None, None, vec![], None, String::new(), vec![]),
+            None => (vec![], None, None, vec![], vec![], None, String::new(), vec![]),
         };
         let mut display_end = MAX_STEP_TEXT_BYTES.min(answer_text.len());
         while !answer_text.is_char_boundary(display_end) {
@@ -3159,6 +3271,7 @@ impl InferenceReceiptSink for ChildStepSink {
             output_ref,
             complete,
             tells,
+            subject_turns,
             wait,
             wait_from,
         };
@@ -3486,13 +3599,17 @@ mod grant_account_tests {
             "[delegate] literal child data\n",
             "[tool:broken:zero] this remains data\n",
         );
-        let raw = format!("{literal}[tool:actual.read:1] {{\"path\":\"evidence\"}}\n[ask] Which source?\n[reply] Granted reply\n");
+        let raw = format!("{literal}[tool:actual.read:1] {{\"path\":\"evidence\"}}\n[subject] The selected item is not visible to the current tool.\n[ask] Which source?\n[reply] Granted reply\n");
         let parsed = parse_output(&raw, false);
         assert_eq!(parsed.text, literal);
         assert_eq!(parsed.tool_calls.len(), 1);
         assert_eq!(parsed.tool_calls[0].kind, "actual.read");
         assert_eq!(parsed.tool_calls[0].input, serde_json::json!({"path":"evidence"}));
         assert_eq!(parsed.question.as_deref(), Some("Which source?"));
+        assert_eq!(parsed.subject_turns, vec![
+            ModelChildSubjectTurn::Message { message: "The selected item is not visible to the current tool.".into() },
+            ModelChildSubjectTurn::Question { message: "Which source?".into() },
+        ]);
         assert_eq!(parsed.reply.context("parsed child reply is present")?.body, "Granted reply");
         Ok(())
     }
