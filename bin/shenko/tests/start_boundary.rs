@@ -349,15 +349,19 @@ fn wait_for_self(
         );
         if let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
             stream.set_read_timeout(Some(Duration::from_secs(1)))?;
-            stream.write_all(
-                b"GET /api/self HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n",
-            )?;
             let mut response = String::new();
-            match stream.read_to_string(&mut response) {
+            let probe = stream
+                .write_all(b"GET /api/self HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")
+                .and_then(|()| stream.read_to_string(&mut response));
+            match probe {
                 Ok(_) => {}
-                // A single accepted socket can expire while startup is still
-                // settling. The original overall observation deadline holds.
-                Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                // A single accepted socket can expire or be reset while
+                // startup is still settling, including by whatever briefly
+                // held the probed port before this runtime bound it. A runtime
+                // exit is checked above; the overall deadline holds.
+                Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::TimedOut | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::BrokenPipe) => {
                     thread::sleep(Duration::from_millis(20));
                     continue;
                 }
