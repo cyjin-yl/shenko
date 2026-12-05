@@ -774,12 +774,14 @@ pub struct PolicyIntent {
 
 /// The subject's typed input to the automatic KV allocator. Weights are
 /// relative rebuild costs, not a fixed main/child ratio or an owner limit.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResourceShareChange {
     #[serde(default)]
+    #[schemars(range(min = 1, max = 1000))]
     pub subject_rebuild_weight: Option<u16>,
     #[serde(default)]
+    #[schemars(range(min = 1, max = 1000))]
     pub children_rebuild_weight: Option<u16>,
     #[serde(default)]
     pub reset: bool,

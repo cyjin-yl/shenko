@@ -362,9 +362,12 @@ impl BrokerHandle {
         {
             self.domains.resolve(runtime.profile())?
         } else {
-            return Err(anyhow!(
-                "original legacy binding has no installed resource-domain mapping"
-            ));
+            let origin = match binding {
+                ProviderBinding::Local { base_url, .. } | ProviderBinding::Anthropic { base_url, .. } => base_url,
+                _ => anyhow::bail!("original legacy binding has no resource-domain mapping"),
+            };
+            self.domains.domain_for_alias(origin)
+                .ok_or_else(|| anyhow!("original legacy binding has no resource-domain mapping"))?
         };
         let mut allocators = lock_broker_state(&self.domain_kv, "domain_kv")?;
         let kv = Arc::clone(allocators.entry(domain.identity().domain_id).or_insert_with(||
@@ -536,8 +539,10 @@ impl BrokerHandle {
             });
             return Ok(());
         };
-        if accounting.get(&request_id).is_some_and(|entry| !matches!(entry.charge, RequestCharge::Worker)) {
-            let entry = accounting.remove(&request_id).expect("entry held under accounting lock");
+        if let std::collections::hash_map::Entry::Occupied(slot) = accounting.entry(request_id)
+            && !matches!(slot.get().charge, RequestCharge::Worker)
+        {
+            let entry = slot.remove();
             if let RequestCharge::Unknown(Some(guard)) = entry.charge {
                 if result.termination.kind == TerminationKind::NeverDispatched { guard.release_never_dispatched(); }
                 else { guard.release_terminal(); }
@@ -925,18 +930,30 @@ impl Broker {
     }
 
     pub fn new() -> Result<(Self, BrokerHandle)> {
+        Self::configured_runtime(None)
+    }
+
+    /// 安装的端点与启动默认端点使用同一套调度预算和队列。
+    pub fn configured_runtime(runtime: Option<Arc<dyn ProviderRuntime>>) -> Result<(Self, BrokerHandle)> {
         let admission = match std::env::var("SHENKO_BROKER_MAX_CONCURRENT") {
             Ok(raw) => parse_broker_max_concurrent(Some(&raw))?,
             Err(std::env::VarError::NotPresent) => parse_broker_max_concurrent(None)?,
             Err(_) => anyhow::bail!("SHENKO_BROKER_MAX_CONCURRENT must be valid UTF-8"),
         };
-        Self::from_env_with_admission(admission)
+        let (broker, handle) = Self::with_runtime(match runtime { Some(runtime) => runtime, None => env_runtime()? }, default_domain(admission))?;
+        if let Some(raw) = std::env::var_os("SHENKO_RECOVERY_DOMAINS") {
+            let aliases: std::collections::BTreeMap<String, String> = serde_json::from_str(
+                raw.to_str().ok_or_else(|| anyhow!("SHENKO_RECOVERY_DOMAINS must be UTF-8"))?,
+            )?;
+            for (origin, domain) in aliases { handle.domains.bind_recovery_origin(&origin, &domain)?; }
+        }
+        Ok((broker, handle))
     }
 
     /// Configure a compute-only concurrency budget. This does not assert a
     /// measured physical stream count or any KV residency capacity.
     pub fn with_capacity(max: u64) -> Result<(Self, BrokerHandle)> {
-        Self::from_env_with_admission(AdmissionController::new(max))
+        Self::with_runtime(env_runtime()?, default_domain(AdmissionController::new(max)))
     }
 
     pub fn with_local_provider(provider: crate::local_provider::LocalModelProvider, max: u64) -> Result<(Self, BrokerHandle)> {
@@ -980,14 +997,6 @@ impl Broker {
         registry: Arc<ProviderRegistry>,
         domain: Arc<ResourceDomain>,
     ) -> Result<(Self, BrokerHandle)> {
-        Self::assemble(registry, domain)
-    }
-
-    fn from_env_with_admission(admission: AdmissionController) -> Result<(Self, BrokerHandle)> {
-        let runtime = env_runtime()?;
-        let domain = default_domain(admission);
-        let registry = Arc::new(ProviderRegistry::new());
-        registry.install(Arc::clone(&runtime));
         Self::assemble(registry, domain)
     }
 

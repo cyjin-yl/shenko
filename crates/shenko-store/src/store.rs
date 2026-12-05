@@ -1059,28 +1059,37 @@ impl Store {
         // rejected or incomplete output is never read as accepted work.
         self.append_rejection_fact(&tx, &head, retired, &rejection)?;
         self.recorded_model_outcome(&previous)?;
+        let receipt = self.replace_subject_step(&tx, &mut head, &previous, retired, replacement)?;
+        tx.commit().map_err(storage_error)?;
+        Ok(receipt)
+    }
+
+    pub(crate) fn replace_subject_step(
+        &self, tx: &rusqlite::Transaction<'_>, head: &mut SubjectBranchHead,
+        previous: &SubjectStep, retired: &SubjectStep, replacement: &SubjectStep,
+    ) -> Result<CommitReceipt, ShenkoError> {
+        let expected_revision = head.record_revision;
         head.next_step_id = replacement.step_id;
         head.record_revision = RecordRevision(head.record_revision.0 + 1);
-        validate_step_binding(&head, replacement)?;
-        let seq = self.ledger.allocate_seq(&tx)?;
+        validate_step_binding(head, replacement)?;
+        let seq = self.ledger.allocate_seq(tx)?;
         let commit_ref = CommitRef::new(self.ledger.ledger_id(), seq);
-        update_step(&tx, retired, previous.record_revision, seq.0)?;
+        update_step(tx, retired, previous.record_revision, seq.0)?;
         // A duplicate replacement ID fails the entire transaction, including
         // retirement, so the head can never point at a missing/retired step.
-        insert_step(&tx, replacement, seq.0)?;
+        insert_step(tx, replacement, seq.0)?;
         let changed = tx.execute(
             "UPDATE subject_branch_heads SET next_step_id=?1, record_revision=?2, data=?3, updated_commit_seq=?4
              WHERE agent_id=?5 AND branch_id=?6 AND record_revision=?7 AND next_step_id=?8",
             params![replacement.step_id.to_string(), head.record_revision.0 as i64,
-                serde_json::to_string(&head)?, seq.0 as i64, head.agent_id.to_string(),
-                head.branch_id.0.to_string(), expected_head.record_revision.0 as i64,
+                serde_json::to_string(head)?, seq.0 as i64, head.agent_id.to_string(),
+                head.branch_id.0.to_string(), expected_revision.0 as i64,
                 previous.step_id.to_string()],
         ).map_err(storage_error)?;
         if changed != 1 {
             return Err(ShenkoError::conflict("stale branch head"));
         }
-        self.record_subject_commit(&tx, commit_ref, 3)?;
-        tx.commit().map_err(storage_error)?;
+        self.record_subject_commit(tx, commit_ref, 3)?;
         Ok(self.subject_receipt(
             commit_ref,
             vec![

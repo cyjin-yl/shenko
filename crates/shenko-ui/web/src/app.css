@@ -2038,3 +2038,18 @@ code.row-sub, code.row-title { font-size: 12px; }
   .settings-rail { display: flex; flex-wrap: wrap; position: static; }
   .settings-cat { width: auto; }
 }
+
+.endpoint-form, .endpoint-form fieldset { display: grid; gap: 12px; min-width: 0; }
+.endpoint-form fieldset { margin: 0; padding: 0; border: 0; }
+.endpoint-form label { display: grid; gap: 4px; color: var(--ink-2); }
+.endpoint-form .input, .endpoint-form select { width: 100%; min-width: 0; }
+.endpoint-form button { width: fit-content; }
+.endpoint-toolbar, .endpoint-pair { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; }
+.endpoint-pair { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.endpoint-model, .endpoint-form .endpoint-default { display: flex; gap: 8px; align-items: center; }
+.endpoint-facts { display: grid; gap: 6px; margin: 0; }
+.endpoint-facts div { display: flex; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--line); }
+.endpoint-facts dt { color: var(--muted); }
+.endpoint-facts dd { text-align: end; margin: 0; overflow-wrap: anywhere; }
+.endpoint-facts small { display: block; color: var(--muted); }
+@media (max-width: 440px) { .endpoint-pair { grid-template-columns: 1fr; } }

@@ -108,6 +108,7 @@ pub mod message_filter;
 mod model_child_budget;
 pub use model_child_budget::{ModelChildBudgetExceeded, ModelChildBudgetUsage};
 
+mod input_disposition;
 pub mod intents;
 pub mod capability;
 

@@ -680,6 +680,61 @@ impl NapCatContactsHandler {
         )
     }
 
+    fn authorize_conversation(&self, invocation: &NativeTaskInvocation, query: &FrozenQuery) -> Result<()> {
+        use shenko_types::{channel::ChannelEnvelope, inbox::{InboxEvent, InboxEventKind}};
+        use shenko_channel_napcat::{QQ_CHANNEL_ID, QQ_SOURCE, QQ_TRANSPORT_IDENTITY_DOMAIN};
+        let task = &invocation.task;
+        let claim = &invocation.task_invocation;
+        let origin = task.created_by_step_id.context("QQ 历史查询缺少创建步骤")?;
+        ensure!(claim.task_id == task.task_id && claim.task_revision == task.task_revision
+            && invocation.context.task_id == Some(claim.task_id)
+            && invocation.context.invocation_id == Some(claim.invocation_id)
+            && invocation.authority.delegation_id == claim.task_id
+            && invocation.authority.decision_ref == origin, "QQ 历史查询的授权与原任务不符");
+        let (head, _) = self.store.load_subject(task.agent_id)?;
+        let step = self.store.get_step(&head.branch_id, origin)?.context("QQ 历史查询的创建步骤缺失")?;
+        ensure!(step.state == shenko_types::subject::SubjectStepState::Committed, "QQ 历史查询缺少已提交决定");
+        let seal = step.input_plan_ref.context("QQ 历史查询缺少冻结输入")?;
+        let bytes = self.store.cas.read_object(&seal.digest)?;
+        ensure!(seal.store_namespace == "input_plans" && seal.codec.name == "subject_step_input"
+            && bytes.len() as u64 == seal.bytes && Digest::blake3(&bytes) == seal.digest, "QQ 历史查询输入校验失败");
+        #[derive(Deserialize)]
+        struct Origin { step_id: EntityId, events: Vec<InboxEvent> }
+        let input: Origin = serde_json::from_slice(&bytes)?;
+        ensure!(input.step_id == origin, "QQ 历史查询的输入步骤不符");
+        let mut has_sender = false;
+        for event in input.events.iter().filter(|event| event.kind == InboxEventKind::Message) {
+            // 同一批次的每个对话参与者都必须能看到本次结果，其他收件不能借用管理员身份。
+            ensure!(event.source == QQ_SOURCE, "跨渠道历史读取缺少对应授权");
+            let original = self.store.inbox_event_original(task.agent_id, event.event_id)?
+                .context("QQ 历史查询缺少平台原件")?;
+            ensure!(original.source == QQ_SOURCE && original.kind == event.kind && original.payload == event.payload,
+                "QQ 历史查询的收件与原件不符");
+            let envelope: ChannelEnvelope = serde_json::from_value(original.payload)?;
+            ensure!(envelope.schema_version == 1 && envelope.provider == QQ_CHANNEL_ID
+                && envelope.account == self.client.config.account_scope()
+                && envelope.transport_identity_domain == QQ_TRANSPORT_IDENTITY_DOMAIN
+                && envelope.actor.own_account == Some(false), "QQ 历史查询缺少绑定账号的入站发言人");
+            let sender: u64 = envelope.actor.platform_id.parse()?;
+            let target = envelope.reply_target.context("QQ 入站会话缺失")?;
+            ensure!(target.account == envelope.account && target.tenant == envelope.tenant
+                && target.conversation == envelope.conversation && target.conversation.as_deref() == Some(target.id.as_str()),
+                "QQ 入站会话归属不符");
+            let peer: u64 = target.id.parse()?;
+            let private = target.kind == "private" && peer == sender;
+            let admin = private && self.client.config.is_admin(sender)
+                && envelope.actor.role_grant_ref == Some(format!("qq-admin:{sender}"));
+            ensure!(admin || match query {
+                FrozenQuery::GroupHistory { group_id, .. } => target.kind == "group" && *group_id == peer,
+                FrozenQuery::PrivateHistory { user_id, .. } => private && *user_id == sender,
+                _ => false,
+            }, "本次收件没有授予所请求的 QQ 会话范围");
+            has_sender = true;
+        }
+        ensure!(has_sender, "QQ 历史查询缺少有权访问该会话的入站发言人");
+        Ok(())
+    }
+
     async fn run(&self, mut invocation: NativeTaskInvocation) -> Result<OperationRecord> {
         ensure!(
             invocation.task.kind == self.surface.kind()
@@ -687,6 +742,7 @@ impl NapCatContactsHandler {
             "contacts_task_identity_mismatch"
         );
         let frozen = self.freeze(std::mem::take(&mut invocation.input))?;
+        if self.surface == QuerySurface::Conversations { self.authorize_conversation(&invocation, &frozen.query)?; }
         let input_ref = self.seal(&frozen, "napcat-contacts-frozen-input")?;
         let (mut operation, mut attempt) =
             self.operation_parts(&invocation, input_ref)?;

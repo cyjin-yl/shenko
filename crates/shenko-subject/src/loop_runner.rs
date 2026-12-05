@@ -527,12 +527,15 @@ pub fn restore_inference_accounting(store: &Arc<shenko_store::Store>, agent_id: 
     broker: &shenko_broker::broker::BrokerHandle) -> Result<(), ShenkoError>
 {
     let (_, step) = store.load_subject(agent_id)?;
-    for attempt in store.subject_request_attempts_for_step(agent_id, step.step_id)? {
-        // The original durable send marker never passed. No unknown physical
-        // occupancy can be inferred from this queued/pre-dispatch request.
+    let current = store.subject_request_attempts_for_step(agent_id, step.step_id)?;
+    let retired = store.retired_inference_debts(agent_id)?;
+    for (original, attempt) in current.into_iter().map(|attempt| (step.clone(), attempt)).chain(retired) {
+        if attempt.agent_id != agent_id || original.step_id != attempt.step_id
+            || original.input_plan_ref.as_ref() != Some(&attempt.input_plan_ref)
+        {
+            return Err(ShenkoError::conflict("original request does not own its frozen step"));
+        }
         if attempt.state == SubjectRequestState::Armed { continue; }
-        let mut original = step.clone();
-        original.input_plan_ref = Some(attempt.input_plan_ref.clone());
         let input = frozen_input(store, &original)?;
         let binding = input.provider_binding.clone()
             .ok_or_else(|| ShenkoError::conflict("original request has no frozen provider binding"))?;
@@ -542,7 +545,7 @@ pub fn restore_inference_accounting(store: &Arc<shenko_store::Store>, agent_id: 
             return Err(ShenkoError::conflict("original request debt differs from its sealed S0"));
         }
         broker.register_recovered(Arc::new(crate::subject_receipt::SubjectReceiptSink {
-            store: Arc::clone(store), agent_id, step_id: step.step_id,
+            store: Arc::clone(store), agent_id, step_id: attempt.step_id,
             request_id: attempt.request_id, input_plan_ref: attempt.input_plan_ref,
             payload_digest: attempt.payload_digest, provider_binding_digest: attempt.provider_binding_digest,
             binding, payload: input.payload,
@@ -2083,6 +2086,21 @@ async fn execute_step(
     // and a provably never-dispatched request is armed again. Nothing here
     // starts a second send on its own.
     let mut recovered: Option<(String, String)> = None;
+    if step.state == SubjectStepState::RetryPending {
+        let reference = step.retry_reason_ref.as_ref().ok_or_else(|| ShenkoError::conflict("missing retry evidence"))?;
+        let evidence: SubjectRetryEvidence = serde_json::from_slice(&read_sealed(&store, reference)?)?;
+        if Some(evidence.request_id) == step.active_request_id
+            && matches!(evidence.fact, InferenceRetryFact::DispatchLost { .. }) {
+            reselect_inference(state, "prior dispatch lost its observation")?;
+            return Ok(None);
+        }
+    }
+    if matches!(step.state, SubjectStepState::Preparing | SubjectStepState::RetryPending)
+        && state.broker.as_ref().zip(input.provider_binding.as_ref()).is_some_and(|(broker, old)|
+            broker.binding() != old && broker.for_binding(old).is_err()) {
+        reselect_inference(state, "frozen provider is no longer installed")?;
+        return Ok(None);
+    }
     if step.state == SubjectStepState::AwaitingModel {
         // Restore the ORIGINAL request identity with the broker before any
         // new admission. A request that may still be in flight keeps its
@@ -2449,6 +2467,9 @@ async fn execute_step(
             return Err(ShenkoError::conflict(
                 "model result request identity mismatch",
             ));
+        }
+        if result_needs_new_input(state, &input, &result)? {
+            return Ok(None);
         }
         admit_model_result(state, &input, &result, claimed_send)?;
         let (output, stop_reason) =
@@ -2857,7 +2878,7 @@ async fn execute_step(
                 let target = target.clone().or_else(|| input.events.iter().find(|event| event.event_id == spec.event_id)
                     .and_then(|event| spec.target(event))).ok_or_else(|| ShenkoError::conflict("参与决定缺少可验证的来源会话"))?;
                 policy_intents.push(PolicyIntent { intent_id: control.action_id,
-                    kind: PolicyKind::Participation { spec: spec.clone(), target }, description: spec.reason.clone(), target_revision: None });
+                    kind: PolicyKind::Participation { spec: spec.clone(), target }, description: spec.reason.clone(), target_revision: None, resource_share: None });
             }
             OutputAction::Dnd { spec } => {
                 attention_policy = Some(AttentionPolicy {
@@ -3294,6 +3315,13 @@ async fn replace_rejected_output(
     Ok(())
 }
 
+fn reselect_inference(state: &mut SubjectLoopState, reason: &str) -> Result<(), ShenkoError> {
+    state.store.reselect_inference_input(&state.head, &state.step, reason)?;
+    (state.head, state.step) = state.store.load_subject(state.agent_id)?;
+    state.context_preparer.take();
+    Ok(())
+}
+
 fn record_retry(state: &mut SubjectLoopState, fact: InferenceRetryFact) -> Result<(), ShenkoError> {
     let request_id = state
         .step
@@ -3316,6 +3344,29 @@ fn record_retry(state: &mut SubjectLoopState, fact: InferenceRetryFact) -> Resul
     state.store.upsert_step(&step, &state.head, expected)?;
     state.step = step;
     Ok(())
+}
+
+/// 在恢复和实时回执中使用同一个输入替换边界，保留旧请求及其占用。
+fn result_needs_new_input(
+    state: &mut SubjectLoopState,
+    input: &FrozenStepInput,
+    result: &shenko_broker::request::InferenceResult,
+) -> Result<bool, ShenkoError> {
+    use shenko_broker::request::{InferenceStatus, TerminationKind};
+    let binding = input.provider_binding.as_ref().ok_or_else(|| ShenkoError::conflict("missing original binding"))?;
+    if !result.effective.matches_seal(binding, &input.payload) {
+        return Err(ShenkoError::conflict("inference recovery receipt differs from frozen input"));
+    }
+    let reason = match result.termination.kind {
+        TerminationKind::Unknown => "the original inference outcome is unknown",
+        TerminationKind::NeverDispatched if state.broker.as_ref().is_some_and(|broker|
+            broker.binding() != binding && broker.for_binding(binding).is_err()) => "the frozen provider is no longer installed",
+        TerminationKind::TransportRejected if matches!(result.status,
+            InferenceStatus::Rejected { http_status: 400 | 413 | 415 | 422 }) => "the provider rejected the original input",
+        _ => return Ok(false),
+    };
+    reselect_inference(state, reason)?;
+    Ok(true)
 }
 
 /// Live delivery and restart interpret the same original receipt identically.
@@ -3575,31 +3626,24 @@ fn recover_awaiting_model(
         else {
             return Err(ShenkoError::conflict("terminal request has no sealed result"));
         };
-        if result.termination.kind != shenko_broker::request::TerminationKind::Unknown {
+        use shenko_broker::request::{InferenceStatus, TerminationKind};
+        if result_needs_new_input(state, input, &result)? {
+            return Ok(AwaitingRecovery::RetryRecorded);
+        }
+        if result.termination.kind == TerminationKind::NeverDispatched && matches!(result.status, InferenceStatus::Cancelled) {
+            record_retry(state, InferenceRetryFact::NeverDispatched)?;
+            return Ok(AwaitingRecovery::RetryRecorded);
+        }
         admit_model_result(state, input, &result, attempt.send_id)?;
         let (output, stop_reason) = record_model_evidence(
-            &store,
-            step,
-            &state.head,
-            step.step_no,
-            request_id,
-            &result,
+            &store, step, &state.head, step.step_no, request_id, &result,
         )?;
         state.step = step.clone();
         return Ok(AwaitingRecovery::Adopted { output, stop_reason });
-        }
     }
-    // Only an Armed row proves the dispatch boundary never passed. Terminal
-    // records carrying Unknown remain uncertain, just like Dispatched rows.
-    if attempt.state != SubjectRequestState::Armed {
-        // The outcome is unknown. The spent send stays armed and unsettled,
-        // and the next attempt gets a NEW request identity.
-        record_retry(
-            state,
-            InferenceRetryFact::DispatchLost {
-                reason: "the original request left the process without terminal evidence".into(),
-            },
-        )?;
+    if attempt.state == SubjectRequestState::Dispatched {
+        // 原请求可能仍在执行。资源记账仍归原 request，新推理另行准入。
+        reselect_inference(state, "original dispatch has no terminal observation")?;
         return Ok(AwaitingRecovery::RetryRecorded);
     }
     // The request provably never dispatched: the send boundary never

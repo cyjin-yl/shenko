@@ -49,6 +49,7 @@ pub struct UiServer {
     config: Option<std::sync::Arc<ConfigService>>,
     /// Ownership state for the claim and authenticated-actor routes.
     owner: Option<OwnerState>,
+    endpoints: Option<Arc<crate::endpoints::Endpoints>>,
     file_mounts: Option<Arc<crate::files::FileMounts>>,
     file_peers: Option<Vec<crate::files::FilePeer>>,
     /// Launcher/owner of long-lived artifact backend services. The runtime
@@ -76,6 +77,7 @@ impl UiServer {
             media_runtime: None,
             config: None,
             owner: None,
+            endpoints: None,
             file_mounts: None,
             file_peers: None,
             artifact_services: None,
@@ -203,6 +205,11 @@ impl UiServer {
         self
     }
 
+    pub fn with_endpoints(mut self, endpoints: Arc<crate::endpoints::Endpoints>) -> Self {
+        self.endpoints = Some(endpoints);
+        self
+    }
+
     pub fn with_config(mut self, config: std::sync::Arc<ConfigService>) -> Self {
         self.config = Some(config);
         self
@@ -309,6 +316,7 @@ impl UiServer {
         }
 
         let mut api_state = ApiState::new();
+        api_state.endpoints = self.endpoints.clone();
         if let Some(store) = self.store.clone() {
             api_state = api_state.with_store(store);
         }

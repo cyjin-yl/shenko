@@ -407,15 +407,12 @@ async function main() {
     const nextInit = { ...init, redirect: "manual" };
     const headers = new Headers(input instanceof Request ? input.headers : undefined);
     new Headers(nextInit.headers).forEach((value, key) => headers.set(key, value));
-    if (request.auth_method === "none") {
-      headers.delete("authorization");
-      headers.delete("x-api-key");
+    // SDK 的默认认证和网关实际要求可以不同，只发送这份绑定指定的凭据头。
+    for (const name of ["authorization", "x-api-key", "x-goog-api-key"]) headers.delete(name);
+    if (request.auth_method === "bearer" && apiKey) {
+      headers.set("authorization", `Bearer ${apiKey}`);
     } else if (request.auth_method === "api_key_header" && apiKey) {
-      const headerName = request.auth_header || "x-api-key";
-      headers.set(headerName, apiKey);
-      if (headerName.toLowerCase() !== "authorization") {
-        headers.delete("authorization");
-      }
+      headers.set(request.auth_header || "x-api-key", apiKey);
     }
     if (request.api_protocol === "anthropic-messages" && request.api_version) {
       headers.set("anthropic-version", request.api_version);

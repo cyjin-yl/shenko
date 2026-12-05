@@ -97,7 +97,7 @@ impl Store {
                     };
                     let source = source.ok_or_else(invalid)?;
                     if target.as_ref().is_some_and(|target| target != &source) { return Err(invalid()); }
-                    if call.name != "participation" || spec.reason.trim().is_empty() || serde_json::to_value(spec)? != args
+                    if call.name != "participation" || spec.reason.trim().is_empty() || serde_json::from_value::<shenko_types::output::ParticipationSpec>(args)? != *spec
                         || !participation.insert(serde_json::to_string(&source)?)
                         || !decision.policy_intents.iter().any(|p| p.intent_id == id && matches!(&p.kind,
                             shenko_types::subject::PolicyKind::Participation { spec: recorded, target: t } if recorded == spec && t == &source)) { return Err(invalid()); }
@@ -105,15 +105,23 @@ impl Store {
                 (ToolExecutor::Subject { .. }, action) => {
                     let encoded = serde_json::to_value(action)?;
                     if encoded["kind"].as_str() != Some(&call.name) || call.name == "remember" { return Err(invalid()); }
-                    if let Some(spec) = encoded.get("spec").or(encoded.get("change")) {
-                        // semantic_wait 的 wait_id 来自 S0，其余参数可逐一对照。
-                        if args.as_object().is_none_or(|a| a.iter().any(|(k,v)| spec.get(k) != Some(v))) { return Err(invalid()); }
-                        if call.name == "semantic_wait" {
-                            let wait = plan.semantic_wait.as_ref().filter(|w| w.is_active()).map(|w| w.wait_id);
-                            let expected = wait.map(serde_json::to_value).transpose()?;
-                            if (args["action"] == "start" && wait.is_some()) || spec.get("wait_id") != expected.as_ref() { return Err(invalid()); }
+                    let mut arguments = args;
+                    if call.name == "semantic_wait" {
+                        let wait = plan.semantic_wait.as_ref().filter(|wait| wait.is_active());
+                        match (arguments["action"].as_str(), wait) {
+                            (Some("start"), None) => {},
+                            (Some("continue" | "end" | "replace"), Some(wait)) => {
+                                arguments["wait_id"] = serde_json::to_value(wait.wait_id)?;
+                            }
+                            _ => return Err(invalid()),
                         }
                     }
+                    // 用与执行时相同的类型解码，保留原始调用中的 null、时间表示和参数字节。
+                    let field = if encoded.get("spec").is_some() { "spec" } else if encoded.get("change").is_some() { "change" } else { return Err(invalid()); };
+                    let mut candidate = serde_json::json!({ "kind": call.name });
+                    candidate[field] = arguments;
+                    let decoded: OutputAction = serde_json::from_value(candidate).map_err(|_| invalid())?;
+                    if serde_json::to_value(decoded)? != encoded { return Err(invalid()); }
                 }
                 _ => return Err(invalid()),
             }

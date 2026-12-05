@@ -154,11 +154,11 @@ impl InferenceHealthObserver for RuntimeModelHealth {
 /// operation. The configured profile and exact runtime binding are both bound
 /// into retained evidence before usable eligibility is published.
 pub(crate) async fn initial_probe(profile: &shenko_seed::ModelProfile, store: Arc<Store>,
-    cancel: &CancellationToken) -> Result<Arc<RuntimeModelHealth>> {
+    cancel: &CancellationToken, endpoints: Option<&shenko_ui::endpoints::Endpoints>) -> Result<Arc<RuntimeModelHealth>> {
     let profile_digest = Digest::blake3(&serde_json::to_vec(profile)?);
     let mut construction_error = None;
     let probe = if profile.configured {
-        match Broker::new() {
+        match endpoints.map_or_else(Broker::new, |endpoints| endpoints.broker()) {
             Ok((_broker, handle)) if profile.model.as_deref() == Some(handle.binding().model()) => Some(handle),
             Ok((_broker, handle)) => {
                 construction_error = Some(format!("configured model {:?} differs from broker binding {}", profile.model, handle.binding().model()));

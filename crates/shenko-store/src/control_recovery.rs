@@ -17,7 +17,7 @@ use shenko_types::{
     task::TaskRecord,
 };
 
-use crate::{Store, authority::{admission_applied, admission_materialized}};
+use crate::{ControlPredecessorEvidence, Store, authority::{admission_applied, admission_materialized}};
 
 pub const CONTROL_RECONCILIATION_SOURCE: &str = "commit-authority-reconciliation";
 
@@ -33,6 +33,99 @@ struct AdmissionEnvelope {
     snapshot_tasks: Vec<TaskRecord>,
     expected_steps: Vec<SubjectStep>,
     action: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestArmingPredecessor {
+    schema_version: u32,
+    kind: String,
+    head: SubjectBranchHead,
+    previous_step: SubjectStep,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestDispatchPredecessor {
+    schema_version: u32,
+    kind: String,
+    head: SubjectBranchHead,
+    previous_step: SubjectStep,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StepCommitPredecessor {
+    schema_version: u32,
+    kind: String,
+    head: SubjectBranchHead,
+    previous_step: SubjectStep,
+}
+
+fn step_commit_predecessor(
+    store: &Store, reference: &ObjectRef, envelope: &AdmissionEnvelope, admission: &CommitAdmission,
+) -> Result<StepCommitPredecessor> {
+    ensure!(envelope.predecessor_ref == *reference
+        && reference.codec.name == "store-control-step-commit-predecessor"
+        && reference.codec.major == 1 && reference.media_type == "application/json"
+        && reference.store_namespace == "commit-authority",
+        "invalid S1 predecessor binding");
+    let bytes = store.cas.read_object(&reference.digest)?;
+    ensure!(bytes.len() as u64 == reference.bytes && Digest::blake3(&bytes) == reference.digest,
+        "S1 predecessor differs from its identity");
+    let predecessor: StepCommitPredecessor = serde_json::from_slice(&bytes)?;
+    ensure!(predecessor.schema_version == 1
+        && predecessor.kind == "store.control_step_commit_predecessor"
+        && serde_json::to_value(&predecessor.head)? == serde_json::to_value(&envelope.head)?
+        && envelope.expected_steps.len() == 1
+        && serde_json::to_value(&predecessor.previous_step)? == serde_json::to_value(&envelope.expected_steps[0])?,
+        "S1 predecessor disagrees with its envelope");
+    ensure!(predecessor.head.agent_id == admission.subject_id
+        && predecessor.head.branch_id == admission.branch_id
+        && predecessor.head.controller_epoch == admission.controller_epoch
+        && predecessor.head.software_generation == admission.software_generation
+        && admission.expected_parent.is_none_or(|parent| parent == predecessor.head.committed_at)
+        && admission.expected_head_revision.is_none_or(|revision| revision == predecessor.head.record_revision),
+        "S1 predecessor does not bind the original ordered action");
+    Ok(predecessor)
+}
+
+fn request_dispatch_predecessor(
+    store: &Store, reference: &ObjectRef, envelope: &AdmissionEnvelope,
+) -> Result<RequestDispatchPredecessor> {
+    ensure!(envelope.predecessor_ref == *reference
+        && reference.codec.name == "store-control-request-dispatch-predecessor"
+        && reference.codec.major == 1 && reference.media_type == "application/json"
+        && reference.store_namespace == "commit-authority",
+        "invalid request dispatch predecessor binding");
+    let bytes = store.cas.read_object(&reference.digest)?;
+    ensure!(bytes.len() as u64 == reference.bytes && Digest::blake3(&bytes) == reference.digest,
+        "request dispatch predecessor differs from its identity");
+    let predecessor: RequestDispatchPredecessor = serde_json::from_slice(&bytes)?;
+    ensure!(predecessor.schema_version == 1
+        && predecessor.kind == "store.control_request_dispatch_predecessor"
+        && serde_json::to_value(&predecessor.head)? == serde_json::to_value(&envelope.head)?,
+        "request dispatch predecessor disagrees with its envelope");
+    Ok(predecessor)
+}
+
+fn request_arming_predecessor(
+    store: &Store, reference: &ObjectRef, envelope: &AdmissionEnvelope,
+) -> Result<RequestArmingPredecessor> {
+    ensure!(envelope.predecessor_ref == *reference
+        && reference.codec.name == "store-control-request-arming-predecessor"
+        && reference.codec.major == 1 && reference.media_type == "application/json"
+        && reference.store_namespace == "commit-authority",
+        "invalid request arming predecessor binding");
+    let bytes = store.cas.read_object(&reference.digest)?;
+    ensure!(bytes.len() as u64 == reference.bytes && Digest::blake3(&bytes) == reference.digest,
+        "request arming predecessor differs from its identity");
+    let predecessor: RequestArmingPredecessor = serde_json::from_slice(&bytes)?;
+    ensure!(predecessor.schema_version == 1
+        && predecessor.kind == "store.control_request_arming_predecessor"
+        && serde_json::to_value(&predecessor.head)? == serde_json::to_value(&envelope.head)?,
+        "request arming predecessor disagrees with its envelope");
+    Ok(predecessor)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,11 +175,69 @@ fn reconciliation_retained(conn: &rusqlite::Connection, grant: &CommitAuthorityG
 }
 
 impl Store {
+    fn control_recovery_predecessor_evidence(
+        &self, envelope: &AdmissionEnvelope, admission: &CommitAdmission,
+    ) -> Result<ControlPredecessorEvidence> {
+        if envelope.action["kind"] == "subject.request_dispatch" {
+            let predecessor = request_dispatch_predecessor(self, &envelope.predecessor_ref, envelope)?;
+            let attempt: crate::SubjectRequestAttempt = serde_json::from_value(
+                envelope.action["attempt"].clone())?;
+            ensure!(attempt.state == crate::subject_request::SubjectRequestState::Armed
+                && predecessor.previous_step.step_id == attempt.step_id
+                && predecessor.previous_step.active_request_id == Some(attempt.request_id),
+                "request dispatch predecessor differs from its admitted attempt");
+            ensure!(predecessor.head.agent_id == admission.subject_id
+                && predecessor.head.branch_id == admission.branch_id
+                && predecessor.head.controller_epoch == admission.controller_epoch
+                && predecessor.head.software_generation == admission.software_generation
+                && admission.expected_parent.is_none_or(|parent| parent == predecessor.head.committed_at)
+                && admission.expected_head_revision.is_none_or(|revision| revision == predecessor.head.record_revision),
+                "request dispatch predecessor does not bind the original ordered action");
+            Ok(ControlPredecessorEvidence {
+                fingerprint: Digest::blake3(serde_json::to_vec(&predecessor)?.as_slice()),
+                source_ledger_id: envelope.source_ledger_id,
+                original_source: envelope.source_ledger_id == self.ledger.ledger_id(),
+                original_head: predecessor.head,
+            })
+        } else if envelope.action["kind"] == "subject.request_arm" {
+            let predecessor = request_arming_predecessor(self, &envelope.predecessor_ref, envelope)?;
+            let previous: SubjectStep = serde_json::from_value(
+                envelope.action["expected_revision_previous"].clone())?;
+            ensure!(serde_json::to_value(&predecessor.previous_step)? == serde_json::to_value(&previous)?,
+                "request arming predecessor differs from its admitted prior step");
+            ensure!(predecessor.head.agent_id == admission.subject_id
+                && predecessor.head.branch_id == admission.branch_id
+                && predecessor.head.controller_epoch == admission.controller_epoch
+                && predecessor.head.software_generation == admission.software_generation
+                && admission.expected_parent.is_none_or(|parent| parent == predecessor.head.committed_at)
+                && admission.expected_head_revision.is_none_or(|revision| revision == predecessor.head.record_revision),
+                "request arming predecessor does not bind the original ordered action");
+            Ok(ControlPredecessorEvidence {
+                fingerprint: Digest::blake3(serde_json::to_vec(&predecessor)?.as_slice()),
+                source_ledger_id: envelope.source_ledger_id,
+                original_source: envelope.source_ledger_id == self.ledger.ledger_id(),
+                original_head: predecessor.head,
+            })
+        } else if envelope.action["kind"] == "subject.step_commit"
+            && envelope.predecessor_ref.codec.name == "store-control-step-commit-predecessor"
+        {
+            let predecessor = step_commit_predecessor(self, &envelope.predecessor_ref, envelope, admission)?;
+            Ok(ControlPredecessorEvidence {
+                fingerprint: Digest::blake3(serde_json::to_vec(&predecessor)?.as_slice()),
+                source_ledger_id: envelope.source_ledger_id,
+                original_source: envelope.source_ledger_id == self.ledger.ledger_id(),
+                original_head: predecessor.head,
+            })
+        } else {
+            Ok(self.inspect_control_predecessor(&envelope.predecessor_ref, admission)?)
+        }
+    }
+
     pub(crate) fn retain_prepared_step_debt(
         &self, admission: &CommitAdmission, grant: Option<&CommitAuthorityGrant>, reason: &str,
     ) -> Result<()> {
         let envelope: AdmissionEnvelope = serde_json::from_slice(&self.cas.read_object(&admission.payload_ref.digest)?)?;
-        let evidence = self.inspect_control_predecessor(&envelope.predecessor_ref, admission)?;
+        let evidence = self.control_recovery_predecessor_evidence(&envelope, admission)?;
         if let Some(grant) = grant {
             ensure!(&grant.admission == admission, "prepared recovery grant changed");
             return self.retain_control_reconciliation(grant, &envelope, &evidence.fingerprint);
@@ -156,17 +307,37 @@ impl Store {
     pub fn recover_control_admission(
         &self, grant: &CommitAuthorityGrant, objects: &[CommitAdmissionObject], try_original: bool,
     ) -> Result<ControlRecoveryOutcome> {
+        self.recover_control_admission_inner(grant, objects, try_original, false)
+    }
+
+    pub fn seal_control_recovery_object(&self, object: &CommitAdmissionObject) -> anyhow::Result<()> {
+        anyhow::ensure!(object.bytes.len() as u64 == object.reference.bytes
+            && Digest::blake3(&object.bytes) == object.reference.digest,
+            "chosen control object does not match its declared identity");
+        self.cas.seal_object(&object.bytes, &object.reference.media_type,
+            &object.reference.store_namespace, &object.reference.codec.name, object.reference.codec.major)?;
+        Ok(())
+    }
+
+    pub fn recover_verified_control_admission(
+        &self, grant: &CommitAuthorityGrant, try_original: bool,
+    ) -> Result<ControlRecoveryOutcome> {
+        self.recover_control_admission_inner(grant, &[], try_original, true)
+    }
+
+    fn recover_control_admission_inner(
+        &self, grant: &CommitAuthorityGrant, objects: &[CommitAdmissionObject], try_original: bool,
+        verified: bool,
+    ) -> Result<ControlRecoveryOutcome> {
         if let Some(outcome) = self.settled_control_recovery(grant)? { return Ok(outcome); }
         // Acceptor-retained bytes are checked again at the receiving CAS.
         // They are immutable evidence, never imported control rows.
-        for object in objects {
-            ensure!(object.bytes.len() as u64 == object.reference.bytes
-                && Digest::blake3(&object.bytes) == object.reference.digest,
-                "chosen control object does not match its declared identity");
-            self.cas.seal_object(&object.bytes, &object.reference.media_type,
-                &object.reference.store_namespace, &object.reference.codec.name, object.reference.codec.major)?;
+        if !verified {
+            for object in objects {
+                self.seal_control_recovery_object(object)?;
+            }
+            self.admission_objects(&grant.admission.payload_ref)?;
         }
-        self.verify_admission_objects(&grant.admission.payload_ref)?;
         let bytes = self.cas.read_object(&grant.admission.payload_ref.digest)?;
         let envelope: AdmissionEnvelope = serde_json::from_slice(&bytes)?;
         ensure!(envelope.schema_version == 1 && envelope.kind == "store.control_admission"
@@ -175,19 +346,32 @@ impl Store {
             && envelope.head.controller_epoch == grant.admission.controller_epoch
             && envelope.head.software_generation == grant.admission.software_generation,
             "chosen control envelope disagrees with its immutable admission");
-        let evidence = self.inspect_control_predecessor(&envelope.predecessor_ref, &grant.admission)?;
-        ensure!(evidence.source_ledger_id == envelope.source_ledger_id
-            && serde_json::to_value(&evidence.original_head)? == serde_json::to_value(&envelope.head)?,
-            "chosen control predecessor disagrees with its source envelope");
         let current = self.load_subject(grant.admission.subject_id)?.0;
         // Learned log entries also retain historical branches. They are
         // evidence, not requests to acquire authority for the live branch.
         // The real Node provider correctly refuses such a reservation; keep
         // the original debt instead of turning that refusal into startup loss.
         if current.branch_id != grant.admission.branch_id {
+            let predecessor = self.historical_control_predecessor(&envelope.predecessor_ref)?;
+            anyhow::ensure!(predecessor.source_ledger_id == envelope.source_ledger_id
+                && serde_json::to_value(&predecessor.head)? == serde_json::to_value(&envelope.head)?,
+                "chosen control predecessor disagrees with its source envelope");
+            let evidence = ControlPredecessorEvidence {
+                fingerprint: predecessor.fingerprint,
+                source_ledger_id: predecessor.source_ledger_id,
+                original_source: predecessor.source_ledger_id == self.ledger.ledger_id(),
+                original_head: predecessor.head,
+            };
+            anyhow::ensure!(evidence.source_ledger_id == envelope.source_ledger_id
+                && serde_json::to_value(&evidence.original_head)? == serde_json::to_value(&envelope.head)?,
+                "chosen control predecessor disagrees with its source envelope");
             self.retain_control_reconciliation(grant, &envelope, &evidence.fingerprint)?;
             return Ok(ControlRecoveryOutcome::ReconciliationRequired);
         }
+        let evidence = self.control_recovery_predecessor_evidence(&envelope, &grant.admission)?;
+        ensure!(evidence.source_ledger_id == envelope.source_ledger_id
+            && serde_json::to_value(&evidence.original_head)? == serde_json::to_value(&envelope.head)?,
+            "chosen control predecessor disagrees with its source envelope");
         if envelope.action["kind"] == "native.claim"
             && let Some(reference) = envelope.action.get("transition_ref")
         {

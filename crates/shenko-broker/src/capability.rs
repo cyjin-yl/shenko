@@ -1278,22 +1278,25 @@ pub(crate) async fn probe_http_backend(
 ) -> Result<BackendCapabilitySnapshot> {
     let base_url = base_url.trim_end_matches('/');
     let mut evidence: Vec<serde_json::Value> = Vec::new();
-    let mut models_req =
-        crate::compat::apply_profile_auth(client.get(format!("{base_url}/v1/models")), profile, api_key);
-    if matches!(profile.backend_family, BackendFamily::Anthropic) {
+    let protocol = profile.api_protocol();
+    let models_path = crate::model_catalog::models_path(protocol);
+    let mut models_req = crate::compat::apply_profile_auth(client.get(format!("{base_url}{models_path}")), profile, api_key);
+    if protocol == crate::ApiProtocol::AnthropicMessages {
         models_req = models_req.query(&[("limit", "1000")]);
+    } else if protocol == crate::ApiProtocol::GoogleGenerativeAi {
+        models_req = models_req.query(&[("pageSize", "1000")]);
     }
     match models_req.send().await {
         Ok(response) if response.status().is_success() => {
-            let raw = response.text().await?;
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
-                evidence.push(value);
-            }
+            let value = crate::model_catalog::directory_json(response, 4 * 1024 * 1024).await?;
+            evidence.push(if protocol == crate::ApiProtocol::GoogleGenerativeAi {
+                crate::model_catalog::normalized_google_list(&value)?
+            } else { value });
         }
         Ok(response) => {
             evidence.push(serde_json::json!({
                 "probe_error": format!("HTTP {}", response.status()),
-                "probe_endpoint": "/v1/models",
+                "probe_endpoint": models_path,
                 "probe_http_status": response.status().as_u16(),
             }));
         }

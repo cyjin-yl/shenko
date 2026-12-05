@@ -1020,27 +1020,24 @@ pub(crate) fn collect_admission_references(
     value: &serde_json::Value,
     references: &mut Vec<shenko_types::object::ObjectRef>,
 ) {
-    match value {
-        serde_json::Value::Object(map) => {
-            if map.contains_key("digest")
-                && map.contains_key("bytes")
-                && map.contains_key("codec")
-                && let Ok(reference) =
-                    serde_json::from_value::<shenko_types::object::ObjectRef>(value.clone())
-            {
-                references.push(reference);
-                return;
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            serde_json::Value::Object(map) => {
+                if map.contains_key("digest")
+                    && map.contains_key("bytes")
+                    && map.contains_key("codec")
+                    && let Ok(reference) =
+                        serde_json::from_value::<shenko_types::object::ObjectRef>(value.clone())
+                {
+                    references.push(reference);
+                    continue;
+                }
+                pending.extend(map.values());
             }
-            for nested in map.values() {
-                collect_admission_references(nested, references);
-            }
+            serde_json::Value::Array(values) => pending.extend(values),
+            _ => {}
         }
-        serde_json::Value::Array(values) => {
-            for nested in values {
-                collect_admission_references(nested, references);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -1221,20 +1218,37 @@ impl Node {
         &self,
         after_index: u64,
     ) -> Result<Vec<shenko_types::authority::CommitAuthorityGrant>> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT data FROM node_control_admissions WHERE idx>?1 ORDER BY idx")?;
-        let rows =
-            statement.query_map([i64::try_from(after_index)?], |row| row.get::<_, String>(0))?;
         let mut grants = Vec::new();
-        for raw in rows {
-            let admission = serde_json::from_str(&raw?)?;
-            grants.push(
-                Self::committed_admission_conn(&self.conn, &admission)?
-                    .context("committed admission projection vanished")?,
-            );
-        }
+        self.visit_committed_admissions(after_index, |_, grant| {
+            grants.push(grant);
+            Ok(())
+        })?;
         Ok(grants)
+    }
+
+    pub fn visit_committed_admissions(
+        &self,
+        after_index: u64,
+        mut visit: impl FnMut(u64, shenko_types::authority::CommitAuthorityGrant) -> Result<()>,
+    ) -> Result<()> {
+        // 固定起始时的日志上界，回调前释放读游标。恢复和心跳都可能需要另一条 Node 写连接。
+        let upper: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(idx), 0) FROM node_control_admissions", [], |row| row.get(0),
+        )?;
+        let mut cursor = i64::try_from(after_index)?;
+        let mut statement = self.conn.prepare_cached(
+            "SELECT idx,data FROM node_control_admissions WHERE idx>?1 AND idx<=?2 ORDER BY idx LIMIT 1",
+        )?;
+        while let Some((index, raw)) = statement.query_row([cursor, upper], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        }).optional()? {
+            let admission = serde_json::from_str(&raw)?;
+            let grant = Self::committed_admission_conn(&self.conn, &admission)?
+                .context("committed admission projection vanished")?;
+            visit(u64::try_from(index)?, grant)?;
+            cursor = index;
+        }
+        Ok(())
     }
 
     /// Propose one frozen Store admission. The conflict key spans controller
@@ -1244,6 +1258,16 @@ impl Node {
         &mut self,
         admission: &shenko_types::authority::CommitAdmission,
         objects: &[shenko_types::authority::CommitAdmissionObject],
+    ) -> Result<ControlAdmissionOutcome> {
+        self.propose_admission_stream(admission, objects.iter().map(Ok))
+    }
+
+    /// Retain each payload in the same transaction as the proposal while
+    /// allowing the caller to release it before reading the next object.
+    pub fn propose_admission_stream<T: std::borrow::Borrow<shenko_types::authority::CommitAdmissionObject>>(
+        &mut self,
+        admission: &shenko_types::authority::CommitAdmission,
+        objects: impl IntoIterator<Item = Result<T>>,
     ) -> Result<ControlAdmissionOutcome> {
         let tx = crate::installation::begin_write(&mut self.conn, self.installation.as_ref())?;
         if let Some(grant) = Self::committed_admission_conn(&tx, admission)? {
@@ -1272,7 +1296,9 @@ impl Node {
             objects: Vec::new(),
         };
         payload.verify()?;
-        Self::store_admission_objects_tx(&tx, objects)?;
+        for object in objects {
+            Self::store_admission_objects_tx(&tx, std::slice::from_ref(object?.borrow()))?;
+        }
         Self::verify_admission_closure_tx(&tx, &payload.admission.payload_ref)?;
         let entry = ControlEntry {
             schema: ELECTION_WIRE_SCHEMA,
@@ -1368,5 +1394,13 @@ impl Node {
         root: &shenko_types::object::ObjectRef,
     ) -> Result<Vec<shenko_types::authority::CommitAdmissionObject>> {
         Self::admission_objects_conn(&self.conn, root)
+    }
+
+    pub fn visit_admission_objects(
+        &self,
+        root: &shenko_types::object::ObjectRef,
+        visit: impl FnMut(shenko_types::authority::CommitAdmissionObject) -> Result<()>,
+    ) -> Result<()> {
+        Self::visit_admission_objects_conn(&self.conn, root, visit)
     }
 }

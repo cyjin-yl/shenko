@@ -2062,7 +2062,7 @@ fn obligation_references(events: &[InboxEvent]) -> Vec<EntityId> {
 /// an omitted record is never reported as completed or forgotten.
 fn obligation_frontier_text(frontier: &shenko_store::subject_state::ObligationFrontier)
     -> Result<String, ShenkoError> {
-    let mut text = format!("\n\n持久义务工作前沿：开放总数 {}，本轮 {}，轮转起点 {}。以下为预览；完整原文仍保留，未展示不表示完成或遗忘。全集：[delegate:history.query:1] {{\"op\":\"obligations\",\"limit\":20}}；按返回page.next作为after续页。全文：[delegate:history.query:1] {{\"op\":\"read_obligation\",\"obligation_id\":\"...\"}}。完成/取消仍需显式终态和理由。\n",
+    let mut text = format!("\n\n持久义务工作前沿：开放总数 {}，本轮 {}，轮转起点 {}。以下为预览。使用本轮提供的 history.query 工具可读取全集（op=obligations，limit=20，以返回的 page.next 作为 after 续页）或单条原文（op=read_obligation，传入 obligation_id）。完成或取消需要显式终态和理由。\n",
         frontier.total_open, frontier.obligations.len(), frontier.rotation_start);
     let budget = OBLIGATION_FRONTIER_BYTES.saturating_sub(text.len() + frontier.obligations.len())
         / frontier.obligations.len().max(1);

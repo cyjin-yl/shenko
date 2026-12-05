@@ -5,12 +5,12 @@
     "commit": "206da75b4772e676dde10ac4f171ce66b628afcf",
     "previous_reviewed_commit": "710a90df2ea57d9f93d7d09e43ebfb2b7b8e5057",
     "lock_sha256": "783eb0b2bf6ce16702aa10158825ae663902e8ff6a6d81ca6938a328cb6ef4e1",
-    "source_checkout": "/tmp/pupu-proto-206da75b",
+    "source_checkout": "/var/idw-target/pupu-464-web-H9rzcI/evidence/proto-ui",
     "build_receipt": {
       "script": "scripts/build/public-packages.mjs",
       "selected_package_count": 42,
-      "receipt_path": "/tmp/pupu-proto-receipt-20261203.json",
-      "receipt_sha256": "2f5bdf95e3991975af1abcf48dc8a64fbcf95107b96de7eac1924322836c26b6"
+      "receipt_path": "/var/idw-target/pupu-464-web-H9rzcI/evidence/upstream-build.json",
+      "receipt_sha256": "be3882dcad699a4875c3e83ac1001adff3e1c706b359774a1d3ebc449d6be68a"
     }
   },
   "packages": [
@@ -157,28 +157,28 @@
     "react": "19.3.1",
     "react_dom": "19.3.1"
   },
-  "web_root": "/tmp/pupu-inspect-build-20261203/crates/shenko-ui/web",
-  "built_at": "2026-12-03T11:20:53.757Z",
+  "web_root": "/var/idw-target/pupu-464-web-H9rzcI/evidence/source/web",
+  "built_at": "2026-12-05T15:26:22.547Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1423041,
-      "sha256": "6ebd35f425931916dd01cb63072c79cc3994a978ed5e1b69e79fc6c6c5dcc7d5"
+      "bytes": 1431703,
+      "sha256": "059eaa0b2c2191e64441b323c85d1d412c50876d933bdfd62d0bc38afe343587"
     },
-    "chunks/chunk-GPC7LG3B.js": {
-      "bytes": 84523,
-      "sha256": "bd5cb12ac70b4025e37f9450e8959a8bbb3382a49a7a407917934bea4fa0678c"
+    "chunks/chunk-G3LVLLSR.js": {
+      "bytes": 87130,
+      "sha256": "70dcacecead7e40c73d29974da1416db249bcc319d2be3c5af681aad5f3b99ef"
     },
-    "chunks/demo-controller-URCT3Z7F.js": {
+    "chunks/demo-controller-URO5O6D3.js": {
       "bytes": 30612,
-      "sha256": "7ec22a933a9f51fe4f464101e6319d64dabf28d1a23a9329c5caaa5e612fc8c8"
+      "sha256": "e6d0e4c9216a7a017a172bbc1cb2f4effada78bdb15e06a6dddc9eaf39fc3648"
     },
     "app.css": {
-      "bytes": 112530,
-      "sha256": "f0e152cbdc9d66ad3ccc1fd6a7116c0da6295e854a053df51eea22664b1cb3da"
+      "bytes": 113730,
+      "sha256": "55bf0c349d7cc946d2a581267e34ea779209a3875617f328de8d3f7b3cfa7f55"
     },
     "proto-ui-style.css": {
       "bytes": 294,

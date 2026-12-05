@@ -7,9 +7,10 @@
 //! here. A recovered physical-send grant is still evidence, never permission
 //! to repeat a send.
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufReader, Read};
 
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::{self, DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, Visitor}};
 use shenko_types::{
     authority::CommitAdmission,
     error::{ControlPreparationRecord, ShenkoError},
@@ -26,6 +27,141 @@ use crate::cognition_archive::{CognitionDerivative, CognitionManifest, Cognition
 const PAGE_CAPACITY: usize = 32;
 const PAGE_CODEC: &str = "store-control-page";
 const ROOT_CODEC: &str = "store-control-predecessor";
+
+pub(crate) struct HistoricalControlPredecessor {
+    pub head: SubjectBranchHead,
+    pub source_ledger_id: EntityId,
+    pub fingerprint: Digest,
+}
+
+/// 完整校验 CAS 字节流，同时让 serde 只保留历史恢复所需字段。
+struct HistoricalSnapshotReader<R> {
+    reader: R,
+    hasher: blake3::Hasher,
+    consumed: u64,
+}
+
+impl<R: Read> Read for HistoricalSnapshotReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.reader.read(buffer)?;
+        self.hasher.update(&buffer[..count]);
+        self.consumed += count as u64;
+        Ok(count)
+    }
+}
+
+struct HistoricalPredecessorSeed;
+
+impl<'de> DeserializeSeed<'de> for HistoricalPredecessorSeed {
+    type Value = HistoricalPredecessorFields;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct FieldsVisitor;
+
+        impl<'de> Visitor<'de> for FieldsVisitor {
+            type Value = HistoricalPredecessorFields;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a control predecessor snapshot")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut fields = HistoricalPredecessorFields::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "head" => {
+                            ensure_none(&fields.head, "head").map_err(de::Error::custom)?;
+                            fields.head = Some(map.next_value()?);
+                        }
+                        "manifest" => {
+                            ensure_none(&fields.manifest, "manifest").map_err(de::Error::custom)?;
+                            fields.manifest = Some(map.next_value_seed(HistoricalManifestSeed)?);
+                        }
+                        _ => { map.next_value::<IgnoredAny>()?; }
+                    }
+                }
+                if let Some(manifest) = fields.manifest.take() {
+                    fields.source_ledger_id = manifest.source_ledger_id;
+                    fields.fingerprint = manifest.fingerprint;
+                }
+                Ok(fields)
+            }
+        }
+
+        deserializer.deserialize_map(FieldsVisitor)
+    }
+}
+
+#[derive(Default)]
+struct HistoricalPredecessorFields {
+    head: Option<SubjectBranchHead>,
+    manifest: Option<HistoricalManifestFields>,
+    source_ledger_id: Option<EntityId>,
+    fingerprint: Option<Digest>,
+}
+
+struct HistoricalManifestSeed;
+
+impl<'de> DeserializeSeed<'de> for HistoricalManifestSeed {
+    type Value = HistoricalManifestFields;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ManifestVisitor;
+
+        impl<'de> Visitor<'de> for ManifestVisitor {
+            type Value = HistoricalManifestFields;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a snapshot manifest")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut fields = HistoricalManifestFields::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "source_ledger_id" => {
+                            ensure_none(&fields.source_ledger_id, "source_ledger_id").map_err(de::Error::custom)?;
+                            fields.source_ledger_id = Some(map.next_value()?);
+                        }
+                        "fingerprint" => {
+                            ensure_none(&fields.fingerprint, "fingerprint").map_err(de::Error::custom)?;
+                            fields.fingerprint = Some(map.next_value()?);
+                        }
+                        _ => { map.next_value::<IgnoredAny>()?; }
+                    }
+                }
+                Ok(fields)
+            }
+        }
+
+        deserializer.deserialize_map(ManifestVisitor)
+    }
+}
+
+#[derive(Default)]
+struct HistoricalManifestFields {
+    source_ledger_id: Option<EntityId>,
+    fingerprint: Option<Digest>,
+}
+
+fn ensure_none<T>(value: &Option<T>, field: &str) -> std::result::Result<(), String> {
+    if value.is_some() {
+        return Err(format!("duplicate `{field}` field"));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -106,6 +242,72 @@ fn preparation_changed(
 }
 
 impl Store {
+    pub(crate) fn historical_control_predecessor(
+        &self, reference: &ObjectRef,
+    ) -> Result<HistoricalControlPredecessor> {
+        ensure!(reference.codec.name == ROOT_CODEC && matches!(reference.codec.major, 1 | 2)
+            && reference.media_type == "application/json", "unsupported historical snapshot object type");
+        let file = self.cas.open_retained_object(&reference.digest)
+            .map_err(|error| anyhow::anyhow!("open historical snapshot: {error}"))?;
+        let mut reader = HistoricalSnapshotReader {
+            reader: file,
+            hasher: blake3::Hasher::new(),
+            consumed: 0,
+        };
+        // Parse the complete stream that is hashed. Keeping only the selected
+        // historical fields in memory avoids both truncated JSON and retaining
+        // the full predecessor row pages during startup recovery.
+        let predecessor = {
+            let buffered = BufReader::with_capacity(64 * 1024, &mut reader);
+            let mut stream = serde_json::Deserializer::from_reader(buffered);
+            let predecessor = HistoricalPredecessorSeed.deserialize(&mut stream)?;
+            stream.end()?;
+            predecessor
+        };
+        let digest = Digest(format!("blake3:{}", reader.hasher.finalize().to_hex()));
+        ensure!(reader.consumed == reference.bytes && digest == reference.digest,
+            "historical snapshot length or digest differs");
+        Ok(HistoricalControlPredecessor {
+            head: predecessor.head.context("snapshot head is absent")?,
+            source_ledger_id: predecessor.source_ledger_id.context("snapshot source ledger is absent")?,
+            fingerprint: predecessor.fingerprint.context("snapshot fingerprint is absent")?,
+        })
+    }
+
+    pub(crate) fn prepare_step_commit_predecessor_for_admission(
+        &self, head: &SubjectBranchHead, expected_steps: &[SubjectStep],
+    ) -> Result<ObjectRef, ShenkoError> {
+        let previous = match expected_steps {
+            [previous] => previous,
+            _ => return Err(ShenkoError::conflict("S1 predecessor requires exactly one previous step")),
+        };
+        let mut conn = self.ledger.conn.lock();
+        let tx = conn.transaction().map_err(crate::store::storage_error)?;
+        let actual: SubjectBranchHead = serde_json::from_str(&tx.query_row(
+            "SELECT data FROM subject_branch_heads WHERE agent_id=?1 AND branch_id=?2",
+            rusqlite::params![head.agent_id.to_string(), head.branch_id.0.to_string()],
+            |row| row.get::<_, String>(0),
+        ).map_err(crate::store::storage_error)?)?;
+        if serde_json::to_value(&actual)? != serde_json::to_value(head)? {
+            return Err(ShenkoError::conflict("subject predecessor changed before S1 capture"));
+        }
+        let actual: SubjectStep = serde_json::from_str(&tx.query_row(
+            "SELECT data FROM subject_steps WHERE step_id=?1",
+            [previous.step_id.to_string()], |row| row.get::<_, String>(0),
+        ).map_err(crate::store::storage_error)?)?;
+        if serde_json::to_value(&actual)? != serde_json::to_value(previous)? {
+            return Err(ShenkoError::conflict("registered step changed before S1 capture"));
+        }
+        drop(tx);
+        self.cas.seal_object(&serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "kind": "store.control_step_commit_predecessor",
+            "head": head,
+            "previous_step": previous,
+        }))?, "application/json", "commit-authority", "store-control-step-commit-predecessor", 1)
+            .map(|sealed| sealed.object).map_err(Into::into)
+    }
+
     /// Capture one consistent read snapshot before consensus, and require the
     /// exact head the caller used to construct its action. Final row CAS still
     /// happens at the existing Store transaction boundary.
@@ -131,6 +333,8 @@ impl Store {
         let (export, declared_roots, external) = crate::timing::measure("control.snapshot", || {
             self.export_cognition_for_control(&CognitionSnapshotOptions {
                 include_git_history: false,
+                historical_controller_epoch: Some(head.controller_epoch.0),
+                historical_commit_seq: Some(head.committed_at.seq.0),
                 ..Default::default()
             })
         })?;
@@ -147,8 +351,12 @@ impl Store {
             && actual.genesis_ref == head.genesis_ref && actual.branch_origin == head.branch_origin
             && actual.mode == head.mode && actual.mode_reason_ref == head.mode_reason_ref
             && actual.committed_at.ledger_id == head.committed_at.ledger_id
-            && actual.committed_at.seq > head.committed_at.seq
-            && actual.committed_step_no > head.committed_step_no
+            && ((actual.committed_at.seq > head.committed_at.seq
+                    && actual.committed_step_no > head.committed_step_no)
+                || (actual.committed_at == head.committed_at
+                    && actual.committed_step_no == head.committed_step_no
+                    && actual.committed_step_id == head.committed_step_id
+                    && actual.next_step_id != head.next_step_id))
         {
             return Err(preparation_changed(head.agent_id, ControlPreparationRecord::SubjectHead,
                 head.agent_id, head.record_revision.0, actual.record_revision.0));
@@ -340,7 +548,7 @@ impl Store {
             Ok(frame)
         }).collect::<Result<Vec<_>>>()?;
         crate::timing::measure("control.validate", || match &verified_map {
-            Some(verified) => self.validate_control_manifest_with_verified(&manifest, verified),
+            Some(verified) => self.validate_control_manifest_with_verified(&manifest, verified, &root.head),
             None => self.validate_control_manifest(&manifest),
         })?;
         let actual: SubjectBranchHead = serde_json::from_str(manifest.rows.iter()
@@ -471,6 +679,7 @@ fn key_matches_path(key: &str, path: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use shenko_types::{
         authority::CommitAdmission,
         commit::CommitRef,
@@ -579,6 +788,44 @@ mod tests {
 
         // Clean inspect + single-pass admission_objects must succeed and include child_ref.
         store.inspect_control_predecessor(&pred_ref, &admission)?;
+        let historical = store.historical_control_predecessor(&pred_ref)?;
+        assert_eq!(historical.head.agent_id, head.agent_id);
+        assert_eq!(historical.source_ledger_id, store.ledger.ledger_id());
+
+        // Historical recovery must parse and authenticate the entire immutable
+        // snapshot, including row pages beyond the former 128 KiB prefix cap.
+        let large_bytes = serde_json::to_vec(&serde_json::json!({
+            "archived_rows": "x".repeat(200 * 1024),
+            "schema_version": 2,
+            "head": head,
+            "manifest": {
+                "source_ledger_id": store.ledger.ledger_id(),
+                "fingerprint": Digest::blake3(b"large historical snapshot")
+            }
+        }))?;
+        assert!(large_bytes.len() > 128 * 1024);
+        let large_ref = store.cas.seal_object(&large_bytes, "application/json",
+            "commit-authority", ROOT_CODEC, 2)?.object;
+        let historical = store.historical_control_predecessor(&large_ref)?;
+        assert_eq!(historical.head.agent_id, head.agent_id);
+        assert_eq!(historical.source_ledger_id, store.ledger.ledger_id());
+        assert_eq!(historical.fingerprint, Digest::blake3(b"large historical snapshot"));
+        let mut padded_ref = large_ref.clone();
+        padded_ref.bytes += 1;
+        assert!(store.historical_control_predecessor(&padded_ref).is_err());
+        let large_hex = large_ref.digest.hex();
+        let large_path = store.cas.base().join(&large_hex[..2]).join(&large_hex[2..4]).join(large_hex);
+        let mut large_file = std::fs::OpenOptions::new().append(true).open(&large_path)?;
+        // Whitespace is valid JSON padding, but it still changes the CAS object.
+        large_file.write_all(b" ")?;
+        assert!(store.historical_control_predecessor(&large_ref).is_err());
+        assert!(store.historical_control_predecessor(&padded_ref).is_err());
+        let mut trailing_bytes = large_bytes;
+        trailing_bytes.extend_from_slice(b"{}");
+        let trailing_ref = store.cas.seal_object(&trailing_bytes, "application/json",
+            "commit-authority", ROOT_CODEC, 2)?.object;
+        assert!(store.historical_control_predecessor(&trailing_ref).is_err());
+
         let shipped = store.admission_objects(&pred_ref)?;
         assert!(shipped.iter().any(|obj| obj.reference.digest == child_ref.digest && obj.bytes == child_bytes));
 
@@ -618,6 +865,18 @@ mod tests {
         assert!(store.admission_objects(&pred_ref).is_err(), "admission_objects must catch on-disk corruption");
         assert!(store.inspect_control_predecessor(&pred_ref, &admission).is_err(), "inspect must catch on-disk corruption");
         assert!(store.prepare_control_predecessor(&head).is_err(), "prepare must catch on-disk corruption");
+        // Historical recovery authenticates the complete root bytes but does
+        // not traverse or materialize its row-page closure.
+        assert!(store.historical_control_predecessor(&pred_ref).is_ok(),
+            "historical recovery must not claim to verify unrelated child pages");
+        let root_hex = pred_ref.digest.hex();
+        let root_path = store.cas.base().join(&root_hex[..2]).join(&root_hex[2..4]).join(root_hex);
+        let mut damaged_root = store.cas.read_object(&pred_ref.digest)?;
+        let damaged_offset = damaged_root.len() / 2;
+        damaged_root[damaged_offset] ^= 1;
+        std::fs::write(&root_path, &damaged_root)?;
+        assert!(store.historical_control_predecessor(&pred_ref).is_err(),
+            "historical recovery must catch corruption of its complete root stream");
         Ok(())
     }
 }

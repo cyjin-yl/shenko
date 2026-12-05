@@ -1,5 +1,5 @@
 //! Durable crash-window fixtures, not provider/model or physical-crash proof.
-use super::{admit_web_event, execute_step, fixture, message, state, SubjectLoopState};
+use super::{chat_body, admit_web_event, execute_step, fixture, message, state, SubjectLoopState};
 use shenko_broker::{
     broker::{Broker, InferenceReceiptSink},
     local_provider::LocalModelProvider,
@@ -1053,20 +1053,6 @@ async fn serve(
 /// semantic wait, so the retried attempt must also commit through the real
 /// parser and the real S1 wait settlement.
 const OBSERVING: &str = "继续观察，不作无依据的结论。";
-
-fn chat_body(text: &str, calls: &[(&str, serde_json::Value)]) -> String {
-    let calls: Vec<_> = calls.iter().enumerate().map(|(index, (name, arguments))| {
-        serde_json::json!({"id":format!("call_{index}"),"type":"function","function":{
-            "name":name,"arguments":arguments.to_string()}})
-    }).collect();
-    let mut message = serde_json::json!({"role":"assistant", "content":text});
-    let reason = if calls.is_empty() { "stop" } else {
-        message["tool_calls"] = calls.into();
-        "tool_calls"
-    };
-    serde_json::json!({"choices":[{"message":message,"finish_reason":reason}],
-        "usage":{"prompt_tokens":23,"completion_tokens":11}}).to_string()
-}
 
 fn wait_body(arguments: serde_json::Value) -> String {
     chat_body(OBSERVING, &[("semantic_wait", arguments)])

@@ -742,7 +742,7 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
     let health = tokio::runtime::Builder::new_current_thread().build()?.block_on(
         crate::runtime_model_health::initial_probe(&shenko_seed::ModelProfile {
             provider: None, model: None, configured: false, capacity: shenko_seed::ModelCapacity::Blocked,
-        }, successor.clone(), &CancellationToken::new()))?;
+        }, successor.clone(), &CancellationToken::new(), None))?;
     let runtime_id = EntityId::new();
     assert!(!health.is_eligible(runtime_id));
     global.bind_model_health(health, runtime_id);

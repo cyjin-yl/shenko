@@ -90,6 +90,7 @@ pub struct ApiState {
     /// Ownership state (claim + authenticated actor). None means the routes
     /// report that ownership is not installed rather than fabricating one.
     pub owner: Option<OwnerState>,
+    pub endpoints: Option<Arc<crate::endpoints::Endpoints>>,
     /// Pinned roots from the validated runtime startup, never data-dir guesses.
     pub file_mounts: Option<Arc<crate::files::FileMounts>>,
     /// Other nodes this node syncs with, as the runtime knows them, for the
@@ -178,6 +179,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/steps", get(steps_handler))
         .route("/api/steps/{id}", get(step_detail_handler))
         .route("/api/config", get(config_handler))
+        .route("/api/inference/endpoints", get(crate::endpoints::list).post(crate::endpoints::save))
+        .route("/api/inference/endpoints/probe", post(crate::endpoints::probe))
         .route("/api/self", get(self_status_handler))
         .route("/api/subject/reconcile", post(subject_reconcile_handler))
         .route("/api/context", get(context_handler))
