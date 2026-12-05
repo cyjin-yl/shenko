@@ -641,7 +641,18 @@ async fn watch_installed_policy(ctx: Context, watch: PolicyWatch) -> Result<()> 
                     _ = watch.shutdown.cancelled() => return Ok(()),
                     _ = tick.tick() => {},
                 }
-                let fact = watch.hosts.node.lock().installed_unit_fact(&watch.unit_id)?;
+                let fact = match watch.hosts.node.lock().installed_unit_fact(&watch.unit_id) {
+                    Ok(fact) => fact,
+                    // After the first pass, Node contention only delays this
+                    // tick; the resident strategy stays. Ending here would
+                    // withdraw it for the rest of the process.
+                    Err(error) if ready.is_none() && shenko_node::node_contention(&error) => {
+                        tracing::warn!(unit = %watch.unit_id, error = %format!("{error:#}"),
+                            "context strategy observer met Node contention; keeping the resident strategy");
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 let current = fact.filter(|fact| {
                     fact.enabled
                         && fact.revision == watch.manifest.version

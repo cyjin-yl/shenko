@@ -126,7 +126,16 @@ fn observe_runtime(
                 _ = tick.tick() => {},
             }
             if cancel.is_cancelled() { break; }
-            prepare_observation(&mut sources, cancel)?;
+            match prepare_observation(&mut sources, cancel) {
+                Ok(()) => {}
+                // Node contention delays one refresh; the bound source and
+                // its cached observations stay. Any other failure ends the
+                // owner as before.
+                Err(error) if shenko_node::node_contention(&error) => {
+                    tracing::warn!(error = %format!("{error:#}"), "perception preparation met Node contention; retrying next refresh");
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok::<(), anyhow::Error>(())
     })?;
