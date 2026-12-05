@@ -604,7 +604,17 @@ impl Store {
     pub fn admission_objects(
         &self, root: &shenko_types::object::ObjectRef,
     ) -> anyhow::Result<Vec<shenko_types::authority::CommitAdmissionObject>> {
-        let (objects, missing) = self.collect_closure_with_bytes(std::slice::from_ref(root))?;
+        self.admission_objects_excluding(root, &std::collections::HashSet::new())
+    }
+
+    /// The same verified closure, without the objects whose bytes the
+    /// receiver already holds. A control action's closure includes the whole
+    /// cognition snapshot, so carrying every byte held all of it in memory
+    /// on each action. The whole closure is still read and verified here.
+    pub fn admission_objects_excluding(
+        &self, root: &shenko_types::object::ObjectRef, held: &std::collections::HashSet<shenko_types::object::Digest>,
+    ) -> anyhow::Result<Vec<shenko_types::authority::CommitAdmissionObject>> {
+        let (objects, missing) = self.collect_closure_with_bytes(std::slice::from_ref(root), held)?;
         anyhow::ensure!(missing.is_empty(), "admission CAS closure is incomplete");
         Ok(objects)
     }

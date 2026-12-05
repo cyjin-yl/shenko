@@ -1663,15 +1663,18 @@ fn push_all(data_dir: &Path, store: &Store, cancel: &CancellationToken) -> Resul
         let evidence = native_evidence_sync::pull(store, &mut node, peer, cancel);
         let result: Result<Value> = (|| {
             let (header, units) = transfer.as_ref().map_err(|error| anyhow::anyhow!("{error:#}"))?;
-            let export = store.export_cognition(&options(data_dir, peer.workspaces.clone()))?;
+            let peer_options = options(data_dir, peer.workspaces.clone());
+            // The fingerprint equals the one a full export of the same state
+            // would carry, so a confirmed peer costs no export.
+            let (fingerprint, _) = store.cognition_fingerprint(&peer_options)?;
             if state.confirmation.as_ref().is_some_and(|c| {
-                c.cognition_fingerprint == export.manifest.fingerprint
-                    && &c.units_fingerprint == units
+                c.cognition_fingerprint == fingerprint && &c.units_fingerprint == units
             }) {
                 return Ok(
                     json!({"peer_id":peer.node_id,"outcome":"already_confirmed","confirmation":state.confirmation}),
                 );
             }
+            let export = store.export_cognition(&peer_options)?;
             let (sent, response) = exchange(peer, "receive", cancel, |writer| {
                 let sent = write_transfer(writer, header, &export)?;
                 store.note_cognition_export(peer.node_id, &sent)?;

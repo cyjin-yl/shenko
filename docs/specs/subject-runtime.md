@@ -183,7 +183,8 @@ A resumed step consults its OWN receipts. It never re-sends blindly:
 | Durable fact | What the step does |
 | --- | --- |
 | a terminal receipt whose result matches the sealed request AND carries provider-terminal text | the result is adopted, the step becomes `result_recorded`, no send happens |
-| a terminal receipt without provider text (provider rejection, unavailable, invalid request, cancelled fence) | the same typed policy the live path applies decides: a 429 persists `ProviderRejected` as a positive retry fact, every other refusal is a typed protocol error. A refusal is never adopted as model output |
+| a terminal receipt `cancelled` with `never_dispatched` evidence (the broker stopped before the send boundary) | the same as an `armed` row only: the step persists `NeverDispatched` and arms a new attempt with a NEW request identity |
+| a terminal receipt without provider text (provider rejection, unavailable, invalid request) | the same typed policy the live path applies decides: a 429 persists `ProviderRejected` as a positive retry fact, every other refusal is a typed protocol error. A refusal is never adopted as model output |
 | a `dispatched` row without terminal evidence | the outcome is unknown: the step records `DispatchLost`, the spent send stays armed and unsettled until explicit reconciliation permits a new request identity |
 | an `armed` row only | the send boundary never passed: the step persists `NeverDispatched` and arms a new attempt with a NEW request identity |
 
