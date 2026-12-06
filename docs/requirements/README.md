@@ -1,6 +1,6 @@
 # 需求、行为、来源和验收索引
 
-现行规格已分域到 [docs/specs](../specs/)，从 [文档索引](../INDEX.md) 进入具体合同与 Why。这里有 **165 项 requirements、63 组 behaviors、59 条 sources、236 条具名 acceptance cases**；这些是真实索引数量，不是已完成数量。
+现行规格已分域到 [docs/specs](../specs/)，从 [文档索引](../INDEX.md) 进入具体合同与 Why。每份索引的 `count` 给出当前定义数。`acceptance_case_ids` 表示对应场景会检验该需求的至少一项具体义务。缺少具名场景的需求在 `acceptance_gap` 中说明尚需检验的行为。验收结论须另查执行回执与 `satisfied`。
 
 schema 3 的每条记录以 `source_path`、`source_anchor` 和记录自身的 R/B/Ref/`case_id` 绑定当前定义。锚点必须是文档里唯一的显式 `<a id="…">`，语义 ID 必须在现行合同中只有一个定义，并由这个锚点拥有。`source_row` 保留完整原行，在解析出的语义身份处核对，不再按行号寻找；在表格上方插入无关内容不会改变身份。`source_heading_path` 保留描述性上下文，不参与定位。
 

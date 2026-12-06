@@ -24,7 +24,7 @@
 - [工作区工具组合](specs/workspace-tools.md)：读取、搜索、创建及可配置的 replace / hashline 编辑插件；[暂定默认、可运行诊断与证据](development/workspace-tool-defaults.md)。
 - [完整交付合同](governance/COMPLETION.md)：正式范围及证据等级。
 - [后台自我修改与即时消息优先](specs/subject-runtime.md#background-self-modification-and-interactive-ingress--2026-11-17)：2026-11-17 作者明确要求，消息持久接入、有限后台任务、真实打断边界与主体故障隔离。
-- [需求索引](requirements/README.md)：165 项需求、63 组行为、59 条来源、236 条具名验收。
+- [需求索引](requirements/README.md)汇集现行需求、行为、来源与具名验收，包括 Android 端侧扩展。
 - [用户原话](requirements/user-sources.md)、[裁决记录](decisions/product-rulings.md)、[追踪矩阵](requirements/traceability.md)、[设计来源](requirements/design-provenance.md)。
 - [覆盖账本](state/coverage.json)与[运行证据](evidence/)：候选及验证状态。
 - [历史归档](history/)：不可用旧方法覆盖新的明确决定。
