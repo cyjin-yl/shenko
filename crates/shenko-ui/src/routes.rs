@@ -101,6 +101,25 @@ fn health_response(resident_bytes: Option<u64>) -> Json<serde_json::Value> {
     }))
 }
 
+#[cfg(test)]
+mod resident_health_tests {
+    use super::*;
+
+    #[test]
+    fn reports_process_bytes_with_source_and_retains_unknown() {
+        let measured = health_response(Some(65536)).0;
+        assert_eq!(
+            measured["process_rss"],
+            json!({"bytes": 65536, "source": "/proc/self/status:VmRSS"})
+        );
+        let unknown = health_response(None).0;
+        assert_eq!(
+            unknown["process_rss"],
+            json!({"bytes": null, "source": null})
+        );
+    }
+}
+
 /// The one served UI. Rust embeds only actual artifacts built from the pinned
 /// Proto-UI source; no Node server or runtime package download is required.
 const INDEX_HTML: &str = include_str!("index.html");
