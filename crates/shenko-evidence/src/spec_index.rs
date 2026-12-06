@@ -430,6 +430,7 @@ fn split_table_row(line: &str) -> Option<Vec<String>> {
 fn is_acceptance_table(header: &[String]) -> bool {
     match header.first().map(String::as_str) {
         Some("Case") => true,
+        Some("验收 ID") => header.len() == 2 && header[1] == "可判定场景与结果",
         Some("ID" | "编号") => header.last().is_some_and(|cell| {
             matches!(
                 cell.as_str(),

@@ -40,6 +40,7 @@
 //! | `G` | repository handover | native |
 //! | `PV` | provider protocol compatibility | native, model, failure, recovery |
 //! | `UI-S` | streaming reading stability | native |
+//! | `MOB-AG` | Android device capability and lifecycle | native |
 //!
 //! Cases whose row adds a scope beyond its family default are listed
 //! explicitly below with the reason taken from the row.
@@ -123,6 +124,10 @@ fn family_default(family: &str) -> (Vec<Scope>, &'static str) {
             "docs/specs/inference.md#spec-47-7 provider protocol compatibility",
         ),
         "UI-S" => (vec![Scope::Native], "docs/specs/web-interface.md#spec-21-11 streaming reading stability"),
+        "MOB-AG" => (
+            vec![Scope::Native],
+            "docs/specs/mobile-runtime.md#mobile-agent-extension-20261205 requires observations from the actual device",
+        ),
         _ => (
             Vec::new(),
             "unclassified family; required scopes remain unresolved",
@@ -252,6 +257,13 @@ const EXTRAS: &[(&str, &[Scope], &str)] = &[
     ("DEP03", &[Scope::Model], "感知与直觉指向实际承载服务"),
     // provider protocol.
     ("PV07", &[Scope::Model], "主体感知依赖并自主定位问题"),
+    ("MOB-AG-02", &[Scope::Failure], "跨 UID 写入被拒绝、非零退出与无效帧保留实际结果"),
+    ("MOB-AG-03", &[Scope::Failure], "显示销毁或 Sidecar 重启后拒绝旧观察与控制权"),
+    ("MOB-AG-04", &[Scope::Model, Scope::Failure], "自绘目标需要视觉推断，旧节点与不可读内容按真实结果处理"),
+    ("MOB-AG-05", &[Scope::Failure], "用户接管与部分输入不能导致已发生效果被重放"),
+    ("MOB-AG-06", &[Scope::Failure, Scope::Recovery], "强杀、重启和替换后对账并接续同一任务"),
+    ("MOB-AG-07", &[Scope::Failure, Scope::Recovery], "撤权与离线期间的输入可追溯，持久队列可以恢复"),
+    ("MOB-AG-08", &[Scope::Model, Scope::Failure, Scope::Recovery], "验证手机本地模型与模型不可用时的跨节点接续"),
 ];
 
 /// The declared scope set for one case.
