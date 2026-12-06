@@ -86,7 +86,19 @@ pub async fn react_dom_license_handler() -> Response<Body> {
 }
 
 pub async fn health_handler() -> Json<serde_json::Value> {
-    Json(json!({"status": "ok", "product": "Shenko", "version": "0.1.0"}))
+    health_response(shenko_kernel::resident_bytes())
+}
+
+fn health_response(resident_bytes: Option<u64>) -> Json<serde_json::Value> {
+    Json(json!({
+        "status": "ok",
+        "product": "Shenko",
+        "version": "0.1.0",
+        "process_rss": {
+            "bytes": resident_bytes,
+            "source": resident_bytes.map(|_| "/proc/self/status:VmRSS"),
+        },
+    }))
 }
 
 /// The one served UI. Rust embeds only actual artifacts built from the pinned
@@ -105,3 +117,22 @@ const REACT_LICENSE: &str = include_str!("static/licenses/REACT-LICENSE");
 const REACT_DOM_LICENSE: &str = include_str!("static/licenses/REACT-DOM-LICENSE");
 
 include!(concat!(env!("OUT_DIR"), "/browser_modules.rs"));
+
+#[cfg(test)]
+mod resident_health_tests {
+    use super::*;
+
+    #[test]
+    fn reports_process_bytes_with_source_and_retains_unknown() {
+        let measured = health_response(Some(65536)).0;
+        assert_eq!(
+            measured["process_rss"],
+            json!({"bytes": 65536, "source": "/proc/self/status:VmRSS"})
+        );
+        let unknown = health_response(None).0;
+        assert_eq!(
+            unknown["process_rss"],
+            json!({"bytes": null, "source": null})
+        );
+    }
+}
