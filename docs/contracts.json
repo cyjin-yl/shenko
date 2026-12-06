@@ -46,6 +46,7 @@
     "docs/specs/wasm-home.md",
     "docs/specs/wasm-tools.md",
     "docs/specs/web-interface.md",
-    "docs/specs/workspace-tools.md"
+    "docs/specs/workspace-tools.md",
+    "docs/specs/self-observation-and-policy.md"
   ]
 }
