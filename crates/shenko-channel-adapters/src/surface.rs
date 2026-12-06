@@ -82,7 +82,8 @@ fn render_span<'a>(
                             out.push_str("  ");
                         }
                         if let Some(Some(number)) = lists.last_mut() {
-                            write!(out, "{number}. ").expect("writing to a String");
+                            // Formatting an integer into a String is infallible.
+                            let _ = write!(out, "{number}. ");
                             *number += 1;
                         } else {
                             out.push_str("· ");
