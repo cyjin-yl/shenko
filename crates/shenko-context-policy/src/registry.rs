@@ -249,6 +249,13 @@ impl PolicyRegistry {
         removed
     }
 
+    /// Revision of an observed empty installation. Read the two facts under the
+    /// same lock so an install racing the refusal can immediately wake its owner.
+    pub fn revision_if_empty(&self) -> Option<u64> {
+        let state = self.state.lock();
+        state.installed.is_empty().then_some(state.configuration_revision)
+    }
+
     pub fn installed(&self) -> Vec<(PolicyManifest, u64)> {
         let state = self.state.lock();
         state.installed.iter().map(|i| (i.manifest.clone(), i.epoch)).collect()

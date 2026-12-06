@@ -136,6 +136,10 @@ pub enum ShenkoError {
         actual_revision: u64,
     },
 
+    /// The unsealed input needs compaction but the live registry has no strategy.
+    #[error("projected input budget {projected} exceeds available context {available}; no context policy is installed in the running registry; no dispatch")]
+    ContextPoliciesMissing { projected: u32, available: u32, policy_revision: u64 },
+
     #[error("conflict: {0}")]
     Conflict(String),
 

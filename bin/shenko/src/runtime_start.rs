@@ -429,7 +429,7 @@ pub(crate) async fn start(
         let task = tokio::spawn(async move {
             let _subject_driver = subject_driver;
             crate::runtime_subject::supervise(make_subject, subject_store, agent_id,
-                subject_live, cancel_subject).await
+                context_registry, subject_live, cancel_subject).await
         });
         // The host stop latch and this ownership transfer share one admission
         // boundary. A stop during installation cannot certify prior recovery.
