@@ -25,8 +25,9 @@ pub struct MediaBlock {
 /// a reader sees the message and then the media in order.
 pub fn post_content(body: &str, media: &[MediaBlock]) -> Value {
     let mut rows: Vec<Value> = Vec::new();
-    if !body.is_empty() {
-        rows.push(json!([{ "tag": "text", "text": body }]));
+    let text = crate::surface::plain_body(body);
+    if !text.is_empty() {
+        rows.push(json!([{ "tag": "text", "text": text }]));
     }
     for block in media {
         rows.push(match block.kind.as_str() {

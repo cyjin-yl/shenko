@@ -6762,9 +6762,142 @@
         ],
         "coverage_schema_version": 1
       }
+    },
+    {
+      "requirement_id": "R166",
+      "behaviors": [
+        "B64"
+      ],
+      "specification_state": "specified",
+      "implementation_state": "not_assessed",
+      "evidence_state": [],
+      "acceptance_case_ids": [
+        "S58-01",
+        "S58-02"
+      ],
+      "evidence_level": "none",
+      "implementation_refs": [],
+      "evidence_refs": [],
+      "blockers": [],
+      "satisfied": false,
+      "note": "本章追加的义务，尚无绑定其验收条件的执行回执。"
+    },
+    {
+      "requirement_id": "R167",
+      "behaviors": [
+        "B65"
+      ],
+      "specification_state": "specified",
+      "implementation_state": "not_assessed",
+      "evidence_state": [],
+      "acceptance_case_ids": [
+        "S58-03",
+        "S58-04",
+        "S58-05"
+      ],
+      "evidence_level": "none",
+      "implementation_refs": [],
+      "evidence_refs": [],
+      "blockers": [],
+      "satisfied": false,
+      "note": "本章追加的义务，尚无绑定其验收条件的执行回执。"
+    },
+    {
+      "requirement_id": "R168",
+      "behaviors": [
+        "B66"
+      ],
+      "specification_state": "specified",
+      "implementation_state": "not_assessed",
+      "evidence_state": [],
+      "acceptance_case_ids": [
+        "S58-06",
+        "S58-07"
+      ],
+      "evidence_level": "none",
+      "implementation_refs": [],
+      "evidence_refs": [],
+      "blockers": [],
+      "satisfied": false,
+      "note": "本章追加的义务，尚无绑定其验收条件的执行回执。"
+    },
+    {
+      "requirement_id": "R169",
+      "behaviors": [
+        "B67"
+      ],
+      "specification_state": "specified",
+      "implementation_state": "not_assessed",
+      "evidence_state": [],
+      "acceptance_case_ids": [
+        "S58-08",
+        "S58-09"
+      ],
+      "evidence_level": "none",
+      "implementation_refs": [],
+      "evidence_refs": [],
+      "blockers": [],
+      "satisfied": false,
+      "note": "本章追加的义务，尚无绑定其验收条件的执行回执。"
+    },
+    {
+      "requirement_id": "R170",
+      "behaviors": [
+        "B68"
+      ],
+      "specification_state": "specified",
+      "implementation_state": "not_assessed",
+      "evidence_state": [],
+      "acceptance_case_ids": [
+        "S58-10",
+        "S58-11"
+      ],
+      "evidence_level": "none",
+      "implementation_refs": [],
+      "evidence_refs": [],
+      "blockers": [],
+      "satisfied": false,
+      "note": "本章追加的义务，尚无绑定其验收条件的执行回执。"
+    },
+    {
+      "requirement_id": "R171",
+      "behaviors": [
+        "B69"
+      ],
+      "specification_state": "specified",
+      "implementation_state": "not_assessed",
+      "evidence_state": [],
+      "acceptance_case_ids": [
+        "S58-12"
+      ],
+      "evidence_level": "none",
+      "implementation_refs": [],
+      "evidence_refs": [],
+      "blockers": [],
+      "satisfied": false,
+      "note": "本章追加的义务，尚无绑定其验收条件的执行回执。"
+    },
+    {
+      "requirement_id": "R172",
+      "behaviors": [
+        "B70"
+      ],
+      "specification_state": "specified",
+      "implementation_state": "not_assessed",
+      "evidence_state": [],
+      "acceptance_case_ids": [
+        "S58-13",
+        "S58-14"
+      ],
+      "evidence_level": "none",
+      "implementation_refs": [],
+      "evidence_refs": [],
+      "blockers": [],
+      "satisfied": false,
+      "note": "本章追加的义务，尚无绑定其验收条件的执行回执。"
     }
   ],
-  "count": 165,
+  "count": 172,
   "acceptance_binding_scope": "Each case exercises at least one clause of the named requirement. A binding records scope. Execution, evidence class and full satisfaction are assessed separately.",
   "implementation_audit_ref": "docs/requirements/requirements-audit-20261205.json",
   "source_contract_trace": {

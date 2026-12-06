@@ -1446,6 +1446,7 @@ struct WindowRequest<'a> {
     caps: Option<&'a ModelCaps>,
     preparation_caps: Option<&'a ModelCaps>,
     trigger: u32,
+    input_limit: Option<u32>,
     additional: bool,
 }
 
@@ -1459,7 +1460,7 @@ fn select_context_window(
     request: WindowRequest<'_>,
     mut recompactions: u32,
 ) -> Result<WindowSelection, ShenkoError> {
-    let WindowRequest { native_history_reasoning, boundary, caps, preparation_caps, trigger: trigger_budget_input_tokens, additional } = request;
+    let WindowRequest { native_history_reasoning, boundary, caps, preparation_caps, trigger: trigger_budget_input_tokens, input_limit, additional } = request;
     let Some(caps) = caps else {
         return Ok(WindowSelection {
             selection: ContextSelection::Unavailable {
@@ -1474,6 +1475,13 @@ fn select_context_window(
     registry
         .observe_pressure(caps, trigger_budget_input_tokens)
         .map_err(storage)?;
+    if let Some(available) = input_limit.filter(|limit| trigger_budget_input_tokens > *limit)
+        && let Some(policy_revision) = registry.revision_if_empty()
+    {
+        return Err(ShenkoError::ContextPoliciesMissing {
+            projected: trigger_budget_input_tokens, available, policy_revision,
+        });
+    }
     // Keep a completed owned worker until its candidate is needed; publication
     // and adoption below share its exact execution baseline in this call.
     if !additional && !registry.needs_preparation(caps, trigger_budget_input_tokens) {
@@ -1955,7 +1963,7 @@ pub(super) fn prepare_corrected_context(
             if additional { tighten_history_budget(&mut preparation_caps, budget, immutable, limit); }
             let selected = select_context_window(state, &history, &mut window, WindowRequest {
                 native_history_reasoning: parent_layout.native_history_reasoning,
-                boundary, caps: Some(caps), preparation_caps: Some(&preparation_caps), trigger: budget, additional,
+                boundary, caps: Some(caps), preparation_caps: Some(&preparation_caps), trigger: budget, input_limit: Some(limit), additional,
             }, recompactions)?;
             selection = selected.selection;
             recompactions = selected.recompactions;
@@ -2280,7 +2288,7 @@ pub(super) fn prepare_context(
                 Some(tighter)
             } else { None };
             let selected = select_context_window(state, &history, &mut window, WindowRequest {
-                native_history_reasoning, boundary, caps: caps.as_ref(), preparation_caps: preparation_caps.as_ref(), trigger, additional: preparation_caps.is_some(),
+                native_history_reasoning, boundary, caps: caps.as_ref(), preparation_caps: preparation_caps.as_ref(), trigger, input_limit: limit, additional: preparation_caps.is_some(),
             }, recompactions)?;
             selection = selected.selection;
             recompactions = selected.recompactions;

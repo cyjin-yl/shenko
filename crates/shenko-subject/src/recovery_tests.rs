@@ -1059,7 +1059,7 @@ async fn contribution_final_budget_rejects_underreported_body_before_s0() -> any
     let step_id = subject.step.step_id;
     let (registry, scope, item) = prepared_contribution_text(&mut subject, &"界".repeat(8192));
     let result = super::run_subject_loop(subject, tokio_util::sync::CancellationToken::new()).await;
-    assert!(matches!(result, Err(ShenkoError::Conflict(_))));
+    assert!(matches!(result, Err(ShenkoError::ContextPoliciesMissing { projected, available: 4032, .. }) if projected > 4032));
     let (_, step) = store.load_subject(agent).unwrap();
     assert_eq!(step.state, SubjectStepState::Planned);
     assert!(step.input_plan_ref.is_none());
@@ -1371,7 +1371,8 @@ fn retained_calibrated_budget_over_limit_blocks_dispatch() -> anyhow::Result<()>
     subject.previous_estimated_input_tokens = Some(1);
     let error = crate::context_projection::prepare_context(&mut subject, &[])
         .err().expect("calibrated over-budget retention must be rejected");
-    assert!(matches!(error, ShenkoError::Conflict(_)));
+    assert!(matches!(error, ShenkoError::ContextPoliciesMissing { projected, available: 990, policy_revision }
+        if projected > 990 && Some(policy_revision) == subject.context_registry.revision_if_empty()));
     assert_eq!(subject.step.state, SubjectStepState::Planned);
     assert_eq!(subject.step.active_request_id, None);
     drop(offline);

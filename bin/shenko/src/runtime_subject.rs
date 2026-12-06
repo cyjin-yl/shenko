@@ -47,6 +47,7 @@ pub(crate) async fn supervise(
     mut make: impl FnMut() -> Result<SubjectLoopState, ShenkoError> + Send,
     store: Arc<Store>,
     agent: EntityId,
+    policies: Arc<shenko_context_policy::PolicyRegistry>,
     live: Arc<shenko_ui::ws::LiveStatus>,
     cancel: CancellationToken,
 ) -> Result<(), ShenkoError> {
@@ -86,7 +87,12 @@ pub(crate) async fn supervise(
         // supervisor. Give that exact new fact one recovery pass; never loop
         // on the same result or mistake a timer for replay permission.
         let before = recovery_fingerprint(&store, agent)?;
-        if original_ready(&store, agent)? && last_original_recovery.as_ref() != Some(&before) {
+        let missing_policy_revision = match &error {
+            ShenkoError::ContextPoliciesMissing { policy_revision, .. } => Some(*policy_revision),
+            _ => None,
+        };
+        if missing_policy_revision.is_none() && original_ready(&store, agent)?
+            && last_original_recovery.as_ref() != Some(&before) {
             last_original_recovery = Some(before);
             continue;
         }
@@ -110,7 +116,8 @@ pub(crate) async fn supervise(
                 _ = cancel.cancelled() => return Ok(()),
                 _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {},
             }
-            if recovery_fingerprint(&store, agent)? != before { break; }
+            if missing_policy_revision.is_some_and(|revision| policies.configuration_revision() != revision)
+                || recovery_fingerprint(&store, agent)? != before { break; }
         }
     }
 }
