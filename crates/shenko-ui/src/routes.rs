@@ -86,7 +86,19 @@ pub async fn react_dom_license_handler() -> Response<Body> {
 }
 
 pub async fn health_handler() -> Json<serde_json::Value> {
-    Json(json!({"status": "ok", "product": "Shenko", "version": "0.1.0"}))
+    health_response(shenko_kernel::resident_bytes())
+}
+
+fn health_response(resident_bytes: Option<u64>) -> Json<serde_json::Value> {
+    Json(json!({
+        "status": "ok",
+        "product": "Shenko",
+        "version": "0.1.0",
+        "process_rss": {
+            "bytes": resident_bytes,
+            "source": resident_bytes.map(|_| "/proc/self/status:VmRSS"),
+        },
+    }))
 }
 
 /// The one served UI. Rust embeds only actual artifacts built from the pinned
