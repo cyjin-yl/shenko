@@ -2,7 +2,7 @@
   "schema_version": 3,
   "spec_version": "0.6.2",
   "spec_path": "docs/INDEX.md",
-  "count": 236,
+  "count": 258,
   "items": [
     {
       "case_id": "UI-S01",
@@ -6666,6 +6666,314 @@
           "crates/shenko-awareness-core/seed-awareness/subject-child-frame/AWARENESS.md"
         ]
       }
+    },
+    {
+      "case_id": "MOB-AG-01",
+      "source_heading_path": [
+        "Android 端侧 Agent 能力扩展（2026-12-05，新增目标合同）",
+        "F. 版本、验收与开发边界"
+      ],
+      "source_path": "docs/specs/mobile-runtime.md",
+      "source_anchor": "mobile-agent-extension-20261205",
+      "source_row": "| MOB-AG-01 | 无 Root/无 Shizuku、仅无障碍、Shizuku(ADB 身份)、Root 四组：每个 probe 与动作展示真实 grant/UID/效果；Android Node 无 Root 仍可启动。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
+    },
+    {
+      "case_id": "MOB-AG-02",
+      "source_heading_path": [
+        "Android 端侧 Agent 能力扩展（2026-12-05，新增目标合同）",
+        "F. 版本、验收与开发边界"
+      ],
+      "source_path": "docs/specs/mobile-runtime.md",
+      "source_anchor": "mobile-agent-extension-20261205",
+      "source_row": "| MOB-AG-02 | 跨 UID 截图、非零退出、权限拒绝、大帧、显示 ID 与旋转：证据对应被请求的真实 display；不能写入 app-private 路径时不会假成功或无声降级。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
+    },
+    {
+      "case_id": "MOB-AG-03",
+      "source_heading_path": [
+        "Android 端侧 Agent 能力扩展（2026-12-05，新增目标合同）",
+        "F. 版本、验收与开发边界"
+      ],
+      "source_path": "docs/specs/mobile-runtime.md",
+      "source_anchor": "mobile-agent-extension-20261205",
+      "source_row": "| MOB-AG-03 | 在真正独立虚拟屏启动并操作测试 App，人在物理屏同时操作；显示被毁、Sidecar 重启、锁屏/焦点争用后过期 lease/坐标拒绝。无法支持时不冒充后台屏，也不偷偷操作主屏。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
+    },
+    {
+      "case_id": "MOB-AG-04",
+      "source_heading_path": [
+        "Android 端侧 Agent 能力扩展（2026-12-05，新增目标合同）",
+        "F. 版本、验收与开发边界"
+      ],
+      "source_path": "docs/specs/mobile-runtime.md",
+      "source_anchor": "mobile-agent-extension-20261205",
+      "source_row": "| MOB-AG-04 | 原生控件语义定位/点击/滚动与自绘屏视觉兜底；同像素但节点树变化拒绝过期操作；安全/不可访问内容不虚报已读。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
+    },
+    {
+      "case_id": "MOB-AG-05",
+      "source_heading_path": [
+        "Android 端侧 Agent 能力扩展（2026-12-05，新增目标合同）",
+        "F. 版本、验收与开发边界"
+      ],
+      "source_path": "docs/specs/mobile-runtime.md",
+      "source_anchor": "mobile-agent-extension-20261205",
+      "source_row": "| MOB-AG-05 | 中文、多行、emoji、组合字符、输入法/光标变化、用户接管、剪贴板后备：区分指令 ACK、目标已改变和无法核验；部分效果不重放。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
+    },
+    {
+      "case_id": "MOB-AG-06",
+      "source_heading_path": [
+        "Android 端侧 Agent 能力扩展（2026-12-05，新增目标合同）",
+        "F. 版本、验收与开发边界"
+      ],
+      "source_path": "docs/specs/mobile-runtime.md",
+      "source_anchor": "mobile-agent-extension-20261205",
+      "source_row": "| MOB-AG-06 | Android 14/15/16 的 FGS 时限、Job 配额、Doze、强杀、重启、APK 替换、无模型与网络中断：同一任务/效果仍可对账，不能启动第二主体。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
+    },
+    {
+      "case_id": "MOB-AG-07",
+      "source_heading_path": [
+        "Android 端侧 Agent 能力扩展（2026-12-05，新增目标合同）",
+        "F. 版本、验收与开发边界"
+      ],
+      "source_path": "docs/specs/mobile-runtime.md",
+      "source_anchor": "mobile-agent-extension-20261205",
+      "source_row": "| MOB-AG-07 | 分享/通知/磁贴/助手入口的实际 OS grant；重复事件、撤权、离线入队、Deferred/恢复都能从既有 ingress 追溯。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
+    },
+    {
+      "case_id": "MOB-AG-08",
+      "source_heading_path": [
+        "Android 端侧 Agent 能力扩展（2026-12-05，新增目标合同）",
+        "F. 版本、验收与开发边界"
+      ],
+      "source_path": "docs/specs/mobile-runtime.md",
+      "source_anchor": "mobile-agent-extension-20261205",
+      "source_row": "| MOB-AG-08 | 手机本地模型可用/不可用及跨节点接续：能力目录、模型身份、单主体选主、移动 OS grant 与效果记录各自真实，不凭空复制授权。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
+    },
+    {
+      "case_id": "S58-01",
+      "source_heading_path": [
+        "58 主体自观察、策略派发与能力状态",
+        "58.8 验收场景"
+      ],
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-8",
+      "source_row": "| S58-01 | 用已安装的元感知单元观察一次主体步，其间有一项贡献被舍弃 | native, failure | 可从产出的事实定位本步图摘要、处理器、结果及采纳标记，缺失的回执显式显示未知。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
+    },
+    {
+      "case_id": "S58-02",
+      "source_heading_path": [
+        "58 主体自观察、策略派发与能力状态",
+        "58.8 验收场景"
+      ],
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-8",
+      "source_row": "| S58-02 | 主体依据原任务中的盲点提出认知单元候选 | native, model | 写入的候选引用实际观察，具有独立修订及暂定状态。宣称有效时可查到真实模型的有限试用、停用对照和留出结果。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
+    },
+    {
+      "case_id": "S58-03",
+      "source_heading_path": [
+        "58 主体自观察、策略派发与能力状态",
+        "58.8 验收场景"
+      ],
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-8",
+      "source_row": "| S58-03 | 两个启用单元提供同一契约 | native | 主体封存材料及认知索引列出两个单元的修订，回退仍在位。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
+    },
+    {
+      "case_id": "S58-04",
+      "source_heading_path": [
+        "58 主体自观察、策略派发与能力状态",
+        "58.8 验收场景"
+      ],
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-8",
+      "source_row": "| S58-04 | 主体从前一例中停用一个提供者，再封存一步 | native, model | 下一次采用唯一剩余提供者，之前步骤仍保留歧义。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
+    },
+    {
+      "case_id": "S58-05",
+      "source_heading_path": [
+        "58 主体自观察、策略派发与能力状态",
+        "58.8 验收场景"
+      ],
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-8",
+      "source_row": "| S58-05 | 按契约发现单元并打开认知卡片 | native | 卡片与索引显示单元实际声明的能力及修订。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
+    },
+    {
+      "case_id": "S58-06",
+      "source_heading_path": [
+        "58 主体自观察、策略派发与能力状态",
+        "58.8 验收场景"
+      ],
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-8",
+      "source_row": "| S58-06 | 经历挂起、恢复和一次 boot 或计时提供者更替 | native, failure, recovery | 各段注明域及挂起语义，原有累计可读且不重复，无法证实连续的间隔显示未知。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
+    },
+    {
+      "case_id": "S58-07",
+      "source_heading_path": [
+        "58 主体自观察、策略派发与能力状态",
+        "58.8 验收场景"
+      ],
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-8",
+      "source_row": "| S58-07 | 在已有语义等待中替换感知提供者并回拨其墙钟 | native, failure, recovery | 等待观察来自新提供者。已有截止持续有效，恢复不会重置等待上限。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
+    },
+    {
+      "case_id": "S58-08",
+      "source_heading_path": [
+        "58 主体自观察、策略派发与能力状态",
+        "58.8 验收场景"
+      ],
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-8",
+      "source_row": "| S58-08 | 登记更新策略意图，重试并在一个未决外部效果后重开安装 | native, failure, recovery | 同一意图可查实际进度、完成或拒绝的依据。未决效果保留未知，接续时沿原操作核对，重复请求不重做已知效果。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
+    },
+    {
+      "case_id": "S58-09",
+      "source_heading_path": [
+        "58 主体自观察、策略派发与能力状态",
+        "58.8 验收场景"
+      ],
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-8",
+      "source_row": "| S58-09 | 配置需要决策，随后收到版本与网络状态变化 | native, model | 三种事件均从原始来源进入同一收件箱，修订及主体处置可分别追溯。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
+    },
+    {
+      "case_id": "S58-10",
+      "source_heading_path": [
+        "58 主体自观察、策略派发与能力状态",
+        "58.8 验收场景"
+      ],
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-8",
+      "source_row": "| S58-10 | 审查一项需要多类执行证据的产品完成声明，包括缺少必要回执的候选 | native, failure | 对完整候选可定位到各适用范围的实际执行证据。撤掉任一必要范围的证明，判定转为未满足。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
+    },
+    {
+      "case_id": "S58-11",
+      "source_heading_path": [
+        "58 主体自观察、策略派发与能力状态",
+        "58.8 验收场景"
+      ],
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-8",
+      "source_row": "| S58-11 | 向检查器提供未知用例、未映射用例和缺少具名场景的需求 | native, failure | 无效引用与无归属用例被指出。缺口可记录并保持开放，不能通过完整验收。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
+    },
+    {
+      "case_id": "S58-12",
+      "source_heading_path": [
+        "58 主体自观察、策略派发与能力状态",
+        "58.8 验收场景"
+      ],
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-8",
+      "source_row": "| S58-12 | 主体委派本安装完成候选构建与激活，新代际产生事实后再回滚 | native, model, recovery | 各步有同一谱系的回执，回滚后的安装仍能解释或协调新事实且不重复外部效果。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
+    },
+    {
+      "case_id": "S58-13",
+      "source_heading_path": [
+        "58 主体自观察、策略派发与能力状态",
+        "58.8 验收场景"
+      ],
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-8",
+      "source_row": "| S58-13 | 服务从已探测可用变为离线，或依赖工件失去可读性 | native, failure | 各视图分别呈现声明、安装与当前可达事实，过期观测保留时效，实际调用给出可核对的结果。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
+    },
+    {
+      "case_id": "S58-14",
+      "source_heading_path": [
+        "58 主体自观察、策略派发与能力状态",
+        "58.8 验收场景"
+      ],
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-8",
+      "source_row": "| S58-14 | 代码包含处理器，而本次发行组合未安装该处理器 | native | 能力目录与主体工具视图对安装状态一致，封存材料不把源码存在当成当前节点可用。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
     }
   ],
   "contract_manifest": "docs/contracts.json"

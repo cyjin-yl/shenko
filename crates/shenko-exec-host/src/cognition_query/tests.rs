@@ -141,6 +141,10 @@ impl Fixture {
     }
 
     async fn write_unit_at(&self, unit_id: &str, revision: &str) -> Result<String> {
+        self.write_providing(unit_id, revision, &[]).await
+    }
+
+    async fn write_providing(&self, unit_id: &str, revision: &str, provides: &[&str]) -> Result<String> {
         let observed = Digest::blake3(b"durable query fixture provenance");
         self.store.cas.seal_object(
             b"durable query fixture provenance", "text/plain", "fixture", "observation", 1,
@@ -151,6 +155,7 @@ impl Fixture {
         let operation = self.execute(&write, serde_json::json!({
             "unit_id": unit_id,
             "revision": revision,
+            "provides": provides,
             "kind": "awareness",
             "title": "Query fixture",
             "capability_card": "observations retain their source",
@@ -291,6 +296,52 @@ async fn list_public_pages_cover_the_installation_and_refuse_a_stale_revision() 
 }
 
 #[tokio::test]
+async fn contract_discovery_and_exact_read_keep_their_own_revision() -> Result<()> {
+    let fixture = Fixture::new();
+    let (a, b, other) = ("awareness.provider.alpha", "awareness.provider.beta", "awareness.provider.other");
+    fixture.write_providing(a, "1", &["cap.example/1", "topic.old"]).await?;
+    fixture.write_providing(b, "1", &["cap.example/1"]).await?;
+    fixture.write_providing(other, "1", &["cap.example/2"]).await?;
+    fixture.catalog.set_enabled(a, true)?;
+    fixture.catalog.set_enabled(b, false)?;
+    let list = CognitionQueryHandler::list(Arc::clone(&fixture.store), Arc::clone(&fixture.catalog));
+    let first = fixture.execute(&list, serde_json::json!({"provides":"cap.example/01","count":1})).await?;
+    let first = Fixture::result(&fixture.store, first.operation_id);
+    assert_eq!(first["total"], 2, "{first}");
+    let revision = first["catalog_revision"].as_u64().context("first page revision")?;
+    let next = fixture.execute(&list, serde_json::json!({
+        "provides":"cap.example/1", "catalog_revision":revision, "start":first["next_start"], "count":1
+    })).await?;
+    let next = Fixture::result(&fixture.store, next.operation_id);
+    assert_eq!(next["catalog_revision"], revision);
+    let cards = [&first["cards"][0], &next["cards"][0]];
+    let active = cards.iter().find(|card| card["unit_id"] == a).context("active provider")?;
+    let disabled = cards.iter().find(|card| card["unit_id"] == b).context("disabled declaration")?;
+    assert_eq!(active["provides"], serde_json::json!(["cap.example/1", "topic.old"]));
+    assert_eq!(active["enabled"], true);
+    assert_eq!(disabled["enabled"], false);
+    assert!(fixture.catalog.disclosure()?.contains("cap.example/1"));
+
+    fixture.write_providing(a, "2", &["cap.example/2", "topic.new"]).await?;
+    let stale = fixture.execute(&list, serde_json::json!({"provides":"cap.example/1", "catalog_revision":revision})).await?;
+    assert_eq!(stale.outcome, Some(OperationOutcome::Failed));
+    let now = fixture.execute(&list, serde_json::json!({"provides":"cap.example/1"})).await?;
+    let now = Fixture::result(&fixture.store, now.operation_id);
+    assert_eq!(now["total"], 1);
+    assert_eq!(now["cards"][0]["unit_id"], b);
+    let topic = fixture.execute(&list, serde_json::json!({"provides":"topic.new"})).await?;
+    let topic = Fixture::result(&fixture.store, topic.operation_id);
+    assert_eq!(topic["cards"][0]["revision"], "2");
+    let read = crate::CognitionReadHandler::new(Arc::clone(&fixture.store), Arc::clone(&fixture.catalog));
+    let earlier = fixture.execute(&read, serde_json::json!({"unit_id":a,"revision":"1"})).await?;
+    let earlier = Fixture::result(&fixture.store, earlier.operation_id);
+    assert_eq!(earlier["unit"]["provides"], active["provides"]);
+    assert_eq!(earlier["unit"]["artifact_digest"], active["artifact_digest"]);
+    assert_eq!(earlier["unit"]["current"], false);
+    Ok(())
+}
+
+#[tokio::test]
 async fn reopened_legacy_frozen_query_keeps_its_input_and_single_attempt() -> Result<()> {
     let fixture = Fixture::new();
     let expected = b"a retained observation survives the Store reopen";
@@ -359,6 +410,8 @@ async fn invalid_public_shapes_do_not_arm_or_mutate_the_task() -> Result<()> {
         ("evidence", serde_json::json!({"op": "list", "unit_id": "awareness.query.target"})),
         ("evidence", serde_json::json!({"unit_id": "awareness.query.target", "start": 0})),
         ("list", serde_json::json!({"unit_id": "awareness.query.target"})),
+        ("list", serde_json::json!({"provides": "  "})),
+        ("list", serde_json::json!({"provides": ["cap.example/1"]})),
         ("evidence", serde_json::json!(["awareness.query.target"])),
     ] {
         let handler = if kind == "list" {

@@ -14,6 +14,7 @@ import sys
 from urllib.parse import unquote, urlparse
 import html
 
+from check_ledger_acceptance import binding_report
 from doc_refs import (ContractDocument, ReferenceError, ReferenceResolver,
                       citation_fingerprint, citation_migration_digest, citation_site_id,
                       contract_citation_counts, contract_citation_ranges,
@@ -217,6 +218,8 @@ for item in coverage['items']:
     check(set(item['acceptance_case_ids']) <= cids, f"Unknown case in coverage: {item['requirement_id']}")
     if item['satisfied']:
         check(bool(item['evidence_refs']), f"Satisfied without evidence refs: {item['requirement_id']}")
+
+errors.extend(binding_report(coverage, cases)['errors'])
 
 # Source declarations and selector/pointer targets are structural trace links,
 # never product acceptance. Retained receipt prose stays verbatim, including

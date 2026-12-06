@@ -479,6 +479,7 @@ impl CognitionReadHandler {
                             "current": read.current,
                             "title": read.title,
                             "capability_card": read.capability_card,
+                            "provides": read.provides,
                             "body": body,
                             "body_truncated": read.body_truncated || read.body.len() > MAX_BODY_BYTES,
                             "provenance_refs": read.provenance_refs,

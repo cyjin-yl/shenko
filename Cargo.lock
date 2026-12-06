@@ -4358,6 +4358,7 @@ dependencies = [
  "hex",
  "md5",
  "parking_lot",
+ "pulldown-cmark",
  "reqwest 0.12.28",
  "rusqlite",
  "serde",

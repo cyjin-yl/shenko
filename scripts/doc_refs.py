@@ -127,6 +127,8 @@ def row_identity(line):
 
 def acceptance_header(line):
     cells = [cell.strip() for cell in line.strip().strip('|').split('|')]
+    if cells == ['验收 ID', '可判定场景与结果']:
+        return True
     return bool(cells) and (cells[0] == 'Case' or (
         cells[0] in {'ID', '编号'} and cells[-1] in {
             '通过条件', '可判定结果', '必须观察到的行为', '场景与通过条件', '成立条件',

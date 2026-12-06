@@ -43,6 +43,7 @@ pub mod ilink;
 pub mod ingress;
 pub mod qq_official;
 pub mod runtime;
+mod surface;
 
 pub use common::{
     ChannelHealth, HealthState, PlatformAnswer, PlatformHttp, ReplyContext, ReplyContextCache,
