@@ -632,6 +632,13 @@
       "sections": "Configurable workspace tool plugins; durable profile, editing dialects, observed effects and provisional default rationale",
       "contract_manifest": "docs/contracts.json",
       "canonical_sections": []
+    },
+    {
+      "file": "docs/specs/self-observation-and-policy.md",
+      "owner": "Main",
+      "sections": "§58.1–58.8 主体自观察、策略结果、能力状态与分项验收",
+      "contract_manifest": "docs/contracts.json",
+      "canonical_sections": []
     }
   ]
 }

@@ -2,7 +2,7 @@
   "schema_version": 3,
   "spec_version": "0.6.2",
   "spec_path": "docs/INDEX.md",
-  "count": 165,
+  "count": 172,
   "items": [
     {
       "id": "R001",
@@ -3767,6 +3767,90 @@
         "index_schema_version": 2,
         "source_markdown_line": 246
       }
+    },
+    {
+      "id": "R166",
+      "description": "主体能从本步已封存的钩子图与实际派发回执观察贡献、处置和失败，并以这些事实为来源提出可独立试用的认知单元。",
+      "spec_locations": "[§58.1](#spec-58-1)",
+      "user_source": "REF-DESIGN",
+      "behaviors": [
+        "B64"
+      ],
+      "source_row": "| R166 | 主体能从本步已封存的钩子图与实际派发回执观察贡献、处置和失败，并以这些事实为来源提出可独立试用的认知单元。 | [§58.1](#spec-58-1) | REF-DESIGN / B64 |",
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-requirements"
+    },
+    {
+      "id": "R167",
+      "description": "按能力解析角色或政策时，主体能区分缺失、唯一提供者与歧义，并查到参与竞争的单元及修订。",
+      "spec_locations": "[§58.2](#spec-58-2)",
+      "user_source": "REF-DESIGN",
+      "behaviors": [
+        "B65"
+      ],
+      "source_row": "| R167 | 按能力解析角色或政策时，主体能区分缺失、唯一提供者与歧义，并查到参与竞争的单元及修订。 | [§58.2](#spec-58-2) | REF-DESIGN / B65 |",
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-requirements"
+    },
+    {
+      "id": "R168",
+      "description": "等待观察经可替换感知取得，保留时钟域、挂起语义、环境来源和未知区间，原有控制期限持续有效。",
+      "spec_locations": "[§58.3](#spec-58-3)",
+      "user_source": "REF-DESIGN",
+      "behaviors": [
+        "B66"
+      ],
+      "source_row": "| R168 | 等待观察经可替换感知取得，保留时钟域、挂起语义、环境来源和未知区间，原有控制期限持续有效。 | [§58.3](#spec-58-3) | REF-DESIGN / B66 |",
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-requirements"
+    },
+    {
+      "id": "R169",
+      "description": "持久策略意图具有可达的派发和结算路径，配置问题、更新通知与网络状态能作为有来源的事实进入同一主体收件箱。",
+      "spec_locations": "[§58.4](#spec-58-4)",
+      "user_source": "REF-DESIGN",
+      "behaviors": [
+        "B67"
+      ],
+      "source_row": "| R169 | 持久策略意图具有可达的派发和结算路径，配置问题、更新通知与网络状态能作为有来源的事实进入同一主体收件箱。 | [§58.4](#spec-58-4) | REF-DESIGN / B67 |",
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-requirements"
+    },
+    {
+      "id": "R170",
+      "description": "每项产品完成声明能定位到对应需求、用例、候选及实际所需的各类执行证据。",
+      "spec_locations": "[§58.5](#spec-58-5)",
+      "user_source": "REF-DESIGN",
+      "behaviors": [
+        "B68"
+      ],
+      "source_row": "| R170 | 每项产品完成声明能定位到对应需求、用例、候选及实际所需的各类执行证据。 | [§58.5](#spec-58-5) | REF-DESIGN / B68 |",
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-requirements"
+    },
+    {
+      "id": "R171",
+      "description": "主体可在既有安装授权内把自身组件的候选构建、验证、激活与回滚委派给有限任务，各阶段和代际事实均可追溯。",
+      "spec_locations": "[§58.6](#spec-58-6)",
+      "user_source": "REF-DESIGN",
+      "behaviors": [
+        "B69"
+      ],
+      "source_row": "| R171 | 主体可在既有安装授权内把自身组件的候选构建、验证、激活与回滚委派给有限任务，各阶段和代际事实均可追溯。 | [§58.6](#spec-58-6) | REF-DESIGN / B69 |",
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-requirements"
+    },
+    {
+      "id": "R172",
+      "description": "能力目录、工具披露与封存材料共用有来源的能力读模型，分别表达契约声明、实际安装以及节点当前可达性。",
+      "spec_locations": "[§58.7](#spec-58-7)",
+      "user_source": "REF-DESIGN",
+      "behaviors": [
+        "B70"
+      ],
+      "source_row": "| R172 | 能力目录、工具披露与封存材料共用有来源的能力读模型，分别表达契约声明、实际安装以及节点当前可达性。 | [§58.7](#spec-58-7) | REF-DESIGN / B70 |",
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-requirements"
     }
   ],
   "contract_manifest": "docs/contracts.json"
