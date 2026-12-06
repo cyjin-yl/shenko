@@ -180,3 +180,26 @@ fn message_facts_require_recognized_audience_and_sender_types() -> Result<(), St
     assert!(classify(&config, &frame).is_none());
     Ok(())
 }
+
+#[test]
+fn the_post_preserves_attachments_and_matches_the_declared_text_surface() {
+    use crate::feishu::media::{MediaBlock, post_content};
+    let media = [MediaBlock {
+        file_key: "img-1".into(),
+        kind: "image".into(),
+        name: None,
+    }];
+    let post = post_content("# 进度\n**完成** `snake_case`\n", &media);
+    assert_eq!(
+        post["zh_cn"]["content"],
+        serde_json::json!([
+            [{"tag": "text", "text": "进度\n完成 snake_case\n"}],
+            [{"tag": "img", "image_key": "img-1"}],
+        ])
+    );
+    assert!(!plugin().capabilities().rich_text);
+    assert_eq!(
+        post_content("  path_name  \r\n\r\n", &[])["zh_cn"]["content"][0][0]["text"],
+        "  path_name  \r\n\r\n"
+    );
+}

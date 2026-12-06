@@ -322,3 +322,62 @@ fn a_missing_or_empty_context_token_is_never_invented() {
     empty["context_token"] = json!("");
     assert_eq!(context_token(&empty), None);
 }
+
+#[tokio::test]
+async fn send_text_posts_one_readable_item_in_the_original_reply_context()
+-> Result<(), Box<dyn std::error::Error>> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut cfg = ILinkConfig::new("fixture", "bot-1");
+    cfg.base_url = format!("http://{}", listener.local_addr()?);
+    let api = ILinkApi::new(Arc::new(cfg), PlatformHttp::new()?);
+    let receive = async {
+        let (stream, _) = listener.accept().await?;
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await?;
+        assert!(line.starts_with("POST /ilink/bot/sendmessage "), "{line}");
+        let mut length = None;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).await? == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some((key, value)) = line.split_once(':')
+                && key.eq_ignore_ascii_case("content-length")
+            {
+                length = Some(value.trim().parse::<usize>()?);
+            }
+        }
+        let mut bytes = vec![0; length.ok_or("missing content length")?];
+        reader.read_exact(&mut bytes).await?;
+        reader
+            .get_mut()
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\n{\"ret\":0}",
+            )
+            .await?;
+        Ok::<Value, Box<dyn std::error::Error>>(serde_json::from_slice(&bytes)?)
+    };
+    let send = api.send_text(
+        "reader",
+        Some("original-context"),
+        "original-id",
+        "**进度**\n```\n**a_b**\n```\n",
+    );
+    let (request, answer) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(receive, send)
+    })
+    .await?;
+    answer?;
+    let message = &request?["msg"];
+    assert_eq!(message["to_user_id"], "reader");
+    assert_eq!(message["context_token"], "original-context");
+    assert_eq!(message["client_id"], "original-id");
+    assert_eq!(
+        message["item_list"],
+        json!([{"type": 1, "text_item": {"text": "进度\n**a_b**\n"}}])
+    );
+    assert!(!plugin().capabilities().rich_text);
+    Ok(())
+}

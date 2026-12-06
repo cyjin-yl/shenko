@@ -132,6 +132,7 @@ impl ChannelPlugin for ILinkChannel {
             typing: false,
             proactive: true,
             notes: vec![
+                "text items carry plain text, with Markdown formatting converted for display".to_string(),
                 "the protocol has no edit endpoint and no retract endpoint".to_string(),
                 "the protocol has no typing indicator".to_string(),
                 "a group send does not exist; only a direct conversation is served".to_string(),
