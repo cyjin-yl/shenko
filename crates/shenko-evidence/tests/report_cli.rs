@@ -36,6 +36,20 @@ fn read_report(path: &Path) -> Value {
 }
 
 #[test]
+fn the_current_contracts_and_evidence_directory_produce_a_complete_inventory() {
+    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
+    let root = tempfile::tempdir().unwrap();
+    let out = root.path().join("report.json");
+    let run = report_command(&docs.join("contracts.json"), &docs.join("evidence"), &out)
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let report = read_report(&out);
+    let inventory = &report["evidence_inventory"];
+    assert_eq!(inventory["complete"], true, "{}", inventory["issues"]);
+}
+
+#[test]
 fn cli_writes_the_obligation_report_and_binds_a_sealed_long_run_report() {
     let root = tempfile::tempdir().unwrap();
     let spec = root.path().join("SPEC.md");

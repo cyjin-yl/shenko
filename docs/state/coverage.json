@@ -6766,7 +6766,7 @@
   ],
   "count": 165,
   "acceptance_binding_scope": "Each case exercises at least one clause of the named requirement. A binding records scope. Execution, evidence class and full satisfaction are assessed separately.",
-  "implementation_audit_ref": "docs/evidence/requirements-audit-20261205.json",
+  "implementation_audit_ref": "docs/requirements/requirements-audit-20261205.json",
   "source_contract_trace": {
     "schema_version": 2,
     "source_revision": "110dedc2764abc7983aed6d7bb0618846730b9a4",
