@@ -224,7 +224,7 @@ impl ILinkApi {
             "message_type": 2,
             "message_state": 2,
             "item_list": [
-                { "type": 1, "text_item": { "text": text } }
+                { "type": 1, "text_item": { "text": crate::surface::plain_body(text) } }
             ],
         });
         if let Some(token) = context_token {
