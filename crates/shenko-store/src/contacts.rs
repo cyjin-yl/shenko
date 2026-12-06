@@ -106,6 +106,36 @@ CREATE INDEX IF NOT EXISTS idx_life_ranks_rank
     ON life_voiceprint_ranks(agent_id, rank_id, model_revision);
 "#;
 
+fn profile_slot(agent: EntityId, person: PersonId) -> EntityId {
+    person_slot_id(agent, PersonClaimKind::Profile, person, "profile")
+}
+
+fn old_profile_slot(agent: EntityId) -> EntityId {
+    global_slot_id(agent, PersonClaimKind::Profile, "profile")
+}
+
+/// Older directories stored every person's default profile under one slot.
+/// Derive its per-person address at read time, including on reopened and
+/// imported ledgers. The persisted revision, claim and receipt stay intact.
+pub(crate) fn register_profile_slot(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    conn.create_scalar_function(
+        "shenko_profile_slot",
+        2,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        |args| {
+            let id = |index| -> rusqlite::Result<EntityId> {
+                args.get::<String>(index)?
+                    .parse()
+                    .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))
+            };
+            Ok(profile_slot(id(0)?, id(1)?).to_string())
+        },
+    )
+}
+
 fn contacts_error(code: &str, message: impl Into<String>) -> ShenkoError {
     ShenkoError::Protocol(ProtocolError {
         code: code.to_owned(),
@@ -197,14 +227,14 @@ struct IdentityEventRow {
 }
 
 impl IdentityEventRow {
-    fn to_event(&self) -> Result<PersonIdentityEvent, ShenkoError> {
+    fn to_event(&self, agent_id: EntityId) -> Result<PersonIdentityEvent, ShenkoError> {
         let moved: Vec<EntityId> = decode(&self.moved_slot_ids_json, "moved slot ids")?;
         let returned: Vec<EntityId> = decode(&self.returned_slot_ids_json, "returned slot ids")?;
         Ok(PersonIdentityEvent {
             event_id: self.event_id.parse().map_err(|_| {
                 ShenkoError::storage("contacts: corrupt event id")
             })?,
-            agent_id: EntityId::nil(),
+            agent_id,
             kind: serde_json::from_value(serde_json::Value::String(self.kind.clone()))
                 .map_err(|_| ShenkoError::storage("contacts: corrupt event kind"))?,
             source_person_id: self.source_person_id.parse().map_err(|_| {
@@ -284,12 +314,33 @@ fn read_event_rows(
     Ok(out)
 }
 
+/// Events keep their original receipt. Old events may refer to the shared
+/// physical profile slot, whose occupant is resolved at the event's commit.
+struct SlotEvent {
+    record: PersonIdentityEvent,
+    old_profile: Option<(EntityId, EntityId)>,
+}
+
+impl SlotEvent {
+    fn slots(&self) -> impl Iterator<Item = EntityId> + '_ {
+        let slots: &[EntityId] = match self.record.kind {
+            PersonIdentityEventKind::Merged => &self.record.moved_slot_ids,
+            PersonIdentityEventKind::Split => &self.record.returned_slot_ids,
+            PersonIdentityEventKind::Created => &[],
+        };
+        slots.iter().map(|&id| match self.old_profile {
+            Some((stored, logical)) if id == stored => logical,
+            _ => id,
+        })
+    }
+}
+
 impl Store {
     fn contacts_events_in(
         &self,
         conn: &rusqlite::Connection,
         agent_id: EntityId,
-    ) -> Result<Vec<PersonIdentityEvent>, ShenkoError> {
+    ) -> Result<Vec<SlotEvent>, ShenkoError> {
         let rows = read_event_rows(
             conn,
             "SELECT event_id, kind, source_person_id, target_person_id, \
@@ -300,12 +351,34 @@ impl Store {
               ORDER BY occurred_at_ms, commit_seq, event_id",
             params![agent_id.to_string()],
         )?;
-        rows.iter().map(IdentityEventRow::to_event).collect()
-    }
-
-    fn contacts_events(&self, agent_id: EntityId) -> Result<Vec<PersonIdentityEvent>, ShenkoError> {
-        let conn = self.ledger.conn.lock();
-        self.contacts_events_in(&conn, agent_id)
+        let shared = old_profile_slot(agent_id);
+        rows.iter()
+            .map(|row| {
+                let record = row.to_event(agent_id)?;
+                let original = if record.moved_slot_ids.contains(&shared) {
+                    conn.query_row(
+                        "SELECT person_id FROM person_claims WHERE agent_id=?1 AND slot_id=?2 \
+                     AND kind='profile' AND claim_key='profile' AND commit_seq<=?3 \
+                     ORDER BY revision DESC LIMIT 1",
+                        params![agent_id.to_string(), shared.to_string(), row.commit_seq],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(db)?
+                    .map(|id| id.parse::<PersonId>())
+                    .transpose()
+                    .map_err(|_| ShenkoError::storage("contacts: corrupt person id"))?
+                } else if record.returned_slot_ids.contains(&shared) {
+                    Some(record.source_person_id)
+                } else {
+                    None
+                };
+                Ok(SlotEvent {
+                    record,
+                    old_profile: original.map(|id| (shared, profile_slot(agent_id, id))),
+                })
+            })
+            .collect()
     }
 
     /// Current owner of one claim slot: replay identity events over the
@@ -313,23 +386,20 @@ impl Store {
     /// a split restores the original owner for the returned slots.
     fn resolve_slot(
         &self,
-        events: &[PersonIdentityEvent],
+        events: &[SlotEvent],
         original_person_id: PersonId,
         slot_id: EntityId,
     ) -> PersonId {
-        let mut owner = original_person_id;
-        for event in events {
-            match event.kind {
-                PersonIdentityEventKind::Merged if event.moved_slot_ids.contains(&slot_id) => {
-                    owner = event.target_person_id;
-                }
-                PersonIdentityEventKind::Split if event.returned_slot_ids.contains(&slot_id) => {
-                    owner = event.source_person_id;
-                }
-                _ => {}
+        for event in events.iter().rev() {
+            if event.slots().any(|slot| slot == slot_id) {
+                return match event.record.kind {
+                    PersonIdentityEventKind::Merged => event.record.target_person_id,
+                    PersonIdentityEventKind::Split => event.record.source_person_id,
+                    PersonIdentityEventKind::Created => original_person_id,
+                };
             }
         }
-        owner
+        original_person_id
     }
 
     /// Current owner of the person's profile: the canonical person id after
@@ -339,7 +409,7 @@ impl Store {
         agent_id: EntityId,
         person_id: PersonId,
     ) -> Result<PersonId, ShenkoError> {
-        let profile_slot = person_slot_id(agent_id, PersonClaimKind::Profile, person_id, "profile");
+        let profile_slot = profile_slot(agent_id, person_id);
         let conn = self.ledger.conn.lock();
         let current = self.current_revision_of(&conn, agent_id, &profile_slot)?;
         match current {
@@ -354,23 +424,60 @@ impl Store {
         }
     }
 
+    /// Physical receipt addresses are also valid history selectors. A logical
+    /// profile selector includes only that person's older shared-slot rows.
+    fn slot_revisions(
+        &self,
+        conn: &rusqlite::Connection,
+        agent_id: EntityId,
+        slot_id: EntityId,
+        limit: i64,
+    ) -> Result<Vec<ClaimRow>, ShenkoError> {
+        read_claim_rows(
+            conn,
+            "SELECT claim_id, slot_id, person_id, kind, claim_key, revision, \
+                    payload_json, provenance_json, confidence_json, state, \
+                    scope_json, created_at_ms, commit_seq FROM person_claims \
+              WHERE agent_id=?1 AND (slot_id=?2 OR (slot_id=?3 AND kind='profile' \
+                    AND claim_key='profile' AND shenko_profile_slot(agent_id,person_id)=?2)) \
+              ORDER BY commit_seq DESC, revision DESC LIMIT ?4",
+            params![
+                agent_id.to_string(),
+                slot_id.to_string(),
+                old_profile_slot(agent_id).to_string(),
+                limit
+            ],
+        )
+    }
+
     fn current_revision_of(
         &self,
         conn: &rusqlite::Connection,
         agent_id: EntityId,
         slot_id: &EntityId,
     ) -> Result<Option<ClaimRow>, ShenkoError> {
-        let rows = read_claim_rows(
+        Ok(self.slot_revisions(conn, agent_id, *slot_id, 1)?.pop())
+    }
+
+    fn latest_claim_rows(
+        &self,
+        conn: &rusqlite::Connection,
+        agent_id: EntityId,
+    ) -> Result<Vec<ClaimRow>, ShenkoError> {
+        read_claim_rows(
             conn,
-            "SELECT claim_id, slot_id, person_id, kind, claim_key, revision, \
-                    payload_json, provenance_json, confidence_json, state, \
-                    scope_json, created_at_ms, commit_seq \
-               FROM person_claims \
-              WHERE agent_id=?1 AND slot_id=?2 \
-              ORDER BY revision DESC LIMIT 1",
-            params![agent_id.to_string(), slot_id.to_string()],
-        )?;
-        Ok(rows.into_iter().next())
+            "WITH slots AS (SELECT claim_id, commit_seq, revision, CASE \
+                      WHEN slot_id=?2 AND kind='profile' AND claim_key='profile' \
+                      THEN shenko_profile_slot(agent_id,person_id) ELSE slot_id END AS logical_slot \
+                      FROM person_claims WHERE agent_id=?1), \
+                  ranked AS (SELECT claim_id, logical_slot, row_number() OVER (PARTITION BY \
+                      logical_slot ORDER BY commit_seq DESC, revision DESC) AS n FROM slots) \
+             SELECT c.claim_id, r.logical_slot, c.person_id, c.kind, c.claim_key, c.revision, \
+                    c.payload_json, c.provenance_json, c.confidence_json, c.state, c.scope_json, \
+                    c.created_at_ms, c.commit_seq FROM ranked r JOIN person_claims c \
+                    ON c.claim_id=r.claim_id WHERE r.n=1",
+            params![agent_id.to_string(), old_profile_slot(agent_id).to_string()],
+        )
     }
 
     /// Every claim slot's current revision owned by `person_id` after
@@ -383,18 +490,7 @@ impl Store {
     ) -> Result<Vec<PersonClaim>, ShenkoError> {
         let conn = self.ledger.conn.lock();
         let events = self.contacts_events_in(&conn, agent_id)?;
-        let rows = read_claim_rows(
-            &conn,
-            "SELECT c.claim_id, c.slot_id, c.person_id, c.kind, c.claim_key, c.revision, \
-                    c.payload_json, c.provenance_json, c.confidence_json, c.state, \
-                    c.scope_json, c.created_at_ms, c.commit_seq \
-               FROM person_claims c \
-               JOIN (SELECT slot_id, MAX(revision) AS max_rev FROM person_claims \
-                      WHERE agent_id=?1 GROUP BY slot_id) latest \
-                 ON latest.slot_id = c.slot_id AND latest.max_rev = c.revision \
-              WHERE c.agent_id=?1",
-            params![agent_id.to_string()],
-        )?;
+        let rows = self.latest_claim_rows(&conn, agent_id)?;
         let mut claims = Vec::new();
         for row in &rows {
             let original: PersonId = row.person_id.parse().map_err(|_| {
@@ -431,18 +527,9 @@ impl Store {
         slot_id: EntityId,
     ) -> Result<Vec<PersonClaim>, ShenkoError> {
         let conn = self.ledger.conn.lock();
-        let rows = read_claim_rows(
-            &conn,
-            "SELECT claim_id, slot_id, person_id, kind, claim_key, revision, \
-                    payload_json, provenance_json, confidence_json, state, \
-                    scope_json, created_at_ms, commit_seq \
-               FROM person_claims \
-              WHERE agent_id=?1 AND slot_id=?2 \
-              ORDER BY revision",
-            params![agent_id.to_string(), slot_id.to_string()],
-        )?;
-        let mut out = Vec::new();
-        for row in rows {
+        let rows = self.slot_revisions(&conn, agent_id, slot_id, -1)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows.into_iter().rev() {
             let mut claim = row.to_claim()?;
             claim.agent_id = agent_id;
             out.push(claim);
@@ -473,9 +560,17 @@ impl Store {
         input: &PersonClaimInput,
     ) -> Result<PersonClaimReceipt, ShenkoError> {
         let person_id = input.person_id;
-        let slot_id = input.slot_id.unwrap_or_else(|| {
-            global_slot_id(agent_id, input.kind, &input.claim_key)
-        });
+        let default_profile = input.kind == PersonClaimKind::Profile
+            && input
+                .slot_id
+                .is_none_or(|slot| slot == profile_slot(agent_id, person_id));
+        let slot_id = if default_profile {
+            profile_slot(agent_id, person_id)
+        } else {
+            input
+                .slot_id
+                .unwrap_or_else(|| global_slot_id(agent_id, input.kind, &input.claim_key))
+        };
         let mut conn = self.ledger.conn.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -485,9 +580,9 @@ impl Store {
 
         if input.kind != PersonClaimKind::Profile {
             let profile_slot =
-                person_slot_id(agent_id, PersonClaimKind::Profile, person_id, "profile");
+                profile_slot(agent_id, person_id);
             let current = self.current_revision_of(&tx, agent_id, &profile_slot)?;
-            let events = self.read_events_in(&tx, agent_id)?;
+            let events = self.contacts_events_in(&tx, agent_id)?;
             match current {
                 Some(row) => {
                     let original: PersonId = row.person_id.parse().map_err(|_| {
@@ -520,8 +615,7 @@ impl Store {
 
         let latest = self.current_revision_of(&tx, agent_id, &slot_id)?;
         let now = chrono::Utc::now().timestamp_millis();
-        let revision = latest.as_ref().map(|row| row.revision as u64 + 1).unwrap_or(1);
-        let same = latest.as_ref().is_some_and(|row| {
+        if let Some(row) = latest.as_ref().filter(|row| {
             row.person_id == person_id.to_string()
                 && row.kind == input.kind.as_str()
                 && row.claim_key == input.claim_key
@@ -534,16 +628,16 @@ impl Store {
                 && row.state == input.state.as_str()
                 && row.scope_json
                     == serde_json::to_string(&input.scope).unwrap_or_default()
-        });
-        if same {
-            let row = latest.expect("same implies a row");
+        }) {
             tx.rollback().map_err(db)?;
             let revision = row.revision as u64;
             return Ok(PersonClaimReceipt {
                 claim_id: row.claim_id.parse().map_err(|_| {
                     ShenkoError::storage("contacts: corrupt claim id")
                 })?,
-                slot_id,
+                slot_id: row.slot_id.parse().map_err(|_| {
+                    ShenkoError::storage("contacts: corrupt slot id")
+                })?,
                 person_id,
                 revision,
                 replayed: true,
@@ -551,6 +645,16 @@ impl Store {
             });
         }
 
+        let revision = match &latest {
+            None => 1,
+            Some(_) if default_profile => tx.query_row(
+                "SELECT MAX(revision)+1 FROM person_claims WHERE agent_id=?1 AND \
+                 (slot_id=?2 OR (slot_id=?3 AND person_id=?4 AND kind='profile' AND claim_key='profile'))",
+                params![agent_id.to_string(), slot_id.to_string(), old_profile_slot(agent_id).to_string(), person_id.to_string()],
+                |row| row.get::<_, u64>(0),
+            ).map_err(db)?,
+            Some(row) => row.revision as u64 + 1,
+        };
         let claim_id = EntityId::new();
         tx.execute(
             "INSERT INTO person_claims \
@@ -589,24 +693,6 @@ impl Store {
         })
     }
 
-    fn read_events_in(
-        &self,
-        conn: &rusqlite::Connection,
-        agent_id: EntityId,
-    ) -> Result<Vec<PersonIdentityEvent>, ShenkoError> {
-        let rows = read_event_rows(
-            conn,
-            "SELECT event_id, kind, source_person_id, target_person_id, \
-                    moved_slot_ids_json, returned_slot_ids_json, reason, \
-                    provenance_json, occurred_at_ms, commit_seq \
-               FROM person_identity_events \
-              WHERE agent_id=?1 \
-              ORDER BY occurred_at_ms, commit_seq, event_id",
-            params![agent_id.to_string()],
-        )?;
-        rows.iter().map(IdentityEventRow::to_event).collect()
-    }
-
     /// Merge `source` into `target`: every slot currently owned by `source`
     /// moves to `target`. The original attributions are not rewritten; the
     /// event is the record, and a later split can return slots.
@@ -635,13 +721,13 @@ impl Store {
         if source == target {
             return Err(invalid("cannot merge a person into itself"));
         }
-        let source_profile = person_slot_id(agent_id, PersonClaimKind::Profile, source, "profile");
-        let target_profile = person_slot_id(agent_id, PersonClaimKind::Profile, target, "profile");
+        let source_profile = profile_slot(agent_id, source);
+        let target_profile = profile_slot(agent_id, target);
         let mut conn = self.ledger.conn.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db)?;
-        let events = self.read_events_in(&tx, agent_id)?;
+        let events = self.contacts_events_in(&tx, agent_id)?;
 
         let source_current = self.current_revision_of(&tx, agent_id, &source_profile)?;
         let target_current = self.current_revision_of(&tx, agent_id, &target_profile)?;
@@ -690,7 +776,7 @@ impl Store {
                     format!("person {source} already resolves to {source_owner}"),
                 ));
             };
-            return row.to_event();
+            return row.to_event(agent_id);
         }
         if source_owner != source {
             tx.rollback().map_err(db)?;
@@ -708,18 +794,7 @@ impl Store {
         }
 
         // Move every slot whose current owner is the source.
-        let rows = read_claim_rows(
-            &tx,
-            "SELECT c.claim_id, c.slot_id, c.person_id, c.kind, c.claim_key, c.revision, \
-                    c.payload_json, c.provenance_json, c.confidence_json, c.state, \
-                    c.scope_json, c.created_at_ms, c.commit_seq \
-               FROM person_claims c \
-               JOIN (SELECT slot_id, MAX(revision) AS max_rev FROM person_claims \
-                      WHERE agent_id=?1 GROUP BY slot_id) latest \
-                 ON latest.slot_id = c.slot_id AND latest.max_rev = c.revision \
-              WHERE c.agent_id=?1",
-            params![agent_id.to_string()],
-        )?;
+        let rows = self.latest_claim_rows(&tx, agent_id)?;
         let mut moved = Vec::new();
         for row in &rows {
             let original: PersonId = row.person_id.parse().map_err(|_| {
@@ -815,73 +890,79 @@ impl Store {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db)?;
-        let events = self.read_events_in(&tx, agent_id)?;
+        let events = self.contacts_events_in(&tx, agent_id)?;
 
-        let mut validated: Vec<(EntityId, PersonId)> = Vec::new();
-        for slot_id in slot_ids {
-            let slot: Option<String> = tx
-                .query_row(
-                    "SELECT person_id FROM person_claims WHERE agent_id=?1 AND slot_id=?2 LIMIT 1",
-                    params![agent_id.to_string(), slot_id.to_string()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(db)?;
-            let Some(original) = slot else {
-                tx.rollback().map_err(db)?;
-                return Err(contacts_error(
-                    "contacts_slot_unknown",
-                    format!("no claim slot {slot_id}"),
-                ));
+        let shared = old_profile_slot(agent_id);
+        let mut requested = std::collections::BTreeSet::new();
+        let mut returned = Vec::new();
+        let mut source_owns = 0;
+        for &received in slot_ids {
+            let slot = if received == shared {
+                // Old receipts need the split's explicit source to disambiguate them.
+                let present: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM person_claims WHERE agent_id=?1 AND slot_id=?2 \
+                     AND person_id=?3 AND kind='profile' AND claim_key='profile')",
+                    params![agent_id.to_string(), shared.to_string(), source.to_string()], |r| r.get(0),
+                ).map_err(db)?;
+                if !present {
+                    return Err(contacts_error(
+                        "contacts_slot_not_attributed_to_source",
+                        format!("no shared profile for {source}"),
+                    ));
+                }
+                profile_slot(agent_id, source)
+            } else {
+                received
             };
-            let original: PersonId = original.parse().map_err(|_| {
-                ShenkoError::storage("contacts: corrupt person id")
-            })?;
-            let current = self.resolve_slot(&events, original, *slot_id);
-            if current != target {
-                tx.rollback().map_err(db)?;
-                return Err(contacts_error(
-                    "contacts_slot_not_owned_by_target",
-                    format!("slot {slot_id} is owned by {current}, not {target}"),
-                ));
+            if !requested.insert(slot) {
+                continue;
             }
+            let row = self
+                .current_revision_of(&tx, agent_id, &slot)?
+                .ok_or_else(|| {
+                    contacts_error("contacts_slot_unknown", format!("no claim slot {slot}"))
+                })?;
+            let original: PersonId = row
+                .person_id
+                .parse()
+                .map_err(|_| ShenkoError::storage("contacts: corrupt person id"))?;
             if original != source {
-                tx.rollback().map_err(db)?;
                 return Err(contacts_error(
                     "contacts_slot_not_attributed_to_source",
-                    format!("slot {slot_id} was never attributed to {source}"),
+                    format!("slot {slot} was never attributed to {source}"),
                 ));
             }
-            validated.push((*slot_id, current));
+            let owner = self.resolve_slot(&events, original, slot);
+            if owner == source {
+                source_owns += 1;
+            } else if owner != target {
+                return Err(contacts_error(
+                    "contacts_slot_not_owned_by_target",
+                    format!("slot {slot} is owned by {owner}, not {target}"),
+                ));
+            }
+            returned.push(slot);
         }
 
-        // Recovery replay: every requested slot is already back with the
-        // source, so the split already happened and its event is returned.
-        let pending: Vec<EntityId> = validated
-            .iter()
-            .filter(|(_, current)| *current == target)
-            .map(|(slot, _)| *slot)
-            .collect();
-        if pending.is_empty() {
-            let rows = read_event_rows(
-                &tx,
-                "SELECT event_id, kind, source_person_id, target_person_id, \
-                        moved_slot_ids_json, returned_slot_ids_json, reason, \
-                        provenance_json, occurred_at_ms, commit_seq \
-                   FROM person_identity_events \
-                  WHERE agent_id=?1 AND kind='split' AND source_person_id=?2 AND target_person_id=?3 \
-                  ORDER BY occurred_at_ms DESC, commit_seq DESC LIMIT 1",
-                params![agent_id.to_string(), source.to_string(), target.to_string()],
-            )?;
-            tx.rollback().map_err(db)?;
-            let Some(row) = rows.into_iter().next() else {
-                return Err(contacts_error(
-                    "contacts_slot_already_returned",
-                    "the requested slots are already with their source, \
-                     but no split event records it",
-                ));
-            };
-            return row.to_event();
+        if source_owns != 0 {
+            if source_owns == requested.len() {
+                let last = events
+                    .iter()
+                    .rev()
+                    .find(|event| event.slots().any(|slot| requested.contains(&slot)));
+                if let Some(event) = last.filter(|event| {
+                    event.record.kind == PersonIdentityEventKind::Split
+                        && event.record.source_person_id == source
+                        && event.record.target_person_id == target
+                        && event.slots().collect::<std::collections::BTreeSet<_>>() == requested
+                }) {
+                    return Ok(event.record.clone());
+                }
+            }
+            return Err(contacts_error(
+                "contacts_slot_not_owned_by_target",
+                format!("the requested slots are not held together by {target}"),
+            ));
         }
 
         let seq = self.ledger.allocate_seq(&tx)?;
@@ -893,7 +974,7 @@ impl Store {
             source_person_id: source,
             target_person_id: target,
             moved_slot_ids: vec![],
-            returned_slot_ids: pending,
+            returned_slot_ids: returned,
             reason,
             provenance,
             occurred_at_ms: chrono::Utc::now().timestamp_millis(),
@@ -942,7 +1023,7 @@ impl Store {
               ORDER BY occurred_at_ms, commit_seq, event_id",
             params![agent_id.to_string(), person_id.to_string()],
         )?;
-        rows.iter().map(IdentityEventRow::to_event).collect()
+        rows.iter().map(|row| row.to_event(agent_id)).collect()
     }
 
     /// The current revision of every slot in the agent, resolved. Used by the
@@ -952,19 +1033,8 @@ impl Store {
         conn: &rusqlite::Connection,
         agent_id: EntityId,
     ) -> Result<Vec<(ClaimRow, PersonId, PersonId)>, ShenkoError> {
-        let rows = read_claim_rows(
-            conn,
-            "SELECT c.claim_id, c.slot_id, c.person_id, c.kind, c.claim_key, c.revision, \
-                    c.payload_json, c.provenance_json, c.confidence_json, c.state, \
-                    c.scope_json, c.created_at_ms, c.commit_seq \
-               FROM person_claims c \
-               JOIN (SELECT slot_id, MAX(revision) AS max_rev FROM person_claims \
-                      WHERE agent_id=?1 GROUP BY slot_id) latest \
-                 ON latest.slot_id = c.slot_id AND latest.max_rev = c.revision \
-              WHERE c.agent_id=?1",
-            params![agent_id.to_string()],
-        )?;
-        let events = self.read_events_in(conn, agent_id)?;
+        let rows = self.latest_claim_rows(conn, agent_id)?;
+        let events = self.contacts_events_in(conn, agent_id)?;
         let mut out = Vec::new();
         for row in rows {
             let original: PersonId = row.person_id.parse().map_err(|_| {
@@ -1092,7 +1162,7 @@ impl Store {
                 let text = serde_json::from_str::<serde_json::Value>(&row.payload_json)
                     .ok()
                     .and_then(|v| v.get("alias").and_then(|a| a.as_str()).map(str::to_owned));
-                if text.is_some_and(|t| t.trim().eq_ignore_ascii_case(&wanted))
+                if text.is_some_and(|t| t.trim().to_lowercase() == wanted)
                     && !owners.contains(&owner)
                 {
                     owners.push(owner);

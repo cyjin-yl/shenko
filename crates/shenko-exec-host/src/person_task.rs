@@ -24,6 +24,7 @@ use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInv
 use shenko_types::{
     commit::CommitRef,
     contacts::*,
+    error::ShenkoError,
     evidence::{DecodeStatus, EvidenceReceipt},
     ids::*,
     object::*,
@@ -587,6 +588,7 @@ fn claim_json(claim: &PersonClaim) -> serde_json::Value {
     serde_json::json!({
         "claim_id": claim.claim_id,
         "slot_id": claim.slot_id,
+        "person_id": claim.person_id,
         "kind": claim.kind.as_str(),
         "claim_key": claim.claim_key,
         "revision": claim.revision,
@@ -603,7 +605,7 @@ fn claim_json(claim: &PersonClaim) -> serde_json::Value {
 fn display_name_of(view: &PersonView) -> Option<String> {
     view.claims
         .iter()
-        .find(|c| c.kind == PersonClaimKind::Profile)
+        .find(|c| c.kind == PersonClaimKind::Profile && c.person_id == view.person_id)
         .and_then(|c| {
             c.payload
                 .get("display_name")
@@ -1075,6 +1077,40 @@ impl PersonDirectoryHandler {
         }
     }
 
+    /// The typed failure the subject can act on.
+    ///
+    /// A contacts protocol error keeps its own code, scope, retry strategy and
+    /// details: the contract requires a typed failure that names the current
+    /// owner of a merged person or the unknown slot, and a single opaque code
+    /// would leave the subject unable to record against the right person.
+    /// Anything that is not a typed protocol error stays a query failure.
+    fn failure(error: &anyhow::Error) -> serde_json::Value {
+        let protocol = error
+            .downcast_ref::<ShenkoError>()
+            .and_then(|error| match error {
+                ShenkoError::Protocol(protocol) => Some(protocol),
+                _ => None,
+            });
+        match protocol {
+            Some(protocol) => serde_json::json!({
+                "schema_version": 1,
+                "status": "failed",
+                "error": {
+                    "code": protocol.code,
+                    "scope": protocol.scope,
+                    "retry": protocol.retry,
+                    "message": format!("{error:#}"),
+                    "details": protocol.details,
+                },
+            }),
+            None => serde_json::json!({
+                "schema_version": 1,
+                "status": "failed",
+                "error": { "code": "person_directory_query_failed", "message": format!("{error:#}") },
+            }),
+        }
+    }
+
     fn observe(
         &self,
         operation: &OperationRecord,
@@ -1084,14 +1120,7 @@ impl PersonDirectoryHandler {
     ) -> Result<OperationRecord> {
         let (result, mut outcome) = match self.query(agent_id, frozen) {
             Ok((value, outcome)) => (value, outcome),
-            Err(error) => (
-                serde_json::json!({
-                    "schema_version": 1,
-                    "status": "failed",
-                    "error": { "code": "person_directory_query_failed", "message": format!("{error:#}") },
-                }),
-                OperationOutcome::Failed,
-            ),
+            Err(error) => (Self::failure(&error), OperationOutcome::Failed),
         };
         let bytes = serde_json::to_vec(&result)?;
         let raw = self.seal_bytes(&bytes, "person-directory-observation")?;

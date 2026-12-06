@@ -58,6 +58,8 @@
 - 向已合并的人记录事实会得到类型化错误 `contacts_person_merged` 并
   指明当前归属人。
 
+旧版使用同一个 slot 保存主体下不同人的资料。按原回执的 slot 仍可读取整条历史，按人查询则只返回该人的资料。新资料沿用对应人的修订历史。用旧回执拆分时，`source_person_id` 指定归还谁的资料。重试拆分只返回覆盖同一组 slot 的原事件，混合已归还和待归还的 slot 会整体报错。
+
 ## 查询与记忆/任务回链
 
 - `person_view` / `persons` / `person_by_platform_account` / `person_by_alias`
