@@ -101,6 +101,23 @@ fn health_response(resident_bytes: Option<u64>) -> Json<serde_json::Value> {
     }))
 }
 
+/// The one served UI. Rust embeds only actual artifacts built from the pinned
+/// Proto-UI source; no Node server or runtime package download is required.
+const INDEX_HTML: &str = include_str!("index.html");
+const THEME_BOOTSTRAP: &str = include_str!("static/theme-bootstrap.js");
+const APP_JS: &str = include_str!("static/app.js");
+const APP_CSS: &str = include_str!("static/app.css");
+const PROTO_STYLE: &str = include_str!("static/proto-ui-style.css");
+const PROTO_TOKENS: &str = include_str!("static/proto-ui-tokens.generated.css");
+const SHADCN_THEME: &str = include_str!("static/shadcn-theme.css");
+const BUILD_MANIFEST: &str = include_str!("static/build-manifest.json");
+const PROTO_LICENSE: &str = include_str!("static/licenses/PROTO-UI-LICENSE");
+const SHADCN_NOTICES: &str = include_str!("static/licenses/SHADCN-NOTICES.md");
+const REACT_LICENSE: &str = include_str!("static/licenses/REACT-LICENSE");
+const REACT_DOM_LICENSE: &str = include_str!("static/licenses/REACT-DOM-LICENSE");
+
+include!(concat!(env!("OUT_DIR"), "/browser_modules.rs"));
+
 #[cfg(test)]
 mod resident_health_tests {
     use super::*;
@@ -119,20 +136,3 @@ mod resident_health_tests {
         );
     }
 }
-
-/// The one served UI. Rust embeds only actual artifacts built from the pinned
-/// Proto-UI source; no Node server or runtime package download is required.
-const INDEX_HTML: &str = include_str!("index.html");
-const THEME_BOOTSTRAP: &str = include_str!("static/theme-bootstrap.js");
-const APP_JS: &str = include_str!("static/app.js");
-const APP_CSS: &str = include_str!("static/app.css");
-const PROTO_STYLE: &str = include_str!("static/proto-ui-style.css");
-const PROTO_TOKENS: &str = include_str!("static/proto-ui-tokens.generated.css");
-const SHADCN_THEME: &str = include_str!("static/shadcn-theme.css");
-const BUILD_MANIFEST: &str = include_str!("static/build-manifest.json");
-const PROTO_LICENSE: &str = include_str!("static/licenses/PROTO-UI-LICENSE");
-const SHADCN_NOTICES: &str = include_str!("static/licenses/SHADCN-NOTICES.md");
-const REACT_LICENSE: &str = include_str!("static/licenses/REACT-LICENSE");
-const REACT_DOM_LICENSE: &str = include_str!("static/licenses/REACT-DOM-LICENSE");
-
-include!(concat!(env!("OUT_DIR"), "/browser_modules.rs"));
