@@ -141,9 +141,12 @@ re-observes state, it never replays.
 - `cognition.unit.read:1` — input `{unit_id, revision}`; returns that exact
   version's body, provenance, learning record, adoption record, supersession
   and dependencies, or an explicit read failure. Read-only.
-- `cognition.unit.list:1` — input `{start, count, catalog_revision?}`; returns
+- `cognition.unit.list:1` — input `{start, count, catalog_revision?, provides?}`; returns
   one bounded page of cards with the total, the next index and the revision
-  the page was cut from. Read-only.
+  the page was cut from. `provides` selects a declared name or a contract at
+  its major version. This query includes disabled declarations. Each card
+  gives the descriptor's `provides` and current `enabled` flag. An exact
+  `cognition.unit.read` returns the declarations of the requested revision.
 - `cognition.unit.evidence:1` — input `{unit_id}`; returns the observations
   registered for the current version (`observations`), the same for every
   retained version (`retained`, each with `revision`, `artifact_digest`,
@@ -1345,7 +1348,7 @@ WASM 线性内存、执行栈和解释器对象图都在这个版本化根里。
 ## Native query input and frozen state
 
 The native task kind selects the query. `cognition.unit.list:1` accepts the
-object `{start, count, catalog_revision?}`; `cognition.unit.evidence:1` accepts
+object `{start, count, catalog_revision?, provides?}`; `cognition.unit.evidence:1` accepts
 `{unit_id}`. These public inputs do not contain an `op` field or fields belonging
 to another query kind. The operation's sealed input and result may still carry
 `op`: that tag identifies the durable query representation, not an additional

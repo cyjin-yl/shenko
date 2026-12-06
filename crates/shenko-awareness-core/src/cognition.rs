@@ -698,6 +698,11 @@ pub struct CognitionCard {
     pub artifact_digest: String,
     pub title: String,
     pub capability_card: String,
+    /// Earlier archived cards did not record the descriptor's declarations or enable flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provides: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
     pub cues: Vec<String>,
     pub negative_cues: Vec<String>,
     pub applicability: Option<String>,
@@ -731,6 +736,9 @@ pub struct CognitionRead {
     pub current: bool,
     pub title: String,
     pub capability_card: String,
+    /// Declarations from this exact retained descriptor, when the reader recorded them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provides: Option<Vec<String>>,
     /// The intuition body, without the frontmatter.
     pub body: String,
     pub body_truncated: bool,
@@ -904,28 +912,37 @@ impl CognitionCatalog {
     /// nothing to disclose before it is read.
     pub fn cards(&self) -> Result<Vec<CognitionCard>> {
         let facts = self.facts()?;
-        self.cards_from(&facts)
+        self.cards_from(&facts, None)
     }
 
     /// The cards of one reading of the installation.
     fn cards_from(
         &self,
         facts: &[shenko_node::InstalledUnitFact],
+        provides: Option<&str>,
     ) -> Result<Vec<CognitionCard>> {
+        // Unversioned roles and topics are literal declarations. Typed contracts
+        // use the Node's name and major-version comparison, also used on install.
+        let contract = provides
+            .filter(|name| shenko_node::CapabilityContract::is_contract_ref(name) && name.contains('/'))
+            .map(shenko_node::CapabilityContract::parse)
+            .transpose()?;
         // Preparation owns source construction, reconciliation and archival.
         // The independently read installation selects the exact cache key;
         // a replacement cannot inherit its predecessor's observation.
         Ok(facts
             .iter()
+            .filter(|fact| match (&contract, provides) {
+                (Some(contract), _) => fact.descriptor.provides_contract(contract),
+                (_, Some(name)) => fact.descriptor.provides.iter().any(|declared| declared == name),
+                _ => true,
+            })
             .map(unit_from_fact)
             .filter(|unit| {
-                !unit.capability_card.is_empty()
-                    && matches!(
-                        unit.state,
-                        CognitionState::Enabled
-                            | CognitionState::Candidate
-                            | CognitionState::Adopted
-                    )
+                provides.is_some() || (!unit.capability_card.is_empty() && matches!(
+                    unit.state,
+                    CognitionState::Enabled | CognitionState::Candidate | CognitionState::Adopted
+                ))
             })
             .map(|unit| {
                 // A perception unit's card carries the observation this node
@@ -945,7 +962,9 @@ impl CognitionCatalog {
                     revision: unit.revision.clone(),
                     artifact_digest: unit.artifact_digest.clone(),
                     title: unit.title.clone(),
-                    capability_card: unit.capability_card.clone(),
+                    capability_card: unit.capability_card,
+                    provides: Some(unit.provides),
+                    enabled: Some(unit.enabled),
                     cues: unit.cues.clone(),
                     negative_cues: unit.negative_cues.clone(),
                     applicability: unit.applicability.clone(),
@@ -996,7 +1015,7 @@ impl CognitionCatalog {
     pub fn render_index_at(&self, call: Option<CognitionCall>, rotation: u64) -> Result<String> {
         let facts = self.facts()?;
         let revision = revision_of(&facts)?;
-        let cards = self.cards_from(&facts)?;
+        let cards = self.cards_from(&facts, None)?;
         let total = cards.len();
         let start = if total == 0 { 0 } else { (rotation % total as u64) as usize };
         // The footer names the total, the revision and the exact next call.
@@ -1062,14 +1081,25 @@ impl CognitionCatalog {
     /// continues where the disclosure stopped never skips a card and never
     /// sees one twice.
     pub fn discovery(&self, start: usize, count: usize) -> Result<CognitionDiscovery> {
+        self.discovery_for(start, count, None)
+    }
+
+    /// With a declaration selector, include disabled providers and units with no
+    /// authored card. Their declaration and current enable state are distinct facts.
+    pub fn discovery_for(
+        &self,
+        start: usize,
+        count: usize,
+        provides: Option<&str>,
+    ) -> Result<CognitionDiscovery> {
         let count = count.clamp(1, MAX_PAGE_CARDS);
         let facts = self.facts()?;
         let revision = revision_of(&facts)?;
-        let cards = self.cards_from(&facts)?;
+        let cards = self.cards_from(&facts, provides)?;
         let total = cards.len();
         let start = start.min(total);
         let end = start.saturating_add(count).min(total);
-        let page = cards[start..end].to_vec();
+        let page: Vec<_> = cards.into_iter().skip(start).take(count).collect();
         let next_start = (end < total).then_some(end);
         Ok(CognitionDiscovery {
             catalog_revision: revision,
@@ -1103,7 +1133,8 @@ impl CognitionCatalog {
             enabled: content.enabled,
             current: content.current,
             title: metadata.title.clone(),
-            capability_card: metadata.capability_card.clone(),
+            capability_card: metadata.capability_card,
+            provides: Some(fact.descriptor.provides.clone()),
             body,
             body_truncated,
             entry_text,
@@ -1433,6 +1464,21 @@ fn card_line(card: &CognitionCard, call: Option<CognitionCall>, now: DateTime<Ut
         card.kind.as_str(),
         card.capability_card
     );
+    if let Some(names) = &card.provides && !names.is_empty() {
+        line.push_str("（声明 ");
+        let start = line.len();
+        for (index, name) in names.iter().enumerate() {
+            if line.len() - start + name.len() > MAX_CARD_BYTES {
+                line.push_str(&format!("… 另 {} 项", names.len() - index));
+                break;
+            }
+            if index > 0 {
+                line.push_str(", ");
+            }
+            line.push_str(name);
+        }
+        line.push('）');
+    }
     if !card.cues.is_empty() {
         line.push_str(&format!("（何时想到：{}）", card.cues.join("；")));
     }

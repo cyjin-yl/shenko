@@ -48,6 +48,8 @@ pub enum CatalogQuery {
         /// that do.
         #[serde(default)]
         catalog_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provides: Option<String>,
     },
     /// The observations and trial records of one unit.
     Evidence { unit_id: String },
@@ -62,6 +64,8 @@ struct ListInput {
     count: usize,
     #[serde(default)]
     catalog_revision: Option<u64>,
+    #[serde(default)]
+    provides: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -136,10 +140,14 @@ impl CognitionQueryHandler {
         let query = match self.kind {
             "cognition.unit.list" => {
                 let input: ListInput = serde_json::from_value(value)?;
+                if let Some(name) = &input.provides {
+                    ensure!(!name.trim().is_empty(), "provides must name a declaration");
+                }
                 CatalogQuery::List {
                     start: input.start,
                     count: input.count,
                     catalog_revision: input.catalog_revision,
+                    provides: input.provides,
                 }
             }
             "cognition.unit.evidence" => {
@@ -270,16 +278,17 @@ impl CognitionQueryHandler {
                     start,
                     count,
                     catalog_revision,
+                    provides,
                 },
             ) => {
-                let current = self.catalog.catalog_revision()?;
+                let page = self.catalog.discovery_for(*start, *count, provides.as_deref().map(str::trim))?;
                 if let Some(revision) = catalog_revision {
                     ensure!(
-                        *revision == current,
-                        "the installation revision moved from {revision} to {current}; read the index again"
+                        *revision == page.catalog_revision,
+                        "the installation revision moved from {revision} to {}; read the index again",
+                        page.catalog_revision
                     );
                 }
-                let page = self.catalog.discovery(*start, *count)?;
                 Ok(serde_json::json!({
                     "schema_version": 1,
                     "status": "ok",
@@ -401,7 +410,7 @@ impl CognitionQueryHandler {
 impl NativeTaskHandler for CognitionQueryHandler {
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         let prompt = if self.kind == "cognition.unit.list" {
-            "cognition.unit.list/v1 分页读取已安装认知单元的能力卡目录：[delegate:cognition.unit.list:1] {\"start\":0,\"count\":16}。查询种类由任务名确定，参数不接受 op。目录里的卡片是入口，不是命令；正文仍要按需用 cognition.unit.read 读确切版本。若返回了 next_start，就从它继续读，不要跳过任何单元；若目录修订与你手上的一致性不符，就重新读目录。"
+            "cognition.unit.list/v1 分页读取已安装认知单元的能力卡目录：[delegate:cognition.unit.list:1] {\"start\":0,\"count\":16}。按声明查找提供者可加 provides 字符串，例如 cap.subject-frame 或 cap.forgetting/1。该查询也列出已停用的声明者，enabled 表示当前启用状态。查询种类由任务名确定，参数不接受 op。目录里的卡片是入口，不是命令；正文仍要按需用 cognition.unit.read 读确切版本。若返回了 next_start，就从它继续读，不要跳过任何单元；若目录修订与你手上的一致性不符，就重新读目录。"
                 .to_string()
         } else {
             "cognition.unit.evidence/v1 读取某个已安装单元在本机登记的证据：[delegate:cognition.unit.evidence:1] {\"unit_id\":\"...\"}。查询种类由任务名确定，参数不接受 op。返回当前版本的 observations、每个保留版本的 retained（各带 revision、artifact_digest、current 与该版本自己的观测）以及 trials；这些是本机真正发生过的记录，判断时引用它们，不要凭空写证据。"
