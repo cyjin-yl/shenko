@@ -2,7 +2,7 @@
   "schema_version": 3,
   "spec_version": "0.6.2",
   "spec_path": "docs/INDEX.md",
-  "count": 63,
+  "count": 70,
   "items": [
     {
       "id": "B01",
@@ -1727,6 +1727,104 @@
         "index_schema_version": 2,
         "source_markdown_line": 240
       }
+    },
+    {
+      "id": "B64",
+      "title": "元感知与有来源的单元试用",
+      "refs": "R166 / REF-DESIGN",
+      "contract": "[§58.1](#spec-58-1) 主体能从本步已封存的钩子图与实际派发回执观察贡献、处置和失败，并以这些事实为来源提出可独立试用的认知单元。",
+      "verification": "S58-01, S58-02",
+      "status": "已规定，待运行验证",
+      "requirements": [
+        "R166"
+      ],
+      "source_row": "| B64 元感知与有来源的单元试用 | R166 / REF-DESIGN | [§58.1](#spec-58-1) 主体能从本步已封存的钩子图与实际派发回执观察贡献、处置和失败，并以这些事实为来源提出可独立试用的认知单元。 | S58-01, S58-02 |",
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-behaviors"
+    },
+    {
+      "id": "B65",
+      "title": "可复核的提供者选择",
+      "refs": "R167 / REF-DESIGN",
+      "contract": "[§58.2](#spec-58-2) 按能力解析角色或政策时，主体能区分缺失、唯一提供者与歧义，并查到参与竞争的单元及修订。",
+      "verification": "S58-03, S58-04, S58-05",
+      "status": "已规定，待运行验证",
+      "requirements": [
+        "R167"
+      ],
+      "source_row": "| B65 可复核的提供者选择 | R167 / REF-DESIGN | [§58.2](#spec-58-2) 按能力解析角色或政策时，主体能区分缺失、唯一提供者与歧义，并查到参与竞争的单元及修订。 | S58-03, S58-04, S58-05 |",
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-behaviors"
+    },
+    {
+      "id": "B66",
+      "title": "可接续的时长与环境观察",
+      "refs": "R168 / REF-DESIGN",
+      "contract": "[§58.3](#spec-58-3) 等待观察经可替换感知取得，保留时钟域、挂起语义、环境来源和未知区间，原有控制期限持续有效。",
+      "verification": "S58-06, S58-07",
+      "status": "已规定，待运行验证",
+      "requirements": [
+        "R168"
+      ],
+      "source_row": "| B66 可接续的时长与环境观察 | R168 / REF-DESIGN | [§58.3](#spec-58-3) 等待观察经可替换感知取得，保留时钟域、挂起语义、环境来源和未知区间，原有控制期限持续有效。 | S58-06, S58-07 |",
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-behaviors"
+    },
+    {
+      "id": "B67",
+      "title": "策略结果、进度与收件箱",
+      "refs": "R169 / REF-DESIGN",
+      "contract": "[§58.4](#spec-58-4) 持久策略意图具有可达的派发和结算路径，配置问题、更新通知与网络状态能作为有来源的事实进入同一主体收件箱。",
+      "verification": "S58-08, S58-09",
+      "status": "已规定，待运行验证",
+      "requirements": [
+        "R169"
+      ],
+      "source_row": "| B67 策略结果、进度与收件箱 | R169 / REF-DESIGN | [§58.4](#spec-58-4) 持久策略意图具有可达的派发和结算路径，配置问题、更新通知与网络状态能作为有来源的事实进入同一主体收件箱。 | S58-08, S58-09 |",
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-behaviors"
+    },
+    {
+      "id": "B68",
+      "title": "实现状态与完成声明的检验",
+      "refs": "R170 / REF-DESIGN",
+      "contract": "[§58.5](#spec-58-5) 每项产品完成声明能定位到对应需求、用例、候选及实际所需的各类执行证据。",
+      "verification": "S58-10, S58-11",
+      "status": "已规定，待运行验证",
+      "requirements": [
+        "R170"
+      ],
+      "source_row": "| B68 实现状态与完成声明的检验 | R170 / REF-DESIGN | [§58.5](#spec-58-5) 每项产品完成声明能定位到对应需求、用例、候选及实际所需的各类执行证据。 | S58-10, S58-11 |",
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-behaviors"
+    },
+    {
+      "id": "B69",
+      "title": "本安装的可委派代际更替",
+      "refs": "R171 / REF-DESIGN",
+      "contract": "[§58.6](#spec-58-6) 主体可在既有安装授权内把自身组件的候选构建、验证、激活与回滚委派给有限任务，各阶段和代际事实均可追溯。",
+      "verification": "S58-12",
+      "status": "已规定，待运行验证",
+      "requirements": [
+        "R171"
+      ],
+      "source_row": "| B69 本安装的可委派代际更替 | R171 / REF-DESIGN | [§58.6](#spec-58-6) 主体可在既有安装授权内把自身组件的候选构建、验证、激活与回滚委派给有限任务，各阶段和代际事实均可追溯。 | S58-12 |",
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-behaviors"
+    },
+    {
+      "id": "B70",
+      "title": "有时效的能力披露",
+      "refs": "R172 / REF-DESIGN",
+      "contract": "[§58.7](#spec-58-7) 能力目录、工具披露与封存材料共用有来源的能力读模型，分别表达契约声明、实际安装以及节点当前可达性。",
+      "verification": "S58-13, S58-14",
+      "status": "已规定，待运行验证",
+      "requirements": [
+        "R172"
+      ],
+      "source_row": "| B70 有时效的能力披露 | R172 / REF-DESIGN | [§58.7](#spec-58-7) 能力目录、工具披露与封存材料共用有来源的能力读模型，分别表达契约声明、实际安装以及节点当前可达性。 | S58-13, S58-14 |",
+      "source_path": "docs/specs/self-observation-and-policy.md",
+      "source_anchor": "spec-58-behaviors"
     }
   ],
   "contract_manifest": "docs/contracts.json"
