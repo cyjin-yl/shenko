@@ -991,7 +991,9 @@ fn admission_fixture(
         },
     };
     let bytes = serde_json::to_vec(
-        &json!({"original_action":"frozen before the Store applies it","attachment":attachment}),
+        // The same blob twice: a closure is a DAG and each digest ships once.
+        &json!({"original_action":"frozen before the Store applies it",
+            "attachment":attachment, "preview":[attachment, attachment]}),
     )?;
     let reference = ObjectRef {
         digest: Digest::blake3(&bytes),

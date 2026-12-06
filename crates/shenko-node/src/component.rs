@@ -462,6 +462,22 @@ impl ComponentCertificate {
     }
 }
 
+/// How long a resident runtime observation remains current local evidence.
+/// Its owner must stop before an unrenewed observation reaches this age.
+pub const COMPONENT_PRESENCE_FRESH_SECS: i64 = 30;
+
+/// SQLITE_BUSY/LOCKED after the connection's busy timeout, or an admission
+/// wait that expired: another local connection or opener held the Node file.
+/// A later attempt can succeed; this is not a refused or superseded
+/// observation and not invalid durable data.
+pub fn node_contention(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<crate::NodeBusy>() || matches!(
+        cause.downcast_ref::<rusqlite::Error>(),
+        Some(rusqlite::Error::SqliteFailure(failure, _))
+            if matches!(failure.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    ))
+}
+
 impl Node {
     pub fn advertise_component_candidate(&mut self, candidate: ComponentCandidate) -> Result<()> {
         self.advertise_component_runtime(candidate.runtime_id, Some(candidate))
@@ -537,7 +553,7 @@ impl Node {
             let age = chrono::Utc::now()
                 .signed_duration_since(candidate.observed_at)
                 .num_seconds();
-            (0..=30).contains(&age)
+            (0..=COMPONENT_PRESENCE_FRESH_SECS).contains(&age)
         });
         let presence = ComponentPresence {
             node_id: snapshot.node_id,

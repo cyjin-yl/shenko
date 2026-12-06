@@ -285,11 +285,14 @@ handoff to the original pager is not atomic against a hostile actor replacing
 files in the private data directory; this does not add inode confinement. The
 exceptional recovery path does not process WAL/SHM sidecars. Admission requires
 the main database and any rollback journal to be separate single-link regular
-files, routes any `-journal`/`-wal`/`-shm` sidecar through the confined staged
-preflight so a
+files and decides any `-journal`/`-wal`/`-shm` sidecar under that exclusive
+lock. Only a hot journal, one SQLite would replay (non-empty, non-zero first
+byte, no live writer), goes through the confined staged preflight, so a
 crafted super-journal name cannot direct ordinary recovery outside the private
-directory, and tolerates a journal removed by a concurrent normal commit rather
-than rejecting a healthy installation. The fingerprint rejects any trigger or
+directory. A journal SQLite ignores (removed by a concurrent normal commit,
+empty, or with the zeroed header of a writer stopped before its first sync)
+leaves the main file exactly as the pager reads it, so admission validates it
+in place without copying the database. The fingerprint rejects any trigger or
 view by case-insensitive object type: SQLite reserves the `sqlite_` name prefix
 and compares schema types case-insensitively, so a name-filtered, lower-case
 comparison alone could hide one. Single-link checks cover ordinary hardlink

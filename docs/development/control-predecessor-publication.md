@@ -70,7 +70,8 @@ No chosen admission, E1, task identity or live execution permit is replaced.
 
 The inventory occupies O(object_count) digest metadata directly in the root;
 the page tree continues to index direct references rather than introducing a
-second tree of expanded inventory pages. This retains full snapshot collection,
+second tree of expanded inventory pages. Codec 3, below, replaces that inline
+list for new roots. This retains full snapshot collection,
 CAS length/hash and required-child verification, row reconstruction and
 history-dependent work. It neither proves a latency improvement nor makes
 capture bounded in time or memory, and it does not activate GC.
@@ -85,6 +86,32 @@ receiver the optional bytes before importing the original archive. Source review
 does not stand in for execution: the baseline and corrected candidates require
 separate receipts with their own source hashes. Earlier publication and model
 observations below keep their original identities and outcomes.
+
+## Paged inventory in control predecessor codec 3
+
+Codec 2's inline inventory made every root repeat the whole digest list. On
+pupu on 2026-12-05 one root held 116,522 digests in 8.8 MB, and twenty-two
+roots written in the preceding 24 hours took 165 MB of the 398 MB the CAS
+grew in that time.
+
+New roots use `store-control-predecessor/3`, `schema_version: 3` and manifest
+schema 16. The root has no `object_inventory`; its `inventory` field references
+a tree of `store-control-page/1` pages of kind `inventory` whose entries are the
+bare digests. The tree uses the same hash partition, 32-entry pages and reader
+checks as the rows, roots and derivatives trees: an entry in the wrong place, a
+repeated digest or a count different from `object_count` is refused. The
+inspector then applies codec 2's exact inventory, closure and fingerprint rules.
+Bare digests in inventory pages remain optional hints for closure traversal,
+exactly as they were inline in the codec-2 root.
+
+A harness (not committed) with 20,000 opaque objects, run in a debug build
+with each codec as the writer: the codec-2 root was 1,484,652 bytes, and a
+capture after one more object wrote 1,490,028 bytes. The codec-3 root was 4,941
+bytes, and the same capture wrote 33,661 bytes. Codec 3 writes every inventory
+page once, on its first capture: that capture took 3.4 s against 0.5 s, and a
+later capture took 1.0 s against 0.47 s, because existing pages are still
+verified on dedup. The full snapshot, closure verification and admission
+transport costs described above are unchanged.
 
 ## One graph, one child-directory barrier
 

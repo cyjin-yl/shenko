@@ -15,6 +15,7 @@ pub use roles::*;
 mod peers;
 pub use peers::*;
 mod admission;
+pub use admission::NodeBusy;
 pub mod units;
 pub use units::*;
 mod capability;

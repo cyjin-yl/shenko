@@ -137,6 +137,9 @@ fn bootstrap_identity_survives_reopen_without_an_index_and_rejects_divergence() 
     drop(store);
     let reopened = Store::open(dir.join("head.db"), dir.join("cas"))?;
     assert_eq!(reopened.installation_id_for_subject(agent)?, installation);
+    let versions: i64 = rusqlite::Connection::open(dir.join("head.db"))?
+        .query_row("SELECT COUNT(*) FROM schema_version", [], |row| row.get(0))?;
+    assert_eq!(versions, 2, "reopening must not append schema_version rows");
     // This storage fixture records the seed caller's evidence boundary; the
     // actual filesystem preparation is exercised by the seed/CLI journeys.
     let local_home = reopened.cas.seal_object(&serde_json::to_vec(&serde_json::json!({
@@ -973,9 +976,31 @@ fn frozen_control_predecessor_keeps_original_optional_object_membership() -> Res
     let before = store.inspect_control_predecessor(&frozen, &admission)?;
     let original_root = store.cas.read_object(&frozen.digest)?;
 
+    // Codec 3 pages the frozen inventory; this small one fits in one page.
+    // Codec 2 kept the same sorted list inline in its root and keeps its reader.
+    let mut inline: serde_json::Value = serde_json::from_slice(&original_root)?;
+    let tree = inline.as_object_mut().context("predecessor root")?.remove("inventory").context("paged inventory")?;
+    let tree: shenko_types::object::ObjectRef = serde_json::from_value(tree)?;
+    let page: serde_json::Value = serde_json::from_slice(&store.cas.read_object(&tree.digest)?)?;
+    assert_eq!((page["kind"].as_str(), page["children"].as_array().map(Vec::len)), (Some("inventory"), Some(0)));
+    let mut listed: Vec<Digest> = serde_json::from_value(page["entries"].clone())?;
+    listed.sort();
+    assert_eq!(listed.len() as u64, inline["object_count"].as_u64().context("object count")?);
+    inline["object_inventory"] = serde_json::to_value(&listed)?;
+    inline["schema_version"] = 2.into();
+    let inline_ref = store.cas.seal_object(&serde_json::to_vec(&inline)?, "application/json",
+        "commit-authority", "store-control-predecessor", 2)?.object;
+    assert_eq!(store.inspect_control_predecessor(&inline_ref, &admission)?.fingerprint, before.fingerprint);
+    // A paged inventory that claims one more object than its pages hold is refused.
+    let mut short: serde_json::Value = serde_json::from_slice(&original_root)?;
+    short["object_count"] = (listed.len() + 1).into();
+    let short = store.cas.seal_object(&serde_json::to_vec(&short)?, "application/json",
+        "commit-authority", "store-control-predecessor", 3)?.object;
+    assert!(store.inspect_control_predecessor(&short, &admission).is_err());
+
     // This explicit legacy fixture uses only schema-12-representable facts.
     // It is not a writer downgrade. The old codec keeps its original reader.
-    let mut legacy: serde_json::Value = serde_json::from_slice(&original_root)?;
+    let mut legacy = inline;
     legacy.as_object_mut().unwrap().remove("object_inventory");
     legacy["schema_version"] = 1.into();
     legacy["manifest"]["schema"] = 12.into();
@@ -994,7 +1019,8 @@ fn frozen_control_predecessor_keeps_original_optional_object_membership() -> Res
         .context("late optional publication must not grow an already frozen predecessor")?;
     assert_eq!(after.fingerprint, before.fingerprint);
     assert_eq!(store.cas.read_object(&frozen.digest)?, original_root);
-    assert_eq!(frozen.codec.major, 2);
+    assert_eq!(frozen.codec.major, 3);
+    assert_eq!(store.inspect_control_predecessor(&inline_ref, &admission)?.fingerprint, before.fingerprint);
     assert!(store.inspect_control_predecessor(&legacy, &admission).is_err(),
         "do not reinterpret the legacy live-discovery inventory as codec 2");
 

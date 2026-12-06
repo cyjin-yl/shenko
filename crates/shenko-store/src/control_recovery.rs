@@ -57,6 +57,30 @@ pub struct PreparedStepRecovery {
     pub unresolved: Vec<PreparedStepDebt>,
 }
 
+fn reconciliation_event_id(grant: &CommitAuthorityGrant) -> EntityId {
+    EntityId::derived("control-reconciliation-v1", grant.grant_id.as_bytes())
+}
+
+/// Whether this exact chosen grant already has its durable debt. A different
+/// grant or admission under the same identity is a conflict, never absence.
+fn reconciliation_retained(conn: &rusqlite::Connection, grant: &CommitAuthorityGrant) -> Result<bool> {
+    let event_id = reconciliation_event_id(grant);
+    let old: Option<(String, String, String, String)> = conn.query_row(
+        "SELECT agent_id,kind,source,data FROM inbox_events WHERE event_id=?1",
+        [event_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).optional()?;
+    let Some((agent, kind, source, data)) = old else { return Ok(false) };
+    let event: InboxEvent = serde_json::from_str(&data)?;
+    let original: CommitAuthorityGrant = serde_json::from_value(event.payload["grant"].clone())?;
+    ensure!(agent == grant.admission.subject_id.to_string() && kind == "system_event"
+        && source == CONTROL_RECONCILIATION_SOURCE && event.source == source
+        && event.kind == InboxEventKind::SystemEvent && event.event_id == event_id
+        && event.payload["kind"] == "authority.reconciliation_required"
+        && original.grant_id == grant.grant_id && original.admission == grant.admission,
+        "chosen action reconciliation identity conflicts with its retained fact");
+    Ok(true)
+}
+
 impl Store {
     pub(crate) fn retain_prepared_step_debt(
         &self, admission: &CommitAdmission, grant: Option<&CommitAuthorityGrant>, reason: &str,
@@ -117,10 +141,22 @@ impl Store {
         admission_materialized(&self.ledger.conn.lock(), admission)
     }
 
+    /// The outcome no closure, verification or retry can change: an exact
+    /// local materialization, or the retained debt of a chosen action whose
+    /// branch this Store no longer runs. Startup asks this before reading the
+    /// admission's object closure, which can span the subject's whole state.
+    /// A debt on the live branch stays open: canonical recovery may still win.
+    pub fn settled_control_recovery(&self, grant: &CommitAuthorityGrant) -> Result<Option<ControlRecoveryOutcome>> {
+        if self.control_admission_applied_here(&grant.admission)? { return Ok(Some(ControlRecoveryOutcome::Applied)); }
+        if self.load_subject(grant.admission.subject_id)?.0.branch_id == grant.admission.branch_id { return Ok(None); }
+        let retained = reconciliation_retained(&self.ledger.conn.lock(), grant)?;
+        Ok(retained.then_some(ControlRecoveryOutcome::ReconciliationRequired))
+    }
+
     pub fn recover_control_admission(
         &self, grant: &CommitAuthorityGrant, objects: &[CommitAdmissionObject], try_original: bool,
     ) -> Result<ControlRecoveryOutcome> {
-        if self.control_admission_applied_here(&grant.admission)? { return Ok(ControlRecoveryOutcome::Applied); }
+        if let Some(outcome) = self.settled_control_recovery(grant)? { return Ok(outcome); }
         // Acceptor-retained bytes are checked again at the receiving CAS.
         // They are immutable evidence, never imported control rows.
         for object in objects {
@@ -130,7 +166,7 @@ impl Store {
             self.cas.seal_object(&object.bytes, &object.reference.media_type,
                 &object.reference.store_namespace, &object.reference.codec.name, object.reference.codec.major)?;
         }
-        self.admission_objects(&grant.admission.payload_ref)?;
+        self.verify_admission_objects(&grant.admission.payload_ref)?;
         let bytes = self.cas.read_object(&grant.admission.payload_ref.digest)?;
         let envelope: AdmissionEnvelope = serde_json::from_slice(&bytes)?;
         ensure!(envelope.schema_version == 1 && envelope.kind == "store.control_admission"
@@ -244,24 +280,11 @@ impl Store {
     fn retain_control_reconciliation(
         &self, grant: &CommitAuthorityGrant, envelope: &AdmissionEnvelope, predecessor_fingerprint: &Digest,
     ) -> Result<()> {
-        let event_id = EntityId::derived("control-reconciliation-v1", grant.grant_id.as_bytes());
+        let event_id = reconciliation_event_id(grant);
         self.ledger.with_mutation(|| -> Result<()> {
             let mut conn = self.ledger.conn.lock();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if admission_materialized(&tx, &grant.admission)? { return Ok(()); }
-            let old: Option<(String, String, String, String)> = tx.query_row(
-                "SELECT agent_id,kind,source,data FROM inbox_events WHERE event_id=?1",
-                [event_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            ).optional()?;
-            if let Some((agent, kind, source, data)) = old {
-                let event: InboxEvent = serde_json::from_str(&data)?;
-                let original: CommitAuthorityGrant = serde_json::from_value(event.payload["grant"].clone())?;
-                ensure!(agent == grant.admission.subject_id.to_string() && kind == "system_event"
-                    && source == CONTROL_RECONCILIATION_SOURCE && event.source == source
-                    && event.kind == InboxEventKind::SystemEvent && event.event_id == event_id
-                    && event.payload["kind"] == "authority.reconciliation_required"
-                    && original.grant_id == grant.grant_id && original.admission == grant.admission,
-                    "chosen action reconciliation identity conflicts with its retained fact");
+            if admission_materialized(&tx, &grant.admission)? || reconciliation_retained(&tx, grant)? {
                 return Ok(());
             }
             let original_effect_observation = if let Some(operation_id) = grant.admission.operation_id {
