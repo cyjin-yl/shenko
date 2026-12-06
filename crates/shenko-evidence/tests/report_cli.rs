@@ -171,7 +171,18 @@ fn cli_keeps_appended_obligations_and_requires_document_local_owners()
 "#))?;
     let next = docs.join("next.md");
     // Reusing a name in a different document does not duplicate its owner.
-    fs::write(&next, "<a id=\"fixture\"></a>\n| R003 | new document | current | B03 |\n| B03 new | R003 | contract | A01/A03 |\n| A03 | new scenario | new condition |\n")?;
+    fs::write(&next, r#"<a id="fixture"></a>
+| R003 | new document | current | B03 |
+| B03 new | R003 | contract | A01/A03 |
+
+| 验收 ID | 可判定场景与结果 |
+| --- | --- |
+| A03 | new scenario and its condition |
+
+| 验收 ID | 引用章节 |
+| --- | --- |
+| A03 | reference to the case above |
+"#)?;
     let inventory = docs.join("contracts.json");
     fs::write(&inventory, serde_json::to_vec(&serde_json::json!({
         "schema_version": 1,

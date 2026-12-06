@@ -13,9 +13,8 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [
-        "RT19"
-      ],
+      "acceptance_case_ids": [],
+      "acceptance_gap": "群聊突发与持久入站用例未判定多说话人身份及会话隔离。",
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-channel-napcat/src/client.rs#NapCatClient",
@@ -68,6 +67,7 @@
       "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [],
+      "acceptance_gap": "现有用例没有核对研究截止日期、技术版本与未知项。",
       "evidence_level": "none",
       "implementation_refs": [],
       "audit_evidence_refs": [
@@ -93,8 +93,10 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "AW14",
-        "G57"
+        "RT01",
+        "DX02",
+        "DX03",
+        "RT13"
       ],
       "evidence_level": "native",
       "implementation_refs": [
@@ -155,7 +157,7 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "A08"
+        "BOOT01"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -205,7 +207,9 @@
       "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "A08"
+        "A08",
+        "E01",
+        "P41-03"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -266,7 +270,9 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A11"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-types/src/subject.rs#MemoryIntent",
@@ -305,9 +311,8 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [
-        "A08"
-      ],
+      "acceptance_case_ids": [],
+      "acceptance_gap": "现有通用操作恢复用例没有验证 WASM 工具的输入输出与完整任务生命周期。",
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-wasm/src/runtime.rs#WasiCommand",
@@ -348,10 +353,8 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [
-        "PV01",
-        "PV06"
-      ],
+      "acceptance_case_ids": [],
+      "acceptance_gap": "现有安装用例没有验证 toybox、gcc-wasm 等具名目标。",
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-broker/src/provider.rs#AnthropicProvider",
@@ -392,7 +395,11 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A18",
+        "V1-05",
+        "V1-07"
+      ],
       "evidence_level": "native",
       "implementation_refs": [
         "crates/shenko-update/src/lib.rs#handoff",
@@ -435,6 +442,7 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
+      "acceptance_gap": "现有用例未指定可移植的外部本地记忆后端及其替换边界。",
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-memory/src/backend.rs#MemoryBackend",
@@ -464,7 +472,10 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "H08",
+        "K09"
+      ],
       "evidence_level": "native",
       "implementation_refs": [
         "crates/shenko-kernel/src/supervisor.rs#Supervisor",
@@ -498,7 +509,11 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A07",
+        "A21",
+        "V1-08"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-seed/src/bootstrap.rs#CheckpointLevel",
@@ -534,7 +549,10 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "E05",
+        "V1-13"
+      ],
       "evidence_level": "native",
       "implementation_refs": [
         "bin/shenko/src/main.rs#main",
@@ -598,7 +616,7 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "A08"
+        "A09"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -637,7 +655,9 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "BOOT01"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-memory/src/knowledge.rs#GitKnowledgeStore", "crates/shenko-memory/src/knowledge.rs#GitKnowledgeStore::open", "crates/shenko-memory/src/knowledge.rs#tests::open_leaves_no_executable_hook_samples", "crates/shenko-seed/src/bootstrap.rs#Bootstrap::new", "crates/shenko-seed/src/bootstrap.rs#HomeDamage", "crates/shenko-seed/src/bootstrap.rs#HomeManifest::memory_dir", "crates/shenko-seed/src/bootstrap.rs#MEMORY_GUEST_PATH", "crates/shenko-seed/src/bootstrap.rs#checkpoint_store", "crates/shenko-seed/src/bootstrap.rs#verify_git_repository"],
       "audit_evidence_refs": [
@@ -660,7 +680,9 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A09"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-exec-ssh/src/identity.rs#NodeSshIdentity", "crates/shenko-exec-ssh/src/identity.rs#ensure_node_identity", "crates/shenko-exec-ssh/src/identity.rs#provision_node_identity", "crates/shenko-exec-ssh/src/identity.rs#tests::generates_valid_ed25519_identity_and_reopens_idempotently"],
       "audit_evidence_refs": [
@@ -686,6 +708,7 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
+      "acceptance_gap": "现有密钥用例没有验证人类界面的公钥与指纹展示、复制。",
       "evidence_level": "none",
       "implementation_refs": ["bin/shenko/src/cli_dispatch.rs#configured_ssh_public_identity_output", "bin/shenko/src/lib.rs#Command", "bin/shenko/src/lib.rs#Command::SshPublicIdentity", "bin/shenko/src/ssh_public_identity_tests.rs#ssh_public_identity::cli_displays_only_configured_public_identity_without_opening_signer_or_trust"],
       "audit_evidence_refs": [
@@ -712,7 +735,10 @@
         "buildable",
         "verified_real"
       ],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A09",
+        "A47"
+      ],
       "evidence_level": "failure",
       "implementation_refs": [
         "crates/shenko-exec-ssh/src/executor.rs#SshExecutor",
@@ -757,7 +783,7 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "UI02"
+        "A09"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -797,9 +823,8 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [
-        "A08"
-      ],
+      "acceptance_case_ids": [],
+      "acceptance_gap": "插件代际替换用例未判定 Nix-like 声明、锁与闭包语义。",
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-node/src/units/environment.rs#EnvironmentGeneration",
@@ -843,6 +868,7 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
+      "acceptance_gap": "现有用例未给出路由器实机上的长期运行开销验收。",
       "evidence_level": "native",
       "implementation_refs": [
         "scripts/observe_longrun.py#cmd_report",
@@ -885,7 +911,11 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A10",
+        "A44",
+        "V1-12"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-exec-host/src/history_task.rs#HistoryOp",
@@ -924,8 +954,7 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "A22",
-        "A23"
+        "A34"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -975,8 +1004,10 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "AW14",
-        "G57"
+        "A01",
+        "A24",
+        "A41",
+        "V1-14"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -1010,6 +1041,7 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
+      "acceptance_gap": "现有用例未判定三个指定产品的研究深度与自主性比较。",
       "evidence_level": "none",
       "implementation_refs": [],
       "audit_evidence_refs": [
@@ -1036,7 +1068,10 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A42",
+        "QA06"
+      ],
       "evidence_level": "failure",
       "implementation_refs": [
         "crates/shenko-node/src/lib.rs#Node",
@@ -1075,7 +1110,13 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A05",
+        "RT05",
+        "RT06",
+        "RT08",
+        "QA01"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-broker/src/kv.rs#AutomaticAllocationPreferences",
@@ -1121,7 +1162,15 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A03",
+        "RT05",
+        "RT06",
+        "RT08",
+        "E09",
+        "V1-11",
+        "P41-05"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-broker/src/broker.rs#BrokerHandle::submit",
@@ -1161,6 +1210,7 @@
       "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [],
+      "acceptance_gap": "构建清单能说明 edition 与工具链，尚无针对最小控制核心的具名用例。",
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-types/src/ids.rs#EntityId",
@@ -1193,7 +1243,9 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A19"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-store/src/store.rs#Store",
@@ -1229,7 +1281,11 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A19",
+        "UI-S06",
+        "N07"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-store/src/ledger.rs#Ledger"
@@ -1260,7 +1316,9 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A19"
+      ],
       "evidence_level": "none",
       "implementation_refs": [],
       "audit_evidence_refs": [
@@ -1282,7 +1340,9 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A19"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-ui/web/src/projection.ts#UI_PROJECTION_SCHEMA",
@@ -1311,6 +1371,7 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
+      "acceptance_gap": "现有扩展测试不判定对 DeepSeek Harness 的实际研究与采用程度。",
       "evidence_level": "none",
       "implementation_refs": [
         "adapters/dsh/src/host.mjs#createDshHost",
@@ -1337,7 +1398,11 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "DEP01",
+        "DEP02",
+        "V1-01"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-channel-adapters/src/ilink/plugin.rs#<ILinkChannel as ChannelPlugin>::capabilities",
@@ -1370,7 +1435,11 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "CFG03",
+        "BOOT02",
+        "V1-14"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["bin/shenko/src/runtime_adapters.rs#admit_channel_event", "bin/shenko/src/runtime_adapters.rs#record_owner_set_admins", "crates/shenko-channel-adapters/src/ilink/capability_tests.rs#an_administrator_is_an_owner_set_fact_not_a_derived_one", "crates/shenko-channel-adapters/src/ilink/capability_tests.rs#an_inbound_user_message_classifies_with_its_own_identity_and_context", "crates/shenko-channel-adapters/src/ilink/config.rs#ILinkConfig::is_admin"],
       "audit_evidence_refs": [
@@ -1393,7 +1462,8 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "G57"
+        "A03",
+        "A20"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -1432,7 +1502,16 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A03",
+        "RT04",
+        "RT07",
+        "RT14",
+        "P41-05",
+        "H05",
+        "AW05",
+        "V1-11"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-broker/src/broker.rs#FairQueue",
@@ -1465,7 +1544,10 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A32",
+        "RT11"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-broker/src/capability.rs#candidate_operations",
@@ -1504,6 +1586,7 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
+      "acceptance_gap": "现有后端行为用例未检查 NInfer 和 Strata 各自的中英文教程及排障。",
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-broker/src/profile.rs#native_backends", "crates/shenko-broker/src/profile.rs#native_backends::ninfer", "crates/shenko-broker/src/profile.rs#native_backends::strata"],
       "audit_evidence_refs": [
@@ -1532,6 +1615,7 @@
         "verified_real"
       ],
       "acceptance_case_ids": [],
+      "acceptance_gap": "真实 SSH 工具可用的用例没有测量本地模型操作这些工具的负担。",
       "evidence_level": "failure",
       "implementation_refs": [
         "crates/shenko-exec-ssh/src/executor.rs#SshExecutor",
@@ -1578,6 +1662,7 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
+      "acceptance_gap": "通用插件用例未判定各个具名上游对可扩展性设计的实际贡献。",
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-kernel/src/plugin.rs#PluginRegistry"],
       "audit_evidence_refs": [
@@ -1600,7 +1685,9 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A10"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-store/src/session_events.rs#Store::search_session_events",
@@ -1644,7 +1731,14 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A17",
+        "BOOT01",
+        "MOB-AG-01",
+        "MOB-AG-06",
+        "MOB-AG-07",
+        "MOB-AG-08"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-node/src/election.rs#Node::campaign",
@@ -1684,6 +1778,7 @@
       "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [],
+      "acceptance_gap": "现有交接用例不检验原始设计阶段的逐字复述、追问与完整规格交付。",
       "evidence_level": "none",
       "implementation_refs": [],
       "audit_evidence_refs": [
@@ -1709,8 +1804,9 @@
       "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "AW14",
-        "G57"
+        "A01",
+        "A42",
+        "RT01"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -1763,8 +1859,9 @@
       "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "AW14",
-        "G57"
+        "A01",
+        "RT03",
+        "V1-14"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -1804,8 +1901,9 @@
       "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "AW14",
-        "G57"
+        "A03",
+        "RT03",
+        "RT04"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -1845,7 +1943,12 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "V1-01",
+        "V1-05",
+        "V1-06",
+        "V1-07"
+      ],
       "evidence_level": "native",
       "implementation_refs": [
         "crates/shenko-store/src/raw_session.rs#Store::append_update_build_observation",
@@ -1892,7 +1995,9 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A11"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-memory/src/memory_store.rs#MemoryStore::accept_intent",
@@ -1926,8 +2031,9 @@
       "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "AW14",
-        "G57"
+        "A02",
+        "A31",
+        "K07"
       ],
       "evidence_level": "native",
       "implementation_refs": [
@@ -1968,7 +2074,11 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A02",
+        "A31",
+        "K07"
+      ],
       "evidence_level": "native",
       "implementation_refs": [
         "crates/shenko-store/src/store.rs#Store::commit_step_and_advance_head",
@@ -2001,12 +2111,8 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [
-        "A36",
-        "A46",
-        "AW14",
-        "G57"
-      ],
+      "acceptance_case_ids": [],
+      "acceptance_gap": "现有角色框架用例未判定人格段相对稳定前缀的位置及其轮次采用边界。",
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-types/src/identity.rs#IdentityProfile",
@@ -2057,10 +2163,8 @@
       "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "A36",
-        "A46",
-        "AW14",
-        "G57"
+        "A02",
+        "A36"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -2116,7 +2220,12 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A06",
+        "RT02",
+        "P41-06",
+        "H03"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["bin/shenko/src/runtime_adapters.rs#admit_channel_event", "bin/shenko/src/runtime_napcat.rs#napcat_inbox_event", "crates/shenko-channel-adapters/src/ingress.rs#tests::ack_follows_the_disposition_commit", "crates/shenko-channel-adapters/src/ingress.rs#tests::redelivery_is_one_event_with_the_shared_identity", "crates/shenko-channel-napcat/src/spool.rs#tests::message", "crates/shenko-subject/src/recovery_tests.rs#deferred_channel_restage_preserves_first_projection", "crates/shenko-subject/src/recovery_tests.rs#pending_backlog_larger_than_inbox_reaches_bounded_s0"],
       "audit_evidence_refs": [
@@ -2142,6 +2251,7 @@
       "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [],
+      "acceptance_gap": "现有消息用例没有逐项断言封套中别名、稳定身份、内容和附件来源。",
       "evidence_level": "none",
       "implementation_refs": ["bin/shenko/src/runtime_channels.rs#prepare_channel_envelope", "crates/shenko-subject/tests/channel_boundary.rs#opaque_reply_ids_reach_the_channel_without_reclassifying_root_literals", "crates/shenko-subject/tests/channel_boundary.rs#staging_binds_labels_to_the_owning_channel", "crates/shenko-types/src/channel.rs#AttachmentLocator", "crates/shenko-types/src/channel.rs#ChannelActor", "crates/shenko-types/src/channel.rs#ChannelAttachment", "crates/shenko-types/src/channel.rs#ChannelEnvelope"],
       "audit_evidence_refs": [
@@ -2167,7 +2277,10 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "DEP02",
+        "DEP03"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["bin/shenko/src/runtime_channels.rs#install", "crates/shenko-subject/tests/channel_boundary.rs#contract_text_comes_from_the_registry", "crates/shenko-subject/tests/channel_boundary.rs#registry_rejects_duplicate_and_invalid_descriptors", "crates/shenko-types/src/channel.rs#ChannelPlugin", "crates/shenko-types/src/channel.rs#ChannelRegistry", "crates/shenko-types/src/channel.rs#ChannelRegistryError::DuplicateChannel", "crates/shenko-types/src/channel.rs#ChannelRegistryError::InvalidGrammar", "crates/shenko-types/src/channel.rs#ChannelRegistryError::InvalidSource", "crates/shenko-types/src/channel.rs#ChannelRegistryError::InvalidTag", "crates/shenko-types/src/channel.rs#tests::a_displaced_generation_refuses_execution_and_capabilities", "crates/shenko-types/src/channel.rs#tests::an_installed_generation_shadows_compiled_plugins_and_closes_registration", "crates/shenko-types/src/channel.rs#tests::prepared", "crates/shenko-types/src/channel.rs#tests::prepared_attachment_is_single_shot_and_requires_a_generation"],
       "audit_evidence_refs": [
@@ -2192,7 +2305,11 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A32",
+        "PV02",
+        "QA04"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-broker/src/kv.rs#KvCapabilities", "crates/shenko-broker/src/registry.rs#ProviderRegistry", "crates/shenko-broker/src/registry.rs#ProviderRegistry::attach_prepared_source", "crates/shenko-broker/src/registry.rs#ProviderRegistry::install", "crates/shenko-broker/src/registry.rs#ProviderRegistry::installed_bindings", "crates/shenko-broker/src/registry.rs#ProviderRegistry::prepare_prepared_source_attachment", "crates/shenko-broker/src/registry.rs#ProviderRegistry::uninstall", "crates/shenko-broker/src/registry.rs#ProviderRuntime", "crates/shenko-broker/src/registry.rs#tests::fresh_eligibility_preserves_runtime_model_ownership_and_availability", "crates/shenko-broker/src/registry.rs#tests::missing_or_foreign_prepared_runtime_never_uses_a_compiled_shadow", "crates/shenko-broker/src/resource.rs#ResourceDomain::adopt_probed_capability_declaration", "crates/shenko-broker/src/resource.rs#ResourceDomain::probed_capability_declaration", "crates/shenko-broker/src/resource.rs#ResourceDomainRegistry", "crates/shenko-broker/src/resource.rs#tests::an_alias_of_one_engine_resolves_to_one_budget", "crates/shenko-broker/src/resource.rs#tests::an_enforceable_external_reservation_gates_admission_and_diagnostics", "crates/shenko-broker/src/resource.rs#tests::one_observed_engine_cannot_register_two_budgets", "crates/shenko-broker/tests/provider_capability_declaration.rs#a_binding_that_declared_streaming_unsupported_never_dispatches", "crates/shenko-broker/tests/provider_capability_declaration.rs#a_declared_refusal_is_a_refusal_and_is_not_softened_into_unknown", "crates/shenko-broker/tests/provider_capability_declaration.rs#an_unprobed_binding_declares_nothing_and_routing_stays_unknown"],
       "audit_evidence_refs": [
@@ -2216,7 +2333,10 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A24",
+        "A35"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-broker/src/broker.rs#Broker",
@@ -2269,7 +2389,10 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A35",
+        "CFG03"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-media/src/identify.rs#MediaIdentifyHandler", "crates/shenko-media/src/identify.rs#tests::descriptor_contract_and_capability_are_aligned", "crates/shenko-media/src/provider.rs#FunAsrSpeakerIdentityInCas", "crates/shenko-media/src/provider.rs#SpeakerIdentity", "crates/shenko-store/tests/media_transcript.rs#admission_stores_raw_effective_and_durable_event_atomically", "crates/shenko-types/src/media.rs#MediaSpeakerClaim"],
       "audit_evidence_refs": [
@@ -2295,7 +2418,10 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A04",
+        "RT07"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-broker/src/admission.rs#AdmissionController", "crates/shenko-broker/src/admission.rs#AdmissionGuard", "crates/shenko-broker/src/admission.rs#CapacityPool", "crates/shenko-broker/src/admission.rs#CapacityPool::Compute", "crates/shenko-broker/src/admission.rs#CapacityPool::ContextKv", "crates/shenko-broker/src/broker.rs#parse_broker_max_concurrent", "crates/shenko-broker/src/broker.rs#tests::fair_rotation_real_concurrency_fifo_and_zero_capacity_queueing", "crates/shenko-broker/src/execution.rs#observe_kv", "crates/shenko-broker/src/execution.rs#residency_context", "crates/shenko-broker/src/kv.rs#ContextLease", "crates/shenko-broker/src/kv.rs#KvPoolState", "crates/shenko-broker/tests/kv_capability.rs#a_symmetric_workload_reaches_an_even_split_and_follows_the_demand_afterwards", "crates/shenko-broker/tests/kv_capability.rs#an_unresolved_unknown_outcome_keeps_its_context_charged_and_unevictable"],
       "audit_evidence_refs": [
@@ -2344,7 +2470,10 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A04",
+        "RT07"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-broker/src/kv.rs#AutomaticKvPolicy", "crates/shenko-broker/src/kv.rs#KvAllocator", "crates/shenko-broker/src/kv.rs#KvAllocator::replan", "crates/shenko-broker/tests/kv_capability.rs#automatic_preferences_cas_is_domain_bound_and_keeps_original_custody", "crates/shenko-broker/tests/kv_capability.rs#automatic_preferences_have_one_cas_winner_and_unknown_k_stays_unknown", "crates/shenko-store/src/intents.rs#RESOURCE_SHARE_CONTRACT", "crates/shenko-store/src/intents.rs#Store::settle_resource_policy_intent", "crates/shenko-subject/src/recovery_tests.rs#the_policy_control_line_parses_typed_resource_share", "crates/shenko-subject/src/recovery_tests.rs#typed_resource_share_updates_broker_and_returns_a_visible_revision", "crates/shenko-subject/src/resource_policy.rs#dispatch_ready_resource_policies"],
       "audit_evidence_refs": [
@@ -2371,7 +2500,9 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A05"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-broker/src/admission.rs#CapacityProvenance", "crates/shenko-broker/src/admission.rs#CapacityProvenance::Configured", "crates/shenko-broker/src/admission.rs#CapacityProvenance::Estimated", "crates/shenko-broker/src/admission.rs#CapacityProvenance::Measured", "crates/shenko-broker/src/admission.rs#CapacityProvenance::Unknown", "crates/shenko-broker/src/broker.rs#Broker::adopt_capabilities", "crates/shenko-broker/src/broker.rs#Broker::discover_capabilities", "crates/shenko-broker/src/broker.rs#parse_broker_max_concurrent", "crates/shenko-broker/src/capability.rs#OperationDeclaration::unknown", "crates/shenko-broker/src/capability.rs#discover_kv_capacity", "crates/shenko-broker/src/capability.rs#probe_http_backend", "crates/shenko-broker/src/kv.rs#AutomaticKvPolicy", "crates/shenko-broker/src/kv.rs#RetentionGuarantee", "crates/shenko-broker/src/kv.rs#RetentionGuarantee::Advisory", "crates/shenko-broker/src/resource.rs#ResourceDomain::apply_kv_capacity", "crates/shenko-broker/src/resource.rs#ResourceDomain::hard_guarantee_available", "crates/shenko-ui/src/api.rs#InferenceStatus", "crates/shenko-ui/src/api.rs#InferenceStatus::capacity"],
       "audit_evidence_refs": [
@@ -2401,7 +2532,9 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A12"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-store/src/research.rs#ResearchEpoch",
@@ -2444,7 +2577,10 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A12",
+        "A40"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-exec-ssh/src/ssh_exec.rs#TmuxSeat",
@@ -2486,7 +2622,9 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A20"
+      ],
       "evidence_level": "none",
       "implementation_refs": [],
       "audit_evidence_refs": [
@@ -2509,7 +2647,11 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "H04",
+        "H05",
+        "AW05"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-memory/src/intervention.rs#MemoryInterventionPolicy", "crates/shenko-memory/src/intervention.rs#ModelMemoryInterventionPolicy", "crates/shenko-memory/src/intervention.rs#SilentMemoryInterventionPolicy", "crates/shenko-memory/src/intervention_runtime.rs#MemoryInterventionPlugin", "crates/shenko-memory/tests/pma_contribution.rs#reminder_addresses_and_provenance_are_bound_to_the_visible_observation", "crates/shenko-subject/src/intervention.rs#PmaEvaluatePlugin", "crates/shenko-subject/tests/pma_decision_settlement.rs#a_silent_answer_settles_with_exactly_one_durable_decision", "crates/shenko-subject/tests/pma_decision_settlement.rs#an_unroutable_reminder_fails_without_committing_a_poisoned_decision", "crates/shenko-subject/tests/pma_decision_settlement.rs#reminder_batches_are_scoped_and_rebind_after_plugin_restart", "crates/shenko-subject/tests/pma_decision_settlement.rs#shipped_silent_policy_settles_with_quota_and_withdrawn_runtime"],
       "audit_evidence_refs": [
@@ -2532,7 +2674,10 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "V1-02",
+        "V1-03"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["bin/shenko/src/runtime_sessions.rs#install_seat_sessions", "crates/shenko-exec-ssh/tests/acp_seat.rs#acp_v2_subprocess_full_lifecycle_permission_cancel_and_close", "crates/shenko-exec-ssh/tests/acp_seat.rs#seat_acp_native_handler_executes_open_prompt_list_cancel_and_close", "crates/shenko-exec-ssh/tests/seat_fleet.rs#fleet_native_claim_is_bounded_read_only_and_replays_original_evidence"],
       "audit_evidence_refs": [
@@ -2555,7 +2700,12 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A14",
+        "V1-01",
+        "V1-09",
+        "E04"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-exec-host/src/history_task.rs#HistoryHandler::query", "crates/shenko-exec-ssh/src/native.rs#SeatFleetHandler", "crates/shenko-exec-ssh/tests/remote_tmux_reopen.rs#real_remote_tmux_reopen_preserves_identity_and_refuses_foreground_restart", "crates/shenko-store/tests/seat_lifecycle.rs#fleet_inventory_retains_history_and_bounds_rows_with_a_truncation_witness", "crates/shenko-store/tests/seat_lifecycle.rs#the_fleet_entry_carries_the_adapter_declared_capability_flags"],
       "audit_evidence_refs": [
@@ -2579,7 +2729,13 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A14",
+        "V1-04",
+        "RT09",
+        "RT10",
+        "DX17"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-exec-ssh/src/native.rs#SeatRespondHandler", "crates/shenko-exec-ssh/src/seat/mod.rs#QuestionKind", "crates/shenko-store/src/seat.rs#Store::arm_seat_answer_decision", "crates/shenko-store/src/seat.rs#Store::commit_seat_answer_decision", "crates/shenko-store/src/seat.rs#Store::complete_seat_answer_decision", "crates/shenko-store/src/seat.rs#Store::seat", "crates/shenko-store/tests/seat_lifecycle.rs#answer_arm_rechecks_the_committed_scope_after_another_store_handle_changes_it", "crates/shenko-store/tests/seat_lifecycle.rs#displaced_writer_stays_displaced_after_reopen_and_human_takeover"],
       "audit_evidence_refs": [
@@ -2604,7 +2760,9 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A14"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-channel-napcat/src/channel.rs#tests::channel", "crates/shenko-store/src/contacts.rs#Store::person_by_platform_account", "crates/shenko-store/src/contacts.rs#Store::resolve_person", "crates/shenko-store/src/subject_state.rs#Store::due_subject_obligations_page", "crates/shenko-store/src/subject_state.rs#Store::open_subject_obligations", "crates/shenko-subject/src/dispatch.rs#wake_due_obligations"],
       "audit_evidence_refs": [
@@ -2628,6 +2786,7 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
+      "acceptance_gap": "现有原生插件用例没有核定 Skills、MCP 及市场兼容范围。",
       "evidence_level": "none",
       "implementation_refs": ["bin/shenko/src/compat.rs#spawn_adapters"],
       "audit_evidence_refs": [
@@ -2652,6 +2811,7 @@
       "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [],
+      "acceptance_gap": "现有安装及发现用例未比较原生语义入口与同能力的兼容入口。",
       "evidence_level": "none",
       "implementation_refs": ["bin/shenko/src/runtime_plugins.rs#spawn_media_services", "crates/shenko-compat/src/runtime.rs#AdapterHost", "crates/shenko-wasm/src/install.rs#install_wasi_plugin"],
       "audit_evidence_refs": [
@@ -2674,7 +2834,12 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A13",
+        "V1-05",
+        "K01",
+        "K09"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["bin/shenko/src/plugin_root/control.rs#install", "crates/shenko-awareness-core/src/cognition.rs#CognitionCatalog::read", "crates/shenko-awareness-core/src/cognition.rs#CognitionCatalog::units", "crates/shenko-exec-host/src/cognition_task.rs#CognitionWriteHandler::write", "crates/shenko-exec-host/src/node_capabilities_task.rs#NodeCapabilitiesHandler::query", "crates/shenko-exec-host/src/node_capabilities_task.rs#tests::node", "crates/shenko-exec-host/tests/awareness_efficacy.rs#scenarios", "crates/shenko-node/src/units.rs#installation"],
       "audit_evidence_refs": [
@@ -2697,7 +2862,10 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A13",
+        "AW03"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-awareness-core/src/cognition.rs#CapabilityUnit::body", "crates/shenko-awareness-core/src/cognition.rs#CognitionCatalog::catalog_revision", "crates/shenko-awareness-core/src/cognition.rs#CognitionCatalog::disclosure_at", "crates/shenko-awareness-core/src/cognition.rs#CognitionCatalog::discovery", "crates/shenko-awareness-core/src/cognition.rs#CognitionCatalog::read", "crates/shenko-awareness-core/src/cognition.rs#MAX_INDEX_BYTES"],
       "audit_evidence_refs": [
@@ -2727,8 +2895,7 @@
       "acceptance_case_ids": [
         "K04",
         "K05",
-        "AW14",
-        "G57"
+        "A13"
       ],
       "evidence_level": "model",
       "implementation_refs": [
@@ -2775,6 +2942,7 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
+      "acceptance_gap": "现有发现用例没有在更强模型上试验简化或替换教学和上下文机制。",
       "evidence_level": "none",
       "implementation_refs": [],
       "audit_evidence_refs": [
@@ -2797,6 +2965,7 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
+      "acceptance_gap": "通用 REPL 崩溃恢复场景未验收 Python 的 WASI 和 Pyodide 路线。",
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-repl/src/adapters.rs#PYTHON_CELL_DRIVER", "crates/shenko-repl/src/entry.rs#tests::unavailable_targets_and_foreign_stdlib_are_refused", "crates/shenko-repl/src/kernel.rs#KernelAvailability::Bindable", "crates/shenko-repl/src/kernel.rs#KernelAvailability::Unavailable", "crates/shenko-repl/src/kernel.rs#named_targets", "crates/shenko-repl/src/task.rs#tests::binding_refusals_stay_explicit_and_publish_nothing"],
       "audit_evidence_refs": [
@@ -2821,6 +2990,7 @@
       "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [],
+      "acceptance_gap": "通用 REPL 崩溃恢复场景未验收真实 Bun-in-WASM 目标。",
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-repl/src/entry.rs#install", "crates/shenko-repl/src/entry.rs#tests::unavailable_targets_and_foreign_stdlib_are_refused", "crates/shenko-repl/src/kernel.rs#KernelAvailability", "crates/shenko-repl/src/kernel.rs#KernelAvailability::Bindable", "crates/shenko-repl/src/kernel.rs#KernelAvailability::Unavailable", "crates/shenko-repl/src/task.rs#tests::binding_refusals_stay_explicit_and_publish_nothing"],
       "audit_evidence_refs": [
@@ -2843,6 +3013,7 @@
       "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [],
+      "acceptance_gap": "通用 REPL 崩溃恢复场景未验收 Node 自身运行于 WASM。",
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-repl/src/entry.rs#tests::unavailable_targets_and_foreign_stdlib_are_refused", "crates/shenko-repl/src/kernel.rs#KernelAvailability::Bindable", "crates/shenko-repl/src/kernel.rs#KernelAvailability::Unavailable"],
       "audit_evidence_refs": [
@@ -2865,7 +3036,9 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A15"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-types/src/effect.rs#EffectContract",
@@ -2919,6 +3092,7 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
+      "acceptance_gap": "现有 REPL 恢复用例未验证插件动态安装依赖及 ABI、锁和 generation。",
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-types/src/effect.rs#EffectContract",
@@ -2962,7 +3136,9 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A16"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["bin/shenko/src/runtime_plugins.rs#spawn_media_services", "crates/shenko-media/src/provider.rs#AudioOutput", "crates/shenko-media/src/provider.rs#FunAsrSpeakerIdentityInCas", "crates/shenko-media/src/provider.rs#FunAsrWebsocketProvider", "crates/shenko-media/src/provider.rs#MediaEventSink", "crates/shenko-media/src/provider.rs#OpenAiSpeechOutput", "crates/shenko-media/src/provider.rs#RealtimeSession", "crates/shenko-media/src/provider.rs#RealtimeSessionProvider", "crates/shenko-media/src/provider.rs#SpeakerIdentity", "crates/shenko-media/tests/recording_controls.rs#admitted_start_arms_recorder_on_unrecorded_session", "crates/shenko-media/tests/recording_controls.rs#admitted_stop_stops_live_capture_and_seals_only_pre_stop_audio", "crates/shenko-media/tests/transcript_lineage.rs#late_partial_never_displaces_the_final_observation", "crates/shenko-media/tests/transcript_lineage.rs#provider_segment_correction_keeps_one_utterance_and_its_original_audio", "crates/shenko-media/tests/transcript_lineage.rs#transport_loss_records_a_durable_disconnect", "crates/shenko-media/tests/transcript_lineage.rs#voiceprint_claim_binds_to_the_original_sealed_audio"],
       "audit_evidence_refs": [
@@ -2986,8 +3162,8 @@
       "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "AW14",
-        "G57"
+        "A16",
+        "H03"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -3026,6 +3202,7 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
+      "acceptance_gap": "现有媒体输入与委派测试没有覆盖主体组织媒体插件改进的完整场景。",
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-kernel/src/hooks.rs#HookRegistry",
@@ -3072,7 +3249,11 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A18",
+        "H08",
+        "K09"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-kernel/src/hooks.rs#HookRegistry",
@@ -3108,7 +3289,13 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A21",
+        "A39",
+        "N08",
+        "V1-07",
+        "V1-08"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-update/src/handoff.rs#UpdateService",
@@ -3140,8 +3327,7 @@
       "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "AW14",
-        "G57"
+        "A24"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -3174,9 +3360,14 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "A47",
         "A22",
-        "A23"
+        "A23",
+        "A47",
+        "MOB-AG-01",
+        "MOB-AG-02",
+        "MOB-AG-03",
+        "MOB-AG-04",
+        "MOB-AG-05"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -3221,7 +3412,8 @@
       "evidence_state": [],
       "acceptance_case_ids": [
         "A25",
-        "A26"
+        "A26",
+        "UI-S11"
       ],
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-ui/src/input.rs#WebInputService::submit_action", "crates/shenko-ui/src/presentation.rs#DegradedMode", "crates/shenko-ui/src/presentation.rs#DegradedMode::Card", "crates/shenko-ui/src/presentation.rs#DegradedMode::Rich", "crates/shenko-ui/src/presentation.rs#DegradedMode::Text", "crates/shenko-ui/src/presentation.rs#KNOWN_NODE_KINDS", "crates/shenko-ui/src/presentation.rs#PRESENTATION_SCHEMA_VERSION", "crates/shenko-ui/src/presentation.rs#PresentationService", "crates/shenko-ui/src/presentation.rs#PresentationService::document", "crates/shenko-ui/src/presentation.rs#SurfaceCapabilityProvider", "crates/shenko-ui/src/presentation.rs#degrade", "crates/shenko-ui/src/presentation.rs#extract_documents", "crates/shenko-ui/src/presentation.rs#validate_action", "crates/shenko-ui/src/presentation.rs#validate_document", "crates/shenko-ui/src/server.rs#UiServer::with_presentation", "crates/shenko-ui/src/ws.rs#degraded_document_messages"],
@@ -3289,7 +3481,6 @@
       "implementation_state": "absent",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "A27",
         "A28"
       ],
       "evidence_level": "none",
@@ -3337,7 +3528,8 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "A28"
+        "A28",
+        "CFG01"
       ],
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-broker/src/resource.rs#ResourceDomainIdentity", "crates/shenko-exec-host/src/net_probe.rs#KIND", "crates/shenko-exec-host/src/net_probe.rs#tests", "crates/shenko-exec-host/src/net_probe.rs#tests::freeze_rejects_urls_this_observer_cannot_honour", "crates/shenko-exec-host/src/net_probe.rs#tests::measure_reports_a_real_http_status", "crates/shenko-exec-host/src/net_probe.rs#tests::measure_reports_an_unreachable_port_as_a_measured_fact"],
@@ -3362,7 +3554,9 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A29"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["scripts/boxlite_vm_applicability.py#main::evidence"],
       "audit_evidence_refs": [
@@ -3383,7 +3577,11 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A30",
+        "V1-05",
+        "K03"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["bin/shenko/src/capability_growth.rs#LiveCapabilityGrowthBackend", "crates/shenko-exec-host/src/capability_growth.rs#CapabilityGrowthHandler", "crates/shenko-exec-host/src/capability_growth.rs#DefaultCapabilityGrowthPolicy", "crates/shenko-exec-host/src/capability_growth.rs#GrowthInput::Abandon", "crates/shenko-exec-host/src/capability_growth.rs#GrowthInput::BuildInstall", "crates/shenko-exec-host/src/capability_growth.rs#GrowthInput::Plan", "crates/shenko-exec-host/src/capability_growth.rs#GrowthInput::Verify", "crates/shenko-exec-host/src/capability_growth.rs#tests::FakeBackend", "crates/shenko-exec-host/src/plugin_learning.rs#PluginLearningHandler::audit", "crates/shenko-exec-host/src/plugin_learning.rs#PluginLearningHandler::get", "crates/shenko-exec-host/src/plugin_learning.rs#PluginLearningHandler::list", "crates/shenko-exec-host/src/plugin_learning.rs#PluginLearningHandler::teach"],
       "audit_evidence_refs": [
@@ -3408,7 +3606,10 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A31",
+        "K07"
+      ],
       "evidence_level": "native",
       "implementation_refs": [
         "crates/shenko-store/src/child.rs#Store::deliver_child_subject_dialogue",
@@ -3437,7 +3638,11 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A32",
+        "PV01",
+        "PV02"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-broker/src/capability.rs#BackendCapabilitySnapshot::availability", "crates/shenko-broker/src/capability.rs#classify_operations", "crates/shenko-broker/src/compat/wire.rs#merge_native_options", "crates/shenko-broker/src/profile.rs#native_backends", "crates/shenko-broker/src/profile.rs#native_backends::ninfer", "crates/shenko-broker/src/profile.rs#native_backends::one_cat", "crates/shenko-broker/src/profile.rs#native_backends::strata", "crates/shenko-broker/src/profile.rs#native_backends::vllm"],
       "audit_evidence_refs": [
@@ -3461,7 +3666,27 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "CFG02"
+        "A33",
+        "E02",
+        "E03",
+        "E07",
+        "DX01",
+        "DX02",
+        "DX03",
+        "DX04",
+        "DX05",
+        "DX06",
+        "DX07",
+        "DX08",
+        "DX09",
+        "DX10",
+        "DX11",
+        "DX18",
+        "P41-01",
+        "P41-02",
+        "P41-11",
+        "P41-12",
+        "V1-10"
       ],
       "evidence_level": "native",
       "implementation_refs": [
@@ -3502,7 +3727,9 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A34"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-exec-host/src/layerfs.rs#LayerFsAdapter::commit_receipt",
@@ -3532,6 +3759,7 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [],
+      "acceptance_gap": "现有通用安装用例没有测量有限空间内实际 WASM 目标的移植和执行。",
       "evidence_level": "none",
       "implementation_refs": ["bin/shenko/src/capability_growth.rs#LiveCapabilityGrowthBackend", "crates/shenko-exec-host/src/build_provider.rs#BuildProvider::build_wasi_plugin"],
       "audit_evidence_refs": [
@@ -3555,7 +3783,10 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A35",
+        "CFG03"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-exec-host/src/life_identity.rs#LifeIdentityAdapter::import_people",
@@ -3590,7 +3821,9 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A19"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-ui/web/src/projection.ts#ViewName",
@@ -3623,7 +3856,10 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A10",
+        "A36"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-store/src/memory.rs#MemoryEntry", "crates/shenko-store/src/memory.rs#MemoryQueryFilter", "crates/shenko-store/src/memory.rs#Store::search_memory"],
       "audit_evidence_refs": [
@@ -3647,10 +3883,7 @@
       "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "A36",
-        "A46",
-        "AW14",
-        "G57"
+        "A36"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -3694,7 +3927,9 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A36"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-subject/src/model_child.rs#<ChildStepSink as InferenceReceiptSink>::record", "crates/shenko-subject/src/model_child.rs#FrozenModelChild", "crates/shenko-subject/src/model_child.rs#FrozenModelChild::build", "crates/shenko-subject/src/model_child.rs#ModelChildHandler::system_prompt", "crates/shenko-subject/src/model_child.rs#grant_account_tests::spec"],
       "audit_evidence_refs": [
@@ -3722,7 +3957,9 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A37"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-store/src/intents.rs#Store::admit_child_publication", "crates/shenko-subject/src/model_child.rs#ModelChildHandler", "crates/shenko-subject/src/model_child.rs#ModelChildHandler::reply_intent", "crates/shenko-subject/src/model_child_tests.rs#reply", "crates/shenko-types/src/subject.rs#ReplyGrant"],
       "audit_evidence_refs": [
@@ -3749,9 +3986,10 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "AW13",
-        "AW14",
-        "G57"
+        "A06",
+        "A38",
+        "RT02",
+        "RT05"
       ],
       "evidence_level": "native",
       "implementation_refs": [
@@ -3791,7 +4029,9 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A38"
+      ],
       "evidence_level": "native",
       "implementation_refs": [
         "crates/shenko-store/src/message_filter.rs#Store::apply_message_filters",
@@ -3825,7 +4065,21 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A39",
+        "E06",
+        "V1-06",
+        "V1-08",
+        "DX12",
+        "DX13",
+        "DX14",
+        "DX15",
+        "DX16",
+        "RT12",
+        "RT13",
+        "P41-10",
+        "P41-11"
+      ],
       "evidence_level": "native",
       "implementation_refs": [
         "crates/shenko-update/src/handoff.rs#UpdateService::prepare",
@@ -3872,7 +4126,9 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A40"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-store/src/forgetting.rs#Store::run_forgetting_cycle",
@@ -3909,7 +4165,10 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A41",
+        "V1-14"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-store/src/research.rs#Store::open_research_lineage",
@@ -3996,7 +4255,10 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "A43",
+        "BOOT05"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-broker/src/local_provider.rs#DEFAULT_MODEL", "crates/shenko-seed/src/bootstrap.rs#<SeedConfig as Default>::default"],
       "audit_evidence_refs": [
@@ -4092,7 +4354,8 @@
       ],
       "acceptance_case_ids": [
         "A45",
-        "V1-12"
+        "V1-12",
+        "H04"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -4141,10 +4404,8 @@
       "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "A36",
         "A46",
-        "AW14",
-        "G57"
+        "V1-14"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -4196,10 +4457,8 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [
-        "A36",
-        "A46"
-      ],
+      "acceptance_case_ids": [],
+      "acceptance_gap": "实例命名用例不检验框架正式中文意象、参考来源及历史候选的保留。",
       "evidence_level": "none",
       "implementation_refs": [],
       "audit_evidence_refs": [
@@ -4224,6 +4483,7 @@
       "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [],
+      "acceptance_gap": "命名与布局用例均未直接判定移除 slogan 及解释性品牌副标题。",
       "evidence_level": "none",
       "implementation_refs": [],
       "audit_evidence_refs": [
@@ -4245,7 +4505,14 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "V1-01",
+        "V1-02",
+        "V1-04",
+        "V1-05",
+        "V1-07",
+        "V1-09"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-update/src/lib.rs#handoff",
@@ -4286,7 +4553,21 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "E01",
+        "E02",
+        "E03",
+        "E04",
+        "E05",
+        "E06",
+        "E07",
+        "E08",
+        "E09",
+        "E10",
+        "P41-03",
+        "P41-04",
+        "V1-13"
+      ],
       "evidence_level": "native",
       "implementation_refs": [
         "crates/shenko-exec-host/src/document_task.rs#DocumentParseHandler::recover_main",
@@ -4326,7 +4607,22 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "H01",
+        "H02",
+        "H03",
+        "H04",
+        "H05",
+        "H06",
+        "H07",
+        "H08",
+        "H09",
+        "H10",
+        "P41-06",
+        "P41-07",
+        "P41-08",
+        "V1-15"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-kernel/src/hooks.rs#HookDispatch", "crates/shenko-kernel/src/hooks.rs#HookFailurePolicy", "crates/shenko-kernel/src/hooks.rs#HookMode", "crates/shenko-kernel/src/hooks.rs#HookPayload::point", "crates/shenko-kernel/src/hooks.rs#HookPointContract", "crates/shenko-kernel/src/hooks.rs#HookPointId", "crates/shenko-kernel/src/hooks.rs#HookRegistry", "crates/shenko-kernel/src/hooks.rs#HookSpec", "crates/shenko-store/src/raw_session.rs#Store::pending_inbox_events"],
       "audit_evidence_refs": [
@@ -4355,10 +4651,8 @@
       "evidence_state": [
         "buildable"
       ],
-      "acceptance_case_ids": [
-        "A18",
-        "H08"
-      ],
+      "acceptance_case_ids": [],
+      "acceptance_gap": "通用 hook 验收无法单独证明指定的 cordis-rs 上游与主干身份。",
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-kernel/src/plugin.rs#PluginRegistry",
@@ -4393,7 +4687,19 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "K01",
+        "K02",
+        "K03",
+        "K04",
+        "K05",
+        "K06",
+        "K07",
+        "K08",
+        "K09",
+        "P41-09",
+        "V1-15"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-awareness-core/src/self_knowledge.rs#ResourceStatus", "crates/shenko-awareness-core/src/self_knowledge.rs#ResourceStatus::Candidate", "crates/shenko-awareness-core/src/self_knowledge.rs#ResourceStatus::Current", "crates/shenko-awareness-core/src/self_knowledge.rs#ResourceStatus::Stale", "crates/shenko-awareness-core/src/self_knowledge.rs#ResourceStatus::Unknown", "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider", "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::get", "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::install_agent_capabilities", "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::install_channel_capabilities", "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::install_manifest_resource", "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::install_runtime_capabilities", "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::install_source_index", "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::invalidate_on_generation_change", "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::list", "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::query", "crates/shenko-exec-host/src/self_knowledge_task.rs#SelfKnowledgeHandler", "crates/shenko-exec-host/src/self_knowledge_task.rs#SelfKnowledgeHandler::query"],
       "audit_evidence_refs": [
@@ -4418,10 +4724,7 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "K01",
-        "K09",
-        "N01",
-        "N08"
+        "N03"
       ],
       "evidence_level": "none",
       "implementation_refs": ["scripts/check_docs.py#behaviors", "scripts/check_docs.py#spec"],
@@ -4447,7 +4750,12 @@
       "specification_state": "specified",
       "implementation_state": "implemented",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "N01",
+        "N02",
+        "G03",
+        "G06"
+      ],
       "evidence_level": "none",
       "implementation_refs": [],
       "audit_evidence_refs": [
@@ -4470,10 +4778,7 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "A19",
-        "N07",
-        "UI-S01",
-        "UI01"
+        "N07"
       ],
       "evidence_level": "none",
       "implementation_refs": [],
@@ -4500,7 +4805,6 @@
       "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "A36",
         "A46"
       ],
       "evidence_level": "none",
@@ -4535,6 +4839,7 @@
       "implementation_state": "implemented",
       "evidence_state": [],
       "acceptance_case_ids": [],
+      "acceptance_gap": "运行时恢复用例没有检验规范是否达到指定 Pi Durable 参照的具体程度。",
       "evidence_level": "none",
       "implementation_refs": [],
       "audit_evidence_refs": [
@@ -4570,6 +4875,7 @@
         "QA01",
         "QA02",
         "QA03",
+        "QA04",
         "QA05",
         "QA06"
       ],
@@ -4636,13 +4942,17 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "A19",
-        "A25",
-        "A26",
-        "N07",
         "UI-S01",
-        "UI01",
-        "UI02"
+        "UI-S02",
+        "UI-S03",
+        "UI-S04",
+        "UI-S05",
+        "UI-S06",
+        "UI-S07",
+        "UI-S08",
+        "UI-S09",
+        "UI-S10",
+        "RT15"
       ],
       "evidence_level": "native",
       "implementation_refs": [
@@ -4686,7 +4996,10 @@
       "implementation_state": "partial",
       "evidence_state": [],
       "acceptance_case_ids": [
-        "UI02"
+        "UI01",
+        "UI02",
+        "UI03",
+        "UI04"
       ],
       "evidence_level": "native",
       "implementation_refs": [
@@ -4741,7 +5054,8 @@
       "acceptance_case_ids": [
         "CFG01",
         "CFG02",
-        "CFG03"
+        "AW04",
+        "AW06"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -4787,10 +5101,13 @@
         "verified_real"
       ],
       "acceptance_case_ids": [
-        "PG07",
         "PG01",
+        "PG02",
+        "PG03",
+        "PG04",
         "PG05",
-        "PG06"
+        "PG06",
+        "PG07"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -4844,7 +5161,14 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "BOOT01",
+        "BOOT02",
+        "BOOT03",
+        "BOOT04",
+        "BOOT05",
+        "BOOT06"
+      ],
       "evidence_level": "none",
       "implementation_refs": [
         "bin/shenko/src/main.rs#main",
@@ -4897,8 +5221,13 @@
         "buildable"
       ],
       "acceptance_case_ids": [
+        "AW01",
+        "AW02",
+        "AW03",
+        "AW05",
         "AW08",
-        "AW09"
+        "AW09",
+        "BOOT06"
       ],
       "evidence_level": "model",
       "implementation_refs": [
@@ -4954,12 +5283,8 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [
-        "A18",
-        "A21",
-        "H01",
-        "H10"
-      ],
+      "acceptance_case_ids": [],
+      "acceptance_gap": "通用插件用例不验证更正上游拼写时对历史原话与当前身份的保留。",
       "evidence_level": "none",
       "implementation_refs": [],
       "audit_evidence_refs": [
@@ -4994,7 +5319,8 @@
       "acceptance_case_ids": [
         "DEP01",
         "DEP02",
-        "DEP03"
+        "DEP03",
+        "AW02"
       ],
       "evidence_level": "native",
       "implementation_refs": [
@@ -5062,7 +5388,11 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "N09",
+        "N10",
+        "AW07"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-kernel/src/runtime.rs#HelpRegistration", "crates/shenko-types/src/capability.rs#PluginGuideRecord"],
       "audit_evidence_refs": [
@@ -5090,7 +5420,20 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "G01",
+        "G02",
+        "G03",
+        "G04",
+        "G05",
+        "G06",
+        "G07",
+        "G08",
+        "G11",
+        "G12",
+        "N04",
+        "N05"
+      ],
       "evidence_level": "none",
       "implementation_refs": [],
       "audit_evidence_refs": [
@@ -5117,7 +5460,14 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "G03",
+        "G04",
+        "G05",
+        "G09",
+        "G10",
+        "G12"
+      ],
       "evidence_level": "none",
       "implementation_refs": [],
       "audit_evidence_refs": [
@@ -5145,7 +5495,16 @@
       "specification_state": "specified",
       "implementation_state": "partial",
       "evidence_state": [],
-      "acceptance_case_ids": [],
+      "acceptance_case_ids": [
+        "PV01",
+        "PV02",
+        "PV03",
+        "PV04",
+        "PV05",
+        "PV06",
+        "PV07",
+        "PV08"
+      ],
       "evidence_level": "none",
       "implementation_refs": ["crates/shenko-broker/src/anthropic_rules.rs#ANTHROPIC_API_VERSION", "crates/shenko-broker/src/anthropic_rules.rs#AnthropicRuleSet", "crates/shenko-broker/src/anthropic_rules.rs#FORBIDDEN_SAMPLING_KEYS", "crates/shenko-broker/src/anthropic_rules.rs#validate_messages", "crates/shenko-broker/src/anthropic_rules.rs#validate_native_options", "crates/shenko-broker/src/profile.rs#AuthMethod", "crates/shenko-broker/src/profile.rs#AuthMethod::ApiKeyHeader", "crates/shenko-broker/src/profile.rs#AuthMethod::Bearer", "crates/shenko-broker/src/profile.rs#ProviderProfile", "crates/shenko-broker/src/profile.rs#ProviderProfile::binding"],
       "audit_evidence_refs": [
@@ -5244,7 +5603,8 @@
       "acceptance_case_ids": [
         "A42",
         "A47",
-        "A48"
+        "A48",
+        "MOB-AG-08"
       ],
       "evidence_level": "failure",
       "implementation_refs": [
@@ -5352,8 +5712,7 @@
         "verified_real"
       ],
       "acceptance_case_ids": [
-        "A49",
-        "G57"
+        "A49"
       ],
       "evidence_level": "failure",
       "implementation_refs": [
@@ -5413,9 +5772,7 @@
         "implemented"
       ],
       "acceptance_case_ids": [
-        "AW10",
-        "AW14",
-        "G57"
+        "AW10"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -5528,9 +5885,7 @@
         "implemented"
       ],
       "acceptance_case_ids": [
-        "AW11",
-        "AW14",
-        "G57"
+        "AW11"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -5577,8 +5932,7 @@
         "implemented"
       ],
       "acceptance_case_ids": [
-        "AW14",
-        "G57"
+        "AW14"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -5632,9 +5986,7 @@
         "implemented"
       ],
       "acceptance_case_ids": [
-        "AW13",
-        "AW14",
-        "G57"
+        "AW13"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -5678,8 +6030,7 @@
         "implemented"
       ],
       "acceptance_case_ids": [
-        "AW14",
-        "G57"
+        "AW14"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -5725,8 +6076,7 @@
         "verified_real"
       ],
       "acceptance_case_ids": [
-        "RT17",
-        "RT19"
+        "RT17"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -5794,8 +6144,7 @@
         "implemented"
       ],
       "acceptance_case_ids": [
-        "RT18",
-        "RT19"
+        "RT18"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -5891,10 +6240,8 @@
         "implemented"
       ],
       "acceptance_case_ids": [
-        "RT20",
-        "AW14",
-        "G57",
-        "UI02"
+        "RT15",
+        "RT20"
       ],
       "evidence_level": "native",
       "implementation_refs": [
@@ -6025,7 +6372,9 @@
         "implemented"
       ],
       "acceptance_case_ids": [
-        "UI-S11"
+        "UI-S11",
+        "A25",
+        "A26"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -6155,8 +6504,7 @@
         "implemented"
       ],
       "acceptance_case_ids": [
-        "G57",
-        "AW14"
+        "G57"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -6200,9 +6548,7 @@
         "implemented"
       ],
       "acceptance_case_ids": [
-        "G58",
-        "AW14",
-        "G57"
+        "G58"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -6300,8 +6646,7 @@
         "implemented"
       ],
       "acceptance_case_ids": [
-        "G60",
-        "CFG02"
+        "G60"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -6371,7 +6716,8 @@
         "verified_real"
       ],
       "acceptance_case_ids": [
-        "AW15"
+        "AW15",
+        "A31"
       ],
       "evidence_level": "none",
       "implementation_refs": [
@@ -6419,656 +6765,8 @@
     }
   ],
   "count": 165,
-  "orphan_acceptance_cases": [
-    {
-      "case_id": "A02",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A03",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A05",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A06",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A07",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A09",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A10",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A11",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A12",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A13",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A14",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A15",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A16",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A17",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A20",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A24",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A29",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A30",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A31",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A32",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A33",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A34",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A35",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A37",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A38",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A39",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A40",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A41",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "A43",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-23)"
-    },
-    {
-      "case_id": "AW01",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/cognition-units.md#spec-45-9)"
-    },
-    {
-      "case_id": "AW02",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/cognition-units.md#spec-45-9)"
-    },
-    {
-      "case_id": "AW03",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/cognition-units.md#spec-45-9)"
-    },
-    {
-      "case_id": "AW04",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/cognition-units.md#spec-45-9)"
-    },
-    {
-      "case_id": "AW05",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/cognition-units.md#spec-45-9)"
-    },
-    {
-      "case_id": "AW06",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/cognition-units.md#spec-45-9)"
-    },
-    {
-      "case_id": "AW07",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/cognition-units.md#spec-45-9)"
-    },
-    {
-      "case_id": "BOOT01",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/plugins.md#spec-44-9)"
-    },
-    {
-      "case_id": "BOOT02",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/plugins.md#spec-44-9)"
-    },
-    {
-      "case_id": "BOOT03",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/plugins.md#spec-44-9)"
-    },
-    {
-      "case_id": "BOOT04",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/plugins.md#spec-44-9)"
-    },
-    {
-      "case_id": "BOOT05",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/plugins.md#spec-44-9)"
-    },
-    {
-      "case_id": "BOOT06",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/plugins.md#spec-44-9)"
-    },
-    {
-      "case_id": "DX01",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-1)"
-    },
-    {
-      "case_id": "DX02",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-1)"
-    },
-    {
-      "case_id": "DX03",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-1)"
-    },
-    {
-      "case_id": "DX04",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-1)"
-    },
-    {
-      "case_id": "DX05",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-1)"
-    },
-    {
-      "case_id": "DX06",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-1)"
-    },
-    {
-      "case_id": "DX07",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-1)"
-    },
-    {
-      "case_id": "DX08",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-1)"
-    },
-    {
-      "case_id": "DX09",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-1)"
-    },
-    {
-      "case_id": "DX10",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-1)"
-    },
-    {
-      "case_id": "DX11",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-1)"
-    },
-    {
-      "case_id": "DX12",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-1)"
-    },
-    {
-      "case_id": "DX13",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-1)"
-    },
-    {
-      "case_id": "DX14",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-1)"
-    },
-    {
-      "case_id": "DX15",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-1)"
-    },
-    {
-      "case_id": "DX16",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-1)"
-    },
-    {
-      "case_id": "DX17",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-1)"
-    },
-    {
-      "case_id": "DX18",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-1)"
-    },
-    {
-      "case_id": "E01",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/durable-state.md#spec-36-8)"
-    },
-    {
-      "case_id": "E02",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/durable-state.md#spec-36-8)"
-    },
-    {
-      "case_id": "E03",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/durable-state.md#spec-36-8)"
-    },
-    {
-      "case_id": "E04",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/durable-state.md#spec-36-8)"
-    },
-    {
-      "case_id": "E05",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/durable-state.md#spec-36-8)"
-    },
-    {
-      "case_id": "E06",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/durable-state.md#spec-36-8)"
-    },
-    {
-      "case_id": "E07",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/durable-state.md#spec-36-8)"
-    },
-    {
-      "case_id": "E08",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/durable-state.md#spec-36-8)"
-    },
-    {
-      "case_id": "E09",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/durable-state.md#spec-36-8)"
-    },
-    {
-      "case_id": "E10",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/durable-state.md#spec-36-8)"
-    },
-    {
-      "case_id": "G01",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/governance/COMPLETION.md#spec-46-6)"
-    },
-    {
-      "case_id": "G02",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/governance/COMPLETION.md#spec-46-6)"
-    },
-    {
-      "case_id": "G03",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/governance/COMPLETION.md#spec-46-6)"
-    },
-    {
-      "case_id": "G04",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/governance/COMPLETION.md#spec-46-6)"
-    },
-    {
-      "case_id": "G05",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/governance/COMPLETION.md#spec-46-6)"
-    },
-    {
-      "case_id": "G06",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/governance/COMPLETION.md#spec-46-6)"
-    },
-    {
-      "case_id": "G07",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/governance/COMPLETION.md#spec-46-6)"
-    },
-    {
-      "case_id": "G08",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/governance/COMPLETION.md#spec-46-6)"
-    },
-    {
-      "case_id": "G09",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/governance/COMPLETION.md#spec-46-6)"
-    },
-    {
-      "case_id": "G10",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/governance/COMPLETION.md#spec-46-6)"
-    },
-    {
-      "case_id": "G11",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/governance/COMPLETION.md#spec-46-6)"
-    },
-    {
-      "case_id": "G12",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/governance/COMPLETION.md#spec-46-6)"
-    },
-    {
-      "case_id": "H02",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/context-policies.md#spec-37-11)"
-    },
-    {
-      "case_id": "H03",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/context-policies.md#spec-37-11)"
-    },
-    {
-      "case_id": "H04",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/context-policies.md#spec-37-11)"
-    },
-    {
-      "case_id": "H05",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/context-policies.md#spec-37-11)"
-    },
-    {
-      "case_id": "H06",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/context-policies.md#spec-37-11)"
-    },
-    {
-      "case_id": "H07",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/context-policies.md#spec-37-11)"
-    },
-    {
-      "case_id": "H09",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/context-policies.md#spec-37-11)"
-    },
-    {
-      "case_id": "K02",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/cognition-units.md#spec-38-7)"
-    },
-    {
-      "case_id": "K03",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/cognition-units.md#spec-38-7)"
-    },
-    {
-      "case_id": "K06",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/cognition-units.md#spec-38-7)"
-    },
-    {
-      "case_id": "K07",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/cognition-units.md#spec-38-7)"
-    },
-    {
-      "case_id": "K08",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/cognition-units.md#spec-38-7)"
-    },
-    {
-      "case_id": "N02",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/governance/development-contract.md#spec-40-8)"
-    },
-    {
-      "case_id": "N03",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/governance/development-contract.md#spec-40-8)"
-    },
-    {
-      "case_id": "N04",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/governance/development-contract.md#spec-40-8)"
-    },
-    {
-      "case_id": "N05",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/governance/development-contract.md#spec-40-8)"
-    },
-    {
-      "case_id": "N09",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/governance/development-contract.md#spec-40-8)"
-    },
-    {
-      "case_id": "N10",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/governance/development-contract.md#spec-40-8)"
-    },
-    {
-      "case_id": "P41-01",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-3)"
-    },
-    {
-      "case_id": "P41-02",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-3)"
-    },
-    {
-      "case_id": "P41-03",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-3)"
-    },
-    {
-      "case_id": "P41-04",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-3)"
-    },
-    {
-      "case_id": "P41-05",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-3)"
-    },
-    {
-      "case_id": "P41-06",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-3)"
-    },
-    {
-      "case_id": "P41-07",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-3)"
-    },
-    {
-      "case_id": "P41-08",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-3)"
-    },
-    {
-      "case_id": "P41-09",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-3)"
-    },
-    {
-      "case_id": "P41-10",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-3)"
-    },
-    {
-      "case_id": "P41-11",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-3)"
-    },
-    {
-      "case_id": "P41-12",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-3)"
-    },
-    {
-      "case_id": "PG02",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/configuration-playground.md#spec-43-3)"
-    },
-    {
-      "case_id": "PG03",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/configuration-playground.md#spec-43-3)"
-    },
-    {
-      "case_id": "PG04",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/configuration-playground.md#spec-43-3)"
-    },
-    {
-      "case_id": "PV02",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/inference.md#spec-47-7)"
-    },
-    {
-      "case_id": "PV03",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/inference.md#spec-47-7)"
-    },
-    {
-      "case_id": "PV04",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/inference.md#spec-47-7)"
-    },
-    {
-      "case_id": "PV05",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/inference.md#spec-47-7)"
-    },
-    {
-      "case_id": "PV07",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/inference.md#spec-47-7)"
-    },
-    {
-      "case_id": "PV08",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/inference.md#spec-47-7)"
-    },
-    {
-      "case_id": "QA04",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/quota-resources.md#spec-42-7)"
-    },
-    {
-      "case_id": "RT01",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-2)"
-    },
-    {
-      "case_id": "RT02",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-2)"
-    },
-    {
-      "case_id": "RT03",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-2)"
-    },
-    {
-      "case_id": "RT04",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-2)"
-    },
-    {
-      "case_id": "RT05",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-2)"
-    },
-    {
-      "case_id": "RT06",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-2)"
-    },
-    {
-      "case_id": "RT07",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-2)"
-    },
-    {
-      "case_id": "RT08",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-2)"
-    },
-    {
-      "case_id": "RT09",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-2)"
-    },
-    {
-      "case_id": "RT10",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-2)"
-    },
-    {
-      "case_id": "RT11",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-2)"
-    },
-    {
-      "case_id": "RT12",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-2)"
-    },
-    {
-      "case_id": "RT13",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-2)"
-    },
-    {
-      "case_id": "RT14",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-2)"
-    },
-    {
-      "case_id": "RT15",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/verification.md#spec-41-16-2)"
-    },
-    {
-      "case_id": "UI-S02",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/web-interface.md#spec-21-11)"
-    },
-    {
-      "case_id": "UI-S03",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/web-interface.md#spec-21-11)"
-    },
-    {
-      "case_id": "UI-S04",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/web-interface.md#spec-21-11)"
-    },
-    {
-      "case_id": "UI-S05",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/web-interface.md#spec-21-11)"
-    },
-    {
-      "case_id": "UI-S06",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/web-interface.md#spec-21-11)"
-    },
-    {
-      "case_id": "UI-S07",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/web-interface.md#spec-21-11)"
-    },
-    {
-      "case_id": "UI-S08",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/web-interface.md#spec-21-11)"
-    },
-    {
-      "case_id": "UI-S09",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/web-interface.md#spec-21-11)"
-    },
-    {
-      "case_id": "UI-S10",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/web-interface.md#spec-21-11)"
-    },
-    {
-      "case_id": "UI03",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/configuration-playground.md#spec-43-3)"
-    },
-    {
-      "case_id": "UI04",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/configuration-playground.md#spec-43-3)"
-    },
-    {
-      "case_id": "V1-01",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/self-update.md#spec-35-10)"
-    },
-    {
-      "case_id": "V1-02",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/self-update.md#spec-35-10)"
-    },
-    {
-      "case_id": "V1-03",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/self-update.md#spec-35-10)"
-    },
-    {
-      "case_id": "V1-04",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/self-update.md#spec-35-10)"
-    },
-    {
-      "case_id": "V1-05",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/self-update.md#spec-35-10)"
-    },
-    {
-      "case_id": "V1-06",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/self-update.md#spec-35-10)"
-    },
-    {
-      "case_id": "V1-07",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/self-update.md#spec-35-10)"
-    },
-    {
-      "case_id": "V1-08",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/self-update.md#spec-35-10)"
-    },
-    {
-      "case_id": "V1-09",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/self-update.md#spec-35-10)"
-    },
-    {
-      "case_id": "V1-10",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/self-update.md#spec-35-10)"
-    },
-    {
-      "case_id": "V1-11",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/self-update.md#spec-35-10)"
-    },
-    {
-      "case_id": "V1-13",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/self-update.md#spec-35-10)"
-    },
-    {
-      "case_id": "V1-14",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/self-update.md#spec-35-10)"
-    },
-    {
-      "case_id": "V1-15",
-      "reason": "no ledger row names it in requirement text, a row-named cited spec line, or an implementation_refs file (defined at docs/specs/self-update.md#spec-35-10)"
-    }
-  ],
+  "acceptance_binding_scope": "Each case exercises at least one clause of the named requirement. A binding records scope. Execution, evidence class and full satisfaction are assessed separately.",
+  "implementation_audit_ref": "docs/evidence/requirements-audit-20261205.json",
   "source_contract_trace": {
     "schema_version": 2,
     "source_revision": "110dedc2764abc7983aed6d7bb0618846730b9a4",

@@ -36,6 +36,12 @@ class StableReferenceTests(unittest.TestCase):
             ContractDocument(text + '\n<a id="contract"></a>').resolve('cases', 'ZZ01', 'contract')
         self.assertFalse(ContractDocument('````\n' + text + '\n```\n' + row + '\n````').rows)
 
+    def test_combined_scenario_and_result_column_defines_a_case(self):
+        row = '| MOB-AG-02 | The observed frame belongs to the requested display. |'
+        text = ('<a id="mobile"></a>\n| 验收 ID | 可判定场景与结果 |\n| --- | --- |\n'
+                + row + '\n\n| 验收 ID | 引用章节 |\n| --- | --- |\n| MOB-AG-02 | Appendix |')
+        self.assertEqual(ContractDocument(text).resolve('cases', 'MOB-AG-02', 'mobile').text, row)
+
     def test_rust_symbols_are_parsed_and_fully_qualified(self):
         text = '''pub struct Owner { native: () }
 impl Owner {
