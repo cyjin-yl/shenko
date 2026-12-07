@@ -681,6 +681,14 @@ pub enum OutputAction {
     },
     Remember {
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supersedes_entry_id: Option<crate::ids::EntityId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        knowledge_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        applicability: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sources: Vec<String>,
     },
     Delegate {
         text: String,
