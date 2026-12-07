@@ -1879,8 +1879,12 @@ fn register_native_definition(
                     "native task definition {} schema version {}",
                     descriptor.kind, descriptor.definition_version
                 )),
-                limitations: Vec::new(),
-                recovery: None,
+                limitations: vec![
+                    "registration and successful example calls do not prove natural-task model usability; model_verification stays unverified until rubric evidence exists".into(),
+                ],
+                recovery: Some(
+                    "inspect the original operation and implementation evidence; never replay an unknown external effect".into(),
+                ),
                 implementation: implementation.clone(),
             })
             .map_err(std::io::Error::other)?;

@@ -398,6 +398,12 @@ Skill 文档作为按需加载的任务指导，不因此获得高于用户/宿�
 
 <!-- /migrated-contract: SPEC:18.2 -->
 
+### 安装状态与模型验证的读模型
+
+`installed` 表示持久安装已经发布或附着；`discoverable` 表示当前运行时目录实际发现且启用了该能力；`health` 来自真实运行时信号，`installed`、`healthy`、`degraded` 与 `unavailable` 不互相替代。WASI 插件只有 provider、capability 与 help 的身份和数量全部匹配当前 live fiber 时才为 `healthy`；运行时缺失或身份不匹配为 `degraded`，已退休为 `unavailable`。
+
+`verified-for-model` 是独立证据状态。它只能由自然任务评测量表的实际选择与执行证据写入，记录不可为空的 `evidence_ref` 和非零 `rubric_version`。注册、加载、示例命令或健康检查只能保持 `unverified`。能力替换后，旧注册 token 不能把验证状态转移到新 generation；主体能力索引分别显示可发现性、health 与模型验证证据。
+
 <a id="spec-18-3"></a>
 <!-- migrated-contract: SPEC:18.3 -->
 ## 18.3 相关研究与设计判断

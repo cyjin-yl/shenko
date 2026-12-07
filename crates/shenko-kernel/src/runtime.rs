@@ -27,7 +27,7 @@ use shenko_types::agent::AgentCapability;
 use shenko_types::ids::EntityId;
 use shenko_types::object::VersionedRef;
 use shenko_types::plugin_runtime::{
-    CapabilityView, HelpView, OperationEffectView, ProviderHealth, ProviderView, RuntimeView,
+    CapabilityView, HelpView, ModelVerification, OperationEffectView, ProviderHealth, ProviderView, RuntimeView,
 };
 
 use crate::hooks::{HookPayload, HookRegistry};
@@ -528,6 +528,7 @@ impl PluginRuntime {
             plugin_id: registration.plugin_id,
             provider_id: registration.provider_id,
             enabled: registration.enabled,
+            model_verification: ModelVerification::Unverified,
         };
         state.capabilities.insert(
             registration.capability_id.clone(),
@@ -547,6 +548,37 @@ impl PluginRuntime {
         self.publish_revision(revision);
         self.notify_capability(&handle.capability_id, enabled);
         Ok(handle)
+    }
+
+    /// Record natural-task evidence for one exact live capability registration.
+    /// A stale token cannot verify a later generation's capability.
+    pub fn set_capability_model_verification(
+        &self,
+        handle: &CapabilityHandle,
+        verification: ModelVerification,
+    ) -> bool {
+        let ModelVerification::Verified { evidence_ref, rubric_version } = &verification else {
+            return false;
+        };
+        if evidence_ref.locator.trim().is_empty() || evidence_ref.bytes == 0 || *rubric_version == 0 {
+            return false;
+        }
+        let mut state = self.state.write();
+        let Some(entry) = state.capabilities.get_mut(&handle.capability_id) else {
+            return false;
+        };
+        if entry.epoch != handle.epoch || entry.view.model_verification == verification {
+            return false;
+        }
+        let enabled = entry.view.enabled;
+        entry.view.model_verification = verification;
+        state.capability_revision += 1;
+        state.revision += 1;
+        let revision = state.revision;
+        drop(state);
+        self.publish_revision(revision);
+        self.notify_capability(&handle.capability_id, enabled);
+        true
     }
 
     /// Withdraw exactly the capability this token owns.
@@ -668,8 +700,8 @@ impl PluginRuntime {
 
     /// The live capabilities in the shape the subject's capability list uses.
     pub fn agent_capabilities(&self) -> Vec<AgentCapability> {
-        self.state
-            .read()
+        let state = self.state.read();
+        state
             .capabilities
             .values()
             .map(|entry| AgentCapability {
@@ -678,6 +710,11 @@ impl PluginRuntime {
                 description: entry.view.description.clone(),
                 plugin_ref: Some(entry.view.plugin_id),
                 enabled: entry.view.enabled,
+                health: entry.view.provider_id.as_ref()
+                    .and_then(|provider_id| state.providers.get(provider_id))
+                    .map(|provider| provider.view.health)
+                    .unwrap_or(ProviderHealth::Installed),
+                model_verification: entry.view.model_verification.clone(),
             })
             .collect()
     }
