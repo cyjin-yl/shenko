@@ -523,19 +523,23 @@
         "crates/shenko-seed/src/bootstrap.rs#Bootstrap::recover_damaged_home",
         "crates/shenko-seed/src/bootstrap.rs#CheckpointLevel::FilesAndMetadata",
         "crates/shenko-seed/tests/home_checkpoint_recovery.rs#an_interrupted_restore_resumes_the_closure_its_intent_names",
-        "crates/shenko-seed/tests/home_checkpoint_recovery.rs#corrupt_closure_refuses_the_restore_and_keeps_the_damage",
-        "crates/shenko-seed/tests/home_checkpoint_recovery.rs#damage_without_a_published_closure_stays_unrecovered",
+        "crates/shenko-seed/tests/home_checkpoint_recovery.rs#corrupt_closure_is_classified_before_factory_fallback",
+        "crates/shenko-seed/tests/home_checkpoint_recovery.rs#damage_without_a_published_closure_reaches_a_retained_factory_home",
+        "crates/shenko-seed/tests/home_checkpoint_recovery.rs#a_corrupt_latest_closure_falls_back_to_the_last_known_good",
+        "crates/shenko-seed/tests/home_checkpoint_recovery.rs#the_configured_attempt_bound_can_force_factory_instead_of_lkg",
+        "crates/shenko-seed/tests/home_checkpoint_recovery.rs#an_unreadable_restore_intent_is_retained_and_recovery_continues",
+        "crates/shenko-seed/tests/home_checkpoint_recovery.rs#recovery_attempt_bounds_are_rejected_outside_the_supported_range",
         "crates/shenko-seed/tests/home_checkpoint_recovery.rs#lost_persistent_home_is_restored_from_the_published_closure",
         "crates/shenko-seed/tests/home_recovery.rs#exec_admission_refuses_an_unfinished_home_and_names_losses"
       ],
       "audit_evidence_refs": [
         "crates/shenko-seed/src/bootstrap.rs:113 pub enum CheckpointLevel { FilesAndMetadata } (live WASM memory, model KV and sockets explicitly not captured); :257 pub struct HomeDamage; :978 pub fn validate_home_for_exec",
-        "crates/shenko-seed/src/bootstrap.rs recover_damaged_home — restores the latest published closure, resumes an interrupted restore from its recorded intent, then re-prepares the home automatically at bootstrap",
+        "crates/shenko-seed/src/bootstrap.rs recover_damaged_home — resumes a valid interrupted intent, verifies journal candidates newest-first, selects Latest or LastKnownGood within SeedConfig.recovery_max_closure_attempts (default 2, range 1..=8), then falls back to a retained factory home",
         "crates/shenko-update/src/slots.rs:32 pub struct SlotLayout (A/B slot layout)",
-        "tests: crates/shenko-seed/tests/home_checkpoint_recovery.rs:177 lost_persistent_home_is_restored_from_the_published_closure, :286 damage_without_a_published_closure_stays_unrecovered, :325 corrupt_closure_refuses_the_restore_and_keeps_the_damage, :423 an_interrupted_restore_resumes_the_closure_its_intent_names; tests/home_recovery.rs:269 exec_admission_refuses_an_unfinished_home_and_names_losses",
-        "no health-check classification (core dead / single worker crash / bad package / read-only filesystem / external service unreachable), no failure-threshold policy and no last-known-good -> factory fallback chain exists"
+        "tests: crates/shenko-seed/tests/home_checkpoint_recovery.rs covers lost-home restore, no-closure factory, corrupt-closure factory, LKG fallback, configured attempt bound, unreadable restore intent, interrupted-intent resume, symlink refusal and invalid bounds; tests/home_recovery.rs exec_admission_refuses_an_unfinished_home_and_names_losses",
+        "crates/shenko-wasm/src/checkpoint.rs id and abandon_pending_restore retain content identity and unusable intents; bootstrap appends recovery-receipts.jsonl with selection and failed stages, while factory-backups and abandoned-restores retain original bytes"
       ],
-      "audit_gap": "Needs the §10.4 recovery ladder — failure classification, a configured failure threshold, and a last-known-good then factory fallback — because today a damaged home with no published closure stays unrecovered instead of reaching an initial bootable environment.",
+      "audit_gap": "The home checkpoint recovery ladder is implemented and natively verified. Broader §10.4 health-check classification for core death, worker crash, bad package, read-only filesystem and unreachable external services remains outside this slice.",
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
@@ -7664,8 +7668,8 @@
         "sha256": "4db69ab3d508b226e63c962eb5b6e2c784ef5cb4b487156a8e9cf42f4980fb52"
       },
       "crates/shenko-seed/tests/home_checkpoint_recovery.rs": {
-        "bytes": 18210,
-        "sha256": "52bd5d37db633afa0329ea7f134f078cd3b4d10e41982db7df39ce0e16a767f7"
+        "bytes": 24484,
+        "sha256": "97f9560680853dd7f61a77521a74522e31e39ca91dd77643b32a4535547b78dc"
       },
       "crates/shenko-seed/tests/home_recovery.rs": {
         "bytes": 10546,
@@ -8212,8 +8216,8 @@
         "sha256": "299ab9a2ba49c914bd7e94b734e12e7d43a7b00a97e227be268c6291ad6a1950"
       },
       "crates/shenko-wasm/src/checkpoint.rs": {
-        "bytes": 52039,
-        "sha256": "38801d22e9776e0a681a082718eb76291de3e29084c5b59854599f3b7b9f9f2b"
+        "bytes": 52997,
+        "sha256": "f22ffca68a0f1e78d3e5c166f1fc710d5ae5f0834c6b7fec7e1a7e4aea4cd9c8"
       },
       "crates/shenko-wasm/src/cow.rs": {
         "bytes": 79449,
@@ -13019,7 +13023,7 @@
         "docs/specs/memory.md#spec-10-5",
         "docs/specs/wasm-home.md#spec-8-3"
       ],
-      "crates/shenko-seed/tests/home_checkpoint_recovery.rs#corrupt_closure_refuses_the_restore_and_keeps_the_damage": [
+      "crates/shenko-seed/tests/home_checkpoint_recovery.rs#corrupt_closure_is_classified_before_factory_fallback": [
         "docs/specs/durable-state.md#spec-10-1",
         "docs/specs/durable-state.md#spec-10-2",
         "docs/specs/durable-state.md#spec-10-2-1",
@@ -13028,7 +13032,43 @@
         "docs/specs/memory.md#spec-10-5",
         "docs/specs/wasm-home.md#spec-8-3"
       ],
-      "crates/shenko-seed/tests/home_checkpoint_recovery.rs#damage_without_a_published_closure_stays_unrecovered": [
+      "crates/shenko-seed/tests/home_checkpoint_recovery.rs#damage_without_a_published_closure_reaches_a_retained_factory_home": [
+        "docs/specs/durable-state.md#spec-10-1",
+        "docs/specs/durable-state.md#spec-10-2",
+        "docs/specs/durable-state.md#spec-10-2-1",
+        "docs/specs/durable-state.md#spec-10-4",
+        "docs/specs/memory.md#spec-10-3",
+        "docs/specs/memory.md#spec-10-5",
+        "docs/specs/wasm-home.md#spec-8-3"
+      ],
+      "crates/shenko-seed/tests/home_checkpoint_recovery.rs#a_corrupt_latest_closure_falls_back_to_the_last_known_good": [
+        "docs/specs/durable-state.md#spec-10-1",
+        "docs/specs/durable-state.md#spec-10-2",
+        "docs/specs/durable-state.md#spec-10-2-1",
+        "docs/specs/durable-state.md#spec-10-4",
+        "docs/specs/memory.md#spec-10-3",
+        "docs/specs/memory.md#spec-10-5",
+        "docs/specs/wasm-home.md#spec-8-3"
+      ],
+      "crates/shenko-seed/tests/home_checkpoint_recovery.rs#the_configured_attempt_bound_can_force_factory_instead_of_lkg": [
+        "docs/specs/durable-state.md#spec-10-1",
+        "docs/specs/durable-state.md#spec-10-2",
+        "docs/specs/durable-state.md#spec-10-2-1",
+        "docs/specs/durable-state.md#spec-10-4",
+        "docs/specs/memory.md#spec-10-3",
+        "docs/specs/memory.md#spec-10-5",
+        "docs/specs/wasm-home.md#spec-8-3"
+      ],
+      "crates/shenko-seed/tests/home_checkpoint_recovery.rs#an_unreadable_restore_intent_is_retained_and_recovery_continues": [
+        "docs/specs/durable-state.md#spec-10-1",
+        "docs/specs/durable-state.md#spec-10-2",
+        "docs/specs/durable-state.md#spec-10-2-1",
+        "docs/specs/durable-state.md#spec-10-4",
+        "docs/specs/memory.md#spec-10-3",
+        "docs/specs/memory.md#spec-10-5",
+        "docs/specs/wasm-home.md#spec-8-3"
+      ],
+      "crates/shenko-seed/tests/home_checkpoint_recovery.rs#recovery_attempt_bounds_are_rejected_outside_the_supported_range": [
         "docs/specs/durable-state.md#spec-10-1",
         "docs/specs/durable-state.md#spec-10-2",
         "docs/specs/durable-state.md#spec-10-2-1",
@@ -43797,8 +43837,12 @@
           "crates/shenko-seed/tests/home_checkpoint_recovery.rs#a_symlinked_managed_directory_is_never_repaired_by_a_restore",
           "crates/shenko-seed/tests/home_checkpoint_recovery.rs#an_interrupted_restore_resumes_the_closure_its_intent_names",
           "crates/shenko-seed/tests/home_checkpoint_recovery.rs#checkpoint_store",
-          "crates/shenko-seed/tests/home_checkpoint_recovery.rs#corrupt_closure_refuses_the_restore_and_keeps_the_damage",
-          "crates/shenko-seed/tests/home_checkpoint_recovery.rs#damage_without_a_published_closure_stays_unrecovered",
+          "crates/shenko-seed/tests/home_checkpoint_recovery.rs#corrupt_closure_is_classified_before_factory_fallback",
+          "crates/shenko-seed/tests/home_checkpoint_recovery.rs#damage_without_a_published_closure_reaches_a_retained_factory_home",
+          "crates/shenko-seed/tests/home_checkpoint_recovery.rs#a_corrupt_latest_closure_falls_back_to_the_last_known_good",
+          "crates/shenko-seed/tests/home_checkpoint_recovery.rs#the_configured_attempt_bound_can_force_factory_instead_of_lkg",
+          "crates/shenko-seed/tests/home_checkpoint_recovery.rs#an_unreadable_restore_intent_is_retained_and_recovery_continues",
+          "crates/shenko-seed/tests/home_checkpoint_recovery.rs#recovery_attempt_bounds_are_rejected_outside_the_supported_range",
           "crates/shenko-seed/tests/home_checkpoint_recovery.rs#fixture_installation",
           "crates/shenko-seed/tests/home_checkpoint_recovery.rs#fixture_root",
           "crates/shenko-seed/tests/home_checkpoint_recovery.rs#guest_write_and_capture",
@@ -48088,8 +48132,8 @@
         "sha256": "b8208a5a9ad3740bb005e7402c043936fe56ab7ec1076360a551a23aabf5920c"
       },
       "bin/shenko/src/runtime_start.rs": {
-        "bytes": 20168,
-        "sha256": "f5dcba3dffef80ba087ba22dc89900523d8d16970fee27e9ce52d6cc6181db13"
+        "bytes": 28058,
+        "sha256": "6cd0a7f81ee4616a17c698c506344393fc715e9d7e8e9a1de39042f4e85c249c"
       },
       "bin/shenko/src/tool_install.rs": {
         "bytes": 32102,

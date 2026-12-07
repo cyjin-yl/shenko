@@ -1,4 +1,4 @@
-//! Real persistent-home closure recovery (C05).
+//! Real persistent-home closure recovery (docs/specs/wasm-home.md#spec-8-3, docs/specs/durable-state.md#spec-10-1–docs/specs/memory.md#spec-10-5, C05).
 //!
 //! These cases run the real seed bootstrap (sealed preview1 probe, real host
 //! Git memory, real persisted manifest), a real installation ledger and its
@@ -20,8 +20,8 @@
 
 use anyhow::{Context, Result, ensure};
 use shenko_seed::{
-    Bootstrap, HOME_READY_BODY, HOME_GUEST_PATH, MEMORY_GUEST_PATH, PreparedHome, RecoveryCause,
-    SeedConfig,
+    Bootstrap, CheckpointSelection, HOME_READY_BODY, HOME_READY_FILE, HOME_GUEST_PATH,
+    MEMORY_GUEST_PATH, PreparedHome, RecoveryCause, RecoveryFailureKind, SeedConfig,
 };
 use shenko_store::{Store, cas::ContentStore};
 use shenko_types::ids::EntityId;
@@ -173,6 +173,15 @@ fn checkpoint_store<'a>(
     )
 }
 
+fn retain_cas_object(root: &Path, digest: Digest) -> Result<PathBuf> {
+    let hex = digest.canonical_blake3_hex().context("canonical CAS digest")?.to_string();
+    let source = root.join("cas").join(&hex[..2]).join(&hex[2..4]).join(&hex);
+    let retained = root.join("cas").join("retained").join(hex);
+    fs::create_dir_all(retained.parent().unwrap())?;
+    fs::rename(source, &retained)?;
+    Ok(retained)
+}
+
 #[test]
 fn lost_persistent_home_is_restored_from_the_published_closure() -> Result<()> {
     let root = fixture_root("lost-home")?;
@@ -283,7 +292,7 @@ fn lost_persistent_home_is_restored_from_the_published_closure() -> Result<()> {
 }
 
 #[test]
-fn damage_without_a_published_closure_stays_unrecovered() -> Result<()> {
+fn damage_without_a_published_closure_reaches_a_retained_factory_home() -> Result<()> {
     let root = fixture_root("no-closure")?;
     let (bootstrap, installation_store) = fixture_installation(&root)?;
     let installation = installation_store.ledger.ledger_id();
@@ -291,38 +300,33 @@ fn damage_without_a_published_closure_stays_unrecovered() -> Result<()> {
 
     // Prepare without the checkpoint path: no closure is ever published.
     let prepared = bootstrap.prepare(installation)?;
-    let manifest_path = prepared.manifest_path.clone();
     drop(prepared);
-    let manifests = fs::read(&manifest_path)?;
     let home_dir = root.join("home");
-    fs::remove_dir_all(&home_dir)?;
+    let damaged_home = root.join(CHECKPOINT_DIR).join("damaged-home");
+    fs::create_dir_all(damaged_home.parent().unwrap())?;
+    fs::rename(&home_dir, &damaged_home)?;
 
-    let error = bootstrap
+    let recovered = bootstrap
         .prepare_with_recovery(installation, cas)
-        .err()
-        .context("damage with no closure was reported as recovered")?;
-    let text = format!("{error:#}");
+        .context("factory fallback without a closure failed")?;
     ensure!(
-        text.contains("no published home checkpoint closure")
-            && text.contains("lost its persistent home directory"),
-        "unrecoverable damage reported as: {text}"
+        recovered.recovery_failures.iter().any(|failure| failure.kind == shenko_seed::RecoveryFailureKind::CheckpointMissing),
+        "missing closure was not classified: {:?}", recovered.recovery_failures
     );
     ensure!(
-        !home_dir.exists(),
-        "the refused recovery recreated an empty persistent home"
+        home_dir.join(HOME_READY_FILE).exists() && damaged_home.exists(),
+        "factory home or retained damaged home is missing"
     );
-    ensure!(
-        fs::read(&manifest_path)? == manifests,
-        "the refused recovery rewrote the home manifest"
-    );
+    ensure!(recovered.recovered.iter().any(|recovery| matches!(recovery.cause, RecoveryCause::FactoryReset { .. })), "factory reset was not receipted: {:?}", recovered.recovered);
+    let receipts = fs::read_to_string(root.join(CHECKPOINT_DIR).join("recovery-receipts.jsonl"))?;
+    ensure!(receipts.contains("factory_reset") && receipts.contains("checkpoint_missing"), "durable factory receipt missing: {receipts}");
 
     drop(installation_store);
-    fs::remove_dir_all(&root).ok();
     Ok(())
 }
 
 #[test]
-fn corrupt_closure_refuses_the_restore_and_keeps_the_damage() -> Result<()> {
+fn corrupt_closure_is_classified_before_factory_fallback() -> Result<()> {
     let root = fixture_root("corrupt")?;
     let (bootstrap, installation_store) = fixture_installation(&root)?;
     let installation = installation_store.ledger.ledger_id();
@@ -331,9 +335,8 @@ fn corrupt_closure_refuses_the_restore_and_keeps_the_damage() -> Result<()> {
     let baseline = bootstrap.prepare_with_recovery(installation, cas)?;
     drop(baseline);
     let store = checkpoint_store(cas, &root, installation)?;
-    let head = store.head()?.context("no published closure")?;
 
-    // Remove the object that holds the seed's own readiness marker.
+    // Retain the object outside the CAS lookup path instead of deleting it.
     let marker = Digest::blake3(HOME_READY_BODY.as_bytes());
     let hex = marker
         .canonical_blake3_hex()
@@ -344,35 +347,123 @@ fn corrupt_closure_refuses_the_restore_and_keeps_the_damage() -> Result<()> {
         .join(&hex[..2])
         .join(&hex[2..4])
         .join(&hex);
-    fs::remove_file(&object)?;
+    let retained_object = object.with_extension("retained");
+    fs::rename(&object, &retained_object)?;
 
     let home_dir = root.join("home");
-    fs::remove_dir_all(&home_dir)?;
-    let error = bootstrap
+    let damaged_home = root.join(CHECKPOINT_DIR).join("damaged-home");
+    fs::rename(&home_dir, &damaged_home)?;
+    let recovered = bootstrap
         .prepare_with_recovery(installation, cas)
-        .err()
-        .context("a closure with a missing object was restored")?;
-    let text = format!("{error:#}");
+        .context("factory fallback after a corrupt closure failed")?;
     ensure!(
-        text.contains("HOME_CHECKPOINT_INCOMPLETE") && text.contains("missing or corrupt"),
-        "corrupt closure reported as: {text}"
+        recovered.recovery_failures.iter().any(|failure| failure.kind == shenko_seed::RecoveryFailureKind::CheckpointInvalid),
+        "the corrupt closure was not classified: {:?}", recovered.recovery_failures
     );
-    ensure!(
-        !home_dir.exists(),
-        "the refused restore created a partial persistent home"
-    );
-    ensure!(
-        store.head()? == Some(head),
-        "a refused restore republished the head"
-    );
+    ensure!(home_dir.join(HOME_READY_FILE).exists(), "factory home is not ready");
+    ensure!(retained_object.exists() && damaged_home.exists(), "original bytes were not retained");
+    ensure!(recovered.recovered.iter().any(|recovery| matches!(recovery.cause, RecoveryCause::FactoryReset { .. })), "factory fallback was not receipted");
     ensure!(
         store.pending_restore()?.is_none(),
         "a refused restore recorded an intent"
     );
 
     drop(installation_store);
-    fs::remove_dir_all(&root).ok();
     Ok(())
+}
+
+#[test]
+fn a_corrupt_latest_closure_falls_back_to_the_last_known_good() -> Result<()> {
+    let root = fixture_root("lkg")?;
+    let (bootstrap, installation_store) = fixture_installation(&root)?;
+    let installation = installation_store.ledger.ledger_id();
+    let cas = installation_store.cas.as_ref();
+    let baseline = bootstrap.prepare_with_recovery(installation, cas)?;
+    drop(baseline);
+    let store = checkpoint_store(cas, &root, installation)?;
+    let last_known_good = store.head()?.context("initial closure")?;
+
+    let latest_bytes = b"latest-only-fact\n";
+    fs::write(root.join("home").join("latest.txt"), latest_bytes)?;
+    let latest = store.capture("latest")?;
+    ensure!(latest.published, "latest closure was not published");
+    retain_cas_object(&root, Digest::blake3(latest_bytes))?;
+    let damaged_home = root.join(CHECKPOINT_DIR).join("damaged-home");
+    fs::rename(root.join("home"), &damaged_home)?;
+
+    let recovered = bootstrap.prepare_with_recovery(installation, cas)?;
+    ensure!(recovered.recovered.iter().any(|recovery| matches!(
+        &recovery.cause,
+        RecoveryCause::CheckpointRestore { checkpoint, selection: CheckpointSelection::LastKnownGood, .. }
+            if checkpoint == &last_known_good
+    )), "LKG selection was not receipted: {:?}", recovered.recovered);
+    ensure!(recovered.recovery_failures.iter().any(|failure| failure.kind == RecoveryFailureKind::CheckpointInvalid), "invalid latest closure was not classified");
+    ensure!(root.join("home").join(HOME_READY_FILE).exists(), "LKG home is not ready");
+    ensure!(!root.join("home").join("latest.txt").exists(), "latest-only fact leaked into the LKG restore");
+    ensure!(damaged_home.exists(), "damaged home was not retained");
+    let receipts = fs::read_to_string(root.join(CHECKPOINT_DIR).join("recovery-receipts.jsonl"))?;
+    ensure!(receipts.contains("last_known_good") && receipts.contains("checkpoint_invalid"), "durable LKG receipt missing: {receipts}");
+    drop(installation_store);
+    Ok(())
+}
+
+#[test]
+fn the_configured_attempt_bound_can_force_factory_instead_of_lkg() -> Result<()> {
+    let root = fixture_root("threshold")?;
+    let (mut bootstrap, installation_store) = fixture_installation(&root)?;
+    bootstrap.config.recovery_max_closure_attempts = 1;
+    let installation = installation_store.ledger.ledger_id();
+    let cas = installation_store.cas.as_ref();
+    let baseline = bootstrap.prepare_with_recovery(installation, cas)?;
+    drop(baseline);
+    let store = checkpoint_store(cas, &root, installation)?;
+    let latest_bytes = b"threshold-latest\n";
+    fs::write(root.join("home").join("threshold.txt"), latest_bytes)?;
+    ensure!(store.capture("threshold-latest")?.published, "latest closure was not published");
+    retain_cas_object(&root, Digest::blake3(latest_bytes))?;
+    let damaged_home = root.join(CHECKPOINT_DIR).join("damaged-home");
+    fs::rename(root.join("home"), &damaged_home)?;
+
+    let recovered = bootstrap.prepare_with_recovery(installation, cas)?;
+    ensure!(recovered.recovered.iter().any(|recovery| matches!(recovery.cause, RecoveryCause::FactoryReset { .. })), "attempt bound did not force factory: {:?}", recovered.recovered);
+    ensure!(recovered.recovery_failures.iter().any(|failure| failure.kind == RecoveryFailureKind::CheckpointInvalid), "invalid latest closure was not classified");
+    ensure!(root.join("home").join(HOME_READY_FILE).exists() && damaged_home.exists(), "factory or retained home missing");
+    drop(installation_store);
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_restore_intent_is_retained_and_recovery_continues() -> Result<()> {
+    let root = fixture_root("bad-intent")?;
+    let (bootstrap, installation_store) = fixture_installation(&root)?;
+    let installation = installation_store.ledger.ledger_id();
+    let cas = installation_store.cas.as_ref();
+    let baseline = bootstrap.prepare_with_recovery(installation, cas)?;
+    drop(baseline);
+    fs::write(root.join(CHECKPOINT_DIR).join(INTENT_FILE), b"not-json")?;
+    let damaged_home = root.join(CHECKPOINT_DIR).join("damaged-home");
+    fs::rename(root.join("home"), &damaged_home)?;
+
+    let recovered = bootstrap.prepare_with_recovery(installation, cas)?;
+    ensure!(recovered.recovery_failures.iter().any(|failure| failure.kind == RecoveryFailureKind::RestoreInterrupted), "bad intent was not classified: {:?}", recovered.recovery_failures);
+    ensure!(store_checkpoint_pending_absent(&root)?, "bad intent still blocks recovery");
+    ensure!(root.join("home").join(HOME_READY_FILE).exists(), "recovery did not continue after the bad intent");
+    let abandoned = root.join(CHECKPOINT_DIR).join("abandoned-restores");
+    ensure!(fs::read_dir(&abandoned)?.count() >= 2, "intent and reason were not retained");
+    drop(installation_store);
+    Ok(())
+}
+
+fn store_checkpoint_pending_absent(root: &Path) -> Result<bool> {
+    Ok(!root.join(CHECKPOINT_DIR).join(INTENT_FILE).exists())
+}
+
+#[test]
+fn recovery_attempt_bounds_are_rejected_outside_the_supported_range() {
+    for value in [0, shenko_seed::MAX_RECOVERY_CLOSURE_ATTEMPTS + 1] {
+        let config = SeedConfig { recovery_max_closure_attempts: value, ..Default::default() };
+        assert!(Bootstrap::new(config).validate_target().is_err());
+    }
 }
 
 #[cfg(unix)]

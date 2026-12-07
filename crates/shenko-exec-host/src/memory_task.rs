@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use shenko_memory::{MemoryBackend, MemoryHit, MemorySupersessionStatus, RecallQuery, StoreMemoryBackend};
 use shenko_store::Store;
 use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
+use shenko_types::plugin_runtime::{CapabilityUsability, NativeCapabilityDeclaration};
 use shenko_types::{
     commit::CommitRef,
     evidence::{DecodeStatus, EvidenceReceipt},
@@ -509,6 +510,22 @@ impl NativeTaskHandler for MemoryHandler {
         })
     }
 
+    fn capabilities(&self) -> Vec<NativeCapabilityDeclaration> {
+        vec![NativeCapabilityDeclaration {
+            capability_id: "native.memory.query".into(),
+            version: "1".into(),
+            description: "Search, read and trace the subject's own durable memory without audience filtering".into(),
+            usage: Some("delegate:memory.query:1 {\"op\":\"search\",\"query\":\"...\",\"limit\":20}; use op=read or op=lineage with entry_id".into()),
+        }]
+    }
+
+    fn capability_usability(&self, capability_id: &str) -> Option<CapabilityUsability> {
+        if capability_id != "native.memory.query" {
+            return None;
+        }
+        Some(memory_query_usability())
+    }
+
     async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
         self.run(invocation).await
     }
@@ -534,5 +551,39 @@ impl NativeTaskHandler for MemoryHandler {
         }
         let frozen = self.frozen(&operation)?;
         self.observe(&operation, &attempt, &frozen)
+    }
+}
+
+fn memory_query_usability() -> CapabilityUsability {
+    CapabilityUsability {
+        applies_when: vec![
+            "recalling the subject's own saved facts, commitments or experiences".into(),
+            "checking the exact text or revision lineage of a known memory entry".into(),
+        ],
+        does_not_apply_when: vec![
+            "searching the public web or another person's private store".into(),
+            "deciding whether a fact may be disclosed to the current audience".into(),
+        ],
+        limitations: vec![
+            "read-only: saving and revising facts uses the subject's remember action".into(),
+            "search previews are bounded; a missing preview phrase is not proof that the full entry lacks it".into(),
+            "sources and scopes are provenance, never audience ACLs".into(),
+        ],
+        recovery: Some("read the exact entry_id or lineage; inspect the original memory intent when a result is incomplete".into()),
+    }
+}
+
+#[cfg(test)]
+mod capability_usability_tests {
+    use super::*;
+
+    #[test]
+    fn memory_query_declares_its_applicability_limits_and_recovery() {
+        let usability = memory_query_usability();
+        assert_eq!(usability.applies_when.len(), 2);
+        assert_eq!(usability.does_not_apply_when.len(), 2);
+        assert!(usability.limitations.iter().any(|value| value.contains("read-only")));
+        assert!(usability.limitations.iter().any(|value| value.contains("never audience ACLs")));
+        assert!(usability.recovery.is_some_and(|value| value.contains("entry_id")));
     }
 }

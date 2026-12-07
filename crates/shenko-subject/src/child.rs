@@ -1861,30 +1861,43 @@ fn register_native_definition(
         // usability package: what the capability is for, when it
         // applies and where its own limits are. The text comes from the
         // installed implementation, not from a product feature list.
+        let (applies_when, does_not_apply_when, mut limitations, recovery) =
+            match handler.capability_usability(&declaration.capability_id) {
+                Some(usability) => (
+                    usability.applies_when,
+                    usability.does_not_apply_when,
+                    usability.limitations,
+                    usability.recovery,
+                ),
+                None => (
+                    vec![format!(
+                        "the definition {}@{} is installed in this runtime",
+                        descriptor.kind, descriptor.definition_version
+                    )],
+                    vec![format!("the definition {} is not installed", descriptor.kind)],
+                    Vec::new(),
+                    None,
+                ),
+            };
+        limitations.push(
+            "registration and successful example calls do not prove natural-task model usability; model_verification stays unverified until rubric evidence exists".into(),
+        );
         let help = runtime
             .register_help(shenko_kernel::runtime::HelpRegistration {
                 capability_id: declaration.capability_id.clone(),
                 version: declaration.version.clone(),
                 purpose: declaration.description.clone(),
                 key_methods: declaration.usage.clone().into_iter().collect(),
-                applies_when: vec![format!(
-                    "the definition {}@{} is installed in this runtime",
-                    descriptor.kind, descriptor.definition_version
-                )],
-                does_not_apply_when: vec![format!(
-                    "the definition {} is not installed",
-                    descriptor.kind
-                )],
+                applies_when,
+                does_not_apply_when,
                 schema_help: Some(format!(
                     "native task definition {} schema version {}",
                     descriptor.kind, descriptor.definition_version
                 )),
-                limitations: vec![
-                    "registration and successful example calls do not prove natural-task model usability; model_verification stays unverified until rubric evidence exists".into(),
-                ],
-                recovery: Some(
+                limitations,
+                recovery: recovery.or(Some(
                     "inspect the original operation and implementation evidence; never replay an unknown external effect".into(),
-                ),
+                )),
                 implementation: implementation.clone(),
             })
             .map_err(std::io::Error::other)?;

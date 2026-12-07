@@ -341,6 +341,9 @@ pub(crate) async fn dispatch(
             for recovery in &prepared.recovered {
                 println!("Recovered: {recovery}");
             }
+            for failure in &prepared.recovery_failures {
+                println!("Recovery failure: {:?}: {}", failure.kind, failure.detail);
+            }
             let owner_grant = store.get_bootstrap_owner_grant(installation_id)?;
             let view = bootstrap.view(
                 installation_id,
