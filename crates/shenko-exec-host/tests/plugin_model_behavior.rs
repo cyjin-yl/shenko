@@ -141,6 +141,7 @@ async fn drive_until(service: &Arc<NativeChildService>, store: &Arc<Store>, task
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(dead_code)] // Schema admission retains fields that this trial does not branch on.
 struct MemoryInputShape {
     op: String,
     query: Option<String>,
@@ -217,7 +218,7 @@ struct CaseEvidence {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_model_selects_and_executes_memory_query_from_natural_tasks() -> Result<()> {
-    let (Ok(base_url), Ok(model), Some(evidence_root)) = (
+    let (Ok(_base_url), Ok(model), Some(evidence_root)) = (
         std::env::var("SHENKO_LOCAL_MODEL_URL"),
         std::env::var("SHENKO_LOCAL_MODEL"),
         std::env::var_os("SHENKO_PLUGIN_MODEL_EVIDENCE_ROOT"),
