@@ -342,18 +342,18 @@ impl ResourceDomain {
     ///   slots the local dispatch path may still claim right now.
     pub fn compute_budget(&self) -> ComputeBudget {
         let configured = self.admission.capacity().value;
-        let admission_limit = Some(self.admission.admission_limit());
+        let admission_limit = self.admission.admission_limit();
         let active = self.admission.active_count();
         let unknown_charged = self.debt.read().len() as u64;
         let external_enforceable = self.external_reserved_units();
         let external_advisory = self.external_advisory_units();
         let occupied = active.max(unknown_charged);
         let available = configured
-            .map(|_| admission_limit.unwrap_or(0).saturating_sub(occupied).saturating_sub(external_enforceable));
+            .map(|_| admission_limit.saturating_sub(occupied).saturating_sub(external_enforceable));
         ComputeBudget {
             configured,
-            admission_limit,
-            conservative_headroom: configured.unwrap_or(0).saturating_sub(admission_limit.unwrap_or(0)),
+            admission_limit: Some(admission_limit),
+            conservative_headroom: configured.unwrap_or(0).saturating_sub(admission_limit),
             active,
             unknown_charged,
             external_enforceable,
