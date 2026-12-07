@@ -560,6 +560,26 @@ pub const CAP_CHILD_ROLE_FRAME: &str = "cap.child-role-frame";
 /// harness keeps only the bounds that prevent starvation.
 pub const CAP_ATTENTION_POLICY: &str = "cap.attention-policy";
 
+/// The capability contracts whose provider body the harness itself reads.
+///
+/// A revision that changes which version provides one of them changes what
+/// the subject's next step is built from, so it is a self-modification and
+/// leaves a reason-bearing attitude record
+/// (cognition-units spec §57.9).
+pub const HARNESS_READ_CAPABILITIES: [&str; 4] = [
+    CAP_SUBJECT_FRAME,
+    CAP_ATTENTION_POLICY,
+    CAP_IDLE_PERCEPTION,
+    CAP_CHILD_ROLE_FRAME,
+];
+
+/// Whether a version's declarations name a contract the harness reads.
+pub fn reads_harness_capability(provides: &[String]) -> bool {
+    provides
+        .iter()
+        .any(|name| HARNESS_READ_CAPABILITIES.contains(&name.as_str()))
+}
+
 /// The resolution of one capability contract against the installation.
 ///
 /// `Absent` means nothing installed provides it and the compiled fallback
@@ -1396,6 +1416,47 @@ impl CognitionCatalog {
         let mut node = self.node.lock();
         node.handle_unit_request(UnitRequest::Lineage {
             unit_id: unit_id.to_string(),
+        })
+    }
+
+    /// The exact retained bytes of one version, read from the installation
+    /// authority and digest-verified there.
+    ///
+    /// The content identity of a version is its artifact digest, so these are
+    /// the bytes a cognition content record of that version must carry.
+    pub fn version_bytes(
+        &self,
+        unit_id: &str,
+        revision: &str,
+        artifact_digest: &Digest,
+    ) -> Result<Vec<u8>> {
+        let node = self.node.lock();
+        ensure!(
+            node.retained_unit_fact(unit_id, revision, artifact_digest)?
+                .is_some(),
+            "unit '{unit_id}' has no retained revision '{revision}' with artifact {artifact_digest}"
+        );
+        node.unit_object_bytes(artifact_digest)
+    }
+
+    /// Return to a retained version of one unit, as a step appended to the
+    /// version chain.
+    ///
+    /// The installation authority owns the selection: it appends the step and
+    /// keeps every retained version, artifact and record
+    /// (cognition-units spec §51.4). Why the subject returns is
+    /// recorded as its attitude, not here.
+    pub fn rollback_version(
+        &self,
+        unit_id: &str,
+        revision: &str,
+        artifact_digest: &Digest,
+    ) -> Result<Value> {
+        let mut node = self.node.lock();
+        node.handle_unit_request(UnitRequest::RollbackVersion {
+            unit_id: unit_id.to_string(),
+            revision: revision.to_string(),
+            artifact_digest: artifact_digest.clone(),
         })
     }
 }
