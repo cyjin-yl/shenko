@@ -12,7 +12,7 @@ use shenko_wasm::{
 };
 pub use shenko_wasm::HOME_GUEST_PATH;
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,6 +21,8 @@ pub const HOME_MANIFEST_FILE: &str = "home-manifest.json";
 pub const HOME_READY_FILE: &str = ".shenko-home-ready";
 pub const HOME_READY_BODY: &str = "shenko-home-v1\n";
 pub const MEMORY_GUEST_PATH: &str = "/memory";
+pub const DEFAULT_RECOVERY_MAX_CLOSURE_ATTEMPTS: usize = 2;
+pub const MAX_RECOVERY_CLOSURE_ATTEMPTS: usize = 8;
 
 /// This real WASI preview1 command is part of the seed closure sealed into CAS.
 /// It checks both preopens, creates or rewrites one fixed persistent home
@@ -87,6 +89,8 @@ pub struct SeedConfig {
     pub data_dir: PathBuf,
     pub agent_name: Option<String>,
     pub napcat_ws_url: Option<String>,
+    /// Maximum checkpoint restore attempts before the factory fallback.
+    pub recovery_max_closure_attempts: usize,
 }
 
 impl Default for SeedConfig {
@@ -97,6 +101,7 @@ impl Default for SeedConfig {
                 .join("shenko"),
             agent_name: None,
             napcat_ws_url: None,
+            recovery_max_closure_attempts: DEFAULT_RECOVERY_MAX_CLOSURE_ATTEMPTS,
         }
     }
 }
@@ -173,7 +178,8 @@ impl HomeManifest {
 
 /// Why a home in the incomplete `preparing` state was treated as this seed's
 /// own interrupted first start rather than as unexplained damage.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RecoveryCause {
     /// The seed's guest probe created its readiness file but the process
     /// stopped before the guest wrote the complete `HOME_READY_BODY`. The
@@ -190,7 +196,40 @@ pub enum RecoveryCause {
         head: shenko_types::object::Digest,
         written: usize,
         removed: usize,
+        selection: CheckpointSelection,
     },
+    /// No verified closure was usable. The damaged manifest and mounts were
+    /// retained under the checkpoint root before a fresh seed home was made.
+    FactoryReset {
+        backup_dir: PathBuf,
+        preserved: Vec<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointSelection {
+    Latest,
+    LastKnownGood,
+    Resumed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryFailureKind {
+    CheckpointMissing,
+    CheckpointJournalUnreadable,
+    CheckpointInvalid,
+    RestoreInterrupted,
+    RestoreFailed,
+    CheckpointPublishFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RecoveryFailure {
+    pub kind: RecoveryFailureKind,
+    pub checkpoint: Option<shenko_types::object::Digest>,
+    pub detail: String,
 }
 
 /// A recovery this seed actually performed on its own first-start closure.
@@ -201,7 +240,7 @@ pub enum RecoveryCause {
 /// an external effect. Durable facts outside the home (ledger, inbox/outbox,
 /// sent messages, remote writes) are untouched, so a file-level recovery is
 /// not a rollback of anything that already left the sandbox.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HomeRecovery {
     /// The persisted state the home was in when the interruption was found.
     pub from_state: HomeState,
@@ -225,13 +264,21 @@ impl std::fmt::Display for HomeRecovery {
                 head,
                 written,
                 removed,
+                selection,
             } => write!(
                 f,
-                "checkpoint_restore from {:?}: restored {checkpoint} ({} written, {} removed, safety {safety}, head {head}) into {}",
+                "checkpoint_restore({selection:?}) from {:?}: restored {checkpoint} ({} written, {} removed, safety {safety}, head {head}) into {}",
                 self.from_state,
                 written,
                 removed,
                 self.rematerialized.join(", ")
+            ),
+            RecoveryCause::FactoryReset { backup_dir, preserved } => write!(
+                f,
+                "factory_reset from {:?}: retained {} paths under {}",
+                self.from_state,
+                preserved.len(),
+                backup_dir.display(),
             ),
         }
     }
@@ -304,6 +351,9 @@ pub struct PreparedHome {
     pub tools_root: PathBuf,
     /// Recoveries this attempt completed; empty for a clean start or resume.
     pub recovered: Vec<HomeRecovery>,
+    /// Failed stages that led to a later successful stage. They are never
+    /// rewritten as successful recoveries.
+    pub recovery_failures: Vec<RecoveryFailure>,
 }
 
 impl PreparedHome {
@@ -417,6 +467,10 @@ impl Bootstrap {
     /// Reject a foreign data target before Store::open adds installation files.
     /// Existing installations are resumed by their persistent ledger identity.
     pub fn validate_target(&self) -> Result<()> {
+        ensure!(
+            (1..=MAX_RECOVERY_CLOSURE_ATTEMPTS).contains(&self.config.recovery_max_closure_attempts),
+            "recovery_max_closure_attempts must be 1..={MAX_RECOVERY_CLOSURE_ATTEMPTS}"
+        );
         let root = &self.config.data_dir;
         if root.exists() && !root.is_dir() {
             bail!("DATA_PATH_CONFLICT: {} is not a directory", root.display());
@@ -429,7 +483,9 @@ impl Bootstrap {
         if !manifest_exists && !store_exists {
             for entry in fs::read_dir(root)? {
                 let name = entry?.file_name();
-                if name != "home" && name != "memory" && name != TOOL_DIR_NAME {
+                if name != "home" && name != "memory" && name != TOOL_DIR_NAME
+                    && name != shenko_wasm::checkpoint::CHECKPOINT_DIR
+                {
                     bail!(
                         "DATA_PATH_CONFLICT: unrecognized data in {}; choose a new path or import explicitly",
                         root.display()
@@ -715,6 +771,7 @@ impl Bootstrap {
             runtime,
             tools_root: root.join(TOOL_DIR_NAME),
             recovered,
+            recovery_failures: Vec::new(),
         })
     }
 
@@ -791,28 +848,121 @@ impl Bootstrap {
         };
         let root = installation_root(&self.config.data_dir)?;
         let store = checkpoint_store(cas, &root, installation_id)?;
-        let (target, resumed) = match store.pending_restore()? {
-            // An earlier restore was interrupted. A restore is a full-view
-            // application, so re-applying the same closure is the safe resume;
-            // the intent that named it is still the record of what was happening.
-            Some(intent) => (store.manifest(&intent.checkpoint)?, true),
-            None => match store.latest()? {
-                Some(manifest) => (manifest, false),
-                None => {
-                    return Err(error.context(format!(
-                        "no published home checkpoint closure exists, so this damage cannot be recovered from an LKG/factory closure: {damage}"
-                    )));
+        let mut failures = Vec::new();
+        let mut attempts = 0usize;
+        let max_attempts = self.config.recovery_max_closure_attempts;
+
+        match store.pending_restore() {
+            Ok(Some(intent)) => {
+                attempts += 1;
+                let target = store.manifest(&intent.checkpoint).and_then(|manifest| {
+                    store.verify(&manifest)?;
+                    Ok(manifest)
+                });
+                match target {
+                    Ok(manifest) => {
+                        match store.restore(&manifest, &format!("resume interrupted restore after {damage}")) {
+                            Ok(receipt) => return self.restored_home(
+                                installation_id, &store, &damage, receipt,
+                                CheckpointSelection::Resumed, failures,
+                            ),
+                            Err(restore_error) => failures.push(RecoveryFailure {
+                                kind: RecoveryFailureKind::RestoreFailed,
+                                checkpoint: Some(intent.checkpoint),
+                                detail: format!("{restore_error:#}"),
+                            }),
+                        }
+                    }
+                    Err(verify_error) => failures.push(RecoveryFailure {
+                        kind: RecoveryFailureKind::RestoreInterrupted,
+                        checkpoint: Some(intent.checkpoint),
+                        detail: format!("{verify_error:#}"),
+                    }),
                 }
-            },
+                let detail = failures.last().map(|failure| failure.detail.as_str()).unwrap_or("invalid interrupted restore");
+                store.abandon_pending_restore(detail)?;
+            }
+            Ok(None) => {}
+            Err(intent_error) => {
+                let detail = format!("{intent_error:#}");
+                failures.push(RecoveryFailure {
+                    kind: RecoveryFailureKind::RestoreInterrupted,
+                    checkpoint: None,
+                    detail: detail.clone(),
+                });
+                store.abandon_pending_restore(&detail)?;
+            }
+        }
+
+        let journal = match store.journal() {
+            Ok(journal) => journal,
+            Err(journal_error) => {
+                failures.push(RecoveryFailure {
+                    kind: RecoveryFailureKind::CheckpointJournalUnreadable,
+                    checkpoint: None,
+                    detail: format!("{journal_error:#}"),
+                });
+                Vec::new()
+            }
         };
-        let reason = if resumed {
-            format!("resume interrupted restore after {damage}")
-        } else {
-            format!("recover: {damage}")
-        };
-        let receipt = store.restore(&target, &reason).with_context(|| {
-            format!("recover the persistent home from checkpoint closure: {damage}")
-        })?;
+        if journal.is_empty() && !failures.iter().any(|failure| failure.kind == RecoveryFailureKind::CheckpointJournalUnreadable) {
+            failures.push(RecoveryFailure {
+                kind: RecoveryFailureKind::CheckpointMissing,
+                checkpoint: None,
+                detail: "no published home checkpoint closure exists".into(),
+            });
+        }
+        let latest = store.head().ok().flatten();
+        for manifest in journal.iter().rev().take(max_attempts.saturating_sub(attempts)) {
+            let checkpoint = match store.id(manifest) {
+                Ok(checkpoint) => checkpoint,
+                Err(identity_error) => {
+                    failures.push(RecoveryFailure {
+                        kind: RecoveryFailureKind::CheckpointInvalid,
+                        checkpoint: None,
+                        detail: format!("{identity_error:#}"),
+                    });
+                    continue;
+                }
+            };
+            match store.verify(manifest) {
+                Ok(_) => match store.restore(manifest, &format!("recover: {damage}")) {
+                    Ok(receipt) => {
+                        let selection = if latest == Some(checkpoint) {
+                            CheckpointSelection::Latest
+                        } else {
+                            CheckpointSelection::LastKnownGood
+                        };
+                        return self.restored_home(
+                            installation_id, &store, &damage, receipt,
+                            selection, failures,
+                        );
+                    }
+                    Err(restore_error) => failures.push(RecoveryFailure {
+                        kind: RecoveryFailureKind::RestoreFailed,
+                        checkpoint: Some(checkpoint),
+                        detail: format!("{restore_error:#}"),
+                    }),
+                },
+                Err(verify_error) => failures.push(RecoveryFailure {
+                    kind: RecoveryFailureKind::CheckpointInvalid,
+                    checkpoint: Some(checkpoint),
+                    detail: format!("{verify_error:#}"),
+                }),
+            }
+        }
+        self.factory_home(installation_id, &store, &damage, failures)
+    }
+
+    fn restored_home(
+        &self,
+        installation_id: EntityId,
+        store: &HomeCheckpointStore<'_>,
+        damage: &HomeDamage,
+        receipt: shenko_wasm::checkpoint::RestoreReceipt,
+        selection: CheckpointSelection,
+        failures: Vec<RecoveryFailure>,
+    ) -> Result<PreparedHome> {
         let mut prepared = self.prepare(installation_id).with_context(|| {
             format!(
                 "restored closure {} (safety {}) but the home still does not admit",
@@ -827,15 +977,81 @@ impl Bootstrap {
                 head: receipt.head,
                 written: receipt.written,
                 removed: receipt.removed,
+                selection,
             },
-            rematerialized: store
-                .guest_paths()
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
+            rematerialized: store.guest_paths().into_iter().map(str::to_string).collect(),
         });
+        prepared.recovery_failures = failures;
+        record_recovery_receipt(store, installation_id, prepared.recovered.last().context("recovery receipt")?, &prepared.recovery_failures)?;
         Ok(prepared)
     }
+
+    fn factory_home(
+        &self,
+        installation_id: EntityId,
+        store: &HomeCheckpointStore<'_>,
+        damage: &HomeDamage,
+        mut failures: Vec<RecoveryFailure>,
+    ) -> Result<PreparedHome> {
+        let root = installation_root(&self.config.data_dir)?;
+        let backup_dir = store.record_dir().join("factory-backups").join(EntityId::new().to_string());
+        fs::create_dir_all(&backup_dir)?;
+        let mut moved = Vec::new();
+        for name in [HOME_MANIFEST_FILE, "home", "memory"] {
+            let source = root.join(name);
+            if !source.exists() {
+                continue;
+            }
+            let target = backup_dir.join(name);
+            if let Err(error) = fs::rename(&source, &target) {
+                for (original, retained) in moved.into_iter().rev() {
+                    let _ = fs::rename(retained, original);
+                }
+                return Err(error).with_context(|| format!("retain damaged {name} before factory reset"));
+            }
+            moved.push((source, target));
+        }
+        let preserved = moved.iter().map(|(_, retained)| retained.clone()).collect();
+        let mut prepared = self.prepare(installation_id).with_context(|| {
+            format!("factory reset after {damage} did not produce a bootable seed home")
+        })?;
+        match store.capture("factory-recovery") {
+            Ok(_) => {}
+            Err(error) => failures.push(RecoveryFailure {
+                kind: RecoveryFailureKind::CheckpointPublishFailed,
+                checkpoint: None,
+                detail: format!("{error:#}"),
+            }),
+        }
+        prepared.recovered.push(HomeRecovery {
+            from_state: damage.state,
+            cause: RecoveryCause::FactoryReset { backup_dir, preserved },
+            rematerialized: store.guest_paths().into_iter().map(str::to_string).collect(),
+        });
+        prepared.recovery_failures = failures;
+        record_recovery_receipt(store, installation_id, prepared.recovered.last().context("recovery receipt")?, &prepared.recovery_failures)?;
+        Ok(prepared)
+    }
+}
+
+fn record_recovery_receipt(
+    store: &HomeCheckpointStore<'_>,
+    installation_id: EntityId,
+    recovery: &HomeRecovery,
+    failures: &[RecoveryFailure],
+) -> Result<()> {
+    let path = store.record_dir().join("recovery-receipts.jsonl");
+    let mut line = serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "installation_id": installation_id,
+        "recovery": recovery,
+        "failures": failures,
+    }))?;
+    line.push(b'\n');
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    file.write_all(&line)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 /// The installation directory, canonical when it already exists.

@@ -211,13 +211,22 @@
    "confidence": "high",
    "evidence": [
     "crates/shenko-seed/src/bootstrap.rs:113 pub enum CheckpointLevel { FilesAndMetadata } (live WASM memory, model KV and sockets explicitly not captured); :257 pub struct HomeDamage; :978 pub fn validate_home_for_exec",
-    "crates/shenko-seed/src/bootstrap.rs recover_damaged_home — restores the latest published closure, resumes an interrupted restore from its recorded intent, then re-prepares the home automatically at bootstrap",
+    "crates/shenko-seed/src/bootstrap.rs recover_damaged_home — resumes a valid interrupted intent, verifies journal candidates newest-first, selects Latest or LastKnownGood within SeedConfig.recovery_max_closure_attempts (default 2, range 1..=8), then falls back to a retained factory home",
     "crates/shenko-update/src/slots.rs:32 pub struct SlotLayout (A/B slot layout)",
-    "tests: crates/shenko-seed/tests/home_checkpoint_recovery.rs:177 lost_persistent_home_is_restored_from_the_published_closure, :286 damage_without_a_published_closure_stays_unrecovered, :325 corrupt_closure_refuses_the_restore_and_keeps_the_damage, :423 an_interrupted_restore_resumes_the_closure_its_intent_names; tests/home_recovery.rs:269 exec_admission_refuses_an_unfinished_home_and_names_losses",
-    "no health-check classification (core dead / single worker crash / bad package / read-only filesystem / external service unreachable), no failure-threshold policy and no last-known-good -> factory fallback chain exists"
+    "tests: crates/shenko-seed/tests/home_checkpoint_recovery.rs covers lost-home restore, no-closure factory, corrupt-closure factory, LKG fallback, configured attempt bound, unreadable restore intent, interrupted-intent resume, symlink refusal and invalid bounds; tests/home_recovery.rs exec_admission_refuses_an_unfinished_home_and_names_losses",
+    "crates/shenko-wasm/src/checkpoint.rs id and abandon_pending_restore retain content identity and unusable intents; bootstrap appends recovery-receipts.jsonl with selection and failed stages, while factory-backups and abandoned-restores retain original bytes"
    ],
-   "acceptance_cases": [],
-   "gap": "Needs the §10.4 recovery ladder — failure classification, a configured failure threshold, and a last-known-good then factory fallback — because today a damaged home with no published closure stays unrecovered instead of reaching an initial bootable environment."
+   "acceptance_cases": [
+    "crates/shenko-seed/tests/home_checkpoint_recovery.rs#lost_persistent_home_is_restored_from_the_published_closure",
+    "crates/shenko-seed/tests/home_checkpoint_recovery.rs#damage_without_a_published_closure_reaches_a_retained_factory_home",
+    "crates/shenko-seed/tests/home_checkpoint_recovery.rs#corrupt_closure_is_classified_before_factory_fallback",
+    "crates/shenko-seed/tests/home_checkpoint_recovery.rs#a_corrupt_latest_closure_falls_back_to_the_last_known_good",
+    "crates/shenko-seed/tests/home_checkpoint_recovery.rs#the_configured_attempt_bound_can_force_factory_instead_of_lkg",
+    "crates/shenko-seed/tests/home_checkpoint_recovery.rs#an_unreadable_restore_intent_is_retained_and_recovery_continues",
+    "crates/shenko-seed/tests/home_checkpoint_recovery.rs#an_interrupted_restore_resumes_the_closure_its_intent_names",
+    "crates/shenko-seed/tests/home_checkpoint_recovery.rs#recovery_attempt_bounds_are_rejected_outside_the_supported_range"
+   ],
+   "gap": "The home checkpoint recovery ladder is implemented and natively verified. Broader §10.4 health-check classification for core death, worker crash, bad package, read-only filesystem and unreachable external services remains outside this slice."
   },
   {
    "id": "R013",
