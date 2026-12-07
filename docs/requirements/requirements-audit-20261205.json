@@ -1787,10 +1787,20 @@
     "crates/shenko-store/src/memory.rs:38 MemoryQueryFilter { agent_id, knowledge_kinds, scopes, include_retired } — no audience, channel or group filter; :58 MemoryEntry keeps an open knowledge kind (including 'commitment'), source, applicability, scope, deleted and superseded_by; :1288 search_memory",
     "no intimacy, trust score or relationship-card injection exists anywhere (grep); the only mentions are explicit notes that admin is owner-set and unrelated to intimacy (crates/shenko-exec-host/src/person_task.rs:777, :804, :825, :1182)",
     "crates/shenko-context-policy has no audience-based filtering (only conflict grouping and window coalescing)",
-    "tests: crates/shenko-store/tests/memory_search.rs and the memory unit tests at crates/shenko-store/src/memory.rs:1607"
+    "tests: crates/shenko-store/tests/memory_search.rs and the memory unit tests at crates/shenko-store/src/memory.rs:1607",
+    "subject [remember] accepts optional knowledge_kind, applicability, sources and supersedes_entry_id while plain text and legacy decisions keep their shape; crates/shenko-subject/src/output.rs and loop_runner.rs persist the metadata",
+    "crates/shenko-store/src/intents.rs validates and stores subject memory provenance, then settles the entry and supersession in one transaction; memory_receipt_resolves_the_same_raw_call_after_reopen verifies both revisions after reopen",
+    "crates/shenko-memory/src/memory_store.rs retains sources through acceptance, queued processing and durable recovery; confidentiality_recall verifies recall from another context and later revision",
+    "scripts/check_memory_audience_boundary.py guards MemoryQueryFilter, SQL recall, RecallQuery, native MemoryInput and UI MemoryQuery; CI runs it in kernel-boundary"
    ],
-   "acceptance_cases": [],
-   "gap": "The property holds only by absence: no test or receipt shows a private fact staying recallable while the subject faces another audience, nothing records a secrecy request as a sourced social fact the subject later re-judges, and no guard prevents an audience filter or intimacy score from being added silently."
+   "acceptance_cases": [
+    "crates/shenko-subject/src/output.rs#remember_keeps_provenance_without_turning_it_into_an_audience_filter",
+    "crates/shenko-subject/src/output.rs#plain_remember_and_legacy_memory_intent_keep_their_shape",
+    "crates/shenko-store/tests/store_roundtrip.rs#memory_receipt_resolves_the_same_raw_call_after_reopen",
+    "crates/shenko-memory/tests/confidentiality_recall.rs#confidentiality_remains_recallable_and_can_be_revised_from_another_context",
+    "scripts/check_memory_audience_boundary.py"
+   ],
+   "gap": "Mechanism and regression guards now exist. Real-model evidence is still missing: the subject must choose to record a confidentiality request, recall it in another audience context, and make a defensible disclosure or secrecy decision without a hard-coded filter."
   },
   {
    "id": "R105",

@@ -220,6 +220,10 @@ fn attach_memory_save(
         kind: MemoryIntentKind::Save,
         scope: MEMORY_SCOPE.to_string(),
         content_ref: Some(content_ref),
+        supersedes_entry_id: None,
+        knowledge_kind: None,
+        applicability: None,
+        sources: Vec::new(),
     });
     step.decision_ref = Some(
         store

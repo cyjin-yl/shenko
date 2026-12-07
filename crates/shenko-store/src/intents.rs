@@ -51,6 +51,25 @@ fn memory_intent_operation(kind: MemoryIntentKind) -> &'static str {
     }
 }
 
+fn validate_memory_metadata(intent: &MemoryIntent) -> Result<(), ShenkoError> {
+    if intent.knowledge_kind.as_ref().is_some_and(|kind| {
+        kind.trim().is_empty() || kind.len() > 64
+    }) {
+        return Err(ShenkoError::conflict("memory knowledge_kind must be 1..=64 bytes"));
+    }
+    if intent.applicability.as_ref().is_some_and(|value| value.len() > 1024) {
+        return Err(ShenkoError::conflict("memory applicability exceeds 1024 bytes"));
+    }
+    if intent.sources.len() > 16
+        || intent.sources.iter().any(|source| source.trim().is_empty() || source.len() > 512)
+    {
+        return Err(ShenkoError::conflict(
+            "memory sources allow at most 16 non-empty 512-byte references",
+        ));
+    }
+    Ok(())
+}
+
 /// Validate the dedicated subject representation before changing either row.
 /// Missing or unusable request bindings are local refusals; database failures
 /// still abort the transaction rather than being reported as a settled item.
@@ -77,7 +96,10 @@ fn subject_memory_entry(
     let request = stored.record;
     if request.kind != MEMORY_OP_SAVE || request.state != "accepted"
         || request.agent_id.to_string() != agent || request.entry_id != Some(id)
-        || request.scope != intent.scope || request.supersedes_entry_id.is_some()
+        || request.scope != intent.scope || request.supersedes_entry_id != intent.supersedes_entry_id
+        || request.knowledge_kind != intent.knowledge_kind.as_deref().unwrap_or("note")
+        || request.applicability != intent.applicability
+        || request.sources != intent.sources
         || request.base_revision.is_some()
     {
         return Err(ShenkoError::conflict("subject memory request binding differs"));
@@ -101,10 +123,15 @@ fn subject_memory_entry(
     Ok(MemoryEntry {
         entry_id: id, agent_id: request.agent_id, kind: request.knowledge_kind,
         content: request.content, scope: request.scope,
-        source: Some(format!("subject-intent:{id}")), source_ref: None,
+        source: Some(if intent.sources.is_empty() {
+            format!("subject-intent:{id}")
+        } else {
+            intent.sources.join(",")
+        }), source_ref: None,
         applicability: request.applicability, confidence: request.confidence,
         record_revision: 0, created_at_ms: request.created_at_ms, updated_commit_seq: None,
-        deleted: false, superseded_by: None, supersedes: None, git_commit: None, git_path: None,
+        deleted: false, superseded_by: None, supersedes: request.supersedes_entry_id,
+        git_commit: None, git_path: None,
     })
 }
 
@@ -196,6 +223,7 @@ impl Store {
             Ok(())
         };
         for intent in &decision.memory_intents {
+            validate_memory_metadata(intent)?;
             insert(
                 intent.intent_id,
                 "memory",
@@ -218,8 +246,8 @@ impl Store {
                 // and there is intentionally no library binding sidecar —
                 // the subject settles its own memory in one ledger
                 // transaction (dedicated representation).
-                tx.execute("INSERT INTO memory_intents(intent_id,agent_id,kind,knowledge_kind,scope,content,content_ref,entry_id,state,created_at_ms,updated_at_ms) VALUES(?1,?2,'save','note',?3,?4,?5,?1,'accepted',?6,?6)",
-                    params![intent.intent_id.to_string(),head.agent_id.to_string(),intent.scope,content,object.locator,chrono::Utc::now().timestamp_millis()]).map_err(|e|ShenkoError::storage(e.to_string()))?;
+                tx.execute("INSERT INTO memory_intents(intent_id,agent_id,kind,knowledge_kind,scope,content,content_ref,entry_id,supersedes_entry_id,applicability,sources,state,created_at_ms,updated_at_ms) VALUES(?1,?2,'save',?3,?4,?5,?6,?1,?7,?8,?9,'accepted',?10,?10)",
+                    params![intent.intent_id.to_string(),head.agent_id.to_string(),intent.knowledge_kind.as_deref().unwrap_or("note"),intent.scope,content,object.locator,intent.supersedes_entry_id.map(|id|id.to_string()),intent.applicability,serde_json::to_string(&intent.sources)?,chrono::Utc::now().timestamp_millis()]).map_err(|e|ShenkoError::storage(e.to_string()))?;
             }
         }
         for intent in &decision.delegated_task_intents {
@@ -1095,12 +1123,7 @@ impl Store {
                 };
                 // The dedicated subject binding was checked above, including
                 // the sealed bytes. It intentionally has no library sidecar.
-                Store::write_memory_entry(&tx, &entry, None, seq)?;
-                ensure!(tx.execute(
-                    "UPDATE memory_intents SET state='committed',reason=NULL,updated_at_ms=?2
-                     WHERE intent_id=?1 AND state='accepted'",
-                    params![id.to_string(), chrono::Utc::now().timestamp_millis()],
-                )? == 1, "stale_memory_intent");
+                Store::write_memory_entry(&tx, &entry, Some(id), seq)?;
                 ensure!(tx.execute(
                     "UPDATE subject_intents SET state='settled',owner=?2,revision=revision+1,updated_seq=?3,result_ref=?4
                      WHERE intent_id=?1 AND state='ready' AND revision=?5",

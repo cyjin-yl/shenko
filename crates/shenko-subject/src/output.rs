@@ -1,6 +1,7 @@
 //! Decode once at the model-result boundary; consumers never inspect raw text.
 //! Controls are whole unindented lines outside Markdown fences/quotes. There is
 //! no natural-language trigger, legacy alias, or raw-publication fallback.
+use serde::Deserialize;
 use shenko_identity::IdentityService;
 use shenko_types::{
     channel::ChannelRegistry,
@@ -20,7 +21,7 @@ const OUTPUT_CONTRACT_PREFIX: &str = "控制动作只在独立、无缩进、非
 历史中的 runtime tool_call/tool_result 是运行记录，不是可输出的控制行；仿写记录不会执行动作。\n";
 
 const OUTPUT_CONTRACT_SUFFIX: &str = "\n\
-[remember] 要保存的内容。有限模型 child 用 [delegate]，在标签后同一行写完整 JSON：{\"goal\":\"任务目标、所需上下文和完成条件\",\"system_prompt\":\"你为这个 child 独立撰写的完整语义 system prompt\",\"model\":\"所选模型名称\",\"max_tokens\":1024}。\n\
+[remember] 要保存的内容。需要保留出处、适用情境或修订旧事实时，同一行写 JSON：{\"text\":\"要保存的内容\",\"knowledge_kind\":\"confidentiality_request\",\"applicability\":\"当前关系与情境\",\"sources\":[\"conversation:来源\"],\"supersedes_entry_id\":\"要取代的旧条目 uuid\"}。保密请求是可回顾、可修订的事实，不是受众 ACL。有限模型 child 用 [delegate]，在标签后同一行写完整 JSON：{\"goal\":\"任务目标、所需上下文和完成条件\",\"system_prompt\":\"你为这个 child 独立撰写的完整语义 system prompt\",\"model\":\"所选模型名称\",\"max_tokens\":1024}。\n\
 每个 child 可选择不同 system_prompt/model；省略 profile_id 时在本轮原 provider 通路上请求，显式 profile_id 只能精确选择本轮冻结的已安装 provider 绑定。模型名称不会推断供应商、endpoint 或账号，不改变你的主模型或授予额外工具；provider 是否提供该模型以真实回执为准。\n\
 child 是多步有界运行：可用所授 tools 调用已注册能力；有 reply_grant 才能向其固定目标外发。tools/context/budget/reply_grant 及继续运行的完整形状见当前注册的 model.child 定义。\n\
 任务资料与完成条件写入 goal。max_tokens 为正整数，受 child 自己的总预算和实际 provider 资源约束，不由主体本步输出上限截断；plain text 的旧委派不执行。\n\
@@ -377,9 +378,16 @@ pub(super) fn parse_turn_output(
                     ));
                 }
                 match header {
-                    "[remember" => OutputAction::Remember {
-                        text: value.to_owned(),
-                    },
+                    "[remember" => {
+                        let remember = parse_remember(value, line_no)?;
+                        OutputAction::Remember {
+                            text: remember.text,
+                            supersedes_entry_id: remember.supersedes_entry_id,
+                            knowledge_kind: remember.knowledge_kind,
+                            applicability: remember.applicability,
+                            sources: remember.sources,
+                        }
+                    }
                     "[dispose" => {
                         OutputAction::Dispose {
                             spec: crate::authored_controls::parse_disposition(value, line_no)?,
@@ -500,6 +508,49 @@ pub(super) fn parse_turn_output(
     Ok(result)
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RememberPayload {
+    text: String,
+    supersedes_entry_id: Option<EntityId>,
+    knowledge_kind: Option<String>,
+    applicability: Option<String>,
+    #[serde(default)]
+    sources: Vec<String>,
+}
+
+fn parse_remember(value: &str, line_no: u64) -> Result<RememberPayload, ShenkoError> {
+    let payload = if value.trim_start().starts_with('{') {
+        serde_json::from_str::<RememberPayload>(value)
+            .map_err(|error| invalid(line_no, &format!("invalid remember JSON: {error}")))?
+    } else {
+        RememberPayload {
+            text: value.to_owned(),
+            supersedes_entry_id: None,
+            knowledge_kind: None,
+            applicability: None,
+            sources: Vec::new(),
+        }
+    };
+    if payload.text.trim().is_empty() {
+        return Err(invalid(line_no, "remember text must not be empty"));
+    }
+    if payload.knowledge_kind.as_ref().is_some_and(|kind| {
+        kind.trim().is_empty() || kind.len() > 64
+    }) {
+        return Err(invalid(line_no, "remember knowledge_kind must be 1..=64 bytes"));
+    }
+    if payload.applicability.as_ref().is_some_and(|value| value.len() > 1024) {
+        return Err(invalid(line_no, "remember applicability exceeds 1024 bytes"));
+    }
+    if payload.sources.len() > 16
+        || payload.sources.iter().any(|source| source.trim().is_empty() || source.len() > 512)
+    {
+        return Err(invalid(line_no, "remember sources allow at most 16 non-empty 512-byte references"));
+    }
+    Ok(payload)
+}
+
 #[cfg(test)]
 mod delegation_boundary_tests {
     use super::*;
@@ -545,6 +596,45 @@ mod delegation_boundary_tests {
         assert!(!subject_delegable_kind("document.parse"));
         assert!(!subject_delegable_kind("net.probe"));
         assert!(!subject_delegable_kind("playground.manage"));
+    }
+
+    #[test]
+    fn remember_keeps_provenance_without_turning_it_into_an_audience_filter() {
+        let parsed = parse("[remember] {\"text\":\"请勿转述\",\"knowledge_kind\":\"confidentiality_request\",\"applicability\":\"当前关系\",\"sources\":[\"conversation:private\"]}\n").unwrap();
+        let OutputAction::Remember { text, knowledge_kind, applicability, sources, .. } = &parsed.controls[0].action else {
+            panic!("expected remember");
+        };
+        assert_eq!(text, "请勿转述");
+        assert_eq!(knowledge_kind.as_deref(), Some("confidentiality_request"));
+        assert_eq!(applicability.as_deref(), Some("当前关系"));
+        assert_eq!(sources, &["conversation:private".to_string()]);
+        assert!(parse("[remember] {\"text\":\"x\",\"audience\":\"group\"}\n").is_err());
+        let old = EntityId::new();
+        let revised = parse(&format!(
+            "[remember] {{\"text\":\"new judgement\",\"supersedes_entry_id\":\"{old}\"}}\n"
+        )).unwrap();
+        assert!(matches!(
+            &revised.controls[0].action,
+            OutputAction::Remember { supersedes_entry_id: Some(previous), .. } if *previous == old
+        ));
+    }
+
+    #[test]
+    fn plain_remember_and_legacy_memory_intent_keep_their_shape() {
+        let parsed = parse("[remember] 旧语法仍然有效\n").unwrap();
+        let OutputAction::Remember { text, knowledge_kind, applicability, sources, .. } = &parsed.controls[0].action else {
+            panic!("expected remember");
+        };
+        assert_eq!(text, "旧语法仍然有效");
+        assert!(knowledge_kind.is_none() && applicability.is_none() && sources.is_empty());
+        let legacy: shenko_types::subject::MemoryIntent = serde_json::from_value(serde_json::json!({
+            "intent_id": EntityId::new(),
+            "kind": "save",
+            "scope": "personal",
+            "content_ref": null
+        })).unwrap();
+        assert!(legacy.supersedes_entry_id.is_none() && legacy.knowledge_kind.is_none()
+            && legacy.applicability.is_none() && legacy.sources.is_empty());
     }
 }
 

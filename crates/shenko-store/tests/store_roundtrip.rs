@@ -687,6 +687,10 @@ fn memory_receipt_resolves_the_same_raw_call_after_reopen() -> Result<()> {
         "memory", "text", 1).unwrap().object;
     decision.memory_intents = vec![MemoryIntent {
         intent_id, kind: MemoryIntentKind::Save, scope: "subject".into(), content_ref: Some(content),
+        supersedes_entry_id: None,
+        knowledge_kind: Some("confidentiality_request".into()),
+        applicability: Some("current relationship; subject may revise".into()),
+        sources: vec!["conversation:private-room".into()],
     }];
     step.decision_ref = Some(store.cas.seal_object(&serde_json::to_vec(&decision).unwrap(),
         "application/json", "decisions", "StepDecision", 8).unwrap().object);
@@ -698,8 +702,48 @@ fn memory_receipt_resolves_the_same_raw_call_after_reopen() -> Result<()> {
     store.start_subject_dispatcher().unwrap();
     assert_eq!(store.settle_subject_memory().unwrap(), 1);
     drop(history);
+
+    let (revised_head, revised_planned) = store.load_subject(agent).unwrap();
+    let revised_result = recorded_result(&store, &revised_head, revised_planned)?;
+    let revised_next = EntityId::new();
+    let mut revised_step = committed_candidate(&store, revised_result, revised_next);
+    let mut revised_decision: StepDecision = serde_json::from_slice(
+        &store.cas.read_object(&revised_step.decision_ref.as_ref().unwrap().digest).unwrap(),
+    ).unwrap();
+    let revised_id = EntityId::new();
+    let revised_content = store.cas.seal_object(
+        b"now the subject permits this retelling",
+        "text/plain", "memory", "text", 1,
+    ).unwrap().object;
+    revised_decision.memory_intents = vec![MemoryIntent {
+        intent_id: revised_id,
+        kind: MemoryIntentKind::Save,
+        scope: "personal".into(),
+        content_ref: Some(revised_content),
+        supersedes_entry_id: Some(intent_id),
+        knowledge_kind: Some("confidentiality_request".into()),
+        applicability: Some("later judgement".into()),
+        sources: vec!["conversation:later-private-room".into()],
+    }];
+    revised_step.decision_ref = Some(store.cas.seal_object(
+        &serde_json::to_vec(&revised_decision).unwrap(),
+        "application/json", "decisions", "StepDecision", 8,
+    ).unwrap().object);
+    store.commit_step_and_advance_head(&revised_step, &revised_head, revised_next).unwrap();
+    assert_eq!(store.settle_subject_memory().unwrap(), 1);
+    assert_eq!(store.memory_entry(intent_id).unwrap().unwrap().superseded_by, Some(revised_id));
+    assert_eq!(store.memory_entry(revised_id).unwrap().unwrap().supersedes, Some(intent_id));
     drop(store);
     let reopened = Arc::new(Store::open(_dir.join("head.db"), _dir.join("cas")).unwrap());
+    let remembered = reopened.memory_entry(intent_id)?.expect("subject memory committed");
+    assert_eq!(remembered.kind, "confidentiality_request");
+    assert_eq!(remembered.source.as_deref(), Some("conversation:private-room"));
+    assert_eq!(remembered.applicability.as_deref(), Some("current relationship; subject may revise"));
+    assert!(remembered.created_at_ms > 0);
+    assert_eq!(remembered.superseded_by, Some(revised_id));
+    let revision = reopened.memory_entry(revised_id)?.expect("revised subject memory committed");
+    assert_eq!(revision.source.as_deref(), Some("conversation:later-private-room"));
+    assert_eq!(revision.supersedes, Some(intent_id));
     let history = StoreHistory::new(reopened, EntityId(head.branch_id.0), Arc::new(estimate_tokens));
     let settled = history.read_range(0, u64::MAX).unwrap();
     for item in &settled {
@@ -739,6 +783,7 @@ fn one_unusable_subject_memory_intent_does_not_wedge_the_batch() -> Result<()> {
         "memory", "text", 1).unwrap().object;
     decision.memory_intents = vec![MemoryIntent {
         intent_id, kind: MemoryIntentKind::Save, scope: "subject".into(), content_ref: Some(content),
+        supersedes_entry_id: None, knowledge_kind: None, applicability: None, sources: Vec::new(),
     }];
     step.decision_ref = Some(store.cas.seal_object(&serde_json::to_vec(&decision).unwrap(),
         "application/json", "decisions", "StepDecision", 8).unwrap().object);
@@ -755,6 +800,7 @@ fn one_unusable_subject_memory_intent_does_not_wedge_the_batch() -> Result<()> {
     let terminal = EntityId::new();
     let payload = serde_json::to_string(&MemoryIntent {
         intent_id: unusable, kind: MemoryIntentKind::Correct, scope: "subject".into(), content_ref: None,
+        supersedes_entry_id: None, knowledge_kind: None, applicability: None, sources: Vec::new(),
     })?;
     let decision_ref = serde_json::to_string(step.decision_ref.as_ref().unwrap())?;
     let seq = store.current_commit_seq().unwrap() as i64;
@@ -785,6 +831,7 @@ fn one_unusable_subject_memory_intent_does_not_wedge_the_batch() -> Result<()> {
         let missing_payload = serde_json::to_string(&MemoryIntent {
             intent_id: missing, kind: MemoryIntentKind::Save, scope: "subject".into(),
             content_ref: decision.memory_intents[0].content_ref.clone(),
+            supersedes_entry_id: None, knowledge_kind: None, applicability: None, sources: Vec::new(),
         })?;
         connection.execute(
             "INSERT INTO subject_intents
@@ -795,6 +842,7 @@ fn one_unusable_subject_memory_intent_does_not_wedge_the_batch() -> Result<()> {
         let terminal_payload = serde_json::to_string(&MemoryIntent {
             intent_id: terminal, kind: MemoryIntentKind::Save, scope: "subject".into(),
             content_ref: decision.memory_intents[0].content_ref.clone(),
+            supersedes_entry_id: None, knowledge_kind: None, applicability: None, sources: Vec::new(),
         })?;
         connection.execute(
             "INSERT INTO subject_intents
