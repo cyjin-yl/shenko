@@ -982,7 +982,7 @@ impl Bootstrap {
             rematerialized: store.guest_paths().into_iter().map(str::to_string).collect(),
         });
         prepared.recovery_failures = failures;
-        record_recovery_receipt(store, installation_id, prepared.recovered.last().expect("recovery receipt"), &prepared.recovery_failures)?;
+        record_recovery_receipt(store, installation_id, prepared.recovered.last().context("recovery receipt")?, &prepared.recovery_failures)?;
         Ok(prepared)
     }
 
@@ -1029,7 +1029,7 @@ impl Bootstrap {
             rematerialized: store.guest_paths().into_iter().map(str::to_string).collect(),
         });
         prepared.recovery_failures = failures;
-        record_recovery_receipt(store, installation_id, prepared.recovered.last().expect("recovery receipt"), &prepared.recovery_failures)?;
+        record_recovery_receipt(store, installation_id, prepared.recovered.last().context("recovery receipt")?, &prepared.recovery_failures)?;
         Ok(prepared)
     }
 }
