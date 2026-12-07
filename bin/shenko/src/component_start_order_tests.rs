@@ -19,6 +19,7 @@ async fn model_free_start_binds_node_before_owned_services_and_reopen() -> Resul
             data_dir: dir.clone(),
             agent_name: None,
             napcat_ws_url: None,
+            recovery_max_closure_attempts: shenko_seed::DEFAULT_RECOVERY_MAX_CLOSURE_ATTEMPTS,
         }).prepare(store.ledger.ledger_id())?;
         crate::runtime_bootstrap::bootstrap_genesis(&store, None, &home.manifest, &profile)?;
         drop(home);

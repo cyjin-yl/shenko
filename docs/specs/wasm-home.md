@@ -179,3 +179,11 @@ BoxLite 作为完整 Linux microVM 的可选 RuntimeProvider 候选列入 [§34]
 首个完整闭环建议在具备 tmux 与构建工具的 64 位 Linux 开发环境验证。macOS、Windows／WSL、Android 与路由器使用各自 profile，不因同一接口存在而宣称同时通过。QQ 账户登录和机器权限按实际已有配置接入；本规格不授权本轮连接、安装或修改开发者机器。
 
 <!-- /migrated-contract: SPEC:35.2 -->
+
+### 恢复阶梯的实现回执
+
+家园损坏继续使用 `HomeDamageKind` 的结构分类。检查点恢复另记录 `CheckpointMissing`、`CheckpointJournalUnreadable`、`CheckpointInvalid`、`RestoreInterrupted`、`RestoreFailed` 与 `CheckpointPublishFailed`，失败阶段不会被改写成成功恢复。
+
+`SeedConfig.recovery_max_closure_attempts` 限制一次恢复最多尝试的检查点数量，默认 2，允许 1..=8。存在有效未完成 restore intent 时先续用同一闭包；否则从发布日志最新条目向前尝试，校验失败才选择更早的 last-known-good。每次成功回执记录实际选择 `Latest`、`LastKnownGood` 或 `Resumed`、checkpoint、safety、head 与写入数量。
+
+没有可用闭包或达到尝试上限时进入 factory：原 manifest、`home` 与 `memory` 被重命名保留到 `home-checkpoints/factory-backups/<id>/`，随后真实 seed 重新生成可启动家园并发布新闭包。不可用或无法解析的未完成 intent 被保留到 `home-checkpoints/abandoned-restores/` 并附原因。每次 checkpoint/factory 恢复追加到 `home-checkpoints/recovery-receipts.jsonl`，记录实际选择与失败阶段；factory 回执保留备份路径。任何无法读取的原始事实仍是不可读，不因新家园存在而伪造恢复。
