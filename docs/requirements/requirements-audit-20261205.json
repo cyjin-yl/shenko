@@ -1295,10 +1295,19 @@
     "installable: bin/shenko/src/plugin_root/control.rs wasi.plugin.control install/inspect/retire, crates/shenko-node/src/units.rs (single installation authority), bin/shenko/src/capability_growth.rs build/install backend",
     "discoverable: crates/shenko-awareness-core/src/self_knowledge.rs:380 self://runtime/capabilities (live registry view), crates/shenko-exec-host/src/node_capabilities_task.rs:322 node.capabilities.query, bounded paged disclosure in crates/shenko-awareness-core/src/cognition.rs, external MCP/Skill units discoverable via cognition.unit.list/read (docs/specs/ecosystem-adapters.md:60-64)",
     "learnable: crates/shenko-exec-host/src/cognition_task.rs:1094 cognition.unit.write with derived_from and source_verified (docs/specs/cognition-units.md:164-178), crates/shenko-compat/src/usage.rs compat.usage.digest (observations_only)",
-    "correct use measured on requests that do not name the plugin: crates/shenko-exec-host/tests/seat_fleet_behavior.rs (3/3 installed vs 0/3 absent; unrelated-task trials avoid the handler), crates/shenko-exec-host/tests/awareness_efficacy.rs (12 held-out scenarios, accepted:false), crates/shenko-compat-mcp/tests/learning_efficacy.rs (6 repetitions, held-out slots retained)"
+    "correct use measured on requests that do not name the plugin: crates/shenko-exec-host/tests/seat_fleet_behavior.rs (3/3 installed vs 0/3 absent; unrelated-task trials avoid the handler), crates/shenko-exec-host/tests/awareness_efficacy.rs (12 held-out scenarios, accepted:false), crates/shenko-compat-mcp/tests/learning_efficacy.rs (6 repetitions, held-out slots retained)",
+    "state read model: crates/shenko-types/src/plugin_runtime.rs ModelVerification and CapabilityView.model_verification; crates/shenko-types/src/agent.rs AgentCapability.health/model_verification; legacy records default to installed/unverified",
+    "crates/shenko-kernel/src/runtime.rs set_capability_model_verification requires a live registration token, a non-empty content-addressed ObjectRef and nonzero rubric version; replacement invalidates the old token; agent_capabilities projects provider health under one registry snapshot",
+    "crates/shenko-awareness-core/src/self_knowledge.rs renders discoverability, health and model evidence separately; crates/shenko-subject/src/child.rs native help includes the model-verification limitation and recovery boundary",
+    "bin/shenko/src/plugin_root/control.rs status reports installed, discoverable, health and aggregate model_verification; live identity match is healthy, runtime absent/mismatch is degraded, retired is unavailable"
    ],
-   "acceptance_cases": [],
-   "gap": "§18.2's install-state ladder is not modelled (no healthy/degraded/verified-for-model states: provider health stays \"installed\" per bin/shenko/src/plugin_root/control.rs and units only carry enabled/candidate/adopted plus empirical), native plugins expose only a short prompt_section instead of the three-layer usability package, and §18.5's evaluation scale is missing (no Chinese+English natural-task sets with near-miss negatives, missing preconditions, old-version docs, long-task late stages and dozens/hundreds of distractor plugins, and no discover-recall/misuse/schema-validity/end-to-end/retry/prefill/latency/cost metric set)."
+   "acceptance_cases": [
+    "crates/shenko-kernel/tests/capability_state.rs#legacy_capability_records_keep_installed_and_unverified_defaults",
+    "crates/shenko-kernel/tests/capability_state.rs#installed_healthy_discoverable_and_model_verified_are_distinct",
+    "crates/shenko-awareness-core/src/self_knowledge.rs#capability_index_separates_health_discovery_and_model_evidence",
+    "bin/shenko/src/plugin_root/control.rs#installation_is_not_model_verification"
+   ],
+   "gap": "Installation, discovery, health and evidence-bound model verification are now distinct in the read model. Remaining: capability-authored three-layer details beyond the generic native help, and §18.5's Chinese+English natural-task rubric/runner with near misses, missing preconditions, old-version docs, late stages, distractor sets and the full metric set. No plugin is marked verified-for-model by this slice."
   },
   {
    "id": "R076",

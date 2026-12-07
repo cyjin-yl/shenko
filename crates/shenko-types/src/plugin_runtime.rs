@@ -293,17 +293,43 @@ pub struct HookGraphBinding {
 ///
 /// Installed, healthy, discoverable, verified-for-model and degraded are
 /// distinct facts; a successful load is not completion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderHealth {
     /// Registered but not yet probed.
+    #[default]
     Installed,
     /// Probed and usable.
     Healthy,
-    /// Usable but not discoverable by the subject's index yet.
+    /// Registered but impaired or not currently discoverable; the owner
+    /// reports the concrete reason alongside this state.
     Degraded,
     /// Known to be unusable.
     Unavailable,
+}
+
+impl ProviderHealth {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Installed => "installed",
+            Self::Healthy => "healthy",
+            Self::Degraded => "degraded",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// Evidence that a natural-task rubric selected and used this capability.
+/// Registration alone can never construct the verified state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ModelVerification {
+    #[default]
+    Unverified,
+    Verified {
+        evidence_ref: ObjectRef,
+        rubric_version: u32,
+    },
 }
 
 /// One operation of a provider with its effect contract.
@@ -338,6 +364,8 @@ pub struct CapabilityView {
     pub plugin_id: EntityId,
     pub provider_id: Option<String>,
     pub enabled: bool,
+    #[serde(default)]
+    pub model_verification: ModelVerification,
 }
 
 /// One capability a native task definition offers.

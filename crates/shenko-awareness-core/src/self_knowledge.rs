@@ -338,10 +338,15 @@ impl SelfKnowledgeProvider {
             content.push_str("\n- （无）");
         }
         for capability in &agent_capabilities {
-            let state = if capability.enabled { "启用" } else { "停用" };
+            let state = if capability.enabled { "可发现" } else { "不可发现" };
+            let verified = match &capability.model_verification {
+                shenko_types::plugin_runtime::ModelVerification::Unverified => "未做模型可用性验证".to_string(),
+                shenko_types::plugin_runtime::ModelVerification::Verified { evidence_ref, rubric_version } =>
+                    format!("模型可用性验证 rubric={rubric_version} evidence={}:{}", evidence_ref.locator, evidence_ref.digest),
+            };
             content.push_str(&format!(
-                "\n- {}@{}（{state}）— {}",
-                capability.capability_id, capability.version, capability.description
+                "\n- {}@{}（{state}；health={}；{verified}）— {}",
+                capability.capability_id, capability.version, capability.health.as_str(), capability.description
             ));
         }
         content.push_str("\n\n已安装通道的真实能力（插件自己的声明；false 表示不承诺该动作，不是平台也许接受）：");
@@ -665,5 +670,64 @@ fn collect_crate_entries(root: &Path, entries: &mut Vec<(String, SelfResourceKin
                 entries.push((relative, SelfResourceKind::Source, path.to_string_lossy().into_owned()));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod capability_state_tests {
+    use super::*;
+    use shenko_types::agent::AgentCapability;
+    use shenko_types::object::{Digest, ObjectRef, SchemaRef};
+    use shenko_types::plugin_runtime::{ModelVerification, ProviderHealth};
+
+    fn evidence() -> ObjectRef {
+        let digest = Digest::blake3(b"model-verification-evidence");
+        ObjectRef {
+            digest: digest.clone(),
+            bytes: 1,
+            media_type: "application/json".into(),
+            store_namespace: "test".into(),
+            locator: "evidence:rubric".into(),
+            codec: SchemaRef {
+                name: "model-verification-v1".into(),
+                major: 1,
+                digest,
+            },
+        }
+    }
+
+    #[test]
+    fn capability_index_separates_health_discovery_and_model_evidence() {
+        let provider = SelfKnowledgeProvider::new("test-revision", "test-spec");
+        provider.install_agent_capabilities(&[AgentCapability {
+            capability_id: "test.capability".into(),
+            version: "1".into(),
+            description: "test capability".into(),
+            plugin_ref: None,
+            enabled: true,
+            health: ProviderHealth::Healthy,
+            model_verification: ModelVerification::Unverified,
+        }]);
+        let content = provider.get("self://runtime/capabilities").unwrap().content;
+        assert!(content.contains("可发现"));
+        assert!(content.contains("health=healthy"));
+        assert!(content.contains("未做模型可用性验证"));
+
+        provider.install_agent_capabilities(&[AgentCapability {
+            capability_id: "test.capability".into(),
+            version: "1".into(),
+            description: "test capability".into(),
+            plugin_ref: None,
+            enabled: false,
+            health: ProviderHealth::Degraded,
+            model_verification: ModelVerification::Verified {
+                evidence_ref: evidence(),
+                rubric_version: 1,
+            },
+        }]);
+        let content = provider.get("self://runtime/capabilities").unwrap().content;
+        assert!(content.contains("不可发现"));
+        assert!(content.contains("health=degraded"));
+        assert!(content.contains("rubric=1 evidence=evidence:rubric:blake3:"));
     }
 }
