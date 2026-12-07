@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "scope": ["R011"],
+  "evidence_class": "native",
+  "base_commit": "cd24668f8fd6b270725149ad39a22b05c8842616",
+  "routes_rs_sha256": "f96fd5e1bc1aba127e65be728d053411bc7a011558f5c19f13cc1e2d627d7042",
+  "executable_sha256": "8554cc640996decb8ba8c56a1720a41519ff1abdfd73a0f0eab7fb6b878ee049",
+  "build": "CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo build --locked --offline -j2 --bin shenko",
+  "launch": "SHENKO_ENCOUNTER_LAN=off shenko --data-dir <fresh-directory> start --port <loopback-port> --pause-at-start <fresh-uuid>",
+  "environment": "Linux development container, private HOME, default Start configuration, no model credentials supplied",
+  "measurement": "Two successful GET /health responses from the same paused process, sampled one second apart. process_rss.bytes reads VmRSS from /proc/self/status and includes the HTTP server and store.",
+  "process_rss_bytes": [122314752, 122839040],
+  "section_22_idle_target_bytes": 67108864,
+  "samples_within_target": [false, false],
+  "limits": "Whole-process samples during startup readiness. Per-plugin attribution, steady-state residency, and the reference-device profile require separate measurements."
+}
