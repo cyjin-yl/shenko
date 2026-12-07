@@ -1,0 +1,244 @@
+{
+  "schema_version": 1,
+  "base_commit": "cd24668f8fd6b270725149ad39a22b05c8842616",
+  "purpose": "Remove Markdown links to binary files while retaining exact reversible historical bytes for integrity checks.",
+  "files": [
+    {
+      "file": "docs/history/contracts-20261111/SPEC.md",
+      "original_bytes": 875587,
+      "original_sha256": "ec48fdaa9ae2d09f02b1638b52b3f82f45d043f925845d10cd1d65ace7f01ccc",
+      "normalized_bytes": 875641,
+      "normalized_sha256": "1a50cd7689b7f0e116e61d524fff952e342e7f5b34f9f717430b1a5a91128f4a",
+      "replacements": [
+        {
+          "line": 257,
+          "before": "[Raft 原论文 §§5.2–6](https://raft.github.io/raft.pdf)",
+          "after": "`Raft 原论文 §§5.2–6`（`https://raft.github.io/raft.pdf`）"
+        },
+        {
+          "line": 1223,
+          "before": "[Agents 完整页](https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/agents-light.png)",
+          "after": "`Agents 完整页`（`https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/agents-light.png`）"
+        },
+        {
+          "line": 1223,
+          "before": "[紧凑面板](https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/panel-light.png)",
+          "after": "`紧凑面板`（`https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/panel-light.png`）"
+        },
+        {
+          "line": 1223,
+          "before": "[模型选择器](https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/picker-light.png)",
+          "after": "`模型选择器`（`https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/picker-light.png`）"
+        },
+        {
+          "line": 1247,
+          "before": "[Magpie 固定 Agents 图](https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/agents-light.png)",
+          "after": "`Magpie 固定 Agents 图`（`https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/agents-light.png`）"
+        },
+        {
+          "line": 1247,
+          "before": "[紧凑面板图](https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/panel-light.png)",
+          "after": "`紧凑面板图`（`https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/panel-light.png`）"
+        },
+        {
+          "line": 1247,
+          "before": "[picker 图](https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/picker-light.png)",
+          "after": "`picker 图`（`https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/picker-light.png`）"
+        },
+        {
+          "line": 1820,
+          "before": "[Raft 原论文](https://raft.github.io/raft.pdf)",
+          "after": "`Raft 原论文`（`https://raft.github.io/raft.pdf`）"
+        },
+        {
+          "line": 3165,
+          "before": "[Raft 原论文](https://raft.github.io/raft.pdf)",
+          "after": "`Raft 原论文`（`https://raft.github.io/raft.pdf`）"
+        }
+      ]
+    },
+    {
+      "file": "docs/history/research/personal_agent_spec_v0_2_0.md",
+      "original_bytes": 279964,
+      "original_sha256": "ecbac62b9695baa6747aed27a425299aba53b037009ea5bc72c42f512d65d38c",
+      "normalized_bytes": 279976,
+      "normalized_sha256": "b272f41eb1df52f5a18c489b09b0fc514babb70da8643d97ea3ad035bacb63e2",
+      "replacements": [
+        {
+          "line": 204,
+          "before": "[Raft 原论文 §§5.2–6](https://raft.github.io/raft.pdf)",
+          "after": "`Raft 原论文 §§5.2–6`（`https://raft.github.io/raft.pdf`）"
+        },
+        {
+          "line": 1493,
+          "before": "[Raft 原论文](https://raft.github.io/raft.pdf)",
+          "after": "`Raft 原论文`（`https://raft.github.io/raft.pdf`）"
+        }
+      ]
+    },
+    {
+      "file": "docs/history/research/personal_agent_spec_v0_3_0.md",
+      "original_bytes": 345125,
+      "original_sha256": "843243af26cba76df944fd30b35922180e248af0aa56fe0637391e257eba1a6d",
+      "normalized_bytes": 345137,
+      "normalized_sha256": "86452c30d8a7316323c4c11b6bab94365a31cab05f157de0d9fee9581b3b3952",
+      "replacements": [
+        {
+          "line": 217,
+          "before": "[Raft 原论文 §§5.2–6](https://raft.github.io/raft.pdf)",
+          "after": "`Raft 原论文 §§5.2–6`（`https://raft.github.io/raft.pdf`）"
+        },
+        {
+          "line": 1515,
+          "before": "[Raft 原论文](https://raft.github.io/raft.pdf)",
+          "after": "`Raft 原论文`（`https://raft.github.io/raft.pdf`）"
+        }
+      ]
+    },
+    {
+      "file": "docs/history/research/research_migration_retention_election.md",
+      "original_bytes": 17454,
+      "original_sha256": "9c3049dd6b1ccb92104d3d0f58699db4ce5e2eb10612a9bae0106cc9cc65d7e4",
+      "normalized_bytes": 17466,
+      "normalized_sha256": "39b0bb18d5f3d37bbfdf6d956b7df04251b5e7626c51109eb98191745f4e458f",
+      "replacements": [
+        {
+          "line": 108,
+          "before": "[Perspectives on the CAP Theorem](https://groups.csail.mit.edu/tds/papers/Gilbert/Brewer2.pdf)",
+          "after": "`Perspectives on the CAP Theorem`（`https://groups.csail.mit.edu/tds/papers/Gilbert/Brewer2.pdf`）"
+        },
+        {
+          "line": 109,
+          "before": "[In Search of an Understandable Consensus Algorithm, extended version](https://raft.github.io/raft.pdf)",
+          "after": "`In Search of an Understandable Consensus Algorithm, extended version`（`https://raft.github.io/raft.pdf`）"
+        }
+      ]
+    },
+    {
+      "file": "docs/history/research/shenko_spec_v0_4_0_additions.md",
+      "original_bytes": 59676,
+      "original_sha256": "7cfd50147403e15aea27748fbef4b4506dd1478db3c3c0e1d8b8e5086a95e341",
+      "normalized_bytes": 59700,
+      "normalized_sha256": "3e3a88a2ed9f6c9b3ddd1319931bc80836578474f5cfe2b53ff3d366f7fbc82e",
+      "replacements": [
+        {
+          "line": 3,
+          "before": "[Agents 完整页](https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/agents-light.png)",
+          "after": "`Agents 完整页`（`https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/agents-light.png`）"
+        },
+        {
+          "line": 3,
+          "before": "[紧凑面板](https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/panel-light.png)",
+          "after": "`紧凑面板`（`https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/panel-light.png`）"
+        },
+        {
+          "line": 3,
+          "before": "[模型选择器](https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/picker-light.png)",
+          "after": "`模型选择器`（`https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/picker-light.png`）"
+        },
+        {
+          "line": 76,
+          "before": "[Raft 原论文](https://raft.github.io/raft.pdf)",
+          "after": "`Raft 原论文`（`https://raft.github.io/raft.pdf`）"
+        }
+      ]
+    },
+    {
+      "file": "docs/history/research/shenko_streaming_ui_contract.md",
+      "original_bytes": 14290,
+      "original_sha256": "ee83cf88f9362f87b62f020dad4a18544667507e2738b568adf8de9ea8d15d65",
+      "normalized_bytes": 14308,
+      "normalized_sha256": "ed3040c4843403613e1dfc1a6bc7e17a37ab281645a4501d8ec2b8f696812f8c",
+      "replacements": [
+        {
+          "line": 11,
+          "before": "[Magpie 固定 Agents 图](https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/agents-light.png)",
+          "after": "`Magpie 固定 Agents 图`（`https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/agents-light.png`）"
+        },
+        {
+          "line": 11,
+          "before": "[紧凑面板图](https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/panel-light.png)",
+          "after": "`紧凑面板图`（`https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/panel-light.png`）"
+        },
+        {
+          "line": 11,
+          "before": "[picker 图](https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/picker-light.png)",
+          "after": "`picker 图`（`https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/picker-light.png`）"
+        }
+      ]
+    },
+    {
+      "file": "docs/history/research/spec_v020_review.md",
+      "original_bytes": 275484,
+      "original_sha256": "c918e431840be249fc0d219b39af6904f531b95253c1f25bfc87f6d6ae9f4d83",
+      "normalized_bytes": 275496,
+      "normalized_sha256": "22fc14c661bdc6839cfd14da28003fcb37b58acec70c703b37afbb72ab57c6d3",
+      "replacements": [
+        {
+          "line": 191,
+          "before": "[Raft 原论文 §§5.2–6](https://raft.github.io/raft.pdf)",
+          "after": "`Raft 原论文 §§5.2–6`（`https://raft.github.io/raft.pdf`）"
+        },
+        {
+          "line": 1476,
+          "before": "[Raft 原论文](https://raft.github.io/raft.pdf)",
+          "after": "`Raft 原论文`（`https://raft.github.io/raft.pdf`）"
+        }
+      ]
+    },
+    {
+      "file": "docs/history/spec-v0.5.1.md",
+      "original_bytes": 687865,
+      "original_sha256": "9e2f17fb8475f31534f479f249995be3ed53513a41207fdc807466ec237627a0",
+      "normalized_bytes": 687919,
+      "normalized_sha256": "4ea1645cb8565f8bf9ef8fc3a6ea8ca76b67e80ccd5b5a267d879788b7e58c7f",
+      "replacements": [
+        {
+          "line": 247,
+          "before": "[Raft 原论文 §§5.2–6](https://raft.github.io/raft.pdf)",
+          "after": "`Raft 原论文 §§5.2–6`（`https://raft.github.io/raft.pdf`）"
+        },
+        {
+          "line": 1154,
+          "before": "[Agents 完整页](https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/agents-light.png)",
+          "after": "`Agents 完整页`（`https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/agents-light.png`）"
+        },
+        {
+          "line": 1154,
+          "before": "[紧凑面板](https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/panel-light.png)",
+          "after": "`紧凑面板`（`https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/panel-light.png`）"
+        },
+        {
+          "line": 1154,
+          "before": "[模型选择器](https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/picker-light.png)",
+          "after": "`模型选择器`（`https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/picker-light.png`）"
+        },
+        {
+          "line": 1178,
+          "before": "[Magpie 固定 Agents 图](https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/agents-light.png)",
+          "after": "`Magpie 固定 Agents 图`（`https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/agents-light.png`）"
+        },
+        {
+          "line": 1178,
+          "before": "[紧凑面板图](https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/panel-light.png)",
+          "after": "`紧凑面板图`（`https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/panel-light.png`）"
+        },
+        {
+          "line": 1178,
+          "before": "[picker 图](https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/picker-light.png)",
+          "after": "`picker 图`（`https://github.com/yetone/magpie/blob/398803e3f575dcafc20573f674a98d71105c9694/site/public/img/picker-light.png`）"
+        },
+        {
+          "line": 1672,
+          "before": "[Raft 原论文](https://raft.github.io/raft.pdf)",
+          "after": "`Raft 原论文`（`https://raft.github.io/raft.pdf`）"
+        },
+        {
+          "line": 2873,
+          "before": "[Raft 原论文](https://raft.github.io/raft.pdf)",
+          "after": "`Raft 原论文`（`https://raft.github.io/raft.pdf`）"
+        }
+      ]
+    }
+  ]
+}

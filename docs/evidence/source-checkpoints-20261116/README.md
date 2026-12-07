@@ -5,6 +5,30 @@ author and time. The original local commits are therefore preserved here as exac
 Git objects, in addition to the source commit IDs and co-author trailers on the
 publication commits. This is provenance preservation, not a product test.
 
+The four bundles are removed from the working tree with the other binary
+evidence. Their exact bytes remain in the base commit
+`cd24668f8fd6b270725149ad39a22b05c8842616`. Restore them into the system
+temporary directory before running verification or fetch commands.
+
+| Bundle | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `authored-checkpoints.bundle` | 2,413,676 | `cb09e95a5e3146d15fe53e2fb7e15bd9d79864a07fa3eca10c51dd693b7f6358` |
+| `seat-successor.bundle` | 37,355 | `da1d8944687d2c100437b5a5a1d142d32b39498549118bb7e3469703f833340e` |
+| `gc-capture-repair.bundle` | 54,583 | `a84a0e1031b504415cda0d48e7397e0993d463f3c7e202f7396405318146c90f` |
+| `seat-admission-ci-repairs.bundle` | 15,995 | `d70001e441697a84fc9dc7a8334b16223bb2214591183f5d2cb7c259ef378160` |
+
+For example, restore and verify the authored checkpoints with the following
+commands. Repeat the first command with the other bundle names when needed.
+
+```sh
+git show cd24668f8fd6b270725149ad39a22b05c8842616:docs/evidence/source-checkpoints-20261116/authored-checkpoints.bundle > /tmp/authored-checkpoints.bundle
+sha256sum /tmp/authored-checkpoints.bundle
+```
+
+The SHA-256 must match the table. `s2-c19-node-ci.bundle` appears only in a failed
+attempt record and is not directly recoverable from the base tree. The retained
+raw commit and tree records document that final representation.
+
 `authored-checkpoints.bundle` is a Git v3 incremental bundle. It requires these
 already published commits and their reachable objects:
 
@@ -29,9 +53,9 @@ that original checkpoint unchanged.
 After obtaining the prerequisite commits, inspect or recover only the named refs:
 
 ```sh
-git bundle verify docs/evidence/source-checkpoints-20261116/authored-checkpoints.bundle
-git bundle list-heads docs/evidence/source-checkpoints-20261116/authored-checkpoints.bundle
-git fetch docs/evidence/source-checkpoints-20261116/authored-checkpoints.bundle \
+git bundle verify /tmp/authored-checkpoints.bundle
+git bundle list-heads /tmp/authored-checkpoints.bundle
+git fetch /tmp/authored-checkpoints.bundle \
   'refs/heads/checkpoint/*:refs/remotes/authored-checkpoints/*'
 ```
 

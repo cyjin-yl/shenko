@@ -5,7 +5,7 @@
 **2026-11-21 23:29:08–23:32:33 UTC**，目录继续沿用本轮的
 `daily-readiness-20261122` 名称。原代码的有界复现失败，修复后的完整前端检查和
 两次独立生成通过；这不是新的真实模型或浏览器旅程通过记录。
-[机器摘要](summary.json) · [原宿主日志](host/host.log.gz) · [原容器日志](container/container.log.gz)
+[机器摘要](summary.json) · `原宿主日志`（`host/host.log.gz`） · `原容器日志`（`container/container.log.gz`）
 
 ## 原缺口与修复范围
 
@@ -33,7 +33,7 @@ baseline 是容器内独立真实 Git checkout，HEAD 精确为父提交 4a；�
 是从 ef 原样复制的既有 `live-controller.test.mjs`。原生产 reducer 字节不变，
 候选与 baseline 使用同一测试文件。它通过真实 esbuild 编译和 live controller
 运行，没有替换 reducer 或直接构造预期结果。
-[原输入绑定及命令](baseline/receipt.json) · [唯一测试差异](baseline/fixture.patch.gz)
+[原输入绑定及命令](baseline/receipt.json) · `唯一测试差异`（`baseline/fixture.patch.gz`）
 
 扩展原 `a streamed prefix is not labelled committed and is replaced by the
 committed text` 轨迹，新增两种 corrected 到达顺序，同时检查迟到旧分片、缺口、
@@ -44,7 +44,7 @@ baseline 实际结果是 **1 个既有测试失败，0 通过、0 跳过、0 取
 corrected 先到时，迟到旧流和 base 重放又留下第二份正文。原 TAP 保留实际值、
 期望值和堆栈，SHA256 为
 `deb72df5cab5a75802d9e7e2b8c86aba2578b384855ebcdf4dbec5ad424df224`。
-[原失败 TAP](baseline/replacement.log.gz)
+`原失败 TAP`（`baseline/replacement.log.gz`）
 
 ## 修复后的两次完整生成
 
@@ -67,8 +67,8 @@ Node `v24.22.1`、pnpm `10.32.1`，上游仍固定
 | compiler / Prototype 来源 | 实际 source、bundle、生成源码与 provenance 校验 | 稳定 manifest 和全部相关摘要一致，`errors=[]` |
 
 这里是同一 51 个测试执行两次，不是 102 个不同测试，也不是完整 compiler Nightly。
-[Producer 测试原日志](generation/web-tests.log.gz) ·
-[独立测试原日志](rebuild/web-tests.log.gz) ·
+`Producer 测试原日志`（`generation/web-tests.log.gz`） ·
+`独立测试原日志`（`rebuild/web-tests.log.gz`） ·
 [原比较回执](rebuild/comparison.json) ·
 [输入来源摘要](generation/input-summary.json)
 

@@ -16,7 +16,7 @@
 | Artifact | `14272000277`，2,226,962 字节，121 个成员 |
 | 原 ZIP SHA256 | `8048e747580e94197b730e1ebec321088dd45171a0ca1f9edb5076379f895ba5` |
 
-[原始完整 ZIP](original.zip) 保留全部 121 个成员：完整编译 stdout/stderr、574 份资源样本、所有执行过的工具和下载记录、配置和生成规则、原源码清单、builder/runner、driver、原 framed inputs、失败与 cleanup 观察。下载后独立计算的 ZIP SHA256 与 [GitHub artifact 来源](artifact-source.json) 一致，逐成员 CRC、大小、SHA256 及内部 `files.json` 的 120 项全部校验通过；清单自身是第 121 项。详见 [逐成员校验](zip-verification.json)。原 ZIP 和完整日志没有被截断或重写。
+`原始完整 ZIP`（`original.zip`） 保留全部 121 个成员：完整编译 stdout/stderr、574 份资源样本、所有执行过的工具和下载记录、配置和生成规则、原源码清单、builder/runner、driver、原 framed inputs、失败与 cleanup 观察。下载后独立计算的 ZIP SHA256 与 [GitHub artifact 来源](artifact-source.json) 一致，逐成员 CRC、大小、SHA256 及内部 `files.json` 的 120 项全部校验通过；清单自身是第 121 项。详见 [逐成员校验](zip-verification.json)。原 ZIP 和完整日志没有被截断或重写。
 
 [完整 job 日志](job.log)、[run API](run.tool.json)、[jobs API](jobs.tool.json)、[artifacts API](artifacts.tool.json) 和 [实际 checkout commit API](checkout-commit.tool.json) 保留原工具响应。通过固定 checkout 的 [builder](build-source.tool.json)、[runner](runner-source.tool.json)、[既有 patch](patch-source.tool.json) 和 [workflow](workflow-source.tool.json) 原文独立核 Git blob；前三者与 artifact 对应成员逐字节相同。[选定原件](selected-originals/manifest.json) 仅为方便阅读的原字节副本，完整范围以 ZIP 为准。
 

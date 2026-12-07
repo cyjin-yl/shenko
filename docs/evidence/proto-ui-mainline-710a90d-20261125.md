@@ -73,7 +73,7 @@ Shenko runs through the adapter.
 
 ## Evidence
 
-[Raw evidence archive](proto-ui-mainline-710a90d-20261125.tar.gz).
+`Raw evidence archive`（`proto-ui-mainline-710a90d-20261125.tar.gz`）.
 
 Archive SHA-256: `9b728b4ccc416e331c3adbf67156fe868b55cb1f392129e0cca7a963783f9fb2`.
 

@@ -32,7 +32,7 @@ checked against the actual checkout lines in the job logs.
 | Actual SSH install and named execution | Passed, 203.54 seconds |
 | Start boundary, held metadata GET, reopen and resume | Passed, 1.64 seconds |
 
-The complete workspace output is [retained losslessly](workspace-test.log.gz).
+The complete workspace output is `retained losslessly`（`workspace-test.log.gz`）.
 [The derived result index](workspace-results-derived.json) records every test
 result and its source line; it does not convert an ignored or filtered test into
 an executed one. The aggregate includes 84 filtered tests and does not express a
@@ -114,7 +114,7 @@ not generate a model answer; `model_completion_tested` remains false.
 | All-targets | 1,279 | 1,284 | `shenko/unreachable_code` 0→6; `shenko-subject/err_expect` 3→2 |
 
 The complete four diagnostic streams, their stderr logs, lint discovery and
-ratchet report are in [the unchanged original Clippy ZIP](clippy-original.zip).
+ratchet report are in `the unchanged original Clippy ZIP`（`clippy-original.zip`）.
 All-targets retains the existing 58 uncompared production-only diagnostics on
 each side. No baseline, suppression or allowlist was changed.
 

@@ -36,8 +36,8 @@ missing result、outer filtered 和失败检查均为空。转回后又从原 gz
 模型程序的原输出为 `SKIP cognition_self_learning`，要求显式配置
 `SHENKO_USE_LOCAL_MODEL`、模型 URL、模型身份及 `--binary`。它没有运行真实
 模型完成，不应因为所在 workspace 命令成功而记作模型验收通过。
-[CI 原日志](ci/rust.log.gz) · [CI 目标审计](ci/rust-outer-audit.json) ·
-[Nightly 原日志](nightly/rust.log.gz) · [Nightly 目标审计](nightly/rust-outer-audit.json)
+`CI 原日志`（`ci/rust.log.gz`） · [CI 目标审计](ci/rust-outer-audit.json) ·
+`Nightly 原日志`（`nightly/rust.log.gz`） · [Nightly 目标审计](nightly/rust-outer-audit.json)
 
 Nightly 在 workspace 之后还实际执行三个已有长测试，分别计分：
 
@@ -51,7 +51,7 @@ Nightly 在 workspace 之后还实际执行三个已有长测试，分别计分�
 结果和六个嵌套结果不再加进 workspace 的 1240；helper 的 `prepare` 是构建准备，
 不是第四项测试。分区原 JSON 的 17 项检查全部通过，并明确只覆盖真实 parser、
 Store、CAS、两个 OS 进程、归档交换、拒绝、收敛与重开；它不是掉电、多机网络或
-真实模型效果证明。[分区原回执](nightly/partition-receipt-from-job-log.json.gz) ·
+真实模型效果证明。`分区原回执`（`nightly/partition-receipt-from-job-log.json.gz`） ·
 [三个长测试原汇总与范围](nightly/rust-summary.json)
 
 ## 编译器与真实 Chromium 沙箱
@@ -60,13 +60,13 @@ Store、CAS、两个 OS 进程、归档交换、拒绝、收敛与重开；它�
 `795b1b4958333cf904547e484acb4de9d4b3ee80`。原 Vitest 输出为
 **183 个套件通过、2 个跳过；2913 个测试通过、9 个跳过**，总耗时 **839.18 s**。
 这些数值来自这次 d16 的原输出，没有沿用旧候选的耗时或将跳过项改记通过。
-[编译器原 job 日志](compiler/compiler.log.gz) ·
-[原 Vitest 日志](compiler/compiler-vitest.log.gz) · [原摘要](compiler/compiler-summary.json)
+`编译器原 job 日志`（`compiler/compiler.log.gz`） ·
+`原 Vitest 日志`（`compiler/compiler-vitest.log.gz`） · [原摘要](compiler/compiler-summary.json)
 
 浏览器回执记录 UID 1001、Chromium sandbox 开启，PID/network namespace 与
 seccomp-BPF 检查通过。该回执绑定 d16、Node v24.22.1 和实际 Chromium 版本；
 没有通过关闭 sandbox 绕过此前 root 容器装配问题。
-[原浏览器回执](compiler/compiler-browser.json) · [完整 inputs.json](compiler/inputs.json.gz)
+[原浏览器回执](compiler/compiler-browser.json) · `完整 inputs.json`（`compiler/inputs.json.gz`）
 
 编译器工件 ZIP **1,152,604 B** 已在源设备完整下载并独立核对 SHA256：
 `130ce356cf06e16335488a4a6fb93a2b37a1e241d70e6078e69811d9815f412f`。
@@ -81,7 +81,7 @@ Nightly 的 `public_start_pause_survives_process_reopen_and_resume_alone_admits_
 原 inference 和 metadata 连接最终都观察到 `client_eof`。
 [原 result](start-boundary/start-boundary/result.json) ·
 [原停止顺序](start-boundary/start-boundary/recovery-stop-order.json) ·
-[原 runtime log](start-boundary/start-boundary/recovery-stopped.log.gz)
+`原 runtime log`（`start-boundary/start-boundary/recovery-stopped.log.gz`）
 
 从 fixture 已持住原 POST 的零点计：51 ms 改变 authority 后继续进程，71 ms
 观察到原请求取消，72 ms 发 SIGINT 并观察 host stop latch，73 ms 释放原 E1
@@ -94,7 +94,7 @@ writer，89 ms 确认真正 transport 结束，119 ms 确认原错误和 Unknown
 SHA256 校验。**完整原生 ZIP 的 SHA256 仅来自 GitHub metadata，未独立下载核验。**
 [选择范围和成员摘要](start-boundary/selection.json) ·
 [工件 metadata](start-boundary/artifact-metadata.json) ·
-[完整 ZIP 成员索引](start-boundary/artifact-index.json.gz)
+`完整 ZIP 成员索引`（`start-boundary/artifact-index.json.gz`）
 
 ## 单次派发与原件保全
 

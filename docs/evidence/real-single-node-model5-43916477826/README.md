@@ -6,8 +6,8 @@
 
 公开 head 为 `be46be34593452f47b824d3ae62f625032e2d54c`；实际 checkout 为 `5e7a3d5ade83d21fbc6e86b7eb8c3f19fb3fbe3c`，tree 为 `58e5e59b230a5020ee56ccf800deea1466c3151b`。模型仍是 Qwen3-0.6B-Q4_K_M、llama b12359、32,768 context、原完整 prompt、采样、4,096 输出 reserve 和原请求／阶段期限，不能替代 Qwen3.8-27B NVFP4 参考模型。
 
-- [original.zip](original.zip)：artifact 14255345735，8,232,052 bytes，独立 SHA-256 `ab362c507c24dae49f11429c73b58ecc81cf21c90ebf4d9cc99672323759e084`。
-- [完整 job 日志](model-job-133471871117.log.gz)：解压后 229,057 UTF-8 bytes／226,987 字符；与 connector 原文逐字读回比对。解压后 SHA-256 `da48c5ffab41785a157a348e1cd51a46961cd455e60d47a27936bf66c4ed4c58`。
+- `original.zip`：artifact 14255345735，8,232,052 bytes，独立 SHA-256 `ab362c507c24dae49f11429c73b58ecc81cf21c90ebf4d9cc99672323759e084`。
+- `完整 job 日志`（`model-job-133471871117.log.gz`）：解压后 229,057 UTF-8 bytes／226,987 字符；与 connector 原文逐字读回比对。解压后 SHA-256 `da48c5ffab41785a157a348e1cd51a46961cd455e60d47a27936bf66c4ed4c58`。
 - [原总结](selected-originals/real-single-node/summary.json)、[实际模型调用环境](selected-originals/model-runtime-loaded.json)、[原 runtime 日志](selected-originals/real-single-node/first.runtime.log)、[run](run-43916477826.json)、[jobs](jobs-43916477826.json)、[artifacts](artifacts-43916477826.json)。
 
 ZIP 原字节未改。选取的可直接阅读原件只是便利副本，其余原始文件仍在完整 ZIP。所有归档文件及压缩后的实际字节由 archive-index.json 列出。

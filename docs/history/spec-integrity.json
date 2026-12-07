@@ -5,5 +5,9 @@
   "original_prefix_bytes": 783140,
   "original_prefix_sha256": "594edc2e5a282cf9cf51812bda0a05e988ea16a68af007962cf4e9de0123c077",
   "appended_section_heading": "# 48 ",
-  "note": "§1–47 与全部用户原话是不可变字节。§48 是唯一允许的追加章节，追加内容必须以 §48 标题开头。原文中指向旧 GOAL 等路径的链接属于旧文档布局，按 §48.5 解释，不为此修改原文字节。"
+  "note": "§1–47 与全部用户原话是不可变字节。§48 是唯一允许的追加章节，追加内容必须以 §48 标题开头。原文中指向旧 GOAL 等路径的链接属于旧文档布局，按 §48.5 解释，不为此修改原文字节。",
+  "link_normalization": {
+    "file": "docs/history/link-normalization-20261207.json",
+    "sha256": "d935e62e7a85ac5951983e5d8bda29e7abd1776872a5b53530de36acb651a1b3"
+  }
 }

@@ -437,7 +437,7 @@ sequence; the preceding failures and partial passes remain recorded above.
 | Job | Actual result | Retained evidence |
 | --- | --- | --- |
 | [Long Rust 136978567621](https://github.com/cyjin-yl/shenko/actions/runs/44947707192/job/136978567621) | Workspace: 1240 passed, 0 failed, 11 ignored. Separate explicit model skip. | [Summary](daily-readiness-20261122/nightly-cdf71091-rust.json), [outer-harness audit](daily-readiness-20261122/nightly-cdf71091-rust-outer-audit.json) |
-| Explicit partition proof | 1 passed in 1.01 s, all 17 receipt checks passed. Its six child harnesses are not counted again. | [Original stdout receipt](daily-readiness-20261122/nightly-cdf71091-partition-receipt.json.gz), [raw/compressed hashes](daily-readiness-20261122/nightly-cdf71091-partition-integrity.json) |
+| Explicit partition proof | 1 passed in 1.01 s, all 17 receipt checks passed. Its six child harnesses are not counted again. | `Original stdout receipt`（`daily-readiness-20261122/nightly-cdf71091-partition-receipt.json.gz`）, [raw/compressed hashes](daily-readiness-20261122/nightly-cdf71091-partition-integrity.json) |
 | Explicit native SSH helper proofs | Lost-reply recovery: 1 passed in 2.05 s. Wrong host-pin/helper refusal: 1 passed in 0.91 s. | Original commands, outer results and exact source recorded in the Rust summary. |
 | [Complete compiler 136978567938](https://github.com/cyjin-yl/shenko/actions/runs/44947707192/job/136978567938) | 183 suites passed, 0 failed, 2 skipped; 2913 tests passed, 0 failed, 9 skipped; 840.18 s. | [Compiler summary and browser receipt](daily-readiness-20261122/nightly-cdf71091-compiler.json) |
 

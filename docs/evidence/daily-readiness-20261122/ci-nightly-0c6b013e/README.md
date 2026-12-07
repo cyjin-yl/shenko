@@ -50,7 +50,7 @@ separately and are not added to the workspace total. The
 Nightly's explicit long proofs are separate invocations:
 
 - The partition/recovery orchestrator passed once in 1.80 seconds. All 17
-  checks in its [original receipt](nightly-partition-receipt.json.gz) passed;
+  checks in its `original receipt`（`nightly-partition-receipt.json.gz`） passed;
   its six child-process results remain separate.
 - The restricted SSH helper lost-reply proof passed once in 3.02 seconds.
 - The restricted SSH helper wrong-host-pin/helper refusal proof passed once
@@ -103,7 +103,7 @@ Its [order receipt](start-boundary/recovery-stop-order.json) records:
 
 These times describe this controlled fixture. They are not an observed
 deployment shutdown bound. The runtime log is preserved as
-[recovery-stopped.log.gz](start-boundary/recovery-stopped.log.gz).
+`recovery-stopped.log.gz`（`start-boundary/recovery-stopped.log.gz`）.
 The [earlier 5f Nightly failure](../ci-nightly-5f1e426a/README.md), which did
 not reach its SIGINT phase inside the three-second marker window, remains a
 failure. One successful 0c run does not demonstrate that its underlying race

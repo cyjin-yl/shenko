@@ -887,7 +887,7 @@
     {
       "id": "REF-RAFT",
       "kind": "PAPER",
-      "source": "[Raft 原论文](https://raft.github.io/raft.pdf)；[fencing 原作者分析](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html)",
+      "source": "`Raft 原论文`（`https://raft.github.io/raft.pdf`）；[fencing 原作者分析](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html)",
       "scope": "多数与目标端 fencing 的依据；在线优先分支、重连合并与个人连续性属本产品协议。",
       "evidence_kind": "论文/原作者研究",
       "observed_at": "2026-10-22",
@@ -899,7 +899,7 @@
         "source_commit": "ec37e7b458cd9243892763d75da716c1e126e435"
       },
       "source_path": "docs/requirements/design-provenance.md",
-      "source_row": "| REF-RAFT | PAPER；论文/原作者研究 | [Raft 原论文](https://raft.github.io/raft.pdf)；[fencing 原作者分析](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html) | 多数与目标端 fencing 的依据；在线优先分支、重连合并与个人连续性属本产品协议。 |",
+      "source_row": "| REF-RAFT | PAPER；论文/原作者研究 | `Raft 原论文`（`https://raft.github.io/raft.pdf`）；[fencing 原作者分析](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html) | 多数与目标端 fencing 的依据；在线优先分支、重连合并与个人连续性属本产品协议。 |",
       "source_anchor": "spec-39-2",
       "reference_migration": {
         "index_schema_version": 2,

@@ -13,7 +13,7 @@
 | 原 artifact | `14249304171`，38,884 字节，26 个文件 |
 | 原 ZIP SHA256 | `2d0fb9a4f51a23c506c360ebfadb6aa42e2f3eeafd75ca9e9d03896120657106` |
 
-[完整 ZIP](artifact.zip)、[全部展开原件](artifact/)、[job 原日志](job.log)、GitHub 原元数据与 [ZIP entry 清单](archive-entries.json) 均保留。ZIP hash 与 GitHub 的发布 digest 相符；artifact 内部 `files.json` 的全部 25 个记录也逐一校验，额外第 26 个文件是该清单本身。实际 checkout 的 Git tree 已独立核对。后续分析汇入 [observation.json](observation.json)，没有重写原件。
+`完整 ZIP`（`artifact.zip`）、[全部展开原件](artifact/)、[job 原日志](job.log)、GitHub 原元数据与 [ZIP entry 清单](archive-entries.json) 均保留。ZIP hash 与 GitHub 的发布 digest 相符；artifact 内部 `files.json` 的全部 25 个记录也逐一校验，额外第 26 个文件是该清单本身。实际 checkout 的 Git tree 已独立核对。后续分析汇入 [observation.json](observation.json)，没有重写原件。
 
 运行中的 runner SHA256 为 `6218ed78275c4423160c93fbdb384901a7fd89b2a8eaf06f01efcad464abebaa`，driver SHA256 为 `a9419c9aa0abbced7c69145806768153971d37121a8c20e63e0c623f0991f150`，实际首轮 framed input 为原 980 字节，SHA256 `f1c895141dd1cbb589de36e6c93900da14b1f24f96ee24c2016afc303d43c0dc`。三者与发布候选及前两次本机尝试的对应输入一致。
 

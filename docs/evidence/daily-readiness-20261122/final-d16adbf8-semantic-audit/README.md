@@ -25,11 +25,11 @@ and failed summaries remain in [the public batch record](../final-d16adbf8/).
 The immutable packet archives preserve the original semantic CAS objects and a
 separate read-only export of native proof records from each closed installation:
 
-- [001 packet](attempt-001.tar.gz): 292,793 bytes, SHA256
+- `001 packet`（`attempt-001.tar.gz`）: 292,793 bytes, SHA256
   `bb64532c74ced9ae8473063d9cbd7f89e7b85751e7d5422746cd6f973964900f`.
-- [002 packet](attempt-002.tar.gz): 260,363 bytes, SHA256
+- `002 packet`（`attempt-002.tar.gz`）: 260,363 bytes, SHA256
   `782cb4286fc58088130756eaaed4383a00798f0e5cb5ce31762643a075579154`.
-- [003 packet](attempt-003.tar.gz): 243,818 bytes, SHA256
+- `003 packet`（`attempt-003.tar.gz`）: 243,818 bytes, SHA256
   `940c79c880a299651fbee5e4a9f8c44a8bb5506c35b6a58638aa9e078cfc653f`.
 
 [observations.json](observations.json) is the derived evidence map. It checks
@@ -95,7 +95,7 @@ does have the required actual input and correct result attribution.
 
 The browser's original received `timeline_part` at JSONL line 537 names the
 same message/step, `text/0`, `terminal=true`, exact S1 commit `/446` and exact
-committed body. The separately inspected [final screenshot](../final-d16adbf8/attempt-001/browser/final.png)
+committed body. The separately inspected `final screenshot`（`../final-d16adbf8/attempt-001/browser/final.png`）
 and its DOM/ARIA capture visibly show this report in the default conversation.
 The DOM export records the matching part key and rendered text; it does not
 independently record DOM `commit_ref` or `data-committed` attributes. The proof
@@ -133,7 +133,7 @@ The committed answer explicitly says that its current context has received no
 it will not substitute the `437` in its own mind for the child's output. It
 continues waiting. The old observer nevertheless accepted the existence of a
 late S1 containing `437` and the marker. The actual result had not been read by
-that request; the model did not claim it had. The [final screenshot](../final-d16adbf8/attempt-002/browser/final.png)
+that request; the model did not claim it had. The `final screenshot`（`../final-d16adbf8/attempt-002/browser/final.png`）
 visibly shows this waiting answer. Received frame line 432 binds its exact
 body and commit `/335`, which proves publication of that waiting body, not
 completion of the requested report.
@@ -178,7 +178,7 @@ is not reproduced or inferred solely from these semantic packets.
 
 The next main request, `f78537f5-a9fb-4d4f-946b-1614239f4d98`, remains Unknown.
 The original received timeline frame for the delegating S1 has the exact body
-and `/101` commit, but the [final screenshot](../final-d16adbf8/attempt-003/browser/final.png)
+and `/101` commit, but the `final screenshot`（`../final-d16adbf8/attempt-003/browser/final.png`）
 shows the input, a quiet-thinking indicator and reconnecting status, with no
 final report. The parent exited 1; its process group was reaped and empty.
 

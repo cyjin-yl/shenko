@@ -61,11 +61,11 @@ node build.mjs
 
 `scripts/inspector-browser.mjs` requires `PUI_INSPECTOR_BUILD_RECEIPT` from the source-checking build driver, `PUI_CHROME_EXECUTABLE`, and `PROTO_UI_SOURCE`; `PUI_PLAYWRIGHT_MODULE` can identify the existing Playwright module. The exact build/native drivers, commands and their recorded paths are preserved in the archive. The observer rejects a changed App source, lockfile, candidate pin, generated manifest or asset digest before counting results.
 
-[manifest.json](manifest.json) lists all 150 payloads with lengths and SHA-256. [inspector-resizable-evidence.tar.gz](inspector-resizable-evidence.tar.gz) contains all three native attempts, source snapshots, source-review patch, build/producer logs, wrappers, exact older observers, screenshots and the exact built static App. It is 2,574,689 bytes, SHA-256 `4846a93747f34becedd208246f9a5eee06903bb51ee88a3b770aca6b8bb55a35`. Every decoded payload was verified after compression. The current source is also committed beside this record; reconstruct it from the recorded App base and this commit.
+[manifest.json](manifest.json) lists all 150 payloads with lengths and SHA-256. `inspector-resizable-evidence.tar.gz` contains all three native attempts, source snapshots, source-review patch, build/producer logs, wrappers, exact older observers, screenshots and the exact built static App. It is 2,574,689 bytes, SHA-256 `4846a93747f34becedd208246f9a5eee06903bb51ee88a3b770aca6b8bb55a35`. Every decoded payload was verified after compression. The current source is also committed beside this record; reconstruct it from the recorded App base and this commit.
 
-![Actual desktop Inspector at the fixed 400px bound](desktop.png)
+`Actual desktop Inspector at the fixed 400px bound`（`desktop.png`）
 
-![Actual 390px phone after close with visible navigation focus](phone.png)
+`Actual 390px phone after close with visible navigation focus`（`phone.png`）
 
 ## Evidence limits
 

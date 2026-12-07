@@ -6,8 +6,8 @@ additional Nightly process-fixture failure. It does not turn later fixture
 corrections or another candidate's results into a pass for this candidate.
 
 The machine-readable entry is [summary.json](summary.json). Original job logs
-are preserved losslessly as [ci-rust.log.gz](ci-rust.log.gz) and
-[nightly-rust.log.gz](nightly-rust.log.gz); byte counts and SHA-256 values are in
+are preserved losslessly as `ci-rust.log.gz` and
+`nightly-rust.log.gz`; byte counts and SHA-256 values are in
 [raw-log-transfer.json](raw-log-transfer.json). Both gzip headers use mtime zero.
 
 ## Actual runs
@@ -40,7 +40,7 @@ counts:
 
 - The process partition/recovery orchestrator passed once in 0.99 seconds,
   with all 17 receipt checks passing. Its six child-process summaries are
-  retained separately. The [original receipt](nightly-partition-receipt.json.gz)
+  retained separately. The `original receipt`（`nightly-partition-receipt.json.gz`）
   has raw SHA-256 `2e7635f0e1af8c9b742e1d35eca4fd6bfb5a1a5b0dfea730d4b6c3e0ebd1ad7f`.
 - The restricted SSH helper lost-reply proof passed once in 2.05 seconds.
 - The restricted SSH helper wrong-identity refusal proof passed once in
@@ -65,11 +65,11 @@ Its error was `original request cancellation was not observed before cleanup
 SIGINT`. The [original order file](start-boundary/recovery-stop-order.json)
 records only a held inference POST at 0 ms and the authority change/process
 continuation at 31 ms. The subsequent three-second marker wait did not reach
-the fixture's SIGINT phase. The [retained runtime log](start-boundary/recovery-stopped.log.gz)
+the fixture's SIGINT phase. The `retained runtime log`（`start-boundary/recovery-stopped.log.gz`）
 has neither the request-cancellation marker nor the host SIGINT marker.
 
 [result.json](start-boundary/result.json) preserves the failed outcome and
-the later transport ending. The [original held request](start-boundary/model-018.request.gz)
+the later transport ending. The `original held request`（`start-boundary/model-018.request.gz`）
 and [its ending record](start-boundary/model-018.inference-ending) are retained.
 That final `client_eof` is a cleanup observation; it does not show that the
 cancel marker occurred inside the earlier barrier. The original order receipt

@@ -40,8 +40,8 @@ and job responses above. No workflow was rerun to make this archive.
 
 ## Six failures retained without changing their assertions
 
-The complete [workspace test output](workspace-test.log.gz) and complete
-[Rust job output](rust-job-133569962749.log.gz) are retained losslessly.
+The complete `workspace test output`（`workspace-test.log.gz`） and complete
+`Rust job output`（`rust-job-133569962749.log.gz`） are retained losslessly.
 [Failure excerpts](failure-excerpts.json) preserve the six stdout sections
 verbatim with their one-based positions in the workspace log.
 
@@ -126,10 +126,10 @@ member paths, sizes, and SHA-256 values.
 
 | Artifact | GitHub artifact ID | Bytes | Members | SHA-256 |
 | --- | --- | ---: | ---: | --- |
-| [Rust](rust-original.zip) | `14263884485` | 8,101,078 | 1,785 | `31a81cdb7e40d83b2aab95108c75abf79047bb0df5f7f8d859c362270607fea0` |
-| [Clippy](clippy-original.zip) | `14263214702` | 2,731,848 | 18 | `8c2a1274e3ad11a8dc83041d21add7c140831d06a1f78044d7dd3c71604b9533` |
-| [Kernel](kernel-original.zip) | `14264666777` | 232 | 1 | `0f52504475f18fac7036e73009574aefce392982f804144c99fa551eff01dfde` |
-| [Web](web-original.zip) | `14263343510` | 2,287,324 | 49 | `a8cdf6f88139ebe0e9df25f33e51d0760d89a11f8a7e5528df4d9ad61f98c209` |
+| `Rust`（`rust-original.zip`） | `14263884485` | 8,101,078 | 1,785 | `31a81cdb7e40d83b2aab95108c75abf79047bb0df5f7f8d859c362270607fea0` |
+| `Clippy`（`clippy-original.zip`） | `14263214702` | 2,731,848 | 18 | `8c2a1274e3ad11a8dc83041d21add7c140831d06a1f78044d7dd3c71604b9533` |
+| `Kernel`（`kernel-original.zip`） | `14264666777` | 232 | 1 | `0f52504475f18fac7036e73009574aefce392982f804144c99fa551eff01dfde` |
+| `Web`（`web-original.zip`） | `14263343510` | 2,287,324 | 49 | `a8cdf6f88139ebe0e9df25f33e51d0760d89a11f8a7e5528df4d9ad61f98c209` |
 
 The complete Rust, docs, docs-migration, web, and kernel job logs are saved
 as `.log.gz` files with exact decompressed byte hashes. Workspace check and

@@ -20,7 +20,7 @@
 
 三轮的进程组都完整回收，父进程均已 reap，最终没有存活 PID、线程或僵尸进程，也未强制杀死后代。第三轮父进程退出 1 仍明确是不干净的产品停止；进程组清理完成不把原错误变成成功。
 
-第三轮原日志在 00:03:16.690497 UTC 记录一次 `MODEL_RESULT_INCOMPLETE` 拒绝与替换边界。在 00:05:08.596498 UTC，task `e7d5b19f-c4ca-400f-b768-b5b1b0d67ed0` 的 native settlement 报告 `invalid direct native predecessor: snapshot object closure is incomplete`，随后出现原请求的本地观察取消、managed park 被 fence 和 runtime reconstruction。host SIGINT 观察到的时刻是随后 00:05:09.630014 UTC；最终 `control:15:blake3:0d44e544583e848669a5f0830af4094c058a061ad3e1c0ed8b272c576d12f595` 缺少本地 applied marker 的原错误保持到退出 1。[error-context.json](attempt-003/error-context.json) 只是带原行号的派生摘录；完整原日志见 [first.runtime.log.gz](attempt-003/first.runtime.log.gz)。这些日志建立事件次序，不单独证明缺失对象的唯一根因。
+第三轮原日志在 00:03:16.690497 UTC 记录一次 `MODEL_RESULT_INCOMPLETE` 拒绝与替换边界。在 00:05:08.596498 UTC，task `e7d5b19f-c4ca-400f-b768-b5b1b0d67ed0` 的 native settlement 报告 `invalid direct native predecessor: snapshot object closure is incomplete`，随后出现原请求的本地观察取消、managed park 被 fence 和 runtime reconstruction。host SIGINT 观察到的时刻是随后 00:05:09.630014 UTC；最终 `control:15:blake3:0d44e544583e848669a5f0830af4094c058a061ad3e1c0ed8b272c576d12f595` 缺少本地 applied marker 的原错误保持到退出 1。[error-context.json](attempt-003/error-context.json) 只是带原行号的派生摘录；完整原日志见 `first.runtime.log.gz`（`attempt-003/first.runtime.log.gz`）。这些日志建立事件次序，不单独证明缺失对象的唯一根因。
 
 第一轮在后续独立因果审查中确认了真实首任务结果回答，但仍没有完成暂停、重启和下一条消息的整条旅程。第二轮的旧自动门存在假阳性：提交顺序和正文中出现标记不足以证明该回答的请求已经消费原结果；独立审查发现它来自未包含结果的已封存请求，正文仍在等待。这里保留原 `checks`，不把它们重新解释成语义通过。细粒度 sealed input、provider result、E1/T2 和 DOM 绑定由独立的选取 CAS 因果审计提供，本保全步骤不代替该审查，也不把 raw WebSocket 收帧等同于浏览器显示。
 
@@ -33,7 +33,7 @@
 - [index.json](index.json) 是原导出索引，覆盖 **91 份原件**，包括账本、runtime/WebSocket、浏览器截图与 DOM/ARIA、模型身份、环境采样和批次回执。原公共 tar 为 1,152,328 字节，SHA-256 `4ec8fe1c64358d5b59d56d0531f60b2ef7352243348bb97159fa0a3924f55cbb`。
 - [support-index.json](support-index.json) 另记 **8 份原件**：四个原观察器/采样源码、两个原 wrapper、原 sampler 日志及原导出器源码。这里的四个文件是 journey、browser witness、timing summarizer 和 environment sampler，全部与原 driver manifest 的哈希一致。补充 tar 为 74,705 字节，SHA-256 `b6ee1d651391f66c2a3e4e6402ec2699821bc5816f7270f69e56de29cadec0c3`。
 - **99 份原件**逐一核对存储长度与 SHA-256。压缩文件使用 `gzip mtime=0`，并核对解压后的原长度与 SHA-256；`index.json`、`support-index.json` 本身与解析汇总是索引或派生记录，不额外计成一次运行。
-- [timing-execution.json](timing-execution.json) 记录原 timing 工具对三份已关闭 runtime 日志的一次实际解析；[timing.json.gz](timing.json.gz) 包含 **1,920 个匹配 scope 对、0 个未配对、0 invalid、0 drop**。scope 结束包含错误返回，不是操作成功、实际发送或旅程成功回执。父子耗时不可重复相加。
+- [timing-execution.json](timing-execution.json) 记录原 timing 工具对三份已关闭 runtime 日志的一次实际解析；`timing.json.gz` 包含 **1,920 个匹配 scope 对、0 个未配对、0 invalid、0 drop**。scope 结束包含错误返回，不是操作成功、实际发送或旅程成功回执。父子耗时不可重复相加。
 - [compact.json](compact.json) 汇总原退出、分母、身份和保全范围；[file-manifest.json](file-manifest.json) 校验本目录全部交付文件。`collection/*.tool.json` 保留导出、补取和原 host 完成的工具回执。
 
 没有复制安装控制文件、数据库或完整 CAS；没有在这次保全中调用 Store、重放原生效果、重新执行模型请求或运行新的测试。当前证据不证明日用准备完成、恢复旅程通过或长期稳定。

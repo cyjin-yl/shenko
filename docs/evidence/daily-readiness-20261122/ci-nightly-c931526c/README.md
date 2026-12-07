@@ -51,8 +51,8 @@ and 0.86 seconds. Building/installing the normal CLI helper is preparation,
 not a fourth proof. These libtest times do not include every surrounding
 setup or Cargo operation.
 
-The original [CI Rust log](ci/rust.log.gz),
-[Nightly Rust log](nightly/rust.log.gz), per-target audits and partition receipt
+The original `CI Rust log`（`ci/rust.log.gz`）,
+`Nightly Rust log`（`nightly/rust.log.gz`）, per-target audits and partition receipt
 are retained. Both logs were parsed again locally using the exact retained
 auditor; all target boundaries, line positions, counts, explicit proofs and
 validation results matched the collected audits. No test was executed by that
@@ -77,8 +77,8 @@ At the original source line 155, `surface.scrollTop` was **300** where the
 assertion required **50**. Its four preceding rejection-result assertions
 had completed; the later successful-reveal assertion was not reached in that
 failed case. The original output remains in
-[compiler-vitest.log.gz](compiler/compiler-vitest.log.gz) and
-[compiler.log.gz](compiler/compiler.log.gz).
+`compiler-vitest.log.gz`（`compiler/compiler-vitest.log.gz`） and
+`compiler.log.gz`（`compiler/compiler.log.gz`）.
 
 The browser prerequisites and sandbox check succeeded before the suite ran.
 The original [browser receipt](compiler/compiler-browser.json) records UID

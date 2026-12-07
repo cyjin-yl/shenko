@@ -31,16 +31,64 @@ def check(condition, message):
 def read_json(path):
     return json.loads((ROOT / path).read_text())
 
+
+def read_bytes(path):
+    path = Path(path)
+    data = (ROOT / path).read_bytes()
+    normalized = link_normalizations.get(path.as_posix())
+    if normalized is None:
+        return data
+    lines = data.decode('utf-8').splitlines(keepends=True)
+    by_line = defaultdict(list)
+    for item in normalized['replacements']:
+        by_line[item['line'] - 1].append(item)
+    rebuilt = []
+    for index, line in enumerate(lines):
+        cursor = 0
+        pieces = []
+        for item in by_line[index]:
+            position = line.index(item['after'], cursor)
+            pieces.extend((line[cursor:position], item['before']))
+            cursor = position + len(item['after'])
+        pieces.append(line[cursor:])
+        rebuilt.append(''.join(pieces))
+    result = ''.join(rebuilt).encode('utf-8')
+    check(len(result) == normalized['original_bytes']
+          and hashlib.sha256(result).hexdigest() == normalized['original_sha256'],
+          f'Historical link normalization cannot reconstruct the original: {path}')
+    return result
+
+
 # Root SPEC/WHY are navigation only. This migration ledger audits original
 # preservation; the separate live inventory below defines the current input.
 migration = read_json('docs/contract-migration.json')
+link_normalizations = {}
+references = [read_json(name)['link_normalization'] for name in (
+    'docs/history/manifest.json', 'docs/history/spec-integrity.json')]
+check(all(reference == references[0] for reference in references),
+      'Historical link normalization references disagree')
+for reference in references:
+    normalization = read_json(reference['file'])
+    check(normalization.get('schema_version') == 1,
+          f'Unsupported historical link normalization schema: {reference["file"]}')
+    check(hashlib.sha256((ROOT / reference['file']).read_bytes()).hexdigest() == reference['sha256'],
+          f'Historical link normalization record changed: {reference["file"]}')
+for item in normalization['files']:
+    name = item['file']
+    check(name.startswith('docs/history/'), f'Link normalization outside history: {name}')
+    check(name not in link_normalizations, f'Duplicate link normalization: {name}')
+    link_normalizations[name] = item
+    current = (ROOT / name).read_bytes()
+    check(len(current) == item['normalized_bytes']
+          and hashlib.sha256(current).hexdigest() == item['normalized_sha256'],
+          f'Normalized historical source changed: {name}')
 check(migration.get('schema_version') == 1, 'Unsupported contract migration schema')
 originals = {}
 for original in migration['originals']:
     name = original['name']
     check(name not in originals, f'Duplicate migration original: {name}')
     archive = ROOT / original['archived_path']
-    data = archive.read_bytes()
+    data = read_bytes(original['archived_path'])
     check(len(data) == original['bytes'], f'Migration archive size changed: {name}')
     check(hashlib.sha256(data).hexdigest() == original['sha256'],
           f'Migration archive changed: {name}')
@@ -285,8 +333,9 @@ for literal, target in reference_targets.items():
         path = historical['path']
         check(Path(path).parts[:2] == ('docs', 'history'),
               f'Historical trace source outside the archive: {path}')
+        data = read_bytes(path)
         historical_trace_sources[path] = historical['sha256']
-        check(hashlib.sha256((ROOT / path).read_bytes()).hexdigest() == historical['sha256'],
+        check(hashlib.sha256(data).hexdigest() == historical['sha256'],
               f'Historical trace source changed: {path}')
 for literal, references in range_targets.items():
     check(bool(references), f'Trace range without targets: {literal}')
@@ -370,7 +419,7 @@ for directory in ('bin', 'crates', 'mobile', 'scripts'):
                 check(False, f'Source citation inventory {relative}: {error}')
 
 snapshot = ROOT / manifest['source_snapshot']['file']
-check(hashlib.sha256(snapshot.read_bytes()).hexdigest() == manifest['source_snapshot']['sha256'], 'Historical v0.5.1 snapshot changed')
+check(hashlib.sha256(read_bytes(manifest['source_snapshot']['file'])).hexdigest() == manifest['source_snapshot']['sha256'], 'Historical v0.5.1 snapshot changed')
 check(manifest.get('archive_root') == 'docs/history', 'Historical sources must have one archive owner')
 archive_paths = set()
 for item in manifest['files']:
@@ -381,15 +430,16 @@ for item in manifest['files']:
           f"Historical source outside the archive: {item['file']}")
     check(path.exists(), f"Missing archived source: {item['file']}")
     if path.exists():
-        check(hashlib.sha256(path.read_bytes()).hexdigest() == item['sha256'], f"Archived source changed: {item['file']}")
-        check(path.stat().st_size == item['bytes'], f"Archived source size changed: {item['file']}")
+        data = read_bytes(item['file'])
+        check(hashlib.sha256(data).hexdigest() == item['sha256'], f"Archived source changed: {item['file']}")
+        check(len(data) == item['bytes'], f"Archived source size changed: {item['file']}")
 check(len(manifest['files']) == manifest['archived_file_count'], 'Archive count mismatch')
 retired_archive = ROOT / 'docs/research/archive'
 check(not retired_archive.is_symlink() and (
     not retired_archive.exists() or not any(retired_archive.iterdir())),
     'Historical sources still have a second archive owner: docs/research/archive')
 
-old = snapshot.read_text()
+old = read_bytes(manifest['source_snapshot']['file']).decode('utf-8')
 old_originals = old.split('# 33 用户需求原文与追加澄清', 1)[1].split('# 34 BoxLite', 1)[0].strip()
 new_originals = contract_chunks.get('SPEC:33', '')
 check(bool(new_originals), 'User source contract missing')
@@ -418,7 +468,8 @@ prefix_sha = spec_integrity['original_prefix_sha256']
 check(len(spec_bytes) >= prefix_bytes,
       f'Archived SPEC is shorter than the immutable original prefix ({len(spec_bytes)} < {prefix_bytes} bytes)')
 if len(spec_bytes) >= prefix_bytes:
-    actual_prefix = hashlib.sha256(spec_bytes[:prefix_bytes]).hexdigest()
+    original_prefix = read_bytes('docs/history/contracts-20261111/SPEC.md')[:prefix_bytes]
+    actual_prefix = hashlib.sha256(original_prefix).hexdigest()
     check(actual_prefix == prefix_sha,
           f'Archived SPEC original prefix changed: {actual_prefix} != {prefix_sha}')
     appended = spec_bytes[prefix_bytes:].decode('utf-8', errors='replace')
@@ -434,9 +485,10 @@ for item in archives['files']:
     path = ROOT / item['archived_path']
     check(path.exists(), f"Archived file missing: {item['archived_path']}")
     if path.exists():
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        data = read_bytes(item['archived_path'])
+        digest = hashlib.sha256(data).hexdigest()
         check(digest == item['sha256'], f"Archived file changed: {item['archived_path']}")
-        check(path.stat().st_size == item['bytes'], f"Archived file size changed: {item['archived_path']}")
+        check(len(data) == item['bytes'], f"Archived file size changed: {item['archived_path']}")
     archived_by_original[item['original_path']] = item
 for retired in archives['retired_root_paths']:
     retired_path = ROOT / retired
