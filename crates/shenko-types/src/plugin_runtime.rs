@@ -332,6 +332,100 @@ pub enum ModelVerification {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginModelLocale {
+    Zh,
+    En,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "expectation", rename_all = "snake_case")]
+pub enum PluginModelExpectation {
+    Use { capability_id: String },
+    Avoid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginModelStage {
+    Early,
+    Late,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginModelCase {
+    pub case_id: String,
+    pub locale: PluginModelLocale,
+    pub prompt: String,
+    pub expectation: PluginModelExpectation,
+    pub near_miss: bool,
+    pub missing_prerequisite: bool,
+    pub documentation_version: Option<String>,
+    pub stage: PluginModelStage,
+    pub distractor_capabilities: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginModelBinding {
+    pub provider: String,
+    pub model: String,
+    pub revision: String,
+    pub quantization: String,
+    pub template: String,
+    pub context_tokens: u32,
+    pub sampling: String,
+    pub total_budget: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginModelThresholds {
+    pub min_discover_recall_bps: u16,
+    pub max_misuse_bps: u16,
+    pub min_schema_valid_bps: u16,
+    pub min_end_to_end_bps: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginModelRubric {
+    pub schema_version: u32,
+    pub capability_id: String,
+    pub model_binding: PluginModelBinding,
+    pub thresholds: PluginModelThresholds,
+    pub cases: Vec<PluginModelCase>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginModelCaseObservation {
+    pub case_id: String,
+    pub selected_capability_id: Option<String>,
+    pub schema_valid: bool,
+    pub end_to_end_success: bool,
+    pub retries: u32,
+    pub model_calls: u32,
+    pub prefill_tokens: u64,
+    pub latency_ms: u64,
+    pub resource_cost_micros: u64,
+    pub evidence_ref: ObjectRef,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginModelEvaluation {
+    pub capability_id: String,
+    pub implementation: VersionedRef,
+    pub rubric_version: u32,
+    pub discover_recall_bps: u16,
+    pub misuse_bps: u16,
+    pub schema_valid_bps: u16,
+    pub end_to_end_bps: u16,
+    pub total_retries: u64,
+    pub total_model_calls: u64,
+    pub total_prefill_tokens: u64,
+    pub total_latency_ms: u64,
+    pub total_resource_cost_micros: u64,
+    pub passed: bool,
+}
+
 /// One operation of a provider with its effect contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationEffectView {
@@ -381,6 +475,14 @@ pub struct NativeCapabilityDeclaration {
     /// Model-facing usage text. It is valid only while this definition is
     /// installed and is never a permission.
     pub usage: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CapabilityUsability {
+    pub applies_when: Vec<String>,
+    pub does_not_apply_when: Vec<String>,
+    pub limitations: Vec<String>,
+    pub recovery: Option<String>,
 }
 
 /// One registered help document — usability package.

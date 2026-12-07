@@ -1299,15 +1299,23 @@
     "state read model: crates/shenko-types/src/plugin_runtime.rs ModelVerification and CapabilityView.model_verification; crates/shenko-types/src/agent.rs AgentCapability.health/model_verification; legacy records default to installed/unverified",
     "crates/shenko-kernel/src/runtime.rs set_capability_model_verification requires a live registration token, a non-empty content-addressed ObjectRef and nonzero rubric version; replacement invalidates the old token; agent_capabilities projects provider health under one registry snapshot",
     "crates/shenko-awareness-core/src/self_knowledge.rs renders discoverability, health and model evidence separately; crates/shenko-subject/src/child.rs native help includes the model-verification limitation and recovery boundary",
-    "bin/shenko/src/plugin_root/control.rs status reports installed, discoverable, health and aggregate model_verification; live identity match is healthy, runtime absent/mismatch is degraded, retired is unavailable"
+    "bin/shenko/src/plugin_root/control.rs status reports installed, discoverable, health and aggregate model_verification; live identity match is healthy, runtime absent/mismatch is degraded, retired is unavailable",
+    "crates/shenko-types/src/plugin_runtime.rs CapabilityUsability plus NativeTaskHandler::capability_usability lets implementations author applicability, exclusions, limits and recovery; crates/shenko-subject/src/child.rs combines it with the stable index and schema identity",
+    "crates/shenko-exec-host/src/memory_task.rs publishes native.memory.query with authored own-memory applicability, read-only limits, preview limits and no-audience-ACL recovery",
+    "crates/shenko-types/src/plugin_runtime.rs PluginModelRubric/Observation/Evaluation and crates/shenko-kernel/src/plugin_model_eval.rs enforce complete sealed observations and compute discover recall, misuse, schema validity, end-to-end success, retries, calls, prefill, latency and resource cost",
+    "docs/evaluation/plugin-model/memory-query-v1.json provides Chinese+English use/avoid cases with near misses, missing prerequisites, old documentation, a late stage and 32/64 distractors"
    ],
    "acceptance_cases": [
     "crates/shenko-kernel/tests/capability_state.rs#legacy_capability_records_keep_installed_and_unverified_defaults",
     "crates/shenko-kernel/tests/capability_state.rs#installed_healthy_discoverable_and_model_verified_are_distinct",
     "crates/shenko-awareness-core/src/self_knowledge.rs#capability_index_separates_health_discovery_and_model_evidence",
-    "bin/shenko/src/plugin_root/control.rs#installation_is_not_model_verification"
+    "bin/shenko/src/plugin_root/control.rs#installation_is_not_model_verification",
+    "crates/shenko-exec-host/src/memory_task.rs#memory_query_declares_its_applicability_limits_and_recovery",
+    "crates/shenko-kernel/tests/plugin_model_eval.rs#complete_natural_task_receipts_compute_all_required_metrics",
+    "crates/shenko-kernel/tests/plugin_model_eval.rs#misuse_missing_receipts_and_empty_evidence_cannot_pass",
+    "crates/shenko-kernel/tests/plugin_model_eval.rs#rubric_requires_both_locales_and_the_named_edge_classes"
    ],
-   "gap": "Installation, discovery, health and evidence-bound model verification are now distinct in the read model. Remaining: capability-authored three-layer details beyond the generic native help, and §18.5's Chinese+English natural-task rubric/runner with near misses, missing preconditions, old-version docs, late stages, distractor sets and the full metric set. No plugin is marked verified-for-model by this slice."
+   "gap": "Installation, discovery, health and evidence-bound model verification are distinct. Authored three-layer usability and a complete deterministic rubric scorer now exist, with memory.query as the first authored capability and a Chinese/English rubric. Remaining: run the rubric on a real served model, retain actual evidence, migrate other capabilities to authored usability, and add any missing layered controls. No plugin is marked verified-for-model by this slice."
   },
   {
    "id": "R076",
