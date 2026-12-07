@@ -141,7 +141,6 @@ async fn drive_until(service: &Arc<NativeChildService>, store: &Arc<Store>, task
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[allow(dead_code)] // Schema admission retains fields that this trial does not branch on.
 struct MemoryInputShape {
     op: String,
     query: Option<String>,
@@ -158,9 +157,29 @@ struct MemoryInputShape {
 impl MemoryInputShape {
     fn valid(value: &Value) -> bool {
         let Ok(input) = serde_json::from_value::<Self>(value.clone()) else { return false; };
+        if !(1..=50).contains(&input.limit.unwrap_or(20)) {
+            return false;
+        }
+        for values in [&input.knowledge_kinds, &input.scopes] {
+            if values.len() > 8
+                || values.iter().any(|value| {
+                    value.trim().is_empty() || value.len() > 64
+                })
+            {
+                return false;
+            }
+        }
         match input.op.as_str() {
-            "search" => input.query.is_some_and(|query| !query.trim().is_empty()) && input.entry_id.is_none(),
-            "read" | "lineage" => input.entry_id.is_some() && input.query.is_none(),
+            "search" => input.entry_id.is_none()
+                && input.query.as_ref().is_some_and(|query| {
+                    !query.trim().is_empty() && query.len() <= 4096
+                }),
+            "read" | "lineage" => input.entry_id.is_some()
+                && input.query.is_none()
+                && input.limit.is_none()
+                && !input.include_retired
+                && input.knowledge_kinds.is_empty()
+                && input.scopes.is_empty(),
             _ => false,
         }
     }
