@@ -1592,6 +1592,22 @@ fn default_domain(admission: AdmissionController) -> Arc<ResourceDomain> {
     )
 }
 
+fn scheduling_domain(admission: AdmissionController) -> Arc<ResourceDomain> {
+    let capacity = admission.capacity();
+    ResourceDomain::new(
+        ResourceDomainIdentity {
+            domain_id: "scheduling.fixture".into(),
+            engine_identity: "scheduling-fixture".into(),
+            engine_incarnation: None,
+            epoch: 1,
+        },
+        capacity.value.unwrap_or(1),
+        capacity.provenance,
+        Some(65_536),
+        crate::admission::CapacityProvenance::Configured,
+    )
+}
+
 /// The typed unavailable runtime.
 struct OfflineRuntime;
 
@@ -1972,7 +1988,7 @@ mod tests {
 
         // C=1: continuous Subject work cannot starve Low children.
         let (provider, mut starts) = ControlledProvider::new();
-        let (broker, handle) = Broker::with_runtime(provider.clone(), default_domain(AdmissionController::new(1))).unwrap();
+        let (broker, handle) = Broker::with_runtime(provider.clone(), scheduling_domain(AdmissionController::new(1))).unwrap();
         let (subject_one, subject_one_rx) = submit(&handle, InferencePriority::Subject);
         let (low_one, low_one_rx) = submit(&handle, InferencePriority::Low);
         let (subject_two, subject_two_rx) = submit(&handle, InferencePriority::Subject);
@@ -2006,7 +2022,7 @@ mod tests {
         // A fresh IM queued while one background generation runs wins its
         // next finite boundary, even when ordinary submissions arrived first.
         let (provider, mut starts) = ControlledProvider::new();
-        let (broker, handle) = Broker::with_runtime(provider.clone(), default_domain(AdmissionController::new(1))).unwrap();
+        let (broker, handle) = Broker::with_runtime(provider.clone(), scheduling_domain(AdmissionController::new(1))).unwrap();
         let (running, running_rx) = submit(&handle, InferencePriority::Low);
         let run = tokio::spawn(broker.run());
         assert_eq!(ControlledProvider::next_start(&mut starts).await.0, running);
@@ -2027,7 +2043,7 @@ mod tests {
 
         // C=2: two same-tier futures really overlap and start in FIFO order.
         let (provider, mut starts) = ControlledProvider::new();
-        let (broker, handle) = Broker::with_runtime(provider.clone(), default_domain(AdmissionController::new(2))).unwrap();
+        let (broker, handle) = Broker::with_runtime(provider.clone(), scheduling_domain(AdmissionController::new(2))).unwrap();
         assert_eq!(handle.capacity().pool, CapacityPool::Compute);
         assert_eq!(handle.capacity().value, Some(2));
         assert_eq!(handle.capacity().provenance, CapacityProvenance::Configured);
@@ -2063,7 +2079,7 @@ mod tests {
 
         // C=0: work stays pending instead of receiving synthetic capacity failure.
         let (provider, mut starts) = ControlledProvider::new();
-        let (broker, handle) = Broker::with_runtime(provider.clone(), default_domain(AdmissionController::new(0))).unwrap();
+        let (broker, handle) = Broker::with_runtime(provider.clone(), scheduling_domain(AdmissionController::new(0))).unwrap();
         let (_, mut pending_rx) = submit(&handle, InferencePriority::Subject);
         let run = tokio::spawn(broker.run());
         assert!(
@@ -2086,7 +2102,7 @@ mod tests {
         // drain must record the original NeverDispatched receipt without
         // entering the provider, charging capacity or losing queue ownership.
         let (provider, mut starts) = ControlledProvider::new();
-        let (broker, handle) = Broker::with_runtime(provider.clone(), default_domain(AdmissionController::new(1))).unwrap();
+        let (broker, handle) = Broker::with_runtime(provider.clone(), scheduling_domain(AdmissionController::new(1))).unwrap();
         let request_id = EntityId::new();
         let payload = InferencePayload {
             system_prompt: String::new(),
@@ -2126,7 +2142,7 @@ mod tests {
         // join, without admitting the pending request behind it.
         let (provider, mut starts) = ControlledProvider::new();
         provider.panic_next.store(true, Ordering::SeqCst);
-        let (broker, handle) = Broker::with_runtime(provider.clone(), default_domain(AdmissionController::new(1))).unwrap();
+        let (broker, handle) = Broker::with_runtime(provider.clone(), scheduling_domain(AdmissionController::new(1))).unwrap();
         let request_id = EntityId::new();
         let payload = InferencePayload {
             system_prompt: String::new(),
