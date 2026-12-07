@@ -370,6 +370,11 @@ impl<'a> HomeCheckpointStore<'a> {
         }
     }
 
+    /// Content identity of one manifest in this installation's CAS.
+    pub fn id(&self, manifest: &CheckpointManifest) -> Result<Digest> {
+        checkpoint_object_id(self.cas, manifest)
+    }
+
     /// A restore intent left behind by an interrupted restore, if any.
     pub fn pending_restore(&self) -> Result<Option<RestoreIntent>> {
         let path = self.record_dir().join(INTENT_FILE);
@@ -395,6 +400,22 @@ impl<'a> HomeCheckpointStore<'a> {
             intent.format
         );
         Ok(Some(intent))
+    }
+
+    /// Retire an unusable interrupted-restore intent without deleting it.
+    /// The original intent and reason remain under the checkpoint record root
+    /// so a later factory/LKG fallback cannot be blocked forever by the same
+    /// corrupt target.
+    pub fn abandon_pending_restore(&self, reason: &str) -> Result<PathBuf> {
+        let source = self.record_dir().join(INTENT_FILE);
+        ensure!(source.is_file(), "HOME_CHECKPOINT_INCOMPLETE: no pending restore intent");
+        let retained = self.record_dir().join("abandoned-restores");
+        std::fs::create_dir_all(&retained)?;
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let target = retained.join(format!("{stamp}-{}.json", EntityId::new()));
+        std::fs::rename(&source, &target)?;
+        std::fs::write(target.with_extension("reason"), reason.as_bytes())?;
+        Ok(target)
     }
 
     /// Completed restores, oldest first. A receipt line that cannot be read is

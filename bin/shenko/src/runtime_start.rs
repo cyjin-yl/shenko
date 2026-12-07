@@ -41,6 +41,7 @@ pub(crate) async fn start(
         data_dir: data_dir.clone(),
         agent_name: name.clone(),
         napcat_ws_url: channels.napcat.napcat.clone(),
+        recovery_max_closure_attempts: shenko_seed::DEFAULT_RECOVERY_MAX_CLOSURE_ATTEMPTS,
     });
     bootstrap.validate_target()?;
     let model_profile = shenko_seed::ModelProfile::from_env();
@@ -81,6 +82,9 @@ pub(crate) async fn start(
     info!(manifest=%prepared_home.manifest_path.display(), "WASM home ready");
     for recovery in &prepared_home.recovered {
         tracing::warn!(%recovery, "completed home recovery");
+    }
+    for failure in &prepared_home.recovery_failures {
+        tracing::warn!(kind=?failure.kind, checkpoint=?failure.checkpoint, detail=%failure.detail, "home recovery stage failed");
     }
 
     // 2. Bootstrap genesis if first run. The genesis
