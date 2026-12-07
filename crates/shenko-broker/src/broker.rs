@@ -1592,6 +1592,7 @@ fn default_domain(admission: AdmissionController) -> Arc<ResourceDomain> {
     )
 }
 
+#[cfg(test)]
 fn scheduling_domain(admission: AdmissionController) -> Arc<ResourceDomain> {
     let capacity = admission.capacity();
     ResourceDomain::new(
