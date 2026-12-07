@@ -2742,7 +2742,7 @@ async fn execute_step(
     let mut steer_specs = vec![];
     for control in &output.controls {
         match &control.action {
-            OutputAction::Remember { text } => {
+            OutputAction::Remember { text, supersedes_entry_id, knowledge_kind, applicability, sources } => {
                 let content_ref = seal_step_object(
                     &store,
                     seq,
@@ -2758,6 +2758,10 @@ async fn execute_step(
                         kind: MemoryIntentKind::Save,
                         scope: "personal".into(),
                         content_ref: Some(content_ref),
+                        supersedes_entry_id: *supersedes_entry_id,
+                        knowledge_kind: knowledge_kind.clone(),
+                        applicability: applicability.clone(),
+                        sources: sources.clone(),
                     },
                     text.clone(),
                 ));

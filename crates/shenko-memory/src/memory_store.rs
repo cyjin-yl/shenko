@@ -50,6 +50,7 @@ pub struct QueuedIntent {
     pub supersedes_entry_id: Option<EntityId>,
     pub applicability: Option<String>,
     pub confidence: Option<f64>,
+    pub sources: Vec<String>,
 }
 
 /// Result of processing one intent.
@@ -182,6 +183,7 @@ impl MemoryStore {
             supersedes_entry_id: None,
             applicability: None,
             confidence: None,
+            sources: Vec::new(),
         });
 
         if let Some(tx) = &self.legacy_tx {
@@ -256,6 +258,10 @@ impl MemoryStore {
                 },
                 scope: request.scope.clone(),
                 content_ref: store_request.content_ref.clone(),
+                supersedes_entry_id: None,
+                knowledge_kind: None,
+                applicability: None,
+                sources: Vec::new(),
             },
             entry_id,
             content: request.content.clone(),
@@ -264,6 +270,7 @@ impl MemoryStore {
             supersedes_entry_id: request.supersedes_entry_id,
             applicability: request.applicability.clone(),
             confidence: request.confidence,
+            sources: request.sources.clone(),
         });
 
         Ok(AcceptedRef { intent_id, status: "accepted" })
@@ -340,6 +347,7 @@ impl MemoryStore {
             supersedes_entry_id: None,
             applicability: None,
             confidence: None,
+            sources: Vec::new(),
         });
 
         if let Some(tx) = &self.legacy_tx {
@@ -418,7 +426,16 @@ impl MemoryStore {
                 };
                 let entry_id = stored.record.entry_id.ok_or_else(|| anyhow::anyhow!("accepted memory has no entry binding"))?;
                 QueuedIntent {
-                    intent: MemoryIntent { intent_id, kind, scope: stored.record.scope.clone(), content_ref },
+                    intent: MemoryIntent {
+                        intent_id,
+                        kind,
+                        scope: stored.record.scope.clone(),
+                        content_ref,
+                        supersedes_entry_id: None,
+                        knowledge_kind: None,
+                        applicability: None,
+                        sources: Vec::new(),
+                    },
                     entry_id,
                     content: stored.record.content.clone(),
                     scope: stored.record.scope.clone(),
@@ -426,6 +443,7 @@ impl MemoryStore {
                     supersedes_entry_id: stored.record.supersedes_entry_id,
                     applicability: stored.record.applicability.clone(),
                     confidence: stored.record.confidence,
+                    sources: stored.record.sources.clone(),
                 }
             }
         };
@@ -675,11 +693,11 @@ impl MemoryStore {
         entry.applicability = queued.applicability.clone();
         entry.confidence = queued.confidence;
         entry.supersedes = queued.supersedes_entry_id;
-        entry.source = queued
-            .intent
-            .content_ref
-            .as_ref()
-            .map(|_| format!("memory-intent:{}", queued.intent.intent_id));
+        entry.source = Some(if queued.sources.is_empty() {
+            format!("memory-intent:{}", queued.intent.intent_id)
+        } else {
+            queued.sources.join(",")
+        });
         entry.source_ref = queued
             .intent
             .content_ref
