@@ -1,6 +1,6 @@
 use axum::{
     body::Body,
-    extract::Path,
+    extract::{Extension, Path},
     http::{Response, StatusCode, header},
     response::Json,
 };
@@ -89,6 +89,21 @@ pub async fn health_handler() -> Json<serde_json::Value> {
     health_response(shenko_kernel::resident_bytes())
 }
 
+pub async fn capacity_handler(
+    Extension(state): Extension<std::sync::Arc<crate::ws::WsState>>,
+) -> Json<serde_json::Value> {
+    let available = state.capacity.is_some();
+    let domains = state.capacity.as_ref()
+        .map(|registry| registry.capacity_diagnostics())
+        .unwrap_or_default();
+    Json(json!({
+        "schema_version": 1,
+        "status": if available { "ok" } else { "unavailable" },
+        "domains": domains,
+        "note": "empty domains means no live registry was attached; unknown capacity remains null, never zero or infinity",
+    }))
+}
+
 fn health_response(resident_bytes: Option<u64>) -> Json<serde_json::Value> {
     Json(json!({
         "status": "ok",
@@ -134,5 +149,14 @@ mod resident_health_tests {
             unknown["process_rss"],
             json!({"bytes": null, "source": null})
         );
+    }
+
+    #[tokio::test]
+    async fn capacity_without_a_live_broker_is_unavailable_not_zero() {
+        let state = std::sync::Arc::new(crate::ws::WsState::new());
+        let Json(value) = capacity_handler(Extension(state)).await;
+        assert_eq!(value["status"], json!("unavailable"));
+        assert_eq!(value["domains"], json!([]));
+        assert!(value["note"].as_str().is_some_and(|note| note.contains("never zero")));
     }
 }

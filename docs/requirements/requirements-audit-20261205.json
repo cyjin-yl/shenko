@@ -1115,10 +1115,18 @@
     "crates/shenko-broker/src/kv.rs:798 AutomaticKvPolicy::plan returns RetentionGuarantee::Advisory and claims no share when capacity_units is None",
     "crates/shenko-broker/src/broker.rs:1557 fn parse_broker_max_concurrent (unset -> AdmissionController::nominal() = Estimated)",
     "crates/shenko-ui/src/api.rs:59 fn InferenceStatus::capacity -> static \"unprobed\"/\"blocked\"; bin/shenko/src/cli_dispatch.rs:299 prints seed ModelCapacity::Unprobed (crates/shenko-seed/src/bootstrap.rs:358)",
-    "tests: crates/shenko-broker/tests/kv_capability.rs (discover_kv_capacity cases; observed_kv_units None for unrecognised documents), crates/shenko-broker/tests/kv_unknown_read.rs"
+    "crates/shenko-broker/src/resource.rs DomainCapacityDiagnostic and BrokerHandle::capacity_diagnostics expose configured compute, enforced limit, headroom, effective slots, occupancy/debt, KV capacity/occupancy, provenance, estimate interval and cautious-start state",
+    "GET /api/capacity reads the live BrokerHandle; no attached broker is unavailable with an empty domain list, and unknown values remain null",
+    "crates/shenko-broker/src/admission.rs admission_limit and crates/shenko-broker/src/kv.rs admission_capacity_units keep 25% headroom for Estimated compute/KV; Measured and Configured hard limits are unchanged",
+    "unknown compute or KV starts a 300-second one-slot cautious window; expiry while unknown refuses new admission, and diagnostics report pending/active/expired with effective slots"
    ],
-   "acceptance_cases": [],
-   "gap": "No surface displays the discovered capacity with its provenance: the §13.3 diagnostics page (configurable caps, estimation confidence interval, backend effective slots, current occupancy, unknown shown as unknown) does not exist and UI/CLI report only a static \"unprobed\"/\"blocked\"; there is also no conservative estimate tier for the residency pool and no \"capacity unknown\" cautious-start mode (low concurrency plus limited hot context adjusted on cache hit, latency, memory pressure and observable rejections)."
+   "acceptance_cases": [
+    "crates/shenko-broker/src/resource.rs#estimated_capacity_keeps_twenty_five_percent_headroom",
+    "crates/shenko-broker/src/resource.rs#unknown_kv_starts_cautiously_for_one_slot_and_one_window",
+    "crates/shenko-broker/src/resource.rs#diagnostics_preserve_all_four_capacity_provenances",
+    "crates/shenko-ui/src/routes.rs#capacity_without_a_live_broker_is_unavailable_not_zero"
+   ],
+   "gap": "The live diagnostic read model, conservative Estimated compute/KV admission and bounded unknown-capacity cautious startup are implemented and natively verified. A statistical estimate confidence interval is still null because none was measured; adaptive hot-context tuning from cache hits, latency, memory pressure and rejections remains outside this slice."
   },
   {
    "id": "R065",

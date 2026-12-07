@@ -351,6 +351,17 @@ impl KvPoolState {
         }
     }
 
+    /// Capacity the allocator may actually plan against. Estimated pools keep
+    /// 25% headroom; the raw observed figure remains available for diagnostics.
+    pub fn admission_capacity_units(&self) -> Option<u64> {
+        self.capacity_units.map(|capacity| match self.provenance {
+            CapacityProvenance::Estimated if capacity > 0 => {
+                (((capacity as u128 * 3) / 4) as u64).max(1)
+            }
+            _ => capacity,
+        })
+    }
+
     /// Units currently resident.
     pub fn used_units(&self) -> u64 {
         self.leases
@@ -719,7 +730,7 @@ impl AutomaticKvPolicy {
     /// demand; no capability picks the split (capabilities only decide the
     /// guarantee a chosen split may claim).
     fn candidates(&self, pool: &KvPoolState) -> Vec<(u64, u64)> {
-        let Some(capacity) = pool.capacity_units else { return Vec::new() };
+        let Some(capacity) = pool.admission_capacity_units() else { return Vec::new() };
         let subject_demand = pool.demand_units(ShareGroup::Subject);
         let children_demand = pool.demand_units(ShareGroup::Children);
         let weights = pool.automatic_allocation_preferences();
@@ -761,7 +772,7 @@ impl AutomaticKvPolicy {
     /// demand makes every covering candidate look equally expensive and the
     /// cheapest plan could starve a side that has demand.
     fn cost(&self, pool: &KvPoolState, capabilities: &KvCapabilities, subject: u64) -> u128 {
-        let capacity = pool.capacity_units.unwrap_or(0);
+        let capacity = pool.admission_capacity_units().unwrap_or(0);
         let children = capacity.saturating_sub(subject);
         let subject_demand = pool.demand_units(ShareGroup::Subject);
         let children_demand = pool.demand_units(ShareGroup::Children);
@@ -795,7 +806,7 @@ impl KvPolicy for AutomaticKvPolicy {
     fn supports_automatic_preferences(&self) -> bool { true }
 
     fn plan(&self, pool: &KvPoolState, capabilities: &KvCapabilities) -> AllocationPlan {
-        let Some(capacity) = pool.capacity_units else {
+        let Some(capacity) = pool.admission_capacity_units() else {
             return AllocationPlan {
                 preference_revision: None,
                 subject_units: None,
@@ -1025,7 +1036,7 @@ impl KvAllocator {
         pool.leases.insert(demand.context_id.clone(), lease);
 
         let capabilities = self.capabilities();
-        if let Some(capacity) = pool.capacity_units {
+        if let Some(capacity) = pool.admission_capacity_units() {
             // A context is only resident once it fits the observed pool. The
             // candidate's own units are taken out of the occupied set, so the
             // shortage is measured against the contexts that really hold KV.
@@ -1306,7 +1317,7 @@ impl KvAllocator {
     /// compared against the units already pending plus the ones requested in
     /// this pass, so a second pass does not evict the same pool again.
     fn reclaim(&self, pool: &mut KvPoolState) -> bool {
-        let Some(capacity) = pool.capacity_units else { return false };
+        let Some(capacity) = pool.admission_capacity_units() else { return false };
         let mut requested = pool.reclaim_pending_units();
         let mut reclaimed = false;
         loop {

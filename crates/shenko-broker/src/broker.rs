@@ -278,6 +278,11 @@ impl BrokerHandle {
         &self.binding
     }
 
+    /// Live capacity diagnostics for every physical domain this broker owns.
+    pub fn capacity_diagnostics(&self) -> Vec<crate::resource::DomainCapacityDiagnostic> {
+        self.domains.capacity_diagnostics()
+    }
+
     pub fn set_health_observer(&self, observer: Arc<dyn crate::health::InferenceHealthObserver>) {
         *self.health_observer.write() = Some(observer);
     }
