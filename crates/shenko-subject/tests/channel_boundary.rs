@@ -302,7 +302,7 @@ fn inline_html_examples_remain_root_text() -> Result<(), shenko_types::error::Sh
     assert_eq!(parsed.controls.len(), 1);
     assert!(matches!(
         &parsed.controls[0].action,
-        OutputAction::Remember { text } if text == "actual memory"
+        OutputAction::Remember { text, .. } if text == "actual memory"
     ));
     Ok(())
 }
