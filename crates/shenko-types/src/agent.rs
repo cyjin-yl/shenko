@@ -57,6 +57,10 @@ pub struct AgentCapability {
     pub description: String,
     pub plugin_ref: Option<EntityId>,
     pub enabled: bool,
+    #[serde(default)]
+    pub health: crate::plugin_runtime::ProviderHealth,
+    #[serde(default)]
+    pub model_verification: crate::plugin_runtime::ModelVerification,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
