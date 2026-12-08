@@ -5358,7 +5358,10 @@ async fn dnd_phases_task_scope_and_penetration_are_durable() -> anyhow::Result<(
     };
     let event = |source: &str, task_id| shenko_types::inbox::InboxEvent {
         event_id: EntityId::new(),
-        kind: shenko_types::inbox::InboxEventKind::TaskResult,
+        // A real task_result is already durable in the internal native T2
+        // lane. These synthetic scope fixtures use an admissible envelope so
+        // the hold path can retain them without impersonating that lane.
+        kind: shenko_types::inbox::InboxEventKind::SystemEvent,
         payload: serde_json::json!({"task_id": task_id}),
         source: source.into(),
         created_at: chrono::Utc::now(),
