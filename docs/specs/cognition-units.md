@@ -705,6 +705,8 @@ self_contract(capability_id: string, target?: SelfTarget): Promise<SelfContractR
 
 <!-- /migrated-contract: SPEC:41.13 -->
 
+**当前落地（2026-12-08）。** `SelfKnowledgeProvider` 为每次回答生成包含 generation、artifact、source、plugin-lock、docs 与 state revision 的 anchor；世代变化保留旧回答的 anchor，并单独报告 `active_changed_to`。`self.knowledge.query` 支持 active/generation/candidate/source target，新增 `op=contract` 读取实际注册 native descriptor 的合同摘要、实现标识与缺失项。`installed`、`enabled`、`observed` 分别由合同存在、当前选择和运行时 probe 结果决定，不再相互推导。文档、恢复与符合性用例没有声明时进入 `missing`，不编造引用。
+
 <a id="spec-45"></a>
 <!-- migrated-contract: SPEC:45 -->
 # 45 可独立安装的 Awareness、感知与依赖装配
