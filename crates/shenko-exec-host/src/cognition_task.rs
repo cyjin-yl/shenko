@@ -977,7 +977,7 @@ impl CognitionWriteHandler {
                     "status": "failed",
                     "op": "write",
                     "requested": {"unit_id": frozen.unit_id, "revision": frozen.revision},
-                    "error": {"code": "unit_not_written", "message": format!("{error:#}")},
+                    "error": {"code": evidence_refusal_code(&error), "message": format!("{error:#}")},
                 }),
                 OperationOutcome::Failed,
                 EffectStatus::None,

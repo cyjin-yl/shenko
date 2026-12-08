@@ -15,12 +15,14 @@ use shenko_node::Node;
 use shenko_types::agent::CallContext;
 use shenko_types::cognition::ReasonReading;
 use shenko_types::commit::CommitRef;
-use shenko_types::ids::{ControllerEpoch, LedgerSeq, RecordRevision, RuntimeGeneration};
+use shenko_types::ids::{
+    ControllerEpoch, LedgerSeq, RecordRevision, RuntimeGeneration, TaskRevision,
+};
 use shenko_types::object::ObjectRef;
 use shenko_types::operation::AuthorityRef;
 use shenko_types::store::WriteBatch;
 use shenko_types::task::{
-    DispatchEligibility, RunMode, TaskInvocation, TaskOwner, TaskRecord, TaskRevision, TaskState,
+    DispatchEligibility, RunMode, TaskInvocation, TaskOwner, TaskRecord, TaskState,
 };
 
 /// One throwaway installation with the children a self-modification uses.
@@ -441,6 +443,10 @@ async fn a_rollback_is_an_append_only_version_chain_step() -> Result<()> {
     }
 
     // A rollback without a reason is refused before anything moves.
+    let chain_before_refusal = fixture.catalog.lineage(&unit)?["chain"]
+        .as_array()
+        .expect("chain")
+        .len();
     let refused = fixture.rollback.rollback(agent_id, &unit, "2", &Digest(v2.clone()), None);
     let error = refused.expect_err("a reasonless rollback was applied");
     assert!(
@@ -451,6 +457,14 @@ async fn a_rollback_is_an_append_only_version_chain_step() -> Result<()> {
         fixture.catalog.lineage(&unit)?["current"]["revision"],
         serde_json::json!("1"),
         "a refused rollback moved the selection"
+    );
+    assert_eq!(
+        fixture.catalog.lineage(&unit)?["chain"]
+            .as_array()
+            .expect("chain")
+            .len(),
+        chain_before_refusal,
+        "a refused rollback appended a chain step"
     );
     Ok(())
 }

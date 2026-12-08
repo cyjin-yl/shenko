@@ -352,11 +352,13 @@ impl CognitionJudgeHandler {
 
     /// Record the frozen judgement and answer with the authority's own facts.
     fn judge(&self, agent_id: EntityId, frozen: &FrozenJudge) -> Result<serde_json::Value> {
-        if frozen
-            .notes
-            .as_deref()
-            .map(str::trim)
-            .is_none_or(str::is_empty)
+        let adopted = frozen.decision == AdoptionDecision::Adopted;
+        if adopted
+            && frozen
+                .notes
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
         {
             return Err(shenko_store::atoms::SelfModificationRefusal::ReasonRequired {
                 role: "adoption",
@@ -377,13 +379,21 @@ impl CognitionJudgeHandler {
             frozen.enable,
         )?;
         let facts = self.read_back(frozen, &artifact.0)?;
-        let attitude = self.attitude(agent_id, frozen, &artifact);
-        if attitude["status"] == "refused" {
-            anyhow::bail!(
-                "self-modification attitude was not recorded: {}",
-                attitude["message"].as_str().unwrap_or("unknown refusal")
-            );
-        }
+        let attitude = if adopted {
+            let attitude = self.attitude(agent_id, frozen, &artifact);
+            if attitude["status"] == "refused" {
+                anyhow::bail!(
+                    "self-modification attitude was not recorded: {}",
+                    attitude["message"].as_str().unwrap_or("unknown refusal")
+                );
+            }
+            attitude
+        } else {
+            serde_json::json!({
+                "status": "not_applicable",
+                "reason": "the judgement does not adopt a unit version",
+            })
+        };
         let units = self.catalog.units()?;
         if let Some(self_knowledge) = self.self_knowledge.as_ref() {
             self_knowledge.refresh_cognition_units(&units);
