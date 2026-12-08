@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use chrono::{DateTime, Duration, Utc};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use shenko_types::ids::EntityId;
@@ -23,6 +24,8 @@ use crate::kv::{
     KvPreferenceState,
 };
 use crate::profile::{BackendFamily, ProviderProfile, TransportKind};
+
+pub const CAUTIOUS_START_WINDOW_SECS: i64 = 300;
 
 /// The authoritative identity of one physical resource domain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +67,7 @@ pub struct ResourceDomain {
     kv: RwLock<KvPoolState>,
     external: RwLock<Vec<ExternalClientUsage>>,
     debt: RwLock<Vec<UnknownDebt>>,
+    cautious_until: Mutex<Option<DateTime<Utc>>>,
     /// What this domain's deployment probe established, per fact. It starts
     /// undeclared: an engine that was never probed declared nothing.
     capabilities: RwLock<ProviderCapabilityDeclaration>,
@@ -110,6 +114,7 @@ impl ResourceDomain {
             kv: RwLock::new(KvPoolState::new(kv_capacity, kv_provenance)),
             external: RwLock::new(Vec::new()),
             debt: RwLock::new(Vec::new()),
+            cautious_until: Mutex::new(None),
             capabilities: RwLock::new(ProviderCapabilityDeclaration::UNDECLARED),
         })
     }
@@ -337,15 +342,18 @@ impl ResourceDomain {
     ///   slots the local dispatch path may still claim right now.
     pub fn compute_budget(&self) -> ComputeBudget {
         let configured = self.admission.capacity().value;
+        let admission_limit = self.admission.admission_limit();
         let active = self.admission.active_count();
         let unknown_charged = self.debt.read().len() as u64;
         let external_enforceable = self.external_reserved_units();
         let external_advisory = self.external_advisory_units();
         let occupied = active.max(unknown_charged);
         let available = configured
-            .map(|capacity| capacity.saturating_sub(occupied).saturating_sub(external_enforceable));
+            .map(|_| admission_limit.saturating_sub(occupied).saturating_sub(external_enforceable));
         ComputeBudget {
             configured,
+            admission_limit: Some(admission_limit),
+            conservative_headroom: configured.unwrap_or(0).saturating_sub(admission_limit),
             active,
             unknown_charged,
             external_enforceable,
@@ -363,17 +371,37 @@ impl ResourceDomain {
     /// `active` through the retained guard, so they are not deducted again.
     pub fn try_admit(&self) -> Option<AdmissionGuard> {
         let _gate = self.admission_gate.lock();
-        let configured = self.admission.capacity().value;
+        let capacity = self.admission.admission_limit();
         let external_enforceable = self.external_reserved_units();
         let active = self.admission.active_count();
         let unknown_charged = self.debt.read().len() as u64;
         let occupied = active.max(unknown_charged);
-        if let Some(capacity) = configured {
-            if occupied.saturating_add(external_enforceable) >= capacity {
+        if occupied.saturating_add(external_enforceable) >= capacity {
+            return None;
+        }
+        if self.capacity_unknown() {
+            let until = self.cautious_deadline()?;
+            if Utc::now() >= until || active >= 1 {
                 return None;
             }
         }
         self.admission.try_admit()
+    }
+
+    fn capacity_unknown(&self) -> bool {
+        if self.admission.capacity().provenance == CapacityProvenance::Unknown {
+            return true;
+        }
+        let kv = self.kv.read();
+        kv.capacity_units.is_none() || kv.provenance == CapacityProvenance::Unknown
+    }
+
+    fn cautious_deadline(&self) -> Option<DateTime<Utc>> {
+        let mut until = self.cautious_until.lock();
+        if until.is_none() {
+            *until = Some(Utc::now() + Duration::seconds(CAUTIOUS_START_WINDOW_SECS));
+        }
+        *until
     }
 
     /// The notification a dispatcher waits on when its queue is full against
@@ -469,6 +497,10 @@ pub struct ComputeBudget {
     /// The declared compute budget C of the physical engine, with its
     /// provenance carried in `CapacitySnapshot` accessors instead.
     pub configured: Option<u64>,
+    /// The limit admission enforces after conservative estimated headroom.
+    pub admission_limit: Option<u64>,
+    /// Difference between the declared figure and the enforced limit.
+    pub conservative_headroom: u64,
     /// Charges this product currently holds on the engine: dispatched
     /// requests plus retained unknown-outcome charges.
     pub active: u64,
@@ -626,6 +658,14 @@ impl ResourceDomainRegistry {
         self.domains.read().values().cloned().collect()
     }
 
+    /// Live diagnostic read model for every registered physical domain.
+    pub fn capacity_diagnostics(&self) -> Vec<DomainCapacityDiagnostic> {
+        self.domains()
+            .into_iter()
+            .map(|domain| domain.capacity_diagnostic(domain.backend_family(), None))
+            .collect()
+    }
+
     /// Resolve the physical domain of one profile.
     ///
     /// An explicit alias wins over the profile's own domain id, so a second
@@ -745,6 +785,40 @@ pub struct DomainDescriptor {
     pub external_clients: Vec<ExternalClientUsage>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapacityEstimateInterval {
+    pub lower: Option<u64>,
+    pub upper: Option<u64>,
+    pub basis: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CautiousStartDiagnostic {
+    pub pending: bool,
+    pub active: bool,
+    pub window_expired: bool,
+    pub max_concurrency: u64,
+    pub window_seconds: i64,
+    pub started_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainCapacityDiagnostic {
+    pub identity: ResourceDomainIdentity,
+    pub backend_family: BackendFamily,
+    pub transport: Option<TransportKind>,
+    pub configured_compute: CapacitySnapshot,
+    pub compute_budget: ComputeBudget,
+    pub backend_effective_slots: Option<u64>,
+    pub kv_capacity: CapacitySnapshot,
+    pub kv_occupied_units: u64,
+    pub estimate_confidence_interval: CapacityEstimateInterval,
+    pub cautious_start: CautiousStartDiagnostic,
+    pub hard_guarantee_available: bool,
+}
+
 impl ResourceDomain {
     /// A readable description of the domain for diagnostics and the UI.
     pub fn describe(&self, backend_family: BackendFamily, transport: TransportKind) -> DomainDescriptor {
@@ -758,6 +832,77 @@ impl ResourceDomain {
             kv_provenance: kv.provenance,
             quarantined_debts: self.debt.read().len(),
             external_clients: self.external_clients(),
+        }
+    }
+
+    /// Diagnostics keep declared capacity, enforced slots, occupancy and
+    /// provenance separate. Unknown is never rendered as zero or infinity.
+    pub fn capacity_diagnostic(
+        &self,
+        backend_family: BackendFamily,
+        transport: Option<TransportKind>,
+    ) -> DomainCapacityDiagnostic {
+        let admitted = self.admission.capacity();
+        let configured_compute = CapacitySnapshot {
+            pool: admitted.pool,
+            value: admitted.value,
+            provenance: admitted.provenance,
+        };
+        let compute_budget = self.compute_budget();
+        let kv = self.kv.read();
+        let kv_occupied_units = kv.occupied_units();
+        let kv_capacity = CapacitySnapshot {
+            pool: CapacityPool::ContextKv,
+            value: kv.capacity_units,
+            provenance: kv.provenance,
+        };
+        let kv_unknown = kv.capacity_units.is_none() || kv.provenance == CapacityProvenance::Unknown;
+        drop(kv);
+        let unknown = configured_compute.provenance == CapacityProvenance::Unknown
+            || kv_unknown;
+        let until = *self.cautious_until.lock();
+        let now = Utc::now();
+        let pending = unknown && until.is_none();
+        let active = unknown && until.is_some_and(|deadline| deadline > now);
+        let window_expired = unknown && until.is_some_and(|deadline| deadline <= now);
+        let cautious_start = CautiousStartDiagnostic {
+            pending,
+            active,
+            window_expired,
+            max_concurrency: 1,
+            window_seconds: CAUTIOUS_START_WINDOW_SECS,
+            started_at: until.map(|deadline| deadline - Duration::seconds(CAUTIOUS_START_WINDOW_SECS)),
+            expires_at: until,
+            reason: unknown.then(|| "compute or KV capacity is unknown".to_string()),
+        };
+        let estimate_confidence_interval = CapacityEstimateInterval {
+            lower: None,
+            upper: None,
+            basis: (configured_compute.provenance == CapacityProvenance::Estimated)
+                .then(|| "conservative admission headroom only; no statistical interval was measured".to_string()),
+        };
+        let backend_effective_slots = if unknown {
+            let occupied = compute_budget.active.max(compute_budget.unknown_charged);
+            Some(if window_expired {
+                0
+            } else {
+                1u64.saturating_sub(occupied).saturating_sub(compute_budget.external_enforceable)
+            })
+        } else {
+            compute_budget.available
+        };
+        DomainCapacityDiagnostic {
+            identity: self.identity(),
+            backend_family,
+            transport,
+            configured_compute,
+            backend_effective_slots,
+            compute_budget,
+            kv_capacity,
+            kv_occupied_units,
+            estimate_confidence_interval,
+            cautious_start,
+            hard_guarantee_available: self.hard_guarantee_available(),
         }
     }
 }
@@ -777,8 +922,8 @@ mod tests {
             },
             capacity,
             CapacityProvenance::Configured,
-            None,
-            CapacityProvenance::Unknown,
+            Some(1_000_000),
+            CapacityProvenance::Configured,
         )
     }
 
@@ -1040,5 +1185,80 @@ mod tests {
             .resolve(&profile("p1", "https://a.example", "domain-a", None))
             .unwrap();
         assert_eq!(resolved.identity().domain_id, "domain-a");
+    }
+
+    #[test]
+    fn estimated_capacity_keeps_twenty_five_percent_headroom() {
+        let domain = ResourceDomain::new(
+            domain("estimated", "engine-estimated", Some("inc-1"), 8).identity(),
+            8,
+            CapacityProvenance::Estimated,
+            Some(1_000),
+            CapacityProvenance::Configured,
+        );
+        let mut guards = Vec::new();
+        for _ in 0..6 {
+            guards.push(domain.try_admit().expect("conservative estimated slot"));
+        }
+        assert!(domain.try_admit().is_none());
+        let diagnostic = domain.capacity_diagnostic(domain.backend_family(), None);
+        assert_eq!(diagnostic.configured_compute.value, Some(8));
+        assert_eq!(diagnostic.compute_budget.admission_limit, Some(6));
+        assert_eq!(diagnostic.compute_budget.conservative_headroom, 2);
+        assert_eq!(diagnostic.backend_effective_slots, Some(0));
+        assert!(diagnostic.estimate_confidence_interval.basis.is_some());
+    }
+
+    #[test]
+    fn unknown_kv_starts_cautiously_for_one_slot_and_one_window() {
+        let domain = ResourceDomain::new(
+            domain("cautious", "engine-cautious", Some("inc-1"), 4).identity(),
+            4,
+            CapacityProvenance::Configured,
+            None,
+            CapacityProvenance::Unknown,
+        );
+        let pending = domain.capacity_diagnostic(domain.backend_family(), None);
+        assert_eq!(pending.kv_capacity.value, None);
+        assert_eq!(pending.kv_capacity.provenance, CapacityProvenance::Unknown);
+        assert!(pending.cautious_start.pending);
+        assert_eq!(pending.backend_effective_slots, Some(1));
+        let guard = domain.try_admit().expect("first cautious slot");
+        assert!(domain.try_admit().is_none());
+        let active = domain.capacity_diagnostic(domain.backend_family(), None);
+        assert!(active.cautious_start.active);
+        assert_eq!(active.cautious_start.max_concurrency, 1);
+        assert_eq!(active.backend_effective_slots, Some(0));
+        assert_eq!(active.cautious_start.window_seconds, CAUTIOUS_START_WINDOW_SECS);
+        guard.release_terminal();
+        *domain.cautious_until.lock() = Some(Utc::now() - Duration::seconds(1));
+        assert!(domain.try_admit().is_none());
+        let expired = domain.capacity_diagnostic(domain.backend_family(), None);
+        assert!(expired.cautious_start.window_expired);
+        assert_eq!(expired.backend_effective_slots, Some(0));
+    }
+
+    #[test]
+    fn diagnostics_preserve_all_four_capacity_provenances() {
+        for provenance in [
+            CapacityProvenance::Measured,
+            CapacityProvenance::Configured,
+            CapacityProvenance::Estimated,
+            CapacityProvenance::Unknown,
+        ] {
+            let domain = ResourceDomain::new(
+                domain("provenance", "engine-provenance", Some("inc-1"), 4).identity(),
+                4,
+                provenance,
+                Some(1_000),
+                provenance,
+            );
+            let diagnostic = domain.capacity_diagnostic(domain.backend_family(), None);
+            assert_eq!(diagnostic.configured_compute.provenance, provenance);
+            assert_eq!(diagnostic.kv_capacity.provenance, provenance);
+            assert_eq!(diagnostic.kv_capacity.value, Some(1_000));
+        }
+        let estimated_kv = KvPoolState::new(Some(8), CapacityProvenance::Estimated);
+        assert_eq!(estimated_kv.admission_capacity_units(), Some(6));
     }
 }

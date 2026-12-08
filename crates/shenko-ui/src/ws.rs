@@ -416,6 +416,8 @@ pub struct WsState {
     /// Durable stream sink. Absent = no real producer wired; the UI then
     /// honestly reports streaming:false and never fabricates chunks.
     pub stream: Option<Arc<StreamSink>>,
+    /// Live physical resource-domain diagnostics; absent means unprobed.
+    pub capacity: Option<shenko_broker::BrokerHandle>,
 }
 
 impl WsState {
@@ -430,7 +432,13 @@ impl WsState {
             input: None,
             presentation: None,
             stream: None,
+            capacity: None,
         }
+    }
+
+    pub fn with_capacity(mut self, capacity: shenko_broker::BrokerHandle) -> Self {
+        self.capacity = Some(capacity);
+        self
     }
 
     pub fn with_outbox(mut self, outbox_tx: broadcast::Sender<OutboxMessage>) -> Self {

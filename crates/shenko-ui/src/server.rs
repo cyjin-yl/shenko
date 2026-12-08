@@ -181,6 +181,11 @@ impl UiServer {
         self
     }
 
+    pub fn with_capacity(mut self, capacity: shenko_broker::BrokerHandle) -> Self {
+        self.state = self.state.with_capacity(capacity);
+        self
+    }
+
     /// Attach the live media ingress service behind `/api/media/*`.
     pub fn with_media_ingress(
         mut self,
@@ -377,6 +382,7 @@ impl UiServer {
             .route("/assets/licenses/REACT-LICENSE", get(react_license_handler))
             .route("/assets/licenses/REACT-DOM-LICENSE", get(react_dom_license_handler))
             .route("/health", get(health_handler))
+            .route("/api/capacity", get(capacity_handler))
             .route("/ws", get(ws_handler))
             .merge(playground_routes)
             .merge(api::router(api_state))
