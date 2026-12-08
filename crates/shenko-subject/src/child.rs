@@ -211,6 +211,38 @@ impl NativeChildService {
         }
     }
 
+    /// Retain the built-in implementation before strategy discovery begins.
+    /// Hashing and sealing the executable are blocking disk operations; doing
+    /// them here keeps a live policy/tool installation from stalling its Tokio
+    /// worker for the full size of the executable.
+    pub async fn retain_builtin_artifact(self: &Arc<Self>) -> Result<()> {
+        let service = Arc::clone(self);
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let artifact = shenko_kernel::native_artifact::running_native_artifact()?;
+            let digest = artifact.digest();
+            if service.registry.read().retained_artifacts.contains(&digest) {
+                return Ok(());
+            }
+            let retained = artifact.read(|file| {
+                Ok(service.store.cas.seal_reader(
+                    file,
+                    "application/octet-stream",
+                    "native-implementation",
+                    "native-executable",
+                    1,
+                )?
+                .object)
+            })?;
+            ensure!(
+                retained.digest == digest,
+                "retained native implementation digest changed"
+            );
+            service.registry.write().retained_artifacts.insert(retained.digest);
+            Ok(())
+        })
+        .await?
+    }
+
     pub fn recover(&self) -> Result<usize> {
         self.store.recover_native_tasks()
     }
@@ -1705,6 +1737,13 @@ impl Plugin for NativeChildPlugin {
     }
 
     async fn apply(&self, ctx: Context, service: &Self::Input) -> Result<(), Self::ApplyError> {
+        // Freeze the built-in implementation during runtime startup, before
+        // policy discovery can install a tool on a Tokio worker. The hashing
+        // and sealing stay blocking, but run off the async executor.
+        service
+            .retain_builtin_artifact()
+            .await
+            .map_err(std::io::Error::other)?;
         // Same-Fiber restart reuses this sealed service: reactivate only after
         // any in-flight close barrier and after aborted Running claims were
         // recovered into query-only reconciliation. On first publication,
