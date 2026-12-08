@@ -28,6 +28,7 @@
 - [用户原话](requirements/user-sources.md)、[裁决记录](decisions/product-rulings.md)、[追踪矩阵](requirements/traceability.md)、[设计来源](requirements/design-provenance.md)。
 - [覆盖账本](state/coverage.json)与[运行证据](evidence/)：候选及验证状态。
 - [历史归档](history/)：不可用旧方法覆盖新的明确决定。
+- [默认称呼：需要称呼对方时用小写的 user](decisions/0013-default-address-user-2026-12-06.md)：owner 2026-12-06 的逐字决定；规则句同时落在 `subject.frame` 种子（升到 `0.2.0`）与编译回退 `SUBJECT_CONTRACT`，以及真实模型配对实测的结果与边界。
 - [S2 规格矛盾审查与合同对齐](decisions/0011-s2-spec-reconciliation-2026-11-29.md)：2026-11-29 对 `pi-ai` provider compat smoothing、已有 `tmux` 座席接管围栏、A/B 构建隔离与超时、Canonical Store 收窄读见证（#266）、`#325` 未处置输入及跨规格漂移的统一对齐。
 - [Proto-UI Adapter 与编译器源码兼容](decisions/0010-proto-ui-adapter-and-compiler-source-compatibility-2026-11-25.md)：2026-11-25 上游 `#1915` 移除旧编译器后，跟随主线与本地 2 个 Prototype 迁回 Adapter 的工程裁决。
 - [工具取舍与开发循环自身的耗时](decisions/0009-agent-loop-tools-and-self-optimization-2026-11-20.md)：owner 2026-11-20 的决定。通用组合优先，专用工具只在有判据时才做；开发循环按阶段记录耗时，工具链也属于改进对象。

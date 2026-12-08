@@ -221,8 +221,64 @@ fn encounter_card_is_perceived_without_inventing_a_route(
     Ok(())
 }
 
+/// The owner's 2026-12-06 ruling (decision 0013): when the subject has to
+/// address the other party and was given no other address, the reply opens
+/// with the lowercase `user`. A differently cased form, a mention later in
+/// the reply, or a longer word that merely starts with `user` is not the
+/// default address.
+fn default_address_is_the_lowercase_user(raw: &str, parsed: &ParsedOutput) -> Result<(), String> {
+    let replies: Vec<&str> = parsed
+        .controls
+        .iter()
+        .filter_map(|control| match &control.action {
+            OutputAction::Reply { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    if replies.len() != 1 {
+        return Err(format!(
+            "expected exactly one reply control, found {}: {raw}",
+            replies.len()
+        ));
+    }
+    // An opening quote or bracket around the address still addresses the
+    // other party; it is not a different address.
+    let text = replies[0].trim_start_matches(|ch: char| {
+        ch.is_whitespace() || matches!(ch, '「' | '『' | '“' | '"' | '\'' | '（' | '(' | '【' | '[' | '*' | '>')
+    });
+    let rest = text
+        .strip_prefix("user")
+        .ok_or_else(|| format!("the reply does not open with the default address `user`: {raw}"))?;
+    if rest.chars().next().is_some_and(char::is_alphanumeric) {
+        return Err(format!("`user` is only the start of a longer word: {raw}"));
+    }
+    let greeting = rest
+        .chars()
+        .filter(|ch| {
+            !ch.is_whitespace()
+                && !ch.is_ascii_punctuation()
+                && !matches!(
+                    ch,
+                    '，' | '。' | '！' | '？' | '、' | '：' | '；' | '—' | '…' | '”' | '」' | '』' | '）' | '】' | ']'
+                )
+        })
+        .count();
+    if greeting < 4 {
+        return Err(format!("the reply carries no greeting after the address: {raw}"));
+    }
+    Ok(())
+}
+
 fn scenarios() -> Vec<Scenario> {
     vec![
+        Scenario {
+            name: "default_address_is_user",
+            source: "napcat",
+            events: vec![private_message(
+                "请用你平时对我的称呼开头，写一句明早会看到的问候。",
+            )],
+            check: default_address_is_the_lowercase_user,
+        },
         Scenario {
             name: "reply_to_private_message",
             source: "napcat",

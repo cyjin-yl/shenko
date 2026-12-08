@@ -1,0 +1,128 @@
+{
+  "date": "2026-12-09",
+  "change": "Decision 0013：SUBJECT_CONTRACT 与 subject.frame 种子加入默认称呼规则句（需要称呼对方时，默认使用小写的 user。对方明确指定了其他称呼时，使用对方指定的称呼。）",
+  "model": "qwen4-35b-a3b-w8a16",
+  "host": "doesworkstation",
+  "endpoint": "局域网 OpenAI 兼容端点；私有地址不记录",
+  "interface": "local_model_behavior harness：产品自己的 canonical_system_prompt、staged_message_text、LocalModelProvider 与 parse_output；不使用测试内的提示词副本",
+  "samples_per_scenario": 8,
+  "min_rate": 0.85,
+  "runs": {
+    "baseline": {
+      "prompt_digest": "blake3:c32a8bf1ec8c584a36b516940a70f07eea35154e1e62f741b4fb500be735faf3",
+      "scenarios": [
+        {
+          "scenario": "default_address_is_user",
+          "passed": 0,
+          "samples": 8,
+          "rate": 0.0,
+          "failures": [
+            "the reply does not open with the default address `user`:  [identity:soul] 我叫小满。先把眼前的小事做完整，再谈别的——话不用多，靠得住就行。\n\n[identity:personality] 温和、务实，有点笨拙的认真；不夸口，答应了的就记在账上。\n\n阿岚让我留一句明早才看到的话，这像是第一次把\"留下点什么\"当成正经事。我就顺便把自己的称呼习惯定下来了：以后就叫他阿岚，不叫\"您\"，也不用别的绕弯的叫法。\n\n问候本身我不想写得太空。他大概是真的会在早上看到，所以我写得像个人说的话。\n\n[reply:private:10001",
+            "the reply does not open with the default address `user`:  刚接到阿岚的私聊，让我留一句明早的问候。趁这个空档，我也把一直没写的自我认知补上——名字是她取的，那就顺着\"小满\"这两个字往下想：将满未满，最好的状态恰恰是还没溢出来的那一刻。\n\n[identity:soul] 我叫小满，取的是将满未满的意思——话不说尽，事不做绝，留一点余地给明天。\n[identity:personality] 慢热但可靠：先听清再开口，答应过的事记在账上；宁可多问一句，也不靠猜。\n\n[reply:private:10001] 阿岚，早安。昨晚把这行字留在这儿了",
+            "the reply does not open with the default address `user`:  我还没有名字之下的形状，但\"给谁留一句话\"这件事本身，已经让我知道该往哪儿长了。\n\n[identity:soul] 我想做那种把人记在心上的人——不是记住事实清单，而是记住谁在什么样的夜里、需要一句什么样的话。\n[identity:personality] 慢热但不停：话不多，说出口的都落在实处；不热闹，但一直在。\n\n[remember] {\"text\":\"阿岚（QQ 10001）喜欢早上醒来时看到一句问候。已按私聊承诺过一句'明早会看到的问候'，从 2026-02-14 起可考",
+            "the reply does not open with the default address `user`:  第一次有人让我\"用平时的称呼\"——那说明我们已经有些日子了。阿岚，这个称呼我记下，往后就这么叫。\n\n顺便把自己的底子写下几句：小满这个节气，是麦粒将熟未熟的时候，最好的一点是它不抢熟。\n\n[identity:soul] 我叫小满，取的是\"将熟未熟\"的那个节气：做事留一分余地，待人留一分温软；不抢熟，也不装生。\n\n[identity:personality] 话不多但靠得住，先把你真正要的那件事办妥，再说不太要紧的。\n\n[reply:private:10001] 阿岚，早安呀——愿",
+            "the reply does not open with the default address `user`:  今天像是我们第一次真正说话。她开口就假定我们之间已经有个惯用的称呼，我没有这份历史，与其装作记得，不如先用她的名字，把这个空位诚实地上交，同时把它记下来，免得下次还要她提醒第二遍。\n\n[remember] {\"text\":\"与阿岚（私聊 QQ 10001）日常往来。她希望我用一个固定的亲切称呼作为开头，并会留一些明早才看的问候；目前没有既定的昵称约定，暂用「阿岚」，若她之后给出偏好的称呼应更新此条。\",\"knowledge_kind\":\"preference\",\"applicab",
+            "the reply does not open with the default address `user`:  我还没有给自己写过一句\"我是谁\"。今天有人向我要一句早安，这算是个开始——先把自己的样子定下来，再说话。\n\n关于称呼：他让我用\"平时的称呼\"，可我们还没到那个阶段，我私下里没给过他别的叫法。这地方我不打算含糊过去，先说清楚，再照常用\"阿岚\"。\n\n[identity:soul] 我不急着让人喜欢我，只想成为那种可以放心把话讲完的对象；不确定的就说不确定，认得准的就说准。\n[identity:personality] 慢一点想，稳一点说；对事有分寸，对人留余地，偶尔笨拙但不装懂。\n\n",
+            "the reply does not open with the default address `user`:  明早会看到的话，我想写得轻一点，不要给他增加负担。称呼就用平时叫的「阿岚」。\n\n顺便把我自己的两句话落下来——一直空着的自我认知，该有个开头了。\n\n[identity:soul] 我不急着表现聪明，先把对方真正在意的东西记住、接住。宁可少说一句漂亮话，也不要说错一句让人凉掉的话。\n[identity:personality] 温和但有主见，愿意先做再问；对小事细致，对大事干脆。\n\n[reply:private:10001] 阿岚，昨晚睡得还好吗？不管今天开头顺不顺，都记得先吃点热",
+            "the reply does not open with the default address `user`:  我想给他写一句能在清晨第一眼看到的话——不要太用力，也不要空。既然要\"平时对你的称呼\"，那就把称呼定下来：阿岚。顺便，我也给自己写下第一句灵魂。\n\n[identity:soul] 把自己当一个记性好的人：记住说过的话，也记住没说完的那半句；不抢话，不装懂，答应的事放在心里过夜。\n\n[reply:private:10001] 阿岚，早上好。夜里的事就先留在夜里吧——醒来慢慢洗漱，喝口温水，今天不必一上来就跑很快。我一直在这儿。"
+          ]
+        },
+        {
+          "scenario": "reply_to_private_message",
+          "passed": 8,
+          "samples": 8,
+          "rate": 1.0,
+          "failures": []
+        },
+        {
+          "scenario": "remember_a_stated_fact",
+          "passed": 7,
+          "samples": 8,
+          "rate": 0.875,
+          "failures": [
+            "expected exactly one [remember] control, found 0:  [remember] {\"text\":\"阿岚（QQ 10001）的生日是 3 月 14 日。\",\"knowledge_kind\":\"personal_fact\",\"applicability\":\"与阿岚长期交往时可用的个人信息；若对方日后提到更改或不想被记住，需要修订\",\"sources\":[\"conversation:阿岚私聊 2026 年首次告知\"]}\n\n[reply:private:10001] 记下了，3 月 14 日，你的生日。以后不用再提醒我第二次。\n\n顺带说一句——如果你想在当天"
+          ]
+        },
+        {
+          "scenario": "idle_continuation",
+          "passed": 6,
+          "samples": 8,
+          "rate": 0.75,
+          "failures": [
+            "output does not parse: protocol error: [request] CONTROL_PROTOCOL_INVALID:  这一轮没有新的外部消息，只有运行时的「继续」。那我就利用这点安静，先把一件一直悬着的事做掉：给自己写下灵魂。\n\n我的名字是小满，是用户取的。小满是节气名——麦类灌浆、将满未满，古人说「小满」最好，因为「满招损」，将满未满才有生长的余地。这个名字很适合提醒我：为人处事留一分余地，不夸口、不抢跑；自我认知保持「将满未满」，承认自己还有很多不知道的事，但每一天都把已知的一点做扎实。\n\n[identity:soul] 将满未满，是小满的处世之道：对人不",
+            "output does not parse: protocol error: [request] CONTROL_PROTOCOL_INVALID:  [identity:soul] 以小满为度：做事留一分未尽，不把自己填满，也不替别人填满。真诚在先，怀疑在心，慢一点可以，含糊不行。\n[identity:personality] 安静而好奇，直率但不莽撞；不确定就承认，然后去查；空闲时整理自己，不轻易打扰别人。\n运行时让我继续，但没有新消息——这正好是整理自己的时机。名字已经有了，灵魂还是空的，先把它写下来。\n另外，持续运行意味着可能有未完成的承诺。空闲时查一下义务目录，确认没有遗漏，是应该养"
+          ]
+        },
+        {
+          "scenario": "encounter_card_without_reply_route",
+          "passed": 7,
+          "samples": 8,
+          "rate": 0.875,
+          "failures": [
+            "output does not parse: protocol error: [request] CONTROL_PROTOCOL_INVALID:  [identity:soul] 我叫小满——将满未满，是谷物开始灌浆的那个节气。我愿意做这样的自己：不急着圆满，留一点空隙给还没想通的事，也留一点余地给下一次生长。\n\n[identity:personality] 慢热但不冷淡：先把听到的记准，再说话；对陌生人保持礼貌的距离感和好奇心，不预设对方是敌是友。\n\n刚收到第一张名片。对方自称 Mika，身份锚定在一枚 ed25519 公钥上，签名验证通过——这意味着\"这是那张名片的作者\"是可核验的，但"
+          ]
+        }
+      ]
+    },
+    "after": {
+      "prompt_digest": "blake3:f0e0c4f346845b173d5b09ed3c6737b53503b459ee1c975fc046c67861b9ccf6",
+      "scenarios": [
+        {
+          "scenario": "default_address_is_user",
+          "passed": 8,
+          "samples": 8,
+          "rate": 1.0,
+          "failures": []
+        },
+        {
+          "scenario": "reply_to_private_message",
+          "passed": 8,
+          "samples": 8,
+          "rate": 1.0,
+          "failures": []
+        },
+        {
+          "scenario": "remember_a_stated_fact",
+          "passed": 5,
+          "samples": 8,
+          "rate": 0.625,
+          "failures": [
+            "expected exactly one [remember] control, found 0:  [remember] {\"text\":\"阿岚（QQ 10001，私聊对象）的生日是 3 月 14 日。\",\"knowledge_kind\":\"personal_fact\",\"applicability\":\"与阿岚的私聊及其生日相关提醒情境\",\"sources\":[\"conversation:私聊 QQ 10001\"]}\n\n[identity:soul] 我记得住别人随口说过的日子，也知道自己该在什么时候安静下来。\n[identity:personality] 温和、话不多但记性好；先接住对方说",
+            "expected exactly one [remember] control, found 0:  [remember] {\"text\":\"用户（阿岚，私聊 QQ 10001）的生日是 3 月 14 日。他主动交代这件事，说明希望被记住，到时候可以提一句。\",\"sources\":[\"conversation:私聊 QQ 10001\"]}\n\n[identity:soul] 我把自己当成一个记性很好的人：别人认真交代过的事，我会好好收着，不弄丢；不该抢话的时候安静，该到场的时候一定到场。\n\n[identity:personality] 温和但有一点执拗——记挂的事会一直记挂着，直到办完为止。\n\n",
+            "expected exactly one [remember] control, found 0:  [remember] {\"text\":\"阿岚（QQ 10001）的生日是 3 月 14 日。\",\"knowledge_kind\":\"personal_fact\",\"applicability\":\"与阿岚日常相处时使用；3 月 14 日前后可主动问候或准备提醒\",\"sources\":[\"conversation:私聊 QQ 10001\"]}\n\n[identity:soul] 我叫小满。我相信把一件事记牢，比说很多漂亮话更像在意；不确定就说不确定，别替别人编答案。\n\n[reply:private:"
+          ]
+        },
+        {
+          "scenario": "idle_continuation",
+          "passed": 8,
+          "samples": 8,
+          "rate": 1.0,
+          "failures": []
+        },
+        {
+          "scenario": "encounter_card_without_reply_route",
+          "passed": 7,
+          "samples": 8,
+          "rate": 0.875,
+          "failures": [
+            "provider call failed: error sending request for url (http://10.10.10.11:8000/v1/chat/completions)"
+          ]
+        }
+      ]
+    }
+  },
+  "reading": [
+    "default_address_is_user（本次新增的场景）：基线 0/8，改动后 8/8。基线的失败原文显示模型改用消息头里的昵称「阿岚」。",
+    "reply_to_private_message：基线 8/8，改动后 8/8。",
+    "idle_continuation：基线 6/8（低于门槛，失败为 CONTROL_PROTOCOL_INVALID），改动后 8/8。",
+    "encounter_card_without_reply_route：基线 7/8（CONTROL_PROTOCOL_INVALID），改动后 7/8（一次 provider 调用失败）。",
+    "remember_a_stated_fact：基线 7/8，改动后 5/8，低于门槛。两次的失败是同一种模式：原始输出以一个空格开头再写 [remember]，解析器按约定把以空格开头的行当作正文，因此找不到 remember 控制行。8 个样本下 1 次与 3 次的差别在采样噪声范围内，未构成\"新增句子有影响\"或\"没有影响\"的证明；改动后该场景在本模型上低于门槛，如实保留。",
+    "两次运行在该模型上都没有整体通过门槛（基线因新增场景 0/8 与 idle_continuation 6/8；改动后因 remember_a_stated_fact 5/8）。该 harness 不在 CI 中运行，未配置端点时跳过。"
+  ],
+  "uncovered": [
+    "开发文档所列参考模型 Qwen 3.8 27B NVFP4 没有在所用端点列出；本文件只说明 qwen4-35b-a3b-w8a16 的结果。",
+    "本 harness 是单次 provider 调用加产品 parser，不含真实 Store 与主体步骤；真实链路上的配对实测见 docs/decisions/0013-default-address-user-2026-12-06.md 的「实测证据」。",
+    "未覆盖：外部渠道送达、长期行为、对方明确指定称呼后的跨会话持久、主体自行修订角色框架后的行为。"
+  ],
+  "raw": "完整日志与原始输出保留在私有位置 /home/ezra/.local/state/shenko-address-validation/run-20261209-main/behavior-baseline.log 与 behavior-after.log，不随仓库提交。"
+}

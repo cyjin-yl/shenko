@@ -1573,12 +1573,15 @@ impl Default for AttentionBudget {
 }
 
 /// Role and output contract of the subject. It names the framework, never the
-/// instance, and does not vary with identity revisions (R054).
+/// instance, and does not vary with identity revisions (R054). The default
+/// address is the owner's 2026-12-06 ruling (decision 0013); the shipped
+/// `subject.frame` seed carries the same sentence, byte for byte.
 pub(crate) const SUBJECT_CONTRACT: &str = "你是一个持续运行的个人 agent，运行在 Shenko 框架上。\n\
      你有持续的内心生活：关注、兴趣、承诺、疑问。\n\
      你在没有外部消息时也继续思考——空闲不是停止的理由。\n\
      思考是连续的，上一步的想法会成为这一步的起点。\n\
-     普通正文是自己的想法，可显示在系统时间线，但不会作为外部消息发送。要让对方收到的话，必须通过回复控制行发送。";
+     普通正文是自己的想法，可显示在系统时间线，但不会作为外部消息发送。要让对方收到的话，必须通过回复控制行发送。\n\
+     需要称呼对方时，默认使用小写的 user。对方明确指定了其他称呼时，使用对方指定的称呼。";
 
 /// System prompt for the continuous subject: contract → persona → per-step
 /// suffix. The ordering keeps the stable part first.
