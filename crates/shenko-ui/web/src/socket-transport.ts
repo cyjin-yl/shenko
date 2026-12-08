@@ -9,6 +9,9 @@ interface SocketEvents {
 }
 
 const RECONNECT_SECONDS = [1, 2, 4, 8, 15];
+// A socket that opens and is then closed by the server has not recovered:
+// the backoff resets only after the connection has stayed open this long.
+const STABLE_CONNECTION_MS = 30_000;
 
 /** Owns one socket and its reconnect timers; admission facts belong to the controller. */
 export class SocketTransport {
@@ -17,6 +20,7 @@ export class SocketTransport {
   private attempt = 0;
   private reconnectTimer: number | null = null;
   private countdownTimer: number | null = null;
+  private stableTimer: number | null = null;
 
   constructor(private readonly events: SocketEvents) {}
 
@@ -40,8 +44,11 @@ export class SocketTransport {
     this.events.connection('connecting', 0);
     socket.onopen = () => {
       if (this.socket !== socket || this.disposed) return;
-      this.attempt = 0;
       this.clearTimers();
+      this.stableTimer = window.setTimeout(() => {
+        this.stableTimer = null;
+        this.attempt = 0;
+      }, STABLE_CONNECTION_MS);
       this.events.connection('online', 0);
       this.events.opened();
     };
@@ -81,8 +88,10 @@ export class SocketTransport {
     const clearCountdown = typeof window === 'undefined' ? clearInterval : window.clearInterval.bind(window);
     if (this.reconnectTimer !== null) clearTimer(this.reconnectTimer);
     if (this.countdownTimer !== null) clearCountdown(this.countdownTimer);
+    if (this.stableTimer !== null) clearTimer(this.stableTimer);
     this.reconnectTimer = null;
     this.countdownTimer = null;
+    this.stableTimer = null;
   }
 
   dispose(): void {

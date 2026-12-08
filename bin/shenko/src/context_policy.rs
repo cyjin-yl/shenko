@@ -899,7 +899,7 @@ mod installed_policy_tests {
 
         // Enable the notes rollover unit on the other connection.
         set_enabled(&mut writer, shenko_compact_rollover::POLICY_ID, true).unwrap();
-        wait_for(|| installed_epoch(&registry, shenko_compact_rollover::POLICY_ID).is_some()).await;
+        wait_for("the first enabled unit installs", || installed_epoch(&registry, shenko_compact_rollover::POLICY_ID).is_some()).await;
         let first = installed_epoch(&registry, shenko_compact_rollover::POLICY_ID).unwrap();
 
         // Reconfigure it at the same artifact identity: the threshold the
@@ -913,7 +913,7 @@ mod installed_policy_tests {
         )
         .unwrap();
         let caps = shenko_context_policy::ModelCaps { model_id: "fixture".into(), max_context: 1000, vision: None };
-        wait_for(|| {
+        wait_for("the reconfigured unit installs a new epoch and threshold", || {
             let epoch = installed_epoch(&registry, shenko_compact_rollover::POLICY_ID);
             epoch.is_some_and(|epoch| epoch > first) && registry.should_compact(&caps, 600)
         })
@@ -923,9 +923,9 @@ mod installed_policy_tests {
 
         // An independent strategy keeps running while this one stops.
         set_enabled(&mut writer, shenko_compact_budget::POLICY_ID, true).unwrap();
-        wait_for(|| installed_epoch(&registry, shenko_compact_budget::POLICY_ID).is_some()).await;
+        wait_for("the independent budget unit installs", || installed_epoch(&registry, shenko_compact_budget::POLICY_ID).is_some()).await;
         set_enabled(&mut writer, shenko_compact_rollover::POLICY_ID, false).unwrap();
-        wait_for(|| installed_epoch(&registry, shenko_compact_rollover::POLICY_ID).is_none()).await;
+        wait_for("the disabled unit retires", || installed_epoch(&registry, shenko_compact_rollover::POLICY_ID).is_none()).await;
         assert!(
             installed_epoch(&registry, shenko_compact_budget::POLICY_ID).is_some(),
             "disabling one strategy must not stop another"
@@ -934,7 +934,7 @@ mod installed_policy_tests {
 
         // Re-enabling installs a fresh epoch above the retired one.
         set_enabled(&mut writer, shenko_compact_rollover::POLICY_ID, true).unwrap();
-        wait_for(|| {
+        wait_for("the re-enabled unit installs above its retired epoch", || {
             installed_epoch(&registry, shenko_compact_rollover::POLICY_ID).is_some_and(|epoch| epoch > second)
         })
         .await;
@@ -967,18 +967,18 @@ mod installed_policy_tests {
         lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
         // Observe a real read entering the locked database. Holding the exclusive
         // transaction until that read returns forces its busy timeout to expire.
-        wait_for(|| reader.try_lock().is_none()).await;
+        wait_for("a reader enters the locked database", || reader.try_lock().is_none()).await;
         tokio::task::spawn_blocking(move || drop(reader.lock())).await.unwrap();
         assert_eq!(registry.installed(), installed);
         lock.execute_batch("ROLLBACK").unwrap();
         for (policy, _) in &installed {
             set_enabled(&mut writer, &policy.id, false).unwrap();
         }
-        wait_for(|| registry.installed().is_empty()).await;
+        wait_for("every resident policy retires", || registry.installed().is_empty()).await;
         for (policy, _) in &installed {
             set_enabled(&mut writer, &policy.id, true).unwrap();
         }
-        wait_for(|| installed.iter().all(|(policy, old)|
+        wait_for("every policy reinstalls above its retired epoch", || installed.iter().all(|(policy, old)|
             installed_epoch(&registry, &policy.id).is_some_and(|epoch| epoch > *old))).await;
         supervisor.stop().await.unwrap();
     }
@@ -1031,19 +1031,23 @@ mod installed_policy_tests {
             "an installed revision this build does not implement is not relabelled as the compiled one"
         );
         // The other strategies still install: one mismatch retires one unit.
-        wait_for(|| installed_epoch(&registry, shenko_compact_snap::POLICY_ID).is_some()).await;
+        wait_for("the mismatched unit's sibling installs", || installed_epoch(&registry, shenko_compact_snap::POLICY_ID).is_some()).await;
         let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Poll a condition with a bounded deadline; the observer reconciles on its
-    /// own 250 ms tick, so the test never reaches into it.
-    async fn wait_for(mut condition: impl FnMut() -> bool) {
-        for _ in 0..40 {
+    /// own 250 ms tick, so the test never reaches into it. The deadline sits far
+    /// above the tick period on purpose: each reconcile reads the Node on the
+    /// blocking pool while the whole harness runs in parallel, so one reconcile
+    /// can be scheduled seconds late, and a short deadline reports that
+    /// scheduling delay as a convergence failure. A failure names the stage.
+    async fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
+        for _ in 0..600 {
             if condition() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        panic!("the live projection did not converge");
+        panic!("the live projection did not converge: {what}");
     }
 }

@@ -5,12 +5,12 @@
     "commit": "206da75b4772e676dde10ac4f171ce66b628afcf",
     "previous_reviewed_commit": "710a90df2ea57d9f93d7d09e43ebfb2b7b8e5057",
     "lock_sha256": "783eb0b2bf6ce16702aa10158825ae663902e8ff6a6d81ca6938a328cb6ef4e1",
-    "source_checkout": "/tmp/pupu-proto-206da75b",
+    "source_checkout": "/tmp/claude-0/-home-user/924776a1-933f-50e6-8c5c-5e8b48ee8c3a/scratchpad/webcheck1/proto-ui",
     "build_receipt": {
       "script": "scripts/build/public-packages.mjs",
       "selected_package_count": 42,
-      "receipt_path": "/tmp/pupu-proto-receipt-20261203.json",
-      "receipt_sha256": "2f5bdf95e3991975af1abcf48dc8a64fbcf95107b96de7eac1924322836c26b6"
+      "receipt_path": "/tmp/claude-0/-home-user/924776a1-933f-50e6-8c5c-5e8b48ee8c3a/scratchpad/webcheck1/upstream-build.json",
+      "receipt_sha256": "81bed365e8fe69a5f05a0f67e5b07757691014db89701b2bdadb78498ebd27c2"
     }
   },
   "packages": [
@@ -157,16 +157,16 @@
     "react": "19.3.1",
     "react_dom": "19.3.1"
   },
-  "web_root": "/tank/shared/projects/shenko/worktrees/pupu-context-recovery-20261203/crates/shenko-ui/web",
-  "built_at": "2026-12-03T00:14:40.330Z",
+  "web_root": "/tmp/claude-0/-home-user/924776a1-933f-50e6-8c5c-5e8b48ee8c3a/scratchpad/webcheck1/source/web",
+  "built_at": "2026-12-05T20:37:30.633Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1417157,
-      "sha256": "f4a9c65a2adc00190ef722700babaad2fda11966fb32ca3486d0e12a4c9e4898"
+      "bytes": 1417315,
+      "sha256": "59bf719f246708d1cf4653f631edc616ae3286770fdf2455f007c48fc436a653"
     },
     "chunks/chunk-GBBQMHPJ.js": {
       "bytes": 84677,

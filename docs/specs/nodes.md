@@ -477,6 +477,11 @@ the whole subject state, re-reading it for every historical action on every
 start costs that state again per action. A debt on the live branch stays open:
 canonical recovery may still materialize it. Closure transport reads and hashes
 each digest once, and a repeated reference must declare the verified length.
+A historical-branch action whose envelope, closure or predecessor cannot be
+read or verified keeps that same single outcome: its debt is retained with the
+actual error and null evidence fields, and later starts skip it. A failure of
+the local database (SQLite, or a Store storage error) still fails, and an
+incomplete closure on the live branch still fails closed.
 
 ## Actual availability branches
 

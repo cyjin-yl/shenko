@@ -21,6 +21,13 @@ use crate::{Store, authority::{admission_applied, admission_materialized}};
 
 pub const CONTROL_RECONCILIATION_SOURCE: &str = "commit-authority-reconciliation";
 
+/// A failure of a local database (this Store or the Node), not of the
+/// evidence read from it.
+fn local_storage_failure(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<rusqlite::Error>()
+        || cause.downcast_ref::<ShenkoError>().is_some_and(|error| matches!(error, ShenkoError::Storage(_))))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AdmissionEnvelope {
@@ -153,38 +160,73 @@ impl Store {
         Ok(retained.then_some(ControlRecoveryOutcome::ReconciliationRequired))
     }
 
+    /// The Node could not supply this admission's closure. A historical-branch
+    /// action keeps its single outcome as retained debt with that error; any
+    /// other action, and a local storage failure, returns the error.
+    pub fn retain_unreadable_control_admission(
+        &self, grant: &CommitAuthorityGrant, error: anyhow::Error,
+    ) -> Result<ControlRecoveryOutcome> {
+        let historical = self.load_subject(grant.admission.subject_id)?.0.branch_id != grant.admission.branch_id;
+        self.retain_unverifiable_admission(grant, historical, None, error)
+    }
+
+    /// A historical action whose evidence cannot be verified still has only
+    /// one outcome. Retain that debt with the actual error, so later starts
+    /// skip it instead of failing on it every time. Local storage failures,
+    /// and every failure on the live branch, stay failures.
+    fn retain_unverifiable_admission(
+        &self, grant: &CommitAuthorityGrant, historical: bool, envelope: Option<&AdmissionEnvelope>, error: anyhow::Error,
+    ) -> Result<ControlRecoveryOutcome> {
+        if !historical || local_storage_failure(&error) { return Err(error); }
+        self.retain_reconciliation_debt(grant, envelope, None,
+            "historical admission evidence unverifiable", Some(format!("{error:#}")))?;
+        Ok(ControlRecoveryOutcome::ReconciliationRequired)
+    }
+
     pub fn recover_control_admission(
         &self, grant: &CommitAuthorityGrant, objects: &[CommitAdmissionObject], try_original: bool,
     ) -> Result<ControlRecoveryOutcome> {
         if let Some(outcome) = self.settled_control_recovery(grant)? { return Ok(outcome); }
-        // Acceptor-retained bytes are checked again at the receiving CAS.
-        // They are immutable evidence, never imported control rows.
-        for object in objects {
-            ensure!(object.bytes.len() as u64 == object.reference.bytes
-                && Digest::blake3(&object.bytes) == object.reference.digest,
-                "chosen control object does not match its declared identity");
-            self.cas.seal_object(&object.bytes, &object.reference.media_type,
-                &object.reference.store_namespace, &object.reference.codec.name, object.reference.codec.major)?;
-        }
-        self.verify_admission_objects(&grant.admission.payload_ref)?;
-        let bytes = self.cas.read_object(&grant.admission.payload_ref.digest)?;
-        let envelope: AdmissionEnvelope = serde_json::from_slice(&bytes)?;
-        ensure!(envelope.schema_version == 1 && envelope.kind == "store.control_admission"
-            && envelope.head.agent_id == grant.admission.subject_id
-            && envelope.head.branch_id == grant.admission.branch_id
-            && envelope.head.controller_epoch == grant.admission.controller_epoch
-            && envelope.head.software_generation == grant.admission.software_generation,
-            "chosen control envelope disagrees with its immutable admission");
-        let evidence = self.inspect_control_predecessor(&envelope.predecessor_ref, &grant.admission)?;
-        ensure!(evidence.source_ledger_id == envelope.source_ledger_id
-            && serde_json::to_value(&evidence.original_head)? == serde_json::to_value(&envelope.head)?,
-            "chosen control predecessor disagrees with its source envelope");
-        let current = self.load_subject(grant.admission.subject_id)?.0;
         // Learned log entries also retain historical branches. They are
-        // evidence, not requests to acquire authority for the live branch.
-        // The real Node provider correctly refuses such a reservation; keep
-        // the original debt instead of turning that refusal into startup loss.
-        if current.branch_id != grant.admission.branch_id {
+        // evidence, not requests to acquire authority for the live branch,
+        // and their only outcome is retained debt.
+        let historical = self.load_subject(grant.admission.subject_id)?.0.branch_id != grant.admission.branch_id;
+        let mut envelope: Option<AdmissionEnvelope> = None;
+        let verified = (|| -> Result<_> {
+            // Acceptor-retained bytes are checked again at the receiving CAS.
+            // They are immutable evidence, never imported control rows.
+            for object in objects {
+                ensure!(object.bytes.len() as u64 == object.reference.bytes
+                    && Digest::blake3(&object.bytes) == object.reference.digest,
+                    "chosen control object does not match its declared identity");
+                self.cas.seal_object(&object.bytes, &object.reference.media_type,
+                    &object.reference.store_namespace, &object.reference.codec.name, object.reference.codec.major)?;
+            }
+            self.verify_admission_objects(&grant.admission.payload_ref)?;
+            let bytes = self.cas.read_object(&grant.admission.payload_ref.digest)?;
+            let read: &AdmissionEnvelope = envelope.insert(serde_json::from_slice(&bytes)?);
+            ensure!(read.schema_version == 1 && read.kind == "store.control_admission"
+                && read.head.agent_id == grant.admission.subject_id
+                && read.head.branch_id == grant.admission.branch_id
+                && read.head.controller_epoch == grant.admission.controller_epoch
+                && read.head.software_generation == grant.admission.software_generation,
+                "chosen control envelope disagrees with its immutable admission");
+            let evidence = self.inspect_control_predecessor(&read.predecessor_ref, &grant.admission)?;
+            ensure!(evidence.source_ledger_id == read.source_ledger_id
+                && serde_json::to_value(&evidence.original_head)? == serde_json::to_value(&read.head)?,
+                "chosen control predecessor disagrees with its source envelope");
+            Ok(evidence)
+        })();
+        let evidence = match verified {
+            Ok(evidence) => evidence,
+            Err(error) => return self.retain_unverifiable_admission(grant, historical, envelope.as_ref(), error),
+        };
+        let envelope = envelope.context("verified control admission has no envelope")?;
+        let current = self.load_subject(grant.admission.subject_id)?.0;
+        // The real Node provider correctly refuses a reservation for a
+        // historical branch; keep the original debt instead of turning that
+        // refusal into startup loss.
+        if historical {
             self.retain_control_reconciliation(grant, &envelope, &evidence.fingerprint)?;
             return Ok(ControlRecoveryOutcome::ReconciliationRequired);
         }
@@ -280,6 +322,17 @@ impl Store {
     fn retain_control_reconciliation(
         &self, grant: &CommitAuthorityGrant, envelope: &AdmissionEnvelope, predecessor_fingerprint: &Digest,
     ) -> Result<()> {
+        self.retain_reconciliation_debt(grant, Some(envelope), Some(predecessor_fingerprint),
+            "selected-plan recovery unavailable", None)
+    }
+
+    /// One durable `authority.reconciliation_required` debt per chosen grant.
+    /// Evidence that could not be read or verified is null, and
+    /// `evidence_error` carries why.
+    fn retain_reconciliation_debt(
+        &self, grant: &CommitAuthorityGrant, envelope: Option<&AdmissionEnvelope>,
+        predecessor_fingerprint: Option<&Digest>, reason: &str, evidence_error: Option<String>,
+    ) -> Result<()> {
         let event_id = reconciliation_event_id(grant);
         self.ledger.with_mutation(|| -> Result<()> {
             let mut conn = self.ledger.conn.lock();
@@ -310,11 +363,13 @@ impl Store {
             let event = InboxEvent { event_id, kind: InboxEventKind::SystemEvent,
                 source: CONTROL_RECONCILIATION_SOURCE.into(), created_at: chrono::Utc::now(),
                 payload: serde_json::json!({"kind":"authority.reconciliation_required",
-                    "reason":"selected-plan recovery unavailable",
+                    "reason":reason, "evidence_error":evidence_error,
                     "grant_id":grant.grant_id, "grant":grant, "original_branch":grant.admission.branch_id,
-                    "payload_ref":grant.admission.payload_ref, "predecessor_ref":envelope.predecessor_ref,
+                    "payload_ref":grant.admission.payload_ref,
+                    "predecessor_ref":envelope.map(|envelope| &envelope.predecessor_ref),
                     "predecessor_fingerprint":predecessor_fingerprint,
-                    "source_ledger_id":envelope.source_ledger_id, "action_kind":envelope.action["kind"],
+                    "source_ledger_id":envelope.map(|envelope| envelope.source_ledger_id),
+                    "action_kind":envelope.map(|envelope| &envelope.action["kind"]),
                     "operation_id":grant.admission.operation_id, "attempt_id":grant.admission.attempt_id,
                     "original_effect_observation":original_effect_observation,
                     "recorded_at":commit}),

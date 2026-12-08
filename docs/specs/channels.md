@@ -116,7 +116,10 @@ send whose owner died is local loss-of-control evidence, recorded `unknown`
   that cannot be resolved stays a locator and is recorded as a
   `attachment_locator` fact (state `pending`) — the message is never dropped.
 - No S1 receipt means no ACK, even if delivered: the ack mirror only acks
-  spool rows whose disposition commit exists in the control ledger.
+  spool rows whose disposition commit exists in the control ledger. A
+  disposition is written in its S1 transaction, so a mirror pass that acked
+  nothing repeats only after the control ledger's commit sequence moved, or
+  after 30 s. Rows still waiting for the subject cost no lookup per tick.
 
 ## 5. Administration is owner-set
 

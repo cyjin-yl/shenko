@@ -98,10 +98,12 @@ impl Store {
 
     /// Single-pass verified CAS closure that also retains each verified
     /// object's bytes for admission transport, avoiding a second full disk
-    /// read and BLAKE3 pass over the closure.
+    /// read and BLAKE3 pass over the closure. Objects in `held` are verified
+    /// but left out of the result.
     pub(crate) fn collect_closure_with_bytes(
         &self,
         roots: &[ObjectRef],
+        held: &HashSet<Digest>,
     ) -> Result<(Vec<CommitAdmissionObject>, Vec<Digest>)> {
         let mut objects: BTreeMap<Digest, ((bool, bool), CognitionObjectDescriptor)> = BTreeMap::new();
         let mut verified_bytes: HashMap<Digest, Vec<u8>> = HashMap::new();
@@ -109,10 +111,12 @@ impl Store {
             &self.cas,
             roots.to_vec(),
             &mut verified_bytes,
+            held,
             |object, required| record_verified_descriptor(&mut objects, object, required),
         );
         let mut out = Vec::with_capacity(objects.len());
         for (_, (_, object)) in objects {
+            if held.contains(&object.digest) { continue; }
             let Some(bytes) = verified_bytes.remove(&object.digest) else {
                 anyhow::bail!("admission CAS object bytes missing after verification");
             };

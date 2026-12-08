@@ -109,6 +109,12 @@ The callback reads installation facts and retains real observations through
 Unchanged content preserves its original timestamp and digest. A failed source
 attempt is Unavailable; an unprepared binding is Unknown. Historical retained
 observations do not become live sources automatically after restart.
+After the initial sample, Node contention (SQLite busy/locked past the busy
+timeout) only skips that refresh: the bound source and its retained
+observations stay, and the next tick reads again. The initial sample and every
+other failure still end the worker. The document, context strategy and
+compatibility adapter installation observers apply the same rule to their Node
+read.
 
 `cards`, discovery, revision and S0 disclosure read the current installation
 through a separate validated read-only Node connection, using one deferred

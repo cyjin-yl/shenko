@@ -610,6 +610,14 @@ mod tests {
         store.inspect_control_predecessor(&pred_ref, &admission)?;
         let shipped = store.admission_objects(&pred_ref)?;
         assert!(shipped.iter().any(|obj| obj.reference.digest == child_ref.digest && obj.bytes == child_bytes));
+        // A receiver that holds everything but the child gets only the child.
+        let held: std::collections::HashSet<Digest> = shipped.iter().map(|obj| obj.reference.digest.clone())
+            .filter(|digest| *digest != child_ref.digest).collect();
+        let increment = store.admission_objects_excluding(&pred_ref, &held)?;
+        assert_eq!(increment.len(), 1);
+        assert_eq!((&increment[0].reference.digest, increment[0].bytes.as_slice()), (&child_ref.digest, &child_bytes[..]));
+        let all: std::collections::HashSet<Digest> = shipped.iter().map(|obj| obj.reference.digest.clone()).collect();
+        assert!(store.admission_objects_excluding(&pred_ref, &all)?.is_empty());
 
         // Tampered Predecessor that drops `parent_ref` from `root.roots` (and
         // its inventory) while `manifest.rows` still declares it must be refused!
@@ -643,6 +651,7 @@ mod tests {
         let damaged = vec![b'X'; child_bytes.len()];
         std::fs::write(&child_path, &damaged)?;
         assert!(store.admission_objects(&pred_ref).is_err(), "admission_objects must catch on-disk corruption");
+        assert!(store.admission_objects_excluding(&pred_ref, &all).is_err(), "held objects are still verified");
         assert!(store.inspect_control_predecessor(&pred_ref, &admission).is_err(), "inspect must catch on-disk corruption");
         assert!(store.prepare_control_predecessor(&head).is_err(), "prepare must catch on-disk corruption");
         Ok(())

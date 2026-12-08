@@ -72,29 +72,38 @@ fn receipt(subject: &SubjectLoopState, attempt: &SubjectRequestAttempt, status: 
     sink.record(&result).unwrap();
 }
 
+/// Both proofs that the send boundary never passed reopen the same way: an
+/// Armed-only row, and the `cancelled` + never_dispatched receipt a stopping
+/// broker seals for a request still queued.
 #[tokio::test]
 async fn armed_unsent_reopen_records_positive_retry_without_capacity_debt() {
-    let (dir, store, agent) = fixture();
-    let (_old_broker, handle) = broker();
-    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle);
-    let attempt = arm(&mut subject).await;
-    let original_seal = subject.step.input_plan_ref.clone();
-    drop(subject);
-    drop(store);
-    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
-    let (_new_broker, handle) = broker();
-    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
-    execute_step(1, &[], &mut subject, &CancellationToken::new()).await.unwrap();
-    assert_eq!(handle.active_count(), 0, "a request that never sent cannot consume a broker slot");
-    assert_eq!(subject.step.state, SubjectStepState::RetryPending);
-    assert_eq!(subject.step.input_plan_ref, original_seal);
-    let proof: SubjectRetryEvidence = serde_json::from_slice(
-        &store.cas.read_object(&subject.step.retry_reason_ref.as_ref().unwrap().digest).unwrap(),
-    ).unwrap();
-    assert_eq!(proof.request_id, attempt.request_id);
-    assert!(matches!(proof.fact, InferenceRetryFact::NeverDispatched));
-    assert_eq!(store.subject_request_attempt(attempt.request_id).unwrap().unwrap().state, SubjectRequestState::Armed);
-    assert_eq!(store.subject_request_attempts_for_step(agent, attempt.step_id).unwrap().len(), 1);
+    for stopped_broker_receipt in [false, true] {
+        let (dir, store, agent) = fixture();
+        let (_old_broker, handle) = broker();
+        let mut subject = state(store.clone(), agent).unwrap().with_broker(handle);
+        let attempt = arm(&mut subject).await;
+        if stopped_broker_receipt {
+            receipt(&subject, &attempt, InferenceStatus::Cancelled, TerminationKind::NeverDispatched);
+        }
+        let original_seal = subject.step.input_plan_ref.clone();
+        drop(subject);
+        drop(store);
+        let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
+        let (_new_broker, handle) = broker();
+        let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
+        execute_step(1, &[], &mut subject, &CancellationToken::new()).await.unwrap();
+        assert_eq!(handle.active_count(), 0, "a request that never sent cannot consume a broker slot");
+        assert_eq!(subject.step.state, SubjectStepState::RetryPending);
+        assert_eq!(subject.step.input_plan_ref, original_seal);
+        let proof: SubjectRetryEvidence = serde_json::from_slice(
+            &store.cas.read_object(&subject.step.retry_reason_ref.as_ref().unwrap().digest).unwrap(),
+        ).unwrap();
+        assert_eq!(proof.request_id, attempt.request_id);
+        assert!(matches!(proof.fact, InferenceRetryFact::NeverDispatched));
+        let retained = store.subject_request_attempt(attempt.request_id).unwrap().unwrap().state;
+        assert_eq!(retained, if stopped_broker_receipt { SubjectRequestState::Terminal } else { SubjectRequestState::Armed });
+        assert_eq!(store.subject_request_attempts_for_step(agent, attempt.step_id).unwrap().len(), 1);
+    }
 }
 
 #[tokio::test]
