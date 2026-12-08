@@ -9,7 +9,8 @@
 use super::*;
 use crate::{CognitionJudgeHandler, CognitionWriteHandler};
 use parking_lot::Mutex;
-use shenko_awareness_core::{CAP_SUBJECT_FRAME, CognitionUnit};
+use shenko_awareness_core::CognitionUnit;
+use shenko_types::cognition::CAP_SUBJECT_FRAME;
 use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
 use shenko_node::Node;
 use shenko_types::agent::CallContext;

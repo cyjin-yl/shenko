@@ -725,7 +725,7 @@ child 进度、结果产物、任务终态、对话投递、渠道发送分别�
 
 <!-- /migrated-contract: SPEC:57.1 -->
 
-**结构迁移说明。** [内核 7](kernel.md#kernel-7) 与[内核 9](kernel.md#kernel-9) 允许把角色内容及其编译回退迁到可替换参考插件，经钩子图到达主体。上面的既有合同保持有效：精确提供者选择、缺失与歧义时的回退、歧义报告及下一有效 S0 生效的要求不能因此改变。当前仍由主体直接读取认知目录，并在缺失或歧义时使用 `SUBJECT_CONTRACT`；[收敛计划](../development/kernel-convergence.md)记录后续结构工作，不代表迁移完成。
+**结构迁移说明。** [内核 7](kernel.md#kernel-7) 与[内核 9](kernel.md#kernel-9) 允许把角色内容及其编译回退迁到可替换参考插件，经钩子图到达主体。上面的既有合同保持有效：精确提供者选择、缺失与歧义时的回退、歧义报告及下一有效 S0 生效的要求不能因此改变。当前 `shenko-awareness-core` 在 `subject.role_frame` Decide 点返回 `installed` / `absent` / `ambiguous`；主体在同一个封存钩子图快照里解析角色前缀，歧义候选的 `unit_id` 与 `revision` 进入 S0 材料，缺失或歧义仍用 `SUBJECT_CONTRACT`。`shenko-subject` 不再直接依赖认知目录；真实模型行为验收仍待完成。
 
 <a id="spec-57-2"></a>
 <!-- migrated-contract: SPEC:57.2 -->
@@ -737,7 +737,7 @@ child 进度、结果产物、任务终态、对话投递、渠道发送分别�
 
 <!-- /migrated-contract: SPEC:57.2 -->
 
-**结构迁移说明。** [内核 9](kernel.md#kernel-9) 把空闲观察及其回退内容的所有权交给可替换单元或参考插件；这不取消上面的编译回退义务，也不改变持续接续与 600 秒语义等待。当前 `subject.idle_perception` 直接读取认知目录，缺失时仍使用 `IDLE_CONTINUATION_PROMPT`。迁移后仍须满足既有观察语义，不能把结构上的缺失事实冒充完整的空闲感知行为。
+**结构迁移说明。** [内核 9](kernel.md#kernel-9) 把空闲观察及其回退内容的所有权交给可替换单元或参考插件；这不取消上面的编译回退义务，也不改变持续接续与 600 秒语义等待。当前 `shenko-awareness-core` 在 `subject.idle_perception` Decide 点返回安装事实；主体只在没有新外部输入时把 `installed` 正文作为用户侧观察，缺失、歧义或钩子失败仍使用 `IDLE_CONTINUATION_PROMPT`。迁移后仍须满足既有观察语义，不能把结构上的缺失事实冒充完整的空闲感知行为。
 
 <a id="spec-57-3"></a>
 <!-- migrated-contract: SPEC:57.3 -->
@@ -752,6 +752,8 @@ child 进度、结果产物、任务终态、对话投递、渠道发送分别�
 **`[dnd]` 要真的生效。** 被暂停的来源不进入当前窗口；事实仍在账本里；`review_after` 到期自动复审并把复审结果交回主体。不做关键词过滤、不做静默丢弃。
 
 <!-- /migrated-contract: SPEC:57.3 -->
+
+**结构迁移说明。** `cap.attention-policy` 现由 `subject.attention_policy` Decide 点提供。主体在接收本步事件前与 S0 投影使用同一个钩子图快照；安装正文中的 `max_events_per_step` 与 `idle_wait_ms` 仍夹在内核 2 的界限内，缺失、歧义、散文或钩子失败保留编译默认。注意力的持久来源暂停与 `dnd.ended` 语义未因此改变。
 
 <a id="spec-57-8"></a>
 <!-- migrated-contract: SPEC:57.8 -->
