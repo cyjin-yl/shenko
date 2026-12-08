@@ -5342,6 +5342,7 @@ async fn a_pause_that_ended_releases_the_held_fact() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 async fn dnd_phases_task_scope_and_penetration_are_durable() -> anyhow::Result<()> {
     let (dir, store, agent) = fixture();
     let mut subject = state(store.clone(), agent)?;
@@ -5434,6 +5435,7 @@ async fn dnd_phases_task_scope_and_penetration_are_durable() -> anyhow::Result<(
 }
 
 #[test]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 fn dnd_phase_grammar_distinguishes_proposal_active_ending_and_invalid_scope() {
     let review = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
     let proposed = serde_json::json!({

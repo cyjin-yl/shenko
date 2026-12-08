@@ -798,6 +798,7 @@ async fn cancelled_stopped_waiter_retains_late_provider_e1_without_t2() -> anyho
 }
 
 #[tokio::test]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 async fn interactive_input_yields_child_after_original_generation_and_settles_cancelled() -> anyhow::Result<()> {
     let (dir, store, agent) = fixture();
     store.start_subject_dispatcher()?;

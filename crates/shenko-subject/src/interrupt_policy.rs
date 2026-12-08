@@ -91,7 +91,7 @@ pub(crate) fn observe_and_propose(
 ) -> Result<usize> {
     let pending = store.pending_inbox_events(agent_id, PENDING_SAMPLE_LIMIT)?;
     let now = chrono::Utc::now();
-    let mut oldest_pending = None;
+    let mut oldest_pending: Option<chrono::DateTime<chrono::Utc>> = None;
     let mut pending_sample_count = 0usize;
     for (_, data) in pending {
         let Ok(event) = serde_json::from_str::<InboxEvent>(&data) else { continue };
@@ -184,7 +184,7 @@ fn observe_lineage(
                 completed_steps = completed_steps.saturating_add(1);
             }
         }
-        let input = store.native_task_input(id)?;
+        let input = store.native_task_input(&task)?;
         current = input.get("continued_from")
             .and_then(|value| serde_json::from_value::<EntityId>(value.clone()).ok());
     }
