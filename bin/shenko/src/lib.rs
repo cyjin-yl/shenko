@@ -48,6 +48,7 @@ mod runtime_subject;
 mod tool_install;
 mod update_control;
 mod update_runtime;
+mod version_service;
 pub mod workspace_tools;
 
 #[derive(Subcommand, Debug)]

@@ -14,6 +14,8 @@ pub mod capability_growth;
 pub use capability_growth::*;
 
 pub mod workspace_tools;
+pub mod version_service;
+pub use version_service::*;
 
 pub mod computer_use;
 pub use computer_use::*;
