@@ -362,6 +362,7 @@ pub(crate) async fn start(
     );
     // Incarnations reopen from durable facts; their failure does not own the
     // ingress, native-worker or UI lifetimes.
+    let subject_broker = broker_handle.clone();
     let make_subject = {
         let store = Arc::clone(&store);
         let inbox = Arc::clone(&subject_inbox);
@@ -375,7 +376,7 @@ pub(crate) async fn start(
             identity_context.clone(), channel_registry.clone(),
         )?
         .with_output_end_required(require_output_end)
-        .with_broker(broker_handle.clone())
+        .with_broker(subject_broker.clone())
         .with_model_capabilities(capabilities.clone())
         .with_awareness(Arc::clone(&cognition))
         .with_hooks(Arc::clone(&hook_registry))
@@ -403,6 +404,7 @@ pub(crate) async fn start(
         .with_inbox(subject_inbox.sender())
         .with_outbox(outbox_tx)
         .with_stream_sink(Arc::clone(&stream_sink))
+        .with_capacity(broker_handle.clone())
         .with_store(Arc::clone(&store))
         .with_media_ingress(Arc::clone(&media.ingress))
         .with_media_runtime(Arc::clone(&media.runtime))
