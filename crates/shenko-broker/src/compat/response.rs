@@ -1475,6 +1475,8 @@ mod tool_call_accumulation_tests {
         BoundedStreamPublisher::new(
             EntityId::new(),
             StreamIdentity {
+                literal_content: false,
+                direct_content: false,
                 message_id: "msg-1".into(),
                 part_id: "text".into(),
                 stream_id: EntityId::new(),

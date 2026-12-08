@@ -23,7 +23,7 @@ use shenko_types::object::Digest;
 use shenko_types::output::PublicationTarget;
 
 use crate::attachments::parse_message;
-use crate::client::{NapCatClient, SendError};
+use crate::client::{ContactQuery, NapCatClient, QueryReceipt, SendError};
 use crate::config::NapCatConfig;
 
 /// `PublicationTarget.channel` id and registration identity of this plugin.
@@ -56,6 +56,7 @@ pub const QQ_REPLY_KINDS: &[ReplyKind] = &[
 ];
 
 /// The QQ channel plugin.
+#[derive(Clone)]
 pub struct NapCatChannel {
     config: Arc<NapCatConfig>,
     client: Arc<NapCatClient>,
@@ -68,6 +69,76 @@ impl NapCatChannel {
             config: Arc::new(config),
             client,
         }
+    }
+
+    /// 将查询回来的消息映射成与实时收件一致的信封。请求坐标、平台声明和实际发言人必须一致。
+    pub fn history_message(&self, raw: &Value, audience: &str, peer: u64, observed_at: chrono::DateTime<chrono::Utc>) -> anyhow::Result<Value> {
+        use anyhow::{Context, ensure};
+        let mut frame = raw.clone();
+        ensure!(frame.is_object(), "history message must be an object");
+        let id = |v: &Value| platform_id(v).and_then(|s| Self::qq_number(&s));
+        let account = self.config.bot_qq;
+        if let Some(value) = raw.get("self_id") { ensure!(id(value) == Some(account), "foreign history account"); }
+        let source = raw.pointer("/sender/user_id").or_else(|| raw.get("user_id")).and_then(id).context("history message has no sender")?;
+        let post = raw.get("post_type").and_then(Value::as_str);
+        ensure!(matches!(post, None | Some("message" | "message_sent")), "invalid history event type");
+        ensure!(post != Some("message_sent") || source == account, "outgoing history has foreign sender");
+        frame["post_type"] = if source == account { "message_sent" } else { "message" }.into();
+        let scope = match audience {
+            "group" => raw.get("group_id").and_then(id),
+            "private" if source == account => {
+                if let Some(target) = raw.get("target_id") { ensure!(id(target) == Some(peer), "foreign private peer"); }
+                frame["target_id"] = peer.into();
+                Some(peer)
+            }
+            "private" => {
+                if let Some(target) = raw.get("target_id") { ensure!(id(target) == Some(account), "foreign private recipient"); }
+                Some(source)
+            }
+            _ => None,
+        };
+        ensure!(scope == Some(peer), "foreign history conversation");
+        if let Some(time) = raw.get("time").and_then(Value::as_str).and_then(|s| s.parse::<i64>().ok()) { frame["time"] = time.into(); }
+        let mut envelope = self.classify(QQ_SOURCE, &frame).context("unrecognized history message")?;
+        let target = envelope.reply_target.as_ref().context("missing history conversation")?;
+        ensure!(target.kind == audience && target.id == peer.to_string() && !envelope.message_id.is_empty(), "history message target or id mismatch");
+        envelope.received_at = observed_at;
+        Ok(serde_json::json!({"account":envelope.account, "conversation":target, "message_id":envelope.message_id,
+            "message_seq":raw.get("message_seq"), "actor":envelope.actor, "occurred_at":envelope.occurred_at,
+            "observed_at":observed_at, "content":envelope.content}))
+    }
+
+    /// `get_msg` 不限定会话，所以必须从原件确认账号、受众类型以及双方身份。
+    async fn verify_reference(&self, kind: &str, peer: u64, message_id: &str) -> anyhow::Result<()> {
+        use anyhow::{Context, ensure};
+        let number = message_id.parse::<serde_json::Number>().context("原消息不是 OneBot 整数 ID")?;
+        ensure!((number.is_i64() || number.is_u64()) && number.to_string() == message_id, "原消息 ID 格式无效");
+        let response = self.client.query(ContactQuery::Message { message_id: number }).await?;
+        let checked = |receipt: &QueryReceipt| -> anyhow::Result<()> {
+            ensure!(receipt.raw["status"] == "ok" && receipt.raw["retcode"].as_i64() == Some(0),
+                "{} 未返回可核对的原件，retcode={}", receipt.action, receipt.raw["retcode"]);
+            if let Some(value) = receipt.raw.get("self_id") {
+                ensure!(platform_id(value).as_deref() == Some(&self.config.bot_qq.to_string()), "响应来自其他账号");
+            }
+            Ok(())
+        };
+        checked(&response)?;
+        let raw = &response.raw["data"];
+        ensure!(platform_id(&raw["message_id"]).as_deref() == Some(message_id), "返回的原消息 ID 不匹配");
+        ensure!(matches!((kind, raw["message_type"].as_str()), ("group", Some("group")) | ("private", Some("private" | "friend" | "group_temp"))), "原消息属于其他类型的会话");
+        if kind == "private" {
+            let sender = raw.pointer("/sender/user_id").or_else(|| raw.get("user_id")).and_then(platform_id);
+            if sender.as_deref() == Some(&self.config.bot_qq.to_string()) {
+                ensure!(platform_id(&raw["target_id"]).as_deref() == Some(&peer.to_string()), "原私聊消息缺少可核对的收件人");
+            }
+        }
+        self.history_message(raw, kind, peer, response.observed_at)?;
+        if response.raw.get("self_id").is_none() && raw.get("self_id").is_none() {
+            let login = self.client.query(ContactQuery::LoginInfo).await?;
+            checked(&login)?;
+            ensure!(platform_id(&login.raw["data"]["user_id"]).as_deref() == Some(&self.config.bot_qq.to_string()), "登录账号与此次发信账号不符");
+        }
+        Ok(())
     }
 
     /// The QQ number of a platform id, when it is one.
@@ -243,6 +314,7 @@ impl ChannelPlugin for NapCatChannel {
             // would show them literally. A mention and a quote travel as their
             // own segments, which is structure, not styled text.
             rich_text: false,
+            message_reference: true,
             attachments: true,
             edit: false,
             retract: false,
@@ -251,7 +323,7 @@ impl ChannelPlugin for NapCatChannel {
             notes: vec![
                 "this plugin calls only send_group_msg and send_private_msg: it offers neither editing nor retracting, because it cannot produce either".to_string(),
                 "there is no typing action in the OneBot actions this plugin calls, and one reply is one effect".to_string(),
-                "QQ renders no markup: the body is plain text and Markdown markers are downgraded before the send; write @<QQ号> (leading or inline) for a real QQ mention segment and [quote:<message_id>] to quote a message".to_string(),
+                "QQ renders no markup: the body is plain text and Markdown markers are downgraded before the send; write @<QQ号> for a real mention; to answer an older message, pass its own message_id as reply_to_message_id on the send tool".to_string(),
                 "the account scope is this bot's own QQ number: the platform addresses messages by number, and the plugin only ever acts as itself".to_string(),
                 "QQ groups and private chats are the two scopes; there are no threads and no guild channels here".to_string(),
                 "proactive reachability is declared but unverified against a live platform: no real NapCat/QQ account has run an unsolicited send through this plugin, and the passive reply window and the rate limit of this route are not measured; the QQ-official route records its window and its rate limit as variable platform facts, so this route is in the same unknown state".to_string(),
@@ -476,6 +548,9 @@ impl ChannelPlugin for NapCatChannel {
             }
             who.push_str(&format!(" · 本机收件账号 {} · 平台 @ 提醒对象：{mentions}", envelope.account));
         }
+        if !is_notice && !envelope.message_id.is_empty() && envelope.reply_target.is_some() {
+            who.push_str(&format!(" · message_id={}", envelope.message_id));
+        }
         let body = envelope.content.text.trim();
         let attachments = if envelope.attachments.is_empty() {
             String::new()
@@ -526,7 +601,7 @@ impl ChannelPlugin for NapCatChannel {
         Some(target)
     }
 
-    fn describe(&self, target: &PublicationTarget) -> Result<ChannelDispatch, ChannelError> {
+    fn describe(&self, target: &PublicationTarget, content: &str) -> Result<ChannelDispatch, ChannelError> {
         if target.channel != QQ_CHANNEL_ID {
             return Err(ChannelError::UnsupportedTarget {
                 channel: target.channel.clone(),
@@ -552,21 +627,17 @@ impl ChannelPlugin for NapCatChannel {
                 id: target.id.clone(),
             }
         })?;
+        let structured = target.schema_version == shenko_types::output::STRUCTURED_PUBLICATION_TARGET_VERSION;
+        if structured && (target.account != scope || target.conversation.as_deref() != Some(&target.id)) {
+            return Err(ChannelError::Rejected { channel: target.channel.clone(), detail: "引用目标与账号或会话不匹配".into() });
+        }
+        let outbound = crate::outbound::build_outbound(content, target);
+        // 新工具总是使用段数组，正文中的 CQ 代码也只能作为 text 传输。
+        let message = if structured { Value::Array(outbound.segments) } else { outbound.wire_message() };
         let (platform_action, params) = match target.kind.as_str() {
-            "group" => (
-                "send_group_msg",
-                serde_json::json!({"group_id": number.to_string(), "message": ""}),
-            ),
-            "private" => (
-                "send_private_msg",
-                serde_json::json!({"user_id": number.to_string(), "message": ""}),
-            ),
-            other => {
-                return Err(ChannelError::UnsupportedTarget {
-                    channel: target.channel.clone(),
-                    kind: other.to_string(),
-                });
-            }
+            "group" => ("send_group_msg", serde_json::json!({"group_id": number.to_string(), "message": message})),
+            "private" => ("send_private_msg", serde_json::json!({"user_id": number.to_string(), "message": message})),
+            other => return Err(ChannelError::UnsupportedTarget { channel: target.channel.clone(), kind: other.to_owned() }),
         };
         Ok(ChannelDispatch {
             channel: QQ_CHANNEL_ID.to_string(),
@@ -577,7 +648,7 @@ impl ChannelPlugin for NapCatChannel {
             tenant: None,
             conversation: target.conversation.clone(),
             attachments: vec![],
-            contract_digest: Digest::blake3(QQ_SEND_CONTRACT),
+            contract_digest: if structured { Digest::blake3(b"shenko.qq/onebot11-send/2;scoped-get-msg;sealed-segments;no-blind-replay") } else { Digest::blake3(QQ_SEND_CONTRACT) },
             acceptance_predicate: "onebot_retcode_zero".to_string(),
             echo: None,
         })
@@ -586,11 +657,10 @@ impl ChannelPlugin for NapCatChannel {
     fn dispatch(
         &self,
         dispatch: &ChannelDispatch,
-        content: &str,
+        _content: &str,
     ) -> BoxFuture<'static, Result<ChannelReceipt, ChannelError>> {
-        let client = Arc::clone(&self.client);
+        let channel = self.clone();
         let dispatch = dispatch.clone();
-        let content = content.to_string();
         Box::pin(async move {
             if dispatch.channel != QQ_CHANNEL_ID || dispatch.action != ChannelAction::Send {
                 return Err(ChannelError::UnsupportedTarget {
@@ -605,44 +675,24 @@ impl ChannelPlugin for NapCatChannel {
                     channel: dispatch.channel.clone(),
                     detail: "missing durable correlation token".to_string(),
                 })?;
-            let mut params = dispatch.params.clone();
-            // The plugin's own surface syntax decides what the wire carries:
-            // a leading mention and a quoted message become real segments,
-            // and Markdown markers are downgraded to plain text a QQ reader
-            // can actually see. A body without markers is sent as the same
-            // single text segment as before.
-            let outbound = crate::outbound::build_outbound(&content);
-            if let Some(object) = params.as_object_mut() {
-                object.insert("message".to_string(), outbound.wire_message());
-            }
-            let receipt = match dispatch.platform_action.as_str() {
-                "send_group_msg" => {
-                    let group_id = params
-                        .get("group_id")
-                        .and_then(Value::as_str)
-                        .and_then(|id| id.parse::<u64>().ok())
-                        .unwrap_or_default();
-                    client
-                        .send_action_with_echo("send_group_msg", params, echo)
-                        .await
-                }
-                "send_private_msg" => {
-                    let _user_id = params
-                        .get("user_id")
-                        .and_then(Value::as_str)
-                        .and_then(|id| id.parse::<u64>().ok())
-                        .unwrap_or_default();
-                    client
-                        .send_action_with_echo("send_private_msg", params, echo)
-                        .await
-                }
-                other => {
-                    return Err(ChannelError::UnsupportedTarget {
-                        channel: dispatch.channel.clone(),
-                        kind: other.to_string(),
-                    });
-                }
+            let (kind, peer_key) = match dispatch.platform_action.as_str() {
+                "send_group_msg" => ("group", "group_id"),
+                "send_private_msg" => ("private", "user_id"),
+                other => return Err(ChannelError::UnsupportedTarget { channel: dispatch.channel.clone(), kind: other.to_owned() }),
             };
+            let reject = |detail| ChannelError::Rejected { channel: dispatch.channel.clone(), detail };
+            let peer = dispatch.params[peer_key].as_str().and_then(NapCatChannel::qq_number)
+                .ok_or_else(|| reject("缺少有效的目标会话".to_owned()))?;
+            if dispatch.account != channel.config.account_scope() || dispatch.conversation.as_ref().is_some_and(|id| id != &peer.to_string()) {
+                return Err(reject("冻结的账号或会话与 OneBot 目标不一致".to_owned()));
+            }
+            if let Some(segments) = dispatch.params["message"].as_array() {
+                for segment in segments.iter().filter(|segment| segment["type"] == "reply") {
+                    let id = segment["data"]["id"].as_str().ok_or_else(|| reject("引用段缺少原消息 ID".to_owned()))?;
+                    channel.verify_reference(kind, peer, id).await.map_err(|error| reject(format!("发送前无法核对原消息 {id}：{error}")))?;
+                }
+            }
+            let receipt = channel.client.send_action_with_echo(&dispatch.platform_action, dispatch.params, echo).await;
             match receipt {
                 Ok(receipt) => {
                     // The plugin judges acceptance with its own predicate
@@ -656,10 +706,7 @@ impl ChannelPlugin for NapCatChannel {
                         provider_message_id: receipt
                             .data
                             .get("message_id")
-                            .map(|value| match value {
-                                Value::String(text) => text.clone(),
-                                other => other.to_string(),
-                            }),
+                            .and_then(platform_id),
                         raw: serde_json::to_value(&receipt).unwrap_or(Value::Null),
                         observed_at: chrono::Utc::now(),
                     })
@@ -777,13 +824,13 @@ mod tests {
         assert_eq!(envelope.actor.own_account, Some(true));
         assert_eq!(
             plugin.staged_text(&envelope),
-            "[深刻（本账号发出） · 发言人 QQ 10000 · 本机收件账号 qq:10000 · 平台 @ 提醒对象：无 · 群 7] 我先看一下"
+            "[深刻（本账号发出） · 发言人 QQ 10000 · 本机收件账号 qq:10000 · 平台 @ 提醒对象：无 · message_id=900 · 群 7] 我先看一下"
         );
         // The recorded fact, not a current account-number comparison, owns
         // the projection even when no numeric sender id was available.
         let mut without_sender_id = envelope.clone();
         without_sender_id.actor.platform_id.clear();
-        assert_eq!(plugin.staged_text(&without_sender_id), "[深刻（本账号发出） · 本机收件账号 qq:10000 · 平台 @ 提醒对象：无 · 群 7] 我先看一下");
+        assert_eq!(plugin.staged_text(&without_sender_id), "[深刻（本账号发出） · 本机收件账号 qq:10000 · 平台 @ 提醒对象：无 · message_id=900 · 群 7] 我先看一下");
         let canonical = serde_json::to_value(&envelope)?;
         let replayed = plugin
             .classify(QQ_SOURCE, &canonical)
@@ -805,10 +852,10 @@ mod tests {
         let envelope = plugin.classify(QQ_SOURCE, &incoming).unwrap();
         assert_eq!(envelope.actor.own_account, Some(false));
         assert_eq!(serde_json::to_value(&envelope)?["actor"]["own_account"], false);
-        assert_eq!(plugin.staged_text(&envelope), "[甲 · 发言人 QQ 20001 · 本机收件账号 qq:10000 · 平台 @ 提醒对象：无 · 群 7] 在吗");
+        assert_eq!(plugin.staged_text(&envelope), "[甲 · 发言人 QQ 20001 · 本机收件账号 qq:10000 · 平台 @ 提醒对象：无 · message_id=901 · 群 7] 在吗");
         let mut misleading_sender_id = envelope.clone();
         misleading_sender_id.actor.platform_id = "10000".into();
-        assert_eq!(plugin.staged_text(&misleading_sender_id), "[甲 · 发言人 QQ 10000 · 本机收件账号 qq:10000 · 平台 @ 提醒对象：无 · 群 7] 在吗");
+        assert_eq!(plugin.staged_text(&misleading_sender_id), "[甲 · 发言人 QQ 10000 · 本机收件账号 qq:10000 · 平台 @ 提醒对象：无 · message_id=901 · 群 7] 在吗");
         // A platform group role is not an administrative grant either; only
         // the owner-configured admin list is.
         assert_eq!(envelope.actor.role_grant_ref, None);
@@ -926,7 +973,7 @@ mod tests {
         );
         assert_eq!(
             plugin.staged_text(&envelope),
-            "[深刻（本账号发出） · 发言人 QQ 10000 · 本机收件账号 qq:10000 · 平台 @ 提醒对象：无 · 私聊 QQ 20001] 收到"
+            "[深刻（本账号发出） · 发言人 QQ 10000 · 本机收件账号 qq:10000 · 平台 @ 提醒对象：无 · message_id=903 · 私聊 QQ 20001] 收到"
         );
         let mut missing = with_target.clone();
         missing.as_object_mut().unwrap().remove("target_id");

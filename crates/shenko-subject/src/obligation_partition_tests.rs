@@ -525,7 +525,7 @@ fn partition_record_result(
             .seal_object(
                 &serde_json::to_vec(&SubjectModelOutcome {
                     schema_version: 2,
-                    request_id: step.active_request_id.unwrap(),
+                    tool_calls: vec![], request_id: step.active_request_id.unwrap(),
                     result_ref: raw_ref,
                     stop_reason: "end_turn".into(),
                     raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(),

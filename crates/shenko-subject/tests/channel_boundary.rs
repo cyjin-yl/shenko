@@ -71,6 +71,7 @@ impl ChannelPlugin for StubChannel {
             thread: false,
             guild_channel: false,
             rich_text: false,
+            message_reference: false,
             attachments: false,
             edit: false,
             retract: false,
@@ -182,7 +183,7 @@ impl ChannelPlugin for StubChannel {
         )
     }
 
-    fn describe(&self, target: &PublicationTarget) -> Result<ChannelDispatch, ChannelError> {
+    fn describe(&self, target: &PublicationTarget, _content: &str) -> Result<ChannelDispatch, ChannelError> {
         Err(ChannelError::UnsupportedTarget {
             channel: target.channel.clone(),
             kind: target.kind.clone(),
@@ -284,8 +285,8 @@ fn stub_channel_is_a_first_class_reply_target() {
     assert_eq!(staged, "[桥 · room 42] hi");
 
     let prompt = canonical_system_prompt(&channels);
-    assert!(prompt.contains("[reply:room:房间号]"), "{prompt}");
-    assert!(!prompt.contains("[reply:group:"), "{prompt}");
+    assert!(prompt.contains("从本次请求的工具表选择工具"), "{prompt}");
+    assert!(!prompt.contains("[reply:"), "{prompt}");
 }
 
 #[test]
@@ -335,17 +336,15 @@ fn opaque_reply_ids_reach_the_channel_without_reclassifying_root_literals()
     Ok(())
 }
 
-/// The prompt contract is assembled from the registered plugins: the shipped
-/// QQ grammar survives byte-identical, and an empty registry says plainly
-/// that no reply can be delivered.
+/// The stable prompt is the native-tool contract. Registered channels add
+/// offered tools to the request, never legacy control-line grammar to the
+/// prompt, so every registry produces the same stable prefix.
 #[test]
-fn contract_text_comes_from_the_registry() {
+fn canonical_prompt_is_the_channel_independent_native_tool_contract() {
     let qq = canonical_system_prompt(&qq_test_registry());
-    assert!(
-        qq.contains("[reply:group:群号] 正文 或 [reply:private:QQ号] 正文"),
-        "{qq}"
-    );
-    assert!(qq.contains("可回复的 QQ 号或群号"), "{qq}");
+    assert!(qq.contains("网页对话直接读到你的可见正文"), "{qq}");
+    assert!(qq.contains("从本次请求的工具表选择工具"), "{qq}");
+    assert!(!qq.contains("[reply:"), "{qq}");
 
     let mut both = ChannelRegistry::new();
     both.register(Arc::new(shenko_channel_napcat::NapCatChannel::new(
@@ -366,15 +365,13 @@ fn contract_text_comes_from_the_registry() {
     .unwrap();
     both.register(Arc::new(stub_channel())).unwrap();
     let multi = canonical_system_prompt(&both);
-    assert!(multi.contains("[reply:room:房间号]"), "{multi}");
-    assert!(multi.contains("房间号"), "{multi}");
+    assert_eq!(multi, qq);
 
     let none = canonical_system_prompt(&ChannelRegistry::new());
-    assert!(none.contains("当前没有注册的回复通道"), "{none}");
-    assert!(!none.contains("[reply:"), "{none}");
+    assert_eq!(none, qq);
 
-    // A receive-only channel serves no reply kind, so registering it leaves
-    // the stable prompt byte-identical, with or without other channels.
+    // A receive-only channel adds no offered send tool and leaves the stable
+    // prefix byte-identical, with or without other channels.
     let encounter = || {
         Arc::new(shenko_encounter::EncounterChannel::new(
             shenko_encounter::channel::account_scope("agent-1"),

@@ -110,6 +110,8 @@ pub struct StreamBatch {
 /// One public text chunk for the reader surface.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PublicTextChunk {
+    #[serde(default)]
+    pub web_content: Option<bool>,
     pub request_id: EntityId,
     /// The message identity allocated when the request was armed.
     pub message_id: String,
@@ -173,6 +175,9 @@ pub trait PublicStreamSink: Send + Sync {
 /// The identity a streamed request publishes under.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamIdentity {
+    /// 本轮 S0 采用原生工具，可见正文直接交付给读者。
+    pub literal_content: bool,
+    pub direct_content: bool,
     /// The message identity allocated when the request was armed.
     pub message_id: String,
     /// The part identity inside that message.
@@ -186,6 +191,8 @@ pub struct StreamIdentity {
 impl Default for StreamIdentity {
     fn default() -> Self {
         Self {
+            literal_content: false,
+            direct_content: false,
             message_id: String::new(),
             part_id: "text/0".into(),
             stream_id: EntityId::nil(),
@@ -428,8 +435,31 @@ impl BoundedStreamPublisher {
             }
         }
         if let StreamEvent::TextDelta { text } = &event {
-            for piece in state.gate.push(text) {
-                state.public_text.push_str(&piece);
+            if self.identity.literal_content {
+                // The web reads the provider's own visible body: each delta
+                // leaves as it arrives, in order, without the control gate.
+                if !text.is_empty() {
+                    let chunk = PublicTextChunk {
+                        web_content: Some(self.identity.direct_content),
+                        request_id: self.request_id,
+                        message_id: self.identity.message_id.clone(),
+                        part_id: self.identity.part_id.clone(),
+                        stream_id: self.identity.stream_id,
+                        attempt_id: self.identity.attempt_id,
+                        chunk_seq: state.chunk_seq,
+                        text: text.clone(),
+                    };
+                    state.chunk_seq += 1;
+                    if let Some(public) = &self.public {
+                        public.publish_text(&chunk)?;
+                    }
+                }
+            } else {
+                // Gated content stays invisible until the gate releases it;
+                // every released piece becomes visible with its batch.
+                for piece in state.gate.push(text) {
+                    state.public_text.push_str(&piece);
+                }
             }
         }
         if event.journalable() {
@@ -481,6 +511,7 @@ impl BoundedStreamPublisher {
             None
         } else {
             let chunk = PublicTextChunk {
+                web_content: None,
                 request_id: self.request_id,
                 message_id: self.identity.message_id.clone(),
                 part_id: self.identity.part_id.clone(),

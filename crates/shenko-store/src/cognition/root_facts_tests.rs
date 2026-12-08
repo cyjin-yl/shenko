@@ -468,7 +468,9 @@ fn required_root_membership_preserves_historical_format_boundaries() -> Result<(
             digest: Digest::blake3(b"store-control-predecessor") },
     });
     validate_manifest_schema(&paged)?;
-    paged.schema = ARCHIVE_SCHEMA - 1;
+    paged.schema = crate::cognition_archive::PAGED_INVENTORY_SCHEMA;
+    validate_manifest_schema(&paged)?;
+    paged.schema -= 1;
     assert!(validate_manifest_schema(&paged).is_err());
     let mut preceding = current;
     preceding.schema = ROOT_FACT_SCHEMA;

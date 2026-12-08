@@ -44,7 +44,6 @@ pub(crate) async fn start(
         recovery_max_closure_attempts: shenko_seed::DEFAULT_RECOVERY_MAX_CLOSURE_ATTEMPTS,
     });
     bootstrap.validate_target()?;
-    let model_profile = shenko_seed::ModelProfile::from_env();
 
     // 1. Open persistent store and prepare the actual WASI home.
     //    The store lives in the live slot the durable pointer names
@@ -62,6 +61,12 @@ pub(crate) async fn start(
     );
 
     let installation_id = store.installation_id_for_home()?;
+    let endpoints = shenko_ui::endpoints::Endpoints::open(Arc::clone(&store), installation_id)?;
+    let model_profile = match endpoints.settings().selected() {
+        Some(row) => shenko_seed::ModelProfile { provider: Some(row.name.clone()), model: Some(row.model.clone()),
+            configured: true, capacity: shenko_seed::ModelCapacity::Unprobed },
+        None => shenko_seed::ModelProfile::from_env(),
+    };
     // Prepare the protected installation control channel before home
     // setup, connectors, or subject work can publish runtime effects.
     // Claiming is not a prerequisite for ordinary conversation.
@@ -145,7 +150,7 @@ pub(crate) async fn start(
     let _runtime_cancel_on_exit = cancel.clone().drop_guard();
     let model_health = tokio::select! {
         _result = crate::runtime_model_health::initial_probe(
-            &model_profile, Arc::clone(&store), &cancel,
+            &model_profile, Arc::clone(&store), &cancel, Some(&endpoints),
         ) => _result?,
         _result = host_stop.wait() => {
             _result?;
@@ -168,7 +173,7 @@ pub(crate) async fn start(
         node_sync::RuntimeSelection::RecoveryOnly { heartbeat, reason } => {
             state.authority_heartbeat = Some(heartbeat);
             return run_deterministic_ui(supervisor, DeterministicUi {
-                port, store, data_dir, agent_id, runtime_instance, model_profile,
+                port, store, data_dir, agent_id, runtime_instance, model_profile, endpoints,
                 model_health, cancel, host_stop, owner: owner_state, channels, reason, file_mounts,
             }).await;
         },
@@ -297,6 +302,7 @@ pub(crate) async fn start(
         subject_inbox: &subject_inbox,
         cognition: &cognition,
         installed: &installed,
+        endpoints: &endpoints,
         cancel: &cancel,
         consumer_cancel,
         model_health: &model_health,
@@ -413,6 +419,7 @@ pub(crate) async fn start(
         .with_file_mounts(file_mounts)
         .with_file_peers(file_peers(&data_dir).ok())
         .with_owner(owner_state)
+        .with_endpoints(endpoints)
         .with_config(config_service)
         .with_artifact_services(Arc::clone(&installed.artifact_services))
         .with_playground_state(Arc::clone(&installed.playground_state))
@@ -520,6 +527,7 @@ struct DeterministicUi {
     agent_id: shenko_types::ids::EntityId,
     runtime_instance: shenko_types::ids::EntityId,
     model_profile: shenko_seed::ModelProfile,
+    endpoints: Arc<shenko_ui::endpoints::Endpoints>,
     model_health: Arc<crate::runtime_model_health::RuntimeModelHealth>,
     cancel: tokio_util::sync::CancellationToken,
     host_stop: crate::runtime_host::HostStop,
@@ -533,7 +541,7 @@ async fn run_deterministic_ui(
     supervisor: &shenko_kernel::Supervisor, input: DeterministicUi,
 ) -> Result<()> {
     let DeterministicUi { port, store, data_dir, agent_id, runtime_instance,
-        model_profile, model_health, cancel, host_stop, owner, channels, reason, file_mounts } = input;
+        model_profile, model_health, endpoints, cancel, host_stop, owner, channels, reason, file_mounts } = input;
     let subject_inbox = Arc::new(shenko_subject::inbox::Inbox::new(1024));
     // Channel-owned native definitions use the ordinary lifecycle registry;
     // absence of a dispatch consumer prevents new effect execution here.
@@ -553,9 +561,13 @@ async fn run_deterministic_ui(
         runtime_instance, vec![shenko_node::NodeRole::Recovery, shenko_node::NodeRole::Replica],
         Some(agent_id), "deterministic recovery and replication; no thought or effect dispatcher started".into(), None,
     )?;
+    let config = Arc::new(shenko_ui::config_service::ConfigService::new(Arc::clone(&store)));
+    config.register(endpoints.clone());
     let ui = shenko_ui::server::UiServer::new(port)
         .with_inbox(subject_inbox.sender())
         .with_store(store)
+        .with_config(config)
+        .with_endpoints(endpoints)
         .with_file_mounts(file_mounts)
         .with_file_peers(file_peers(&data_dir).ok())
         .with_data_dir(data_dir)

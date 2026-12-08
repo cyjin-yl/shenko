@@ -162,6 +162,9 @@ pub trait ConfigNamespaceHandler: Send + Sync {
         self.read()
     }
 
+    /// 在 preview 和 apply 写入 CAS 前核对节点专属配置允许持久保存的字段。
+    fn validate_desired(&self, _key: &str, _value: &Value) -> Result<()> { Ok(()) }
+
     /// The consumers that must adopt a new revision of this namespace.
     fn consumers(&self) -> Vec<String>;
 
@@ -636,6 +639,7 @@ impl ConfigService {
         {
             return Err(ConfigError::UnknownKey(format!("{namespace}/{logical_key}")));
         }
+        handler.validate_desired(logical_key, &desired).map_err(|error| ConfigError::Denied(error.to_string()))?;
         // A preview is a statement about current facts, so an interrupted apply
         // of this key must be reconciled first instead of being read as an
         // ordinary saved-but-unadopted revision.
@@ -717,6 +721,11 @@ impl ConfigService {
                 request.namespace, request.logical_key
             )));
         }
+        if matches!(&request.actor, ConfigActor::Subject { .. }) && descriptor.keys.iter().any(|key|
+            key.key == request.logical_key && !key.subject_writable) {
+            return Err(ConfigError::Denied("修改这项配置需要安装所有者身份".into()));
+        }
+        handler.validate_desired(&request.logical_key, &request.desired).map_err(|error| ConfigError::Denied(error.to_string()))?;
         let entry = self.store.config_entry(&request.namespace, &request.logical_key)?;
         let base_revision = entry.as_ref().map(|entry| entry.desired_revision).unwrap_or(0);
         if let Some(expected) = request.expected_base_revision {

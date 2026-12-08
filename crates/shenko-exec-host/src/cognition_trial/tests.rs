@@ -731,7 +731,7 @@ async fn a_timed_out_judge_retains_its_original_late_result_after_drain() -> Res
     let text = "This action has not been verified.";
     let raw_ref = store.cas.seal_object(text.as_bytes(), "text/plain", "fixture",
         "cognition-late-judge-raw-output", 1)?.object;
-    let output = ParsedOutput { schema_version: 1, step_id: EntityId::new(), raw_ref,
+    let output = ParsedOutput { direct_input_ids: Vec::new(), schema_version: 1, step_id: EntityId::new(), raw_ref,
         text: text.into(), controls: Vec::new() };
     let sample_ref = seal_trial_object(&store, &serde_json::json!({
         "scope": "synthetic parsed output for broker-lifetime proof; no subject trial",

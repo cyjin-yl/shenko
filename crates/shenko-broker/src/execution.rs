@@ -1212,6 +1212,8 @@ mod tests {
             .submit_stream_recorded(
                 request,
                 StreamIdentity {
+                    literal_content: false,
+                    direct_content: false,
                     message_id: EntityId::new().to_string(),
                     part_id: "text/0".into(),
                     stream_id: request_id,

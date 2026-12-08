@@ -62,7 +62,7 @@ pub(crate) fn subject_sealed_output_limit(store: &Store, conn: &Connection,
     step: &shenko_types::subject::SubjectStep) -> Result<Option<NonZeroU32>, ShenkoError>
 {
     use shenko_types::object::Digest;
-    let Some(object) = step.input_plan_ref.as_ref().filter(|object| object.codec.major == 16) else {
+    let Some(object) = step.input_plan_ref.as_ref().filter(|object| matches!(object.codec.major, 16 | 18)) else {
         return Ok(None);
     };
     let bytes = store.cas.read_object(&object.digest)?;
@@ -78,7 +78,7 @@ pub(crate) fn subject_sealed_output_limit(store: &Store, conn: &Connection,
         let limit = sealed_output_limit(conn, input.pointer("/provider_selection/quota")
             .context("schema-16 subject input lacks quota output authorization")?)?;
         let payload = input.pointer("/payload/max_tokens").and_then(serde_json::Value::as_u64);
-        anyhow::ensure!(input["schema_version"].as_u64() == Some(16)
+        anyhow::ensure!(input["schema_version"].as_u64() == Some(u64::from(object.codec.major))
             && input["step_id"] == serde_json::to_value(step.step_id)?
             && payload == input.pointer("/context/reserved_output_tokens").and_then(serde_json::Value::as_u64)
             && payload.is_some_and(|tokens| tokens > 0 && tokens <= u64::from(limit.get())),

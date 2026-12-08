@@ -352,51 +352,41 @@ impl Node {
         conn: &Connection,
         root: &ObjectRef,
     ) -> Result<Vec<CommitAdmissionObject>> {
+        let mut objects = Vec::new();
+        Self::visit_admission_objects_conn(conn, root, |object| {
+            objects.push(object);
+            Ok(())
+        })?;
+        Ok(objects)
+    }
+
+    pub(crate) fn visit_admission_objects_conn(
+        conn: &Connection,
+        root: &ObjectRef,
+        mut visit: impl FnMut(CommitAdmissionObject) -> Result<()>,
+    ) -> Result<()> {
         let mut pending = vec![root.clone()];
-        let mut visited = BTreeSet::new();
-        let mut objects = BTreeMap::new();
+        let mut verified = BTreeMap::new();
+        let mut expanded = BTreeSet::new();
         while let Some(reference) = pending.pop() {
-            // A closure is a DAG whose shared blobs are referenced thousands
-            // of times. Each digest is read and hashed once; a repeated
-            // reference must still declare the verified length.
-            let object = match objects.entry(reference.digest.clone()) {
-                std::collections::btree_map::Entry::Occupied(entry) => {
-                    let object: &mut CommitAdmissionObject = entry.into_mut();
-                    ensure!(
-                        object.reference.bytes == reference.bytes,
-                        "invalid control admission object"
-                    );
-                    object
-                }
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    let bytes: Vec<u8> = conn
-                        .query_row(
-                            "SELECT bytes FROM objects WHERE digest=?1",
-                            [&reference.digest.0],
-                            |row| row.get(0),
-                        )
-                        .with_context(|| {
-                            format!("control admission object missing: {}", reference.digest)
-                        })?;
-                    ensure!(
-                        reference.bytes == u64::try_from(bytes.len())?
-                            && reference.digest == Digest::blake3(&bytes),
-                        "invalid control admission object"
-                    );
-                    entry.insert(CommitAdmissionObject {
-                        reference: reference.clone(),
-                        bytes,
-                    })
-                }
-            };
-            if (reference.media_type == "application/json"
-                || reference.media_type.ends_with("+json"))
-                && visited.insert(reference.digest)
-            {
-                collect_admission_references(&serde_json::from_slice(&object.bytes)?, &mut pending);
+            let is_json = reference.media_type == "application/json" || reference.media_type.ends_with("+json");
+            let expand = is_json && expanded.insert(reference.digest.clone());
+            let previous = verified.insert(reference.digest.clone(), reference.bytes);
+            if let Some(length) = previous {
+                ensure!(length == reference.bytes, "invalid control admission object length");
+                if !expand { continue; }
             }
+            let bytes: Vec<u8> = conn.query_row("SELECT bytes FROM objects WHERE digest=?1", [&reference.digest.0], |row| row.get(0))
+                .with_context(|| format!("control admission object missing: {}", reference.digest))?;
+            ensure!(u64::try_from(bytes.len())? == reference.bytes && Digest::blake3(&bytes) == reference.digest,
+                "invalid control admission object");
+            if expand {
+                collect_admission_references(&serde_json::from_slice(&bytes)?, &mut pending);
+            }
+            // 调用方只保留首次出现的对象。后出现的 JSON 别名仍能展开其子对象。
+            if previous.is_none() { visit(CommitAdmissionObject { reference, bytes })?; }
         }
-        Ok(objects.into_values().collect())
+        Ok(())
     }
 
     /// Every digest the Node CAS holds. Each was verified when it was
@@ -1116,5 +1106,85 @@ impl Node {
             "control acknowledgement does not name the authenticated peer route"
         );
         Ok(ack)
+    }
+}
+
+#[cfg(test)]
+mod admission_object_tests {
+    use super::*;
+
+    fn object_reference(connection: &Connection, bytes: &[u8], media_type: &str) -> ObjectRef {
+        let digest = Digest::blake3(bytes);
+        connection
+            .execute(
+                "INSERT OR IGNORE INTO objects(digest,bytes) VALUES(?1,?2)",
+                params![digest.0, bytes],
+            )
+            .unwrap();
+        ObjectRef {
+            digest,
+            bytes: u64::try_from(bytes.len()).unwrap(),
+            media_type: media_type.to_owned(),
+            store_namespace: "control".to_owned(),
+            locator: String::new(),
+            codec: shenko_types::object::SchemaRef {
+                name: "test".to_owned(),
+                major: 1,
+                digest: Digest::blake3(b"test"),
+            },
+        }
+    }
+
+    #[test]
+    fn admission_objects_deduplicate_aliases_and_cycles() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE objects(digest TEXT PRIMARY KEY,bytes BLOB NOT NULL);
+                 CREATE TABLE reads(digest TEXT PRIMARY KEY,count INTEGER NOT NULL);",
+            )
+            .unwrap();
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted_reads = reads.clone();
+        connection.authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
+            if matches!(context.action, rusqlite::hooks::AuthAction::Read {
+                table_name: "objects",
+                column_name: "digest"
+            }) {
+                counted_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            rusqlite::hooks::Authorization::Allow
+        }));
+
+        let leaf_bytes = br#"{"value":1}"#;
+        let leaf = object_reference(&connection, leaf_bytes, "application/octet-stream");
+        let mut nested = serde_json::Map::new();
+        for _ in 0..96 {
+            nested = serde_json::Map::from_iter([("child".to_owned(), serde_json::Value::Object(nested))]);
+        }
+        nested.insert("opaque".to_owned(), serde_json::to_value(&leaf).unwrap());
+        let parent_bytes = serde_json::to_vec(&serde_json::Value::Object(nested)).unwrap();
+        let parent = object_reference(&connection, &parent_bytes, "application/json");
+        let root_value = serde_json::json!({
+            "parent": parent,
+            "repeated": [parent, parent, leaf],
+            "leaf_json": leaf,
+        });
+        let root_bytes = serde_json::to_vec(&root_value).unwrap();
+        let root = object_reference(&connection, &root_bytes, "application/problem+json");
+
+        let objects = Node::admission_objects_conn(&connection, &root).unwrap();
+        assert_eq!(objects.len(), 3);
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 3);
+
+        let alias = ObjectRef {
+            media_type: "application/json".to_owned(),
+            ..leaf.clone()
+        };
+        let alias_root_bytes = serde_json::to_vec(&serde_json::json!({"alias": alias})).unwrap();
+        let alias_root = object_reference(&connection, &alias_root_bytes, "application/json");
+        let objects = Node::admission_objects_conn(&connection, &alias_root).unwrap();
+        assert_eq!(objects.len(), 2);
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 5);
     }
 }

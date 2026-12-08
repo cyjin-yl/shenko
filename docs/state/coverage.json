@@ -2075,7 +2075,8 @@
       "implementation_refs": [
         "crates/shenko-subject/src/output.rs#SUBJECT_DELEGABLE_KINDS",
         "crates/shenko-subject/src/output.rs#subject_delegable_kind",
-        "crates/shenko-subject/src/child.rs#NativeChildService::subject_installed_prompt_sections",
+        "crates/shenko-subject/src/child.rs#NativeChildService::offered_tools",
+        "crates/shenko-subject/src/loop_runner.rs#stable_system_prompt",
         "crates/shenko-subject/src/loop_runner.rs#stable_system_prompt_with_frame",
         "crates/shenko-subject/src/output.rs#delegation_boundary_tests",
         "crates/shenko-subject/src/output.rs#delegation_boundary_tests::subject_can_directly_delegate_only_named_reads_and_policies",
@@ -2085,8 +2086,8 @@
         "crates/shenko-subject/src/output.rs:209 SUBJECT_DELEGABLE_KINDS — host-enforced allowlist of 10 bounded reads/policies (memory.query, history.query, errors.read, self.knowledge.query, cognition.unit.read/list/evidence, node.capabilities.query, message.filter, config.manage)",
         "crates/shenko-subject/src/output.rs:450 parser rejects any other [delegate:kind:version] with 'native definition is not subject-delegable; delegate a model child instead'",
         "crates/shenko-subject/src/loop_runner.rs:2631 the same allowlist is re-checked on the S1 admission path",
-        "crates/shenko-subject/src/child.rs:778 subject_installed_prompt_sections advertises only allowlisted definitions to the subject; finite children keep the full registry",
-        "crates/shenko-subject/src/context_projection.rs:1192 the subject's InferencePayload carries tools: Vec::new() — no native tool-calling surface at all",
+        "crates/shenko-subject/src/child.rs offered_tools advertises only allowlisted definitions to the subject as native tools; finite children keep the full registry",
+        "crates/shenko-subject/src/context_projection.rs the subject's InferencePayload carries the catalogued native tools, filtered by the same allowlist — no execution definition is ever offered",
         "test crates/shenko-subject/src/output.rs:527 subject_cannot_directly_delegate_execution_kinds (wasi.exec, workspace.write, repl.run, ssh.exec, browser.page, host.printf all refused)",
         "test crates/shenko-subject/src/output.rs:537 subject_can_directly_delegate_only_named_reads_and_policies",
         "receipt docs/evidence/subject-delegation-boundary-20261204.json (2 boundary tests + 1 prompt test + 9 loop_runner cases, exit 0; limits: deterministic tests do not prove real-model behaviour)"
@@ -2122,16 +2123,16 @@
         "crates/shenko-store/src/store.rs#Store::commit_step_and_advance_head",
         "crates/shenko-store/src/raw_session.rs#Store::append_subject_raw_fact",
         "crates/shenko-subject/src/output.rs#subject_delegable_kind",
-        "crates/shenko-subject/src/child.rs#NativeChildService::subject_installed_prompt_sections",
+        "crates/shenko-subject/src/child.rs#NativeChildService::offered_tools",
         "crates/shenko-subject/src/child.rs#subject_prompt_tests",
         "crates/shenko-store/src/raw_session.rs#Store::try_append_subject_raw_fact",
         "crates/shenko-subject/src/output.rs#delegation_boundary_tests::subject_cannot_directly_delegate_execution_kinds"
       ],
       "audit_evidence_refs": [
         "same host allowlist as R051 blocks every execution definition: crates/shenko-subject/src/output.rs:209 + :450 (wasi.exec/workspace.write/repl.run/ssh.exec/browser.page/host.printf are not subject-delegable)",
-        "crates/shenko-subject/src/context_projection.rs:1192 tools: Vec::new() — the subject has no generic tool caller to bypass the allowlist with",
+        "crates/shenko-subject/src/context_projection.rs the subject's payload carries only the catalogued native tools; offered_tools applies the same allowlist, so no generic caller reaches an execution definition",
         "runtime persistence is separate and still works: crates/shenko-store/src/store.rs:1042 commit_step_and_advance_head and crates/shenko-store/src/raw_session.rs:1279 try_append_subject_raw_fact (host writes session events, decisions, child handles and cursors)",
-        "crates/shenko-subject/src/child.rs:778 subject_installed_prompt_sections — children keep file/shell/SSH/REPL capabilities, the subject does not",
+        "crates/shenko-subject/src/child.rs offered_tools — children keep file/shell/SSH/REPL capabilities, the subject does not",
         "test crates/shenko-subject/src/output.rs:527 subject_cannot_directly_delegate_execution_kinds",
         "test crates/shenko-subject/src/child.rs subject_prompt_tests (recorded green in docs/evidence/subject-delegation-boundary-20261204.json)"
       ],
@@ -2164,14 +2165,14 @@
         "crates/shenko-store/tests/identity_profile.rs#identity_revisions_persist_and_reject_duplicate_successor",
         "crates/shenko-subject/src/loop_runner.rs#SUBJECT_CONTRACT",
         "crates/shenko-subject/src/loop_runner.rs#stable_system_prompt_with_frame",
-        "crates/shenko-subject/src/loop_runner.rs#system_prompt_suffix",
+        "crates/shenko-subject/src/loop_runner.rs#append_step_context",
         "crates/shenko-subject/src/recovery_tests.rs#identity_revision_applies_at_step_boundary_behind_fixed_contract",
         "crates/shenko-subject/src/recovery_tests.rs#native_identity_replacement_is_bound_to_sealed_request::<OtherPolicy as IdentityPolicy>::revision",
         "crates/shenko-types/src/identity.rs#IdentityIntent",
         "crates/shenko-types/src/identity.rs#IdentityOutcome::revision"
       ],
       "audit_evidence_refs": [
-        "crates/shenko-subject/src/loop_runner.rs:1531 stable_system_prompt — order is role contract (SUBJECT_CONTRACT at :1519) -> installed native definitions -> persona; per-step material goes to system_prompt_suffix so the stable prefix stays reusable",
+        "crates/shenko-subject/src/loop_runner.rs:1531 stable_system_prompt — order is role contract (SUBJECT_CONTRACT at :1519) -> installed native definitions -> persona; per-step material goes to append_step_context so the stable prefix stays reusable",
         "crates/shenko-identity/src/lib.rs:75 persona_section — appended as '## 你自己（身份 revision N）' and states the edits take effect from the next turn and do not change the contract above",
         "crates/shenko-types/src/identity.rs:46 IdentityProfile — versioned (revision increases by exactly one per change); IdentityIntent at :61 carries expected_revision + provider_revision",
         "crates/shenko-subject/src/loop_runner.rs:1860 state.identity = store.latest_identity(...) only when the step is Planned (S0 boundary); crates/shenko-store/src/store.rs:1205 apply_step_commit_tx re-reads the identity inside the S1 transaction and rejects an intent whose frozen identity_provider_revision / identity.revision no longer matches",
@@ -2340,7 +2341,7 @@
       "evidence_level": "none",
       "implementation_refs": [
         "bin/shenko/src/runtime_channels.rs#install",
-        "crates/shenko-subject/tests/channel_boundary.rs#contract_text_comes_from_the_registry",
+        "crates/shenko-subject/tests/channel_boundary.rs#canonical_prompt_is_the_channel_independent_native_tool_contract",
         "crates/shenko-subject/tests/channel_boundary.rs#registry_rejects_duplicate_and_invalid_descriptors",
         "crates/shenko-types/src/channel.rs#ChannelPlugin",
         "crates/shenko-types/src/channel.rs#ChannelRegistry",
@@ -2359,7 +2360,7 @@
         "independent implementations: crates/shenko-channel-napcat (NapCatChannel), crates/shenko-channel-adapters (ilink, feishu, qq_official, discord), crates/shenko-encounter (receive-only)",
         "bin/shenko/src/runtime_channels.rs:36 install registers napcat + adapters + encounter into one registry and publishes each channel's real capability table to self-knowledge",
         "test crates/shenko-types/src/channel.rs:1850 an_installed_generation_shadows_compiled_plugins_and_closes_registration; :1897 a_displaced_generation_refuses_execution_and_capabilities; :1985 prepared_attachment_is_single_shot_and_requires_a_generation",
-        "test crates/shenko-subject/tests/channel_boundary.rs:394 registry_rejects_duplicate_and_invalid_descriptors; :342 contract_text_comes_from_the_registry"
+        "test crates/shenko-subject/tests/channel_boundary.rs:394 registry_rejects_duplicate_and_invalid_descriptors; :342 canonical_prompt_is_the_channel_independent_native_tool_contract"
       ],
       "evidence_refs": [],
       "blockers": [],
@@ -6900,7 +6901,7 @@
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-subject/src/output.rs#OUTPUT_CONTRACT_SUFFIX",
-        "crates/shenko-subject/src/loop_runner.rs#system_prompt_suffix",
+        "crates/shenko-subject/src/loop_runner.rs#append_step_context",
         "crates/shenko-subject/src/loop_runner.rs#execute_step",
         "crates/shenko-store/src/intents.rs#Store::unbound_subject_intents",
         "crates/shenko-subject/src/authored_controls.rs#parse_policy",
@@ -6908,9 +6909,9 @@
         "crates/shenko-subject/src/recovery_tests.rs#state"
       ],
       "audit_evidence_refs": [
-        "crates/shenko-subject/src/loop_runner.rs:1563-1605 system_prompt_suffix lists store.unbound_subject_intents(agent, 8) in the next step's material",
+        "crates/shenko-subject/src/loop_runner.rs append_step_context lists store.unbound_subject_intents(agent, 8) in the next step's material",
         "crates/shenko-store/src/intents.rs:900 unbound_subject_intents; :445 blocked reason is now \"capability not installed: this installation has no dispatcher for the frozen contract; the subject may install it or carry the intent forward\"",
-        "crates/shenko-subject/src/authored_controls.rs:164 parse_policy ([policy] control line); crates/shenko-subject/src/output.rs:43 documents it",
+        "crates/shenko-subject/src/authored_controls.rs:164 parse_policy ([policy] control line); crates/shenko-subject/src/output.rs:43 documents it; crates/shenko-subject/src/native_output.rs the policy tool decodes the same PolicySpec",
         "tests: crates/shenko-subject/src/recovery_tests.rs:5412 a_policy_request_is_unbound_and_visible_not_blocked (durable intent, blocked state retained, reason names the missing capability, the next step's material names the gap)"
       ],
       "evidence_refs": [],
@@ -14826,7 +14827,7 @@
         "docs/specs/subject-runtime.md#spec-57-1",
         "docs/specs/subject-runtime.md#spec-6"
       ],
-      "crates/shenko-subject/src/loop_runner.rs#system_prompt_suffix": [
+      "crates/shenko-subject/src/loop_runner.rs#append_step_context": [
         "docs/specs/subject-runtime.md#spec-57-8"
       ],
       "crates/shenko-subject/src/model_child.rs#ModelChildHandler::call_nested_child": [
@@ -42110,7 +42111,7 @@
       },
       "878034d3af9c55cd75e616bc47dfb8219164222596894b5aa274e3e227f67453": {
         "symbol_refs": [
-          "crates/shenko-subject/src/loop_runner.rs#system_prompt_suffix"
+          "crates/shenko-subject/src/loop_runner.rs#append_step_context"
         ],
         "binding_scope": "enclosing_declaration",
         "citation_locations": {}

@@ -185,7 +185,7 @@ A resumed step consults its OWN receipts. It never re-sends blindly:
 | a terminal receipt whose result matches the sealed request AND carries provider-terminal text | the result is adopted, the step becomes `result_recorded`, no send happens |
 | a terminal receipt `cancelled` with `never_dispatched` evidence (the broker stopped before the send boundary) | the same as an `armed` row only: the step persists `NeverDispatched` and arms a new attempt with a NEW request identity |
 | a terminal receipt without provider text (provider rejection, unavailable, invalid request) | the same typed policy the live path applies decides: a 429 persists `ProviderRejected` as a positive retry fact, every other refusal is a typed protocol error. A refusal is never adopted as model output |
-| a `dispatched` row without terminal evidence | the outcome is unknown: the step records `DispatchLost`, the spent send stays armed and unsettled until explicit reconciliation permits a new request identity |
+| a `dispatched` row without terminal evidence | the outcome is unknown: the step records `DispatchLost` and the spent send stays armed and unsettled until explicit reconciliation permits a new request identity. The runtime performs that reconciliation itself on the next pass of the same step: it checks the original terminal, S1 and external intents, adopts an original result that arrived late, and otherwise continues the same step under a NEW request identity while the original attempt, its `Unknown` evidence and the debt reference stay immutable |
 | an `armed` row only | the send boundary never passed: the step persists `NeverDispatched` and arms a new attempt with a NEW request identity |
 
 The original request identity is restored with the broker
@@ -204,6 +204,8 @@ same retry fact, and every other refusal raises the same typed error. The
 store's legal transition set is unchanged: `awaiting_model → awaiting_model`
 is not legal, so a recovered step always reaches a new attempt through
 `retry_pending → awaiting_model` with a new request identity.
+
+恢复由运行时持续推进。断线、进程重启和本地观察超时均进入同一条核对路径。核对凭据绑定原 request、attempt 和 `DispatchLost` 原件。旧请求的远端结果可以继续是 `Unknown`。局部流式内容只作观察，只有原子 S1 能产生外部动作。已有 operation 保留原身份和回执。显式暂停继续受理。暂时不可用的资源由监督器退避复查，恢复服务无需人工批准。
 
 A retry is always a NEW attempt with a NEW request identity. The spent
 identity is never re-used: the store only allows the request identity to

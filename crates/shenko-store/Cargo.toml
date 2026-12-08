@@ -9,12 +9,13 @@ license.workspace = true
 test-support = []
 
 [dependencies]
+schemars.workspace = true
 shenko-types = { path = "../shenko-types" }
 shenko-quota = { path = "../shenko-quota" }
 rusqlite = { workspace = true }
 rusqlite_migration = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 uuid = { workspace = true }
 chrono = { workspace = true }
 blake3 = { workspace = true }

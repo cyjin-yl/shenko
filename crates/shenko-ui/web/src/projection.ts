@@ -125,6 +125,7 @@ export type ReceiptState =
 
 export interface TimelinePart {
   role: 'subject';
+  web_content?: boolean;
   content: string;
   message_id: string;
   part_id: string;
@@ -143,8 +144,10 @@ export interface TimelinePart {
   /** Position in this receiving ledger; the source commit may be foreign. */
   commit_seq?: number;
   observed_at: string;
+  recorded_at?: string;
   /** Optional verbatim provider reasoning (Inspect only; never shown in IM). */
   reasoning?: string | null;
+  next_reasoning_seq?: number;
   stream_id?: string;
   request_id?: string;
   attempt_id?: string;
@@ -164,8 +167,6 @@ export interface StepInspectItemDto {
   role?: string;
   inserted_by?: string | null;
   reason?: string | null;
-  self_modified?: boolean;
-  kv_cache_note?: string | null;
   raw?: unknown;
   payload?: unknown;
 }
@@ -183,6 +184,9 @@ export interface StepRuntimeErrorDto {
 
 export interface StepInspectDto {
   step_id: string;
+  request_id?: string | null;
+  attempt_id?: string | null;
+  stream_id?: string | null;
   branch_id?: string;
   step_no?: number;
   cumulative_step_no?: number;
@@ -708,6 +712,7 @@ export interface ProjectionController {
   projection(): UiProjection;
   subscribe(listener: () => void): () => void;
   dispatch(intent: UiIntent): void;
+  inspectReasoning?(enabled: boolean): void;
   dispose(): void;
 }
 
@@ -759,6 +764,11 @@ export function partState(part: TimelinePart): {
   };
 }
 
+/** The S1 commit or first public chunk has its own persisted clock. */
+export function timelinePartTime(part: TimelinePart, step?: StepInspectDto): string | undefined {
+  return part.recorded_at || (part.committed ? step?.committed_at || undefined : undefined);
+}
+
 function addAction(
   actions: Record<string, UiAction>,
   action_id: string,
@@ -772,8 +782,9 @@ function addAction(
 }
 
 function entryNodes(state: UiState, actions: Record<string, UiAction>): UiNode[] {
-  const subjectRows = state.timeline.filter((part) => part.content.length > 0).map((part) => {
-    const identity = JSON.stringify([part.message_id, part.part_id]);
+  const subjectRows = state.timeline.filter((part) => part.content.length > 0 || Boolean(part.reasoning) || state.steps_inspect[part.step_id]?.has_reasoning).map((part) => {
+    const identity = JSON.stringify(part.request_id ? [part.message_id, part.part_id, part.request_id, part.attempt_id, part.stream_id]
+      : [part.message_id, part.part_id]);
     const copyAction = addAction(
       actions,
       `part.copy.${identity}`,
@@ -866,7 +877,7 @@ function entryNodes(state: UiState, actions: Record<string, UiAction>): UiNode[]
     if (leftSeq !== undefined) return -1;
     if (rightSeq !== undefined) return 1;
     const timeOf = (entry: UiNode): string => entry.kind === 'subject_part'
-      ? entry.props.part.observed_at
+      ? timelinePartTime(entry.props.part, state.steps_inspect[entry.props.part.step_id]) ?? ''
       : entry.kind === 'user_submission'
         ? entry.props.submission.created_at
         : '';

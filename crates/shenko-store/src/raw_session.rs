@@ -397,6 +397,43 @@ pub fn control_rejection_feedback(rejection: &ControlOutputRejection) -> String 
     )
 }
 
+/// 由原 S0 和终局重建 R0 纠错尾部，准备方与事务校验方共享这份投影。
+pub fn control_correction_messages(
+    outcome: &shenko_types::subject::SubjectModelOutcome, visible: &str,
+    native_tools: bool, native_reasoning: bool, rejection: &ControlOutputRejection,
+) -> Vec<serde_json::Value> {
+    use serde_json::{Value, json};
+    let feedback = control_rejection_feedback(rejection);
+    let reasoning = native_reasoning.then(|| outcome.chat_reasoning_for_result(visible)).flatten();
+    let mut parts = Vec::new();
+    if let Some(text) = &reasoning { parts.push(json!({"type":"thinking","text":text})); }
+    if reasoning.is_none() || !visible.is_empty() && visible.trim().is_empty() {
+        parts.push(json!({"type":"text","text":visible}));
+    }
+    let mut results = Vec::new();
+    if native_tools && !outcome.tool_calls.is_empty() {
+        let mut ids = std::collections::HashSet::new();
+        if outcome.tool_calls.iter().all(|call| !call.id.trim().is_empty() && ids.insert(&call.id) && !call.name.is_empty()) {
+            for call in &outcome.tool_calls {
+                let args = serde_json::from_str::<Value>(&call.arguments).unwrap_or_else(|_| Value::String(call.arguments.clone()));
+                parts.push(json!({"type":"tool_call","id":call.id,"name":call.name,"arguments":args}));
+                results.push(json!({"role":"tool","parts":[{"type":"tool_result","tool_call_id":call.id,
+                    "tool_name":call.name,"content":feedback,"is_error":true}]}));
+            }
+        } else {
+            // 缺失或重复的原始身份无法配对。把原始序列作为已拒绝的事实交回，禁止构造替代 ID。
+            results.push(json!({"role":"user","parts":[{"type":"text","text":json!({
+                "rejected_provider_calls":outcome.tool_calls,"reason":feedback}).to_string()}]}));
+        }
+    }
+    if results.is_empty() {
+        results.push(json!({"role":"user","parts":[{"type":"text","text":feedback}]}));
+    }
+    let mut messages = vec![json!({"role":"assistant","parts":parts})];
+    messages.extend(results);
+    messages
+}
+
 /// The conversation role of a raw fact.
 ///
 /// The store never invents a speaker: it maps the caller's declared kind
@@ -844,7 +881,34 @@ impl Store {
         ).optional().map_err(storage_error)?;
         let Some(branch) = branch else { return Ok(None); };
         let branch = branch.parse().map_err(storage_error)?;
-        for (scope, lower, upper) in crate::subject_branches::history_segments(&conn, branch, 0, i64::MAX)? {
+        Self::first_input_through(&conn, branch, source_event_id, i64::MAX)
+    }
+
+    /// 只读取这次 S0 之前在该分支实际呈现过的原件。读历史不会重新投递它。
+    pub fn input_in_frozen_history(&self, source: &SubjectContextRef, id: EntityId)
+        -> Result<Option<shenko_types::inbox::InboxEvent>, ShenkoError>
+    {
+        Self::input_in_frozen_history_on(&self.ledger.conn.lock(), source, id)
+    }
+
+    pub(crate) fn input_in_frozen_history_on(conn: &rusqlite::Connection, source: &SubjectContextRef, id: EntityId)
+        -> Result<Option<shenko_types::inbox::InboxEvent>, ShenkoError>
+    {
+        let Some(leaf) = source.leaf_seq else { return Ok(None); };
+        let through = i64::try_from(leaf).map_err(storage_error)?;
+        let Some(raw) = Self::first_input_through(conn, source.scope_id, id, through)? else { return Ok(None); };
+        if raw.event_type != "user" { return Ok(None); }
+        #[derive(serde::Deserialize)]
+        struct Original { inbox_event: shenko_types::inbox::InboxEvent }
+        let Original { inbox_event } = serde_json::from_str(&raw.data)?;
+        if inbox_event.event_id != id { return Err(ShenkoError::conflict("历史原件与来源事件不符")); }
+        Ok(Some(inbox_event))
+    }
+
+    fn first_input_through(conn: &rusqlite::Connection, branch: EntityId, source_event_id: EntityId, through: i64)
+        -> Result<Option<StoredSessionEvent>, ShenkoError>
+    {
+        for (scope, lower, upper) in crate::subject_branches::history_segments(conn, branch, 0, through)? {
             let raw_id: Option<String> = conn.query_row(
                 "SELECT raw_event_id FROM subject_raw_inputs
                  WHERE session_id=?1 AND source_event_id=?2 AND seq BETWEEN ?3 AND ?4
@@ -853,7 +917,7 @@ impl Store {
             ).optional().map_err(storage_error)?;
             if let Some(raw_id) = raw_id {
                 let id = raw_id.parse().map_err(storage_error)?;
-                return read_session_event(&conn, id)?.map(Some).ok_or_else(||
+                return read_session_event(conn, id)?.map(Some).ok_or_else(||
                     ShenkoError::conflict("staged input original raw row missing"));
             }
         }
@@ -906,24 +970,18 @@ impl Store {
     ) -> Result<(), ShenkoError> {
         let object = step.input_plan_ref.as_ref()
             .ok_or_else(|| ShenkoError::conflict("S0 input plan missing"))?;
-        // Only identity, wait, binding, context source/profile and events are
-        // checked here; the sealed payload is skipped, not materialized.
-        let input = crate::sealed_json::select_fields(&self.cas.read_object(&object.digest)?, &[
-            "schema_version", "step_id", "step_no", "semantic_wait", "provider_binding",
-            "context/source", "context/profile_digest", "events",
-        ])?;
-        if !crate::store::admitted_input_plan_schema(
-            input.get("schema_version").and_then(serde_json::Value::as_u64),
-        )
-            || input.get("step_id") != Some(&serde_json::to_value(step.step_id)?)
-            || input.get("step_no").and_then(serde_json::Value::as_u64) != Some(step.step_no)
-        {
+        #[derive(serde::Deserialize)]
+        struct Context { source: SubjectContextRef, profile_digest: shenko_types::object::Digest }
+        #[derive(serde::Deserialize)]
+        struct Input {
+            schema_version: u64, step_id: EntityId, step_no: u64, semantic_wait: serde_json::Value,
+            provider_binding: Option<serde_json::Value>, context: Context, events: Vec<serde_json::Value>,
+        }
+        let input: Input = serde_json::from_slice(&self.cas.read_object(&object.digest)?)?;
+        if !crate::store::admitted_input_plan_schema(Some(input.schema_version)) || input.step_id != step.step_id || input.step_no != step.step_no {
             return Err(ShenkoError::conflict("S0 schema/step identity mismatch"));
         }
-        let frozen_wait: Option<shenko_types::subject::SemanticWait> = serde_json::from_value(
-            input.get("semantic_wait").cloned()
-                .ok_or_else(|| ShenkoError::conflict("S0 semantic wait snapshot missing"))?,
-        )?;
+        let frozen_wait: Option<shenko_types::subject::SemanticWait> = serde_json::from_value(input.semantic_wait)?;
         let current_wait = crate::semantic_wait::read_latest(tx, head.agent_id)?;
         if frozen_wait != current_wait {
             return Err(ShenkoError::ResnapshotRequired {
@@ -931,7 +989,7 @@ impl Store {
             });
         }
         if let Some(wait) = current_wait.as_ref().filter(|wait| wait.is_active()) {
-            let binding = input.get("provider_binding")
+            let binding = input.provider_binding.as_ref()
                 .ok_or_else(|| ShenkoError::conflict("S0 semantic wait provider binding missing"))?;
             if shenko_types::object::Digest::blake3(&serde_json::to_vec(binding)?)
                 != wait.model_binding_digest
@@ -939,10 +997,7 @@ impl Store {
                 return Err(ShenkoError::conflict("S0 semantic wait model binding changed"));
             }
         }
-        let context: SubjectContextRef = serde_json::from_value(
-            input.pointer("/context/source").cloned()
-                .ok_or_else(|| ShenkoError::conflict("S0 context source missing"))?
-        )?;
+        let context = input.context.source;
         let source_commit_seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq),0) FROM commit_log", [], |row| row.get(0),
         ).map_err(storage_error)?;
@@ -962,7 +1017,7 @@ impl Store {
             data.get("inbox_event").cloned()
                 .ok_or_else(|| ShenkoError::conflict("staged original inbox event missing"))
         }).collect::<Result<Vec<_>, ShenkoError>>()?;
-        if input.get("events").and_then(serde_json::Value::as_array) != Some(&originals) {
+        if input.events != originals {
             return Err(ShenkoError::conflict("S0 original inbox facts changed"));
         }
         let leaf = crate::subject_branches::history_leaf_conn(tx, context.scope_id)?;
@@ -977,10 +1032,7 @@ impl Store {
             "SELECT model_generation,profile_digest FROM context_window_scopes WHERE scope_id = ?1",
             params![context.scope_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional().map_err(storage_error)?.unwrap_or((0, None));
-        let profile: shenko_types::object::Digest = serde_json::from_value(
-            input.pointer("/context/profile_digest").cloned()
-                .ok_or_else(|| ShenkoError::conflict("S0 context profile missing"))?
-        )?;
+        let profile = input.context.profile_digest;
         let window = window.map(|(id, generation, body)| -> Result<(String, i64, u64), ShenkoError> {
             let body: serde_json::Value = serde_json::from_str(&body)?;
             let model_generation = body.get("model_generation").and_then(serde_json::Value::as_u64)
@@ -1440,6 +1492,12 @@ impl Store {
         Ok(fact)
     }
 
+    /// 按请求限定的动作身份读取原始调用。阶段输入还必须能从本分支的固定历史前缀看到它。
+    pub fn subject_native_call(&self, branch: EntityId, action: EntityId) -> Result<Option<serde_json::Value>, ShenkoError> {
+        let id = EntityId::derived("shenko.native-call-fact.v1", action.0.as_bytes());
+        self.branch_history_event(branch, id)?.map(|row| serde_json::from_str(&row.data).map_err(ShenkoError::from)).transpose()
+    }
+
     /// Capture a real local-memory or publication receipt in its effect's
     /// transaction. Native-child T2 arrives through its durable inbox result.
     pub(crate) fn append_intent_result_fact(
@@ -1457,11 +1515,24 @@ impl Store {
         let scope: EntityId = scope.parse().map_err(|error| ShenkoError::storage(format!("bad raw scope: {error}")))?;
         let agent: EntityId = agent.parse().map_err(|error| ShenkoError::storage(format!("bad raw agent: {error}")))?;
         ensure_raw_session(tx, scope, agent, &raw_session_data(agent, &BranchId(scope.0)))?;
-        let data = serde_json::json!({
+        let mut data = serde_json::json!({
             "v":1, "text":evidence.to_string(), "call_id":intent_id.to_string(),
             "intent_id":intent_id.to_string(), "source":"subject_intent_receipt",
             "evidence":evidence,
         });
+        let id = EntityId::derived("shenko.native-call-fact.v1", intent_id.0.as_bytes());
+        if let Some(row) = read_session_event(tx, id)? {
+            let call: serde_json::Value = serde_json::from_str(&row.data)?;
+            if row.session_id != scope || row.event_type != "tool_call" || call["intent_id"] != serde_json::json!(intent_id) {
+                return Err(ShenkoError::conflict("receipt differs from its native call"));
+            }
+            for field in ["native_exchange", "call_id", "tool"] { data[field] = call[field].clone(); }
+            data["is_error"] = serde_json::json!(match evidence["kind"].as_str() {
+                Some("memory_receipt") => evidence["outcome"] != "committed",
+                Some("publication_receipt") => evidence.pointer("/operation/outcome").and_then(|v| v.as_str()) != Some("succeeded"),
+                _ => true,
+            });
+        }
         append_identified_fact(tx, scope, fact_id, "tool_result", serde_json::to_string(&data)?)?;
         Ok(())
     }
@@ -1606,6 +1677,46 @@ impl Store {
             head.agent_id,
             &raw_session_data(head.agent_id, &head.branch_id),
         )?;
+        if decision.output.schema_version == 6 {
+            use shenko_types::output::OutputAction;
+            let request = step.active_request_id.ok_or_else(|| ShenkoError::conflict("missing provider request identity"))?;
+            for control in &decision.output.controls {
+                let call = control.tool_call.as_ref().ok_or_else(|| ShenkoError::conflict("missing native tool call"))?;
+                let action = control.action_id;
+                let key = serde_json::json!({"step_id":step.step_id, "request_id":request, "action_id":action});
+                let mut row = serde_json::json!({"v":1,"source":"subject_step", "text":call.arguments,
+                    "step_id":step.step_id, "intent_id":action, "call_id":call.id, "tool":call.name,
+                    "args_ref":step.decision_ref.as_ref().map(|r| r.digest.to_string()), "native_exchange":key});
+                let id = EntityId::derived("shenko.native-call-fact.v1", action.0.as_bytes());
+                append_identified_fact(tx, session_id, id, "tool_call", serde_json::to_string(&row)?)?;
+                let receipt = match &control.action {
+                    OutputAction::Delegate { .. } | OutputAction::DelegateModel { .. } | OutputAction::Reply { .. }
+                    | OutputAction::Remember { .. } => continue,
+                    OutputAction::ToolError { reason } => serde_json::json!({"status":"rejected", "reason":reason}),
+                    OutputAction::Dispose { spec } => serde_json::json!({"commit":step.commit_ref, "disposition":decision.event_dispositions.iter().find(|d| d.event_id == spec.event_id)}),
+                    OutputAction::Identity { .. } => {
+                        let data: String = tx.query_row("SELECT data FROM subject_identity_receipts WHERE step_id=?1", [step.step_id.to_string()], |r| r.get(0)).map_err(storage_error)?;
+                        serde_json::from_str(&data)?
+                    }
+                    OutputAction::SemanticWait { .. } | OutputAction::ObligationTerminal { .. }
+                    | OutputAction::Dialogue { .. } | OutputAction::Policy { .. } | OutputAction::Participation { .. } => {
+                        let (state, reference): (String, Option<String>) = tx.query_row("SELECT state,result_ref FROM subject_intents WHERE intent_id=?1", [action.to_string()], |r| Ok((r.get(0)?, r.get(1)?))).map_err(storage_error)?;
+                        serde_json::json!({"status":state,"receipt":reference.map(|s| serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s)))})
+                    }
+                    _ => serde_json::json!({"status":"decision_committed", "commit":step.commit_ref, "decision_ref":step.decision_ref, "action":control.action}),
+                };
+                row["text"] = receipt.to_string().into();
+                row["evidence"] = receipt;
+                let failed = matches!(control.action, OutputAction::ToolError { .. })
+                    || matches!(row["evidence"]["status"].as_str(), Some("blocked" | "unknown"))
+                    || row.pointer("/evidence/outcome/kind").is_some_and(|v| v == "conflict")
+                    || row.pointer("/evidence/receipt/outcome/outcome").is_some_and(|v| v == "rejected");
+                row["is_error"] = failed.into();
+                let id = EntityId::derived("shenko.native-decision-result.v1", action.0.as_bytes());
+                append_identified_fact(tx, session_id, id, "tool_result", serde_json::to_string(&row)?)?;
+            }
+            return Ok(());
+        }
         // The sealed decision carries the arguments of every committed intent.
         let args_ref = step
             .decision_ref

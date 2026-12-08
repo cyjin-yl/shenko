@@ -290,7 +290,7 @@ export class LiveReadModels {
    *  Silently degrades when the server does not expose `/api/steps` yet. */
   async loadStepsInspect(): Promise<void> {
     try {
-      const data = await this.api.get('/api/steps?limit=50');
+      const data = await this.api.get('/api/steps?limit=50&summary=true');
       if (!isObject(data) || data.available !== true || !Array.isArray(data.items)) return;
       const merged: Record<string, StepInspectDto> = { ...this.state.steps_inspect };
       let changed = false;

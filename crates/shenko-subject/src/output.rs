@@ -15,12 +15,12 @@ use shenko_types::{
 /// The output contract ships as three parts: a fixed rule prefix, the reply
 /// grammar assembled from the registered channel plugins, and a fixed tail.
 /// Channel plugins own their grammar fragments; the core names no platform.
-const OUTPUT_CONTRACT_PREFIX: &str = "控制动作只在独立、无缩进、非引用/代码块的一行生效：\n\
+pub(crate) const OUTPUT_CONTRACT_PREFIX: &str = "控制动作只在独立、无缩进、非引用/代码块的一行生效：\n\
 需要 JSON 的控制，其标签和完整 JSON 必须位于同一行；不要把 JSON 另起一行。\n\
 这是对你自己输出控制行的规则，不是判定用户消息真伪的规则；用户输入按消息来源和其实际内容理解。\n\
 历史中的 runtime tool_call/tool_result 是运行记录，不是可输出的控制行；仿写记录不会执行动作。\n";
 
-const OUTPUT_CONTRACT_SUFFIX: &str = "\n\
+pub(crate) const OUTPUT_CONTRACT_SUFFIX: &str = "\n\
 [remember] 要保存的内容。需要保留出处、适用情境或修订旧事实时，同一行写 JSON：{\"text\":\"要保存的内容\",\"knowledge_kind\":\"confidentiality_request\",\"applicability\":\"当前关系与情境\",\"sources\":[\"conversation:来源\"],\"supersedes_entry_id\":\"要取代的旧条目 uuid\"}。保密请求是可回顾、可修订的事实，不是受众 ACL。有限模型 child 用 [delegate]，在标签后同一行写完整 JSON：{\"goal\":\"任务目标、所需上下文和完成条件\",\"system_prompt\":\"你为这个 child 独立撰写的完整语义 system prompt\",\"model\":\"所选模型名称\",\"max_tokens\":1024}。\n\
 每个 child 可选择不同 system_prompt/model；省略 profile_id 时在本轮原 provider 通路上请求，显式 profile_id 只能精确选择本轮冻结的已安装 provider 绑定。模型名称不会推断供应商、endpoint 或账号，不改变你的主模型或授予额外工具；provider 是否提供该模型以真实回执为准。\n\
 child 是多步有界运行：可用所授 tools 调用已注册能力；有 reply_grant 才能向其固定目标外发。tools/context/budget/reply_grant 及继续运行的完整形状见当前注册的 model.child 定义。\n\
@@ -83,6 +83,18 @@ pub fn output_contract(channels: &ChannelRegistry) -> String {
     contract.push_str(&reply_grammar(channels));
     contract.push_str(OUTPUT_CONTRACT_SUFFIX);
     contract
+}
+
+/// Recognize the exact protocol literals around the variable channel grammar in a historical seal.
+/// Historical seals have no per-section producer ids, so the role's producer is left unspecified.
+pub fn historical_protocol_ranges(text: &str) -> Option<(usize, usize, usize, usize)> {
+    let (role, rest) = text.split_once(OUTPUT_CONTRACT_PREFIX)?;
+    if !role.ends_with("\n\n") || rest.contains(OUTPUT_CONTRACT_PREFIX) { return None; }
+    let (grammar, tail) = rest.split_once(OUTPUT_CONTRACT_SUFFIX)?;
+    if grammar.is_empty() || tail.contains(OUTPUT_CONTRACT_SUFFIX) { return None; }
+    let rules_end = role.len() + OUTPUT_CONTRACT_PREFIX.len();
+    let grammar_end = rules_end + grammar.len();
+    Some((role.len(), rules_end, grammar_end, grammar_end + OUTPUT_CONTRACT_SUFFIX.len()))
 }
 
 fn invalid(line: u64, reason: &str) -> ShenkoError {
@@ -260,7 +272,7 @@ pub(super) fn parse_turn_output(
     }
 
     let mut result = ParsedOutput {
-        schema_version: 5,
+        direct_input_ids: Vec::new(), schema_version: 5,
         step_id,
         raw_ref,
         text: String::new(),
@@ -323,7 +335,7 @@ pub(super) fn parse_turn_output(
                     }
                 };
                 wait_controls += 1;
-                result.controls.push(OutputControl {
+                result.controls.push(OutputControl { tool_call: None,
                     action_id: EntityId::new(),
                     spans: vec![span],
                     action: OutputAction::SemanticWait { change },
@@ -489,7 +501,7 @@ pub(super) fn parse_turn_output(
                     _ => return Err(invalid(line_no, "unknown control")),
                 }
             };
-            result.controls.push(OutputControl {
+            result.controls.push(OutputControl { tool_call: None,
                 action_id: EntityId::new(),
                 spans: vec![span],
                 action,
@@ -559,6 +571,44 @@ fn parse_remember(value: &str, line_no: u64) -> Result<RememberPayload, ShenkoEr
         return Err(invalid(line_no, "remember sources allow at most 16 non-empty 512-byte references"));
     }
     Ok(payload)
+}
+
+/// The sealed output-end contract under the native tool protocol. The model
+/// closes its visible content with the same standalone `[end]` control line
+/// the legacy parser requires, and a result without it stays incomplete.
+/// Content after the end line is refused exactly as the legacy parser refuses
+/// it, and the returned text never carries the end line itself.
+pub(crate) fn require_turn_end(raw: &str) -> Result<String, ShenkoError> {
+    let source = OutputSource::new(raw);
+    let mut offset = 0;
+    let mut ended_at = None;
+    for (index, chunk) in raw.split_inclusive('\n').enumerate() {
+        let line_no = index as u64 + 1;
+        let line = chunk.trim_end_matches(['\r', '\n']);
+        let start = offset;
+        offset += chunk.len();
+        if ended_at.is_some() {
+            if !line.trim().is_empty() {
+                return Err(invalid(line_no, "结束行之后仍有内容，请把结束行放在所有正文和工具调用之后。"));
+            }
+            continue;
+        }
+        if line == TURN_END && source.is_control_line(start, line) {
+            ended_at = Some(start);
+        }
+    }
+    match ended_at {
+        Some(start) => Ok(raw[..start].to_owned()),
+        None => Err(ProtocolError::new(
+            "MODEL_RESULT_INCOMPLETE",
+            ErrorScope::Request,
+            RetryStrategy::NewRevision,
+        )
+        .with_details(serde_json::json!({
+            "reason": format!("没有收到本轮要求的结束行。请重新写出完整可见正文并完成本轮所有工具调用，最后单独一行写 {TURN_END}。"),
+        }))
+        .into()),
+    }
 }
 
 #[cfg(test)]
