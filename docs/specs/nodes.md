@@ -34,7 +34,7 @@ A connected-domain primary requires a committed member configuration, durable
 prepare promises and quorum persistence of the actual primary control value.
 A vote certificate alone does not establish that persistence. The implementation
 is a sequential Paxos-style prepare/accept log, using the highest accepted value
-rule in [Paxos Made Simple, §§2.2–2.5 and 3](https://lamport.azurewebsites.net/pubs/paxos-simple.pdf).
+rule in `Paxos Made Simple, §§2.2–2.5 and 3`（`https://lamport.azurewebsites.net/pubs/paxos-simple.pdf`）.
 It is not a Raft implementation.
 
 The fault model is authenticated, non-Byzantine peers with durable SQLite
@@ -646,7 +646,7 @@ U57/U60/U61 将它明确为同一自我的多设备同步与分布式容灾：�
 <!-- migrated-contract: SPEC:5.4.1 -->
 ### 5.4.1 选举控制与真实经历分别保存
 
-ElectionProvider 可采用经过验证的 Raft 类共识实现管理成员配置、选主结果和交接；BranchJournal 独立保存各分支的真实经历。节点有持久身份，一身份一票，复制多个 Agent 进程不增加票数。多数按有效成员配置计算，不能把眼前可见节点擅自当作全体；成员变更使用相应重配置协议。候选偏好可考虑健康、模型可用性和数据可解释性，但不绕过底层投票与日志规则。[Raft 原论文 §§5.2–6](https://raft.github.io/raft.pdf)
+ElectionProvider 可采用经过验证的 Raft 类共识实现管理成员配置、选主结果和交接；BranchJournal 独立保存各分支的真实经历。节点有持久身份，一身份一票，复制多个 Agent 进程不增加票数。多数按有效成员配置计算，不能把眼前可见节点擅自当作全体；成员变更使用相应重配置协议。候选偏好可考虑健康、模型可用性和数据可解释性，但不绕过底层投票与日志规则。`Raft 原论文 §§5.2–6`（`https://raft.github.io/raft.pdf`）
 
 网络分区且无有效 quorum 时，可达节点在本连通域推选临时统筹者并建立显式 availability branch，继续思考和已有能力范围内的任务，不伪称取得全局 quorum 或全局选举。每个连通域只保留一个当前统筹主体；如果全部节点互相断开，每个仍有可访问模型的孤岛都可独立演进。未确认旧实例停止时，接管者使用新 branch_id；只有确认 handoff 才在同一分支更换 incarnation。每分支仍串行，不把两侧本地序号拼成同一条未分叉历史。事件带 agent/branch/node/incarnation/local_seq/event_id/causal_parents/schema；墙钟时间不决定哪侧事实可以被覆盖。
 

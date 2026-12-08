@@ -45,7 +45,7 @@ the archive filter uses `-p shenko-store --lib`. All use
 Each of these four logs contains one outer libtest result and no nested
 harness summaries. Filtered-out cases are not counted as executed tests.
 
-The [baseline log](baseline-6d087562/predecessor-membership.log.gz) preserves
+The `baseline log`（`baseline-6d087562/predecessor-membership.log.gz`） preserves
 the actual failure:
 
 ```text
@@ -75,7 +75,7 @@ then a chosen action without a local applied marker. Its parent exited 1.
 The original cleanup record shows a reaped parent and empty owned process
 group; it does not call that nonzero product exit a clean stop. These facts
 remain in the original model receipt and the diagnostic
-[manifest](closed-d16-attempt003/manifest.json.gz).
+`manifest`（`closed-d16-attempt003/manifest.json.gz`）.
 
 After that attempt was closed, the root investigator compiled the retained
 [inspect.rs](closed-d16-attempt003/inspect.rs) against the **already completed
@@ -86,7 +86,7 @@ selected original payload and predecessor JSON are retained. No model,
 Store/SQL open, repair, root publication, effect or replay was performed by
 that diagnostic.
 
-The [original observation](closed-d16-attempt003/observation.json.gz) records
+The `original observation`（`closed-d16-attempt003/observation.json.gz`） records
 47 root entries and a frozen expected object count of **238**. The product
 reader over the closed CAS returned **239** objects with no missing objects
 in each of three orders: original tree read order, reverse order and sorted

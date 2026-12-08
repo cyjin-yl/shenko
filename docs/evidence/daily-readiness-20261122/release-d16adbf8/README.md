@@ -37,7 +37,7 @@
 | Remote process PID 2532083 | 482.80 秒，exit 0 | 工具对整个实际进程报告的 wall time |
 
 不把这些不同边界和精度的数字混成一项精确计时。
-[原 build 日志](build.log.gz) · [原开始](started.txt) · [原结束](finished.txt) ·
+`原 build 日志`（`build.log.gz`） · [原开始](started.txt) · [原结束](finished.txt) ·
 [宿主开始](host/started.txt) · [宿主结束](host/finished.txt) ·
 [原工具完成回执](host/completion.tool.json)
 

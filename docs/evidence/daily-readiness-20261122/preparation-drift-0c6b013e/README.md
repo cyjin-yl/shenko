@@ -11,7 +11,7 @@ event, final subject/task/operation facts, all 12 Node admission identities,
 their matching Store materializations, and explicit custody limitations.
 [manifest.json](manifest.json) binds the stored and decompressed bytes of
 the three original audit files. The full final ledger remains in the
-[original batch evidence](https://github.com/cyjin-yl/shenko/blob/2147750c7e62062ccf5d8bacb7a832c9cf5f278b/docs/evidence/daily-readiness-20261122/final-0c6b013e/attempt-001/final.ledger.json.gz).
+`original batch evidence`（`https://github.com/cyjin-yl/shenko/blob/2147750c7e62062ccf5d8bacb7a832c9cf5f278b/docs/evidence/daily-readiness-20261122/final-0c6b013e/attempt-001/final.ledger.json.gz`）.
 
 ## Observed failure
 

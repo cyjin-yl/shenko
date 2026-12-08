@@ -31,7 +31,7 @@ storage error: no such column: task_id in SELECT (SELECT count(*) FROM operation
 
 The fixed schema stores the operation's task identity in `operations.data`; there is no `operations.task_id` column. The successor scope query therefore failed before the later receipt could commit. The subsequent source correction is the single predicate `json_extract(data,'$.task_id')=?1`, consistent with the other operation queries. It changes no schema, count, authority, Unknown rule, test assertion or time budget. Its source author commit is `87a99ae088c0befd232c95a11537236746d7816d`; a later run is needed to test that correction.
 
-The retained [native E1 transport observations](native-e1/transport.json), original command streams and nested [original ledger/CAS ZIP](native-e1/008-native-e1-originals.zip) establish the boundary actually reached. A missing chunk remained pending; the next synchronization reported two reconciliation debts; the subsequent actual synchronization applied two original facts with zero remaining delivery debts. The original physical output was exactly two `effect` lines. The later Unknown-to-definite successor did not commit, so its remaining windows are **not passed**. [Cleanup](native-e1/cleanup.json) reports `clean=true`, `joined=true`, and `originals_retained=true`; those facts do not make the failing journey successful.
+The retained [native E1 transport observations](native-e1/transport.json), original command streams and nested `original ledger/CAS ZIP`（`native-e1/008-native-e1-originals.zip`） establish the boundary actually reached. A missing chunk remained pending; the next synchronization reported two reconciliation debts; the subsequent actual synchronization applied two original facts with zero remaining delivery debts. The original physical output was exactly two `effect` lines. The later Unknown-to-definite successor did not commit, so its remaining windows are **not passed**. [Cleanup](native-e1/cleanup.json) reports `clean=true`, `joined=true`, and `originals_retained=true`; those facts do not make the failing journey successful.
 
 ## Clippy failure and preserved source data
 
@@ -48,10 +48,10 @@ All four downloaded ZIP byte counts and SHA-256 digests match their original API
 
 | Original ZIP | Bytes | Members | SHA-256 |
 | --- | ---: | ---: | --- |
-| [Rust](rust-evidence.original.zip) | 8,826,727 | 1,832 | `51e22c2413cb6797c5559d439667e381b7487c1c86bf88527db96e84dc8ca93b` |
-| [Clippy](clippy-ratchet-evidence.original.zip) | 2,736,472 | 18 | `06c8a60b2dcb86460bd6b0c03a69efc51811e2239eebecb251d2d8fe52b6e226` |
-| [Web rebuild](web-rebuild-evidence.original.zip) | 2,287,311 | 49 | `dd7071fa7327190fb2b2d0b9137dd782425d1f3a52e5b6f91595b10396fa115f` |
-| [Kernel boundary](kernel-boundary-evidence.original.zip) | 232 | 1 | `0c29d1d279f4d14f9c0d19e2ca8124572f6d0c6f895be8001bd8f159716c271e` |
+| `Rust`（`rust-evidence.original.zip`） | 8,826,727 | 1,832 | `51e22c2413cb6797c5559d439667e381b7487c1c86bf88527db96e84dc8ca93b` |
+| `Clippy`（`clippy-ratchet-evidence.original.zip`） | 2,736,472 | 18 | `06c8a60b2dcb86460bd6b0c03a69efc51811e2239eebecb251d2d8fe52b6e226` |
+| `Web rebuild`（`web-rebuild-evidence.original.zip`） | 2,287,311 | 49 | `dd7071fa7327190fb2b2d0b9137dd782425d1f3a52e5b6f91595b10396fa115f` |
+| `Kernel boundary`（`kernel-boundary-evidence.original.zip`） | 232 | 1 | `0c29d1d279f4d14f9c0d19e2ca8124572f6d0c6f895be8001bd8f159716c271e` |
 
 The nested native-originals ZIP is 688,395 bytes, SHA-256 `7fcfb61f6b76d98c0ca9aa093ac9d8f26c9d4d46eb7ff4f9692f6be261988648`; its independent validation and original manifest are in [the derived nested-archive record](native-e1-originals-validation.derived.json). Five complete decoded job logs are retained, together with the unchanged extracted workspace streams and all 27 native E1 members. The [source blob mapping](source-blobs.json) binds the relevant original query, schema, fixture, test, gate and workflow bytes to the exact failed tree.
 

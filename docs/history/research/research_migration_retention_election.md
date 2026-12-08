@@ -105,8 +105,8 @@
 
 | ID | 精确来源 | 核验内容及限制 |
 |---|---|---|
-| S1 | Seth Gilbert / Nancy Lynch, [Perspectives on the CAP Theorem](https://groups.csail.mit.edu/tds/papers/Gilbert/Brewer2.pdf)，§2，PDF 第 2–3 页；检索 ref `turn135view1` / `turn136view3` | 分区下原子共享存储与对每个请求保证响应的矛盾。本文的“可分叉个人主体”是产品选择，不是该论文提供的现成协议。 |
-| S2 | Diego Ongaro / John Ousterhout, [In Search of an Understandable Consensus Algorithm, extended version](https://raft.github.io/raft.pdf)，2014-05-20，§§5.2、5.3、5.4、6；检索 ref `turn135view0` / `turn136view0` / `turn136view1` | 同 term 全体配置多数投票、日志完整性限制、冲突未提交日志收敛、成员变更 joint consensus。availability branch 是另外的事实层，绝不是擅改 Raft 的少数派提交。 |
+| S1 | Seth Gilbert / Nancy Lynch, `Perspectives on the CAP Theorem`（`https://groups.csail.mit.edu/tds/papers/Gilbert/Brewer2.pdf`），§2，PDF 第 2–3 页；检索 ref `turn135view1` / `turn136view3` | 分区下原子共享存储与对每个请求保证响应的矛盾。本文的“可分叉个人主体”是产品选择，不是该论文提供的现成协议。 |
+| S2 | Diego Ongaro / John Ousterhout, `In Search of an Understandable Consensus Algorithm, extended version`（`https://raft.github.io/raft.pdf`），2014-05-20，§§5.2、5.3、5.4、6；检索 ref `turn135view0` / `turn136view0` / `turn136view1` | 同 term 全体配置多数投票、日志完整性限制、冲突未提交日志收敛、成员变更 joint consensus。availability branch 是另外的事实层，绝不是擅改 Raft 的少数派提交。 |
 | S3 | Martin Kleppmann, [How to do distributed locking](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html)，2016-02-08，Making the lock safe with fencing；检索 ref `turn135view2` / `turn136view2` | 长暂停/过期租约不能阻止迟到写；目标存储必须实际拒绝倒退的 token。该文不证明任意第三方 API 都能提供 fencing。 |
 | S4 | Jepsen 官方 [Analysis](https://jepsen.io/services/analysis)，Faults / Properties；检索 ref `turn135view3` | 故障注入与按声明合同建立 history checker。没有据此宣称已获得测试证明或可用性 SLA。 |
 

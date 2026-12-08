@@ -59,6 +59,6 @@ The prior [Resizable](../2026-11-23-inspector-resizable/README.md) and [two-Tree
 
 ## Preserved archive
 
-[validation.json](validation.json) records the measured local lanes and the separate browser status. [manifest.json](manifest.json) lists 141 payloads with lengths and SHA-256 values. [consumer-evidence.tar.gz](consumer-evidence.tar.gz) contains the original logs and receipts, exact drivers, source snapshot, generated Prototype artifacts and private build-time compiler bundle, and the actual normal production assets.
+[validation.json](validation.json) records the measured local lanes and the separate browser status. [manifest.json](manifest.json) lists 141 payloads with lengths and SHA-256 values. `consumer-evidence.tar.gz` contains the original logs and receipts, exact drivers, source snapshot, generated Prototype artifacts and private build-time compiler bundle, and the actual normal production assets.
 
 The archive is **1,571,164 bytes**, SHA-256 `0269be4b7bb1e02c5f86447b230cb2bc8c2bf9b6fd6ad4b7716acc582e7bf343`. Every compressed member was decoded and checked against its original hash after creation. The source remains in the existing Git history with the original authors and commits intact.

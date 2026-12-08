@@ -24,7 +24,7 @@ docs、docs-migration、kernel-boundary、web 四门成功。Rust 全目标检�
 | 三驻留 Start 的 SSH 星形旅程 | failed，270.89 秒 | 七成员核对与 A/C fork 已到达；B 在实际模型元数据等待中无法按时 ready，后半共同证书、renewal 与最终权限断言未到达 |
 
 [精确 case 与行号](derived/workspace-result-lines.json)指向未经删行的
-[workspace-test.log.gz](workspace-test.log.gz)。新通过的两个 case 分别为：
+`workspace-test.log.gz`。新通过的两个 case 分别为：
 
 - `canonical_direct_native_chain_retains_original_e1_and_only_one_effect`；
 - `loop_runner::recovery_tests::correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail`。
@@ -61,7 +61,7 @@ B 在 `16:29:40.297609Z` 记录 `PROVIDER_MODEL_METADATA_MISSING`，随后才进
 取消了正在等待的 GET**。原每个 HTTP 请求各有默认 180 秒、可配置更长的 deadline；
 两个连续读取也不是一个统一 180 秒启动期限。
 
-[component-originals.zip](component-originals.zip)完整保留全部 237 个 component
+`component-originals.zip`完整保留全部 237 个 component
 原成员，包括 resident stderr/stdout、全部 CLI 命令、process receipts、失败和清理结果。
 [清理结果](component-process/cleanup.json)为 `errors: []`，范围仍是 owned leaders
 joined 和 SSH listeners 检查，不扩张为任意逃逸后代的证明。
@@ -127,10 +127,10 @@ Start 旅程在成功和失败时都向 CI 明确目录保留顶层诊断文件�
 [Clippy 全项清单](clippy-artifact-manifest.json)包含每项长度、CRC、SHA-256。
 完整 Rust job、check/test 输出和其余四个 gate job 日志都保留。
 Clippy job log API 两次返回 `Transport closed`，[原错误](github/log-fetch-errors.json)
-没有删去；[clippy-original.zip](clippy-original.zip)仍包含全部四组完整 compiler
+没有删去；`clippy-original.zip`仍包含全部四组完整 compiler
 JSONL/stderr、policy、ratchet、lint discovery/probe，不能据此改称取得该 job log。
 
-[ssh-originals.zip](ssh-originals.zip)保留 43 个非二进制 SSH 原件；
+`ssh-originals.zip`保留 43 个非二进制 SSH 原件；
 [journey](ssh-wasi/openssh-journey.json)与 [build receipt](ssh-wasi/build/build-receipt.json)
 也可直接读取。原 guest SHA 为
 `446fbc2f21751203bcba27887d13e938f4ed54e75ee465266b57f3345242b988`；

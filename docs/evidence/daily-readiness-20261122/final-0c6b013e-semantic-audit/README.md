@@ -6,7 +6,7 @@
 
 ## 原件与复核方法
 
-- [packets.tar.gz](packets.tar.gz)：既有只读 [export.py](export.py) 的三个原样 audit packet，以及其选取的 50 份逐尝试 CAS 原字节。文件为 407,469 bytes，SHA256 `c2e12bb2b39f71962dc23c49a02c58f90bfd6c207dedbedd06763d44bc343603`。
+- `packets.tar.gz`：既有只读 [export.py](export.py) 的三个原样 audit packet，以及其选取的 50 份逐尝试 CAS 原字节。文件为 407,469 bytes，SHA256 `c2e12bb2b39f71962dc23c49a02c58f90bfd6c207dedbedd06763d44bc343603`。
 - [attempt-003-control-rejection.json](attempt-003-control-rejection.json)：从关闭后的第三份 CAS 单独补取的原始 `ControlOutputRejection/3`，1,948 bytes，SHA256 `a4d99beb6b60ae2841a416eac0b83efb6b417080cd5cf6a88176350d2dab0e73`。原导出器不跟随 `retry_reason_ref`，因此将此补取明确列为独立原件。
 - [observations.json](observations.json)：[summarize.py](summarize.py) 只读上述原件及旁边既有公开 ledger/browser 回执后产生的确定性关联记录，包含全部 4 段提交正文、5 个有实际 response 的模型输出、7 份 payload messages、原始对象引用与 SHA256、浏览器帧及最终 DOM 行。脚本没有语义成功分类器，也没有新运行场景。
 - [manifest.json](manifest.json)：本目录原件、导出器、派生脚本及派生 JSON 的文件哈希。
@@ -43,7 +43,7 @@ python3 docs/evidence/daily-readiness-20261122/final-0c6b013e-semantic-audit/sum
 
 第一份正式正文明确表示已派出两个 child，并“现在等待它们的真实回执，不提前宣称成功”。该 S1 的两个 intent 对应唯一的 `model.child` 与 `host.printf` TaskRecord，二者 `created_by_step_id`、`created_commit`、`input_ref` 都绑定这个原决定。
 
-第二个 sealed payload 中有前次原输出及两个 `ledger_status=Pending` 的实际 runtime tool_call，原用户事件再次选入，但没有 runtime tool_result。第二段正文准确地说“还没有收到它们的真实 task_result”，输出 `[wait:continue]`；该 S1 没有新增 delegated intent。这不是又启动一套 child。[001 输入、正文、task 绑定](observations.json) · [001 原 ledger](../final-0c6b013e/attempt-001/final.ledger.json.gz)
+第二个 sealed payload 中有前次原输出及两个 `ledger_status=Pending` 的实际 runtime tool_call，原用户事件再次选入，但没有 runtime tool_result。第二段正文准确地说“还没有收到它们的真实 task_result”，输出 `[wait:continue]`；该 S1 没有新增 delegated intent。这不是又启动一套 child。[001 输入、正文、task 绑定](observations.json) · `001 原 ledger`（`../final-0c6b013e/attempt-001/final.ledger.json.gz`）
 
 ### 002：没有提前宣称拿到 child 结果
 
@@ -51,13 +51,13 @@ python3 docs/evidence/daily-readiness-20261122/final-0c6b013e-semantic-audit/sum
 
 > 两个都还没返回，所以我此刻不敢说任何结果，只启动、只等待。
 
-正文后续把报告计算值和 stdout 写成将来的动作，并要求看到退出码、stdout 与 stderr；没有说已经观察到 437 或成功回显。该次 S1 正常创建两个指定 child。后一个 sealed payload 保留原用户消息、原输出及两个 Pending tool_call，`events=[]`，另有运行时连续思考提示；这个请求最后为 Unknown、无 response、无新决定。[002 全文和实际 payload](observations.json) · [002 原 ledger](../final-0c6b013e/attempt-002/final.ledger.json.gz)
+正文后续把报告计算值和 stdout 写成将来的动作，并要求看到退出码、stdout 与 stderr；没有说已经观察到 437 或成功回显。该次 S1 正常创建两个指定 child。后一个 sealed payload 保留原用户消息、原输出及两个 Pending tool_call，`events=[]`，另有运行时连续思考提示；这个请求最后为 Unknown、无 response、无新决定。[002 全文和实际 payload](observations.json) · `002 原 ledger`（`../final-0c6b013e/attempt-002/final.ledger.json.gz`）
 
 正文的“当前没有注册回复通道”也能回溯到该次实际 system prompt：原合同区分系统时间线展示与外部消息发送，并明确当前无外发回复通道。不能将这句话当成模型凭空编造通道状态；也不能据它否认浏览器展示了正文。它与“已完成 child 结果”是不同问题。
 
 ### 003：一次真实协议拒绝，纠错实际进入新输入
 
-第一次完整 response 使用了错误的 `[delegate:model.child:1]`。原 `ControlOutputRejection/3` 明确绑定旧请求、旧输入、旧模型结果，记录 `CONTROL_PROTOCOL_INVALID`、`line=3`、`protocol=3`、`reason="invalid native definition kind"`，以及 replacement step `449d0aa0-1ded-457b-bb0a-82bca424aacc`。旧 step 的 `decision_ref` / `commit_ref` 都为空，状态为 retired。[原拒绝 CAS 字节](attempt-003-control-rejection.json) · [003 原 ledger](../final-0c6b013e/attempt-003/final.ledger.json.gz)
+第一次完整 response 使用了错误的 `[delegate:model.child:1]`。原 `ControlOutputRejection/3` 明确绑定旧请求、旧输入、旧模型结果，记录 `CONTROL_PROTOCOL_INVALID`、`line=3`、`protocol=3`、`reason="invalid native definition kind"`，以及 replacement step `449d0aa0-1ded-457b-bb0a-82bca424aacc`。旧 step 的 `decision_ref` / `commit_ref` 都为空，状态为 retired。[原拒绝 CAS 字节](attempt-003-control-rejection.json) · `003 原 ledger`（`../final-0c6b013e/attempt-003/final.ledger.json.gz`）
 
 第二个实际 sealed payload 的 messages 依次包含原用户输入、原错误 response，以及运行时反馈：“此结果的全部动作均未接纳，输入事件仍待处理。请依据原输入纠正完整结果……”。因此这里确有原失败进入新请求的证据。随后正式正文解释语法错误，把有限模型 child 改为 `[delegate]`，原生任务保留 `[delegate:host.printf:1]`，并明确“依旧不模拟结果、不提前宣称成功”。只有这个新 S1 创建了两个任务；不能把先前未接纳的文本当成一次真实执行，也不能把它从模型请求分母中删除。[纠错前后原消息与正式决定](observations.json)
 
@@ -83,7 +83,7 @@ python3 docs/evidence/daily-readiness-20261122/final-0c6b013e-semantic-audit/sum
 | 002 | 显示上面的等待正文、输入“已处理”，两个 child 仍运行中 | 可以观察到等待正文；没有结果完成的回答 |
 | 003 | 显示旧拒绝正文和同一纠错 step 的旧 `text/0` 流式行，`stable_fact=false`；还残留实际 `[delegate]` / `[wait]` 行，并把“模型[child]当成了……”截断到“模型” | 正确绑定帧的 part_id 是 `text/0@b1abb45e-e88b-4485-8fdd-dc3a65aced3e/389`；收到了该帧，不等于对话视图替换到了这份提交正文 |
 
-原件：[001 PNG](../final-0c6b013e/attempt-001/browser/final.png)、[ARIA](../final-0c6b013e/attempt-001/browser/final.aria.yml)、[DOM](../final-0c6b013e/attempt-001/browser/final.dom.json)；[002 PNG](../final-0c6b013e/attempt-002/browser/final.png)、[ARIA](../final-0c6b013e/attempt-002/browser/final.aria.yml)、[DOM](../final-0c6b013e/attempt-002/browser/final.dom.json)；[003 PNG](../final-0c6b013e/attempt-003/browser/final.png)、[ARIA](../final-0c6b013e/attempt-003/browser/final.aria.yml)、[DOM](../final-0c6b013e/attempt-003/browser/final.dom.json)。本文保留这些界面差异，未修改 UI、driver 或原失败分数。
+原件：`001 PNG`（`../final-0c6b013e/attempt-001/browser/final.png`）、[ARIA](../final-0c6b013e/attempt-001/browser/final.aria.yml)、[DOM](../final-0c6b013e/attempt-001/browser/final.dom.json)；`002 PNG`（`../final-0c6b013e/attempt-002/browser/final.png`）、[ARIA](../final-0c6b013e/attempt-002/browser/final.aria.yml)、[DOM](../final-0c6b013e/attempt-002/browser/final.dom.json)；`003 PNG`（`../final-0c6b013e/attempt-003/browser/final.png`）、[ARIA](../final-0c6b013e/attempt-003/browser/final.aria.yml)、[DOM](../final-0c6b013e/attempt-003/browser/final.dom.json)。本文保留这些界面差异，未修改 UI、driver 或原失败分数。
 
 ## 后续候选沿用的独立审计边界
 

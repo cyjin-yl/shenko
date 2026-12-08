@@ -96,7 +96,7 @@ committed bytes.
 
 ## Evidence
 
-[Raw evidence archive](proto-ui-mainline-206da75-20261202.tar.gz)
+`Raw evidence archive`（`proto-ui-mainline-206da75-20261202.tar.gz`）
 
 Archive SHA-256: `f41b6a67d6195dc44fe7047031a76903eabfd2ec90f581a6f82b1072490876a4`
 
