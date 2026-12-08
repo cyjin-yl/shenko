@@ -141,6 +141,8 @@ impl McpRuntime {
 
     /// Reconcile idle as well as active connections against Node authority.
     /// Read failure retires the affected connection instead of keeping it live.
+    /// Node contention decides nothing: the connection stays until a read
+    /// on a later tick succeeds.
     pub async fn reconcile_connections(&self) -> Result<()> {
         let mut error = None;
         let mut retired = Vec::new();
@@ -150,6 +152,11 @@ impl McpRuntime {
                 let keep = match node.installed_unit_fact(id) {
                     Ok(Some(fact)) => fact.enabled && fact.revision == *revision && fact.artifact_digest.0 == *digest,
                     Ok(None) => false,
+                    Err(failure) if shenko_node::node_contention(&failure) => {
+                        tracing::warn!(unit_id = %id, error = %format!("{failure:#}"),
+                            "MCP connection reconciliation met Node contention; keeping the connection");
+                        true
+                    }
                     Err(failure) => { if error.is_none() { error = Some(failure); } false },
                 };
                 if !keep { connection.stop.cancel(); retired.push(connection.clone()); }

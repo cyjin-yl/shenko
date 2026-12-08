@@ -399,6 +399,17 @@ impl Node {
         Ok(objects.into_values().collect())
     }
 
+    /// Every digest the Node CAS holds. Each was verified when it was
+    /// stored, and the Node CAS has no delete/update path, so a sender may
+    /// leave these bytes out of a later admission.
+    pub fn object_digests(&self) -> Result<std::collections::HashSet<Digest>> {
+        let mut statement = self.conn.prepare("SELECT digest FROM objects")?;
+        let digests = statement.query_map([], |row| row.get::<_, String>(0))?
+            .map(|digest| Ok(Digest(digest?)))
+            .collect::<Result<_>>()?;
+        Ok(digests)
+    }
+
     /// Only a verified, immutable whole subtree can be skipped. Receiving
     /// its root bytes alone never establishes this marker. Node CAS has no
     /// delete/update path; a future collector must preserve these closures.

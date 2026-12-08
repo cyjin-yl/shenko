@@ -269,7 +269,9 @@ async fn run_adapter_ingress(
     // the event was delivered.
     let mut deliver_after = 0;
     let mut ack_after = 0;
+    let mut ack_pace = crate::runtime_channels::AckMirrorPace::default();
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! { biased;
             _ = cancel.cancelled() => return Ok(()),
@@ -297,11 +299,15 @@ async fn run_adapter_ingress(
                 .mark_delivered(event.event_id)
                 .map_err(|error| anyhow::anyhow!(error))?;
         }
+        if !ack_pace.due(&store)? {
+            continue;
+        }
         let mirror = ingress
             .unacked(ack_after, 64)
             .map_err(|error| anyhow::anyhow!(error))?;
         if mirror.is_empty() {
             ack_after = 0;
+            ack_pace.finished();
             continue;
         }
         for event in mirror {
@@ -313,6 +319,7 @@ async fn run_adapter_ingress(
                 ingress
                     .ack(event.event_id, &commit.to_string())
                     .map_err(|error| anyhow::anyhow!(error))?;
+                ack_pace.acked();
             }
         }
     }

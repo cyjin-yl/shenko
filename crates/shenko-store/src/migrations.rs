@@ -26,6 +26,10 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             commit_seq INTEGER NOT NULL,
             PRIMARY KEY (branch_id, event_id)
         );
+        -- ACK mirrors and the S1 ancestor check look a disposition up by
+        -- event alone; the primary key leads with branch_id.
+        CREATE INDEX IF NOT EXISTS idx_subject_event_dispositions_event
+            ON subject_event_dispositions(event_id);
     ",
     )?;
 

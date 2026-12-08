@@ -25,7 +25,7 @@ use crate::store::{Store, StorePublication};
 use super::admission::{
     archive_membership_gaps, is_local_control_class, local_fact_classes, memory_intent_binding_gaps,
 };
-use super::files::{capture_git_history, collect_files, file_origin_name};
+use super::files::{GitRefs, capture_git_history, capture_git_refs, collect_files, file_origin_name};
 use super::rows::{TABLES, read_derivatives, read_table};
 use super::{CognitionExport, CognitionReceipt, CognitionSnapshotOptions, db};
 
@@ -40,10 +40,78 @@ struct Collected {
     file_origins: Vec<CognitionFileOrigin>,
     git_history: Option<CognitionGitDescriptor>,
     git_bundle: Option<Vec<u8>>,
+    /// Symbolic HEAD and source refs: the Git part of the fingerprint.
+    git_refs: Option<GitRefs>,
     gaps: Vec<CognitionGap>,
     agent_id: Option<EntityId>,
     high_water: LedgerSeq,
     snapshot_seq: Option<u64>,
+}
+
+/// What one fingerprint covered, cheap enough to read on every replication pass.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct FingerprintStamp {
+    memory_root: Option<PathBuf>,
+    workspace_roots: Vec<PathBuf>,
+    include_git_history: bool,
+    local_boundary_preserved: bool,
+    /// Commits by any other connection to this database.
+    data_version: i64,
+    /// Rows changed through this Store's own connection.
+    total_changes: u64,
+    /// Path, kind, length, inode and times of every entry under the roots.
+    files: blake3::Hash,
+}
+
+/// Longest reuse of one fingerprint. The stamp cannot see a CAS object that
+/// appears or disappears without any row or file change, such as a manual
+/// repair, so such a change shows within this bound.
+const FINGERPRINT_MEMO_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(600);
+
+pub(crate) struct FingerprintMemo {
+    stamp: FingerprintStamp,
+    computed_at: std::time::Instant,
+    fingerprint: Digest,
+    high_water: LedgerSeq,
+}
+
+/// Hash every entry's metadata under `root`, `.git` included, without reading
+/// file contents. Unreadable entries contribute their error, so a later
+/// recovery of the entry still changes the stamp.
+fn stamp_tree(root: &std::path::Path, hasher: &mut blake3::Hasher) {
+    use std::os::unix::fs::MetadataExt;
+    hasher.update(root.as_os_str().as_encoded_bytes());
+    hasher.update(b"\0");
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        hasher.update(path.as_os_str().as_encoded_bytes());
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                for value in [meta.mode() as i64, meta.len() as i64, meta.ino() as i64,
+                    meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec()] {
+                    hasher.update(&value.to_le_bytes());
+                }
+                if meta.is_dir() {
+                    match std::fs::read_dir(&path) {
+                        Ok(entries) => {
+                            let mut children: Vec<PathBuf> = entries
+                                .map(|entry| entry.map(|entry| entry.path()))
+                                .collect::<std::io::Result<_>>()
+                                .unwrap_or_else(|error| {
+                                    hasher.update(error.to_string().as_bytes());
+                                    Vec::new()
+                                });
+                            children.sort_unstable_by(|a, b| b.cmp(a));
+                            stack.extend(children);
+                        }
+                        Err(error) => { hasher.update(error.to_string().as_bytes()); }
+                    }
+                }
+            }
+            Err(error) => { hasher.update(error.to_string().as_bytes()); }
+        }
+        hasher.update(b"\n");
+    }
 }
 
 impl CognitionExport {
@@ -154,7 +222,7 @@ impl Store {
         publication: Arc<crate::roots::CasWriteLease>,
         permit: Option<&shenko_types::installation::InstallationPermit>,
     ) -> Result<(CognitionExport, Vec<ObjectRef>, Vec<Digest>)> {
-        let collected = self.collect_snapshot(options, true, permit)?;
+        let collected = self.collect_snapshot(options, true, true, permit)?;
         let fingerprint = fingerprint_of(&collected);
         let source_snapshot_seq = collected
             .snapshot_seq
@@ -220,22 +288,60 @@ impl Store {
     /// The fingerprint covers the replicated facts, the verified object
     /// closure and the memory files, so a memory or identity change is
     /// visible even when the ledger sequence did not move.
+    ///
+    /// A fingerprint is recomputed only when something it covers may have
+    /// changed: a row write on this connection, a commit by any other
+    /// connection, or any file or directory entry under the covered roots
+    /// (Git refs included). CAS objects are immutable by digest; an object
+    /// that appears or disappears with no row or file change is seen once the
+    /// memo is ten minutes old, and every export re-verifies what it sends.
     pub fn cognition_fingerprint(
         &self,
         options: &CognitionSnapshotOptions,
     ) -> Result<(Digest, LedgerSeq)> {
         let _publication = self.ledger.acquire_cas_publication()?;
-        let collected = self.collect_snapshot(options, false, None)?;
+        // Taken before collecting: a change after this point differs next time.
+        let stamp = self.fingerprint_stamp(options)?;
+        if let Some(memo) = self.cognition_fingerprint_memo.lock().as_ref()
+            .filter(|memo| memo.stamp == stamp && memo.computed_at.elapsed() < FINGERPRINT_MEMO_MAX_AGE)
+        {
+            return Ok((memo.fingerprint.clone(), memo.high_water));
+        }
+        let computed_at = std::time::Instant::now();
+        let collected = self.collect_snapshot(options, false, false, None)?;
         let fingerprint = fingerprint_of(&collected);
         let high_water = collected.high_water;
-        self.store_local_fingerprint(&fingerprint, high_water)?;
+        *self.cognition_fingerprint_memo.lock() =
+            Some(FingerprintMemo { stamp, computed_at, fingerprint: fingerprint.clone(), high_water });
         Ok((fingerprint, high_water))
+    }
+
+    fn fingerprint_stamp(&self, options: &CognitionSnapshotOptions) -> Result<FingerprintStamp> {
+        let (data_version, total_changes) = {
+            let conn = self.ledger.conn.lock();
+            let data_version: i64 = conn.query_row("PRAGMA data_version", [], |row| row.get(0)).map_err(db)?;
+            (data_version, conn.total_changes())
+        };
+        let mut files = blake3::Hasher::new();
+        for root in options.memory_root.iter().chain(&options.workspace_roots) {
+            stamp_tree(root, &mut files);
+        }
+        Ok(FingerprintStamp {
+            memory_root: options.memory_root.clone(),
+            workspace_roots: options.workspace_roots.clone(),
+            include_git_history: options.include_git_history,
+            local_boundary_preserved: options.local_boundary_preserved,
+            data_version,
+            total_changes,
+            files: files.finalize(),
+        })
     }
 
     fn collect_snapshot(
         &self,
         options: &CognitionSnapshotOptions,
         allocate_order: bool,
+        archive: bool,
         permit: Option<&shenko_types::installation::InstallationPermit>,
     ) -> Result<Collected> {
         let (rows, derivatives, agent_id, high_water, snapshot_seq) =
@@ -296,14 +402,24 @@ impl Store {
         file_origins.sort_unstable();
         let mut git_history: Option<CognitionGitDescriptor> = None;
         let mut git_bundle: Option<Vec<u8>> = None;
+        let mut git_refs: Option<GitRefs> = None;
         if options.include_git_history {
             if let Some(root) = &options.memory_root {
-                match capture_git_history(root) {
-                    Ok(Some((descriptor, bytes))) => {
-                        git_bundle = Some(bytes);
-                        git_history = Some(descriptor);
-                    }
-                    Ok(None) => {}
+                // Only an archive carries the bundle. The fingerprint covers
+                // HEAD and refs alone, so it never packs the whole history.
+                let captured = if archive {
+                    capture_git_history(root).map(|captured| {
+                        if let Some((descriptor, bytes)) = captured {
+                            git_refs = Some((descriptor.head.clone(), descriptor.refs.clone()));
+                            git_bundle = Some(bytes);
+                            git_history = Some(descriptor);
+                        }
+                    })
+                } else {
+                    capture_git_refs(root).map(|refs| git_refs = refs)
+                };
+                match captured {
+                    Ok(()) => {}
                     Err(error) => gaps.push(CognitionGap {
                         kind: "git_history".into(),
                         detail: error.to_string(),
@@ -336,6 +452,7 @@ impl Store {
             file_origins,
             git_history,
             git_bundle,
+            git_refs,
             gaps,
             agent_id,
             high_water,
@@ -447,7 +564,7 @@ fn fingerprint_of(collected: &Collected) -> Digest {
         &collected.objects,
         collected.files.iter().map(|(descriptor, _)| descriptor),
         &collected.file_origins,
-        collected.git_history.as_ref(),
+        collected.git_refs.as_ref().map(|(head, refs)| (head.as_str(), refs.as_slice())),
     )
 }
 
@@ -457,7 +574,7 @@ pub(super) fn fingerprint_of_manifest(manifest: &CognitionManifest) -> Digest {
         &manifest.objects,
         manifest.files.iter(),
         &manifest.file_origins,
-        manifest.git_history.as_ref(),
+        manifest.git_history.as_ref().map(|descriptor| (descriptor.head.as_str(), descriptor.refs.as_slice())),
     )
 }
 
@@ -466,7 +583,7 @@ fn fingerprint_parts<'a>(
     objects: &[CognitionObjectDescriptor],
     files: impl IntoIterator<Item = &'a CognitionFileDescriptor>,
     file_origins: &[CognitionFileOrigin],
-    git_history: Option<&CognitionGitDescriptor>,
+    git_history: Option<(&str, &[(String, String)])>,
 ) -> Digest {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"shenko-cognition-fingerprint/2\n");
@@ -524,11 +641,11 @@ fn fingerprint_parts<'a>(
         hasher.update(descriptor.digest.0.as_bytes());
         hasher.update(b"\n");
     }
-    if let Some(descriptor) = git_history {
+    if let Some((head, refs)) = git_history {
         hasher.update(b"git-head\t");
-        hasher.update(descriptor.head.as_bytes());
+        hasher.update(head.as_bytes());
         hasher.update(b"\n");
-        let mut refs: Vec<&(String, String)> = descriptor.refs.iter().collect();
+        let mut refs: Vec<&(String, String)> = refs.iter().collect();
         refs.sort();
         for (name, sha) in refs {
             hasher.update(b"git\t");

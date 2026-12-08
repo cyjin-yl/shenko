@@ -2609,7 +2609,9 @@ mod tests {
         );
         let evidence = result.stream.expect("a streamed call keeps its evidence");
         assert_eq!(evidence.events, 4);
-        assert_eq!(evidence.public_chunks, 2);
+        // Both deltas arrive inside one bounded batch, so the visible text
+        // leaves as one chunk with that batch, not one chunk per delta.
+        assert_eq!(evidence.public_chunks, 1);
         assert!(evidence.journaled);
         assert_eq!(
             journal.journaled_events(),
