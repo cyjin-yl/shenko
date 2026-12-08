@@ -493,7 +493,14 @@ let send_id = sends
 // never run the runner out of budget and kill the subject.
 let mut recompute_rounds = 0_u32;
 loop {
-    if cancel.is_cancelled() || native.map(|ctx| store.native_invocation_current(ctx))
+    let generation_yield_requested = match native {
+        Some(ctx) => store
+            .native_generation_yield_request(ctx.task_id)
+            .map_err(|error| ShenkoError::other(error.to_string()))?
+            .is_some(),
+        None => false,
+    };
+    if cancel.is_cancelled() || generation_yield_requested || native.map(|ctx| store.native_invocation_current(ctx))
         .transpose().map_err(|error| ShenkoError::other(error.to_string()))? == Some(false)
     {
         return Ok(QuotaGate::Cancelled);

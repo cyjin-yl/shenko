@@ -512,6 +512,9 @@ enum ModelChildTermination {
     GenerationFailed,
     /// Invalid controls remained when the existing finite repair budget ran out.
     ProtocolInvalid,
+    /// Interactive input asked the running generation to yield. The original
+    /// provider request finished and its transcript/effects remain in E1.
+    Cancelled,
 }
 
 /// Only the subject's admitted structured control reaches this constructor.
@@ -1393,6 +1396,10 @@ impl ModelChildHandler {
                 .external_task(contract.task_id)?
                 .abort_request
                 .is_some()
+                || self
+                    .store
+                    .native_generation_yield_request(contract.task_id)?
+                    .is_some()
             {
                 return Ok(());
             }
@@ -1939,6 +1946,10 @@ impl ModelChildHandler {
         let mut answer = String::new();
         loop {
             ensure!(!invocation.cancellation.is_cancelled(), "model child local execution is stopping");
+            if self.store.native_generation_yield_request(contract.task_id)?.is_some() {
+                termination = ModelChildTermination::Cancelled;
+                break;
+            }
             self.refresh_budget_history(contract.task_id, &mut history)?;
             if history.own_steps >= contract.budget.max_steps {
                 termination = if history.records.last().is_some_and(|record| !record.protocol_errors.is_empty()) {
@@ -2007,12 +2018,15 @@ impl ModelChildHandler {
                     dialogue.clone(),
                 )
                 .await? else {
-                    termination = if history.records.last().is_some_and(|record| !record.protocol_errors.is_empty()) {
+                    termination = if self.store.native_generation_yield_request(contract.task_id)?.is_some() {
+                        ModelChildTermination::Cancelled
+                    } else if history.records.last().is_some_and(|record| !record.protocol_errors.is_empty()) {
                         ModelChildTermination::ProtocolInvalid
                     } else { ModelChildTermination::BudgetExhausted };
                     break;
                 };
             let record = step.record;
+            let yield_requested = self.store.native_generation_yield_request(contract.task_id)?.is_some();
             answer = record.text.clone();
             let conclusive = record.complete;
             let calls = record.tool_calls.clone();
@@ -2029,7 +2043,7 @@ impl ModelChildHandler {
             history.next_index = step_index + 1;
             history.own_steps = history.own_steps.saturating_add(1);
             history.operations.insert(step_index, step.operation);
-            if conclusive {
+            if conclusive && !yield_requested {
                 read_dialogue.extend(dialogue.iter().map(|turn| turn.intent_id));
                 if record.protocol_errors.is_empty()
                     && let Some(team) = team.as_ref()
@@ -2040,6 +2054,10 @@ impl ModelChildHandler {
             }
             let waits = record.wait.as_ref().map(|_| record.wait_from);
             history.records.push(record);
+            if self.store.native_generation_yield_request(contract.task_id)?.is_some() {
+                termination = ModelChildTermination::Cancelled;
+                break;
+            }
             self.deliver_subject_turns(
                 &invocation,
                 &contract,
@@ -2304,7 +2322,7 @@ impl ModelChildHandler {
         .await?
         {
             QuotaGate::Ready(send) => send,
-            QuotaGate::Cancelled => anyhow::bail!("model child cancelled before quota-bound T1"),
+            QuotaGate::Cancelled => return Ok(None),
         };
         let send_binding = InferenceSendBinding {
             schema_version: 1,
@@ -2906,13 +2924,13 @@ impl ModelChildHandler {
             }
             _ => None,
         };
-        let continuation = question.as_ref().map(|_| {
+        let continuation = (question.is_some() || termination == ModelChildTermination::Cancelled).then(|| {
             // A continuation may only spend what this run has left, so the
             // remaining numbers travel with the question instead of being
             // guessed from the other result fields.
             serde_json::json!({
                 "continue_task_id": contract.task_id,
-                "owner_answer_required": true,
+                "owner_answer_required": question.is_some(),
                 "remaining_total_tokens": contract
                     .budget
                     .max_total_tokens
@@ -3052,6 +3070,7 @@ impl ModelChildHandler {
             ModelChildTermination::Completed | ModelChildTermination::NeedsDecision => {
                 OperationOutcome::Succeeded
             }
+            ModelChildTermination::Cancelled => OperationOutcome::Cancelled,
             _ => OperationOutcome::Failed,
         };
         let evidence = EvidenceReceipt {
@@ -3072,12 +3091,19 @@ impl ModelChildHandler {
             observed_at: Some(chrono::Utc::now()),
             received_commit: operation.prepared_commit,
         };
+        let effect_status = if termination == ModelChildTermination::Cancelled
+            && self.store.has_unfinished_native_children(contract.task_id)?
+        {
+            EffectStatus::Partial
+        } else {
+            EffectStatus::Complete
+        };
         self.store.record_external_evidence(
             operation.operation_id,
             attempt.attempt_id,
             evidence,
             Some(outcome),
-            EffectStatus::Complete,
+            effect_status,
         )
     }
 }

@@ -992,7 +992,8 @@ pub(super) const TABLES: &[TableSpec] = &[
         key: &["intent_id"],
         columns: &[
             "intent_id", "agent_id", "step_id", "state", "sources", "reason",
-            "review_after", "decision_ref", "queue_cursor", "created_seq",
+            "review_after", "decision_ref", "queue_cursor", "phase", "tasks",
+            "penetration", "created_seq",
         ],
         local_seq: Some("updated_seq"),
         kind: RowKind::Revisioned,

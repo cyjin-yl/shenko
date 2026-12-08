@@ -22,6 +22,7 @@ use cordis_core::{Context, InjectSpec, Plugin, Service};
 use parking_lot::RwLock;
 use shenko_store::{
     Store, TaskCancellation,
+    intents::TASK_CANCEL_CONTRACT,
     child::{
         COGNITION_IMPORTED, NATIVE_ASSIGNMENT, NATIVE_CHILD, NATIVE_INPUT, NATIVE_OPERATION_ID, NATIVE_RECOVERY,
         NativeTaskClaim, memo_flag, memo_uuid, park_reason,
@@ -33,6 +34,7 @@ use shenko_types::{
     object::Digest,
     effect::EffectContract,
     operation::{AuthorityRef, OperationOutcome, OperationRecord, OperationState, ResourceBindings},
+    output::TaskCancelSpec,
     task::*,
 };
 use std::{
@@ -237,6 +239,148 @@ impl NativeChildService {
             if let Some(worker) = executions.workers.get(id) { worker.cancellation.cancel(); }
         }
         Ok(cancelled)
+    }
+
+    /// Ask every running model child to yield after its current finite
+    /// generation. Unlike `cancel`, this does not abandon the provider waiter:
+    /// the original request keeps its inference lease until E1 exists, and the
+    /// child then settles a terminal cancellation receipt at the safe boundary.
+    pub fn request_model_child_yield(&self, reason: &str) -> Result<usize> {
+        let active: Vec<EntityId> = self
+            .executions
+            .lock()
+            .workers
+            .keys()
+            .copied()
+            .collect();
+        let mut requested = 0;
+        for task_id in active {
+            let task = self.store.external_task(task_id)?;
+            if task.kind == crate::model_child::MODEL_CHILD_KIND
+                && self.store.request_native_generation_yield(task_id, EntityId::new(), reason)?
+            {
+                requested += 1;
+            }
+        }
+        Ok(requested)
+    }
+
+    /// Cancel one task through the strongest safe boundary its kind supports.
+    /// A running model child first yields after its original provider E1 so the
+    /// cancellation has a terminal receipt; other native tasks keep the
+    /// existing abort fence and late-evidence rules.
+    pub fn cancel_task(&self, task_id: EntityId, reason: &str) -> Result<TaskCancellation> {
+        let task = self.store.external_task(task_id)?;
+        if task.kind == crate::model_child::MODEL_CHILD_KIND {
+            if task.is_running()
+                && self.store.request_native_generation_yield(task_id, EntityId::new(), reason)?
+            {
+                return Ok(TaskCancellation {
+                    cancelled: vec![task_id],
+                    already_terminal: vec![],
+                });
+            }
+            if self.store.native_generation_yield_request(task_id)?.is_some() {
+                return Ok(TaskCancellation {
+                    cancelled: vec![task_id],
+                    already_terminal: vec![],
+                });
+            }
+        }
+        self.cancel(task_id, reason, AbortScope::Task)
+    }
+
+    /// Execute task-cancel intents only after their S1 decision is durable.
+    /// A crash between commit and dispatch leaves a ready intent that a later
+    /// step retries; it never turns an uncommitted model output into a cancel.
+    pub(crate) fn dispatch_ready_task_cancellations(
+        store: &Store,
+        native: Option<&Arc<NativeChildService>>,
+    ) -> Result<usize> {
+        let intents = store.committed_intents(Some("task_cancel"), Some("ready"), 32)?;
+        let mut dispatched = 0usize;
+        for intent in intents {
+            if intent.contract != TASK_CANCEL_CONTRACT {
+                store.settle_task_cancel_intent(
+                    intent.intent_id,
+                    intent.revision,
+                    "blocked",
+                    "task cancel contract differs from its committed intent",
+                )?;
+                dispatched += 1;
+                continue;
+            }
+            let spec = match serde_json::from_value::<TaskCancelSpec>(intent.payload) {
+                Ok(spec) if spec.task_id != EntityId::nil() && !spec.reason.trim().is_empty() => spec,
+                _ => {
+                    store.settle_task_cancel_intent(
+                        intent.intent_id,
+                        intent.revision,
+                        "blocked",
+                        "task cancel payload is invalid",
+                    )?;
+                    dispatched += 1;
+                    continue;
+                }
+            };
+            let task = match store.external_task(spec.task_id) {
+                Ok(task) => task,
+                Err(error) => {
+                    store.settle_task_cancel_intent(
+                        intent.intent_id,
+                        intent.revision,
+                        "blocked",
+                        &format!("task cancellation target is unavailable: {error:#}"),
+                    )?;
+                    dispatched += 1;
+                    continue;
+                }
+            };
+            if task.kind == "subject_root" {
+                store.settle_task_cancel_intent(
+                    intent.intent_id,
+                    intent.revision,
+                    "blocked",
+                    "the subject root task cannot be cancelled by a child-task control",
+                )?;
+                dispatched += 1;
+                continue;
+            }
+            let Some(native) = native else {
+                store.settle_task_cancel_intent(
+                    intent.intent_id,
+                    intent.revision,
+                    "blocked",
+                    "capability not installed: task cancellation requires the native child runtime",
+                )?;
+                dispatched += 1;
+                continue;
+            };
+            match native.cancel_task(spec.task_id, &spec.reason) {
+                Ok(summary) => {
+                    let result = serde_json::json!({
+                        "cancelled": summary.cancelled,
+                        "already_terminal": summary.already_terminal,
+                    }).to_string();
+                    store.settle_task_cancel_intent(
+                        intent.intent_id,
+                        intent.revision,
+                        "settled",
+                        &result,
+                    )?;
+                }
+                Err(error) => {
+                    store.settle_task_cancel_intent(
+                        intent.intent_id,
+                        intent.revision,
+                        "blocked",
+                        &format!("task cancellation failed: {error:#}"),
+                    )?;
+                }
+            }
+            dispatched += 1;
+        }
+        Ok(dispatched)
     }
 
     /// Register a handler for the current Cordis generation. `pub(crate)` so

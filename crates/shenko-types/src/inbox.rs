@@ -24,6 +24,9 @@ pub const SUBJECT_ATTENTION_SOURCE: &str = "subject-attention";
 /// The payload kind of a recoverable do-not-disturb expiry notice.
 pub const DND_ENDED_KIND: &str = "dnd.ended";
 
+/// The payload kind of a merged Progress/InterruptPolicy stall suggestion.
+pub const INTERRUPT_STALL_KIND: &str = "interrupt.stall";
+
 /// The inbox source of a finite child's durable dialogue to its subject.
 pub const CHILD_DIALOGUE_SOURCE: &str = "model-child";
 

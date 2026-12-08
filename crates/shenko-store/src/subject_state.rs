@@ -24,7 +24,28 @@ use std::collections::HashSet;
 
 use crate::store::Store;
 
-type AttentionPolicyRow = (String, String, Option<String>, String, Option<i64>);
+struct AttentionPolicyRow {
+    intent_id: String,
+    state: String,
+    review_after: Option<String>,
+    sources: String,
+    queue_cursor: Option<i64>,
+    phase: Option<String>,
+    tasks: Option<String>,
+    penetration: Option<String>,
+}
+
+struct CurrentAttentionRow {
+    intent_id: String,
+    step_id: String,
+    state: String,
+    sources: String,
+    review_after: Option<String>,
+    reason: String,
+    phase: Option<String>,
+    tasks: Option<String>,
+    penetration: Option<String>,
+}
 
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS subject_obligations(
@@ -41,6 +62,7 @@ CREATE TABLE IF NOT EXISTS subject_attention_policies(
  intent_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, step_id TEXT NOT NULL,
  state TEXT NOT NULL, sources TEXT NOT NULL, reason TEXT NOT NULL,
  review_after TEXT, decision_ref TEXT NOT NULL, queue_cursor INTEGER,
+ phase TEXT, tasks TEXT, penetration TEXT,
  created_seq INTEGER NOT NULL, updated_seq INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS subject_attention_agent
  ON subject_attention_policies(agent_id,created_seq,intent_id);
@@ -452,39 +474,54 @@ impl Store {
         agent_id: EntityId,
     ) -> Result<Option<AttentionPolicy>, ShenkoError> {
         let conn = self.ledger.conn.lock();
-        let row: Option<(String, String, String, String, Option<String>, String)> = conn
+        let row: Option<CurrentAttentionRow> = conn
             .query_row(
-                "SELECT intent_id,step_id,state,sources,review_after,reason
+                "SELECT intent_id,step_id,state,sources,review_after,reason,phase,tasks,penetration
                  FROM subject_attention_policies WHERE agent_id=?1
                  ORDER BY created_seq DESC, intent_id DESC LIMIT 1",
                 params![agent_id.to_string()],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                    ))
-                },
+                |row| Ok(CurrentAttentionRow {
+                    intent_id: row.get(0)?,
+                    step_id: row.get(1)?,
+                    state: row.get(2)?,
+                    sources: row.get(3)?,
+                    review_after: row.get(4)?,
+                    reason: row.get(5)?,
+                    phase: row.get(6)?,
+                    tasks: row.get(7)?,
+                    penetration: row.get(8)?,
+                }),
             )
             .optional()
             .map_err(storage)?;
-        let Some((intent_id, step_id, state, sources, review_after, reason)) = row else {
+        let Some(row) = row else {
             return Ok(None);
         };
+        let CurrentAttentionRow { intent_id, step_id, state, sources, review_after, reason, phase, tasks, penetration } = row;
         let state: AttentionState = serde_json::from_str(&state).map_err(ShenkoError::Serde)?;
         let sources: Vec<String> =
             serde_json::from_str(&sources).map_err(ShenkoError::Serde)?;
-        Ok(Some(AttentionPolicy {
+        let phase = phase.as_deref().map(serde_json::from_str).transpose().map_err(ShenkoError::Serde)?;
+        let tasks: Vec<EntityId> = tasks.as_deref().map(serde_json::from_str).transpose().map_err(ShenkoError::Serde)?.unwrap_or_default();
+        let penetration = penetration.as_deref().map(serde_json::from_str).transpose().map_err(ShenkoError::Serde)?;
+        let mut policy = AttentionPolicy {
             intent_id: parse_entity_id(&intent_id)?,
             state,
+            phase,
             sources,
+            tasks,
+            penetration,
             reason,
             review_after: review_after.as_deref().map(parse_timestamp).transpose()?,
             created_step_id: parse_entity_id(&step_id)?,
-        }))
+        };
+        if policy.effective_phase() == shenko_types::subject::AttentionPhase::Active
+            && policy.review_after.is_some_and(|review_after| review_after <= chrono::Utc::now())
+        {
+            policy.phase = Some(shenko_types::subject::AttentionPhase::Off);
+            policy.state = AttentionState::Active;
+        }
+        Ok(Some(policy))
     }
 
     /// Materialize the one recoverable `dnd.ended` notice for an expired
@@ -500,17 +537,27 @@ impl Store {
             let conn = self.ledger.conn.lock();
             let row: Option<AttentionPolicyRow> = conn
                 .query_row(
-                    "SELECT intent_id,state,review_after,sources,queue_cursor
+                    "SELECT intent_id,state,review_after,sources,queue_cursor,phase,tasks,penetration
                      FROM subject_attention_policies WHERE agent_id=?1
                      ORDER BY created_seq DESC,intent_id DESC LIMIT 1",
                     params![agent_id.to_string()],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                    |row| Ok(AttentionPolicyRow {
+                        intent_id: row.get(0)?,
+                        state: row.get(1)?,
+                        review_after: row.get(2)?,
+                        sources: row.get(3)?,
+                        queue_cursor: row.get(4)?,
+                        phase: row.get(5)?,
+                        tasks: row.get(6)?,
+                        penetration: row.get(7)?,
+                    }),
                 )
                 .optional()
                 .map_err(storage)?;
-            let Some((intent_id, state, review_after, sources, queue_cursor)) = row else {
+            let Some(row) = row else {
                 return Ok(false);
             };
+            let AttentionPolicyRow { intent_id, state, review_after, sources, queue_cursor, phase, tasks, penetration } = row;
             let state: AttentionState = serde_json::from_str(&state).map_err(ShenkoError::Serde)?;
             if state != AttentionState::Off {
                 return Ok(false);
@@ -537,7 +584,15 @@ impl Store {
                 return Ok(false);
             }
             let sources: Vec<String> = serde_json::from_str(&sources).map_err(ShenkoError::Serde)?;
+            let phase = phase.as_deref().map(serde_json::from_str::<shenko_types::subject::AttentionPhase>)
+                .transpose().map_err(ShenkoError::Serde)?.unwrap_or(shenko_types::subject::AttentionPhase::Active);
+            let tasks: Vec<EntityId> = tasks.as_deref().map(serde_json::from_str)
+                .transpose().map_err(ShenkoError::Serde)?.unwrap_or_default();
+            let penetration = penetration.as_deref().map(serde_json::from_str::<shenko_types::subject::AttentionPenetration>)
+                .transpose().map_err(ShenkoError::Serde)?;
             let sources_json = serde_json::to_string(&sources)?;
+            let tasks_json = serde_json::to_string(&tasks)?;
+            let penetration_json = serde_json::to_string(&penetration)?;
             let mut stmt = conn
                 .prepare_cached(
                     "WITH RECURSIVE
@@ -577,6 +632,21 @@ impl Store {
                        AND julianday(i.created_at)<=julianday(?3)
                        AND (json_array_length(?4)=0 OR EXISTS (
                            SELECT 1 FROM json_each(?4) s WHERE s.value=i.source))
+                       AND (json_array_length(?5)=0 OR EXISTS (
+                           SELECT 1 FROM json_each(?5) t WHERE t.value=COALESCE(
+                               json_extract(i.data,'$.task_id'), json_extract(i.data,'$.sender_task_id'),
+                               json_extract(i.data,'$.target_task_id'),
+                               json_extract(i.data,'$.payload.task_id'), json_extract(i.data,'$.payload.sender_task_id'),
+                               json_extract(i.data,'$.payload.target_task_id'))))
+                       AND NOT (
+                           EXISTS (SELECT 1 FROM json_each(json_extract(?6,'$.sources')) p
+                                   WHERE p.value=i.source)
+                           OR EXISTS (SELECT 1 FROM json_each(json_extract(?6,'$.tasks')) p
+                                      WHERE p.value=COALESCE(json_extract(i.data,'$.task_id'),
+                                          json_extract(i.data,'$.sender_task_id'), json_extract(i.data,'$.target_task_id'),
+                                          json_extract(i.data,'$.payload.task_id'), json_extract(i.data,'$.payload.sender_task_id'),
+                                          json_extract(i.data,'$.payload.target_task_id')))
+                       )
                        AND (i.kind<>'system_event' OR i.source<>'commit-authority')
                        AND NOT EXISTS (
                            SELECT 1 FROM web_input_withdrawals w
@@ -593,7 +663,8 @@ impl Store {
                 .map_err(storage)?;
             let rows = stmt
                 .query_map(
-                    params![agent_id.to_string(), queue_cursor.unwrap_or(0), review_after.to_rfc3339(), sources_json],
+                    params![agent_id.to_string(), queue_cursor.unwrap_or(0), review_after.to_rfc3339(),
+                        sources_json, tasks_json, penetration_json],
                     |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?,
                         row.get::<_, i64>(3)?, row.get::<_, i64>(4)?, row.get::<_, i64>(5)?)),
                 )
@@ -635,8 +706,11 @@ impl Store {
                     "schema_version": 1,
                     "kind": DND_ENDED_KIND,
                     "policy_intent_id": intent_id,
+                    "phase": phase,
                     "review_after": review_after,
                     "sources": sources,
+                    "tasks": tasks,
+                    "penetration": penetration,
                     "count": total,
                     "source_counts": source_counts,
                     "attachment_count": attachment_count,
