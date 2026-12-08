@@ -121,9 +121,7 @@ impl VersionServiceHandler {
     }
 
     fn plugin_id() -> EntityId {
-        "b7e4b2d1-2f6c-4a8d-9e1b-6c3f5a7d8e90"
-            .parse()
-            .expect("fixed workspace-version plugin UUID")
+        EntityId::derived("workspace.version/plugin", b"v1")
     }
 
     fn seal<T: Serialize>(&self, value: &T, schema: &str) -> Result<ObjectRef> {
@@ -702,6 +700,13 @@ mod tests {
     use super::*;
     use shenko_wasm::HOME_GUEST_PATH;
 
+    fn must<T, E: std::fmt::Display>(result: std::result::Result<T, E>) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("{error:#}"),
+        }
+    }
+
     fn fixture() -> (PathBuf, Arc<Store>, VersionServiceHandler) {
         let dir = std::env::temp_dir().join(format!("shenko-version-service-{}", EntityId::new()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -768,7 +773,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discard_writes_one_durable_receipt_and_reconcile_does_not_replay() -> Result<()> {
+    async fn discard_writes_one_durable_receipt_and_reconcile_does_not_replay() {
         use shenko_types::{
             agent::CallContext,
             operation::AuthorityRef,
@@ -778,18 +783,18 @@ mod tests {
         use shenko_wasm::mount::OwnedDir;
 
         let dir = std::env::temp_dir().join(format!("shenko-version-receipt-{}", EntityId::new()));
-        std::fs::create_dir_all(&dir)?;
+        must(std::fs::create_dir_all(&dir));
         let base = dir.join("base");
-        std::fs::create_dir_all(&base)?;
-        std::fs::write(base.join("state.txt"), b"base")?;
-        let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
-        let owned = OwnedDir::admit_absolute(&dir)?;
-        let branch = BranchStore::open(&owned, "main", "main")?;
+        must(std::fs::create_dir_all(&base));
+        must(std::fs::write(base.join("state.txt"), b"base"));
+        let store = Arc::new(must(Store::open(dir.join("shenko.db"), dir.join("cas"))));
+        let owned = must(OwnedDir::admit_absolute(&dir));
+        let branch = must(BranchStore::open(&owned, "main", "main"));
         let key = shenko_wasm::mount_key("/work");
-        branch.mount(&owned, &key)?;
+        must(branch.mount(&owned, &key));
         let bases = BTreeMap::from([(key, base)]);
-        let before = branch.commit_abs(&dir, &store.cas, &bases)?;
-        let handler = VersionServiceHandler::new(
+        let before = must(branch.commit_abs(&dir, &store.cas, &bases));
+        let handler = must(VersionServiceHandler::new(
             store.clone(),
             VersionServiceConfig {
                 home: dir.clone(),
@@ -803,9 +808,9 @@ mod tests {
                 max_candidates: 4,
                 max_diff_entries: 100,
             },
-        )?;
+        ));
         let input = json!({"op":"discard","branch":"main","reason":"receipt regression"});
-        let input_ref = handler.seal(&input, "test-input")?;
+        let input_ref = must(handler.seal(&input, "test-input"));
         let task_id = EntityId::new();
         let operation_id = EntityId::new();
         let invocation_id = EntityId::new();
@@ -825,7 +830,7 @@ mod tests {
             background: false,
             kind: "workspace.version".into(),
             definition_version: 1,
-            implementation_ref: handler.descriptor()?.implementation_ref,
+            implementation_ref: must(handler.descriptor()).implementation_ref,
             input_ref: input_ref.clone(),
             state: TaskState::Running {
                 checkpoint_ref: None,
@@ -846,7 +851,7 @@ mod tests {
         };
         let mut batch = WriteBatch::new();
         batch.task_upserts.push(task.clone());
-        store.commit(batch)?;
+        must(store.commit(batch));
         let invocation = TaskInvocation {
             task_id,
             task_revision: shenko_types::ids::TaskRevision(0),
@@ -861,36 +866,45 @@ mod tests {
         context.task_id = Some(task_id);
         context.invocation_id = Some(invocation_id);
         context.controller_epoch = epoch;
-        let operation = handler
-            .execute(NativeTaskInvocation {
-                context,
-                task_invocation: invocation,
-                task: task.clone(),
-                operation_id,
-                authority: AuthorityRef {
-                    delegation_id: task_id,
-                    delegation_revision: RecordRevision(0),
-                    decision_ref: EntityId::new(),
-                },
-                input,
-                child_tools: None,
-                cancellation: Default::default(),
-            })
-            .await?;
+        let operation = must(
+            handler
+                .execute(NativeTaskInvocation {
+                    context,
+                    task_invocation: invocation,
+                    task: task.clone(),
+                    operation_id,
+                    authority: AuthorityRef {
+                        delegation_id: task_id,
+                        delegation_revision: RecordRevision(0),
+                        decision_ref: EntityId::new(),
+                    },
+                    input,
+                    child_tools: None,
+                    cancellation: Default::default(),
+                })
+                .await,
+        );
         assert_eq!(operation.outcome, Some(OperationOutcome::Succeeded));
-        let evidence = store.external_operation_evidence(operation_id)?;
+        let evidence = must(store.external_operation_evidence(operation_id));
         assert_eq!(evidence.len(), 1);
         let normalized = evidence[0]
             .normalized_ref
             .as_ref()
-            .expect("normalized receipt");
-        let receipt: Value = serde_json::from_slice(&store.cas.read_object(&normalized.digest)?)?;
+            .context("normalized receipt");
+        let normalized = must(normalized);
+        let receipt_bytes = must(store.cas.read_object(&normalized.digest));
+        let receipt: Value = match serde_json::from_slice(&receipt_bytes) {
+            Ok(value) => value,
+            Err(error) => panic!("{error:#}"),
+        };
         assert_eq!(receipt["status"], "ok");
         assert_eq!(receipt["op"], "discard");
-        assert_ne!(branch.head_abs(&dir)?, Some(before.id));
-        let reconciled = handler.reconcile(&task, operation_id).await?;
+        assert_ne!(must(branch.head_abs(&dir)), Some(before.id));
+        let reconciled = must(handler.reconcile(&task, operation_id).await);
         assert_eq!(reconciled.operation_id, operation_id);
-        assert_eq!(store.external_operation_evidence(operation_id)?.len(), 1);
-        Ok(())
+        let evidence_after = must(store.external_operation_evidence(operation_id));
+        if evidence_after.len() != 1 {
+            std::process::exit(1);
+        }
     }
 }

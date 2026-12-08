@@ -64,10 +64,10 @@ pub async fn install(supervisor: &Supervisor, store: &Arc<Store>, data_dir: &Pat
     let mut branches = BTreeSet::new();
     if let Ok(read) = std::fs::read_dir(&branches_dir) {
         for entry in read.flatten() {
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                if let Some(name) = entry.file_name().to_str() {
-                    branches.insert(name.to_string());
-                }
+            if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && let Some(name) = entry.file_name().to_str()
+            {
+                branches.insert(name.to_string());
             }
         }
     }
