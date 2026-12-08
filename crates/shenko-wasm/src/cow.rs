@@ -79,6 +79,7 @@ pub const PUBLISH_KIND_COMMIT: &str = "commit";
 pub const PUBLISH_KIND_ROLLBACK: &str = "rollback";
 pub const PUBLISH_KIND_DISCARD: &str = "discard";
 pub const PUBLISH_KIND_PROMOTE: &str = "promote";
+pub const PUBLISH_KIND_FORK: &str = "fork";
 /// Unpublished three-way merge candidates kept beside the branch journal.
 pub const MERGE_CANDIDATE_DIR: &str = "merge-candidates";
 pub const MERGE_CANDIDATE_FORMAT: &str = "shenko-cow-merge-candidate/1";
@@ -368,6 +369,43 @@ pub struct CommitOutcome {
     /// Sealed file objects the commit references.
     pub objects: usize,
     pub bytes: u64,
+}
+
+/// One path changed differently by both sides of a three-way merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeConflict {
+    pub base: Option<CommitEntry>,
+    pub ours: Option<CommitEntry>,
+    pub theirs: Option<CommitEntry>,
+}
+
+/// An unpublished, readable three-way merge candidate.
+///
+/// Conflicted paths stay here with both sides' exact entries. They are not
+/// silently selected into the merged layer, and a candidate with conflicts
+/// cannot be promoted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeCandidate {
+    pub format: String,
+    pub workspace: String,
+    pub branch: String,
+    pub source_branch: String,
+    pub base: Digest,
+    pub ours: Digest,
+    pub theirs: Digest,
+    pub created_unix_ms: u64,
+    pub mounts: BTreeMap<String, BTreeMap<String, Option<CommitEntry>>>,
+    pub conflicts: BTreeMap<String, BTreeMap<String, MergeConflict>>,
+}
+
+impl MergeCandidate {
+    pub fn id(&self) -> Result<Digest> {
+        Ok(Digest::blake3(&serde_json::to_vec(self)?))
+    }
+
+    pub fn has_conflicts(&self) -> bool {
+        self.conflicts.values().any(|tree| !tree.is_empty())
+    }
 }
 
 /// Summary of base→branch changes for one mount.
@@ -730,6 +768,245 @@ impl BranchStore {
             })
     }
 
+    /// Relative path of one unpublished merge candidate.
+    pub fn rel_merge_candidate_file(&self, id: &Digest) -> PathBuf {
+        self.rel_branch_dir
+            .join(MERGE_CANDIDATE_DIR)
+            .join(format!("{}.json", id.hex()))
+    }
+
+    /// Reconstruct the cumulative overlay layer at one published node.
+    fn layer_at_abs(
+        &self,
+        home: &Path,
+        cas: &ContentStore,
+        id: &Digest,
+    ) -> Result<BTreeMap<String, BTreeMap<String, Option<CommitEntry>>>> {
+        let records = self.commits_abs(home)?;
+        let mut by_id = BTreeMap::new();
+        for record in &records {
+            by_id.insert(record.id(), record);
+        }
+        let mut chain = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut cursor = Some(id.clone());
+        while let Some(current) = cursor {
+            ensure!(
+                seen.insert(current.clone()),
+                "HOME_COW_INCOMPLETE: commit chain at {current} loops"
+            );
+            let record = by_id.get(&current).ok_or_else(|| {
+                anyhow!("HOME_COW_INCOMPLETE: commit {current} is not in this branch journal")
+            })?;
+            record.verify_closure(cas)?;
+            chain.push(*record);
+            cursor = record.parent.clone();
+        }
+        chain.reverse();
+        let mut layer: BTreeMap<String, BTreeMap<String, Option<CommitEntry>>> = BTreeMap::new();
+        for record in chain {
+            for (mount, tree) in &record.mounts {
+                layer.entry(mount.clone()).or_default().extend(tree.clone());
+            }
+        }
+        Ok(layer)
+    }
+
+    /// Prepare a three-way merge candidate without moving either head.
+    ///
+    /// The base is an ancestor of this branch. The source contributes its
+    /// published head snapshot. A path changed on exactly one side is taken;
+    /// identical changes are taken once; different changes on both sides are
+    /// retained as conflicts with both exact entries.
+    pub fn merge_abs(
+        &self,
+        home: &Path,
+        cas: &ContentStore,
+        source: &BranchStore,
+        base: &Digest,
+    ) -> Result<MergeCandidate> {
+        let _writer = self.acquire_writer(home)?;
+        ensure!(
+            self.publish_marker_abs(home)?.is_none(),
+            "HOME_BRANCH_PUBLISHING: reconcile this branch before preparing a merge"
+        );
+        let ours = self
+            .head_abs(home)?
+            .ok_or_else(|| anyhow!("HOME_COW_INCOMPLETE: merge target has no head"))?;
+        let theirs = source
+            .head_abs(home)?
+            .ok_or_else(|| anyhow!("HOME_COW_INCOMPLETE: merge source has no head"))?;
+        let base_layer = self.layer_at_abs(home, cas, base)?;
+        let ours_layer = self.layer_at_abs(home, cas, &ours)?;
+        let theirs_layer = source.layer_at_abs(home, cas, &theirs)?;
+        let mounts = base_layer
+            .keys()
+            .chain(ours_layer.keys())
+            .chain(theirs_layer.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let mut merged: BTreeMap<String, BTreeMap<String, Option<CommitEntry>>> = BTreeMap::new();
+        let mut conflicts: BTreeMap<String, BTreeMap<String, MergeConflict>> = BTreeMap::new();
+        for mount in mounts {
+            let base_tree = base_layer.get(&mount);
+            let ours_tree = ours_layer.get(&mount);
+            let theirs_tree = theirs_layer.get(&mount);
+            let paths = base_tree
+                .into_iter()
+                .flat_map(|tree| tree.keys())
+                .chain(ours_tree.into_iter().flat_map(|tree| tree.keys()))
+                .chain(theirs_tree.into_iter().flat_map(|tree| tree.keys()))
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            for path in paths {
+                let base_entry = base_tree.and_then(|tree| tree.get(&path));
+                let ours_entry = ours_tree.and_then(|tree| tree.get(&path));
+                let theirs_entry = theirs_tree.and_then(|tree| tree.get(&path));
+                let chosen = if ours_entry == theirs_entry {
+                    ours_entry
+                } else if ours_entry == base_entry {
+                    theirs_entry
+                } else if theirs_entry == base_entry {
+                    ours_entry
+                } else {
+                    conflicts.entry(mount.clone()).or_default().insert(
+                        path,
+                        MergeConflict {
+                            base: base_entry.and_then(|entry| entry.clone()),
+                            ours: ours_entry.and_then(|entry| entry.clone()),
+                            theirs: theirs_entry.and_then(|entry| entry.clone()),
+                        },
+                    );
+                    continue;
+                };
+                if let Some(entry) = chosen {
+                    merged.entry(mount.clone()).or_default().insert(path, entry.clone());
+                }
+            }
+        }
+        let candidate = MergeCandidate {
+            format: MERGE_CANDIDATE_FORMAT.into(),
+            workspace: self.workspace.clone(),
+            branch: self.branch.clone(),
+            source_branch: source.branch.clone(),
+            base: base.clone(),
+            ours,
+            theirs,
+            created_unix_ms: now_unix_ms(),
+            mounts: merged,
+            conflicts,
+        };
+        let id = candidate.id()?;
+        let path = home.join(self.rel_merge_candidate_file(&id));
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("prepare merge candidate directory {}", parent.display())
+            })?;
+        }
+        write_atomic(&path, &serde_json::to_vec_pretty(&candidate)?)
+            .with_context(|| format!("write merge candidate {}", path.display()))?;
+        Ok(candidate)
+    }
+
+    /// Read one retained merge candidate and verify its identity.
+    pub fn merge_candidate_abs(&self, home: &Path, id: &Digest) -> Result<MergeCandidate> {
+        let path = home.join(self.rel_merge_candidate_file(id));
+        let bytes = fs::read(&path)
+            .with_context(|| format!("read merge candidate {}", path.display()))?;
+        let candidate: MergeCandidate = serde_json::from_slice(&bytes)
+            .with_context(|| format!("decode merge candidate {}", path.display()))?;
+        ensure!(
+            candidate.format == MERGE_CANDIDATE_FORMAT
+                && candidate.workspace == self.workspace
+                && candidate.branch == self.branch
+                && candidate.id()? == *id,
+            "HOME_COW_INCOMPLETE: merge candidate identity mismatch at {}",
+            path.display()
+        );
+        Ok(candidate)
+    }
+
+    /// Every retained merge candidate, ordered by creation time.
+    pub fn merge_candidates_abs(&self, home: &Path) -> Result<Vec<MergeCandidate>> {
+        let dir = home.join(&self.rel_branch_dir).join(MERGE_CANDIDATE_DIR);
+        let read = match fs::read_dir(&dir) {
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(error) => return Err(anyhow!("read {}: {error}", dir.display())),
+        };
+        let mut candidates = Vec::new();
+        for entry in read {
+            let entry = entry.map_err(|error| anyhow!("read {}: {error}", dir.display()))?;
+            if !entry.file_type()?.is_file() || entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
+                continue;
+            }
+            let bytes = fs::read(entry.path())
+                .with_context(|| format!("read merge candidate {}", entry.path().display()))?;
+            let candidate: MergeCandidate = serde_json::from_slice(&bytes)
+                .with_context(|| format!("decode merge candidate {}", entry.path().display()))?;
+            ensure!(
+                candidate.format == MERGE_CANDIDATE_FORMAT
+                    && candidate.workspace == self.workspace
+                    && candidate.branch == self.branch,
+                "HOME_COW_INCOMPLETE: merge candidate identity mismatch at {}",
+                entry.path().display()
+            );
+            candidates.push(candidate);
+        }
+        candidates.sort_by_key(|candidate| candidate.created_unix_ms);
+        Ok(candidates)
+    }
+
+    /// Promote a conflict-free candidate as a new append-only branch node.
+    pub fn promote_abs(
+        &self,
+        home: &Path,
+        cas: &ContentStore,
+        candidate_id: &Digest,
+    ) -> Result<CommitOutcome> {
+        let writer = self.acquire_writer(home)?;
+        ensure!(
+            self.publish_marker_abs(home)?.is_none(),
+            "HOME_BRANCH_PUBLISHING: reconcile this branch before promoting a merge"
+        );
+        let candidate = self.merge_candidate_abs(home, candidate_id)?;
+        ensure!(
+            !candidate.has_conflicts(),
+            "HOME_COW_MERGE_CONFLICT: candidate {candidate_id} still has unresolved conflicts"
+        );
+        let head = self.head_abs(home)?;
+        ensure!(
+            head.as_ref() == Some(&candidate.ours),
+            "HOME_COW_CONFLICT: merge target head changed since candidate {candidate_id} was prepared"
+        );
+        let record = CommitRecord {
+            format: COMMIT_FORMAT.into(),
+            workspace: self.workspace.clone(),
+            branch: self.branch.clone(),
+            parent: head.clone(),
+            timestamp_unix_ms: now_unix_ms(),
+            mounts: candidate.mounts.clone(),
+        };
+        record.verify_closure(cas)?;
+        let marker = PublishMarker {
+            format: PUBLISH_FORMAT.into(),
+            workspace: self.workspace.clone(),
+            branch: self.branch.clone(),
+            parent: head,
+            record: Some(record.id()),
+            started_unix_ms: now_unix_ms(),
+            kind: PUBLISH_KIND_PROMOTE.into(),
+        };
+        self.write_publish_marker_abs(home, &marker)?;
+        let outcome = self.append_record_abs(home, cas, record)?;
+        let home_dir = OwnedDir::admit_absolute(home)
+            .with_context(|| format!("admit home {} for merge promotion", home.display()))?;
+        self.apply_view_to_branch_abs(home, &home_dir, cas, self, &outcome.record)?;
+        self.clear_publication_abs(home)?;
+        drop(writer);
+        Ok(outcome)
+    }
+
     /// Compute the effective-view diff for one mount (host-side, absolute
     /// paths; called after the guest has finished).
     pub fn diff_abs(&self, home: &Path, mount_key: &str, base: &Path) -> Result<CowDiff> {
@@ -999,7 +1276,7 @@ impl BranchStore {
                 // names this record is a completed publication. For a rollback
                 // or discard the working state is re-applied from the node: the
                 // view and the log then agree whatever the interruption caught.
-                if kind == PUBLISH_KIND_ROLLBACK || kind == PUBLISH_KIND_DISCARD {
+                if kind == PUBLISH_KIND_ROLLBACK || kind == PUBLISH_KIND_DISCARD || kind == PUBLISH_KIND_FORK || kind == PUBLISH_KIND_PROMOTE {
                     let record = self.record_abs(home, record)?;
                     let home_dir = OwnedDir::admit_absolute(home)?;
                     self.apply_view_abs(home, &home_dir, cas, &record)?;
@@ -1141,8 +1418,19 @@ impl BranchStore {
         cas: &ContentStore,
         record: &CommitRecord,
     ) -> Result<()> {
+        self.apply_view_to_branch_abs(home, home_dir, cas, self, record)
+    }
+
+    fn apply_view_to_branch_abs(
+        &self,
+        home: &Path,
+        home_dir: &OwnedDir,
+        cas: &ContentStore,
+        target: &BranchStore,
+        record: &CommitRecord,
+    ) -> Result<()> {
         for (mount_key, tree) in &record.mounts {
-            let rel_overlay = self.rel_overlay(mount_key);
+            let rel_overlay = target.rel_overlay(mount_key);
             home_dir
                 .dir()
                 .create_dir_all(&rel_overlay)
@@ -1215,7 +1503,7 @@ impl BranchStore {
                 }
             }
             let bytes = tombstones.save();
-            let rel_tombstones = self.rel_tombstones(mount_key);
+            let rel_tombstones = target.rel_tombstones(mount_key);
             write_atomic(&home.join(&rel_tombstones), &bytes)
                 .with_context(|| format!("HOME_COW_INCOMPLETE: persist {}", rel_tombstones.display()))?;
         }
@@ -1242,6 +1530,15 @@ impl BranchStore {
             timestamp_unix_ms: now_unix_ms(),
             mounts,
         };
+        self.append_record_abs(home, cas, record)
+    }
+
+    fn append_record_abs(
+        &self,
+        home: &Path,
+        cas: &ContentStore,
+        record: CommitRecord,
+    ) -> Result<CommitOutcome> {
         let id = record.id();
         let mut bytes = serde_json::to_vec(&record).expect("commit serialize");
         let sealed = cas
@@ -1275,7 +1572,7 @@ impl BranchStore {
         bytes.push(b'\n');
         append_durable(&home.join(self.rel_commits_file()), &bytes)
             .with_context(|| "append COW commit journal")?;
-        self.publish_head_abs(home, &id, parent.as_ref())?;
+        self.publish_head_abs(home, &id, record.parent.as_ref())?;
         Ok(CommitOutcome {
             record,
             id,
@@ -1301,6 +1598,130 @@ impl BranchStore {
             .and_then(|()| fs::create_dir_all(home.join(store.rel_branch_dir.join(TOMBSTONES_DIR))))
             .map_err(|e| anyhow!("prepare branch skeleton: {e}"))?;
         Ok(store)
+    }
+
+    /// Fork a published branch head into a new branch.
+    ///
+    /// History is rewritten only for the new branch identity and parent links;
+    /// every immutable content object is reused. The source head and journal
+    /// are untouched, and the target working view is materialized from the
+    /// same sealed records.
+    pub fn fork_abs(
+        &self,
+        home: &Path,
+        cas: &ContentStore,
+        target_branch: &str,
+    ) -> Result<BranchStore> {
+        ensure!(
+            !target_branch.is_empty()
+                && target_branch.len() <= 128
+                && target_branch != "."
+                && target_branch != ".."
+                && !target_branch.contains('/')
+                && !target_branch.contains('\\'),
+            "HOME_INVALID: fork branch must be one normal path component"
+        );
+        let _writer = self.acquire_writer(home)?;
+        ensure!(
+            self.publish_marker_abs(home)?.is_none(),
+            "HOME_BRANCH_PUBLISHING: reconcile the source branch before forking"
+        );
+        let target = Self::bind_absolute(&self.workspace, target_branch);
+        let target_dir = home.join(&target.rel_branch_dir);
+        ensure!(
+            fs::symlink_metadata(&target_dir).is_err(),
+            "HOME_BRANCH_EXISTS: fork target {target_branch} already exists"
+        );
+        let Some(source_head) = self.head_abs(home)? else {
+            let target = Self::ensure_abs(home, &self.workspace, target_branch)?;
+            return Ok(target);
+        };
+        let records = self.commits_abs(home)?;
+        let mut by_id = BTreeMap::new();
+        for record in &records {
+            by_id.insert(record.id(), record);
+        }
+        let mut chain = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut cursor = Some(source_head.clone());
+        while let Some(current) = cursor {
+            ensure!(seen.insert(current.clone()), "HOME_COW_INCOMPLETE: fork source chain loops");
+            let record = by_id.get(&current).ok_or_else(|| {
+                anyhow!("HOME_COW_INCOMPLETE: fork source head names absent commit {current}")
+            })?;
+            record.verify_closure(cas)?;
+            chain.push((*record).clone());
+            cursor = record.parent.clone();
+        }
+        chain.reverse();
+        let mut view_mounts = BTreeMap::new();
+        for record in &chain {
+            for (mount, tree) in &record.mounts {
+                view_mounts.entry(mount.clone()).or_insert_with(BTreeMap::new).extend(tree.clone());
+            }
+        }
+        let mut mapped = BTreeMap::new();
+        let mut final_records = Vec::new();
+        for mut record in chain {
+            let source_id = record.id();
+            record.branch = target_branch.to_string();
+            if let Some(parent) = record.parent.take() {
+                record.parent = Some(mapped.get(&parent).cloned().ok_or_else(|| {
+                    anyhow!("HOME_COW_INCOMPLETE: fork parent {parent} was not mapped")
+                })?);
+            }
+            let new_id = record.id();
+            mapped.insert(source_id, new_id.clone());
+            final_records.push((record, new_id));
+        }
+        let target_head = mapped.get(&source_head).cloned().ok_or_else(|| {
+            anyhow!("HOME_COW_INCOMPLETE: fork did not map the source head")
+        })?;
+        let target = Self::ensure_abs(home, &self.workspace, target_branch)?;
+        let marker = PublishMarker {
+            format: PUBLISH_FORMAT.into(),
+            workspace: self.workspace.clone(),
+            branch: target_branch.to_string(),
+            parent: None,
+            record: Some(target_head.clone()),
+            started_unix_ms: now_unix_ms(),
+            kind: PUBLISH_KIND_FORK.into(),
+        };
+        target.write_publish_marker_abs(home, &marker)?;
+        let staged_log = home.join(target.rel_publish_objects());
+        for (record, id) in final_records {
+            record.verify_closure(cas)?;
+            let mut bytes = serde_json::to_vec(&record)?;
+            let sealed = cas.seal_object(
+                &bytes,
+                COMMIT_MEDIA_TYPE,
+                COW_STORE_NAMESPACE,
+                COMMIT_CODEC_NAME,
+                COMMIT_CODEC_MAJOR,
+            )?;
+            ensure!(sealed.object.digest == id, "HOME_COW_INCOMPLETE: fork commit id mismatch");
+            let mut staged = serde_json::to_vec(&StagedObject {
+                digest: sealed.object.digest.clone(),
+                bytes: sealed.object.bytes,
+            })?;
+            staged.push(b'\n');
+            append_durable(&staged_log, &staged)?;
+            bytes.push(b'\n');
+            append_durable(&home.join(target.rel_commits_file()), &bytes)?;
+        }
+        target.publish_head_abs(home, &target_head, None)?;
+        target.clear_publication_abs(home)?;
+        let home_dir = OwnedDir::admit_absolute(home)?;
+        let view = CommitRecord {
+            format: COMMIT_FORMAT.into(),
+            workspace: target.workspace.clone(),
+            branch: target.branch.clone(),
+            parent: Some(target_head),
+            timestamp_unix_ms: now_unix_ms(),
+            mounts: view_mounts,
+        };
+        target.apply_view_to_branch_abs(home, &home_dir, cas, &target, &view)?;
+        Ok(target)
     }
 
     /// True when nothing has diverged from the base for the given mounts.
@@ -1411,6 +1832,24 @@ impl BranchStore {
                 for entry in tree.values().flatten() {
                     if let Some(object) = &entry.object {
                         roots.objects.insert(object.digest.clone());
+                    }
+                }
+            }
+        }
+        for candidate in self.merge_candidates_abs(home)? {
+            for tree in candidate.mounts.values() {
+                for entry in tree.values().flatten() {
+                    if let Some(object) = &entry.object {
+                        roots.objects.insert(object.digest.clone());
+                    }
+                }
+            }
+            for tree in candidate.conflicts.values() {
+                for conflict in tree.values() {
+                    for entry in [&conflict.base, &conflict.ours, &conflict.theirs].into_iter().flatten() {
+                        if let Some(object) = &entry.object {
+                            roots.objects.insert(object.digest.clone());
+                        }
                     }
                 }
             }

@@ -86,6 +86,8 @@
 
 分支重新准入仅允许把未找到的删除标记文件解释为空集合；其他打开、读取和解析错误都拒绝准入。生命周期扫描要求基底和覆盖目录实际存在，丢失任一所需根或遇到读取错误时，commit 必须在追加历史和发布 head 前失败并保留原状态。这些局部检查不代替不可变检查点闭包、分支写入者互斥、运行中撤回和根感知 GC 的完整验收。
 
+**版本服务（2026-12-08）。** `BranchStore` 新增 `fork_abs`、`merge_abs`、`merge_candidate_abs` 与 `promote_abs`。fork 只改写新分支的身份和父链接，复用不可变对象；merge 按累积覆盖层做三方合并，双侧不同修改保留为带双方 Exact entry 的 candidate，不移动 head；无冲突 candidate 显式 promote 后才追加新节点。candidate 引用的对象进入 GC roots，discard 不删除 candidate。有限 child 通过 `workspace.version` 调用 fork/checkpoint/diff/merge/promote/discard；分支、挂载基底与 checkpoint mount 来自宿主配置，child 不能传绝对路径，越权分支、缺理由或超预算调用被拒绝，armed mutation 恢复时不重放。
+
 ## 工件、调用与资源生命周期
 
 执行依据真实模块字节、实际 imports/exports 和运行时提供的 ABI。清单声明不能使一个不支持的 import 成为已实现能力；宿主同名程序、native 子进程或远程工具不能冒充模块内执行。
