@@ -42,7 +42,7 @@ use std::sync::Arc;
 
 use crate::cognition_task::{
     JudgementEvidence, adoption_decision, adoption_evidence, adoption_method,
-    evidence_refusal_code, judgement_enable,
+    evidence_refusal_code, judgement_enable, seal_cognition_content,
 };
 
 const JUDGE_CONTRACT: &[u8] = b"shenko.cognition.unit.judge/v1: records how one exact installed cognition unit version was judged and which of this installation's own trial attempts or observations the judgement cites; it never installs, rewrites, supersedes or re-enables a version by itself";
@@ -275,8 +275,96 @@ impl CognitionJudgeHandler {
             .context("the judged version left the installation before it could be read back")
     }
 
+    /// The attitude this judgement leaves, or the refusal of it.
+    ///
+    /// Judging an installed unit is the subject changing what it offers
+    /// itself, so it leaves a reason-bearing attitude record
+    /// (cognition-units spec §57.9). The content the attitude
+    /// points at is the judged version's own bytes, so the row names the exact
+    /// artifact the decision was about. A judgement that states no reason is
+    /// refused at the write boundary: no row is written, and the refusal is
+    /// reported instead of being folded into a silent success.
+    fn attitude(
+        &self,
+        agent_id: EntityId,
+        frozen: &FrozenJudge,
+        artifact: &Digest,
+    ) -> serde_json::Value {
+        use shenko_store::atoms::{AttitudeDraft, ContentWrite};
+        use shenko_types::cognition::{AdoptionTarget, AttitudeConfidence, ReasonPointer};
+
+        let bytes = match self.catalog.version_bytes(&frozen.unit_id, &frozen.revision, artifact) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return serde_json::json!({
+                    "status": "refused",
+                    "code": "attitude_content_unavailable",
+                    "message": format!("{error:#}"),
+                })
+            }
+        };
+        let mut reasons = Vec::new();
+        if let Some(reason) = frozen
+            .notes
+            .as_deref()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+        {
+            match seal_cognition_content(&self.store, reason.as_bytes(), "text/plain") {
+                Ok(digest) => reasons.push(ReasonPointer::content(digest)),
+                Err(error) => {
+                    return serde_json::json!({
+                        "status": "refused",
+                        "code": "attitude_reason_unsealed",
+                        "message": format!("{error:#}"),
+                    })
+                }
+            }
+        }
+        let confidence = frozen
+            .confidence
+            .and_then(AttitudeConfidence::stated)
+            .unwrap_or(AttitudeConfidence::Unknown);
+        let draft = AttitudeDraft::adoption(
+            AdoptionTarget::unit(frozen.unit_id.clone()).with_version(frozen.revision.clone()),
+            reasons,
+            confidence,
+        );
+        match self.store.record_self_modification_attitude(
+            agent_id,
+            ContentWrite::new(bytes, "application/octet-stream"),
+            draft,
+        ) {
+            Ok(recorded) => serde_json::json!({
+                "status": "recorded",
+                "attitude_id": recorded.attitude.attitude_id,
+                "digest": recorded.attitude.digest,
+                "role": recorded.attitude.role.kind(),
+                "reasons": recorded.attitude.reasons.len(),
+            }),
+            Err(refusal) => serde_json::json!({
+                "status": "refused",
+                "code": refusal.code(),
+                "message": refusal.to_string(),
+            }),
+        }
+    }
+
     /// Record the frozen judgement and answer with the authority's own facts.
-    fn judge(&self, frozen: &FrozenJudge) -> Result<serde_json::Value> {
+    fn judge(&self, agent_id: EntityId, frozen: &FrozenJudge) -> Result<serde_json::Value> {
+        let adopted = frozen.decision == AdoptionDecision::Adopted;
+        if adopted
+            && frozen
+                .notes
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+        {
+            return Err(shenko_store::atoms::SelfModificationRefusal::ReasonRequired {
+                role: "adoption",
+            }
+            .into());
+        }
         let target = self.target(frozen)?;
         let artifact = Digest(target.artifact_digest.clone());
         self.catalog.record_adoption(
@@ -291,11 +379,26 @@ impl CognitionJudgeHandler {
             frozen.enable,
         )?;
         let facts = self.read_back(frozen, &artifact.0)?;
+        let attitude = if adopted {
+            let attitude = self.attitude(agent_id, frozen, &artifact);
+            if attitude["status"] == "refused" {
+                anyhow::bail!(
+                    "self-modification attitude was not recorded: {}",
+                    attitude["message"].as_str().unwrap_or("unknown refusal")
+                );
+            }
+            attitude
+        } else {
+            serde_json::json!({
+                "status": "not_applicable",
+                "reason": "the judgement does not adopt a unit version",
+            })
+        };
         let units = self.catalog.units()?;
         if let Some(self_knowledge) = self.self_knowledge.as_ref() {
             self_knowledge.refresh_cognition_units(&units);
         }
-        Ok(verdict(frozen, &facts, true, None))
+        Ok(verdict(frozen, &facts, true, None, attitude))
     }
 
     fn operation_parts(
@@ -446,8 +549,9 @@ impl CognitionJudgeHandler {
         operation: &OperationRecord,
         attempt: &AttemptRecord,
         frozen: &FrozenJudge,
+        agent_id: EntityId,
     ) -> Result<OperationRecord> {
-        match self.judge(frozen) {
+        match self.judge(agent_id, frozen) {
             Ok(result) => self.record(operation, attempt, result, OperationOutcome::Succeeded, EffectStatus::Complete),
             Err(error) => {
                 let result = serde_json::json!({
@@ -478,6 +582,7 @@ impl CognitionJudgeHandler {
                 && invocation.task.definition_version == 1,
             "cognition_judge_task_identity_mismatch"
         );
+        let agent_id = invocation.task.agent_id;
         let frozen = self.freeze(std::mem::take(&mut invocation.input))?;
         let input_ref = self.seal(&frozen, "cognition-judge-frozen-input")?;
         let (mut operation, mut attempt) = self.operation_parts(&invocation, input_ref)?;
@@ -488,7 +593,7 @@ impl CognitionJudgeHandler {
         )? {
             return Ok(existing);
         }
-        self.observe(&operation, &attempt, &frozen)
+        self.observe(&operation, &attempt, &frozen, agent_id)
     }
 }
 
@@ -526,6 +631,7 @@ fn verdict(
     facts: &CognitionUnit,
     recorded_now: bool,
     reason: Option<&str>,
+    attitude: serde_json::Value,
 ) -> serde_json::Value {
     serde_json::json!({
         "schema_version": 1,
@@ -557,6 +663,7 @@ fn verdict(
             .is_some_and(|adoption| adoption.evidence_verified),
         "recorded_now": recorded_now,
         "reason": reason,
+        "attitude": attitude,
     })
 }
 
@@ -606,6 +713,7 @@ impl NativeTaskHandler for CognitionJudgeHandler {
         {
             return Ok(operation);
         }
+        let agent_id = task.agent_id;
         let frozen = self.frozen(&operation)?;
         let target = match self.target(&frozen) {
             Ok(target) => target,
@@ -629,14 +737,23 @@ impl NativeTaskHandler for CognitionJudgeHandler {
         };
         match target.adoption.as_ref() {
             Some(recorded) if same_judgement(recorded, &frozen) => {
-                let result = verdict(&frozen, &target, false, Some("the installation already holds this judgement"));
+                let result = verdict(
+                    &frozen,
+                    &target,
+                    false,
+                    Some("the installation already holds this judgement"),
+                    serde_json::json!({
+                        "status": "not_written",
+                        "reason": "the installation already holds this judgement; nothing was recorded again",
+                    }),
+                );
                 self.record(&operation, &attempt, result, OperationOutcome::Succeeded, EffectStatus::Complete)
             }
             None => {
                 // Nothing was recorded for this version: applying the frozen
                 // judgement now adds the one fact the original attempt asked
                 // for and replaces nobody's decision.
-                let result = match self.judge(&frozen) {
+                let result = match self.judge(agent_id, &frozen) {
                     Ok(result) => result,
                     Err(error) => serde_json::json!({
                         "schema_version": 1,

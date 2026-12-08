@@ -733,3 +733,9 @@ Provider 可自动依赖以下分别可安装、可查阅的单元，命名为�
 - **封口与修订**：解析后的 `ProviderCompatProfile`、字段来源与映射摘要在派发前冻结进 `ProviderProfile` 与 `RequestSeal.provider_wire_profile`；调整 compat 配置必须生成新的 binding revision 与 `request_id`（`supersedes_request_id`），不得在重试或恢复时改写已封口请求的 wire 语义。
 - **原文保真与 `native.*` 优先**：显式 `native.{ninfer,strata,vllm,1cat}` 字段原样透传；若与 compat 投影冲突，在封口前显式报错而非静默丢弃。原始响应体、SSE 帧、reasoning 原文与错误体保持逐字节可查；缺失的 usage/cache-read 字段保持 `None`/`unknown`，不得填成 `0`。对 `§47.4` 禁止参数的显式调用方意图仍返回结构化 capability mismatch。
 - **计价 effort 边界**：`profile_default` 方言默认不得用于计价 `EffortLevel` 准入；计价 effort 映射继续受 [quota-resources.md#quota-compat-effort-boundary-20261129](quota-resources.md#quota-compat-effort-boundary-20261129) 约束。
+
+### 容量来源诊断与谨慎启动
+
+`GET /api/capacity` 读取 broker 的真实物理域，分别报告 configured compute、强制执行限额、保守余量、后端当前有效槽位、compute 占用与未知欠账、KV 容量及占用、容量来源和 hard-guarantee 状态。没有附着 broker 时返回 `unavailable` 与空域列表；未知容量保持 `null`，不显示为 0 或无限大。估计置信区间没有实测下界/上界时保持 `null`，只说明保守余量政策。
+
+`Estimated` compute 与 KV 准入限额保留 25% 余量，`Measured` 与 `Configured` 不改变硬上限。compute 或 KV 容量未知时，第一次准入启动 300 秒谨慎窗口：窗口内最多一个并发请求；窗口结束仍未知则拒绝新准入，直到真实容量证据到达。诊断面分别显示 pending、active、window_expired、截止时间与原因。

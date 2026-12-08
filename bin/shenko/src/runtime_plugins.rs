@@ -291,6 +291,7 @@ pub(crate) async fn install_native_definitions(
     // Its editor/root stay fixed for this process; a changed Node record is
     // adopted on the next start, alongside the next child's tool catalog.
     crate::workspace_tools::install(supervisor, store, data_dir).await?;
+    crate::version_service::install(supervisor, store, data_dir).await?;
     // Real named-WASM-tool execution: wasi.exec resolves this
     // installation's own unit inventory and runs their verified
     // artifact bytes in the real WasmRuntime under the home mounts.

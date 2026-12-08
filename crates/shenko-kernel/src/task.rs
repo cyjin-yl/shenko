@@ -170,6 +170,13 @@ pub trait NativeTaskHandler: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// Optional implementation-authored detail for the selected capability's
+    /// three-layer usability package. The registry still supplies the stable
+    /// index and schema identity when this is absent.
+    fn capability_usability(&self, _capability_id: &str) -> Option<shenko_types::plugin_runtime::CapabilityUsability> {
+        None
+    }
+
     /// The egress this definition performs while it is installed, one
     /// declaration per capability it offers.
     ///

@@ -14,7 +14,6 @@ shenko-store = { path = "../shenko-store" }
 shenko-broker = { path = "../shenko-broker" }
 shenko-quota = { path = "../shenko-quota" }
 shenko-context-policy = { path = "../shenko-context-policy", features = ["store"] }
-shenko-awareness-core = { path = "../shenko-awareness-core" }
 # The pluggable memory-intervention policy and its contribution producer.
 shenko-memory = { path = "../shenko-memory" }
 blake3 = { workspace = true }
@@ -40,6 +39,7 @@ futures = { workspace = true }
 # so the lock file keeps one HTTP stack.
 reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
 [dev-dependencies]
+shenko-awareness-core = { path = "../shenko-awareness-core" }
 base64 = { workspace = true }
 crc32fast = "1"
 shenko-kernel = { path = "../shenko-kernel" }

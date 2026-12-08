@@ -592,6 +592,96 @@ impl Node {
                 })),
             "versions": facts,
             "removed": removed,
+            "chain": self.unit_version_chain(unit_id)?,
+        }))
+    }
+
+    /// The append-only chain of version nodes this node recorded for one unit.
+    ///
+    /// It is read in the order the nodes were appended, so a rollback is a
+    /// visible node on the chain instead of a pointer that moved back over
+    /// the history (cognition-units spec §51.4).
+    pub(super) fn unit_version_chain(&self, unit_id: &str) -> Result<Vec<Value>> {
+        let mut statement = self.conn.prepare(
+            "SELECT seq,revision,artifact_digest,imported_at FROM unit_version_history \
+             WHERE unit_id=?1 ORDER BY seq",
+        )?;
+        let rows = statement.query_map([unit_id], |row| {
+            Ok(json!({
+                "seq": row.get::<_, i64>(0)?,
+                "revision": row.get::<_, String>(1)?,
+                "artifact_digest": row.get::<_, String>(2)?,
+                "at": row.get::<_, String>(3)?,
+            }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Return to a retained version of one unit as an append-only chain step.
+    ///
+    /// The chain grows: one node whose content is the historical version's own
+    /// record is appended, and the installation pointer advances to that node.
+    /// No retained version, artifact, edge, observation, trial or adoption is
+    /// deleted or rewritten, and `enabled` stays the installation fact it
+    /// already was. Why the subject returns is its attitude record, not an
+    /// installation column.
+    pub(super) fn unit_rollback_version(
+        &mut self,
+        unit_id: &str,
+        revision: &str,
+        artifact_digest: &Digest,
+    ) -> Result<Value> {
+        ensure!(!self.failed, "Node is in failed state");
+        let tx = crate::installation::begin_write(&mut self.conn, self.installation.as_ref())?;
+        let current: Option<(String, String, i64)> = tx
+            .query_row(
+                "SELECT revision,artifact_digest,enabled FROM unit_current WHERE unit_id=?1",
+                [unit_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let (current_revision, current_digest, enabled) = current
+            .context("UNIT_ROLLBACK_MISSING: unit is not installed on this node")?;
+        ensure!(
+            current_revision != revision || current_digest != artifact_digest.0,
+            "UNIT_ROLLBACK_CURRENT: the named version is already the one this node offers"
+        );
+        let retained: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM unit_versions \
+             WHERE unit_id=?1 AND revision=?2 AND artifact_digest=?3)",
+            params![unit_id, revision, artifact_digest.0],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            retained,
+            "UNIT_ROLLBACK_NOT_RETAINED: the named version is not retained on this node"
+        );
+        let at = now();
+        // The step is appended, never applied over an existing node: the
+        // historical version's own record is copied forward and the object it
+        // names is reused by content address.
+        let appended = tx.execute(
+            "INSERT INTO unit_version_history(unit_id,revision,artifact_digest,imported_at,data) \
+             SELECT unit_id,revision,artifact_digest,?4,data FROM unit_versions \
+             WHERE unit_id=?1 AND revision=?2 AND artifact_digest=?3",
+            params![unit_id, revision, artifact_digest.0, at],
+        )?;
+        tx.execute(
+            "UPDATE unit_current SET revision=?2,artifact_digest=?3,updated_at=?4 WHERE unit_id=?1",
+            params![unit_id, revision, artifact_digest.0, at],
+        )?;
+        let selection_revision = bump_unit_selection_revision(&tx, unit_id)?;
+        tx.commit()?;
+        Ok(json!({
+            "unit_id": unit_id,
+            "revision": revision,
+            "artifact_digest": artifact_digest,
+            "rolled_back": true,
+            "previous": {"revision": current_revision, "artifact_digest": current_digest},
+            "enabled": enabled != 0,
+            "chain_step_appended": appended,
+            "selection_revision": selection_revision,
+            "note": "the chain gained a node naming the retained version; no version, artifact or record was deleted or rewritten",
         }))
     }
 

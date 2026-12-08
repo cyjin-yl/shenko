@@ -211,13 +211,22 @@
    "confidence": "high",
    "evidence": [
     "crates/shenko-seed/src/bootstrap.rs:113 pub enum CheckpointLevel { FilesAndMetadata } (live WASM memory, model KV and sockets explicitly not captured); :257 pub struct HomeDamage; :978 pub fn validate_home_for_exec",
-    "crates/shenko-seed/src/bootstrap.rs recover_damaged_home — restores the latest published closure, resumes an interrupted restore from its recorded intent, then re-prepares the home automatically at bootstrap",
+    "crates/shenko-seed/src/bootstrap.rs recover_damaged_home — resumes a valid interrupted intent, verifies journal candidates newest-first, selects Latest or LastKnownGood within SeedConfig.recovery_max_closure_attempts (default 2, range 1..=8), then falls back to a retained factory home",
     "crates/shenko-update/src/slots.rs:32 pub struct SlotLayout (A/B slot layout)",
-    "tests: crates/shenko-seed/tests/home_checkpoint_recovery.rs:177 lost_persistent_home_is_restored_from_the_published_closure, :286 damage_without_a_published_closure_stays_unrecovered, :325 corrupt_closure_refuses_the_restore_and_keeps_the_damage, :423 an_interrupted_restore_resumes_the_closure_its_intent_names; tests/home_recovery.rs:269 exec_admission_refuses_an_unfinished_home_and_names_losses",
-    "no health-check classification (core dead / single worker crash / bad package / read-only filesystem / external service unreachable), no failure-threshold policy and no last-known-good -> factory fallback chain exists"
+    "tests: crates/shenko-seed/tests/home_checkpoint_recovery.rs covers lost-home restore, no-closure factory, corrupt-closure factory, LKG fallback, configured attempt bound, unreadable restore intent, interrupted-intent resume, symlink refusal and invalid bounds; tests/home_recovery.rs exec_admission_refuses_an_unfinished_home_and_names_losses",
+    "crates/shenko-wasm/src/checkpoint.rs id and abandon_pending_restore retain content identity and unusable intents; bootstrap appends recovery-receipts.jsonl with selection and failed stages, while factory-backups and abandoned-restores retain original bytes"
    ],
-   "acceptance_cases": [],
-   "gap": "Needs the §10.4 recovery ladder — failure classification, a configured failure threshold, and a last-known-good then factory fallback — because today a damaged home with no published closure stays unrecovered instead of reaching an initial bootable environment."
+   "acceptance_cases": [
+    "crates/shenko-seed/tests/home_checkpoint_recovery.rs#lost_persistent_home_is_restored_from_the_published_closure",
+    "crates/shenko-seed/tests/home_checkpoint_recovery.rs#damage_without_a_published_closure_reaches_a_retained_factory_home",
+    "crates/shenko-seed/tests/home_checkpoint_recovery.rs#corrupt_closure_is_classified_before_factory_fallback",
+    "crates/shenko-seed/tests/home_checkpoint_recovery.rs#a_corrupt_latest_closure_falls_back_to_the_last_known_good",
+    "crates/shenko-seed/tests/home_checkpoint_recovery.rs#the_configured_attempt_bound_can_force_factory_instead_of_lkg",
+    "crates/shenko-seed/tests/home_checkpoint_recovery.rs#an_unreadable_restore_intent_is_retained_and_recovery_continues",
+    "crates/shenko-seed/tests/home_checkpoint_recovery.rs#an_interrupted_restore_resumes_the_closure_its_intent_names",
+    "crates/shenko-seed/tests/home_checkpoint_recovery.rs#recovery_attempt_bounds_are_rejected_outside_the_supported_range"
+   ],
+   "gap": "The home checkpoint recovery ladder is implemented and natively verified. Broader §10.4 health-check classification for core death, worker crash, bad package, read-only filesystem and unreachable external services remains outside this slice."
   },
   {
    "id": "R013",
@@ -1115,10 +1124,18 @@
     "crates/shenko-broker/src/kv.rs:798 AutomaticKvPolicy::plan returns RetentionGuarantee::Advisory and claims no share when capacity_units is None",
     "crates/shenko-broker/src/broker.rs:1557 fn parse_broker_max_concurrent (unset -> AdmissionController::nominal() = Estimated)",
     "crates/shenko-ui/src/api.rs:59 fn InferenceStatus::capacity -> static \"unprobed\"/\"blocked\"; bin/shenko/src/cli_dispatch.rs:299 prints seed ModelCapacity::Unprobed (crates/shenko-seed/src/bootstrap.rs:358)",
-    "tests: crates/shenko-broker/tests/kv_capability.rs (discover_kv_capacity cases; observed_kv_units None for unrecognised documents), crates/shenko-broker/tests/kv_unknown_read.rs"
+    "crates/shenko-broker/src/resource.rs DomainCapacityDiagnostic and BrokerHandle::capacity_diagnostics expose configured compute, enforced limit, headroom, effective slots, occupancy/debt, KV capacity/occupancy, provenance, estimate interval and cautious-start state",
+    "GET /api/capacity reads the live BrokerHandle; no attached broker is unavailable with an empty domain list, and unknown values remain null",
+    "crates/shenko-broker/src/admission.rs admission_limit and crates/shenko-broker/src/kv.rs admission_capacity_units keep 25% headroom for Estimated compute/KV; Measured and Configured hard limits are unchanged",
+    "unknown compute or KV starts a 300-second one-slot cautious window; expiry while unknown refuses new admission, and diagnostics report pending/active/expired with effective slots"
    ],
-   "acceptance_cases": [],
-   "gap": "No surface displays the discovered capacity with its provenance: the §13.3 diagnostics page (configurable caps, estimation confidence interval, backend effective slots, current occupancy, unknown shown as unknown) does not exist and UI/CLI report only a static \"unprobed\"/\"blocked\"; there is also no conservative estimate tier for the residency pool and no \"capacity unknown\" cautious-start mode (low concurrency plus limited hot context adjusted on cache hit, latency, memory pressure and observable rejections)."
+   "acceptance_cases": [
+    "crates/shenko-broker/src/resource.rs#estimated_capacity_keeps_twenty_five_percent_headroom",
+    "crates/shenko-broker/src/resource.rs#unknown_kv_starts_cautiously_for_one_slot_and_one_window",
+    "crates/shenko-broker/src/resource.rs#diagnostics_preserve_all_four_capacity_provenances",
+    "crates/shenko-ui/src/routes.rs#capacity_without_a_live_broker_is_unavailable_not_zero"
+   ],
+   "gap": "The live diagnostic read model, conservative Estimated compute/KV admission and bounded unknown-capacity cautious startup are implemented and natively verified. A statistical estimate confidence interval is still null because none was measured; adaptive hot-context tuning from cache hits, latency, memory pressure and rejections remains outside this slice."
   },
   {
    "id": "R065",
@@ -1286,10 +1303,27 @@
     "installable: bin/shenko/src/plugin_root/control.rs wasi.plugin.control install/inspect/retire, crates/shenko-node/src/units.rs (single installation authority), bin/shenko/src/capability_growth.rs build/install backend",
     "discoverable: crates/shenko-awareness-core/src/self_knowledge.rs:380 self://runtime/capabilities (live registry view), crates/shenko-exec-host/src/node_capabilities_task.rs:322 node.capabilities.query, bounded paged disclosure in crates/shenko-awareness-core/src/cognition.rs, external MCP/Skill units discoverable via cognition.unit.list/read (docs/specs/ecosystem-adapters.md:60-64)",
     "learnable: crates/shenko-exec-host/src/cognition_task.rs:1094 cognition.unit.write with derived_from and source_verified (docs/specs/cognition-units.md:164-178), crates/shenko-compat/src/usage.rs compat.usage.digest (observations_only)",
-    "correct use measured on requests that do not name the plugin: crates/shenko-exec-host/tests/seat_fleet_behavior.rs (3/3 installed vs 0/3 absent; unrelated-task trials avoid the handler), crates/shenko-exec-host/tests/awareness_efficacy.rs (12 held-out scenarios, accepted:false), crates/shenko-compat-mcp/tests/learning_efficacy.rs (6 repetitions, held-out slots retained)"
+    "correct use measured on requests that do not name the plugin: crates/shenko-exec-host/tests/seat_fleet_behavior.rs (3/3 installed vs 0/3 absent; unrelated-task trials avoid the handler), crates/shenko-exec-host/tests/awareness_efficacy.rs (12 held-out scenarios, accepted:false), crates/shenko-compat-mcp/tests/learning_efficacy.rs (6 repetitions, held-out slots retained)",
+    "state read model: crates/shenko-types/src/plugin_runtime.rs ModelVerification and CapabilityView.model_verification; crates/shenko-types/src/agent.rs AgentCapability.health/model_verification; legacy records default to installed/unverified",
+    "crates/shenko-kernel/src/runtime.rs set_capability_model_verification requires a live registration token, a non-empty content-addressed ObjectRef and nonzero rubric version; replacement invalidates the old token; agent_capabilities projects provider health under one registry snapshot",
+    "crates/shenko-awareness-core/src/self_knowledge.rs renders discoverability, health and model evidence separately; crates/shenko-subject/src/child.rs native help includes the model-verification limitation and recovery boundary",
+    "bin/shenko/src/plugin_root/control.rs status reports installed, discoverable, health and aggregate model_verification; live identity match is healthy, runtime absent/mismatch is degraded, retired is unavailable",
+    "crates/shenko-types/src/plugin_runtime.rs CapabilityUsability plus NativeTaskHandler::capability_usability lets implementations author applicability, exclusions, limits and recovery; crates/shenko-subject/src/child.rs combines it with the stable index and schema identity",
+    "crates/shenko-exec-host/src/memory_task.rs publishes native.memory.query with authored own-memory applicability, read-only limits, preview limits and no-audience-ACL recovery",
+    "crates/shenko-types/src/plugin_runtime.rs PluginModelRubric/Observation/Evaluation and crates/shenko-kernel/src/plugin_model_eval.rs enforce complete sealed observations and compute discover recall, misuse, schema validity, end-to-end success, retries, calls, prefill, latency and resource cost",
+    "docs/evaluation/plugin-model/memory-query-v1.json provides Chinese+English use/avoid cases with near misses, missing prerequisites, old documentation, a late stage and 32/64 distractors"
    ],
-   "acceptance_cases": [],
-   "gap": "§18.2's install-state ladder is not modelled (no healthy/degraded/verified-for-model states: provider health stays \"installed\" per bin/shenko/src/plugin_root/control.rs and units only carry enabled/candidate/adopted plus empirical), native plugins expose only a short prompt_section instead of the three-layer usability package, and §18.5's evaluation scale is missing (no Chinese+English natural-task sets with near-miss negatives, missing preconditions, old-version docs, long-task late stages and dozens/hundreds of distractor plugins, and no discover-recall/misuse/schema-validity/end-to-end/retry/prefill/latency/cost metric set)."
+   "acceptance_cases": [
+    "crates/shenko-kernel/tests/capability_state.rs#legacy_capability_records_keep_installed_and_unverified_defaults",
+    "crates/shenko-kernel/tests/capability_state.rs#installed_healthy_discoverable_and_model_verified_are_distinct",
+    "crates/shenko-awareness-core/src/self_knowledge.rs#capability_index_separates_health_discovery_and_model_evidence",
+    "bin/shenko/src/plugin_root/control.rs#installation_is_not_model_verification",
+    "crates/shenko-exec-host/src/memory_task.rs#memory_query_declares_its_applicability_limits_and_recovery",
+    "crates/shenko-kernel/tests/plugin_model_eval.rs#complete_natural_task_receipts_compute_all_required_metrics",
+    "crates/shenko-kernel/tests/plugin_model_eval.rs#misuse_missing_receipts_and_empty_evidence_cannot_pass",
+    "crates/shenko-kernel/tests/plugin_model_eval.rs#rubric_requires_both_locales_and_the_named_edge_classes"
+   ],
+   "gap": "Installation, discovery, health and evidence-bound model verification are distinct. Authored three-layer usability and a complete deterministic rubric scorer now exist, with memory.query as the first authored capability and a Chinese/English rubric. Remaining: run the rubric on a real served model, retain actual evidence, migrate other capabilities to authored usability, and add any missing layered controls. No plugin is marked verified-for-model by this slice."
   },
   {
    "id": "R076",

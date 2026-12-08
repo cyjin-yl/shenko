@@ -845,6 +845,20 @@ impl NativeChildService {
             .collect()
     }
 
+    /// The exact registered descriptors, including implementation and role
+    /// identity, for self-knowledge contract answers.
+    pub fn installed_descriptors(&self) -> Vec<NativeTaskDescriptor> {
+        let registry = self.registry.read();
+        registry
+            .current
+            .iter()
+            .filter_map(|((kind, version), digest)| {
+                let registered = registry.handlers.get(&(kind.clone(), *version, digest.clone()))?;
+                Some(registered.descriptor.clone())
+            })
+            .collect()
+    }
+
     /// The runtime handle a finite model child receives. It is this very
     /// service, so a child calls the same registered handlers the subject
     /// can delegate to, with the same authority and the same ledger.
@@ -1900,26 +1914,43 @@ fn register_native_definition(
         // usability package: what the capability is for, when it
         // applies and where its own limits are. The text comes from the
         // installed implementation, not from a product feature list.
+        let (applies_when, does_not_apply_when, mut limitations, recovery) =
+            match handler.capability_usability(&declaration.capability_id) {
+                Some(usability) => (
+                    usability.applies_when,
+                    usability.does_not_apply_when,
+                    usability.limitations,
+                    usability.recovery,
+                ),
+                None => (
+                    vec![format!(
+                        "the definition {}@{} is installed in this runtime",
+                        descriptor.kind, descriptor.definition_version
+                    )],
+                    vec![format!("the definition {} is not installed", descriptor.kind)],
+                    Vec::new(),
+                    None,
+                ),
+            };
+        limitations.push(
+            "registration and successful example calls do not prove natural-task model usability; model_verification stays unverified until rubric evidence exists".into(),
+        );
         let help = runtime
             .register_help(shenko_kernel::runtime::HelpRegistration {
                 capability_id: declaration.capability_id.clone(),
                 version: declaration.version.clone(),
                 purpose: declaration.description.clone(),
                 key_methods: declaration.usage.clone().into_iter().collect(),
-                applies_when: vec![format!(
-                    "the definition {}@{} is installed in this runtime",
-                    descriptor.kind, descriptor.definition_version
-                )],
-                does_not_apply_when: vec![format!(
-                    "the definition {} is not installed",
-                    descriptor.kind
-                )],
+                applies_when,
+                does_not_apply_when,
                 schema_help: Some(format!(
                     "native task definition {} schema version {}",
                     descriptor.kind, descriptor.definition_version
                 )),
-                limitations: Vec::new(),
-                recovery: None,
+                limitations,
+                recovery: recovery.or(Some(
+                    "inspect the original operation and implementation evidence; never replay an unknown external effect".into(),
+                )),
                 implementation: implementation.clone(),
             })
             .map_err(std::io::Error::other)?;

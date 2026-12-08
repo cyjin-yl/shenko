@@ -14,8 +14,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use shenko_awareness_core::{CAP_IDLE_PERCEPTION, CAP_SUBJECT_FRAME, CapabilityUnit, CognitionCatalog};
+use shenko_awareness_core::{CapabilityUnit, CognitionCatalog};
 use shenko_node::Node;
+use shenko_types::cognition::{CAP_IDLE_PERCEPTION, CAP_SUBJECT_FRAME};
 use shenko_types::ids::EntityId;
 
 /// A scratch installation directory for one case.

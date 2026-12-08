@@ -310,6 +310,9 @@ impl Fixture {
             "method": method,
             "evidence": evidence,
         });
+        if decision == "adopt" {
+            input["notes"] = serde_json::json!("fixture judgement reason");
+        }
         if let Some(enable) = enable {
             input["enable"] = serde_json::json!(enable);
         }
@@ -338,7 +341,7 @@ impl Fixture {
         decision: &str,
         evidence: Vec<serde_json::Value>,
     ) -> Result<(TaskRecord, EntityId)> {
-        let input = serde_json::json!({
+        let mut input = serde_json::json!({
             "unit_id": unit_id,
             "revision": revision,
             "artifact_digest": artifact,
@@ -346,6 +349,9 @@ impl Fixture {
             "method": "sandbox_comparison",
             "evidence": evidence,
         });
+        if decision == "adopt" {
+            input["notes"] = serde_json::json!("fixture judgement reason");
+        }
         let frozen = self.judge.freeze(input.clone()).expect("judge freeze");
         let input_ref = self
             .judge

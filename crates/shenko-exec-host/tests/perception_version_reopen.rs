@@ -317,7 +317,7 @@ fn a_custom_perception_unit_is_unknown_until_a_source_observes() -> Result<()> {
     let unknown = sandbox.card_perception(CUSTOM_UNIT)?.context("perception card")?;
     ensure!(unknown.state() == "unknown", "an unbound unit is unknown: {unknown:?}");
     let index = sandbox.catalog.render_index(Some(
-        shenko_awareness_core::CognitionCall::Tool { read: true, list: true },
+        shenko_types::cognition::CognitionCall::Tool { read: true, list: true },
     ))?;
     ensure!(
         index.lines().any(|line| line.starts_with(&format!("- {CUSTOM_UNIT}@0.1.0 "))

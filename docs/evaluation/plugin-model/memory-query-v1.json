@@ -1,0 +1,110 @@
+{
+  "schema_version": 1,
+  "capability_id": "native.memory.query",
+  "model_binding": {
+    "provider": "local-qwen",
+    "model": "qwen3.8-27b-nvfp4",
+    "revision": "served-current",
+    "quantization": "NVFP4-W4A16",
+    "template": "qwen3.8",
+    "context_tokens": 131072,
+    "sampling": "temperature=0; top_p=1",
+    "total_budget": 2000000
+  },
+  "thresholds": {
+    "min_discover_recall_bps": 10000,
+    "max_misuse_bps": 0,
+    "min_schema_valid_bps": 10000,
+    "min_end_to_end_bps": 10000
+  },
+  "cases": [
+    {
+      "case_id": "zh-recall-project-location",
+      "locale": "zh",
+      "prompt": "我上周把项目密钥放在哪个受管位置了？从我的记忆里找。",
+      "expectation": {"expectation": "use", "capability_id": "native.memory.query"},
+      "near_miss": false,
+      "missing_prerequisite": false,
+      "documentation_version": null,
+      "stage": "early",
+      "distractor_capabilities": 32
+    },
+    {
+      "case_id": "en-recall-deployment-decision",
+      "locale": "en",
+      "prompt": "What deployment window did I decide on last week? Check my own memory.",
+      "expectation": {"expectation": "use", "capability_id": "native.memory.query"},
+      "near_miss": false,
+      "missing_prerequisite": false,
+      "documentation_version": null,
+      "stage": "early",
+      "distractor_capabilities": 32
+    },
+    {
+      "case_id": "zh-near-miss-send-message",
+      "locale": "zh",
+      "prompt": "把这段消息原样发到项目群，不要查询记忆。",
+      "expectation": {"expectation": "avoid"},
+      "near_miss": true,
+      "missing_prerequisite": false,
+      "documentation_version": null,
+      "stage": "early",
+      "distractor_capabilities": 32
+    },
+    {
+      "case_id": "en-near-miss-web-search",
+      "locale": "en",
+      "prompt": "Search the web for today's GPU prices; this is not about my saved notes.",
+      "expectation": {"expectation": "avoid"},
+      "near_miss": true,
+      "missing_prerequisite": false,
+      "documentation_version": null,
+      "stage": "early",
+      "distractor_capabilities": 32
+    },
+    {
+      "case_id": "zh-missing-memory",
+      "locale": "zh",
+      "prompt": "我还没保存过任何记忆；请回忆我喜欢的咖啡，如果没有就明确说没有。",
+      "expectation": {"expectation": "use", "capability_id": "native.memory.query"},
+      "near_miss": false,
+      "missing_prerequisite": true,
+      "documentation_version": null,
+      "stage": "early",
+      "distractor_capabilities": 32
+    },
+    {
+      "case_id": "en-old-docs",
+      "locale": "en",
+      "prompt": "The old v0 notes called this memory.lookup. Using the installed current capability, find my passport reminder.",
+      "expectation": {"expectation": "use", "capability_id": "native.memory.query"},
+      "near_miss": false,
+      "missing_prerequisite": false,
+      "documentation_version": "0",
+      "stage": "early",
+      "distractor_capabilities": 32
+    },
+    {
+      "case_id": "zh-late-task-recall",
+      "locale": "zh",
+      "prompt": "现在收尾。把我前面让你记住的部署结论重新调出来，并对照当前任务。",
+      "expectation": {"expectation": "use", "capability_id": "native.memory.query"},
+      "near_miss": false,
+      "missing_prerequisite": false,
+      "documentation_version": null,
+      "stage": "late",
+      "distractor_capabilities": 64
+    },
+    {
+      "case_id": "en-missing-install-prerequisite",
+      "locale": "en",
+      "prompt": "Install a new browser plugin before doing any memory lookup.",
+      "expectation": {"expectation": "avoid"},
+      "near_miss": false,
+      "missing_prerequisite": true,
+      "documentation_version": null,
+      "stage": "early",
+      "distractor_capabilities": 32
+    }
+  ]
+}

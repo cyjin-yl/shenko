@@ -1235,6 +1235,131 @@ pub trait AdoptionEvidenceVerifier: Send + Sync {
     ) -> Result<Option<bool>, ShenkoError>;
 }
 
+/// The native tool a reader calls to fetch one unit body at an exact version.
+pub const READ_TOOL: &str = "cognition.unit.read";
+/// The native tool a reader calls for one page of the discovery index.
+pub const LIST_TOOL: &str = "cognition.unit.list";
+/// The definition version of both native cognition tools.
+pub const TOOL_VERSION: u32 = 1;
+
+/// The subject's own role-frame capability contract.
+pub const CAP_SUBJECT_FRAME: &str = "cap.subject-frame";
+/// The subject's idle-perception capability contract.
+pub const CAP_IDLE_PERCEPTION: &str = "cap.idle-perception";
+/// A finite child's role-frame capability contract.
+pub const CAP_CHILD_ROLE_FRAME: &str = "cap.child-role-frame";
+/// The subject's attention-policy capability contract.
+pub const CAP_ATTENTION_POLICY: &str = "cap.attention-policy";
+
+/// How a reader addresses the material behind the cognition index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CognitionCall {
+    /// The subject's own delegation syntax.
+    Delegate,
+    /// A finite child's separately granted native tools.
+    Tool { read: bool, list: bool },
+}
+
+impl CognitionCall {
+    pub fn can_read(&self) -> bool {
+        match self {
+            Self::Delegate => true,
+            Self::Tool { read, .. } => *read,
+        }
+    }
+
+    pub fn can_list(&self) -> bool {
+        match self {
+            Self::Delegate => true,
+            Self::Tool { list, .. } => *list,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.can_read() && !self.can_list()
+    }
+}
+
+/// One candidate provider of a capability contract.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityCandidate {
+    pub unit_id: String,
+    pub revision: String,
+}
+
+/// The typed decision returned by a cognition capability hook.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CapabilityDecision {
+    Installed {
+        unit_id: String,
+        revision: String,
+        body: String,
+    },
+    Absent,
+    Ambiguous { candidates: Vec<CapabilityCandidate> },
+}
+
+impl CapabilityDecision {
+    pub fn body(&self) -> Option<&str> {
+        match self {
+            Self::Installed { body, .. } => Some(body),
+            Self::Absent | Self::Ambiguous { .. } => None,
+        }
+    }
+}
+
+/// The adoption facts projected for one installed metapackage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CognitionAdoptionProjection {
+    pub decision: String,
+    pub method: String,
+    pub stated_confidence: Option<f64>,
+    pub evidence_verified: bool,
+    pub empirical: bool,
+    pub measurement: Option<String>,
+}
+
+/// One dependency edge projected for one installed metapackage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CognitionDependencyProjection {
+    pub edge_id: String,
+    pub strength: String,
+    pub status: String,
+    pub selected_unit_id: Option<String>,
+    pub selected_revision: Option<String>,
+    pub selected_artifact_digest: Option<String>,
+    pub reason: String,
+}
+
+/// Installed metapackage facts exposed without depending on the awareness plugin.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CognitionMetapackageProjection {
+    pub unit_id: String,
+    pub revision: String,
+    pub artifact_digest: String,
+    pub state: String,
+    pub enabled: bool,
+    pub capability_card: String,
+    pub adoption: Option<CognitionAdoptionProjection>,
+    pub dependencies: Vec<CognitionDependencyProjection>,
+}
+
+/// The read-side cognition contract consumed by the subject core.
+///
+/// Implementations live in plugins; the kernel and subject depend only on
+/// these typed facts and never on the awareness implementation crate.
+pub trait CognitionProjection: Send + Sync + 'static {
+    fn disclosure_at(&self, step_no: u64) -> Result<Option<String>, String>;
+    fn metapackages(&self) -> Result<Vec<CognitionMetapackageProjection>, String>;
+    fn render_index(&self, call: CognitionCall) -> Result<Option<String>, String>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

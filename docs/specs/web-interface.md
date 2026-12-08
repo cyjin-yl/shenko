@@ -1245,11 +1245,19 @@ observed load. The ten sampled frames and one browser/preference/viewport
 do not guarantee every load, browser or physical device.
 
 For UI-S12, this supplies bounded first-load and bootstrap-origin evidence.
-The script's one authored source, generated artifact identity and absence of
-an observed dark flash do not establish the broader requirement that all
-styles have one source and that every built style matches that source.
-UI-S12 remains `unverified`; R160 remains unsatisfied, and UI-S13/UI-S14 retain
-their separate accessibility and body/work/action reading obligations.
+`crates/shenko-ui/web/scripts/check-style-sources.mjs`  additionally compares
+the authored `app.css` copy and all three generated style artifacts with the
+bytes produced by the pinned Proto-UI CLI. The check passes on the current
+generation and a deliberate `app.css` artifact drift fails with both SHA-256
+values. This is a current-build byte check, not a claim about future builds.
+
+UI-S13 已有一次真实 `TimelineSurface` Chromium 观察：新提交内容产生一条
+30 字符的有界宣布；流式 token 不改变该宣布；后续提交只更新一次；相同提交
+身份重复渲染时 live region 突变数为 0；更新前后焦点保持在原按钮。浏览器为
+Chromium 156.0.8078.79，回执在
+`build/wave1/receipts/screen-reader-browser-20261208.json`。该观察不等于
+辅助技术、其他浏览器、物理设备或长期运行验收。UI-S14 的正文、作品与动作
+阅读锚点义务仍独立保留。
 
 Earlier failures remain in `pr293-frontend-t15-r1/receipt.json` (bundle write
 permission; no type check or tests ran),

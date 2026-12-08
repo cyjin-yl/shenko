@@ -1,7 +1,7 @@
 //! Cognition installation and native readers over the existing Node authority.
 use std::{path::Path, sync::Arc};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use tracing::info;
 
 use crate::{compat, node_sync, obelisk};
@@ -69,6 +69,12 @@ pub(crate) async fn install(
     let _cognition_catalog_plugin = supervisor
         .spawn(
             shenko_awareness_core::CognitionCatalogHost,
+            Arc::clone(&cognition),
+        )
+        .await?;
+    let _cognition_hook_plugin = supervisor
+        .spawn(
+            shenko_awareness_core::CognitionHookPlugin,
             Arc::clone(&cognition),
         )
         .await?;
@@ -160,6 +166,31 @@ pub(crate) async fn install(
         &native_child.installed_definitions(),
         &cognition.units()?,
     );
+    let contracts: Vec<shenko_awareness_core::SelfContractRecord> = native_child
+        .installed_descriptors()
+        .into_iter()
+        .map(|descriptor| -> Result<_> {
+            let contract_digest = shenko_types::object::Digest::blake3(
+                &serde_json::to_vec(&serde_json::json!({
+                    "kind": descriptor.kind,
+                    "definition_version": descriptor.definition_version,
+                    "role_revision": descriptor.role_revision,
+                    "authority_refs": descriptor.authority_refs,
+                }))
+                .context("native descriptor contract JSON")?,
+            );
+            Ok(shenko_awareness_core::SelfContractRecord {
+                capability_id: descriptor.kind.clone(),
+                contract: format!("self://runtime/contracts/{}", descriptor.kind),
+                contract_digest: contract_digest.0,
+                implementation: descriptor.implementation(),
+                documentation: vec![],
+                recovery: vec![],
+                conformance_cases: vec![],
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    self_knowledge.install_contracts(&contracts);
     // The live agent-visible capability catalog names what this
     // process currently offers; the snapshot is a registry view, not
     // a product list. Providers that register later (e.g. the broker)

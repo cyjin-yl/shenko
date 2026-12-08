@@ -398,6 +398,18 @@ Skill 文档作为按需加载的任务指导，不因此获得高于用户/宿�
 
 <!-- /migrated-contract: SPEC:18.2 -->
 
+### 安装状态与模型验证的读模型
+
+`installed` 表示持久安装已经发布或附着；`discoverable` 表示当前运行时目录实际发现且启用了该能力；`health` 来自真实运行时信号，`installed`、`healthy`、`degraded` 与 `unavailable` 不互相替代。WASI 插件只有 provider、capability 与 help 的身份和数量全部匹配当前 live fiber 时才为 `healthy`；运行时缺失或身份不匹配为 `degraded`，已退休为 `unavailable`。
+
+`verified-for-model` 是独立证据状态。它只能由自然任务评测量表的实际选择与执行证据写入，记录不可为空的 `evidence_ref` 和非零 `rubric_version`。注册、加载、示例命令或健康检查只能保持 `unverified`。能力替换后，旧注册 token 不能把验证状态转移到新 generation；主体能力索引分别显示可发现性、health 与模型验证证据。
+
+### 能力自带的使用说明与自然任务评分
+
+原生 handler 可以为其 capability 提供 `CapabilityUsability`，分别说明适用条件、不适用条件、已知限制和恢复办法。注册表把实现自带的细节与稳定 capability index、schema identity 组合成可按需读取的 help；没有实现自带的细节时，只报告安装状态和通用恢复边界，不伪造能力特定的适用性。`memory.query/v1` 是首个完整声明：它用于主体回忆自己的持久事实，不用于公网搜索或受众披露判断，搜索预览也不等于全文。
+
+`PluginModelRubric` 固定 provider、model revision、量化、模板、context、sampling 和总预算，并至少包含中英用例、正例、近似误例、缺前置条件、旧版说明、长任务晚阶段和至少 32 个干扰能力。评分器只接受与用例集合完全一一对应、且每项都有非空 sealed `ObjectRef` 的观测，计算 discover recall、误用率、schema 有效率、端到端成功、重试/模型调用、prefill、时延与资源成本。缺少证据、用例或边界类别的评测不能通过；评分器本身不运行模型，也不把合成观测当成真实模型验证。
+
 <a id="spec-18-3"></a>
 <!-- migrated-contract: SPEC:18.3 -->
 ## 18.3 相关研究与设计判断

@@ -59,7 +59,7 @@ impl AdmissionController {
     pub fn try_admit(&self) -> Option<AdmissionGuard> {
         self.active
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-                (current < self.max).then_some(current + 1)
+                (current < self.admission_limit()).then_some(current + 1)
             })
             .ok()
             .map(|_| AdmissionGuard {
@@ -88,6 +88,15 @@ impl AdmissionController {
             pool: CapacityPool::Compute,
             value: Some(self.max),
             provenance: self.provenance,
+        }
+    }
+
+    /// The enforced limit. Estimated capacity keeps 25% headroom; measured
+    /// and configured capacity retain their declared hard limit.
+    pub fn admission_limit(&self) -> u64 {
+        match self.provenance {
+            CapacityProvenance::Estimated if self.max > 0 => (((self.max as u128 * 3) / 4) as u64).max(1),
+            _ => self.max,
         }
     }
 }

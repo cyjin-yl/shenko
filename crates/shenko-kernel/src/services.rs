@@ -14,6 +14,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use cordis_core::{Context, Plugin, Service};
+use shenko_types::cognition::CognitionProjection;
 
 use crate::hooks::HookRegistry;
 use crate::policy::PluginPolicyRegistry;
@@ -21,6 +22,17 @@ use crate::runtime::PluginRuntime;
 
 /// The service name of the hook graph.
 pub const HOOK_REGISTRY_SERVICE: &str = "shenko.hooks/v1";
+
+/// The service name of the plugin-provided cognition read model.
+pub const COGNITION_PROJECTION_SERVICE: &str = "shenko.cognition.projection/v1";
+
+/// Type-erased only at the plugin boundary; the subject still consumes the
+/// typed [`CognitionProjection`] contract from `shenko-types`.
+pub struct CognitionProjectionHandle(pub Arc<dyn CognitionProjection>);
+
+impl Service for CognitionProjectionHandle {
+    const NAME: &'static str = COGNITION_PROJECTION_SERVICE;
+}
 
 impl Service for HookRegistry {
     const NAME: &'static str = HOOK_REGISTRY_SERVICE;

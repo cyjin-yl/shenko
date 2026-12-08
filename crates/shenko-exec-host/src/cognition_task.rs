@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use shenko_awareness_core::{
     CognitionCatalog, CognitionPackage, CognitionUnit, LearningRecord, SupersedesRef,
+    reads_harness_capability,
 };
 use shenko_node::{AdoptionDecision, AdoptionEvidence, AdoptionMethod, UnitKind};
 use shenko_store::Store;
@@ -187,7 +188,14 @@ pub(crate) fn judgement_enable(
 pub(crate) fn evidence_refusal_code(error: &anyhow::Error) -> &'static str {
     error
         .downcast_ref::<shenko_node::AdoptionEvidenceRejected>()
-        .map_or("judgement_not_recorded", |rejected| rejected.reason.code())
+        .map_or_else(
+            || {
+                error
+                    .downcast_ref::<shenko_store::atoms::SelfModificationRefusal>()
+                    .map_or("judgement_not_recorded", |refusal| refusal.code())
+            },
+            |rejected| rejected.reason.code(),
+        )
 }
 
 /// One unit the subject wants to write down.
@@ -292,6 +300,27 @@ fn normalize_provides(items: Vec<String>) -> Result<Vec<String>> {
         }
     }
     Ok(provides)
+}
+
+/// Seal bytes as immutable cognition content and register them, so a reason
+/// pointer naming that digest stops at bytes this installation holds.
+pub(crate) fn seal_cognition_content(
+    store: &Store,
+    bytes: &[u8],
+    media_type: &str,
+) -> Result<Digest> {
+    use shenko_store::atoms::{
+        COGNITION_CONTENT_CODEC, COGNITION_CONTENT_CODEC_MAJOR, COGNITION_CONTENT_NAMESPACE,
+    };
+    let sealed = store.cas.seal_object(
+        bytes,
+        media_type,
+        COGNITION_CONTENT_NAMESPACE,
+        COGNITION_CONTENT_CODEC,
+        COGNITION_CONTENT_CODEC_MAJOR,
+    )?;
+    store.register_content(&sealed.object)?;
+    Ok(sealed.object.digest)
 }
 
 /// Read one installed unit version.
@@ -626,6 +655,11 @@ pub struct CognitionWriteHandler {
     self_knowledge: Option<Arc<shenko_awareness_core::SelfKnowledgeProvider>>,
 }
 
+struct PreparedRevisionAttitude {
+    write: shenko_store::atoms::ContentWrite,
+    draft: shenko_store::atoms::AttitudeDraft,
+}
+
 impl CognitionWriteHandler {
     pub fn new(
         store: Arc<Store>,
@@ -928,10 +962,11 @@ impl CognitionWriteHandler {
         operation: &OperationRecord,
         attempt: &AttemptRecord,
         frozen: &FrozenWrite,
+        agent_id: EntityId,
     ) -> Result<OperationRecord> {
         // Installing the version is a local durable effect; a refused
         // judgement after it leaves that effect standing and visible.
-        let (result, outcome, effect) = match self.write(frozen) {
+        let (result, outcome, effect) = match self.write(agent_id, frozen) {
             Ok((result, OperationOutcome::Succeeded)) => {
                 (result, OperationOutcome::Succeeded, EffectStatus::Complete)
             }
@@ -942,7 +977,7 @@ impl CognitionWriteHandler {
                     "status": "failed",
                     "op": "write",
                     "requested": {"unit_id": frozen.unit_id, "revision": frozen.revision},
-                    "error": {"code": "unit_not_written", "message": format!("{error:#}")},
+                    "error": {"code": evidence_refusal_code(&error), "message": format!("{error:#}")},
                 }),
                 OperationOutcome::Failed,
                 EffectStatus::None,
@@ -1000,9 +1035,53 @@ impl CognitionWriteHandler {
     /// operation did not succeed. Reporting the whole call as "not written"
     /// would hide a real installation the subject would otherwise not know it
     /// has.
-    fn write(&self, frozen: &FrozenWrite) -> Result<(serde_json::Value, OperationOutcome)> {
+    fn write(
+        &self,
+        agent_id: EntityId,
+        frozen: &FrozenWrite,
+    ) -> Result<(serde_json::Value, OperationOutcome)> {
         let (package, digest) = self.package(frozen)?;
+        // The version this installation offers before the write: the one a
+        // revision of a harness-read capability replaces.
+        let previous: Option<CognitionUnit> = self
+            .catalog
+            .versions(&frozen.unit_id)?
+            .into_iter()
+            .find(|unit| unit.current);
+        let prepared = self.prepare_revision_attitude(frozen, &digest, previous.as_ref(), &package)?;
         let installed = self.catalog.install(&package, &self.package_root)?;
+        let attitude = match prepared {
+            Some(prepared) => self.record_revision_attitude(agent_id, prepared),
+            None => serde_json::json!({
+                "status": "not_applicable",
+                "reason": "the write changes no harness-read capability or replaces no version",
+            }),
+        };
+        if attitude["status"] == "refused" {
+            let units: Vec<CognitionUnit> = self.catalog.units()?;
+            if let Some(self_knowledge) = self.self_knowledge.as_ref() {
+                self_knowledge.refresh_cognition_units(&units);
+            }
+            return Ok((
+                serde_json::json!({
+                    "schema_version": 1,
+                    "status": "failed",
+                    "op": "write",
+                    "unit_id": frozen.unit_id,
+                    "revision": frozen.revision,
+                    "artifact_digest": digest,
+                    "installed": installed,
+                    "judgement": serde_json::Value::Null,
+                    "attitude": attitude,
+                    "units": units,
+                    "error": {
+                        "code": attitude["code"],
+                        "message": attitude["message"],
+                    },
+                }),
+                OperationOutcome::Failed,
+            ));
+        }
         let mut recorded_judgement = None;
         if let Some(judgement) = frozen.judgement.as_ref() {
             let decision = adoption_decision(judgement.decision.as_deref().unwrap_or(""))?;
@@ -1037,6 +1116,7 @@ impl CognitionWriteHandler {
                             "artifact_digest": digest,
                             "installed": installed,
                             "judgement": serde_json::Value::Null,
+                            "attitude": attitude,
                             "units": units,
                             "error": {
                                 "code": evidence_refusal_code(&error),
@@ -1062,10 +1142,98 @@ impl CognitionWriteHandler {
                 "artifact_digest": digest,
                 "installed": installed,
                 "judgement": recorded_judgement,
+                "attitude": attitude,
                 "units": units,
             }),
             OperationOutcome::Succeeded,
         ))
+    }
+
+    /// Prepare the attitude a capability-changing revision must leave.
+    ///
+    /// The reason requirement is checked before the installation authority
+    /// changes the current version. Sealing immutable reason/content objects
+    /// has no selection effect; a missing reason therefore refuses the write
+    /// without leaving an unattributed self-modification behind.
+    fn prepare_revision_attitude(
+        &self,
+        frozen: &FrozenWrite,
+        digest: &Digest,
+        previous: Option<&CognitionUnit>,
+        package: &CognitionPackage,
+    ) -> Result<Option<PreparedRevisionAttitude>> {
+        use shenko_store::atoms::{AttitudeDraft, ContentWrite};
+        use shenko_types::cognition::{AttitudeConfidence, ReasonPointer};
+
+        let Some(previous) = previous else { return Ok(None) };
+        if previous.revision == frozen.revision && previous.artifact_digest == digest.0 {
+            return Ok(None);
+        }
+        if !reads_harness_capability(&previous.provides)
+            && !reads_harness_capability(&frozen.provides)
+        {
+            return Ok(None);
+        }
+        let superseded = Digest(previous.artifact_digest.clone());
+        let superseded_bytes = self
+            .catalog
+            .version_bytes(&frozen.unit_id, &previous.revision, &superseded)?;
+        let superseded_content =
+            seal_cognition_content(&self.store, &superseded_bytes, "application/octet-stream")?;
+        let mut reasons = vec![ReasonPointer::content(superseded_content.clone())];
+        if let Some(reason) = frozen
+            .supersedes
+            .iter()
+            .find(|relation| {
+                relation.revision == previous.revision
+                    && relation.artifact_digest == previous.artifact_digest
+            })
+            .and_then(|relation| relation.reason.as_deref())
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+        {
+            reasons.push(ReasonPointer::content(seal_cognition_content(
+                &self.store,
+                reason.as_bytes(),
+                "text/plain",
+            )?));
+        }
+        let draft = AttitudeDraft::revision(
+            superseded_content,
+            reasons,
+            AttitudeConfidence::Unknown,
+        )?;
+        Store::require_self_modification_reason(&draft)?;
+        Ok(Some(PreparedRevisionAttitude {
+            write: ContentWrite::new(package.entry_bytes(), "application/octet-stream"),
+            draft,
+        }))
+    }
+
+    /// Record a preflighted revision attitude after the version is installed.
+    fn record_revision_attitude(
+        &self,
+        agent_id: EntityId,
+        prepared: PreparedRevisionAttitude,
+    ) -> serde_json::Value {
+        match self.store.record_self_modification_attitude(
+            agent_id,
+            prepared.write,
+            prepared.draft,
+        ) {
+            Ok(recorded) => serde_json::json!({
+                "status": "recorded",
+                "attitude_id": recorded.attitude.attitude_id,
+                "digest": recorded.attitude.digest,
+                "role": recorded.attitude.role.kind(),
+                "reasons": recorded.attitude.reasons.len(),
+            }),
+            Err(refusal) => serde_json::json!({
+                "status": "refused",
+                "code": refusal.code(),
+                "message": refusal.to_string(),
+            }),
+        }
     }
 
     async fn run(&self, mut invocation: NativeTaskInvocation) -> Result<OperationRecord> {
@@ -1074,6 +1242,7 @@ impl CognitionWriteHandler {
                 && invocation.task.definition_version == 1,
             "cognition_write_task_identity_mismatch"
         );
+        let agent_id = invocation.task.agent_id;
         let frozen = self.freeze(std::mem::take(&mut invocation.input))?;
         let input_ref = self.seal(&frozen, "cognition-write-frozen-input")?;
         let (mut operation, mut attempt) = self.operation_parts(&invocation, input_ref)?;
@@ -1084,7 +1253,7 @@ impl CognitionWriteHandler {
         )? {
             return Ok(existing);
         }
-        self.observe(&operation, &attempt, &frozen)
+        self.observe(&operation, &attempt, &frozen, agent_id)
     }
 }
 
@@ -1129,7 +1298,7 @@ impl NativeTaskHandler for CognitionWriteHandler {
             return Ok(operation);
         }
         let frozen = self.frozen(&operation)?;
-        self.observe(&operation, &attempt, &frozen)
+        self.observe(&operation, &attempt, &frozen, task.agent_id)
     }
 }
 
