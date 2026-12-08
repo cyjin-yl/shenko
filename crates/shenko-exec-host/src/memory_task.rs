@@ -10,6 +10,10 @@ use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInv
 use shenko_types::plugin_runtime::{CapabilityUsability, NativeCapabilityDeclaration};
 use shenko_types::{
     commit::CommitRef,
+    effect::{
+        CheckpointContract, EffectContract, EffectContractBuilder, GuaranteeBasis,
+        IdempotencyGuarantee, LifecycleContract, ResourceAccess,
+    },
     evidence::{DecodeStatus, EvidenceReceipt},
     ids::*,
     object::*,
@@ -508,6 +512,32 @@ impl NativeTaskHandler for MemoryHandler {
                     .into(),
             ),
         })
+    }
+
+    fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
+        let descriptor = self.descriptor()?;
+        Ok(vec![EffectContractBuilder::new(
+            descriptor.implementation_ref.plugin_id,
+            descriptor.implementation(),
+            "memory.query.v1",
+            descriptor.definition_version,
+        )
+        .resource("memory_entries", "own_subject", ResourceAccess::Read)
+        .idempotency(IdempotencyGuarantee::BestEffort)
+        .checkpoint(CheckpointContract {
+            capturable: Vec::new(),
+            excluded: vec!["committed memory rows and revision history".into()],
+            coordinated: false,
+            consistency: "none".into(),
+        })
+        .lifecycle(LifecycleContract {
+            on_upgrade: "an in-flight read is not repeated; its result stays queryable".into(),
+            on_uninstall: "the definition is withdrawn; committed memory stays readable".into(),
+            on_crash: "a read has no effect to reconcile; the attempt stays queryable".into(),
+            receipt_readable_after_removal: true,
+        })
+        .basis(GuaranteeBasis::ClaimOnly)
+        .build()])
     }
 
     fn capabilities(&self) -> Vec<NativeCapabilityDeclaration> {

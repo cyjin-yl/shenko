@@ -14,6 +14,11 @@ use serde::{Deserialize, Serialize};
 use shenko_store::Store;
 use shenko_store::research::{ArchiveMoveRecord, RetentionTombstone};
 use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
+use shenko_types::effect::{
+    CancelContract, CheckpointContract, EffectActionKind, EffectContract,
+    EffectContractBuilder, ExternalEffect, GuaranteeBasis, IdempotencyGuarantee,
+    LifecycleContract, ResourceAccess,
+};
 use shenko_types::ids::*;
 use shenko_types::object::*;
 use shenko_types::operation::{OperationOutcome, OperationRecord};
@@ -316,6 +321,46 @@ impl NativeTaskHandler for RetentionApplyHandler {
                     .into(),
             ),
         })
+    }
+
+    fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
+        let descriptor = self.descriptor()?;
+        Ok(vec![EffectContractBuilder::new(
+            descriptor.implementation_ref.plugin_id,
+            descriptor.implementation(),
+            "retention.apply.v1",
+            descriptor.definition_version,
+        )
+        .resource("retained_object_closure", "own_subject_sealed_objects", ResourceAccess::ReadWrite)
+        .resource("archive_target", "explicit_provider_namespace_locator", ResourceAccess::Write)
+        .action(EffectActionKind::Cancel)
+        .idempotency(IdempotencyGuarantee::BestEffort)
+        .external_effect(ExternalEffect {
+            kind: "archive_move".into(),
+            description: "archive_move writes the sealed closure to the declared target and records local-copy disposition; tombstones do not delete CAS bytes".into(),
+            reversible: false,
+            compensation_possible: false,
+        })
+        .cancel(CancelContract {
+            can_cancel_before_start: true,
+            can_cancel_in_flight: false,
+            cancel_confirms_stopped: false,
+            may_have_partial_effect: true,
+        })
+        .checkpoint(CheckpointContract {
+            capturable: vec!["frozen object closure, manifest and committed receipts".into()],
+            excluded: vec!["external archive provider state and already published tombstones".into()],
+            coordinated: false,
+            consistency: "sealed closure and receipt evidence only".into(),
+        })
+        .lifecycle(LifecycleContract {
+            on_upgrade: "re-drive only the frozen idempotent retention write; never delete retained bytes".into(),
+            on_uninstall: "new calls are withdrawn; tombstones, archives and receipts remain readable".into(),
+            on_crash: "reconcile the original closure and target receipt; an unproved archive move stays unknown".into(),
+            receipt_readable_after_removal: true,
+        })
+        .basis(GuaranteeBasis::ClaimOnly)
+        .build()])
     }
 
     async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {

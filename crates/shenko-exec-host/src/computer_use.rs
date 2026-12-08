@@ -34,6 +34,11 @@ use shenko_store::Store;
 use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
 use shenko_types::{
     commit::CommitRef,
+    effect::{
+        CancelContract, CheckpointContract, CompensationContract, EffectActionKind, EffectContract,
+        EffectContractBuilder, ExternalEffect, GuaranteeBasis, IdempotencyGuarantee,
+        LifecycleContract, ResourceAccess,
+    },
     evidence::{DecodeStatus, EvidenceReceipt, ObservationLevel},
     ids::*,
     object::*,
@@ -3130,6 +3135,36 @@ fn descriptor_for(kind: &str, authority: &str, prompt: &str) -> Result<NativeTas
     })
 }
 
+fn effect_contract_builder(
+    descriptor: &NativeTaskDescriptor,
+    operation_name: &str,
+) -> EffectContractBuilder {
+    EffectContractBuilder::new(
+        descriptor.implementation_ref.plugin_id,
+        descriptor.implementation(),
+        operation_name,
+        descriptor.definition_version,
+    )
+    .checkpoint(CheckpointContract {
+        capturable: vec!["frozen input and committed receipts".into()],
+        excluded: vec![
+            "live desktop framebuffer and application state".into(),
+            "host processes, input devices and OS grants".into(),
+            "VM memory, disks and external shared mounts".into(),
+        ],
+        coordinated: false,
+        consistency: "receipt evidence only".into(),
+    })
+    .lifecycle(LifecycleContract {
+        on_upgrade: "in-flight provider work is not replayed; the original receipt stays queryable"
+            .into(),
+        on_uninstall: "new calls are withdrawn; running blocking work is joined and external desktop/VM state is left for reconciliation".into(),
+        on_crash: "desktop or VM effects may remain; the attempt stays unknown until the original receipt and provider state are reconciled".into(),
+        receipt_readable_after_removal: true,
+    })
+    .basis(GuaranteeBasis::ClaimOnly)
+}
+
 const SESSION_PROMPT: &str = "computer.use.session opens/closes a real desktop session on a compiled-in provider {\"backend\":\"x11\"|\"windows\"|\"macos\"|\"auto\",\"display\":\":N\"|desktop-or-display-name|null,\"screen\":int|null,\"op\":\"open\"|\"close\",\"session_id\":uuid?}. Returns session_id, the provider's own mechanism facts (X11: XTEST/XInput2 versions; Windows: input desktop, DPI; macOS: display, Screen Recording/Accessibility grants), display domain identity and DPI. A backend absent from this build, an unreachable display or an ungranted OS permission fails typed-unavailable naming it; a human desktop is never guessed.";
 const OBSERVE_PROMPT: &str = "computer.use.observe captures a real framebuffer region through the session's provider (X11 GetImage ZPixmap, Win32 BitBlt, or CGDisplayCreateImage) {\"session_id\":uuid,\"region\":[x,y,w,h]|null}. Returns observation_id binding stable session/display identity, frame_id, revision, layout fingerprint, pixel hash, provider pixel format, viewport and DPI. Coordinates are only valid while that observation re-verifies.";
 const INPUT_PROMPT: &str = "computer.use.input injects through the session's real provider transport (X11 XTEST, Win32 SendInput, or CGEventPost) {\"session_id\":uuid,\"lease_token\":uuid,\"observation_id\":\"blake3:…\",\"actions\":[pointer_move|button|key|text],\"require_pixel_fresh\":bool?}. The observation re-verifies and the lease epoch must be live before every atomic send unit; transport ACK is recorded separately from observed effects, dropped delivery stays unknown, nothing replays.";
@@ -3380,6 +3415,15 @@ impl NativeTaskHandler for ComputerUseCapabilitiesHandler {
         )
     }
 
+    fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
+        let descriptor = self.descriptor()?;
+        Ok(vec![effect_contract_builder(&descriptor, "computer.use.capabilities")
+            .resource("desktop_provider_registry", "compiled_in_providers", ResourceAccess::Read)
+            .resource("layerfs_vm_configuration", "readiness_only", ResourceAccess::Read)
+            .idempotency(IdempotencyGuarantee::BestEffort)
+            .build()])
+    }
+
     async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
         self.exec(invocation).await
     }
@@ -3403,6 +3447,34 @@ impl NativeTaskHandler for ComputerUseVmHandler {
             "computer_use.layerfs.vm/v1",
             VM_PROMPT,
         )
+    }
+
+    fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
+        let descriptor = self.descriptor()?;
+        Ok(vec![effect_contract_builder(&descriptor, "computer.use.vm")
+            .resource("layerfs_vm", "named_vm", ResourceAccess::ReadWrite)
+            .resource("layerfs_sdk", "pinned_sdk_via_companion", ResourceAccess::Execute)
+            .action(EffectActionKind::Cancel)
+            .idempotency(IdempotencyGuarantee::None)
+            .external_effect(ExternalEffect {
+                kind: "vm_lifecycle".into(),
+                description: "start/stop changes a real VM; a local receipt does not restore the prior VM state".into(),
+                reversible: false,
+                compensation_possible: false,
+            })
+            .external_effect(ExternalEffect {
+                kind: "layerfs_commit".into(),
+                description: "commit_receipt asks the pinned SDK/companion to commit guest state; product durability is not implied".into(),
+                reversible: false,
+                compensation_possible: false,
+            })
+            .cancel(CancelContract {
+                can_cancel_before_start: true,
+                can_cancel_in_flight: false,
+                cancel_confirms_stopped: false,
+                may_have_partial_effect: true,
+            })
+            .build()])
     }
 
     async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
@@ -3498,6 +3570,34 @@ impl NativeTaskHandler for ComputerUseSessionHandler {
         )
     }
 
+    fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
+        let descriptor = self.descriptor()?;
+        Ok(vec![effect_contract_builder(&descriptor, "computer.use.session")
+            .resource("desktop_session", "provider_display_domain", ResourceAccess::ReadWrite)
+            .action(EffectActionKind::Cancel)
+            .action(EffectActionKind::Compensate)
+            .idempotency(IdempotencyGuarantee::BestEffort)
+            .external_effect(ExternalEffect {
+                kind: "desktop_session_lifecycle".into(),
+                description: "open connects to a real display and close releases provider-owned input/session state; application side effects are not undone".into(),
+                reversible: false,
+                compensation_possible: true,
+            })
+            .cancel(CancelContract {
+                can_cancel_before_start: true,
+                can_cancel_in_flight: false,
+                cancel_confirms_stopped: false,
+                may_have_partial_effect: true,
+            })
+            .compensation(CompensationContract {
+                compensation_operation: "computer.use.session".into(),
+                preconditions: vec!["the original session_id is still known".into()],
+                may_fail: true,
+                leaves_traces: true,
+            })
+            .build()])
+    }
+
     async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
         self.exec(invocation).await
     }
@@ -3526,6 +3626,14 @@ impl NativeTaskHandler for ComputerUseObserveHandler {
         )
     }
 
+    fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
+        let descriptor = self.descriptor()?;
+        Ok(vec![effect_contract_builder(&descriptor, "computer.use.observe")
+            .resource("desktop_framebuffer", "session_display_region", ResourceAccess::Read)
+            .idempotency(IdempotencyGuarantee::BestEffort)
+            .build()])
+    }
+
     async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
         self.exec(invocation).await
     }
@@ -3551,6 +3659,28 @@ impl NativeTaskHandler for ComputerUseInputHandler {
         )
     }
 
+    fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
+        let descriptor = self.descriptor()?;
+        Ok(vec![effect_contract_builder(&descriptor, "computer.use.input")
+            .resource("desktop_input_transport", "session_lease_observation", ResourceAccess::Write)
+            .resource("desktop_application", "observed_input_target", ResourceAccess::Unknown)
+            .action(EffectActionKind::Cancel)
+            .idempotency(IdempotencyGuarantee::None)
+            .external_effect(ExternalEffect {
+                kind: "desktop_input".into(),
+                description: "pointer/key/text input is delivered to the real desktop; transport ACK does not prove the application effect and delivery is never replayed".into(),
+                reversible: false,
+                compensation_possible: false,
+            })
+            .cancel(CancelContract {
+                can_cancel_before_start: true,
+                can_cancel_in_flight: false,
+                cancel_confirms_stopped: false,
+                may_have_partial_effect: true,
+            })
+            .build()])
+    }
+
     async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
         self.exec(invocation).await
     }
@@ -3574,6 +3704,27 @@ impl NativeTaskHandler for ComputerUseLeaseHandler {
             "computer_use.x11.lease/v1",
             LEASE_PROMPT,
         )
+    }
+
+    fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
+        let descriptor = self.descriptor()?;
+        Ok(vec![effect_contract_builder(&descriptor, "computer.use.lease")
+            .resource("desktop_write_lease", "display_domain_epoch", ResourceAccess::ReadWrite)
+            .action(EffectActionKind::Cancel)
+            .idempotency(IdempotencyGuarantee::BestEffort)
+            .external_effect(ExternalEffect {
+                kind: "desktop_writer_epoch".into(),
+                description: "acquire/release/takeover changes which controller may inject and takeover revokes the prior epoch; it does not undo input already delivered".into(),
+                reversible: false,
+                compensation_possible: false,
+            })
+            .cancel(CancelContract {
+                can_cancel_before_start: true,
+                can_cancel_in_flight: false,
+                cancel_confirms_stopped: false,
+                may_have_partial_effect: true,
+            })
+            .build()])
     }
 
     async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
