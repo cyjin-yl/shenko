@@ -26,16 +26,6 @@ pub(crate) struct VerifiedInventoryClosure {
 }
 
 impl Store {
-    /// Return `(resolved_roots, declared_roots, external_digests, missing_external)`
-    /// in a single scan of `rows`, resolving each unique external digest in CAS
-    /// once so callers can avoid rescanning `rows` or re-stating `external`.
-    pub(crate) fn cognition_object_roots_detailed(
-        &self,
-        rows: &[CognitionRow],
-    ) -> (Vec<ObjectRef>, Vec<ObjectRef>, Vec<Digest>, Vec<Digest>) {
-        self.cognition_object_roots_detailed_filtered(rows, |_| true)
-    }
-
     pub(crate) fn cognition_object_roots_detailed_filtered(
         &self,
         rows: &[CognitionRow],

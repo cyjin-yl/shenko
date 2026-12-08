@@ -67,7 +67,7 @@ pub(crate) async fn directory_json(response: reqwest::Response, limit: usize) ->
         ensure!(chunk.len() <= limit - body.len(), "模型目录超过读取上限");
         body.extend_from_slice(&chunk);
     }
-    Ok(serde_json::from_slice(&body).context("模型目录不是有效 JSON")?)
+    serde_json::from_slice(&body).context("模型目录不是有效 JSON")
 }
 
 pub(crate) fn models_path(protocol: ApiProtocol) -> &'static str {
@@ -160,7 +160,8 @@ fn describe(row: &Value, rows: &BTreeMap<String, Value>, public: Option<&Value>)
         cache_read_usd:price("/pricing/input_cache_read","/cost/cache_read"), icon_provider:reference.map(|(provider,_)|provider.into()) }
 }
 
-static REFERENCE: LazyLock<tokio::sync::Mutex<Option<(Instant, Option<Arc<Value>>)>>> = LazyLock::new(Default::default);
+type ReferenceCache = tokio::sync::Mutex<Option<(Instant, Option<Arc<Value>>)>>;
+static REFERENCE: LazyLock<ReferenceCache> = LazyLock::new(Default::default);
 async fn public_reference(client: &reqwest::Client) -> Option<Arc<Value>> {
     let mut cache = REFERENCE.lock().await;
     if let Some((at, value)) = cache.as_ref() && at.elapsed() < Duration::from_secs(if value.is_some() { 3600 } else { 60 }) { return value.clone(); }

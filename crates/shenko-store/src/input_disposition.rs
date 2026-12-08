@@ -22,21 +22,9 @@ pub(crate) fn legacy_system_deferred_sql(column: &str) -> String {
     )
 }
 
-pub(crate) fn observed_disposition_sql(column: &str) -> String {
-    format!(
-        "(COALESCE({column}='\"observed\"',0) \
-         OR COALESCE(json_extract({column},'$.disposition')='observed',0))"
-    )
-}
-
 pub(crate) fn pending_disposition_sql(column: &str) -> String {
     let deferred = deferred_disposition_sql(column);
     let legacy = legacy_system_deferred_sql(column);
     format!("(({column} IS NULL OR {deferred}) AND NOT {legacy})")
 }
 
-pub(crate) fn unsettled_disposition_sql(column: &str) -> String {
-    let deferred = deferred_disposition_sql(column);
-    let legacy = legacy_system_deferred_sql(column);
-    format!("({deferred} AND NOT {legacy})")
-}

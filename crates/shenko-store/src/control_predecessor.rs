@@ -159,7 +159,7 @@ impl Store {
             "head": head,
             "previous_step": previous,
         }))?, "application/json", "commit-authority", "store-control-step-commit-predecessor", 1)
-            .map(|sealed| sealed.object).map_err(Into::into)
+            .map(|sealed| sealed.object)
     }
 
     /// Capture one consistent read snapshot before consensus, and require the
