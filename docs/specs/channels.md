@@ -86,8 +86,11 @@ send whose owner died is local loss-of-control evidence, recorded `unknown`
 - Admission (bin): `plugin.classify` runs on the raw payload; the envelope
   (not the raw wire frame) becomes the inbox payload, so the model projection
   is identical at admission and replay (an envelope classifies to itself).
-  Payloads the plugin does not classify (notices, meta) keep the raw frame
-  and stage with a plain `[source]` header.
+  Classified notices become observations in the subject input sequence.
+  An unclassified platform notice creates no subject event: transport marks
+  it `ignored:unclassified_notice`, stops redelivery and retains the raw frame
+  as evidence. Other unclassified payloads keep the raw frame and stage with
+  a plain `[source]` header.
 - Two structural facts the plugin states at classification, and nobody
   re-derives later:
   - `reply_target.shape` (`one_to_one` | `group`) says how many counterparts
