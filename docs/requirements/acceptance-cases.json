@@ -6325,12 +6325,19 @@
       "implementation_refs": [
         "crates/shenko-channel-napcat/src/notice_tests.rs#a_recall_is_classified_as_an_observation",
         "crates/shenko-channel-napcat/src/notice_tests.rs#member_events_classify_and_unknown_notices_do_not",
-        "crates/shenko-channel-napcat/src/notice_tests.rs#ordinary_messages_still_classify"
+        "crates/shenko-channel-napcat/src/notice_tests.rs#ordinary_messages_still_classify",
+        "bin/shenko/src/notice_ingress_tests.rs#a_recall_reaches_the_subject_input_sequence_and_the_subject_stops_referencing_it",
+        "bin/shenko/src/notice_ingress_tests.rs#a_notice_without_a_recall_leaves_the_subject_referencing_the_message",
+        "bin/shenko/src/notice_ingress_tests.rs#an_unknown_notice_still_classifies_to_nothing",
+        "bin/shenko/src/runtime_napcat.rs#napcat_inbox_event",
+        "crates/shenko-channel-napcat/src/spool.rs#IngressSpool::ack_unclassified_notice"
       ],
       "evidence": [
-        "shenko-channel-napcat --lib notice_tests：3 条全通过（a_recall_is_classified_as_an_observation / member_events_classify_and_unknown_notices_do_not / ordinary_messages_still_classify）——合并后 main 375238a，容器内 cargo test --offline --locked"
+        "shenko-channel-napcat --lib notice_tests：3 条全通过（a_recall_is_classified_as_an_observation / member_events_classify_and_unknown_notices_do_not / ordinary_messages_still_classify）——合并后 main 375238a，容器内 cargo test --offline --locked",
+        "shenko --lib notice_ingress_tests：3 条全通过。真实 IngressSpool/NapCat connector/runtime_napcat/Store/subject loop/S0/S1/provider wire 路径证明撤回观察带来源与 message id 进入封存输入和请求，后续提交停止引用；成员变动对照继续引用；未知 notice 不产生主体事件并保留原始 transport 证据。",
+        "shenko-channel-napcat --lib：50 条全通过；新增 typed unclassified-notice ignore 测试覆盖幂等、原始证据保留和拒绝 message ack。回执 build/wave1/receipts/notice-ingress.json。"
       ],
-      "applicability": "既有 notice_tests 验证平台事件分类；没有覆盖带来源与撤回标识的观察进入真实主体输入序列，以及主体随后不再引用撤回消息。完整 RT18 未验证。",
+      "applicability": "原生链路与运行时依赖的后续行为已覆盖；模型是读取真实请求字节的确定性 loopback stand-in，不是 served local model，因此完整 RT18 的模型行为部分仍未验证。",
       "migration_source": {
         "source_path": "SPEC.md",
         "source_markdown_line": 6664,

@@ -396,3 +396,5 @@ pub fn run_owned(command: Command, data_dir: PathBuf) -> Result<()> {
 mod recovery_integration_tests;
 #[cfg(test)]
 mod reply_directive_tests;
+#[cfg(test)]
+mod notice_ingress_tests;
