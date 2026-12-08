@@ -78,6 +78,10 @@ pub const PUBLISH_FORMAT: &str = "shenko-cow-publish/1";
 pub const PUBLISH_KIND_COMMIT: &str = "commit";
 pub const PUBLISH_KIND_ROLLBACK: &str = "rollback";
 pub const PUBLISH_KIND_DISCARD: &str = "discard";
+pub const PUBLISH_KIND_PROMOTE: &str = "promote";
+/// Unpublished three-way merge candidates kept beside the branch journal.
+pub const MERGE_CANDIDATE_DIR: &str = "merge-candidates";
+pub const MERGE_CANDIDATE_FORMAT: &str = "shenko-cow-merge-candidate/1";
 
 /// Depth/entry caps for the recursive effective-view walk. A guest can
 /// create at most CAP entries per mount before commit refuses; this bounds
