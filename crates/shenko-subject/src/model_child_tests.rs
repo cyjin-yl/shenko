@@ -5,7 +5,7 @@ use crate::{ModelChildHandler, NativeChildService};
 use anyhow::Context as _;
 use shenko_broker::{broker::{Broker, BrokerHandle}, local_provider::LocalModelProvider};
 use shenko_store::{Store, external::MODEL_CHILD_STEP_OPERATION};
-use shenko_types::{ids::*, operation::OperationState, task::*};
+use shenko_types::{ids::*, inbox::{InboxEvent, InboxEventKind}, operation::{OperationOutcome, OperationState}, task::*};
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}};
 
@@ -794,6 +794,97 @@ async fn cancelled_stopped_waiter_retains_late_provider_e1_without_t2() -> anyho
     assert_eq!(store.external_operation_evidence(operation_id).unwrap().len(), 1);
     assert_eq!(store.external_operation_attempts(operation_id).unwrap().len(), 1);
     run.abort(); let _ = run.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn interactive_input_yields_child_after_original_generation_and_settles_cancelled() -> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let (wire_tx, wire_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut socket, wire) = read_wire(&listener).await;
+        wire_tx.send(wire).map_err(|error| anyhow::anyhow!("send the observed child wire: {error:?}"))?;
+        release_rx.await.context("wait for the test to release the provider")?;
+        reply(&mut socket, "yield-child").await;
+        Ok::<_, anyhow::Error>(tokio::time::timeout(Duration::from_millis(150), listener.accept()).await.is_err())
+    });
+    let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    commit_output(&store, &mut subject, 1, &[], &delegation("yield-child", "Report only the supplied facts.", "Return this finite review.", 64)).await;
+    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let run = tokio::spawn(broker.run());
+    native.run_once().await?;
+    let wire = tokio::time::timeout(Duration::from_secs(5), wire_rx).await?
+        .context("receive the child wire")?;
+    assert_eq!(wire["model"], "yield-child");
+    let task = store.native_task_candidates_after(None, 8)?
+        .pop().context("the subject admitted a model child")?.1;
+    let event = InboxEvent {
+        event_id: EntityId::new(),
+        kind: InboxEventKind::Message,
+        payload: serde_json::json!({"text":"new owner input"}),
+        created_at: chrono::Utc::now(),
+        source: "web_ui".into(),
+    };
+    let background = InboxEvent {
+        event_id: EntityId::new(),
+        kind: InboxEventKind::TaskResult,
+        payload: serde_json::json!({}),
+        created_at: chrono::Utc::now(),
+        source: "native-child".into(),
+    };
+    assert_eq!(crate::loop_runner::yield_model_children_for_interactive_events(Some(&native), std::slice::from_ref(&background))?, 0);
+    assert_eq!(crate::loop_runner::yield_model_children_for_interactive_events(Some(&native), std::slice::from_ref(&event))?, 1);
+    assert_eq!(crate::loop_runner::yield_model_children_for_interactive_events(Some(&native), std::slice::from_ref(&event))?, 0);
+    let request_id = store.native_generation_yield_request(task.task_id)?
+        .context("the interactive input created a yield request")?;
+    assert!(store.external_task(task.task_id)?.abort_request.is_none());
+    assert_eq!(handle.active_count(), 1, "yield does not abandon the original provider waiter");
+    assert!(store.native_task_result(task.task_id)?.is_none());
+    release_tx.send(()).map_err(|error| anyhow::anyhow!("release the original provider request: {error:?}"))?;
+    assert!(server.await??, "the yielded child started another generation");
+    drive_until(
+        &native,
+        || store.external_task(task.task_id).is_ok_and(|task| task.is_terminal()),
+        || format!("task={:?}", store.external_task(task.task_id).map(|task| task.state)),
+    ).await;
+    let result = store.native_task_result(task.task_id)?
+        .context("the yielded child settled a terminal result")?;
+    assert_eq!(result.outcome, TaskOutcome::Cancelled);
+    let value = result.result.context("the cancelled child retained its result payload")?;
+    assert_eq!(value["termination"], "cancelled");
+    assert_eq!(value["steps"], 1);
+    assert_eq!(value["step_records"].as_array().context("step records are an array")?.len(), 1);
+    assert!(value["reserved_tokens"].as_u64().context("reserved tokens are numeric")? > 0);
+    assert_eq!(value["continuation"]["continue_task_id"], task.task_id.to_string());
+    assert_eq!(value["continuation"]["owner_answer_required"], false);
+    assert_eq!(store.external_operation(result.operation_id)?.outcome, Some(OperationOutcome::Cancelled));
+    assert_eq!(store.external_operation_attempts(child_step(&store, task.task_id).operation_id)?.len(), 1);
+    assert_eq!(store.native_generation_yield_request(task.task_id)?, Some(request_id));
+    let policy = crate::interrupt_policy::InterruptPolicyConfig { stall_threshold: 1, policy_revision: 1 };
+    assert_eq!(crate::interrupt_policy::observe_and_propose(&store, Some(&handle), agent, policy)?, 1);
+    assert_eq!(crate::interrupt_policy::observe_and_propose(&store, Some(&handle), agent, policy)?, 0);
+    let events = store.pending_inbox_events(agent, 32)?.into_iter()
+        .map(|(_, data)| serde_json::from_str::<InboxEvent>(&data))
+        .collect::<Result<Vec<_>, _>>()?;
+    let stall = events.into_iter()
+        .find(|event| event.payload.get("kind").and_then(|value| value.as_str())
+            == Some(shenko_types::inbox::INTERRUPT_STALL_KIND))
+        .context("the stalled child produces one merged policy suggestion")?;
+    assert_eq!(stall.payload["task_id"], task.task_id.to_string());
+    assert_eq!(stall.payload["interruptions"], 1);
+    assert!(stall.payload["replay_input_bytes"].as_u64().context("replay cost is numeric")? > 0);
+    native.close_and_join(0).await;
+    run.abort(); let _ = run.await;
+    drop(native); drop(subject); drop(store);
+    let reopened = Store::open(dir.join("store.db"), dir.join("cas"))?;
+    assert_eq!(reopened.native_task_result(task.task_id)?
+        .context("the reopened store retains the cancelled result")?.outcome, TaskOutcome::Cancelled);
+    assert_eq!(reopened.native_generation_yield_request(task.task_id)?, Some(request_id));
     Ok(())
 }
 

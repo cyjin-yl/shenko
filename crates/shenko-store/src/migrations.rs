@@ -207,6 +207,9 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     // decision commits. It lets an expiry notice name exactly the inputs held
     // during that decision without rewriting or deleting any original.
     ensure_column(conn, "subject_attention_policies", "queue_cursor", "INTEGER")?;
+    ensure_column(conn, "subject_attention_policies", "phase", "TEXT")?;
+    ensure_column(conn, "subject_attention_policies", "tasks", "TEXT")?;
+    ensure_column(conn, "subject_attention_policies", "penetration", "TEXT")?;
     conn.execute_batch(crate::activation::SCHEMA)?;
     conn.execute_batch(crate::cognitive_root::COGNITIVE_ROOT_SCHEMA)?;
     // Seat schema v1 → v2 cutover: ONE explicit step.
@@ -719,7 +722,8 @@ CREATE INDEX IF NOT EXISTS subject_obligations_open
 CREATE TABLE IF NOT EXISTS subject_attention_policies(
  intent_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, step_id TEXT NOT NULL,
  state TEXT NOT NULL, sources TEXT NOT NULL, reason TEXT NOT NULL,
- review_after TEXT, decision_ref TEXT NOT NULL,
+ review_after TEXT, decision_ref TEXT NOT NULL, queue_cursor INTEGER,
+ phase TEXT, tasks TEXT, penetration TEXT,
  created_seq INTEGER NOT NULL, updated_seq INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS subject_attention_agent
  ON subject_attention_policies(agent_id,created_seq,intent_id);

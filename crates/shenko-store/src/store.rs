@@ -1516,7 +1516,7 @@ impl Store {
         decision: &shenko_types::subject::StepDecision,
     ) -> Result<(), ShenkoError> {
         use shenko_types::subject::{
-            AppliedSteeringRecord, AttentionState, Disposition,
+            AppliedSteeringRecord, AttentionPhase, AttentionState, Disposition,
         };
         for disposition in &decision.event_dispositions {
             if disposition.reason.as_deref().unwrap_or("").trim().is_empty()
@@ -1536,12 +1536,28 @@ impl Store {
             if policy.reason.trim().is_empty() {
                 return Err(ShenkoError::conflict("attention decision requires a reason"));
             }
-            if policy.state == AttentionState::Off
+            let phase = policy.effective_phase();
+            if matches!(phase, AttentionPhase::Proposed | AttentionPhase::Active)
                 && (policy.sources.is_empty() || policy.review_after.is_none())
             {
                 return Err(ShenkoError::conflict(
-                    "attention off requires sources and a review time",
+                    "proposed or active attention requires sources and a review time",
                 ));
+            }
+            if (matches!(phase, AttentionPhase::Proposed | AttentionPhase::Active)
+                && policy.state != AttentionState::Off)
+                || (matches!(phase, AttentionPhase::Ending | AttentionPhase::Off)
+                    && policy.state != AttentionState::Active)
+            {
+                return Err(ShenkoError::conflict("attention phase contradicts the effective state"));
+            }
+            if policy.tasks.iter().any(|task| *task == EntityId::nil()) {
+                return Err(ShenkoError::conflict("attention task scope contains a nil task id"));
+            }
+            if let Some(rule) = &policy.penetration
+                && rule.sources.is_empty() && rule.tasks.is_empty()
+            {
+                return Err(ShenkoError::conflict("attention penetration rule must name a source or task"));
             }
         }
         // An obligation that answers a specific input must name an event

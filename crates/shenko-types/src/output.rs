@@ -604,11 +604,26 @@ pub struct DialogueSpec {
 #[serde(deny_unknown_fields)]
 pub struct AttentionSpec {
     pub state: crate::subject::AttentionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<crate::subject::AttentionPhase>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<crate::ids::EntityId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub penetration: Option<crate::subject::AttentionPenetration>,
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_after: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// The subject's explicit cancellation of one native child task. Cancellation
+/// fences new work; it does not erase started effects or their receipts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskCancelSpec {
+    pub task_id: crate::ids::EntityId,
+    pub reason: String,
 }
 
 /// The subject's adoption of one live steer that was carried into this
@@ -728,6 +743,10 @@ pub enum OutputAction {
     /// Attention switch (do-not-disturb / resume).
     Dnd {
         spec: AttentionSpec,
+    },
+    /// Cancel one native child task through the installed native runtime.
+    TaskCancel {
+        spec: TaskCancelSpec,
     },
     /// The subject adopted one live steer carried into this step.
     Steer {

@@ -594,6 +594,22 @@ fn dispositions_for_events(
         .collect()
 }
 
+/// One interactive batch produces at most one yield request per running
+/// model child. The request is durable before the subject consumes the
+/// messages, so a crash cannot lose the interruption or replay a send.
+pub(crate) fn yield_model_children_for_interactive_events(
+    native: Option<&Arc<crate::NativeChildService>>,
+    events: &[InboxEvent],
+) -> Result<usize, ShenkoError> {
+    if !events.iter().any(InboxEvent::is_interactive) {
+        return Ok(0);
+    }
+    let Some(native) = native else { return Ok(0); };
+    native
+        .request_model_child_yield("external interactive input arrived")
+        .map_err(|error| ShenkoError::other(format!("child generation yield failed: {error:#}")))
+}
+
 /// Hold the events of a paused source out of the current step, and release
 /// them again when the pause ends.
 ///
@@ -617,28 +633,23 @@ fn hold_paused_sources(
     // original queued inputs remain untouched until the subject handles them.
     state.store.ensure_subject_attention_expiry(state.agent_id)?;
     let policy = state.store.current_subject_attention(state.agent_id)?;
-    let paused_sources: Option<Vec<String>> = match policy.as_ref() {
-        Some(policy) if policy.state == shenko_types::subject::AttentionState::Off => {
-            if policy
-                .review_after
-                .is_some_and(|review_after| review_after <= chrono::Utc::now())
-            {
-                None
-            } else {
-                Some(policy.sources.clone())
-            }
-        }
-        _ => None,
-    };
-    let is_paused = |source: &str| {
-        paused_sources
-            .as_ref()
-            .is_some_and(|sources| sources.is_empty() || sources.iter().any(|held| held == source))
-    };
+    let policy = policy.filter(|policy| {
+        policy.effective_phase() == shenko_types::subject::AttentionPhase::Active
+            && policy.review_after.is_none_or(|review_after| review_after > chrono::Utc::now())
+    });
 
     let mut kept = Vec::with_capacity(events.len());
     for event in events {
-        if is_paused(&event.source) {
+        let task_id = ["task_id", "sender_task_id", "target_task_id"]
+            .iter()
+            .find_map(|key| event.payload.get(*key))
+            .and_then(|value| serde_json::from_value::<EntityId>(value.clone()).ok());
+        let held = policy.as_ref().is_some_and(|policy| {
+            policy.holds_source(&event.source)
+                && policy.applies_to_task(task_id)
+                && !policy.penetrates(&event.source, task_id)
+        });
+        if held {
             // The durable queue is the only hold. A stopped incarnation or a
             // long pause must not lose inputs or grow an unbounded side buffer.
             state.store.retain_inbox_event(state.agent_id, &event)?;
@@ -1347,6 +1358,10 @@ async fn run_subject_loop_owned(
             Ok(events) => events.into_iter().flatten().collect(),
             Err(error) => break Err(error),
         };
+        let native = state.plugin_context.try_service::<crate::NativeChildService>().ok();
+        if let Err(error) = yield_model_children_for_interactive_events(native.as_ref(), &events) {
+            break Err(error);
+        }
         // The subject's own attention decision holds a source out of this
         // window. The facts are not lost: they are held durably and come back
         // when the pause ends (AW14). The harness does not decide
@@ -1683,6 +1698,22 @@ pub(super) fn system_prompt_suffix(
                 "- {}：{}\n",
                 intent.intent_id,
                 intent.result_ref.as_deref().unwrap_or("settled")
+            ));
+        }
+    }
+
+    let task_cancel_receipts = state
+        .store
+        .committed_intents(Some("task_cancel"), None, 8)
+        .unwrap_or_default();
+    if !task_cancel_receipts.is_empty() {
+        prompt.push_str("\n\n任务取消意图与回执（settled 表示取消请求已接受，blocked 表示未执行）：\n");
+        for intent in task_cancel_receipts {
+            prompt.push_str(&format!(
+                "- {} / {}：{}\n",
+                intent.intent_id,
+                intent.state,
+                intent.result_ref.as_deref().unwrap_or("pending")
             ));
         }
     }
@@ -2860,12 +2891,16 @@ async fn execute_step_with_hooks(
                 attention_policy = Some(AttentionPolicy {
                     intent_id: control.action_id,
                     state: spec.state,
+                    phase: spec.phase,
                     sources: spec.sources.clone(),
+                    tasks: spec.tasks.clone(),
+                    penetration: spec.penetration.clone(),
                     reason: spec.reason.clone(),
                     review_after: spec.review_after,
                     created_step_id: step_id,
                 });
             }
+            OutputAction::TaskCancel { .. } => {}
             OutputAction::Steer { spec } => {
                 steer_specs.push((control.action_id, spec.clone()));
             }
@@ -3136,11 +3171,21 @@ async fn execute_step_with_hooks(
                 debug!(seq, hooks=%dispatch.results.len(), graph=%reg.graph_digest(), "PostEffect hooks ran");
             }
 
+            let native = state.plugin_context.try_service::<crate::NativeChildService>().ok();
+            crate::NativeChildService::dispatch_ready_task_cancellations(&store, native.as_ref())
+                .map_err(|error| ShenkoError::other(format!("task cancellation dispatch failed: {error:#}")))?;
             crate::resource_policy::dispatch_ready_resource_policies(
                 &store,
                 state.broker.as_ref(),
             )
             .map_err(|error| ShenkoError::other(format!("{error:#}")))?;
+            crate::interrupt_policy::observe_and_propose(
+                &store,
+                state.broker.as_ref(),
+                state.agent_id,
+                crate::interrupt_policy::InterruptPolicyConfig::from_env(),
+            )
+            .map_err(|error| ShenkoError::other(format!("interrupt policy observation failed: {error:#}")))?;
 
             Ok(Some(receipt.commit_ref))
         }
