@@ -378,7 +378,7 @@ pub(crate) async fn start(
         .with_output_end_required(require_output_end)
         .with_broker(subject_broker.clone())
         .with_model_capabilities(capabilities.clone())
-        .with_awareness(Arc::clone(&cognition))
+        .with_cognition_projection(Arc::clone(&cognition))
         .with_hooks(Arc::clone(&hook_registry))
         .with_outbox(outbox_tx.clone())
         .with_stream_sinks(stream_journal.clone(), Some(stream_public.clone())))

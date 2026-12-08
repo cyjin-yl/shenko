@@ -31,6 +31,13 @@ use shenko_node::{
     AdoptionDecision, AdoptionEvidence, AdoptionMethod, Applicability, DependencySpec, Node,
     UnitDescriptor, UnitExport, UnitKind, UnitPackage, UnitRequest, UNIT_SCHEMA,
 };
+use shenko_kernel::services::CognitionProjectionHandle;
+use shenko_types::cognition::{
+    CAP_ATTENTION_POLICY, CAP_CHILD_ROLE_FRAME, CAP_IDLE_PERCEPTION, CAP_SUBJECT_FRAME,
+    CapabilityCandidate, CognitionAdoptionProjection, CognitionCall,
+    CognitionDependencyProjection, CognitionMetapackageProjection, CognitionProjection,
+    LIST_TOOL, READ_TOOL, TOOL_VERSION,
+};
 use shenko_types::object::Digest;
 
 use crate::perception::{
@@ -47,54 +54,6 @@ pub const MAX_PAGE_CARDS: usize = 32;
 pub const MAX_BODY_BYTES: usize = 16 * 1024;
 /// Maximum bytes of one authored package entry.
 pub const MAX_ENTRY_BYTES: usize = 64 * 1024;
-
-/// The native tool a reader calls to fetch one unit body at an exact version.
-pub const READ_TOOL: &str = "cognition.unit.read";
-/// The native tool a reader calls for one page of the discovery index.
-pub const LIST_TOOL: &str = "cognition.unit.list";
-/// The definition version of both native tools in this build.
-pub const TOOL_VERSION: u32 = 1;
-
-/// How a reader addresses the material behind the index.
-///
-/// The main subject reads a body by delegating a native task; a finite child
-/// calls the native tool its own delegation granted. The index itself is the
-/// same installed catalogue either way — main and children share every
-/// discoverable unit, while the role and the grant decide what each of them
-/// can execute.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CognitionCall {
-    /// The subject's own delegation syntax.
-    Delegate,
-    /// A finite child's granted native tools. Both grants travel separately:
-    /// a delegation may grant the exact-version read, the paginated index, or
-    /// only the index. The disclosure then never advertises a call the child
-    /// cannot make.
-    Tool { read: bool, list: bool },
-}
-
-impl CognitionCall {
-    /// Whether this reader can fetch one unit body at an exact version.
-    pub fn can_read(&self) -> bool {
-        match self {
-            CognitionCall::Delegate => true,
-            CognitionCall::Tool { read, .. } => *read,
-        }
-    }
-
-    /// Whether this reader can page the installed index.
-    pub fn can_list(&self) -> bool {
-        match self {
-            CognitionCall::Delegate => true,
-            CognitionCall::Tool { list, .. } => *list,
-        }
-    }
-
-    /// Whether this reader can make any call the index would name.
-    pub fn is_empty(&self) -> bool {
-        !self.can_read() && !self.can_list()
-    }
-}
 
 // ------------------------------------------------------------- metadata ---
 
@@ -534,32 +493,6 @@ pub fn seed_packages() -> Result<Vec<CognitionPackage>> {
 
 // ------------------------------------------------------- capabilities ----
 
-/// The capability contract the subject's own role frame is resolved
-/// against. the frame is a content unit the subject may revise,
-/// so the harness asks for a capability instead of naming a package.
-pub const CAP_SUBJECT_FRAME: &str = "cap.subject-frame";
-
-/// The capability contract for what the subject receives when no new
-/// external input arrived. idleness is a perception, not a
-/// command line.
-pub const CAP_IDLE_PERCEPTION: &str = "cap.idle-perception";
-
-/// The capability contract for the role frame a delegated child runs under.
-///
-/// the frame says what kind of worker the child is. It is the
-/// subject's to write — it can give different tasks different children — while
-/// the harness keeps the real protocol boundaries (the tool catalog, the reply
-/// grant, the budget).
-pub const CAP_CHILD_ROLE_FRAME: &str = "cap.child-role-frame";
-
-/// The capability contract for the subject's own attention budget.
-///
-/// how many inputs one step reads, and how long the subject
-/// waits for more, are the subject's setting — not a constant the harness
-/// picked. The unit that provides this contract states the numbers; the
-/// harness keeps only the bounds that prevent starvation.
-pub const CAP_ATTENTION_POLICY: &str = "cap.attention-policy";
-
 /// The capability contracts whose provider body the harness itself reads.
 ///
 /// A revision that changes which version provides one of them changes what
@@ -598,7 +531,7 @@ pub enum CapabilityUnit {
     /// Nothing installed provides the capability.
     Absent,
     /// More than one distinct unit provides the capability.
-    Ambiguous { unit_ids: Vec<String> },
+    Ambiguous { candidates: Vec<CapabilityCandidate> },
 }
 
 impl CapabilityUnit {
@@ -641,9 +574,12 @@ impl CognitionCatalog {
                 })
             }
             _ => Ok(CapabilityUnit::Ambiguous {
-                unit_ids: providers
+                candidates: providers
                     .into_iter()
-                    .map(|unit| unit.unit_id.clone())
+                    .map(|unit| CapabilityCandidate {
+                        unit_id: unit.unit_id.clone(),
+                        revision: unit.revision.clone(),
+                    })
                     .collect(),
             }),
         }
@@ -1870,6 +1806,57 @@ pub fn install_dir(catalog: &CognitionCatalog, package_root: &Path) -> Result<Ve
     Ok(installed)
 }
 
+impl CognitionProjection for CognitionCatalog {
+    fn disclosure_at(&self, step_no: u64) -> Result<Option<String>, String> {
+        self.disclosure_at(step_no)
+            .map(Some)
+            .map_err(|error| format!("{error:#}"))
+    }
+
+    fn metapackages(&self) -> Result<Vec<CognitionMetapackageProjection>, String> {
+        let units = self.units().map_err(|error| format!("{error:#}"))?;
+        Ok(units
+            .into_iter()
+            .filter(|unit| unit.is_metapackage() && unit.state != CognitionState::Superseded)
+            .map(|unit| CognitionMetapackageProjection {
+                unit_id: unit.unit_id,
+                revision: unit.revision,
+                artifact_digest: unit.artifact_digest,
+                state: unit.state.as_str().to_string(),
+                enabled: unit.enabled,
+                capability_card: unit.capability_card,
+                adoption: unit.adoption.map(|adoption| CognitionAdoptionProjection {
+                    stated_confidence: adoption.stated_confidence(),
+                    decision: adoption.decision,
+                    method: adoption.method,
+                    evidence_verified: adoption.evidence_verified,
+                    empirical: adoption.empirical,
+                    measurement: adoption.measurement,
+                }),
+                dependencies: unit
+                    .dependencies
+                    .into_iter()
+                    .map(|dependency| CognitionDependencyProjection {
+                        edge_id: dependency.edge_id,
+                        strength: dependency.strength,
+                        status: dependency.status,
+                        selected_unit_id: dependency.selected_unit_id,
+                        selected_revision: dependency.selected_revision,
+                        selected_artifact_digest: dependency.selected_artifact_digest,
+                        reason: dependency.reason,
+                    })
+                    .collect(),
+            })
+            .collect())
+    }
+
+    fn render_index(&self, call: CognitionCall) -> Result<Option<String>, String> {
+        self.render_index(Some(call))
+            .map(Some)
+            .map_err(|error| format!("{error:#}"))
+    }
+}
+
 impl Service for CognitionCatalog {
     const NAME: &'static str = "shenko.cognition.catalog";
 }
@@ -1897,6 +1884,10 @@ impl Plugin for CognitionCatalogHost {
 
     async fn apply(&self, ctx: Context, input: &Self::Input) -> Result<(), Self::ApplyError> {
         let _publication = ctx.provide(Arc::clone(input)).map_err(std::io::Error::other)?;
+        let projection = Arc::clone(input) as Arc<dyn CognitionProjection>;
+        let _projection = ctx
+            .provide(Arc::new(CognitionProjectionHandle(projection)))
+            .map_err(std::io::Error::other)?;
         Ok(())
     }
 }
