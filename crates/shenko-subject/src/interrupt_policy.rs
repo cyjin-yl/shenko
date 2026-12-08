@@ -117,6 +117,9 @@ pub(crate) fn observe_and_propose(
                 observation.lineage_root, config.policy_revision, config.stall_threshold).as_bytes(),
         );
         let existed = store.inbox_event_original(agent_id, event_id)?.is_some();
+        if existed {
+            continue;
+        }
         let event = InboxEvent {
             event_id,
             kind: InboxEventKind::SystemEvent,
@@ -144,9 +147,7 @@ pub(crate) fn observe_and_propose(
             source: SUBJECT_ATTENTION_SOURCE.to_string(),
         };
         store.retain_inbox_event(agent_id, &event)?;
-        if !existed {
-            suggested += 1;
-        }
+        suggested += 1;
     }
     Ok(suggested)
 }

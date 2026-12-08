@@ -5144,7 +5144,7 @@ async fn commit_step_with_policy(
     let store = Arc::clone(&subject.store);
     let close = tokio_util::sync::CancellationToken::new();
     close.cancel();
-    execute_step(1, &[event.clone()], subject, &close).await.unwrap();
+    execute_step(subject.step.step_no, &[event.clone()], subject, &close).await.unwrap();
     let head = subject.head.clone();
     let mut step = subject.step.clone();
     step.state = SubjectStepState::AwaitingModel;
