@@ -80,7 +80,7 @@ where
                     _ = host.shutdown.cancelled() => return Ok(()),
                     _ = tick.tick() => {},
                 }
-                let enabled = {
+                let read = (|| -> Result<bool> {
                     let node = host.node.lock();
                     let mut enabled = false;
                     for expected in &expected {
@@ -88,7 +88,18 @@ where
                             fact.enabled && fact.revision == expected.revision && fact.artifact_digest == expected.artifact_digest);
                         enabled |= matching;
                     }
-                    enabled
+                    Ok(enabled)
+                })();
+                let enabled = match read {
+                    Ok(enabled) => enabled,
+                    // After the first pass, Node contention only delays this
+                    // tick; the resident generation stays.
+                    Err(error) if ready.is_none() && shenko_node::node_contention(&error) => {
+                        tracing::warn!(unit_ids = ?unit_ids, error = %format!("{error:#}"),
+                            "adapter installation observer met Node contention; keeping the current generation");
+                        continue;
+                    }
+                    Err(error) => return Err(error),
                 };
                 if !enabled {
                     if let Some(fiber) = resident.take() {

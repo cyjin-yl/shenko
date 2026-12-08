@@ -135,14 +135,6 @@ pub(crate) async fn install(input: InferenceInstall<'_>) -> Result<Option<Infere
         &data_dir.join("policy-units"),
     )?;
     let policy_node = Arc::new(parking_lot::Mutex::new(policy_node));
-    let adopted = context_registry.apply_preference(
-        context_policy::preference_order(&installed_policies),
-    );
-    info!(
-        adopted = ?adopted.adopted,
-        unknown = ?adopted.unknown,
-        "context strategies installed from the unit records"
-    );
     // The installation record is observed for the lifetime of this
     // runtime instead of read once at boot: a strategy enabled,
     // disabled, replaced or reconfigured by another Node connection
@@ -159,6 +151,17 @@ pub(crate) async fn install(input: InferenceInstall<'_>) -> Result<Option<Infere
         },
     )
     .await?;
+    // The observers finish their first reconciliation before the spawn
+    // returns, so the order is applied and reported against the
+    // strategies that are actually resident instead of an empty set.
+    let adopted = context_registry.apply_preference(
+        context_policy::preference_order(&installed_policies),
+    );
+    info!(
+        adopted = ?adopted.adopted,
+        unknown = ?adopted.unknown,
+        "context strategies installed from the unit records"
+    );
     installed.config_service.register(Arc::new(
         crate::policy_config::ContextPreferenceNamespace::open(
             Arc::clone(store), Arc::clone(&context_registry),

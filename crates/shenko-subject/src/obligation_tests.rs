@@ -450,6 +450,27 @@ async fn obligation_current_archive_reopens_replays_and_relays_exact_settlements
 }
 
 #[tokio::test]
+async fn obligation_created_before_a_recovery_fork_retires_on_the_child() {
+    let (_dir,store,agent)=fixture();let mut subject=state(store.clone(),agent).unwrap();
+    commit_output(&store,&mut subject,1,&[],"[obligation] {\"description\":\"a promise kept across recovery\"}").await;
+    commit_output(&store,&mut subject,2,&[],"an ordinary parent step").await;
+    let obligation=store.open_subject_obligations(agent).unwrap().remove(0);
+    let (parent_head,_)=store.load_subject(agent).unwrap();
+    store.fork_subject_branch(&parent_head,shenko_types::ids::BranchId(EntityId::new().0),"recovery").unwrap();
+    let mut child=state(store.clone(),agent).unwrap();
+    assert_ne!(child.head.branch_id,parent_head.branch_id);
+    // The child's own step 1 settles the parent's step-1 creation, as on pupu
+    // (created on an ancestor branch, completed at child step 4).
+    let child_no=child.step.step_no;
+    commit_output(&store,&mut child,child_no,&[],&terminal(obligation.obligation_id,"completed")).await;
+    assert!(store.open_subject_obligations(agent).unwrap().is_empty());
+    assert_eq!(terminal_receipts(&store)[0].outcome,ObligationTerminalOutcome::Applied);
+    // Before, the required-fact closure refused this as a blocking gap, so
+    // every later ordered action stopped the subject loop.
+    archive(&store,None,false);
+}
+
+#[tokio::test]
 async fn obligation_incomplete_archives_publish_no_files_facts_or_baselines() {
     for defect in ["missing_result","divergent_result","rejected_only","missing_intent","missing_marker","missing_projection","policy","decision","seal","open","flip","flip_reverse","reopen_cancelled","invalid_state"] {
         let (dir,store,agent)=fixture();let mut subject=state(store.clone(),agent).unwrap();

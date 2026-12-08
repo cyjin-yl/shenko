@@ -177,3 +177,74 @@ pub(super) fn journal_channel_error(
         },
     );
 }
+
+/// How long an acknowledgement mirror that found nothing to acknowledge waits
+/// before rescanning when no commit happened. A disposition is written in the
+/// same transaction as its S1 commit, so the commit sequence is the signal;
+/// this bound covers rows that arrive without one, such as an import.
+const ACK_MIRROR_IDLE_RESCAN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Paces an acknowledgement mirror that rescans unacknowledged events from
+/// the start. A full cycle that acknowledged nothing repeats only after the
+/// commit sequence moved or `ACK_MIRROR_IDLE_RESCAN` passed, so pending
+/// events that wait for the subject do not cost a Store lookup each per tick.
+#[derive(Default)]
+pub(crate) struct AckMirrorPace {
+    scanning: bool,
+    cycle_seq: u64,
+    acked: bool,
+    idle: Option<(u64, std::time::Instant)>,
+}
+
+impl AckMirrorPace {
+    /// Whether to read the next page now. Starts a cycle when due.
+    pub(crate) fn due(&mut self, store: &shenko_store::store::Store) -> Result<bool> {
+        if self.scanning {
+            return Ok(true);
+        }
+        let seq = store.current_commit_seq()?;
+        if self.idle.is_some_and(|(idle_seq, since)| idle_seq == seq && since.elapsed() < ACK_MIRROR_IDLE_RESCAN) {
+            return Ok(false);
+        }
+        *self = Self { scanning: true, cycle_seq: seq, acked: false, idle: None };
+        Ok(true)
+    }
+
+    pub(crate) fn acked(&mut self) {
+        self.acked = true;
+    }
+
+    /// The cycle reached the end of the unacknowledged events.
+    pub(crate) fn finished(&mut self) {
+        self.scanning = false;
+        if !self.acked {
+            self.idle = Some((self.cycle_seq, std::time::Instant::now()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AckMirrorPace;
+    use shenko_types::store::WriteBatch;
+
+    /// An idle pass waits for a commit; an acknowledging pass does not.
+    #[test]
+    fn ack_mirror_rescans_after_a_commit_or_an_acknowledgement() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-ack-pace-{}", shenko_types::ids::EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let store = shenko_store::store::Store::open(dir.join("store.db"), dir.join("cas"))?;
+        let mut pace = AckMirrorPace::default();
+        assert!(pace.due(&store)?);
+        assert!(pace.due(&store)?, "a pass continues until it reaches the end");
+        pace.finished();
+        assert!(!pace.due(&store)?, "an idle pass is not repeated without a commit");
+        store.commit(WriteBatch::new())?;
+        assert!(pace.due(&store)?, "a commit can add a disposition");
+        pace.acked();
+        pace.finished();
+        assert!(pace.due(&store)?, "a pass that acknowledged something repeats at once");
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+}

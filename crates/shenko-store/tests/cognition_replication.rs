@@ -1443,3 +1443,42 @@ fn refused_evidence_keeps_both_bound_task_units_atomic() -> anyhow::Result<()> {
     assert_eq!(serde_json::to_value(reopened.external_receipt_conflicts(second_operation)?)?, serde_json::json!([refused]));
     Ok(())
 }
+
+/// The replication pass asks for this fingerprint on every tick. It may reuse
+/// the last value only while nothing it covers changed, and it always equals
+/// the fingerprint of a full export of the same state.
+#[test]
+fn fingerprint_follows_every_covered_change() {
+    let dir = tmp_dir();
+    let db = dir.join("a.db");
+    let store = Store::open(db.clone(), dir.join("cas")).unwrap();
+    let memory = dir.join("memory");
+    std::fs::create_dir_all(&memory).unwrap();
+    std::fs::write(memory.join("note.md"), b"first").unwrap();
+    let options = CognitionSnapshotOptions { memory_root: Some(memory.clone()), ..Default::default() };
+    let mut seen: Vec<Digest> = Vec::new();
+    let mut check = |label: &str| {
+        let (fingerprint, _) = store.cognition_fingerprint(&options).unwrap();
+        assert_eq!(store.cognition_fingerprint(&options).unwrap().0, fingerprint, "{label}: stable");
+        assert_eq!(store.export_cognition(&options).unwrap().manifest.fingerprint, fingerprint, "{label}");
+        assert!(!seen.contains(&fingerprint), "{label} must change the fingerprint");
+        seen.push(fingerprint);
+    };
+    check("initial state");
+    std::fs::write(memory.join("note.md"), b"second").unwrap();
+    check("a memory file");
+    store.insert_memory_entry(&MemoryEntry::new(EntityId::new(), "written by this handle")).unwrap();
+    check("a row written by this handle");
+    legacy_pending(&db, EntityId::new(), "save", "written by another connection");
+    check("a row written by another connection");
+    if git_available() {
+        assert!(git(&memory, &["init", "--quiet", "-b", "main"]).is_some());
+        assert!(git(&memory, &["add", "-A"]).is_some());
+        let commit = ["-c", "user.name=Shenko", "-c", "user.email=shenko@example.invalid",
+            "commit", "--quiet"];
+        assert!(git(&memory, &[&commit[..], &["-m", "first"]].concat()).is_some());
+        check("a Git commit");
+        assert!(git(&memory, &[&commit[..], &["--allow-empty", "-m", "second"]].concat()).is_some());
+        check("a Git commit that changes no file");
+    }
+}

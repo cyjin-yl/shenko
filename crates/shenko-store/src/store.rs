@@ -53,6 +53,9 @@ pub struct Store {
     /// dropped entry survives only as this count; later committed entries
     /// carry the cumulative value.
     pub(crate) error_journal_dropped: AtomicU64,
+    /// The last cognition fingerprint and what it covered. Process-local:
+    /// a new handle recomputes once.
+    pub(crate) cognition_fingerprint_memo: Mutex<Option<crate::cognition::FingerprintMemo>>,
 }
 
 /// Acquire before any enclosing installation/Node/SQLite reservation, and
@@ -236,6 +239,7 @@ impl Store {
             cognition_import_gate: Mutex::new(cognition_import_gate),
             semantic_wait_clock: Mutex::new(WaitClock::new()),
             error_journal_dropped: AtomicU64::new(0),
+            cognition_fingerprint_memo: Mutex::new(None),
         };
         // Explicit migration of the sealed publication targets. It never
         // aborts the open: a record that cannot be converted stays

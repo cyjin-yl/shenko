@@ -16,7 +16,7 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::json;
 
 use shenko_types::error::ShenkoError;
-use shenko_types::ids::EntityId;
+use shenko_types::ids::{BranchId, EntityId};
 use shenko_types::inbox::{DND_ENDED_KIND, INTERRUPTION_PAGE_SIZE, SUBJECT_ATTENTION_SOURCE, InboxEvent, InboxEventKind};
 use shenko_types::subject::{AttentionPolicy, AttentionState, PendingObligation, StepDecision, SubjectBranchHead, SubjectStep, PolicyKind, ObligationTerminalChange, ObligationTerminalOutcome, ObligationTerminalReceipt, ObligationTerminalState};
 use shenko_types::{commit::CommitRef, output::OutputAction};
@@ -899,7 +899,18 @@ impl Store {
             bodies.insert(row.key.as_str(), (body, creator));
         }
 
-        let mut applied: HashMap<String, (ObligationTerminalState, u64)> = HashMap::new();
+        // A recovery fork continues the same subject. An obligation created
+        // before the fork stays the subject's own, and S1 settles it on the
+        // child; "earlier" is therefore a position on the step's lineage.
+        let mut forks: HashMap<String, (String, u64)> = HashMap::new();
+        for row in rows.iter().filter(|row| row.table == "subject_branch_forks") {
+            let fork: crate::subject_branches::SubjectBranchFork =
+                serde_json::from_str(row.value("data").context("fork receipt missing")?)?;
+            ensure!(fork.branch_id.0.to_string() == row.key, "fork receipt names another branch");
+            forks.insert(row.key.clone(),
+                (fork.parent_head.branch_id.0.to_string(), fork.parent_head.committed_step_no));
+        }
+        let mut applied: HashMap<String, (ObligationTerminalState, BranchId, u64)> = HashMap::new();
         let mut rejected = Vec::new();
         let mut bound_intents = HashSet::new();
         for step_row in steps.values() {
@@ -966,7 +977,7 @@ impl Store {
                 let target = change.obligation_id.to_string();
                 let projection = projections.get(target.as_str()).context("terminal policy has no obligation projection")?;
                 let (body, creator) = bodies.get(target.as_str()).context("terminal target has no creation body")?;
-                ensure!(creator.branch_id == step.branch_id && creator.step_no < step.step_no,
+                ensure!(lineage_precedes(&forks, (&creator.branch_id, creator.step_no), (&step.branch_id, step.step_no))?,
                     "terminal target is not an earlier obligation of this subject");
                 let snapshot = sealed.iter().find(|item| item.obligation_id == change.obligation_id)
                     .context("terminal target is absent from its actual S0")?;
@@ -992,13 +1003,13 @@ impl Store {
                 match receipt.outcome {
                     ObligationTerminalOutcome::Applied => {
                         ensure!(projection.value("state") == Some(change.state.as_str())
-                            && applied.insert(target, (change.state, step.step_no)).is_none(),
+                            && applied.insert(target, (change.state, step.branch_id.clone(), step.step_no)).is_none(),
                             "applied terminal fact conflicts with its projection or another applied fact");
                     }
                     ObligationTerminalOutcome::Rejected { current_state, reason } => {
                         ensure!(!reason.trim().is_empty() && projection.value("state") == Some(current_state.as_str()),
                             "rejected terminal request is not an applied projection");
-                        rejected.push((target, current_state, step.step_no));
+                        rejected.push((target, current_state, step.branch_id.clone(), step.step_no));
                     }
                 }
             }
@@ -1007,8 +1018,10 @@ impl Store {
             ensure!((row.value("state") == Some("open")) == !applied.contains_key(row.key.as_str()),
                 "terminal obligation projection requires its applied S1 fact: {}", row.key);
         }
-        for (id, state, step_no) in rejected {
-            ensure!(applied.get(&id).is_some_and(|(applied_state, applied_step)| *applied_state == state && *applied_step < step_no),
+        for (id, state, branch, step_no) in rejected {
+            let (applied_state, applied_branch, applied_step) = applied.get(&id)
+                .context("rejected terminal request lacks the earlier applied terminal fact")?;
+            ensure!(*applied_state == state && lineage_precedes(&forks, (applied_branch, *applied_step), (&branch, step_no))?,
                 "rejected terminal request lacks the earlier applied terminal fact");
         }
         for intent in intents.values().filter(|intent| intent.value("contract") == Some(OBLIGATION_TERMINAL_CONTRACT)
@@ -1030,6 +1043,27 @@ impl Store {
             "obligation recovery object does not match its sealed reference");
         Ok(bytes)
     }
+}
+
+/// Whether `earlier` lies before `later` on `later`'s branch lineage: on the
+/// same branch at a lower step, or on an ancestor branch at or before the
+/// step that branch was forked at. `forks` maps a child branch to its parent
+/// and the parent's committed step at the fork, as `branch_lineage` reads them.
+fn lineage_precedes(
+    forks: &std::collections::HashMap<String, (String, u64)>,
+    earlier: (&BranchId, u64),
+    later: (&BranchId, u64),
+) -> anyhow::Result<bool> {
+    let target = earlier.0.0.to_string();
+    let mut branch = later.0.0.to_string();
+    if branch == target { return Ok(earlier.1 < later.1); }
+    let mut visited = HashSet::new();
+    while let Some((parent, forked_at)) = forks.get(&branch) {
+        anyhow::ensure!(visited.insert(branch.clone()), "cyclic subject branch ancestry");
+        if *parent == target { return Ok(earlier.1 <= *forked_at); }
+        branch = parent.clone();
+    }
+    Ok(false)
 }
 
 fn obligation_row_body(row: &crate::cognition_archive::CognitionRow) -> anyhow::Result<PendingObligation> {

@@ -297,15 +297,21 @@ pub(super) async fn install(input: NapCatInstall<'_>) -> Result<Option<cordis_co
         tokio::spawn(async move {
             let result: Result<()> = async {
                 let mut after = 0;
+                let mut pace = crate::runtime_channels::AckMirrorPace::default();
                 let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tokio::select! {
                         _ = tick.tick() => {},
                         _ = cancel_acks.cancelled() => break,
                     }
+                    if !pace.due(&ack_store)? {
+                        continue;
+                    }
                     let page = spool.pending_after(after, 256)?;
                     if page.is_empty() {
                         after = 0;
+                        pace.finished();
                     }
                     for event in page {
                         after = event.seq;
@@ -313,6 +319,7 @@ pub(super) async fn install(input: NapCatInstall<'_>) -> Result<Option<cordis_co
                             ack_store.event_disposition_commit(agent_id, event.spool_id)?
                         {
                             spool.ack(event.spool_id, &commit.to_string())?;
+                            pace.acked();
                         }
                     }
                 }

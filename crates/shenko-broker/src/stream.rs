@@ -330,6 +330,9 @@ struct PublisherState {
     reasoning: String,
     reasoning_seq: u64,
     reasoning_flushed_at: i64,
+    /// Visible text released by the gate and not yet published. It leaves as
+    /// one chunk per bounded batch, with the journal batch it belongs to.
+    public_text: String,
     first_at_ms: i64,
     last_at_ms: i64,
     gate: ControlGate,
@@ -367,6 +370,7 @@ impl BoundedStreamPublisher {
                 reasoning: String::new(),
                 reasoning_seq: 0,
                 reasoning_flushed_at: 0,
+                public_text: String::new(),
                 first_at_ms: 0,
                 last_at_ms: 0,
                 gate: ControlGate::new(),
@@ -424,25 +428,8 @@ impl BoundedStreamPublisher {
             }
         }
         if let StreamEvent::TextDelta { text } = &event {
-            let pieces = state.gate.push(text);
-            let chunk_seq = state.chunk_seq;
-            let mut published = Vec::with_capacity(pieces.len());
-            for (offset, piece) in pieces.into_iter().enumerate() {
-                published.push(PublicTextChunk {
-                    request_id: self.request_id,
-                    message_id: self.identity.message_id.clone(),
-                    part_id: self.identity.part_id.clone(),
-                    stream_id: self.identity.stream_id,
-                    attempt_id: self.identity.attempt_id,
-                    chunk_seq: chunk_seq + offset as u64,
-                    text: piece,
-                });
-            }
-            state.chunk_seq += published.len() as u64;
-            if let Some(public) = &self.public {
-                for chunk in &published {
-                    public.publish_text(chunk)?;
-                }
+            for piece in state.gate.push(text) {
+                state.public_text.push_str(&piece);
             }
         }
         if event.journalable() {
@@ -451,7 +438,10 @@ impl BoundedStreamPublisher {
             state.pending.push(event);
         }
         let elapsed = now_ms.saturating_sub(state.first_at_ms);
-        if state.pending_bytes >= STREAM_MAX_BATCH_BYTES || elapsed >= STREAM_FLUSH_INTERVAL_MS as i64 {
+        if state.pending_bytes >= STREAM_MAX_BATCH_BYTES
+            || state.public_text.len() >= STREAM_MAX_BATCH_BYTES
+            || elapsed >= STREAM_FLUSH_INTERVAL_MS as i64
+        {
             drop(state);
             self.flush(now_ms)?;
         }
@@ -472,9 +462,42 @@ impl BoundedStreamPublisher {
 
     /// Publish the pending batch, respecting the serialized size bound.
     pub fn flush(&self, now_ms: i64) -> Result<(), StreamSinkError> {
+        self.flush_batch(now_ms, false)
+    }
+
+    /// `terminal` also releases the line the gate holds back until it can
+    /// tell whether it is a control line: at the terminal nothing can follow
+    /// it, so its visible part leaves with the final batch.
+    fn flush_batch(&self, now_ms: i64, terminal: bool) -> Result<(), StreamSinkError> {
         let mut state = self.state.lock().expect("stream publisher state poisoned");
+        if terminal && !state.terminal_sent {
+            for piece in state.gate.finish() {
+                state.public_text.push_str(&piece);
+            }
+        }
+        // Every piece the gate released becomes visible with its batch; the
+        // chunk numbering stays contiguous for the committed projection.
+        let public_chunk = if state.public_text.is_empty() {
+            None
+        } else {
+            let chunk = PublicTextChunk {
+                request_id: self.request_id,
+                message_id: self.identity.message_id.clone(),
+                part_id: self.identity.part_id.clone(),
+                stream_id: self.identity.stream_id,
+                attempt_id: self.identity.attempt_id,
+                chunk_seq: state.chunk_seq,
+                text: std::mem::take(&mut state.public_text),
+            };
+            state.chunk_seq += 1;
+            Some(chunk)
+        };
         if state.pending.is_empty() {
-            return Ok(());
+            drop(state);
+            return match (&self.public, &public_chunk) {
+                (Some(public), Some(chunk)) => public.publish_text(chunk),
+                _ => Ok(()),
+            };
         }
         let events = std::mem::take(&mut state.pending);
         state.pending_bytes = 0;
@@ -503,6 +526,9 @@ impl BoundedStreamPublisher {
         state.sequence = sequence;
         state.first_at_ms = now_ms;
         drop(state);
+        if let (Some(public), Some(chunk)) = (&self.public, &public_chunk) {
+            public.publish_text(chunk)?;
+        }
         if let Some(journal) = &self.journal {
             for batch in &batches {
                 journal.append_batch(self.request_id, batch)?;
@@ -518,7 +544,7 @@ impl BoundedStreamPublisher {
         terminal: &TerminationEvidence,
         now_ms: i64,
     ) -> Result<(), StreamSinkError> {
-        self.flush(now_ms)?;
+        self.flush_batch(now_ms, true)?;
         let mut state = self.state.lock().expect("stream publisher state poisoned");
         if state.terminal_sent {
             return Ok(());
@@ -689,5 +715,39 @@ mod reply_gate_tests {
             out.push_str(&chunk);
         }
         assert_eq!(out, "思考一下。\n你好呀！\n继续正文");
+    }
+}
+
+#[cfg(test)]
+mod publisher_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Recorded(Mutex<Vec<(u64, String)>>);
+    impl PublicStreamSink for Recorded {
+        fn publish_text(&self, chunk: &PublicTextChunk) -> Result<(), StreamSinkError> {
+            self.0.lock().expect("recorded chunks").push((chunk.chunk_seq, chunk.text.clone()));
+            Ok(())
+        }
+        fn publish_terminal(&self, _: EntityId, _: &TerminationEvidence) -> Result<(), StreamSinkError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn visible_text_leaves_per_batch_and_the_held_last_line_at_the_terminal() -> Result<(), StreamSinkError> {
+        let sink = Arc::new(Recorded::default());
+        let publisher = BoundedStreamPublisher::new(
+            EntityId::new(), StreamIdentity::default(), None,
+            Some(Arc::clone(&sink) as Arc<dyn PublicStreamSink>));
+        let delta = |text: &str| StreamEvent::TextDelta { text: text.into() };
+        publisher.push(delta("你好"), 0)?;
+        assert!(sink.0.lock().expect("recorded chunks").is_empty(), "a delta inside the batch window waits");
+        publisher.push(delta("呀\n"), STREAM_FLUSH_INTERVAL_MS as i64)?;
+        publisher.push(delta("[reply:private:1] 再见"), STREAM_FLUSH_INTERVAL_MS as i64 + 10)?;
+        publisher.finish(&TerminationEvidence::unknown(), STREAM_FLUSH_INTERVAL_MS as i64 + 20)?;
+        assert_eq!(*sink.0.lock().expect("recorded chunks"),
+            vec![(0, "你好呀\n".to_string()), (1, "再见".to_string())]);
+        Ok(())
     }
 }

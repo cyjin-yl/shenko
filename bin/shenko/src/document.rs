@@ -49,7 +49,18 @@ impl Plugin for Installations {
                         _ = host.shutdown.cancelled() => return Ok(()),
                         _ = tick.tick() => {},
                     }
-                    let wanted = DocumentParseHandler::installed_identity(&host.node.lock())?;
+                    let wanted = match DocumentParseHandler::installed_identity(&host.node.lock()) {
+                        Ok(wanted) => wanted,
+                        // After the first pass, a local writer holding the Node
+                        // file past the busy timeout only delays this tick. The
+                        // resident generation stays; the first pass still fails
+                        // closed so startup never waits on contention.
+                        Err(error) if ready.is_none() && shenko_node::node_contention(&error) => {
+                            tracing::warn!(error = %format!("{error:#}"), "document installation observer met Node contention; keeping the current generation");
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
                     if wanted.is_none() { rejected = None; }
                     if resident.as_ref().map(|(identity, _)| identity.as_str()) != wanted.as_deref() {
                         if let Some((_, fiber)) = resident.take() { host.plugins.uninstall(&fiber).await?; }

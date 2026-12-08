@@ -1305,3 +1305,25 @@ test('queued edit attachment snapshot refusal preserves visible refs and later c
   assert.deepEqual(composer(reopened).attachments.map((item) => item.ref), [uploaded]);
   assert.equal(next.sent.some((message) => message.type === 'submit'), false);
 });
+
+test('a socket the server closes right after opening keeps backing off', async (t) => {
+  const { sockets } = environment(t);
+  const controller = createLiveController();
+  t.after(() => controller.dispose());
+  await setImmediate();
+  open(sockets[0]);
+  sockets[0].close();
+  t.mock.timers.tick(1000);
+  assert.equal(sockets.length, 2, 'the first retry waits one second');
+  open(sockets[1]);
+  sockets[1].close();
+  t.mock.timers.tick(1000);
+  assert.equal(sockets.length, 2, 'an open that the server ends at once does not reset the backoff');
+  t.mock.timers.tick(1000);
+  assert.equal(sockets.length, 3);
+  open(sockets[2]);
+  t.mock.timers.tick(30_000);
+  sockets[2].close();
+  t.mock.timers.tick(1000);
+  assert.equal(sockets.length, 4, 'a connection that stayed up resets the backoff');
+});

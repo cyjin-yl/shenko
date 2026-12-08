@@ -747,23 +747,7 @@ pub(super) fn collect_files(
 /// The bundle carries the objects and the refs only. The repository's own
 /// configuration, and with it any local credential, never leaves the node.
 pub(super) fn capture_git_history(root: &Path) -> Result<Option<(CognitionGitDescriptor, Vec<u8>)>> {
-    if !root.join(".git").exists() {
-        return Ok(None);
-    }
-    let (has_head, head_id, _) = git(root, &["rev-parse", "--verify", "HEAD"])?;
-    if !has_head {
-        return Ok(None);
-    }
-    let (symbolic, head, _) = git(root, &["symbolic-ref", "--quiet", "HEAD"])?;
-    ensure!(
-        symbolic,
-        "memory repository HEAD is detached; replication requires an actual source branch"
-    );
-    let head = head.trim().to_string();
-    ensure!(
-        head.starts_with("refs/heads/"),
-        "memory repository HEAD is not a branch: {head}"
-    );
+    let Some((head, head_id)) = git_head(root)? else { return Ok(None) };
     let temp = std::env::temp_dir().join(format!("shenko-cognition-{}.bundle", EntityId::new()));
     let temp_path = temp.to_string_lossy().into_owned();
     // Replicated peer refs are receiver-local bookkeeping, not the source's
@@ -784,6 +768,51 @@ pub(super) fn capture_git_history(root: &Path) -> Result<Option<(CognitionGitDes
     }
     let bytes = fs::read(&temp).with_context(|| format!("read {}", temp.display()))?;
     let _ = fs::remove_file(&temp);
+    let refs = git_refs(root, &head, &head_id)?;
+    let descriptor = CognitionGitDescriptor {
+        bytes: bytes.len() as u64,
+        digest: Digest::blake3(&bytes),
+        head,
+        refs,
+    };
+    Ok(Some((descriptor, bytes)))
+}
+
+/// Symbolic HEAD and `(ref, object id)` source refs.
+pub(super) type GitRefs = (String, Vec<(String, String)>);
+
+/// The memory repository's symbolic HEAD and source refs, without a bundle.
+///
+/// The cognition fingerprint covers exactly these; the bundle bytes are only
+/// needed when an archive is actually written.
+pub(super) fn capture_git_refs(root: &Path) -> Result<Option<GitRefs>> {
+    let Some((head, head_id)) = git_head(root)? else { return Ok(None) };
+    let refs = git_refs(root, &head, &head_id)?;
+    Ok(Some((head, refs)))
+}
+
+fn git_head(root: &Path) -> Result<Option<(String, String)>> {
+    if !root.join(".git").exists() {
+        return Ok(None);
+    }
+    let (has_head, head_id, _) = git(root, &["rev-parse", "--verify", "HEAD"])?;
+    if !has_head {
+        return Ok(None);
+    }
+    let (symbolic, head, _) = git(root, &["symbolic-ref", "--quiet", "HEAD"])?;
+    ensure!(
+        symbolic,
+        "memory repository HEAD is detached; replication requires an actual source branch"
+    );
+    let head = head.trim().to_string();
+    ensure!(
+        head.starts_with("refs/heads/"),
+        "memory repository HEAD is not a branch: {head}"
+    );
+    Ok(Some((head, head_id)))
+}
+
+fn git_refs(root: &Path, head: &str, head_id: &str) -> Result<Vec<(String, String)>> {
     let mut refs: Vec<(String, String)> = Vec::new();
     let (ok, out, error) = git(
         root,
@@ -802,16 +831,10 @@ pub(super) fn capture_git_history(root: &Path) -> Result<Option<(CognitionGitDes
     }
     ensure!(
         refs.iter()
-            .any(|(name, sha)| { name == &head && sha == head_id.trim() }),
+            .any(|(name, sha)| { name == head && sha == head_id.trim() }),
         "memory repository HEAD {head} is not bound to its advertised commit"
     );
-    let descriptor = CognitionGitDescriptor {
-        bytes: bytes.len() as u64,
-        digest: Digest::blake3(&bytes),
-        head,
-        refs,
-    };
-    Ok(Some((descriptor, bytes)))
+    Ok(refs)
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<(bool, String, String)> {
