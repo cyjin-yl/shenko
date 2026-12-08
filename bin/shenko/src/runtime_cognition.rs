@@ -72,6 +72,12 @@ pub(crate) async fn install(
             Arc::clone(&cognition),
         )
         .await?;
+    let _cognition_hook_plugin = supervisor
+        .spawn(
+            shenko_awareness_core::CognitionHookPlugin,
+            Arc::clone(&cognition),
+        )
+        .await?;
     // Optional ecosystem adapters. MCP and Agent Skills are two
     // independent units over the same installation authority: each is
     // resident only while its own unit is enabled, and neither brings

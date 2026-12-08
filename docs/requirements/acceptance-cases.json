@@ -6640,7 +6640,7 @@
       "source_row": "| AW15 | 安装中恰好一个启用单元提供 `cap.child-role-frame` | 该单元当前正文成为 child 角色前缀；无提供者时使用编译回退合同；停用单元不参与解析 |",
       "verification_status": "verified_real",
       "implementation_refs": [
-        "crates/shenko-awareness-core/src/cognition.rs#CAP_CHILD_ROLE_FRAME",
+        "crates/shenko-types/src/cognition.rs#CAP_CHILD_ROLE_FRAME",
         "crates/shenko-subject/src/model_child.rs#ModelChildHandler::role_frame",
         "crates/shenko-awareness-core/seed-awareness/subject-child-frame/AWARENESS.md#unit:subject.child-frame"
       ],

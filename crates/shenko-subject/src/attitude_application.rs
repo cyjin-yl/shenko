@@ -2,7 +2,7 @@
 //! attitudes and of the metapackages in force.
 //!
 //! The runtime already discloses *what is installed* — the cognition index in
-//! [`CognitionCatalog::disclosure_at`](shenko_awareness_core::CognitionCatalog::disclosure_at).
+//! [`CognitionProjection::disclosure_at`](shenko_types::cognition::CognitionProjection::disclosure_at).
 //! This module projects *how the subject's own ledger makes that material read
 //! at this step*:
 //!
@@ -44,11 +44,11 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use shenko_awareness_core::{CognitionState, CognitionUnit};
 use shenko_context_policy::taste::{
     CanonicalDisclosure, Disclosure, DisclosureRequest, RevisionChain, RevisionTaste, TasteUnitRef,
     disclose_revisions,
 };
+use shenko_types::cognition::CognitionMetapackageProjection;
 use shenko_store::atoms::{ATTITUDE_APPLICATION_READ_LIMIT, attitude_application_key};
 use shenko_store::Store;
 use shenko_types::cognition::{
@@ -393,18 +393,14 @@ fn revision_view(
 fn metapackages_in_force(
     state: &SubjectLoopState,
 ) -> Result<Vec<AppliedMetapackage>, ShenkoError> {
-    let Some(catalog) = state.awareness.as_ref() else {
+    let Some(projection) = state.cognition_projection() else {
         return Ok(Vec::new());
     };
-    let units = catalog
-        .units()
+    let units = projection
+        .metapackages()
         .map_err(|error| ShenkoError::storage(format!("metapackage facts failed: {error:#}")))?;
-    let mut metapackages: Vec<AppliedMetapackage> = units
-        .into_iter()
-        .filter(|unit| unit.is_metapackage())
-        .filter(|unit| unit.state != CognitionState::Superseded)
-        .map(applied_metapackage)
-        .collect();
+    let mut metapackages: Vec<AppliedMetapackage> =
+        units.into_iter().map(applied_metapackage).collect();
     metapackages.sort_by(|left, right| {
         left.unit_id
             .cmp(&right.unit_id)
@@ -413,11 +409,11 @@ fn metapackages_in_force(
     Ok(metapackages)
 }
 
-fn applied_metapackage(unit: CognitionUnit) -> AppliedMetapackage {
+fn applied_metapackage(unit: CognitionMetapackageProjection) -> AppliedMetapackage {
     let card_preview = bounded(&unit.capability_card, MAX_CARD_PREVIEW_BYTES);
     let card_truncated = card_preview != unit.capability_card;
     let adoption = unit.adoption.map(|adoption| {
-        let confidence = adoption.stated_confidence();
+        let confidence = adoption.stated_confidence;
         AppliedAdoption {
             decision: adoption.decision,
             method: adoption.method,

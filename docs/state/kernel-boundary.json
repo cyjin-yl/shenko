@@ -24,7 +24,7 @@
   },
   "counts": {
     "plugin_reaches_core": 19,
-    "core_depends_on_plugin": 7,
+    "core_depends_on_plugin": 6,
     "interface_depends_outward": 0
   },
   "violations": [
@@ -32,11 +32,6 @@
       "rule": "core_depends_on_plugin",
       "from": "shenko-store",
       "to": "shenko-quota"
-    },
-    {
-      "rule": "core_depends_on_plugin",
-      "from": "shenko-subject",
-      "to": "shenko-awareness-core"
     },
     {
       "rule": "core_depends_on_plugin",

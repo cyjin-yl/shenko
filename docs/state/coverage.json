@@ -663,7 +663,17 @@
         "BOOT01"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-memory/src/knowledge.rs#GitKnowledgeStore", "crates/shenko-memory/src/knowledge.rs#GitKnowledgeStore::open", "crates/shenko-memory/src/knowledge.rs#tests::open_leaves_no_executable_hook_samples", "crates/shenko-seed/src/bootstrap.rs#Bootstrap::new", "crates/shenko-seed/src/bootstrap.rs#HomeDamage", "crates/shenko-seed/src/bootstrap.rs#HomeManifest::memory_dir", "crates/shenko-seed/src/bootstrap.rs#MEMORY_GUEST_PATH", "crates/shenko-seed/src/bootstrap.rs#checkpoint_store", "crates/shenko-seed/src/bootstrap.rs#verify_git_repository"],
+      "implementation_refs": [
+        "crates/shenko-memory/src/knowledge.rs#GitKnowledgeStore",
+        "crates/shenko-memory/src/knowledge.rs#GitKnowledgeStore::open",
+        "crates/shenko-memory/src/knowledge.rs#tests::open_leaves_no_executable_hook_samples",
+        "crates/shenko-seed/src/bootstrap.rs#Bootstrap::new",
+        "crates/shenko-seed/src/bootstrap.rs#HomeDamage",
+        "crates/shenko-seed/src/bootstrap.rs#HomeManifest::memory_dir",
+        "crates/shenko-seed/src/bootstrap.rs#MEMORY_GUEST_PATH",
+        "crates/shenko-seed/src/bootstrap.rs#checkpoint_store",
+        "crates/shenko-seed/src/bootstrap.rs#verify_git_repository"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-seed/src/bootstrap.rs:568-580 creates <data>/memory and builds expected_mounts with MountSpec::new(memory_dir, MEMORY_GUEST_PATH, MountMode::ReadWrite, persistent=true, versioned=true); :23 pub const MEMORY_GUEST_PATH = \"/memory\"",
         "crates/shenko-seed/src/bootstrap.rs:611-625 `git init --quiet --template= --initial-branch=main` followed by verify_git_repository; a ready home that lost .git is a typed HomeDamage, never silently re-initialised",
@@ -688,7 +698,12 @@
         "A09"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-exec-ssh/src/identity.rs#NodeSshIdentity", "crates/shenko-exec-ssh/src/identity.rs#ensure_node_identity", "crates/shenko-exec-ssh/src/identity.rs#provision_node_identity", "crates/shenko-exec-ssh/src/identity.rs#tests::generates_valid_ed25519_identity_and_reopens_idempotently"],
+      "implementation_refs": [
+        "crates/shenko-exec-ssh/src/identity.rs#NodeSshIdentity",
+        "crates/shenko-exec-ssh/src/identity.rs#ensure_node_identity",
+        "crates/shenko-exec-ssh/src/identity.rs#provision_node_identity",
+        "crates/shenko-exec-ssh/src/identity.rs#tests::generates_valid_ed25519_identity_and_reopens_idempotently"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-exec-ssh/src/identity.rs:101 pub fn ensure_node_identity — creates the identity dir 0700, generates an ed25519 keypair, writes the private key 0600 and its .pub, is idempotent, and hard-errors on a corrupt or mismatched existing key",
         "crates/shenko-exec-ssh/src/identity.rs:72 pub fn provision_node_identity — returns a file-installation target carrying only the key location and the public identity; :33 pub struct NodeSshIdentity (public_key_openssh, fingerprint_sha256, algorithm, generated)",
@@ -714,7 +729,12 @@
       "acceptance_case_ids": [],
       "acceptance_gap": "现有密钥用例没有验证人类界面的公钥与指纹展示、复制。",
       "evidence_level": "none",
-      "implementation_refs": ["bin/shenko/src/cli_dispatch.rs#configured_ssh_public_identity_output", "bin/shenko/src/lib.rs#Command", "bin/shenko/src/lib.rs#Command::SshPublicIdentity", "bin/shenko/src/ssh_public_identity_tests.rs#ssh_public_identity::cli_displays_only_configured_public_identity_without_opening_signer_or_trust"],
+      "implementation_refs": [
+        "bin/shenko/src/cli_dispatch.rs#configured_ssh_public_identity_output",
+        "bin/shenko/src/lib.rs#Command",
+        "bin/shenko/src/lib.rs#Command::SshPublicIdentity",
+        "bin/shenko/src/ssh_public_identity_tests.rs#ssh_public_identity::cli_displays_only_configured_public_identity_without_opening_signer_or_trust"
+      ],
       "audit_evidence_refs": [
         "bin/shenko/src/lib.rs:59 Command::SshPublicIdentity; bin/shenko/src/cli_dispatch.rs:19 configured_ssh_public_identity_output — prints algorithm, public_key_openssh and fingerprint_sha256 for a configured target",
         "tests: bin/shenko/src/ssh_public_identity_tests.rs:47 cli_displays_only_configured_public_identity_without_opening_signer_or_trust (public-only, never opens the signer or known_hosts)",
@@ -1445,7 +1465,13 @@
         "V1-14"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["bin/shenko/src/runtime_adapters.rs#admit_channel_event", "bin/shenko/src/runtime_adapters.rs#record_owner_set_admins", "crates/shenko-channel-adapters/src/ilink/capability_tests.rs#an_administrator_is_an_owner_set_fact_not_a_derived_one", "crates/shenko-channel-adapters/src/ilink/capability_tests.rs#an_inbound_user_message_classifies_with_its_own_identity_and_context", "crates/shenko-channel-adapters/src/ilink/config.rs#ILinkConfig::is_admin"],
+      "implementation_refs": [
+        "bin/shenko/src/runtime_adapters.rs#admit_channel_event",
+        "bin/shenko/src/runtime_adapters.rs#record_owner_set_admins",
+        "crates/shenko-channel-adapters/src/ilink/capability_tests.rs#an_administrator_is_an_owner_set_fact_not_a_derived_one",
+        "crates/shenko-channel-adapters/src/ilink/capability_tests.rs#an_inbound_user_message_classifies_with_its_own_identity_and_context",
+        "crates/shenko-channel-adapters/src/ilink/config.rs#ILinkConfig::is_admin"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-channel-adapters/src/ilink/plugin.rs:17 'Ordinary reachability is open; administration is a separate owner-set fact' - no pairing or allowlist gate exists in the channel crates",
         "bin/shenko/src/runtime_adapters.rs:203 admit_channel_event - every inbound channel event is admitted to the subject inbox",
@@ -1592,7 +1618,11 @@
       "acceptance_case_ids": [],
       "acceptance_gap": "现有后端行为用例未检查 NInfer 和 Strata 各自的中英文教程及排障。",
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-broker/src/profile.rs#native_backends", "crates/shenko-broker/src/profile.rs#native_backends::ninfer", "crates/shenko-broker/src/profile.rs#native_backends::strata"],
+      "implementation_refs": [
+        "crates/shenko-broker/src/profile.rs#native_backends",
+        "crates/shenko-broker/src/profile.rs#native_backends::ninfer",
+        "crates/shenko-broker/src/profile.rs#native_backends::strata"
+      ],
       "audit_evidence_refs": [
         "docs/specs/inference.md:294 §25 with :304 §25.1 中文 and :354 §25.2 English; :376 §26 with :384 §26.1 and :415 §26.2 - bilingual walkthroughs including KV configuration",
         "docs/specs/verification.md:211 §27 bilingual troubleshooting table",
@@ -1668,7 +1698,9 @@
       "acceptance_case_ids": [],
       "acceptance_gap": "通用插件用例未判定各个具名上游对可扩展性设计的实际贡献。",
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-kernel/src/plugin.rs#PluginRegistry"],
+      "implementation_refs": [
+        "crates/shenko-kernel/src/plugin.rs#PluginRegistry"
+      ],
       "audit_evidence_refs": [
         "docs/research/product-positioning.md#spec-3-2 - pi, oh-my-pi, DeepSeek Harness and cordis-rs rows with findings and adoption",
         "docs/history/research/research_harness.md:5-44 pinned snapshots and portable patterns for pi, oh-my-pi and DSH/cordis-rs; referenced only from docs/history (docs/evidence/documentation-layout-20261116.json:120 records the move)",
@@ -1870,8 +1902,8 @@
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-subject/src/loop_runner.rs#run_subject_loop",
-        "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::idle_perception",
-        "crates/shenko-subject/src/context_projection.rs#prepare_context",
+        "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::idle_perception_with",
+        "crates/shenko-subject/src/context_projection.rs#prepare_context_with_hooks",
         "crates/shenko-store/src/semantic_wait.rs#Store::semantic_wait",
         "crates/shenko-store/src/semantic_wait.rs#Store::observe_semantic_wait",
         "crates/shenko-store/src/semantic_wait.rs#tests::active_wait",
@@ -2044,7 +2076,7 @@
         "crates/shenko-subject/src/output.rs#SUBJECT_DELEGABLE_KINDS",
         "crates/shenko-subject/src/output.rs#subject_delegable_kind",
         "crates/shenko-subject/src/child.rs#NativeChildService::subject_installed_prompt_sections",
-        "crates/shenko-subject/src/loop_runner.rs#stable_system_prompt",
+        "crates/shenko-subject/src/loop_runner.rs#stable_system_prompt_with_frame",
         "crates/shenko-subject/src/output.rs#delegation_boundary_tests",
         "crates/shenko-subject/src/output.rs#delegation_boundary_tests::subject_can_directly_delegate_only_named_reads_and_policies",
         "crates/shenko-subject/src/output.rs#delegation_boundary_tests::subject_cannot_directly_delegate_execution_kinds"
@@ -2059,7 +2091,9 @@
         "test crates/shenko-subject/src/output.rs:537 subject_can_directly_delegate_only_named_reads_and_policies",
         "receipt docs/evidence/subject-delegation-boundary-20261204.json (2 boundary tests + 1 prompt test + 9 loop_runner cases, exit 0; limits: deterministic tests do not prove real-model behaviour)"
       ],
-      "evidence_refs": ["docs/evidence/subject-delegation-boundary-20261204.json"],
+      "evidence_refs": [
+        "docs/evidence/subject-delegation-boundary-20261204.json"
+      ],
       "blockers": [],
       "satisfied": false,
       "note": "2026-12-04: the subject's direct native delegation surface is a host-enforced allowlist of bounded reads and policy definitions. The output parser and S1 admission reject execution kinds, and the stable prompt advertises only the same safe subset; finite children retain the full registry. Deterministic boundary tests pass; satisfied remains false until real-model acceptance is recorded.",
@@ -2101,7 +2135,9 @@
         "test crates/shenko-subject/src/output.rs:527 subject_cannot_directly_delegate_execution_kinds",
         "test crates/shenko-subject/src/child.rs subject_prompt_tests (recorded green in docs/evidence/subject-delegation-boundary-20261204.json)"
       ],
-      "evidence_refs": ["docs/evidence/subject-delegation-boundary-20261204.json"],
+      "evidence_refs": [
+        "docs/evidence/subject-delegation-boundary-20261204.json"
+      ],
       "blockers": [],
       "satisfied": false,
       "note": "2026-12-04: host persistence remains separate from model authority, and the subject can no longer use the generic native delegation route as a file/exec bypass. Parser, S1 admission and prompt projection enforce the same safe subset while children keep execution capabilities. Deterministic tests pass; satisfied remains false until real-model acceptance is recorded."
@@ -2127,7 +2163,7 @@
         "crates/shenko-store/src/store.rs#Store::apply_step_commit_tx",
         "crates/shenko-store/tests/identity_profile.rs#identity_revisions_persist_and_reject_duplicate_successor",
         "crates/shenko-subject/src/loop_runner.rs#SUBJECT_CONTRACT",
-        "crates/shenko-subject/src/loop_runner.rs#stable_system_prompt",
+        "crates/shenko-subject/src/loop_runner.rs#stable_system_prompt_with_frame",
         "crates/shenko-subject/src/loop_runner.rs#system_prompt_suffix",
         "crates/shenko-subject/src/recovery_tests.rs#identity_revision_applies_at_step_boundary_behind_fixed_contract",
         "crates/shenko-subject/src/recovery_tests.rs#native_identity_replacement_is_bound_to_sealed_request::<OtherPolicy as IdentityPolicy>::revision",
@@ -2231,7 +2267,15 @@
         "H03"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["bin/shenko/src/runtime_adapters.rs#admit_channel_event", "bin/shenko/src/runtime_napcat.rs#napcat_inbox_event", "crates/shenko-channel-adapters/src/ingress.rs#tests::ack_follows_the_disposition_commit", "crates/shenko-channel-adapters/src/ingress.rs#tests::redelivery_is_one_event_with_the_shared_identity", "crates/shenko-channel-napcat/src/spool.rs#tests::message", "crates/shenko-subject/src/recovery_tests.rs#deferred_channel_restage_preserves_first_projection", "crates/shenko-subject/src/recovery_tests.rs#pending_backlog_larger_than_inbox_reaches_bounded_s0"],
+      "implementation_refs": [
+        "bin/shenko/src/runtime_adapters.rs#admit_channel_event",
+        "bin/shenko/src/runtime_napcat.rs#napcat_inbox_event",
+        "crates/shenko-channel-adapters/src/ingress.rs#tests::ack_follows_the_disposition_commit",
+        "crates/shenko-channel-adapters/src/ingress.rs#tests::redelivery_is_one_event_with_the_shared_identity",
+        "crates/shenko-channel-napcat/src/spool.rs#tests::message",
+        "crates/shenko-subject/src/recovery_tests.rs#deferred_channel_restage_preserves_first_projection",
+        "crates/shenko-subject/src/recovery_tests.rs#pending_backlog_larger_than_inbox_reaches_bounded_s0"
+      ],
       "audit_evidence_refs": [
         "bin/shenko/src/runtime_adapters.rs:203 admit_channel_event — durable inbox original first (store.retain_inbox_event), then a non-blocking wake send; redelivery meets the committed disposition and is admitted once",
         "bin/shenko/src/runtime_napcat.rs:348 napcat_inbox_event — the first wire original from the spool is classified into one ChannelEnvelope and enters the same inbox",
@@ -2257,7 +2301,15 @@
       "acceptance_case_ids": [],
       "acceptance_gap": "现有消息用例没有逐项断言封套中别名、稳定身份、内容和附件来源。",
       "evidence_level": "none",
-      "implementation_refs": ["bin/shenko/src/runtime_channels.rs#prepare_channel_envelope", "crates/shenko-subject/tests/channel_boundary.rs#opaque_reply_ids_reach_the_channel_without_reclassifying_root_literals", "crates/shenko-subject/tests/channel_boundary.rs#staging_binds_labels_to_the_owning_channel", "crates/shenko-types/src/channel.rs#AttachmentLocator", "crates/shenko-types/src/channel.rs#ChannelActor", "crates/shenko-types/src/channel.rs#ChannelAttachment", "crates/shenko-types/src/channel.rs#ChannelEnvelope"],
+      "implementation_refs": [
+        "bin/shenko/src/runtime_channels.rs#prepare_channel_envelope",
+        "crates/shenko-subject/tests/channel_boundary.rs#opaque_reply_ids_reach_the_channel_without_reclassifying_root_literals",
+        "crates/shenko-subject/tests/channel_boundary.rs#staging_binds_labels_to_the_owning_channel",
+        "crates/shenko-types/src/channel.rs#AttachmentLocator",
+        "crates/shenko-types/src/channel.rs#ChannelActor",
+        "crates/shenko-types/src/channel.rs#ChannelAttachment",
+        "crates/shenko-types/src/channel.rs#ChannelEnvelope"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-types/src/channel.rs:68 ChannelEnvelope — provider, account, tenant, transport_identity_domain, conversation, thread, message_id (platform stable id), source_event_revision, occurred_at/received_at, actor, content, reply_target, attachments, raw_ref",
         "crates/shenko-types/src/channel.rs:120 ChannelActor — platform_id (stable), display_name, alias, person_ref, role_grant_ref, group_role, own_account",
@@ -2286,7 +2338,21 @@
         "DEP03"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["bin/shenko/src/runtime_channels.rs#install", "crates/shenko-subject/tests/channel_boundary.rs#contract_text_comes_from_the_registry", "crates/shenko-subject/tests/channel_boundary.rs#registry_rejects_duplicate_and_invalid_descriptors", "crates/shenko-types/src/channel.rs#ChannelPlugin", "crates/shenko-types/src/channel.rs#ChannelRegistry", "crates/shenko-types/src/channel.rs#ChannelRegistryError::DuplicateChannel", "crates/shenko-types/src/channel.rs#ChannelRegistryError::InvalidGrammar", "crates/shenko-types/src/channel.rs#ChannelRegistryError::InvalidSource", "crates/shenko-types/src/channel.rs#ChannelRegistryError::InvalidTag", "crates/shenko-types/src/channel.rs#tests::a_displaced_generation_refuses_execution_and_capabilities", "crates/shenko-types/src/channel.rs#tests::an_installed_generation_shadows_compiled_plugins_and_closes_registration", "crates/shenko-types/src/channel.rs#tests::prepared", "crates/shenko-types/src/channel.rs#tests::prepared_attachment_is_single_shot_and_requires_a_generation"],
+      "implementation_refs": [
+        "bin/shenko/src/runtime_channels.rs#install",
+        "crates/shenko-subject/tests/channel_boundary.rs#contract_text_comes_from_the_registry",
+        "crates/shenko-subject/tests/channel_boundary.rs#registry_rejects_duplicate_and_invalid_descriptors",
+        "crates/shenko-types/src/channel.rs#ChannelPlugin",
+        "crates/shenko-types/src/channel.rs#ChannelRegistry",
+        "crates/shenko-types/src/channel.rs#ChannelRegistryError::DuplicateChannel",
+        "crates/shenko-types/src/channel.rs#ChannelRegistryError::InvalidGrammar",
+        "crates/shenko-types/src/channel.rs#ChannelRegistryError::InvalidSource",
+        "crates/shenko-types/src/channel.rs#ChannelRegistryError::InvalidTag",
+        "crates/shenko-types/src/channel.rs#tests::a_displaced_generation_refuses_execution_and_capabilities",
+        "crates/shenko-types/src/channel.rs#tests::an_installed_generation_shadows_compiled_plugins_and_closes_registration",
+        "crates/shenko-types/src/channel.rs#tests::prepared",
+        "crates/shenko-types/src/channel.rs#tests::prepared_attachment_is_single_shot_and_requires_a_generation"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-types/src/channel.rs:583 ChannelPlugin — versioned plugin contract: channel_id, account_scope, capabilities (capability discovery), sources, kinds, classify, staged_text, resolve_reply, describe, dispatch, resolve_attachment",
         "crates/shenko-types/src/channel.rs:1022 ChannelRegistry with typed refusals (DuplicateChannel, InvalidSource, InvalidTag, InvalidGrammar) and prepared-generation binding",
@@ -2315,7 +2381,27 @@
         "QA04"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-broker/src/kv.rs#KvCapabilities", "crates/shenko-broker/src/registry.rs#ProviderRegistry", "crates/shenko-broker/src/registry.rs#ProviderRegistry::attach_prepared_source", "crates/shenko-broker/src/registry.rs#ProviderRegistry::install", "crates/shenko-broker/src/registry.rs#ProviderRegistry::installed_bindings", "crates/shenko-broker/src/registry.rs#ProviderRegistry::prepare_prepared_source_attachment", "crates/shenko-broker/src/registry.rs#ProviderRegistry::uninstall", "crates/shenko-broker/src/registry.rs#ProviderRuntime", "crates/shenko-broker/src/registry.rs#tests::fresh_eligibility_preserves_runtime_model_ownership_and_availability", "crates/shenko-broker/src/registry.rs#tests::missing_or_foreign_prepared_runtime_never_uses_a_compiled_shadow", "crates/shenko-broker/src/resource.rs#ResourceDomain::adopt_probed_capability_declaration", "crates/shenko-broker/src/resource.rs#ResourceDomain::probed_capability_declaration", "crates/shenko-broker/src/resource.rs#ResourceDomainRegistry", "crates/shenko-broker/src/resource.rs#tests::an_alias_of_one_engine_resolves_to_one_budget", "crates/shenko-broker/src/resource.rs#tests::an_enforceable_external_reservation_gates_admission_and_diagnostics", "crates/shenko-broker/src/resource.rs#tests::one_observed_engine_cannot_register_two_budgets", "crates/shenko-broker/tests/provider_capability_declaration.rs#a_binding_that_declared_streaming_unsupported_never_dispatches", "crates/shenko-broker/tests/provider_capability_declaration.rs#a_declared_refusal_is_a_refusal_and_is_not_softened_into_unknown", "crates/shenko-broker/tests/provider_capability_declaration.rs#an_unprobed_binding_declares_nothing_and_routing_stays_unknown"],
+      "implementation_refs": [
+        "crates/shenko-broker/src/kv.rs#KvCapabilities",
+        "crates/shenko-broker/src/registry.rs#ProviderRegistry",
+        "crates/shenko-broker/src/registry.rs#ProviderRegistry::attach_prepared_source",
+        "crates/shenko-broker/src/registry.rs#ProviderRegistry::install",
+        "crates/shenko-broker/src/registry.rs#ProviderRegistry::installed_bindings",
+        "crates/shenko-broker/src/registry.rs#ProviderRegistry::prepare_prepared_source_attachment",
+        "crates/shenko-broker/src/registry.rs#ProviderRegistry::uninstall",
+        "crates/shenko-broker/src/registry.rs#ProviderRuntime",
+        "crates/shenko-broker/src/registry.rs#tests::fresh_eligibility_preserves_runtime_model_ownership_and_availability",
+        "crates/shenko-broker/src/registry.rs#tests::missing_or_foreign_prepared_runtime_never_uses_a_compiled_shadow",
+        "crates/shenko-broker/src/resource.rs#ResourceDomain::adopt_probed_capability_declaration",
+        "crates/shenko-broker/src/resource.rs#ResourceDomain::probed_capability_declaration",
+        "crates/shenko-broker/src/resource.rs#ResourceDomainRegistry",
+        "crates/shenko-broker/src/resource.rs#tests::an_alias_of_one_engine_resolves_to_one_budget",
+        "crates/shenko-broker/src/resource.rs#tests::an_enforceable_external_reservation_gates_admission_and_diagnostics",
+        "crates/shenko-broker/src/resource.rs#tests::one_observed_engine_cannot_register_two_budgets",
+        "crates/shenko-broker/tests/provider_capability_declaration.rs#a_binding_that_declared_streaming_unsupported_never_dispatches",
+        "crates/shenko-broker/tests/provider_capability_declaration.rs#a_declared_refusal_is_a_refusal_and_is_not_softened_into_unknown",
+        "crates/shenko-broker/tests/provider_capability_declaration.rs#an_unprobed_binding_declares_nothing_and_routing_stays_unknown"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-broker/src/registry.rs:160 ProviderRegistry — :265 install(Arc<dyn ProviderRuntime>), :278 uninstall(profile_id, epoch), :211 attach_prepared_source, :222 prepare_prepared_source_attachment, :352 runtime_for, :451 installed_bindings (providers are replaceable plugins, not a fixed table)",
         "crates/shenko-broker/src/resource.rs:512 ResourceDomainRegistry — one budget per observed engine, alias binding, incarnation ownership; :119 probed_capability_declaration and :129 adopt_probed_capability_declaration (capability negotiation feeds resource accounting)",
@@ -2398,7 +2484,14 @@
         "CFG03"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-media/src/identify.rs#MediaIdentifyHandler", "crates/shenko-media/src/identify.rs#tests::descriptor_contract_and_capability_are_aligned", "crates/shenko-media/src/provider.rs#FunAsrSpeakerIdentityInCas", "crates/shenko-media/src/provider.rs#SpeakerIdentity", "crates/shenko-store/tests/media_transcript.rs#admission_stores_raw_effective_and_durable_event_atomically", "crates/shenko-types/src/media.rs#MediaSpeakerClaim"],
+      "implementation_refs": [
+        "crates/shenko-media/src/identify.rs#MediaIdentifyHandler",
+        "crates/shenko-media/src/identify.rs#tests::descriptor_contract_and_capability_are_aligned",
+        "crates/shenko-media/src/provider.rs#FunAsrSpeakerIdentityInCas",
+        "crates/shenko-media/src/provider.rs#SpeakerIdentity",
+        "crates/shenko-store/tests/media_transcript.rs#admission_stores_raw_effective_and_durable_event_atomically",
+        "crates/shenko-types/src/media.rs#MediaSpeakerClaim"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-media/src/provider.rs:312 SpeakerIdentity trait + :362 FunAsrSpeakerIdentityInCas (real engine call over sealed audio; explicit all-None unknown claim when the engine reports nothing)",
         "crates/shenko-media/src/identify.rs:472 MediaIdentifyHandler — media.identify/v1 native child, registered in bin/shenko/src/runtime_plugins.rs:210; prompt states the claim '永远不构成身份权威'",
@@ -2427,7 +2520,21 @@
         "RT07"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-broker/src/admission.rs#AdmissionController", "crates/shenko-broker/src/admission.rs#AdmissionGuard", "crates/shenko-broker/src/admission.rs#CapacityPool", "crates/shenko-broker/src/admission.rs#CapacityPool::Compute", "crates/shenko-broker/src/admission.rs#CapacityPool::ContextKv", "crates/shenko-broker/src/broker.rs#parse_broker_max_concurrent", "crates/shenko-broker/src/broker.rs#tests::fair_rotation_real_concurrency_fifo_and_zero_capacity_queueing", "crates/shenko-broker/src/execution.rs#observe_kv", "crates/shenko-broker/src/execution.rs#residency_context", "crates/shenko-broker/src/kv.rs#ContextLease", "crates/shenko-broker/src/kv.rs#KvPoolState", "crates/shenko-broker/tests/kv_capability.rs#a_symmetric_workload_reaches_an_even_split_and_follows_the_demand_afterwards", "crates/shenko-broker/tests/kv_capability.rs#an_unresolved_unknown_outcome_keeps_its_context_charged_and_unevictable"],
+      "implementation_refs": [
+        "crates/shenko-broker/src/admission.rs#AdmissionController",
+        "crates/shenko-broker/src/admission.rs#AdmissionGuard",
+        "crates/shenko-broker/src/admission.rs#CapacityPool",
+        "crates/shenko-broker/src/admission.rs#CapacityPool::Compute",
+        "crates/shenko-broker/src/admission.rs#CapacityPool::ContextKv",
+        "crates/shenko-broker/src/broker.rs#parse_broker_max_concurrent",
+        "crates/shenko-broker/src/broker.rs#tests::fair_rotation_real_concurrency_fifo_and_zero_capacity_queueing",
+        "crates/shenko-broker/src/execution.rs#observe_kv",
+        "crates/shenko-broker/src/execution.rs#residency_context",
+        "crates/shenko-broker/src/kv.rs#ContextLease",
+        "crates/shenko-broker/src/kv.rs#KvPoolState",
+        "crates/shenko-broker/tests/kv_capability.rs#a_symmetric_workload_reaches_an_even_split_and_follows_the_demand_afterwards",
+        "crates/shenko-broker/tests/kv_capability.rs#an_unresolved_unknown_outcome_keeps_its_context_charged_and_unevictable"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-broker/src/admission.rs:9 CapacityPool::{Compute, ContextKv} — compute admission and context residency are separate pools by construction",
         "crates/shenko-broker/src/admission.rs:36 AdmissionController / :95 AdmissionGuard (compute permits) vs crates/shenko-broker/src/kv.rs:280 KvPoolState / :210 ContextLease (residency leases keyed by context id, so several contexts stay resident at once)",
@@ -2453,7 +2560,20 @@
         "A04"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-broker/src/kv.rs#AutomaticKvPolicy", "crates/shenko-broker/src/kv.rs#AutomaticKvPolicy::candidates", "crates/shenko-broker/src/kv.rs#AutomaticKvPolicy::cost", "crates/shenko-broker/src/kv.rs#AutomaticKvPolicy::stabilise", "crates/shenko-broker/src/kv.rs#KvPolicy", "crates/shenko-broker/src/kv.rs#RetentionGuarantee", "crates/shenko-broker/src/kv.rs#RetentionGuarantee::Advisory", "crates/shenko-broker/src/kv.rs#RetentionGuarantee::BestEffort", "crates/shenko-broker/src/kv.rs#RetentionGuarantee::Reserved", "crates/shenko-broker/tests/kv_capability.rs#a_small_drift_stays_inside_the_hysteresis_band_and_a_pool_change_is_not_held", "crates/shenko-broker/tests/kv_capability.rs#a_symmetric_workload_reaches_an_even_split_and_follows_the_demand_afterwards", "crates/shenko-broker/tests/kv_capability.rs#demand"],
+      "implementation_refs": [
+        "crates/shenko-broker/src/kv.rs#AutomaticKvPolicy",
+        "crates/shenko-broker/src/kv.rs#AutomaticKvPolicy::candidates",
+        "crates/shenko-broker/src/kv.rs#AutomaticKvPolicy::cost",
+        "crates/shenko-broker/src/kv.rs#AutomaticKvPolicy::stabilise",
+        "crates/shenko-broker/src/kv.rs#KvPolicy",
+        "crates/shenko-broker/src/kv.rs#RetentionGuarantee",
+        "crates/shenko-broker/src/kv.rs#RetentionGuarantee::Advisory",
+        "crates/shenko-broker/src/kv.rs#RetentionGuarantee::BestEffort",
+        "crates/shenko-broker/src/kv.rs#RetentionGuarantee::Reserved",
+        "crates/shenko-broker/tests/kv_capability.rs#a_small_drift_stays_inside_the_hysteresis_band_and_a_pool_change_is_not_held",
+        "crates/shenko-broker/tests/kv_capability.rs#a_symmetric_workload_reaches_an_even_split_and_follows_the_demand_afterwards",
+        "crates/shenko-broker/tests/kv_capability.rs#demand"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-broker/src/kv.rs:629 KvPolicy trait (replaceable) and :649 AutomaticKvPolicy — :721 candidates() enumerates demand-proportional, symmetric (capacity/2) and current-share neighbours; :766 cost() is the SPEC resume_cost decomposition (uncovered prefill/replay x rebuild cost + transfer of displaced demand); :696 stabilise() applies a minimum hold window and hysteresis band, and a changed pool size invalidates the hold",
         "crates/shenko-broker/src/kv.rs:794 KvPolicy::plan — no ratio is hard-coded and there is no manual half-pool switch; RetentionGuarantee is Reserved only when the backend demonstrated hard retention, otherwise BestEffort/Advisory",
@@ -2479,7 +2599,18 @@
         "RT07"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-broker/src/kv.rs#AutomaticKvPolicy", "crates/shenko-broker/src/kv.rs#KvAllocator", "crates/shenko-broker/src/kv.rs#KvAllocator::replan", "crates/shenko-broker/tests/kv_capability.rs#automatic_preferences_cas_is_domain_bound_and_keeps_original_custody", "crates/shenko-broker/tests/kv_capability.rs#automatic_preferences_have_one_cas_winner_and_unknown_k_stays_unknown", "crates/shenko-store/src/intents.rs#RESOURCE_SHARE_CONTRACT", "crates/shenko-store/src/intents.rs#Store::settle_resource_policy_intent", "crates/shenko-subject/src/recovery_tests.rs#the_policy_control_line_parses_typed_resource_share", "crates/shenko-subject/src/recovery_tests.rs#typed_resource_share_updates_broker_and_returns_a_visible_revision", "crates/shenko-subject/src/resource_policy.rs#dispatch_ready_resource_policies"],
+      "implementation_refs": [
+        "crates/shenko-broker/src/kv.rs#AutomaticKvPolicy",
+        "crates/shenko-broker/src/kv.rs#KvAllocator",
+        "crates/shenko-broker/src/kv.rs#KvAllocator::replan",
+        "crates/shenko-broker/tests/kv_capability.rs#automatic_preferences_cas_is_domain_bound_and_keeps_original_custody",
+        "crates/shenko-broker/tests/kv_capability.rs#automatic_preferences_have_one_cas_winner_and_unknown_k_stays_unknown",
+        "crates/shenko-store/src/intents.rs#RESOURCE_SHARE_CONTRACT",
+        "crates/shenko-store/src/intents.rs#Store::settle_resource_policy_intent",
+        "crates/shenko-subject/src/recovery_tests.rs#the_policy_control_line_parses_typed_resource_share",
+        "crates/shenko-subject/src/recovery_tests.rs#typed_resource_share_updates_broker_and_returns_a_visible_revision",
+        "crates/shenko-subject/src/resource_policy.rs#dispatch_ready_resource_policies"
+      ],
       "audit_evidence_refs": [
         "automatic side: crates/shenko-broker/src/kv.rs:649 AutomaticKvPolicy + :940 KvAllocator (replan at :1231) as wired in R062",
         "subject-intent side: crates/shenko-subject/src/output.rs:44 the subject prompt offers [policy] {\"kind\":\"resource_share\", \"target_revision\":N, \"resource_share\":{\"subject_rebuild_weight\":..,\"children_rebuild_weight\":..}} and states the weights are relative rebuild costs, not fixed ratios or hard caps",
@@ -2508,7 +2639,26 @@
         "A05"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-broker/src/admission.rs#CapacityProvenance", "crates/shenko-broker/src/admission.rs#CapacityProvenance::Configured", "crates/shenko-broker/src/admission.rs#CapacityProvenance::Estimated", "crates/shenko-broker/src/admission.rs#CapacityProvenance::Measured", "crates/shenko-broker/src/admission.rs#CapacityProvenance::Unknown", "crates/shenko-broker/src/broker.rs#Broker::adopt_capabilities", "crates/shenko-broker/src/broker.rs#Broker::discover_capabilities", "crates/shenko-broker/src/broker.rs#parse_broker_max_concurrent", "crates/shenko-broker/src/capability.rs#OperationDeclaration::unknown", "crates/shenko-broker/src/capability.rs#discover_kv_capacity", "crates/shenko-broker/src/capability.rs#probe_http_backend", "crates/shenko-broker/src/kv.rs#AutomaticKvPolicy", "crates/shenko-broker/src/kv.rs#RetentionGuarantee", "crates/shenko-broker/src/kv.rs#RetentionGuarantee::Advisory", "crates/shenko-broker/src/resource.rs#ResourceDomain::apply_kv_capacity", "crates/shenko-broker/src/resource.rs#ResourceDomain::hard_guarantee_available", "crates/shenko-ui/src/api.rs#InferenceStatus", "crates/shenko-ui/src/api.rs#InferenceStatus::capacity"],
+      "implementation_refs": [
+        "crates/shenko-broker/src/admission.rs#CapacityProvenance",
+        "crates/shenko-broker/src/admission.rs#CapacityProvenance::Configured",
+        "crates/shenko-broker/src/admission.rs#CapacityProvenance::Estimated",
+        "crates/shenko-broker/src/admission.rs#CapacityProvenance::Measured",
+        "crates/shenko-broker/src/admission.rs#CapacityProvenance::Unknown",
+        "crates/shenko-broker/src/broker.rs#Broker::adopt_capabilities",
+        "crates/shenko-broker/src/broker.rs#Broker::discover_capabilities",
+        "crates/shenko-broker/src/broker.rs#parse_broker_max_concurrent",
+        "crates/shenko-broker/src/capability.rs#OperationDeclaration::unknown",
+        "crates/shenko-broker/src/capability.rs#discover_kv_capacity",
+        "crates/shenko-broker/src/capability.rs#probe_http_backend",
+        "crates/shenko-broker/src/kv.rs#AutomaticKvPolicy",
+        "crates/shenko-broker/src/kv.rs#RetentionGuarantee",
+        "crates/shenko-broker/src/kv.rs#RetentionGuarantee::Advisory",
+        "crates/shenko-broker/src/resource.rs#ResourceDomain::apply_kv_capacity",
+        "crates/shenko-broker/src/resource.rs#ResourceDomain::hard_guarantee_available",
+        "crates/shenko-ui/src/api.rs#InferenceStatus",
+        "crates/shenko-ui/src/api.rs#InferenceStatus::capacity"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-broker/src/capability.rs:1006 fn discover_kv_capacity (engine-declared KV pool only; unrecognised documents leave the pool unknown, never zero)",
         "crates/shenko-broker/src/capability.rs:1242 fn probe_http_backend (fetches /v1/models, /v1/sm70/acceleration, /metrics; calls discover_kv_capacity at :1309)",
@@ -2657,7 +2807,18 @@
         "AW05"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-memory/src/intervention.rs#MemoryInterventionPolicy", "crates/shenko-memory/src/intervention.rs#ModelMemoryInterventionPolicy", "crates/shenko-memory/src/intervention.rs#SilentMemoryInterventionPolicy", "crates/shenko-memory/src/intervention_runtime.rs#MemoryInterventionPlugin", "crates/shenko-memory/tests/pma_contribution.rs#reminder_addresses_and_provenance_are_bound_to_the_visible_observation", "crates/shenko-subject/src/intervention.rs#PmaEvaluatePlugin", "crates/shenko-subject/tests/pma_decision_settlement.rs#a_silent_answer_settles_with_exactly_one_durable_decision", "crates/shenko-subject/tests/pma_decision_settlement.rs#an_unroutable_reminder_fails_without_committing_a_poisoned_decision", "crates/shenko-subject/tests/pma_decision_settlement.rs#reminder_batches_are_scoped_and_rebind_after_plugin_restart", "crates/shenko-subject/tests/pma_decision_settlement.rs#shipped_silent_policy_settles_with_quota_and_withdrawn_runtime"],
+      "implementation_refs": [
+        "crates/shenko-memory/src/intervention.rs#MemoryInterventionPolicy",
+        "crates/shenko-memory/src/intervention.rs#ModelMemoryInterventionPolicy",
+        "crates/shenko-memory/src/intervention.rs#SilentMemoryInterventionPolicy",
+        "crates/shenko-memory/src/intervention_runtime.rs#MemoryInterventionPlugin",
+        "crates/shenko-memory/tests/pma_contribution.rs#reminder_addresses_and_provenance_are_bound_to_the_visible_observation",
+        "crates/shenko-subject/src/intervention.rs#PmaEvaluatePlugin",
+        "crates/shenko-subject/tests/pma_decision_settlement.rs#a_silent_answer_settles_with_exactly_one_durable_decision",
+        "crates/shenko-subject/tests/pma_decision_settlement.rs#an_unroutable_reminder_fails_without_committing_a_poisoned_decision",
+        "crates/shenko-subject/tests/pma_decision_settlement.rs#reminder_batches_are_scoped_and_rebind_after_plugin_restart",
+        "crates/shenko-subject/tests/pma_decision_settlement.rs#shipped_silent_policy_settles_with_quota_and_withdrawn_runtime"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-subject/src/intervention.rs:6 module contract \"performs exactly one bounded generation through the shared broker\", :200 PmaEvaluatePlugin, :1293 broker.submit_recorded; spawned in production at bin/shenko/src/runtime_inference.rs:255",
         "crates/shenko-memory/src/intervention.rs:182 trait MemoryInterventionPolicy, :206 ModelMemoryInterventionPolicy, :404 SilentMemoryInterventionPolicy, :59/:489 reminder scope \"subject\" or \"epoch:<id>\" (delivery address resolved to the subject branch or the epoch's owning child)",
@@ -2683,7 +2844,12 @@
         "V1-03"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["bin/shenko/src/runtime_sessions.rs#install_seat_sessions", "crates/shenko-exec-ssh/tests/acp_seat.rs#acp_v2_subprocess_full_lifecycle_permission_cancel_and_close", "crates/shenko-exec-ssh/tests/acp_seat.rs#seat_acp_native_handler_executes_open_prompt_list_cancel_and_close", "crates/shenko-exec-ssh/tests/seat_fleet.rs#fleet_native_claim_is_bounded_read_only_and_replays_original_evidence"],
+      "implementation_refs": [
+        "bin/shenko/src/runtime_sessions.rs#install_seat_sessions",
+        "crates/shenko-exec-ssh/tests/acp_seat.rs#acp_v2_subprocess_full_lifecycle_permission_cancel_and_close",
+        "crates/shenko-exec-ssh/tests/acp_seat.rs#seat_acp_native_handler_executes_open_prompt_list_cancel_and_close",
+        "crates/shenko-exec-ssh/tests/seat_fleet.rs#fleet_native_claim_is_bounded_read_only_and_replays_original_evidence"
+      ],
       "audit_evidence_refs": [
         "bin/shenko/src/runtime_sessions.rs:135 install_seat_sessions -> :183-221 eleven handlers in one Cordis generation (LocalSeatAttach, SshExec, SshPty, OmpSeat, ClaudeSeat, SeatAcp, SeatObserve, SeatRespond, SeatFleet, TmuxSeatAttach, SeatSubmit) sharing one SeatRuntime and teardown barrier; installed from bin/shenko/src/runtime_plugins.rs:322",
         "adapters: crates/shenko-exec-ssh/src/seat/tmux.rs (capture-pane -e, guarded send-keys, pane/process guard), seat/ssh_pty.rs + native_transport/pty.rs (SSH PTY), seat/omp_rpc.rs (OMP JSONL RPC), seat/claude_sdk.rs (Claude Code stream-json control protocol + canUseTool), seat/acp.rs",
@@ -2711,7 +2877,13 @@
         "E04"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-exec-host/src/history_task.rs#HistoryHandler::query", "crates/shenko-exec-ssh/src/native.rs#SeatFleetHandler", "crates/shenko-exec-ssh/tests/remote_tmux_reopen.rs#real_remote_tmux_reopen_preserves_identity_and_refuses_foreground_restart", "crates/shenko-store/tests/seat_lifecycle.rs#fleet_inventory_retains_history_and_bounds_rows_with_a_truncation_witness", "crates/shenko-store/tests/seat_lifecycle.rs#the_fleet_entry_carries_the_adapter_declared_capability_flags"],
+      "implementation_refs": [
+        "crates/shenko-exec-host/src/history_task.rs#HistoryHandler::query",
+        "crates/shenko-exec-ssh/src/native.rs#SeatFleetHandler",
+        "crates/shenko-exec-ssh/tests/remote_tmux_reopen.rs#real_remote_tmux_reopen_preserves_identity_and_refuses_foreground_restart",
+        "crates/shenko-store/tests/seat_lifecycle.rs#fleet_inventory_retains_history_and_bounds_rows_with_a_truncation_witness",
+        "crates/shenko-store/tests/seat_lifecycle.rs#the_fleet_entry_carries_the_adapter_declared_capability_flags"
+      ],
       "audit_evidence_refs": [
         "bin/shenko/src/runtime_sessions.rs:231-249 seat_runtime.reattach_active_seats() (comment: \"R070: durable seat records outlive this process\"); crates/shenko-exec-ssh/src/seat/runtime.rs",
         "crates/shenko-exec-ssh/src/native.rs:834 SeatFleetHandler (bounded 32 newest seats, optional task filter, adapter capability flags, transport_live true/false/null, durable_only)",
@@ -2741,7 +2913,16 @@
         "DX17"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-exec-ssh/src/native.rs#SeatRespondHandler", "crates/shenko-exec-ssh/src/seat/mod.rs#QuestionKind", "crates/shenko-store/src/seat.rs#Store::arm_seat_answer_decision", "crates/shenko-store/src/seat.rs#Store::commit_seat_answer_decision", "crates/shenko-store/src/seat.rs#Store::complete_seat_answer_decision", "crates/shenko-store/src/seat.rs#Store::seat", "crates/shenko-store/tests/seat_lifecycle.rs#answer_arm_rechecks_the_committed_scope_after_another_store_handle_changes_it", "crates/shenko-store/tests/seat_lifecycle.rs#displaced_writer_stays_displaced_after_reopen_and_human_takeover"],
+      "implementation_refs": [
+        "crates/shenko-exec-ssh/src/native.rs#SeatRespondHandler",
+        "crates/shenko-exec-ssh/src/seat/mod.rs#QuestionKind",
+        "crates/shenko-store/src/seat.rs#Store::arm_seat_answer_decision",
+        "crates/shenko-store/src/seat.rs#Store::commit_seat_answer_decision",
+        "crates/shenko-store/src/seat.rs#Store::complete_seat_answer_decision",
+        "crates/shenko-store/src/seat.rs#Store::seat",
+        "crates/shenko-store/tests/seat_lifecycle.rs#answer_arm_rechecks_the_committed_scope_after_another_store_handle_changes_it",
+        "crates/shenko-store/tests/seat_lifecycle.rs#displaced_writer_stays_displaced_after_reopen_and_human_takeover"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-exec-ssh/src/native.rs:976 SeatRespondHandler (decision committed before any write; plan -> preflight -> arm -> execute -> evidence; answered/answer_unknown/not_sent/rejected); no human-approval gate anywhere on this path",
         "crates/shenko-store/src/seat.rs:2199 fn commit_seat_answer_decision (CAS on question/seat/task revisions, seat incarnation, open state, current writer-fence lease and epoch), :1288 fn arm_seat_answer_decision, :1444 fn complete_seat_answer_decision",
@@ -2768,7 +2949,14 @@
         "A14"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-channel-napcat/src/channel.rs#tests::channel", "crates/shenko-store/src/contacts.rs#Store::person_by_platform_account", "crates/shenko-store/src/contacts.rs#Store::resolve_person", "crates/shenko-store/src/subject_state.rs#Store::due_subject_obligations_page", "crates/shenko-store/src/subject_state.rs#Store::open_subject_obligations", "crates/shenko-subject/src/dispatch.rs#wake_due_obligations"],
+      "implementation_refs": [
+        "crates/shenko-channel-napcat/src/channel.rs#tests::channel",
+        "crates/shenko-store/src/contacts.rs#Store::person_by_platform_account",
+        "crates/shenko-store/src/contacts.rs#Store::resolve_person",
+        "crates/shenko-store/src/subject_state.rs#Store::due_subject_obligations_page",
+        "crates/shenko-store/src/subject_state.rs#Store::open_subject_obligations",
+        "crates/shenko-subject/src/dispatch.rs#wake_due_obligations"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-types/src/capabilities.rs:43 proactive capability; crates/shenko-channel-napcat/src/channel.rs:228-257 declares proactive reachability as unverified against a live platform; crates/shenko-channel-adapters/src/{feishu,ilink,qq_official}/plugin.rs declare proactive; discord_live.rs:2027 verified",
         "contact/identity lookup: crates/shenko-exec-host/src/contact_task.rs:621 napcat.contacts (read-only), crates/shenko-exec-host/src/person_task.rs:1167 person.directory, crates/shenko-store/src/contacts.rs:337 resolve_person / :1048 person_by_platform_account",
@@ -2792,7 +2980,9 @@
       "acceptance_case_ids": [],
       "acceptance_gap": "现有原生插件用例没有核定 Skills、MCP 及市场兼容范围。",
       "evidence_level": "none",
-      "implementation_refs": ["bin/shenko/src/compat.rs#spawn_adapters"],
+      "implementation_refs": [
+        "bin/shenko/src/compat.rs#spawn_adapters"
+      ],
       "audit_evidence_refs": [
         "Skills: crates/shenko-compat-skill/src/{lib,source,native}.rs (byte-preserving SKILL.md plus member index, symlinks refused); MCP: crates/shenko-compat-mcp/src/{protocol,http,native}.rs; shared install/receipt/usage: crates/shenko-compat/src/{installation,runtime,recorded,usage}.rs",
         "production wiring: bin/shenko/src/compat.rs:505 spawn_adapters (called from bin/shenko/src/cli_dispatch.rs:95); features bin/shenko/Cargo.toml:22-25 (compat-mcp + compat-skill default, compat-poppy opt-in)",
@@ -2817,7 +3007,11 @@
       "acceptance_case_ids": [],
       "acceptance_gap": "现有安装及发现用例未比较原生语义入口与同能力的兼容入口。",
       "evidence_level": "none",
-      "implementation_refs": ["bin/shenko/src/runtime_plugins.rs#spawn_media_services", "crates/shenko-compat/src/runtime.rs#AdapterHost", "crates/shenko-wasm/src/install.rs#install_wasi_plugin"],
+      "implementation_refs": [
+        "bin/shenko/src/runtime_plugins.rs#spawn_media_services",
+        "crates/shenko-compat/src/runtime.rs#AdapterHost",
+        "crates/shenko-wasm/src/install.rs#install_wasi_plugin"
+      ],
       "audit_evidence_refs": [
         "native semantic plugins for common capabilities: bin/shenko/src/runtime_plugins.rs (memory, message filter, research, errors/issues, person directory, document, net probe, capability growth, self-knowledge, cognition), bin/shenko/src/runtime_sessions.rs:183-221 (eleven seat handlers), bin/shenko/src/runtime_inference.rs (broker, model child, PMA, cognition trial), bin/shenko/src/runtime_plugins.rs:43 spawn_media_services, :309 install_repl_sessions",
         "typed native contract per handler: definition_version / implementation_ref / role_revision / authority_refs / prompt_section (e.g. crates/shenko-exec-ssh/src/native.rs:834-848) plus EffectContract in crates/shenko-types/src/effect.rs",
@@ -2845,7 +3039,16 @@
         "K09"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["bin/shenko/src/plugin_root/control.rs#install", "crates/shenko-awareness-core/src/cognition.rs#CognitionCatalog::read", "crates/shenko-awareness-core/src/cognition.rs#CognitionCatalog::units", "crates/shenko-exec-host/src/cognition_task.rs#CognitionWriteHandler::write", "crates/shenko-exec-host/src/node_capabilities_task.rs#NodeCapabilitiesHandler::query", "crates/shenko-exec-host/src/node_capabilities_task.rs#tests::node", "crates/shenko-exec-host/tests/awareness_efficacy.rs#scenarios", "crates/shenko-node/src/units.rs#installation"],
+      "implementation_refs": [
+        "bin/shenko/src/plugin_root/control.rs#install",
+        "crates/shenko-awareness-core/src/cognition.rs#CognitionCatalog::read",
+        "crates/shenko-awareness-core/src/cognition.rs#CognitionCatalog::units",
+        "crates/shenko-exec-host/src/cognition_task.rs#CognitionWriteHandler::write",
+        "crates/shenko-exec-host/src/node_capabilities_task.rs#NodeCapabilitiesHandler::query",
+        "crates/shenko-exec-host/src/node_capabilities_task.rs#tests::node",
+        "crates/shenko-exec-host/tests/awareness_efficacy.rs#scenarios",
+        "crates/shenko-node/src/units.rs#installation"
+      ],
       "audit_evidence_refs": [
         "installable: bin/shenko/src/plugin_root/control.rs wasi.plugin.control install/inspect/retire, crates/shenko-node/src/units.rs (single installation authority), bin/shenko/src/capability_growth.rs build/install backend",
         "discoverable: crates/shenko-awareness-core/src/self_knowledge.rs:380 self://runtime/capabilities (live registry view), crates/shenko-exec-host/src/node_capabilities_task.rs:322 node.capabilities.query, bounded paged disclosure in crates/shenko-awareness-core/src/cognition.rs, external MCP/Skill units discoverable via cognition.unit.list/read (docs/specs/ecosystem-adapters.md:60-64)",
@@ -2871,7 +3074,14 @@
         "AW03"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-awareness-core/src/cognition.rs#CapabilityUnit::body", "crates/shenko-awareness-core/src/cognition.rs#CognitionCatalog::catalog_revision", "crates/shenko-awareness-core/src/cognition.rs#CognitionCatalog::disclosure_at", "crates/shenko-awareness-core/src/cognition.rs#CognitionCatalog::discovery", "crates/shenko-awareness-core/src/cognition.rs#CognitionCatalog::read", "crates/shenko-awareness-core/src/cognition.rs#MAX_INDEX_BYTES"],
+      "implementation_refs": [
+        "crates/shenko-awareness-core/src/cognition.rs#CapabilityUnit::body",
+        "crates/shenko-awareness-core/src/cognition.rs#CognitionCatalog::catalog_revision",
+        "crates/shenko-awareness-core/src/cognition.rs#CognitionCatalog::disclosure_at",
+        "crates/shenko-awareness-core/src/cognition.rs#CognitionCatalog::discovery",
+        "crates/shenko-awareness-core/src/cognition.rs#CognitionCatalog::read",
+        "crates/shenko-awareness-core/src/cognition.rs#MAX_INDEX_BYTES"
+      ],
       "audit_evidence_refs": [
         "research record with verified conclusions and limits: docs/specs/plugins.md §18.3 (SkillsBench v4, ToolRet v2, ToolScout v1, FitText v4, Tool-DE v1) plus docs/requirements/research-sources.md:26-28 and docs/requirements/sources.json",
         "progressive disclosure implemented: crates/shenko-awareness-core/src/cognition.rs disclosure_at / MAX_INDEX_BYTES 4 KiB / discovery(start,count) pages carrying catalog_revision / body read on demand via cognition.unit.read (docs/specs/cognition-units.md:60-100)",
@@ -2971,7 +3181,14 @@
       "acceptance_case_ids": [],
       "acceptance_gap": "通用 REPL 崩溃恢复场景未验收 Python 的 WASI 和 Pyodide 路线。",
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-repl/src/adapters.rs#PYTHON_CELL_DRIVER", "crates/shenko-repl/src/entry.rs#tests::unavailable_targets_and_foreign_stdlib_are_refused", "crates/shenko-repl/src/kernel.rs#KernelAvailability::Bindable", "crates/shenko-repl/src/kernel.rs#KernelAvailability::Unavailable", "crates/shenko-repl/src/kernel.rs#named_targets", "crates/shenko-repl/src/task.rs#tests::binding_refusals_stay_explicit_and_publish_nothing"],
+      "implementation_refs": [
+        "crates/shenko-repl/src/adapters.rs#PYTHON_CELL_DRIVER",
+        "crates/shenko-repl/src/entry.rs#tests::unavailable_targets_and_foreign_stdlib_are_refused",
+        "crates/shenko-repl/src/kernel.rs#KernelAvailability::Bindable",
+        "crates/shenko-repl/src/kernel.rs#KernelAvailability::Unavailable",
+        "crates/shenko-repl/src/kernel.rs#named_targets",
+        "crates/shenko-repl/src/task.rs#tests::binding_refusals_stay_explicit_and_publish_nothing"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-repl/src/kernel.rs:189 fn named_targets (python-wasi Bindable via WasiPreview1; pyodide Unavailable with the Emscripten/JS-host reason; native routes noted \"does not satisfy the Python-in-WASM target\")",
         "surfaced in production: crates/shenko-repl/src/task.rs:1181 repl.session list_kernels, bin/shenko/src/cli_tools.rs:184 named_target_report",
@@ -2996,7 +3213,14 @@
       "acceptance_case_ids": [],
       "acceptance_gap": "通用 REPL 崩溃恢复场景未验收真实 Bun-in-WASM 目标。",
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-repl/src/entry.rs#install", "crates/shenko-repl/src/entry.rs#tests::unavailable_targets_and_foreign_stdlib_are_refused", "crates/shenko-repl/src/kernel.rs#KernelAvailability", "crates/shenko-repl/src/kernel.rs#KernelAvailability::Bindable", "crates/shenko-repl/src/kernel.rs#KernelAvailability::Unavailable", "crates/shenko-repl/src/task.rs#tests::binding_refusals_stay_explicit_and_publish_nothing"],
+      "implementation_refs": [
+        "crates/shenko-repl/src/entry.rs#install",
+        "crates/shenko-repl/src/entry.rs#tests::unavailable_targets_and_foreign_stdlib_are_refused",
+        "crates/shenko-repl/src/kernel.rs#KernelAvailability",
+        "crates/shenko-repl/src/kernel.rs#KernelAvailability::Bindable",
+        "crates/shenko-repl/src/kernel.rs#KernelAvailability::Unavailable",
+        "crates/shenko-repl/src/task.rs#tests::binding_refusals_stay_explicit_and_publish_nothing"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-repl/src/kernel.rs:228 bun-wasm named target with KernelAvailability::Unavailable { reason: \"no verified Bun WASM target; Bun executing WASM is not Bun running on WASM\" }; bun-native-host Bindable with note \"does not satisfy the Bun-on-WASM target\"; quickjs-wasm note \"never provides Node or Bun APIs\"",
         "crates/shenko-repl/src/entry.rs:583 install refuses [\"node-wasm\",\"bun-wasm\",\"pyodide\",\"deno\"] with REPL_KERNEL_UNAVAILABLE; test crates/shenko-repl/src/entry.rs:576 unavailable_targets_and_foreign_stdlib_are_refused",
@@ -3019,7 +3243,11 @@
       "acceptance_case_ids": [],
       "acceptance_gap": "通用 REPL 崩溃恢复场景未验收 Node 自身运行于 WASM。",
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-repl/src/entry.rs#tests::unavailable_targets_and_foreign_stdlib_are_refused", "crates/shenko-repl/src/kernel.rs#KernelAvailability::Bindable", "crates/shenko-repl/src/kernel.rs#KernelAvailability::Unavailable"],
+      "implementation_refs": [
+        "crates/shenko-repl/src/entry.rs#tests::unavailable_targets_and_foreign_stdlib_are_refused",
+        "crates/shenko-repl/src/kernel.rs#KernelAvailability::Bindable",
+        "crates/shenko-repl/src/kernel.rs#KernelAvailability::Unavailable"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-repl/src/kernel.rs:219 node-wasm named target, Unavailable with reason \"Node executing WASM is not Node running on WASM\"; node-native-host Bindable with note \"does not satisfy the Node-on-WASM target\"",
         "crates/shenko-repl/src/task.rs:2528-2531 asserts node-wasm is listed and starts with \"unavailable\"; :2586-2588 refuses install for node-wasm (\"the native Node route is a different target, never a substitute\")",
@@ -3144,7 +3372,23 @@
         "A16"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["bin/shenko/src/runtime_plugins.rs#spawn_media_services", "crates/shenko-media/src/provider.rs#AudioOutput", "crates/shenko-media/src/provider.rs#FunAsrSpeakerIdentityInCas", "crates/shenko-media/src/provider.rs#FunAsrWebsocketProvider", "crates/shenko-media/src/provider.rs#MediaEventSink", "crates/shenko-media/src/provider.rs#OpenAiSpeechOutput", "crates/shenko-media/src/provider.rs#RealtimeSession", "crates/shenko-media/src/provider.rs#RealtimeSessionProvider", "crates/shenko-media/src/provider.rs#SpeakerIdentity", "crates/shenko-media/tests/recording_controls.rs#admitted_start_arms_recorder_on_unrecorded_session", "crates/shenko-media/tests/recording_controls.rs#admitted_stop_stops_live_capture_and_seals_only_pre_stop_audio", "crates/shenko-media/tests/transcript_lineage.rs#late_partial_never_displaces_the_final_observation", "crates/shenko-media/tests/transcript_lineage.rs#provider_segment_correction_keeps_one_utterance_and_its_original_audio", "crates/shenko-media/tests/transcript_lineage.rs#transport_loss_records_a_durable_disconnect", "crates/shenko-media/tests/transcript_lineage.rs#voiceprint_claim_binds_to_the_original_sealed_audio"],
+      "implementation_refs": [
+        "bin/shenko/src/runtime_plugins.rs#spawn_media_services",
+        "crates/shenko-media/src/provider.rs#AudioOutput",
+        "crates/shenko-media/src/provider.rs#FunAsrSpeakerIdentityInCas",
+        "crates/shenko-media/src/provider.rs#FunAsrWebsocketProvider",
+        "crates/shenko-media/src/provider.rs#MediaEventSink",
+        "crates/shenko-media/src/provider.rs#OpenAiSpeechOutput",
+        "crates/shenko-media/src/provider.rs#RealtimeSession",
+        "crates/shenko-media/src/provider.rs#RealtimeSessionProvider",
+        "crates/shenko-media/src/provider.rs#SpeakerIdentity",
+        "crates/shenko-media/tests/recording_controls.rs#admitted_start_arms_recorder_on_unrecorded_session",
+        "crates/shenko-media/tests/recording_controls.rs#admitted_stop_stops_live_capture_and_seals_only_pre_stop_audio",
+        "crates/shenko-media/tests/transcript_lineage.rs#late_partial_never_displaces_the_final_observation",
+        "crates/shenko-media/tests/transcript_lineage.rs#provider_segment_correction_keeps_one_utterance_and_its_original_audio",
+        "crates/shenko-media/tests/transcript_lineage.rs#transport_loss_records_a_durable_disconnect",
+        "crates/shenko-media/tests/transcript_lineage.rs#voiceprint_claim_binds_to_the_original_sealed_audio"
+      ],
       "audit_evidence_refs": [
         "reserved interfaces as traits: crates/shenko-media/src/provider.rs:84 RealtimeSession, :98 MediaEventSink, :105 RealtimeSessionProvider, :312 SpeakerIdentity, :468 AudioOutput; concrete providers FunAsrWebsocketProvider (:261), OpenAiSpeechOutput, FunAsrSpeakerIdentityInCas",
         "one event model: crates/shenko-media/src/lib.rs MediaIngressEvent (StreamOpened/StreamState/Revision/Recording/Priority) admitted into the same subject inbox",
@@ -3339,7 +3583,7 @@
         "crates/shenko-subject/src/loop_runner.rs#run_subject_loop_owned",
         "crates/shenko-subject/src/model_child.rs#ModelChildHandler",
         "crates/shenko-subject/src/model_child.rs#prepare_model_delegation",
-        "crates/shenko-subject/src/loop_runner.rs#stable_system_prompt",
+        "crates/shenko-subject/src/loop_runner.rs#stable_system_prompt_with_frame",
         "bin/shenko/src/runtime_sessions.rs#install_seat_sessions"
       ],
       "audit_evidence_refs": [
@@ -3420,7 +3664,24 @@
         "UI-S11"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-ui/src/input.rs#WebInputService::submit_action", "crates/shenko-ui/src/presentation.rs#DegradedMode", "crates/shenko-ui/src/presentation.rs#DegradedMode::Card", "crates/shenko-ui/src/presentation.rs#DegradedMode::Rich", "crates/shenko-ui/src/presentation.rs#DegradedMode::Text", "crates/shenko-ui/src/presentation.rs#KNOWN_NODE_KINDS", "crates/shenko-ui/src/presentation.rs#PRESENTATION_SCHEMA_VERSION", "crates/shenko-ui/src/presentation.rs#PresentationService", "crates/shenko-ui/src/presentation.rs#PresentationService::document", "crates/shenko-ui/src/presentation.rs#SurfaceCapabilityProvider", "crates/shenko-ui/src/presentation.rs#degrade", "crates/shenko-ui/src/presentation.rs#extract_documents", "crates/shenko-ui/src/presentation.rs#validate_action", "crates/shenko-ui/src/presentation.rs#validate_document", "crates/shenko-ui/src/server.rs#UiServer::with_presentation", "crates/shenko-ui/src/ws.rs#degraded_document_messages"],
+      "implementation_refs": [
+        "crates/shenko-ui/src/input.rs#WebInputService::submit_action",
+        "crates/shenko-ui/src/presentation.rs#DegradedMode",
+        "crates/shenko-ui/src/presentation.rs#DegradedMode::Card",
+        "crates/shenko-ui/src/presentation.rs#DegradedMode::Rich",
+        "crates/shenko-ui/src/presentation.rs#DegradedMode::Text",
+        "crates/shenko-ui/src/presentation.rs#KNOWN_NODE_KINDS",
+        "crates/shenko-ui/src/presentation.rs#PRESENTATION_SCHEMA_VERSION",
+        "crates/shenko-ui/src/presentation.rs#PresentationService",
+        "crates/shenko-ui/src/presentation.rs#PresentationService::document",
+        "crates/shenko-ui/src/presentation.rs#SurfaceCapabilityProvider",
+        "crates/shenko-ui/src/presentation.rs#degrade",
+        "crates/shenko-ui/src/presentation.rs#extract_documents",
+        "crates/shenko-ui/src/presentation.rs#validate_action",
+        "crates/shenko-ui/src/presentation.rs#validate_document",
+        "crates/shenko-ui/src/server.rs#UiServer::with_presentation",
+        "crates/shenko-ui/src/ws.rs#degraded_document_messages"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-ui/src/presentation.rs:1 module header 'Rich presentation contract, R091'; :29 PRESENTATION_SCHEMA_VERSION, :33 KNOWN_NODE_KINDS, :197 validate_document, :250 extract_documents",
         "crates/shenko-ui/src/presentation.rs:359 SurfaceCapabilityProvider (revision + valid_until, server-enforced streaming fact), :416 DegradedMode Rich/Card/Text, :479 degrade, :547 validate_action (unknown document, stale revision, nonce, expiry, payload-hash, missing capability), :591 PresentationService",
@@ -3536,7 +3797,14 @@
         "CFG01"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-broker/src/resource.rs#ResourceDomainIdentity", "crates/shenko-exec-host/src/net_probe.rs#KIND", "crates/shenko-exec-host/src/net_probe.rs#tests", "crates/shenko-exec-host/src/net_probe.rs#tests::freeze_rejects_urls_this_observer_cannot_honour", "crates/shenko-exec-host/src/net_probe.rs#tests::measure_reports_a_real_http_status", "crates/shenko-exec-host/src/net_probe.rs#tests::measure_reports_an_unreachable_port_as_a_measured_fact"],
+      "implementation_refs": [
+        "crates/shenko-broker/src/resource.rs#ResourceDomainIdentity",
+        "crates/shenko-exec-host/src/net_probe.rs#KIND",
+        "crates/shenko-exec-host/src/net_probe.rs#tests",
+        "crates/shenko-exec-host/src/net_probe.rs#tests::freeze_rejects_urls_this_observer_cannot_honour",
+        "crates/shenko-exec-host/src/net_probe.rs#tests::measure_reports_a_real_http_status",
+        "crates/shenko-exec-host/src/net_probe.rs#tests::measure_reports_an_unreachable_port_as_a_measured_fact"
+      ],
       "audit_evidence_refs": [
         "network_policy is only an intent kind: crates/shenko-subject/src/output.rs:43 prompt, crates/shenko-store/src/intents.rs:445 blocks it as 'capability not installed'",
         "crates/shenko-exec-host/src/net_probe.rs:40 pub const KIND = \"net.probe\" — a bounded, stateless reachability probe with per-stage timings; tests at :741 freeze_rejects_urls_this_observer_cannot_honour, :765 measure_reports_a_real_http_status, :778 measure_reports_an_unreachable_port_as_a_measured_fact",
@@ -3562,7 +3830,9 @@
         "A29"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["scripts/boxlite_vm_applicability.py#main::evidence"],
+      "implementation_refs": [
+        "scripts/boxlite_vm_applicability.py#main::evidence"
+      ],
       "audit_evidence_refs": [
         "docs/specs/desktop-runtime.md §34.1-§34.7 (lines 222-345) — research with pinned mainline b59b8c1f39e45e49adede56a65749a431d1380e7 and release v0.10.7, explicit '尚未决定必须采用，也未开始开发', covering persistent workspace/snapshot/mounts (34.3), Computer Use/REPL/remote agent (34.4), network and proxy (34.5), device matrix and size accounting (34.6)",
         "scripts/boxlite_vm_applicability.py — records an evidence-based applicability determination (not_applicable / applicable_not_driven / applicable_verified) without installing, vendoring or adopting a provider",
@@ -3587,7 +3857,20 @@
         "K03"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["bin/shenko/src/capability_growth.rs#LiveCapabilityGrowthBackend", "crates/shenko-exec-host/src/capability_growth.rs#CapabilityGrowthHandler", "crates/shenko-exec-host/src/capability_growth.rs#DefaultCapabilityGrowthPolicy", "crates/shenko-exec-host/src/capability_growth.rs#GrowthInput::Abandon", "crates/shenko-exec-host/src/capability_growth.rs#GrowthInput::BuildInstall", "crates/shenko-exec-host/src/capability_growth.rs#GrowthInput::Plan", "crates/shenko-exec-host/src/capability_growth.rs#GrowthInput::Verify", "crates/shenko-exec-host/src/capability_growth.rs#tests::FakeBackend", "crates/shenko-exec-host/src/plugin_learning.rs#PluginLearningHandler::audit", "crates/shenko-exec-host/src/plugin_learning.rs#PluginLearningHandler::get", "crates/shenko-exec-host/src/plugin_learning.rs#PluginLearningHandler::list", "crates/shenko-exec-host/src/plugin_learning.rs#PluginLearningHandler::teach"],
+      "implementation_refs": [
+        "bin/shenko/src/capability_growth.rs#LiveCapabilityGrowthBackend",
+        "crates/shenko-exec-host/src/capability_growth.rs#CapabilityGrowthHandler",
+        "crates/shenko-exec-host/src/capability_growth.rs#DefaultCapabilityGrowthPolicy",
+        "crates/shenko-exec-host/src/capability_growth.rs#GrowthInput::Abandon",
+        "crates/shenko-exec-host/src/capability_growth.rs#GrowthInput::BuildInstall",
+        "crates/shenko-exec-host/src/capability_growth.rs#GrowthInput::Plan",
+        "crates/shenko-exec-host/src/capability_growth.rs#GrowthInput::Verify",
+        "crates/shenko-exec-host/src/capability_growth.rs#tests::FakeBackend",
+        "crates/shenko-exec-host/src/plugin_learning.rs#PluginLearningHandler::audit",
+        "crates/shenko-exec-host/src/plugin_learning.rs#PluginLearningHandler::get",
+        "crates/shenko-exec-host/src/plugin_learning.rs#PluginLearningHandler::list",
+        "crates/shenko-exec-host/src/plugin_learning.rs#PluginLearningHandler::teach"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-exec-host/src/capability_growth.rs:155 CapabilityGrowthHandler — durable gap records (original goal, desired capability, evidence, missing information, failure mode, affected tasks, success criteria), Plan, BuildInstall, Verify against the original task, Abandon",
         "crates/shenko-exec-host/src/capability_growth.rs:118 DefaultCapabilityGrowthPolicy — routes to ConfigureInstalled / ReadDocumentation / ComposeExisting from typed evidence, never from prose keywords",
@@ -3629,7 +3912,9 @@
         "tests: child_subject_dialogue_is_durable_and_processed_only_by_subject_disposition in crates/shenko-store/tests/store_roundtrip.rs:1470; child_subject_dialogue_supersedes_only_an_unprocessed_question in crates/shenko-store/tests/store_roundtrip.rs:1531; a_child_question_is_delivered_to_the_subject_inbox in crates/shenko-subject/src/model_child_tests.rs:1582",
         "receipt docs/evidence/dialogue-interruption-closure-20261204.json"
       ],
-      "evidence_refs": ["docs/evidence/dialogue-interruption-closure-20261204.json"],
+      "evidence_refs": [
+        "docs/evidence/dialogue-interruption-closure-20261204.json"
+      ],
       "blockers": [],
       "satisfied": false,
       "note": "2026-12-04: finite child [subject]/[ask] turns are durable subject-inbox dialogue with received/delivered/processed/superseded states, deterministic identities, subject-disposition settlement and the existing ToChild reply path. Deterministic Store/subject tests pass; satisfied remains false until real-model natural-task acceptance is recorded."
@@ -3648,7 +3933,16 @@
         "PV02"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-broker/src/capability.rs#BackendCapabilitySnapshot::availability", "crates/shenko-broker/src/capability.rs#classify_operations", "crates/shenko-broker/src/compat/wire.rs#merge_native_options", "crates/shenko-broker/src/profile.rs#native_backends", "crates/shenko-broker/src/profile.rs#native_backends::ninfer", "crates/shenko-broker/src/profile.rs#native_backends::one_cat", "crates/shenko-broker/src/profile.rs#native_backends::strata", "crates/shenko-broker/src/profile.rs#native_backends::vllm"],
+      "implementation_refs": [
+        "crates/shenko-broker/src/capability.rs#BackendCapabilitySnapshot::availability",
+        "crates/shenko-broker/src/capability.rs#classify_operations",
+        "crates/shenko-broker/src/compat/wire.rs#merge_native_options",
+        "crates/shenko-broker/src/profile.rs#native_backends",
+        "crates/shenko-broker/src/profile.rs#native_backends::ninfer",
+        "crates/shenko-broker/src/profile.rs#native_backends::one_cat",
+        "crates/shenko-broker/src/profile.rs#native_backends::strata",
+        "crates/shenko-broker/src/profile.rs#native_backends::vllm"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-broker/src/capability.rs:688-707 native.ninfer / native.strata / native.vllm / native.1cat namespaces and per-backend candidate operations; :715 classify_operations — availability only from probe evidence, scope, best-effort guarantee, never a reservation",
         "crates/shenko-broker/src/profile.rs:530-660 native_backends::{ninfer,strata,vllm,one_cat} profiles with usage-field mappings and honest transport notes (kv_hints unsupported on the pinned Rust HTTP route)",
@@ -3765,7 +4059,10 @@
       "acceptance_case_ids": [],
       "acceptance_gap": "现有通用安装用例没有测量有限空间内实际 WASM 目标的移植和执行。",
       "evidence_level": "none",
-      "implementation_refs": ["bin/shenko/src/capability_growth.rs#LiveCapabilityGrowthBackend", "crates/shenko-exec-host/src/build_provider.rs#BuildProvider::build_wasi_plugin"],
+      "implementation_refs": [
+        "bin/shenko/src/capability_growth.rs#LiveCapabilityGrowthBackend",
+        "crates/shenko-exec-host/src/build_provider.rs#BuildProvider::build_wasi_plugin"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-exec-host/src/build_provider.rs:216 build_wasi_plugin — isolated worktree + cargo build of a real WASI plugin (target wasm32-wasip1 at :63) with an artifact receipt",
         "bin/shenko/src/capability_growth.rs:19 LiveCapabilityGrowthBackend — the capability.growth BuildWasi route builds, verifies digest/sha256 and installs, then checks the durable Attached phase",
@@ -3865,7 +4162,11 @@
         "A36"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-store/src/memory.rs#MemoryEntry", "crates/shenko-store/src/memory.rs#MemoryQueryFilter", "crates/shenko-store/src/memory.rs#Store::search_memory"],
+      "implementation_refs": [
+        "crates/shenko-store/src/memory.rs#MemoryEntry",
+        "crates/shenko-store/src/memory.rs#MemoryQueryFilter",
+        "crates/shenko-store/src/memory.rs#Store::search_memory"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-store/src/memory.rs:38 MemoryQueryFilter { agent_id, knowledge_kinds, scopes, include_retired } — no audience, channel or group filter; :58 MemoryEntry keeps an open knowledge kind (including 'commitment'), source, applicability, scope, deleted and superseded_by; :1288 search_memory",
         "no intimacy, trust score or relationship-card injection exists anywhere (grep); the only mentions are explicit notes that admin is owner-set and unrelated to intimacy (crates/shenko-exec-host/src/person_task.rs:777, :804, :825, :1182)",
@@ -3935,7 +4236,13 @@
         "A36"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-subject/src/model_child.rs#<ChildStepSink as InferenceReceiptSink>::record", "crates/shenko-subject/src/model_child.rs#FrozenModelChild", "crates/shenko-subject/src/model_child.rs#FrozenModelChild::build", "crates/shenko-subject/src/model_child.rs#ModelChildHandler::system_prompt", "crates/shenko-subject/src/model_child.rs#grant_account_tests::spec"],
+      "implementation_refs": [
+        "crates/shenko-subject/src/model_child.rs#<ChildStepSink as InferenceReceiptSink>::record",
+        "crates/shenko-subject/src/model_child.rs#FrozenModelChild",
+        "crates/shenko-subject/src/model_child.rs#FrozenModelChild::build",
+        "crates/shenko-subject/src/model_child.rs#ModelChildHandler::system_prompt",
+        "crates/shenko-subject/src/model_child.rs#grant_account_tests::spec"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-subject/src/model_child.rs:150 struct FrozenModelChild (authored spec, provider_binding, child_provider_bindings, role_revision, budget, max_tokens, prompt_fingerprint, toolset_fingerprint)",
         "crates/shenko-subject/src/model_child.rs:209 FrozenModelChild::build validates the authored system_prompt/model/tools/context and refuses an empty prompt, control characters in the model name, a non-finite budget or a profile_id absent from the delegating S0",
@@ -3965,7 +4272,13 @@
         "A37"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-store/src/intents.rs#Store::admit_child_publication", "crates/shenko-subject/src/model_child.rs#ModelChildHandler", "crates/shenko-subject/src/model_child.rs#ModelChildHandler::reply_intent", "crates/shenko-subject/src/model_child_tests.rs#reply", "crates/shenko-types/src/subject.rs#ReplyGrant"],
+      "implementation_refs": [
+        "crates/shenko-store/src/intents.rs#Store::admit_child_publication",
+        "crates/shenko-subject/src/model_child.rs#ModelChildHandler",
+        "crates/shenko-subject/src/model_child.rs#ModelChildHandler::reply_intent",
+        "crates/shenko-subject/src/model_child_tests.rs#reply",
+        "crates/shenko-types/src/subject.rs#ReplyGrant"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-types/src/subject.rs:77 struct ReplyGrant (grant_id, task_id, target provider/account/conversation, reply_to_event_id, allowed_message_types, expires_at)",
         "crates/shenko-subject/src/model_child.rs:2118 ModelChildHandler::reply_intent publishes only for an existing grant whose single target, expiry and allowed_message_types still cover the reply",
@@ -4020,7 +4333,9 @@
         "test an_expired_pause_emits_one_durable_summary_without_acknowledging_inputs in crates/shenko-subject/src/recovery_tests.rs:5338"
       ],
       "audit_gap": "No production path interrupts a running child generation when an external message arrives (NativeChildService::cancel has no production caller), no Progress/InterruptPolicy plugin observes stalls and proposes a DND to the subject, and the DND record has no proposed/ending states, no task scope and no authored penetration rules.",
-      "evidence_refs": ["docs/evidence/dialogue-interruption-closure-20261204.json"],
+      "evidence_refs": [
+        "docs/evidence/dialogue-interruption-closure-20261204.json"
+      ],
       "blockers": [],
       "satisfied": false,
       "note": "2026-12-04: DND now captures a durable inbox cursor and emits one idempotent dnd.ended event with count, source, attachment and paged-original range; originals remain pending until actually disposed. Task-scoped DND and authored penetration rules remain, so implementation is partial and satisfied stays false."
@@ -4055,7 +4370,9 @@
         "test message_filter_dry_run_quarantine_health_and_replay_are_durable in crates/shenko-store/tests/store_roundtrip.rs:1572"
       ],
       "audit_gap": "Filter health counts come from the local inbox table rather than provider-native ingress counters, and there is no broader coverage instrumentation of coverage over the real provider feed.",
-      "evidence_refs": ["docs/evidence/dialogue-interruption-closure-20261204.json"],
+      "evidence_refs": [
+        "docs/evidence/dialogue-interruption-closure-20261204.json"
+      ],
       "blockers": [],
       "satisfied": false,
       "note": "2026-12-04: plugin-owned data rules support bounded dry-run, promotion, durable quarantine, disable/release replay and independent filter-health notices on the internal control lane. Provider-native ingress counters and broader coverage instrumentation remain, so implementation is partial and satisfied stays false."
@@ -4264,7 +4581,10 @@
         "BOOT05"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-broker/src/local_provider.rs#DEFAULT_MODEL", "crates/shenko-seed/src/bootstrap.rs#<SeedConfig as Default>::default"],
+      "implementation_refs": [
+        "crates/shenko-broker/src/local_provider.rs#DEFAULT_MODEL",
+        "crates/shenko-seed/src/bootstrap.rs#<SeedConfig as Default>::default"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-broker/src/local_provider.rs:31 DEFAULT_MODEL = \"qwen3.8-27b\"",
         "crates/shenko-seed/src/bootstrap.rs:355 seed default model qwen3.8-27b",
@@ -4628,7 +4948,17 @@
         "V1-15"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-kernel/src/hooks.rs#HookDispatch", "crates/shenko-kernel/src/hooks.rs#HookFailurePolicy", "crates/shenko-kernel/src/hooks.rs#HookMode", "crates/shenko-kernel/src/hooks.rs#HookPayload::point", "crates/shenko-kernel/src/hooks.rs#HookPointContract", "crates/shenko-kernel/src/hooks.rs#HookPointId", "crates/shenko-kernel/src/hooks.rs#HookRegistry", "crates/shenko-kernel/src/hooks.rs#HookSpec", "crates/shenko-store/src/raw_session.rs#Store::pending_inbox_events"],
+      "implementation_refs": [
+        "crates/shenko-kernel/src/hooks.rs#HookDispatch",
+        "crates/shenko-kernel/src/hooks.rs#HookFailurePolicy",
+        "crates/shenko-kernel/src/hooks.rs#HookMode",
+        "crates/shenko-kernel/src/hooks.rs#HookPayload::point",
+        "crates/shenko-kernel/src/hooks.rs#HookPointContract",
+        "crates/shenko-kernel/src/hooks.rs#HookPointId",
+        "crates/shenko-kernel/src/hooks.rs#HookRegistry",
+        "crates/shenko-kernel/src/hooks.rs#HookSpec",
+        "crates/shenko-store/src/raw_session.rs#Store::pending_inbox_events"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-kernel/src/hooks.rs:79 HookPointId, :190 HookMode, :219 HookFailurePolicy, :247 HookPointContract (major, input/output schema, timeout, failure policy), :489 HookSpec (point_major, before/after/requires), :685 HookDispatch, :1154 HookRegistry",
         "crates/shenko-kernel/src/hooks.rs:785-908 admission refuses a cyclic graph, a missing hard dependency and a handler compiled for another point major; ordering is a topological sort of before/after with a stable handler-id tie-break",
@@ -4705,7 +5035,25 @@
         "V1-15"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-awareness-core/src/self_knowledge.rs#ResourceStatus", "crates/shenko-awareness-core/src/self_knowledge.rs#ResourceStatus::Candidate", "crates/shenko-awareness-core/src/self_knowledge.rs#ResourceStatus::Current", "crates/shenko-awareness-core/src/self_knowledge.rs#ResourceStatus::Stale", "crates/shenko-awareness-core/src/self_knowledge.rs#ResourceStatus::Unknown", "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider", "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::get", "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::install_agent_capabilities", "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::install_channel_capabilities", "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::install_manifest_resource", "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::install_runtime_capabilities", "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::install_source_index", "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::invalidate_on_generation_change", "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::list", "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::query", "crates/shenko-exec-host/src/self_knowledge_task.rs#SelfKnowledgeHandler", "crates/shenko-exec-host/src/self_knowledge_task.rs#SelfKnowledgeHandler::query"],
+      "implementation_refs": [
+        "crates/shenko-awareness-core/src/self_knowledge.rs#ResourceStatus",
+        "crates/shenko-awareness-core/src/self_knowledge.rs#ResourceStatus::Candidate",
+        "crates/shenko-awareness-core/src/self_knowledge.rs#ResourceStatus::Current",
+        "crates/shenko-awareness-core/src/self_knowledge.rs#ResourceStatus::Stale",
+        "crates/shenko-awareness-core/src/self_knowledge.rs#ResourceStatus::Unknown",
+        "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider",
+        "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::get",
+        "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::install_agent_capabilities",
+        "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::install_channel_capabilities",
+        "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::install_manifest_resource",
+        "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::install_runtime_capabilities",
+        "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::install_source_index",
+        "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::invalidate_on_generation_change",
+        "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::list",
+        "crates/shenko-awareness-core/src/self_knowledge.rs#SelfKnowledgeProvider::query",
+        "crates/shenko-exec-host/src/self_knowledge_task.rs#SelfKnowledgeHandler",
+        "crates/shenko-exec-host/src/self_knowledge_task.rs#SelfKnowledgeHandler::query"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-awareness-core/src/self_knowledge.rs:90 SelfKnowledgeProvider (query/get/list, install_runtime_capabilities, install_agent_capabilities, install_channel_capabilities, :429 install_manifest_resource, :455 install_source_index, :412 invalidate_on_generation_change) with :71 ResourceStatus {Current, Stale, Candidate, Unknown}",
         "crates/shenko-exec-host/src/self_knowledge_task.rs:387 SelfKnowledgeHandler exposes kind self.knowledge.query with op search/list/get over self:// URIs and bounded previews",
@@ -4731,7 +5079,10 @@
         "N03"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["scripts/check_docs.py#behaviors", "scripts/check_docs.py#spec"],
+      "implementation_refs": [
+        "scripts/check_docs.py#behaviors",
+        "scripts/check_docs.py#spec"
+      ],
       "audit_evidence_refs": [
         "docs/requirements/sources.json (59 stable REFs with kind, pinned source, adoption scope, evidence kind, observed_at and source_status)",
         "docs/requirements/behaviors.json (55 behaviors with refs, contract, verification, status and requirement ids)",
@@ -5236,7 +5587,7 @@
       "evidence_level": "model",
       "implementation_refs": [
         "crates/shenko-awareness-core/src/cognition.rs#CognitionPackage",
-        "crates/shenko-subject/src/context_projection.rs#prepare_context",
+        "crates/shenko-subject/src/context_projection.rs#prepare_context_with_hooks",
         "bin/shenko/src/main.rs#main",
         "crates/shenko-awareness-core/src/cognition.rs#CognitionCatalog",
         "crates/shenko-awareness-core/src/cognition.rs#CognitionCatalog::capability_unit",
@@ -5398,7 +5749,10 @@
         "AW07"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-kernel/src/runtime.rs#HelpRegistration", "crates/shenko-types/src/capability.rs#PluginGuideRecord"],
+      "implementation_refs": [
+        "crates/shenko-kernel/src/runtime.rs#HelpRegistration",
+        "crates/shenko-types/src/capability.rs#PluginGuideRecord"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-kernel/src/runtime.rs:75 HelpRegistration carries purpose, key_methods ('the key methods and why they are useful'), applies_when, does_not_apply_when, schema_help, limitations, recovery and the implementation VersionedRef",
         "bin/shenko/src/plugin_root.rs:202 and crates/shenko-subject/src/child.rs:1865 register real HelpRegistration documents on the live capability/help registry",
@@ -5510,7 +5864,18 @@
         "PV08"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-broker/src/anthropic_rules.rs#ANTHROPIC_API_VERSION", "crates/shenko-broker/src/anthropic_rules.rs#AnthropicRuleSet", "crates/shenko-broker/src/anthropic_rules.rs#FORBIDDEN_SAMPLING_KEYS", "crates/shenko-broker/src/anthropic_rules.rs#validate_messages", "crates/shenko-broker/src/anthropic_rules.rs#validate_native_options", "crates/shenko-broker/src/profile.rs#AuthMethod", "crates/shenko-broker/src/profile.rs#AuthMethod::ApiKeyHeader", "crates/shenko-broker/src/profile.rs#AuthMethod::Bearer", "crates/shenko-broker/src/profile.rs#ProviderProfile", "crates/shenko-broker/src/profile.rs#ProviderProfile::binding"],
+      "implementation_refs": [
+        "crates/shenko-broker/src/anthropic_rules.rs#ANTHROPIC_API_VERSION",
+        "crates/shenko-broker/src/anthropic_rules.rs#AnthropicRuleSet",
+        "crates/shenko-broker/src/anthropic_rules.rs#FORBIDDEN_SAMPLING_KEYS",
+        "crates/shenko-broker/src/anthropic_rules.rs#validate_messages",
+        "crates/shenko-broker/src/anthropic_rules.rs#validate_native_options",
+        "crates/shenko-broker/src/profile.rs#AuthMethod",
+        "crates/shenko-broker/src/profile.rs#AuthMethod::ApiKeyHeader",
+        "crates/shenko-broker/src/profile.rs#AuthMethod::Bearer",
+        "crates/shenko-broker/src/profile.rs#ProviderProfile",
+        "crates/shenko-broker/src/profile.rs#ProviderProfile::binding"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-broker/src/anthropic_rules.rs:17 ANTHROPIC_API_VERSION '2026-10-21', :25 version-scoped AnthropicRuleSet (sampling_forbidden, user_citations_forbidden, assistant_document_forbidden), :67 validate_messages, :104 validate_native_options, :96 FORBIDDEN_SAMPLING_KEYS",
         "crates/shenko-broker/src/compat/wire.rs:140-155 enforces the rules on the sealed payload before transcript normalization for the Anthropic Messages protocol; crates/shenko-broker/src/pi_ai_bridge.rs:36 applies the same rules",
@@ -5540,7 +5905,16 @@
         "RT16"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-store/src/semantic_wait.rs#WaitClock::new", "crates/shenko-store/tests/store_roundtrip.rs#semantic_wait_is_durable_and_a_stale_change_settles_without_failing_s1", "crates/shenko-subject/src/recovery_tests.rs#semantic_wait_is_durable_and_never_renewed_by_polling", "crates/shenko-subject/src/request_recovery_tests.rs#expired_wait_does_not_pin_a_reopened_subject_to_its_missing_original_model", "crates/shenko-subject/src/request_recovery_tests.rs#quota_policy_change_and_reopen_preserve_active_wait_until_subject_ends_it", "crates/shenko-subject/src/request_recovery_tests.rs#the_loop_keeps_polling_an_active_semantic_wait_and_a_restart_keeps_its_deadline", "crates/shenko-types/src/task.rs#TaskState", "crates/shenko-types/src/task.rs#TaskState::Sleeping"],
+      "implementation_refs": [
+        "crates/shenko-store/src/semantic_wait.rs#WaitClock::new",
+        "crates/shenko-store/tests/store_roundtrip.rs#semantic_wait_is_durable_and_a_stale_change_settles_without_failing_s1",
+        "crates/shenko-subject/src/recovery_tests.rs#semantic_wait_is_durable_and_never_renewed_by_polling",
+        "crates/shenko-subject/src/request_recovery_tests.rs#expired_wait_does_not_pin_a_reopened_subject_to_its_missing_original_model",
+        "crates/shenko-subject/src/request_recovery_tests.rs#quota_policy_change_and_reopen_preserve_active_wait_until_subject_ends_it",
+        "crates/shenko-subject/src/request_recovery_tests.rs#the_loop_keeps_polling_an_active_semantic_wait_and_a_restart_keeps_its_deadline",
+        "crates/shenko-types/src/task.rs#TaskState",
+        "crates/shenko-types/src/task.rs#TaskState::Sleeping"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-store/src/semantic_wait.rs:508,609 reject any wait outside 1..=SemanticWait::MAX_WAIT_SECS (600) for both new and replacement waits",
         "crates/shenko-subject/src/context_projection.rs:2066-2074 observes the durable wait and refuses to continue when the model binding digest changed",
@@ -5572,7 +5946,12 @@
         "AW09"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-awareness-core/src/perception.rs#PerceptionRegistry", "crates/shenko-awareness-core/src/perception.rs#PerceptionRegistry::cached", "crates/shenko-awareness-core/src/perception.rs#PerceptionRegistry::sources", "crates/shenko-awareness-core/src/perception.rs#bind_builtin_perception_sources"],
+      "implementation_refs": [
+        "crates/shenko-awareness-core/src/perception.rs#PerceptionRegistry",
+        "crates/shenko-awareness-core/src/perception.rs#PerceptionRegistry::cached",
+        "crates/shenko-awareness-core/src/perception.rs#PerceptionRegistry::sources",
+        "crates/shenko-awareness-core/src/perception.rs#bind_builtin_perception_sources"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-awareness-core/seed-perception/host-clock/PERCEPTION.md installable perception unit for wall clock, timezone offset and sync state, with why/cues/negative_cues",
         "crates/shenko-awareness-core/seed-perception/installation-units/PERCEPTION.md installable perception unit for this node's real installation state",
@@ -5780,9 +6159,9 @@
       ],
       "evidence_level": "none",
       "implementation_refs": [
-        "crates/shenko-awareness-core/src/cognition.rs#CAP_SUBJECT_FRAME",
+        "crates/shenko-types/src/cognition.rs#CAP_SUBJECT_FRAME",
         "crates/shenko-awareness-core/src/cognition.rs#CognitionCatalog::capability_unit",
-        "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::subject_frame",
+        "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::subject_frame_with",
         "crates/shenko-awareness-core/src/cognition.rs#CapabilityUnit::Absent",
         "crates/shenko-awareness-core/src/cognition.rs#CapabilityUnit::Ambiguous",
         "crates/shenko-awareness-core/src/cognition.rs#CapabilityUnit::Installed",
@@ -5797,7 +6176,7 @@
         "crates/shenko-subject/src/lib.rs#output",
         "crates/shenko-subject/src/lib.rs#subject_prompt_with_frame",
         "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState",
-        "crates/shenko-subject/src/loop_runner.rs#stable_system_prompt"
+        "crates/shenko-subject/src/loop_runner.rs#stable_system_prompt_with_frame"
       ],
       "audit_evidence_refs": [
         "crates/shenko-awareness-core/src/cognition.rs:540 const CAP_SUBJECT_FRAME",
@@ -5854,7 +6233,7 @@
         "crates/shenko-subject/src/frame_tests.rs#a_disabled_unit_is_not_a_provider",
         "crates/shenko-subject/src/frame_tests.rs#an_unrelated_capability_never_resolves_the_frame",
         "crates/shenko-subject/src/frame_tests.rs#two_providers_are_an_ambiguity_not_a_silent_pick",
-        "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::subject_frame"
+        "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::subject_frame_with"
       ],
       "audit_evidence_refs": [
         "crates/shenko-awareness-core/src/cognition.rs:605 CognitionCatalog::capability_unit - Absent / Installed / Ambiguous, disabled units excluded",
@@ -5893,8 +6272,8 @@
       ],
       "evidence_level": "none",
       "implementation_refs": [
-        "crates/shenko-awareness-core/src/cognition.rs#CAP_IDLE_PERCEPTION",
-        "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::idle_perception",
+        "crates/shenko-types/src/cognition.rs#CAP_IDLE_PERCEPTION",
+        "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::idle_perception_with",
         "crates/shenko-awareness-core/seed-awareness/idle-perception/AWARENESS.md#unit:subject.idle",
         "crates/shenko-subject/src/context_projection.rs#IDLE_CONTINUATION_PROMPT",
         "crates/shenko-subject/src/frame_tests.rs#a_disabled_unit_is_not_a_provider",
@@ -5940,8 +6319,8 @@
       ],
       "evidence_level": "none",
       "implementation_refs": [
-        "crates/shenko-awareness-core/src/cognition.rs#CAP_ATTENTION_POLICY",
-        "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::attention_budget",
+        "crates/shenko-types/src/cognition.rs#CAP_ATTENTION_POLICY",
+        "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::attention_budget_for_hooks",
         "crates/shenko-subject/src/loop_runner.rs#run_subject_loop",
         "crates/shenko-awareness-core/seed-awareness/subject-attention/AWARENESS.md#unit:subject.attention",
         "crates/shenko-store/src/subject_state.rs#Store::current_subject_attention",
@@ -6201,7 +6580,15 @@
         "RT19"
       ],
       "evidence_level": "none",
-      "implementation_refs": ["crates/shenko-channel-adapters/src/feishu/plugin.rs#<FeishuChannel as ChannelPlugin>::capabilities", "crates/shenko-channel-adapters/src/ilink/plugin.rs#<ILinkChannel as ChannelPlugin>::capabilities", "crates/shenko-channel-adapters/src/qq_official/plugin.rs#<QqOfficialChannel as ChannelPlugin>::capabilities", "crates/shenko-channel-adapters/src/qq_official/plugin.rs#<QqOfficialChannel as ChannelPlugin>::describe", "crates/shenko-channel-napcat/src/channel.rs#<NapCatChannel as ChannelPlugin>::capabilities", "crates/shenko-encounter/src/channel.rs#<EncounterChannel as ChannelPlugin>::capabilities", "crates/shenko-encounter/src/channel.rs#<EncounterChannel as ChannelPlugin>::dispatch"],
+      "implementation_refs": [
+        "crates/shenko-channel-adapters/src/feishu/plugin.rs#<FeishuChannel as ChannelPlugin>::capabilities",
+        "crates/shenko-channel-adapters/src/ilink/plugin.rs#<ILinkChannel as ChannelPlugin>::capabilities",
+        "crates/shenko-channel-adapters/src/qq_official/plugin.rs#<QqOfficialChannel as ChannelPlugin>::capabilities",
+        "crates/shenko-channel-adapters/src/qq_official/plugin.rs#<QqOfficialChannel as ChannelPlugin>::describe",
+        "crates/shenko-channel-napcat/src/channel.rs#<NapCatChannel as ChannelPlugin>::capabilities",
+        "crates/shenko-encounter/src/channel.rs#<EncounterChannel as ChannelPlugin>::capabilities",
+        "crates/shenko-encounter/src/channel.rs#<EncounterChannel as ChannelPlugin>::dispatch"
+      ],
       "audit_evidence_refs": [
         "crates/shenko-channel-napcat/src/channel.rs:236-260 capabilities() - only send_group_msg/send_private_msg, so no edit/retract, rich_text false",
         "crates/shenko-channel-adapters/src/qq_official/plugin.rs capabilities() + describe() (retract reachable, edit absent, typing not offered, notes state the 2-minute window)",
@@ -6726,7 +7113,7 @@
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-subject/src/model_child.rs#ModelChildHandler::role_frame",
-        "crates/shenko-awareness-core/src/cognition.rs#CAP_CHILD_ROLE_FRAME",
+        "crates/shenko-types/src/cognition.rs#CAP_CHILD_ROLE_FRAME",
         "crates/shenko-exec-host/src/cognition_task.rs#CognitionWriteHandler::package",
         "crates/shenko-exec-host/src/cognition_judge/tests.rs#a_written_unit_can_provide_the_child_role_frame",
         "crates/shenko-exec-host/src/cognition_task.rs#tests::provides_are_trimmed_deduplicated_and_bounded",
@@ -9707,23 +10094,23 @@
       "crates/shenko-awareness-core/src/awareness_host.rs#NoticeReason": [
         "docs/specs/cognition-units.md#spec-51-1"
       ],
-      "crates/shenko-awareness-core/src/cognition.rs#CAP_ATTENTION_POLICY": [
+      "crates/shenko-types/src/cognition.rs#CAP_ATTENTION_POLICY": [
         "docs/specs/subject-runtime.md#spec-57-3"
       ],
-      "crates/shenko-awareness-core/src/cognition.rs#CAP_CHILD_ROLE_FRAME": [
+      "crates/shenko-types/src/cognition.rs#CAP_CHILD_ROLE_FRAME": [
         "docs/specs/self-update.md#spec-57-10"
       ],
-      "crates/shenko-awareness-core/src/cognition.rs#CAP_IDLE_PERCEPTION": [
+      "crates/shenko-types/src/cognition.rs#CAP_IDLE_PERCEPTION": [
         "docs/specs/subject-runtime.md#spec-57-2"
       ],
-      "crates/shenko-awareness-core/src/cognition.rs#CAP_SUBJECT_FRAME": [
+      "crates/shenko-types/src/cognition.rs#CAP_SUBJECT_FRAME": [
         "docs/specs/subject-runtime.md#spec-57-1"
       ],
       "crates/shenko-awareness-core/src/cognition.rs#CapabilityUnit": [
         "docs/specs/cognition-units.md#spec-51-8",
         "docs/specs/subject-runtime.md#spec-57-1"
       ],
-      "crates/shenko-awareness-core/src/cognition.rs#CognitionCall": [
+      "crates/shenko-types/src/cognition.rs#CognitionCall": [
         "docs/specs/cognition-units.md#spec-45-4"
       ],
       "crates/shenko-awareness-core/src/cognition.rs#CognitionPackage": [
@@ -14246,7 +14633,7 @@
         "docs/specs/durable-state.md#spec-36",
         "docs/specs/plugins.md#spec-18-2"
       ],
-      "crates/shenko-subject/src/context_projection.rs#prepare_context": [
+      "crates/shenko-subject/src/context_projection.rs#prepare_context_with_hooks": [
         "docs/specs/context-policies.md#spec-37-7",
         "docs/specs/subject-runtime.md#spec-57-2"
       ],
@@ -14366,13 +14753,13 @@
         "docs/specs/subject-runtime.md#spec-6",
         "docs/specs/web-interface.md#spec-21-12"
       ],
-      "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::attention_budget": [
+      "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::attention_budget_for_hooks": [
         "docs/specs/subject-runtime.md#spec-57-3"
       ],
-      "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::idle_perception": [
+      "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::idle_perception_with": [
         "docs/specs/subject-runtime.md#spec-57-2"
       ],
-      "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::subject_frame": [
+      "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::subject_frame_with": [
         "docs/specs/subject-runtime.md#spec-57-1"
       ],
       "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::with_outbox": [
@@ -14433,7 +14820,7 @@
       "crates/shenko-subject/src/loop_runner.rs#seal_step_object": [
         "docs/specs/durable-state.md#spec-41-2-2"
       ],
-      "crates/shenko-subject/src/loop_runner.rs#stable_system_prompt": [
+      "crates/shenko-subject/src/loop_runner.rs#stable_system_prompt_with_frame": [
         "docs/specs/inference.md#spec-13-5",
         "docs/specs/subject-runtime.md#spec-5-1",
         "docs/specs/subject-runtime.md#spec-57-1",
@@ -35451,7 +35838,7 @@
       },
       "0688a5a3baed9f60151bd146aea7b36fbf5ee50c47bb369c96b1801715f8b5f9": {
         "symbol_refs": [
-          "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::idle_perception"
+          "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::idle_perception_with"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {}
@@ -37909,7 +38296,7 @@
       },
       "38ff1f736fdaa3d99db758f6eb4df23ef2be8a1dcc4dde59383a91a80e9cc668": {
         "symbol_refs": [
-          "crates/shenko-subject/src/context_projection.rs#prepare_context"
+          "crates/shenko-subject/src/context_projection.rs#prepare_context_with_hooks"
         ],
         "binding_scope": "enclosing_declaration",
         "citation_locations": {
@@ -38186,7 +38573,7 @@
       },
       "3e1d9960a2d9fdd49dba8e7eecc1f8370f4772e319797e6dbbe587a65ebc7e1f": {
         "symbol_refs": [
-          "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::attention_budget"
+          "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::attention_budget_for_hooks"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {}
@@ -38510,7 +38897,7 @@
       },
       "438aee5ac45188791220b04e15665f9dc4ccda744bf1f06789daf5a44d8e5a95": {
         "symbol_refs": [
-          "crates/shenko-subject/src/context_projection.rs#prepare_context"
+          "crates/shenko-subject/src/context_projection.rs#prepare_context_with_hooks"
         ],
         "binding_scope": "enclosing_declaration",
         "citation_locations": {
@@ -39474,12 +39861,10 @@
       },
       "58cf563ccbc4d81f6b4767899a7e08b848adaf451e08a3c1107dc1825fb00d59": {
         "symbol_refs": [
-          "crates/shenko-awareness-core/src/cognition.rs#CognitionCall"
+          "crates/shenko-types/src/cognition.rs#CognitionCall"
         ],
         "binding_scope": "documented_declaration",
-        "citation_locations": {
-          "crates/shenko-awareness-core/src/cognition.rs": 1
-        }
+        "citation_locations": {}
       },
       "594db68a2ad0c367123dec72226e50a35492a8b901e91c87599ddd1ebb9f598a": {
         "symbol_refs": [
@@ -39781,7 +40166,7 @@
       },
       "6168b90c878f9b06cbdd659490e5be9e97be8ad9c83c1a9f73595a20e2741cfc": {
         "symbol_refs": [
-          "crates/shenko-awareness-core/src/cognition.rs#CAP_IDLE_PERCEPTION"
+          "crates/shenko-types/src/cognition.rs#CAP_IDLE_PERCEPTION"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {
@@ -40409,7 +40794,7 @@
       },
       "6eda2c54f5c495fe71afe64ee7c66380ba9a8602c6d7daa9d64524f6053956fe": {
         "symbol_refs": [
-          "crates/shenko-awareness-core/src/cognition.rs#CAP_ATTENTION_POLICY"
+          "crates/shenko-types/src/cognition.rs#CAP_ATTENTION_POLICY"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {
@@ -44665,7 +45050,7 @@
       },
       "c559cb8ed51e4a7c39a94f76fe8de7c89e5fa75dad1409ccd64887b08c1b4729": {
         "symbol_refs": [
-          "crates/shenko-awareness-core/src/cognition.rs#CAP_CHILD_ROLE_FRAME"
+          "crates/shenko-types/src/cognition.rs#CAP_CHILD_ROLE_FRAME"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {
@@ -44710,7 +45095,7 @@
       },
       "c62b5189224c660e8129f62014c7adde841e247f24e45e444697e2deccd8fa03": {
         "symbol_refs": [
-          "crates/shenko-awareness-core/src/cognition.rs#CAP_SUBJECT_FRAME"
+          "crates/shenko-types/src/cognition.rs#CAP_SUBJECT_FRAME"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {
@@ -44764,7 +45149,7 @@
       },
       "c749bc981db124bb6b39d1f7c2b5eb0b196b12e1c621ce40df46d2d5d1b1a095": {
         "symbol_refs": [
-          "crates/shenko-subject/src/loop_runner.rs#stable_system_prompt"
+          "crates/shenko-subject/src/loop_runner.rs#stable_system_prompt_with_frame"
         ],
         "binding_scope": "enclosing_declaration",
         "citation_locations": {}
@@ -46176,7 +46561,7 @@
       },
       "e057aa90deba03e66c7ac8c708a06645c19970a31a2d8a93ac61072705a5ff33": {
         "symbol_refs": [
-          "crates/shenko-subject/src/loop_runner.rs#stable_system_prompt"
+          "crates/shenko-subject/src/loop_runner.rs#stable_system_prompt_with_frame"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {}
@@ -47099,7 +47484,7 @@
       },
       "ef8bfd10530a68f3de3443bd4ad2d44242ebb4148d98c8039c68f3860ec47b79": {
         "symbol_refs": [
-          "crates/shenko-subject/src/loop_runner.rs#stable_system_prompt"
+          "crates/shenko-subject/src/loop_runner.rs#stable_system_prompt_with_frame"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {}
@@ -47196,7 +47581,7 @@
       },
       "f31da55445e626c4fcfc471dace875e86ca81708d3dc89450672b2f2f3429e06": {
         "symbol_refs": [
-          "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::subject_frame"
+          "crates/shenko-subject/src/loop_runner.rs#SubjectLoopState::subject_frame_with"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {}

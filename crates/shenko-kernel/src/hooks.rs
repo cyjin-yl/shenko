@@ -107,6 +107,16 @@ impl HookPointId {
     /// contributes it here; the merged set is what the context policy
     /// assembles and seals.
     pub const CONTEXT_COLLECT: HookPointId = HookPointId::from_static("context.collect");
+    /// The subject's installed role-frame decision point.
+    pub const SUBJECT_ROLE_FRAME: HookPointId = HookPointId::from_static("subject.role_frame");
+    /// The subject's installed idle-perception decision point.
+    pub const SUBJECT_IDLE_PERCEPTION: HookPointId =
+        HookPointId::from_static("subject.idle_perception");
+    /// The subject's installed attention-policy decision point.
+    pub const SUBJECT_ATTENTION_POLICY: HookPointId =
+        HookPointId::from_static("subject.attention_policy");
+    /// A finite child's installed role-frame decision point.
+    pub const CHILD_ROLE_FRAME: HookPointId = HookPointId::from_static("child.role_frame");
 
     /// Validate and own a point id.
     ///
