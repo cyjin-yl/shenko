@@ -8,18 +8,19 @@
 //! handler depends on the kernel interface and not on the subject or the
 //! ledger. Registration, dispatch and the durable receipts stay with the
 //! runtime that owns the registry.
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use shenko_types::{
     agent::CallContext,
-    effect::EffectContract,
+    effect::{EffectContract, EffectContractBuilder},
     egress::EgressDeclarationDraft,
     ids::EntityId,
     operation::{AuthorityRef, OperationRecord},
     plugin_runtime::NativeCapabilityDeclaration,
     task::{ImplementationRef, TaskInvocation, TaskRecord},
 };
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -138,6 +139,36 @@ impl std::fmt::Display for NativeTaskDeferred {
 
 impl std::error::Error for NativeTaskDeferred {}
 
+/// A handler declared one effect boundary but attempted to dispatch another.
+///
+/// This is a typed admission/settlement refusal, not a provider outcome. It
+/// never grants authority and never turns an uncertain external effect into a
+/// successful or failed operation.
+#[derive(Debug, thiserror::Error)]
+#[error("native effect contract mismatch for {operation_name}: {field} expected {expected}, got {actual}")]
+pub struct NativeEffectContractMismatch {
+    pub operation_name: String,
+    pub field: &'static str,
+    pub expected: String,
+    pub actual: String,
+}
+
+impl NativeEffectContractMismatch {
+    fn new(
+        operation_name: impl Into<String>,
+        field: &'static str,
+        expected: impl std::fmt::Display,
+        actual: impl std::fmt::Display,
+    ) -> Self {
+        Self {
+            operation_name: operation_name.into(),
+            field,
+            expected: expected.to_string(),
+            actual: actual.to_string(),
+        }
+    }
+}
+
 #[async_trait]
 pub trait NativeTaskHandler: Send + Sync + 'static {
     fn descriptor(&self) -> Result<NativeTaskDescriptor>;
@@ -239,20 +270,509 @@ pub trait NativeTaskHandler: Send + Sync + 'static {
     }
 }
 
+/// Validate the declaration before it reaches the live registry or a worker.
+///
+/// The contract identity is derived from the same plugin, operation, version
+/// and implementation as the descriptor. A handler cannot publish a contract
+/// for another artifact or reuse one operation identity for two declarations.
+pub fn validated_effect_contracts(handler: &dyn NativeTaskHandler) -> Result<Vec<EffectContract>> {
+    let descriptor = handler.descriptor()?;
+    let contracts = handler.effect_contracts()?;
+    let implementation = descriptor.implementation();
+    let mut operations = BTreeSet::new();
+    for contract in &contracts {
+        let operation_name = contract.operation_name.clone();
+        ensure!(
+            operations.insert((operation_name.clone(), contract.operation_version)),
+            NativeEffectContractMismatch::new(
+                operation_name,
+                "operation identity",
+                "unique operation name and version",
+                "duplicate declaration",
+            )
+        );
+        ensure!(
+            contract.plugin_id == descriptor.implementation_ref.plugin_id,
+            NativeEffectContractMismatch::new(
+                operation_name,
+                "plugin_id",
+                descriptor.implementation_ref.plugin_id,
+                contract.plugin_id,
+            )
+        );
+        ensure!(
+            contract.implementation == implementation,
+            NativeEffectContractMismatch::new(
+                operation_name,
+                "implementation",
+                format!("{implementation:?}"),
+                format!("{:?}", contract.implementation),
+            )
+        );
+        ensure!(
+            contract.operation_version == descriptor.definition_version,
+            NativeEffectContractMismatch::new(
+                operation_name,
+                "operation_version",
+                descriptor.definition_version,
+                contract.operation_version,
+            )
+        );
+        let expected_id = EffectContractBuilder::new(
+            contract.plugin_id,
+            implementation.clone(),
+            operation_name.clone(),
+            contract.operation_version,
+        )
+        .build()
+        .contract_id;
+        ensure!(
+            contract.contract_id == expected_id,
+            NativeEffectContractMismatch::new(
+                operation_name,
+                "contract_id",
+                expected_id,
+                contract.contract_id,
+            )
+        );
+    }
+    Ok(contracts)
+}
+
+/// Bind one returned operation to the declaration that admitted it.
+///
+/// Handlers own the actual resource object and receipt reader. The runtime
+/// verifies the stable identities and authority here, before T2 can accept
+/// the result. A missing declaration remains the explicit empty-contract
+/// case allowed by the trait; production handlers opt in by declaring one.
+pub fn validate_operation_effect_contract(
+    contracts: &[EffectContract],
+    operation: &OperationRecord,
+    expected_operation_id: EntityId,
+    expected_task_id: EntityId,
+    expected_authority: &AuthorityRef,
+) -> Result<()> {
+    if contracts.is_empty() {
+        return Ok(());
+    }
+    let contract = contracts
+        .iter()
+        .find(|contract| {
+            contract.operation_name == operation.operation_name
+                && contract.operation_version == operation.input_schema_version
+        })
+        .ok_or_else(|| {
+            NativeEffectContractMismatch::new(
+                operation.operation_name.clone(),
+                "operation name/version",
+                contracts
+                    .iter()
+                    .map(|contract| {
+                        format!("{}@{}", contract.operation_name, contract.operation_version)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                format!("{}@{}", operation.operation_name, operation.input_schema_version),
+            )
+        })?;
+    ensure!(
+        operation.operation_id == expected_operation_id,
+        NativeEffectContractMismatch::new(
+            operation.operation_name.clone(),
+            "operation_id",
+            expected_operation_id,
+            operation.operation_id,
+        )
+    );
+    ensure!(
+        operation.task_id == expected_task_id,
+        NativeEffectContractMismatch::new(
+            operation.operation_name.clone(),
+            "task_id",
+            expected_task_id,
+            operation.task_id,
+        )
+    );
+    ensure!(
+        operation.contract_ref.plugin_id == contract.plugin_id,
+        NativeEffectContractMismatch::new(
+            operation.operation_name.clone(),
+            "contract_ref.plugin_id",
+            contract.plugin_id,
+            operation.contract_ref.plugin_id,
+        )
+    );
+    ensure!(
+        operation.contract_ref.artifact_digest == contract.implementation.artifact.digest,
+        NativeEffectContractMismatch::new(
+            operation.operation_name.clone(),
+            "contract_ref.artifact_digest",
+            contract.implementation.artifact.digest.clone(),
+            operation.contract_ref.artifact_digest.clone(),
+        )
+    );
+    ensure!(
+        operation.contract_ref.receipt_reader_ref.artifact.digest
+            == contract.implementation.artifact.digest,
+        NativeEffectContractMismatch::new(
+            operation.operation_name.clone(),
+            "receipt_reader artifact",
+            contract.implementation.artifact.digest.clone(),
+            operation.contract_ref.receipt_reader_ref.artifact.digest.clone(),
+        )
+    );
+    ensure!(
+        operation.contract_ref.contract_digest.canonical_blake3_hex().is_some(),
+        NativeEffectContractMismatch::new(
+            operation.operation_name.clone(),
+            "contract_ref.contract_digest",
+            "canonical blake3 digest",
+            operation.contract_ref.contract_digest.clone(),
+        )
+    );
+    ensure!(
+        operation.resource_bindings_ref.digest.canonical_blake3_hex().is_some(),
+        NativeEffectContractMismatch::new(
+            operation.operation_name.clone(),
+            "resource_bindings_ref",
+            "sealed blake3 object",
+            operation.resource_bindings_ref.digest.clone(),
+        )
+    );
+    ensure!(
+        operation.authority_ref.delegation_id == expected_authority.delegation_id
+            && operation.authority_ref.delegation_revision
+                == expected_authority.delegation_revision
+            && operation.authority_ref.decision_ref == expected_authority.decision_ref,
+        NativeEffectContractMismatch::new(
+            operation.operation_name.clone(),
+            "authority_ref",
+            format!("{:?}", expected_authority),
+            format!("{:?}", operation.authority_ref),
+        )
+    );
+    if let Some(scope) = &operation.checkpoint_scope_ref {
+        ensure!(
+            !contract.checkpoint.capturable.is_empty()
+                && scope.digest.canonical_blake3_hex().is_some(),
+            NativeEffectContractMismatch::new(
+                operation.operation_name.clone(),
+                "checkpoint_scope_ref",
+                "a sealed scope covered by the declared checkpoint contract",
+                format!("{:?}", scope.digest),
+            )
+        );
+    }
+    Ok(())
+}
+
 /// One runtime-owned lifetime for both delegated tasks and inline child tools.
 /// Cancellation cannot drop an opted-in executor while it still owns a guest
 /// or nested tool. Its final receipt remains eligible for evidence ingress.
 pub async fn execute_native_handler(
     handler: &dyn NativeTaskHandler, invocation: NativeTaskInvocation,
 ) -> Result<OperationRecord> {
+    let contracts = validated_effect_contracts(handler)?;
+    execute_native_handler_with_contracts(handler, invocation, contracts.into()).await
+}
+
+/// Execute with the declaration already validated and cached by the live
+/// registry. Descriptor/contract construction may read the native artifact,
+/// so dispatch must not repeat it for every attempt.
+pub async fn execute_native_handler_with_contracts(
+    handler: &dyn NativeTaskHandler,
+    invocation: NativeTaskInvocation,
+    contracts: Arc<[EffectContract]>,
+) -> Result<OperationRecord> {
+    let expected_operation_id = invocation.operation_id;
+    let expected_task_id = invocation.task.task_id;
+    let expected_authority = invocation.authority.clone();
     let cancellation = invocation.cancellation.clone();
     anyhow::ensure!(!cancellation.is_cancelled(), "native execution stopped before handler entry");
-    if handler.joins_execution_on_cancel() {
-        return handler.execute(invocation).await;
+    let result = if handler.joins_execution_on_cancel() {
+        handler.execute(invocation).await
+    } else {
+        tokio::select! {
+            biased;
+            _result = handler.execute(invocation) => _result,
+            _ = cancellation.cancelled() => anyhow::bail!("native local wait stopped; reconcile the original operation"),
+        }
+    };
+    let operation = result?;
+    validate_operation_effect_contract(
+        &contracts,
+        &operation,
+        expected_operation_id,
+        expected_task_id,
+        &expected_authority,
+    )?;
+    Ok(operation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shenko_types::effect::{
+        CancelContract, CheckpointContract, EffectActionKind, ExternalEffect, GuaranteeBasis,
+        IdempotencyGuarantee, LifecycleContract, ResourceAccess,
+    };
+    use shenko_types::{
+        commit::CommitRef,
+        ids::{ControllerEpoch, LedgerSeq, RecordRevision, RuntimeGeneration, TaskRevision},
+        object::{Digest, ObjectRef, SchemaRef},
+        operation::{EffectStatus, OperationContractRef, OperationOutcome, OperationState},
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const PLUGIN: &str = "native.test.contract";
+    const KIND: &str = "test.contract";
+    const OPERATION: &str = "test.contract.v1";
+
+    fn descriptor() -> NativeTaskDescriptor {
+        NativeTaskDescriptor {
+            kind: KIND.into(),
+            definition_version: 1,
+            implementation_ref: ImplementationRef {
+                plugin_id: EntityId::derived("native-plugin", PLUGIN.as_bytes()),
+                artifact_digest: Digest::blake3(b"native-test-contract-artifact"),
+                registry_revision: 1,
+            },
+            role_revision: "native-test-contract/1".into(),
+            authority_refs: vec!["test.contract/v1".into()],
+            prompt_section: Some("test contract handler".into()),
+        }
     }
-    tokio::select! {
-        biased;
-        _result = handler.execute(invocation) => _result,
-        _ = cancellation.cancelled() => anyhow::bail!("native local wait stopped; reconcile the original operation"),
+
+    fn contract() -> EffectContract {
+        let descriptor = descriptor();
+        EffectContractBuilder::new(
+            descriptor.implementation_ref.plugin_id,
+            descriptor.implementation(),
+            OPERATION,
+            descriptor.definition_version,
+        )
+        .resource("test_resource", "bound_by_input", ResourceAccess::ReadWrite)
+        .action(EffectActionKind::Cancel)
+        .idempotency(IdempotencyGuarantee::None)
+        .external_effect(ExternalEffect {
+            kind: "test_write".into(),
+            description: "a test-visible write".into(),
+            reversible: false,
+            compensation_possible: false,
+        })
+        .cancel(CancelContract {
+            can_cancel_before_start: true,
+            can_cancel_in_flight: false,
+            cancel_confirms_stopped: false,
+            may_have_partial_effect: true,
+        })
+        .checkpoint(CheckpointContract {
+            capturable: vec!["frozen input and committed receipts".into()],
+            excluded: vec!["the external test write".into()],
+            coordinated: false,
+            consistency: "receipt evidence only".into(),
+        })
+        .lifecycle(LifecycleContract {
+            on_upgrade: "do not replay; retain the original receipt".into(),
+            on_uninstall: "withdraw new calls; retain the original receipt".into(),
+            on_crash: "retain unknown until the original receipt is reconciled".into(),
+            receipt_readable_after_removal: true,
+        })
+        .basis(GuaranteeBasis::ClaimOnly)
+        .build()
+    }
+
+    fn object_ref(seed: &[u8]) -> ObjectRef {
+        ObjectRef {
+            digest: Digest::blake3(seed),
+            bytes: seed.len() as u64,
+            media_type: "application/json".into(),
+            store_namespace: "test".into(),
+            locator: "test".into(),
+            codec: SchemaRef {
+                name: "test-object/v1".into(),
+                major: 1,
+                digest: Digest::blake3(b"test-object-schema"),
+            },
+        }
+    }
+
+    struct FixtureHandler {
+        contract: EffectContract,
+        mismatch: Option<&'static str>,
+        executed: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl NativeTaskHandler for FixtureHandler {
+        fn descriptor(&self) -> Result<NativeTaskDescriptor> {
+            Ok(descriptor())
+        }
+
+        fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
+            Ok(vec![self.contract.clone()])
+        }
+
+        async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
+            self.executed.store(true, Ordering::SeqCst);
+            let descriptor = descriptor();
+            let mut artifact_digest = descriptor.implementation_ref.artifact_digest.clone();
+            let mut authority = invocation.authority.clone();
+            if self.mismatch == Some("artifact") {
+                artifact_digest = Digest::blake3(b"another-artifact");
+            }
+            if self.mismatch == Some("authority") {
+                authority.decision_ref = EntityId::new();
+            }
+            let output_schema_version = if self.mismatch == Some("output-version") { 2 } else { 1 };
+            Ok(OperationRecord {
+                record_schema_version: 1,
+                operation_id: invocation.operation_id,
+                record_revision: RecordRevision(0),
+                task_id: invocation.task.task_id,
+                logical_key: "test-contract".into(),
+                operation_name: OPERATION.into(),
+                input_schema_version: 1,
+                output_schema_version,
+                final_input_ref: object_ref(b"input"),
+                input_digest: Digest::blake3(b"input"),
+                contract_ref: OperationContractRef {
+                    plugin_id: descriptor.implementation_ref.plugin_id,
+                    artifact_digest,
+                    contract_digest: Digest::blake3(b"test-contract-protocol"),
+                    receipt_reader_ref: descriptor.implementation(),
+                },
+                resource_bindings_ref: object_ref(b"resource"),
+                authority_ref: authority,
+                acceptance_predicate_ref: object_ref(b"acceptance"),
+                retry_contract_ref: object_ref(b"retry"),
+                checkpoint_scope_ref: None,
+                state: OperationState::Resolved,
+                outcome: Some(OperationOutcome::Succeeded),
+                outcome_conflict: false,
+                effect_status: EffectStatus::Complete,
+                retry_of: None,
+                compensates: None,
+                possible_duplicate_of: vec![],
+                prepared_commit: CommitRef::new(EntityId::nil(), LedgerSeq::ZERO),
+                evidence_through: None,
+            })
+        }
+
+        async fn reconcile(
+            &self,
+            _task: &TaskRecord,
+            _operation_id: EntityId,
+        ) -> Result<OperationRecord> {
+            Err(anyhow::anyhow!("test reconcile is not used"))
+        }
+    }
+
+    fn invocation() -> NativeTaskInvocation {
+        let descriptor = descriptor();
+        let task_id = EntityId::new();
+        let commit = CommitRef::new(EntityId::nil(), LedgerSeq::ZERO);
+        let mut task = TaskRecord::subject_root(
+            task_id,
+            EntityId::new(),
+            object_ref(b"task-input"),
+            commit,
+        );
+        task.kind = KIND.into();
+        task.definition_version = 1;
+        task.implementation_ref = descriptor.implementation_ref.clone();
+        let generation = RuntimeGeneration::new("test");
+        NativeTaskInvocation {
+            cancellation: Default::default(),
+            context: CallContext::new_system(generation.clone()),
+            task_invocation: TaskInvocation {
+                task_id,
+                task_revision: TaskRevision(0),
+                record_revision: RecordRevision(0),
+                invocation_id: EntityId::new(),
+                epoch: ControllerEpoch(1),
+                software_generation: generation,
+                worker_id: EntityId::new(),
+                node_id: EntityId::new(),
+            },
+            task,
+            operation_id: EntityId::new(),
+            authority: AuthorityRef {
+                delegation_id: task_id,
+                delegation_revision: RecordRevision(0),
+                decision_ref: EntityId::new(),
+            },
+            input: serde_json::json!({"test": true}),
+            child_tools: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_declaration_for_another_plugin_is_refused_before_execution() {
+        let executed = Arc::new(AtomicBool::new(false));
+        let mut declared = contract();
+        declared.plugin_id = EntityId::new();
+        let handler = FixtureHandler {
+            contract: declared,
+            mismatch: None,
+            executed: executed.clone(),
+        };
+        let error = execute_native_handler(&handler, invocation()).await.unwrap_err();
+        let mismatch = error
+            .downcast_ref::<NativeEffectContractMismatch>()
+            .expect("typed contract refusal");
+        assert_eq!(mismatch.field, "plugin_id");
+        assert!(!executed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_returned_operation_bound_to_another_artifact_is_refused() {
+        let handler = FixtureHandler {
+            contract: contract(),
+            mismatch: Some("artifact"),
+            executed: Arc::new(AtomicBool::new(false)),
+        };
+        let error = execute_native_handler(&handler, invocation()).await.unwrap_err();
+        let mismatch = error
+            .downcast_ref::<NativeEffectContractMismatch>()
+            .expect("typed contract refusal");
+        assert_eq!(mismatch.field, "contract_ref.artifact_digest");
+    }
+
+    #[tokio::test]
+    async fn a_returned_operation_bound_to_another_authority_is_refused() {
+        let handler = FixtureHandler {
+            contract: contract(),
+            mismatch: Some("authority"),
+            executed: Arc::new(AtomicBool::new(false)),
+        };
+        let error = execute_native_handler(&handler, invocation()).await.unwrap_err();
+        let mismatch = error
+            .downcast_ref::<NativeEffectContractMismatch>()
+            .expect("typed contract refusal");
+        assert_eq!(mismatch.field, "authority_ref");
+    }
+
+    #[tokio::test]
+    async fn a_matching_operation_is_returned() {
+        let handler = FixtureHandler {
+            contract: contract(),
+            mismatch: None,
+            executed: Arc::new(AtomicBool::new(false)),
+        };
+        let operation = execute_native_handler(&handler, invocation()).await.unwrap();
+        assert_eq!(operation.operation_name, OPERATION);
+    }
+
+    #[tokio::test]
+    async fn an_independent_output_schema_version_is_allowed() {
+        let handler = FixtureHandler {
+            contract: contract(),
+            mismatch: Some("output-version"),
+            executed: Arc::new(AtomicBool::new(false)),
+        };
+        let operation = execute_native_handler(&handler, invocation()).await.unwrap();
+        assert_eq!(operation.input_schema_version, 1);
+        assert_eq!(operation.output_schema_version, 2);
     }
 }

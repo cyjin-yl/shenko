@@ -15,6 +15,11 @@ use shenko_store::Store;
 use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
 use shenko_types::{
     commit::CommitRef,
+    effect::{
+        CancelContract, CheckpointContract, EffectActionKind, EffectContract,
+        EffectContractBuilder, ExternalEffect, GuaranteeBasis, IdempotencyGuarantee,
+        LifecycleContract, ResourceAccess,
+    },
     evidence::{DecodeStatus, EvidenceReceipt, ObservationLevel},
     ids::*,
     object::*,
@@ -641,6 +646,45 @@ impl NativeTaskHandler for NapCatContactsHandler {
                     .into(),
             ),
         })
+    }
+
+    fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
+        let descriptor = self.descriptor()?;
+        Ok(vec![EffectContractBuilder::new(
+            descriptor.implementation_ref.plugin_id,
+            descriptor.implementation(),
+            "napcat.contacts.v1",
+            descriptor.definition_version,
+        )
+        .resource("napcat_onebot", "configured_bot_account", ResourceAccess::Read)
+        .action(EffectActionKind::Cancel)
+        .idempotency(IdempotencyGuarantee::BestEffort)
+        .external_effect(ExternalEffect {
+            kind: "remote_read_request".into(),
+            description: "a read-only OneBot request may appear in NapCat/QQ audit logs; no contact or membership mutation is exposed".into(),
+            reversible: false,
+            compensation_possible: false,
+        })
+        .cancel(CancelContract {
+            can_cancel_before_start: true,
+            can_cancel_in_flight: false,
+            cancel_confirms_stopped: false,
+            may_have_partial_effect: true,
+        })
+        .checkpoint(CheckpointContract {
+            capturable: vec!["frozen input and committed receipts".into()],
+            excluded: vec!["remote NapCat/QQ account state and audit logs".into()],
+            coordinated: false,
+            consistency: "receipt evidence only".into(),
+        })
+        .lifecycle(LifecycleContract {
+            on_upgrade: "an in-flight read is not replayed; its receipt stays queryable".into(),
+            on_uninstall: "the definition is withdrawn; remote account state is unchanged".into(),
+            on_crash: "an unanswered read stays unknown until the original echo is reconciled; no second request is armed".into(),
+            receipt_readable_after_removal: true,
+        })
+        .basis(GuaranteeBasis::ClaimOnly)
+        .build()])
     }
 
     async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {

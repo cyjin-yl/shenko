@@ -9,6 +9,10 @@ use shenko_store::Store;
 use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
 use shenko_types::{
     commit::CommitRef,
+    effect::{
+        CheckpointContract, EffectContract, EffectContractBuilder, GuaranteeBasis,
+        IdempotencyGuarantee, LifecycleContract, ResourceAccess,
+    },
     evidence::{DecodeStatus, EvidenceReceipt},
     ids::*,
     object::*,
@@ -333,6 +337,32 @@ impl NativeTaskHandler for NodeCapabilitiesHandler {
                 .into(),
             ),
         })
+    }
+
+    fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
+        let descriptor = self.descriptor()?;
+        Ok(vec![EffectContractBuilder::new(
+            descriptor.implementation_ref.plugin_id,
+            descriptor.implementation(),
+            "node.capabilities.query.v1",
+            descriptor.definition_version,
+        )
+        .resource("node_capability_observations", "bound_subject_installation", ResourceAccess::Read)
+        .idempotency(IdempotencyGuarantee::BestEffort)
+        .checkpoint(CheckpointContract {
+            capturable: Vec::new(),
+            excluded: vec!["retained node advertisements and synchronization state".into()],
+            coordinated: false,
+            consistency: "none".into(),
+        })
+        .lifecycle(LifecycleContract {
+            on_upgrade: "an in-flight read is not repeated; its result stays queryable".into(),
+            on_uninstall: "the definition is withdrawn; retained observations remain readable".into(),
+            on_crash: "a read has no external effect; the attempt stays queryable".into(),
+            receipt_readable_after_removal: true,
+        })
+        .basis(GuaranteeBasis::ClaimOnly)
+        .build()])
     }
 
     async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {

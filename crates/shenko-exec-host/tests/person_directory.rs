@@ -27,11 +27,12 @@ use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::{Value, json};
 use shenko_exec_host::PersonDirectoryHandler;
 use shenko_kernel::Supervisor;
-use shenko_kernel::task::NativeTaskHandler;
+use shenko_kernel::task::{NativeTaskHandler, validated_effect_contracts};
 use shenko_store::Store;
 use shenko_subject::{NativeChildPlugin, NativeChildService, NativeTaskHandlerPlugin};
 use shenko_types::commit::CommitRef;
 use shenko_types::contacts::*;
+use shenko_types::effect::{EffectActionKind, ResourceAccess};
 use shenko_types::error::ShenkoError;
 use shenko_types::ids::*;
 use shenko_types::inbox::{InboxEvent, InboxEventKind};
@@ -65,9 +66,19 @@ impl Sandbox {
             descriptor.kind == "person.directory" && descriptor.definition_version == 1,
             "the child is the person directory: {descriptor:?}"
         );
+        let contracts = validated_effect_contracts(handler.as_ref())?;
+        ensure!(contracts.len() == 1, "the directory declares one operation contract");
+        let contract = &contracts[0];
         ensure!(
-            handler.effect_contracts()?.is_empty() && handler.capabilities().is_empty(),
-            "the directory declares no external effect and no capability"
+            contract.operation_name == "person.directory.v1"
+                && contract.resource_scope.iter().any(|scope| {
+                    scope.kind == "person_directory" && scope.access == ResourceAccess::ReadWrite
+                })
+                && contract.supported_actions.contains(&EffectActionKind::Cancel)
+                && contract.supported_actions.contains(&EffectActionKind::Compensate)
+                && contract.external_effects.is_empty()
+                && handler.capabilities().is_empty(),
+            "the directory contract covers local identity claims without external effects or capabilities"
         );
         let supervisor = Supervisor::new(generation.clone());
         supervisor
