@@ -664,7 +664,7 @@ mod tests {
             _task: &TaskRecord,
             _operation_id: EntityId,
         ) -> Result<OperationRecord> {
-            anyhow::bail!("test reconcile is not used")
+            Err(anyhow::anyhow!("test reconcile is not used"))
         }
     }
 
