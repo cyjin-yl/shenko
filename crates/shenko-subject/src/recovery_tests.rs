@@ -5246,7 +5246,9 @@ async fn commit_step_with_policy(
     store
         .commit_step_and_advance_head(&step, &head, next)
         .unwrap();
-    subject.head = store.load_subject(subject.agent_id).unwrap().0;
+    let (head, successor) = store.load_subject(subject.agent_id).unwrap();
+    subject.head = head;
+    subject.step = successor;
 }
 
 /// AW14: the subject's own attention decision holds a source out of the
