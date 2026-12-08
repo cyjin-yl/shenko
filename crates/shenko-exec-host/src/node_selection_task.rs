@@ -10,6 +10,11 @@ use shenko_store::Store;
 use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
 use shenko_types::{
     commit::CommitRef,
+    effect::{
+        CancelContract, CheckpointContract, EffectActionKind, EffectContract,
+        EffectContractBuilder, GuaranteeBasis, IdempotencyGuarantee, LifecycleContract,
+        ResourceAccess,
+    },
     evidence::{DecodeStatus, EvidenceReceipt},
     ids::*,
     object::*,
@@ -355,6 +360,39 @@ impl NativeTaskHandler for NodeSelectionHandler {
                 .into(),
             ),
         })
+    }
+
+    fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
+        let descriptor = self.descriptor()?;
+        Ok(vec![EffectContractBuilder::new(
+            descriptor.implementation_ref.plugin_id,
+            descriptor.implementation(),
+            "node.selection.record.v1",
+            descriptor.definition_version,
+        )
+        .resource("node_selection_journal", "bound_subject_installation", ResourceAccess::Write)
+        .action(EffectActionKind::Cancel)
+        .idempotency(IdempotencyGuarantee::BestEffort)
+        .cancel(CancelContract {
+            can_cancel_before_start: true,
+            can_cancel_in_flight: false,
+            cancel_confirms_stopped: false,
+            may_have_partial_effect: true,
+        })
+        .checkpoint(CheckpointContract {
+            capturable: vec!["frozen selection and committed receipt".into()],
+            excluded: vec!["the append-only command journal and target node state".into()],
+            coordinated: false,
+            consistency: "receipt evidence only".into(),
+        })
+        .lifecycle(LifecycleContract {
+            on_upgrade: "query the original receipt; never record the same uncertain selection twice".into(),
+            on_uninstall: "new calls are withdrawn; the original journal receipt remains readable".into(),
+            on_crash: "keep the selection unknown until the original operation-id receipt is observed".into(),
+            receipt_readable_after_removal: true,
+        })
+        .basis(GuaranteeBasis::ClaimOnly)
+        .build()])
     }
 
     async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
