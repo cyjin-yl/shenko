@@ -5169,6 +5169,7 @@ async fn commit_step_with_policy(
             .seal_object(
                 &serde_json::to_vec(&shenko_types::subject::SubjectModelOutcome {
                     schema_version: 2,
+                    tool_calls: vec![],
                     request_id: step.active_request_id.unwrap(),
                     result_ref: step.model_result_ref.clone().unwrap(),
                     stop_reason: "end_turn".into(),
