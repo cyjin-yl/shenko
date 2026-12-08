@@ -346,14 +346,18 @@ pub(super) const PENDING_INBOX_PAGE: &str = "WITH RECURSIVE
                      AND (COALESCE(json_array_length(a.tasks),0)=0 OR EXISTS (
                          SELECT 1 FROM json_each(a.tasks) t WHERE t.value=COALESCE(
                              json_extract(i.data,'$.task_id'), json_extract(i.data,'$.sender_task_id'),
-                             json_extract(i.data,'$.target_task_id'))
+                             json_extract(i.data,'$.target_task_id'),
+                             json_extract(i.data,'$.payload.task_id'), json_extract(i.data,'$.payload.sender_task_id'),
+                             json_extract(i.data,'$.payload.target_task_id'))
                      ))
                      AND NOT (
                          EXISTS (SELECT 1 FROM json_each(json_extract(a.penetration,'$.sources')) p
                                  WHERE p.value=i.source)
                          OR EXISTS (SELECT 1 FROM json_each(json_extract(a.penetration,'$.tasks')) p
                                     WHERE p.value=COALESCE(json_extract(i.data,'$.task_id'),
-                                        json_extract(i.data,'$.sender_task_id'), json_extract(i.data,'$.target_task_id')))
+                                        json_extract(i.data,'$.sender_task_id'), json_extract(i.data,'$.target_task_id'),
+                                        json_extract(i.data,'$.payload.task_id'), json_extract(i.data,'$.payload.sender_task_id'),
+                                        json_extract(i.data,'$.payload.target_task_id')))
                      )
                )
              ), ranked AS (

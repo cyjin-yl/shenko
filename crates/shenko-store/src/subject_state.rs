@@ -635,13 +635,17 @@ impl Store {
                        AND (json_array_length(?5)=0 OR EXISTS (
                            SELECT 1 FROM json_each(?5) t WHERE t.value=COALESCE(
                                json_extract(i.data,'$.task_id'), json_extract(i.data,'$.sender_task_id'),
-                               json_extract(i.data,'$.target_task_id'))))
+                               json_extract(i.data,'$.target_task_id'),
+                               json_extract(i.data,'$.payload.task_id'), json_extract(i.data,'$.payload.sender_task_id'),
+                               json_extract(i.data,'$.payload.target_task_id'))))
                        AND NOT (
                            EXISTS (SELECT 1 FROM json_each(json_extract(?6,'$.sources')) p
                                    WHERE p.value=i.source)
                            OR EXISTS (SELECT 1 FROM json_each(json_extract(?6,'$.tasks')) p
                                       WHERE p.value=COALESCE(json_extract(i.data,'$.task_id'),
-                                          json_extract(i.data,'$.sender_task_id'), json_extract(i.data,'$.target_task_id')))
+                                          json_extract(i.data,'$.sender_task_id'), json_extract(i.data,'$.target_task_id'),
+                                          json_extract(i.data,'$.payload.task_id'), json_extract(i.data,'$.payload.sender_task_id'),
+                                          json_extract(i.data,'$.payload.target_task_id')))
                        )
                        AND (i.kind<>'system_event' OR i.source<>'commit-authority')
                        AND NOT EXISTS (
