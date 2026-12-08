@@ -197,7 +197,7 @@ fn observe_lineage(
         task_id,
         lineage_root,
         interruptions: yielded.len() as u32,
-        checkpoint: if same_checkpoint { Some(checkpoint) } else { None },
+        checkpoint: if same_checkpoint { checkpoint } else { None },
         completed_steps,
         replay_input_bytes,
         available_compute,
