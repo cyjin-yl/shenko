@@ -9,6 +9,7 @@ use shenko_types::{
     error::ShenkoError,
     ids::*,
     object::{Digest, ObjectRef},
+    output::OutputAction,
     subject::*,
     task::*,
 };
