@@ -740,3 +740,139 @@ fn absent_declared_mount_fails_explicitly_and_guest_stays_confined() -> Result<(
     fs::remove_dir_all(&home).ok();
     Ok(())
 }
+
+#[test]
+fn merge_keeps_binary_conflict_sides_and_roots_both_objects() -> Result<()> {
+    use std::collections::BTreeMap;
+    use shenko_wasm::cow::MergeCandidate;
+
+    let home = temp_dir("merge-conflict-home");
+    let base = temp_dir("merge-conflict-base");
+    fs::create_dir_all(&base)?;
+    fs::write(base.join("conflict.bin"), [0x00, 0xff, 0x01])?;
+    fs::write(base.join("left.txt"), b"base-left")?;
+    fs::write(base.join("right.txt"), b"base-right")?;
+    let owned = OwnedDir::admit_absolute(&home)?;
+    let target = BranchStore::open(&owned, "main", "target")?;
+    let source = BranchStore::open(&owned, "main", "source")?;
+    let key = mount_key("/work");
+    let bases = BTreeMap::from([(key.clone(), base.clone())]);
+    let cas = shenko_store::cas::ContentStore::new(temp_dir("merge-conflict-cas"))?;
+    target.mount(&owned, &key)?;
+    source.mount(&owned, &key)?;
+    let base_commit = target.commit_abs(&home, &cas, &bases)?;
+    source.commit_abs(&home, &cas, &bases)?;
+
+    target.mount(&owned, &key)?.overlay_dir().write("conflict.bin", [0x10, 0x20])?;
+    target.mount(&owned, &key)?.overlay_dir().write("left.txt", b"ours-left")?;
+    let ours = target.commit_abs(&home, &cas, &bases)?;
+    source.mount(&owned, &key)?.overlay_dir().write("conflict.bin", [0x30, 0x40, 0x50])?;
+    source.mount(&owned, &key)?.overlay_dir().write("right.txt", b"theirs-right")?;
+    let theirs = source.commit_abs(&home, &cas, &bases)?;
+
+    let candidate: MergeCandidate = target.merge_abs(&home, &cas, &source, &base_commit.id)?;
+    assert!(candidate.has_conflicts());
+    assert_eq!(target.head_abs(&home)?, Some(ours.id.clone()));
+    assert_eq!(source.head_abs(&home)?, Some(theirs.id.clone()));
+    let loaded = target.merge_candidate_abs(&home, &candidate.id()?)?;
+    let conflict = &loaded.conflicts[&key]["conflict.bin"];
+    let ours_entry = conflict.ours.as_ref().expect("ours conflict side");
+    let theirs_entry = conflict.theirs.as_ref().expect("theirs conflict side");
+    assert_ne!(ours_entry.digest, theirs_entry.digest);
+    assert!(cas.object_exists(&ours_entry.digest));
+    assert!(cas.object_exists(&theirs_entry.digest));
+    assert!(!loaded.mounts[&key].contains_key("conflict.bin"));
+    assert!(loaded.mounts[&key].contains_key("left.txt"));
+    assert!(loaded.mounts[&key].contains_key("right.txt"));
+
+    let mut roots = target.roots_abs(&home, &cas)?;
+    assert!(roots.objects.contains(&ours_entry.digest));
+    assert!(roots.objects.contains(&theirs_entry.digest));
+    roots.release();
+    let error = target.promote_abs(&home, &cas, &candidate.id()?).expect_err("conflicted candidate promoted");
+    assert!(format!("{error:#}").contains("HOME_COW_MERGE_CONFLICT"));
+    assert_eq!(target.head_abs(&home)?, Some(ours.id));
+    Ok(())
+}
+
+#[test]
+fn conflict_free_merge_promotes_as_a_verified_append_only_node() -> Result<()> {
+    use std::collections::BTreeMap;
+
+    let home = temp_dir("merge-promote-home");
+    let base = temp_dir("merge-promote-base");
+    fs::create_dir_all(&base)?;
+    fs::write(base.join("left.txt"), b"base-left")?;
+    fs::write(base.join("right.txt"), b"base-right")?;
+    let owned = OwnedDir::admit_absolute(&home)?;
+    let target = BranchStore::open(&owned, "main", "target")?;
+    let source = BranchStore::open(&owned, "main", "source")?;
+    let key = mount_key("/work");
+    let bases = BTreeMap::from([(key.clone(), base.clone())]);
+    let cas = shenko_store::cas::ContentStore::new(temp_dir("merge-promote-cas"))?;
+    target.mount(&owned, &key)?;
+    source.mount(&owned, &key)?;
+    let base_commit = target.commit_abs(&home, &cas, &bases)?;
+    source.commit_abs(&home, &cas, &bases)?;
+    target.mount(&owned, &key)?.overlay_dir().write("left.txt", b"ours-left")?;
+    let ours = target.commit_abs(&home, &cas, &bases)?;
+    source.mount(&owned, &key)?.overlay_dir().write("right.txt", b"theirs-right")?;
+    source.commit_abs(&home, &cas, &bases)?;
+
+    let candidate = target.merge_abs(&home, &cas, &source, &base_commit.id)?;
+    assert!(!candidate.has_conflicts());
+    assert_eq!(target.head_abs(&home)?, Some(ours.id.clone()));
+    let promoted = target.promote_abs(&home, &cas, &candidate.id()?)?;
+    assert!(promoted.published);
+    assert_eq!(promoted.record.format, shenko_wasm::cow::COMMIT_FORMAT);
+    assert_eq!(target.head_abs(&home)?, Some(promoted.id.clone()));
+    assert_eq!(
+        fs::read(home.join(target.rel_overlay(&key)).join("right.txt"))?,
+        b"theirs-right"
+    );
+    assert!(target.diff_abs(&home, &key, &base)?.modified.contains("right.txt"));
+    let history = target.verify_history_abs(&home, &cas)?;
+    assert_eq!(history.head, Some(promoted.id));
+    assert_eq!(history.commits.len(), 3);
+    assert!(history.prepared_unpublished.is_empty());
+
+    target.discard_abs(&home, &cas)?;
+    assert!(target.merge_candidate_abs(&home, &candidate.id()?).is_ok(), "discard deleted a retained merge candidate");
+    Ok(())
+}
+
+#[test]
+fn fork_reuses_sealed_content_and_rewrites_only_the_new_branch_identity() -> Result<()> {
+    use std::collections::BTreeMap;
+
+    let home = temp_dir("fork-home");
+    let base = temp_dir("fork-base");
+    fs::create_dir_all(&base)?;
+    fs::write(base.join("state.bin"), [0x00, 0xff, 0x42])?;
+    let owned = OwnedDir::admit_absolute(&home)?;
+    let source = BranchStore::open(&owned, "main", "source")?;
+    let key = mount_key("/work");
+    let bases = BTreeMap::from([(key.clone(), base.clone())]);
+    let cas = shenko_store::cas::ContentStore::new(temp_dir("fork-cas"))?;
+    source.mount(&owned, &key)?.overlay_dir().write("state.bin", [0x10, 0x20, 0x30])?;
+    source.commit_abs(&home, &cas, &bases)?;
+    source.mount(&owned, &key)?.overlay_dir().write("earlier.txt", b"retained")?;
+    let source_head = source.commit_abs(&home, &cas, &bases)?;
+
+    let target = source.fork_abs(&home, &cas, "target")?;
+    let target_head = target.head_abs(&home)?.expect("fork head");
+    assert_ne!(target_head, source_head.id);
+    assert_eq!(source.head_abs(&home)?, Some(source_head.id));
+    let history = target.verify_history_abs(&home, &cas)?;
+    assert_eq!(history.head, Some(target_head));
+    assert_eq!(history.commits.len(), 2);
+    assert_eq!(history.commits[0].branch, "target");
+    assert_eq!(
+        fs::read(home.join(target.rel_overlay(&key)).join("state.bin"))?,
+        vec![0x10, 0x20, 0x30]
+    );
+    assert_eq!(fs::read(home.join(target.rel_overlay(&key)).join("earlier.txt"))?, b"retained");
+    assert!(source.publish_marker_abs(&home)?.is_none());
+    assert!(target.publish_marker_abs(&home)?.is_none());
+    Ok(())
+}
