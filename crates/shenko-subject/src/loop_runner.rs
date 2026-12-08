@@ -1702,6 +1702,22 @@ pub(super) fn system_prompt_suffix(
         }
     }
 
+    let task_cancel_receipts = state
+        .store
+        .committed_intents(Some("task_cancel"), None, 8)
+        .unwrap_or_default();
+    if !task_cancel_receipts.is_empty() {
+        prompt.push_str("\n\n任务取消意图与回执（settled 表示取消请求已接受，blocked 表示未执行）：\n");
+        for intent in task_cancel_receipts {
+            prompt.push_str(&format!(
+                "- {} / {}：{}\n",
+                intent.intent_id,
+                intent.state,
+                intent.result_ref.as_deref().unwrap_or("pending")
+            ));
+        }
+    }
+
     if !state.goals.is_empty() {
         prompt.push_str("\n\n当前关注的方向：\n");
         for g in &state.goals {

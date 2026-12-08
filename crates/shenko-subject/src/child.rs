@@ -308,7 +308,7 @@ impl NativeChildService {
                 dispatched += 1;
                 continue;
             }
-            let spec = match serde_json::from_value::<TaskCancelSpec>(intent.payload.clone()) {
+            let spec = match serde_json::from_value::<TaskCancelSpec>(intent.payload) {
                 Ok(spec) if spec.task_id != EntityId::nil() && !spec.reason.trim().is_empty() => spec,
                 _ => {
                     store.settle_task_cancel_intent(
