@@ -307,7 +307,7 @@ pub(super) const PENDING_INBOX_PAGE: &str = "WITH RECURSIVE
                  )
              ),
              attention AS (
-                 SELECT state,sources,review_after FROM subject_attention_policies
+                 SELECT state,sources,review_after,phase,tasks,penetration FROM subject_attention_policies
                  WHERE agent_id=?1 ORDER BY created_seq DESC,intent_id DESC LIMIT 1
              ), eligible AS (
                  SELECT i.event_id, i.rowid AS queued, i.source, d.commit_seq,
@@ -338,10 +338,23 @@ pub(super) const PENDING_INBOX_PAGE: &str = "WITH RECURSIVE
                     OR julianday(json_extract(d.disposition,'$.review_after'))<=julianday(?3))
                AND NOT EXISTS (
                    SELECT 1 FROM attention a WHERE a.state='\"off\"'
+                     AND COALESCE(a.phase,'\"active\"')='\"active\"'
                      AND (a.review_after IS NULL OR julianday(a.review_after)>julianday(?3))
                      AND (json_array_length(a.sources)=0 OR EXISTS (
                          SELECT 1 FROM json_each(a.sources) s WHERE s.value=i.source
                      ))
+                     AND (COALESCE(json_array_length(a.tasks),0)=0 OR EXISTS (
+                         SELECT 1 FROM json_each(a.tasks) t WHERE t.value=COALESCE(
+                             json_extract(i.data,'$.task_id'), json_extract(i.data,'$.sender_task_id'),
+                             json_extract(i.data,'$.target_task_id'))
+                     ))
+                     AND NOT (
+                         EXISTS (SELECT 1 FROM json_each(json_extract(a.penetration,'$.sources')) p
+                                 WHERE p.value=i.source)
+                         OR EXISTS (SELECT 1 FROM json_each(json_extract(a.penetration,'$.tasks')) p
+                                    WHERE p.value=COALESCE(json_extract(i.data,'$.task_id'),
+                                        json_extract(i.data,'$.sender_task_id'), json_extract(i.data,'$.target_task_id')))
+                     )
                )
              ), ranked AS (
                  SELECT *, CASE WHEN priority=0 THEN

@@ -39,7 +39,8 @@ child 是多步有界运行：可用所授 tools 调用已注册能力；有 rep
 完成或取消本轮持久事实中的义务用 [obligation:terminal] {\"obligation_id\":\"本轮义务 uuid\",\"state\":\"completed|cancelled\",\"reason\":\"完成或取消的理由\"}；同一义务一次结果最多改变一次，两个终态都不可再改变。\n\
 对话用 [dialogue] {\"target_task_id\":\"uuid\",\"message\":\"要说的话\",\"in_reply_to\":\"uuid 可选\"}，发给一个仍在运行的 child task：消息进入它同一讨论，由它下一步读取；已经结束的 child 收不到对话。\n\
 child 以 needs_decision 交回问题时，用 [delegate] 带上该 task_id 的 continue_task_id 与你自己的 owner_answer 继续同一讨论；这是对已结束 child 说话的唯一路径。\n\
-免打扰用 [dnd] {\"state\":\"off|active\",\"sources\":[\"来源…\"],\"reason\":\"理由\",\"review_after\":\"RFC3339\"}；state=off 必须列出静默的来源并给回顾时间，不是无限期静默开关。\n\
+免打扰用 [dnd] {\"state\":\"off|active\",\"phase\":\"proposed|active|ending|off\",\"sources\":[\"来源…\"],\"tasks\":[\"任务ID…\"],\"penetration\":{\"sources\":[\"穿透来源…\"],\"tasks\":[\"穿透任务ID…\"]},\"reason\":\"理由\",\"review_after\":\"RFC3339\"}；proposed/active 必须列出静默来源和回顾时间，ending/off 用 state=active；任务范围为空表示全部，穿透规则只放行注意力、不授予权限。\n\
+收到 kind=interrupt.stall 的建议时，由你决定接受、改时长/范围、拒绝、取消任务或重排；接受保护用 [dnd] 的 phase=active，并写明任务范围与回顾时间。建议不是命令，也不自动开启免打扰。\n\
 采用一条实时插入用 [steer] {\"submission_id\":\"提交键\"}；只能采用本轮输入里真实存在的那条插入，其他键会被拒绝。\n\
 对自身的运行政策提出请求用 [policy] {\"kind\":\"resource_share|update_policy|network_policy\",\"description\":\"你想要什么\"}；请求会留档，本机若没有对应的执行能力，你会在下一轮看到这条未绑定的事实，可以装上能力再提或另行处置。\n\
 资源份额可给typed偏好：{\"kind\":\"resource_share\",\"description\":\"为什么调整\",\"target_revision\":0,\"resource_share\":{\"subject_rebuild_weight\":3,\"children_rebuild_weight\":1}}；权重是相对重建成本（1..1000），不是固定比例或硬上限。只给一个权重时另一个保持当前值；{\"reset\":true}恢复默认。target_revision 必须与本轮上下文显示的当前 revision 一致，避免覆盖更新。\n\

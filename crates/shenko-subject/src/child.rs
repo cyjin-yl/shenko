@@ -237,6 +237,30 @@ impl NativeChildService {
         Ok(cancelled)
     }
 
+    /// Ask every running model child to yield after its current finite
+    /// generation. Unlike `cancel`, this does not abandon the provider waiter:
+    /// the original request keeps its inference lease until E1 exists, and the
+    /// child then settles a terminal cancellation receipt at the safe boundary.
+    pub fn request_model_child_yield(&self, reason: &str) -> Result<usize> {
+        let active: Vec<EntityId> = self
+            .executions
+            .lock()
+            .workers
+            .keys()
+            .copied()
+            .collect();
+        let mut requested = 0;
+        for task_id in active {
+            let task = self.store.external_task(task_id)?;
+            if task.kind == crate::model_child::MODEL_CHILD_KIND
+                && self.store.request_native_generation_yield(task_id, EntityId::new(), reason)?
+            {
+                requested += 1;
+            }
+        }
+        Ok(requested)
+    }
+
     /// Register a handler for the current Cordis generation. `pub(crate)` so
     /// the plugin entry and in-crate dispatch tests share the one path; the
     /// registry still rejects generic or duplicate definitions.

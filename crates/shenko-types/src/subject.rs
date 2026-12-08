@@ -692,14 +692,69 @@ pub struct DialogueIntent {
 pub struct AttentionPolicy {
     pub intent_id: EntityId,
     pub state: AttentionState,
+    /// Lifecycle phase. Older rows omit this and derive it from `state`:
+    /// `Off` meant active DND and `Active` meant no DND.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<AttentionPhase>,
     /// Ingress sources this decision applies to. Empty means every source.
     pub sources: Vec<String>,
+    /// Child tasks this decision applies to. Empty means every task.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<EntityId>,
+    /// Explicit exceptions chosen by the subject. An empty/absent rule
+    /// penetrates nothing; urgency never grants authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub penetration: Option<AttentionPenetration>,
     pub reason: String,
     /// End or review condition of this decision. `None` means the subject
     /// ends it explicitly later; it is never an unbounded silent switch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_after: Option<chrono::DateTime<chrono::Utc>>,
     pub created_step_id: EntityId,
+}
+
+impl AttentionPolicy {
+    pub fn effective_phase(&self) -> AttentionPhase {
+        self.phase.unwrap_or(if self.state == AttentionState::Off {
+            AttentionPhase::Active
+        } else {
+            AttentionPhase::Off
+        })
+    }
+
+    pub fn holds_source(&self, source: &str) -> bool {
+        self.effective_phase() == AttentionPhase::Active
+            && (self.sources.is_empty() || self.sources.iter().any(|held| held == source))
+    }
+
+    pub fn applies_to_task(&self, task_id: Option<EntityId>) -> bool {
+        self.tasks.is_empty() || task_id.is_some_and(|task| self.tasks.contains(&task))
+    }
+
+    pub fn penetrates(&self, source: &str, task_id: Option<EntityId>) -> bool {
+        self.penetration.as_ref().is_some_and(|rule| {
+            rule.sources.iter().any(|allowed| allowed == source)
+                || task_id.is_some_and(|task| rule.tasks.contains(&task))
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionPhase {
+    Off,
+    Proposed,
+    Active,
+    Ending,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttentionPenetration {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<EntityId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

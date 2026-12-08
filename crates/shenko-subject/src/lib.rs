@@ -7,6 +7,7 @@ mod attitude_application;
 mod authored_controls;
 mod cognition_hooks;
 mod context_projection;
+mod interrupt_policy;
 pub mod loop_runner;
 pub mod outbox;
 pub mod model_child;

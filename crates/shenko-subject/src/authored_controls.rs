@@ -18,7 +18,7 @@ use shenko_types::output::{
     ReconcileSpec,
     SteerSpec,
 };
-use shenko_types::subject::{AttentionState, Disposition, ObligationTerminalChange};
+use shenko_types::subject::{AttentionPhase, AttentionState, Disposition, ObligationTerminalChange};
 fn invalid(line: u64, reason: &str) -> ShenkoError {
     ProtocolError::new(
         "CONTROL_PROTOCOL_INVALID",
@@ -131,13 +131,33 @@ pub(super) fn parse_dnd(value: &str, line_no: u64) -> Result<AttentionSpec, Shen
     if spec.reason.trim().is_empty() {
         return Err(invalid(line_no, "attention decision requires a reason"));
     }
-    if spec.state == AttentionState::Off
+    let phase = spec.phase.unwrap_or(if spec.state == AttentionState::Off {
+        AttentionPhase::Active
+    } else {
+        AttentionPhase::Off
+    });
+    if matches!(phase, AttentionPhase::Proposed | AttentionPhase::Active)
         && (spec.sources.is_empty() || spec.review_after.is_none())
     {
         return Err(invalid(
             line_no,
-            "attention off requires the silenced sources and a review time",
+            "proposed or active attention requires the silenced sources and a review time",
         ));
+    }
+    if (matches!(phase, AttentionPhase::Proposed | AttentionPhase::Active)
+        && spec.state != AttentionState::Off)
+        || (matches!(phase, AttentionPhase::Ending | AttentionPhase::Off)
+            && spec.state != AttentionState::Active)
+    {
+        return Err(invalid(line_no, "attention phase contradicts the effective state"));
+    }
+    if spec.tasks.iter().any(|task| *task == shenko_types::ids::EntityId::nil()) {
+        return Err(invalid(line_no, "attention task scope contains a nil task id"));
+    }
+    if let Some(rule) = &spec.penetration
+        && (rule.sources.is_empty() && rule.tasks.is_empty())
+    {
+        return Err(invalid(line_no, "attention penetration rule must name a source or task"));
     }
     Ok(spec)
 }

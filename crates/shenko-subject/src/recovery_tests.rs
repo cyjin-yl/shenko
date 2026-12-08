@@ -5160,7 +5160,10 @@ async fn commit_step_with_policy(
                 AttentionState::Off => "off",
                 AttentionState::Active => "active",
             },
+            "phase": attention.phase,
             "sources": attention.sources,
+            "tasks": attention.tasks,
+            "penetration": attention.penetration,
             "reason": attention.reason,
             "review_after": attention.review_after,
         })
@@ -5272,7 +5275,10 @@ async fn a_paused_source_is_held_out_of_the_window() -> anyhow::Result<()> {
         AttentionPolicy {
             intent_id: EntityId::new(),
             state: AttentionState::Off,
+            phase: None,
             sources: vec!["napcat".to_string()],
+            tasks: vec![],
+            penetration: None,
             reason: "这一类先放着".into(),
             review_after: Some(chrono::Utc::now() + chrono::Duration::minutes(10)),
             created_step_id: step_id,
@@ -5312,7 +5318,10 @@ async fn a_pause_that_ended_releases_the_held_fact() -> anyhow::Result<()> {
         AttentionPolicy {
             intent_id: EntityId::new(),
             state: AttentionState::Off,
+            phase: None,
             sources: vec!["napcat".to_string()],
+            tasks: vec![],
+            penetration: None,
             reason: "这一类先放着".into(),
             // The review time already passed: the pause is over.
             review_after: Some(chrono::Utc::now() - chrono::Duration::minutes(1)),
@@ -5330,6 +5339,124 @@ async fn a_pause_that_ended_releases_the_held_fact() -> anyhow::Result<()> {
     store.retain_inbox_event(agent, &event)?;
     assert!(store.pending_inbox_events(agent, 8)?.iter().any(|(event_id, _)| *event_id == event.event_id));
     Ok(())
+}
+
+#[tokio::test]
+async fn dnd_phases_task_scope_and_penetration_are_durable() -> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let task_a = EntityId::new();
+    let task_b = EntityId::new();
+    let authoring = || shenko_types::inbox::InboxEvent {
+        event_id: EntityId::new(),
+        kind: shenko_types::inbox::InboxEventKind::Message,
+        payload: serde_json::json!({"task_id": task_a}),
+        source: "napcat".into(),
+        created_at: chrono::Utc::now(),
+    };
+    let event = |source: &str, task_id| shenko_types::inbox::InboxEvent {
+        event_id: EntityId::new(),
+        kind: shenko_types::inbox::InboxEventKind::TaskResult,
+        payload: serde_json::json!({"task_id": task_id}),
+        source: source.into(),
+        created_at: chrono::Utc::now(),
+    };
+    let held = event("napcat", task_a);
+    let other_task = event("napcat", task_b);
+    let penetrated = event("web_ui", task_a);
+    let policy = AttentionPolicy {
+        intent_id: EntityId::new(),
+        state: AttentionState::Off,
+        phase: Some(AttentionPhase::Proposed),
+        sources: vec!["napcat".into(), "web_ui".into()],
+        tasks: vec![task_a],
+        penetration: Some(AttentionPenetration { sources: vec!["web_ui".into()], tasks: vec![] }),
+        reason: "先提议保护这个任务".into(),
+        review_after: Some(chrono::Utc::now() + chrono::Duration::minutes(10)),
+        created_step_id: subject.step.step_id,
+    };
+    commit_attention_policy(&mut subject, &authoring(), policy).await;
+    let kept = crate::loop_runner::hold_paused_sources(
+        &mut subject,
+        vec![held.clone(), other_task.clone(), penetrated.clone()],
+    )?;
+    assert_eq!(kept.len(), 3, "a proposal does not silently become active DND");
+
+    let policy = AttentionPolicy {
+        intent_id: EntityId::new(),
+        state: AttentionState::Off,
+        phase: Some(AttentionPhase::Active),
+        sources: vec!["napcat".into(), "web_ui".into()],
+        tasks: vec![task_a],
+        penetration: Some(AttentionPenetration { sources: vec!["web_ui".into()], tasks: vec![] }),
+        reason: "主体接受保护这个任务".into(),
+        review_after: Some(chrono::Utc::now() + chrono::Duration::minutes(10)),
+        created_step_id: subject.step.step_id,
+    };
+    commit_attention_policy(&mut subject, &authoring(), policy).await;
+    let kept = crate::loop_runner::hold_paused_sources(
+        &mut subject,
+        vec![held.clone(), other_task.clone(), penetrated.clone()],
+    )?;
+    assert_eq!(kept.iter().map(|event| event.event_id).collect::<Vec<_>>(),
+        vec![other_task.event_id, penetrated.event_id]);
+    assert_eq!(store.inbox_event_original(agent, held.event_id)?.as_ref(), Some(&held));
+    assert!(store.pending_inbox_events(agent, 8)?.iter().all(|(id, _)| *id != held.event_id));
+    let current = store.current_subject_attention(agent)?.unwrap();
+    assert_eq!(current.phase, Some(AttentionPhase::Active));
+    assert_eq!(current.tasks, vec![task_a]);
+    assert_eq!(current.penetration.unwrap().sources, vec!["web_ui".to_string()]);
+
+    let policy = AttentionPolicy {
+        intent_id: EntityId::new(),
+        state: AttentionState::Active,
+        phase: Some(AttentionPhase::Ending),
+        sources: vec!["napcat".into(), "web_ui".into()],
+        tasks: vec![task_a],
+        penetration: None,
+        reason: "主体结束保护".into(),
+        review_after: None,
+        created_step_id: subject.step.step_id,
+    };
+    commit_attention_policy(&mut subject, &authoring(), policy).await;
+    let kept = crate::loop_runner::hold_paused_sources(
+        &mut subject,
+        vec![held.clone(), other_task.clone(), penetrated.clone()],
+    )?;
+    assert_eq!(kept.len(), 3, "ending releases the held scope");
+    assert!(store.pending_inbox_events(agent, 8)?.iter().any(|(id, _)| *id == held.event_id));
+
+    let reopened = Store::open(dir.join("store.db"), dir.join("cas"))?;
+    let current = reopened.current_subject_attention(agent)?.unwrap();
+    assert_eq!(current.phase, Some(AttentionPhase::Ending));
+    assert_eq!(current.tasks, vec![task_a]);
+    Ok(())
+}
+
+#[test]
+fn dnd_phase_grammar_distinguishes_proposal_active_ending_and_invalid_scope() {
+    let review = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
+    let proposed = serde_json::json!({
+        "state":"off", "phase":"proposed", "sources":["napcat"],
+        "reason":"protect a stalled child", "review_after":review.clone(),
+    });
+    assert_eq!(crate::authored_controls::parse_dnd(&proposed.to_string(), 1).unwrap().phase,
+        Some(AttentionPhase::Proposed));
+    let ending = serde_json::json!({
+        "state":"active", "phase":"ending", "reason":"release the held scope",
+    });
+    assert_eq!(crate::authored_controls::parse_dnd(&ending.to_string(), 1).unwrap().phase,
+        Some(AttentionPhase::Ending));
+    let contradictory = serde_json::json!({
+        "state":"active", "phase":"active", "sources":["napcat"],
+        "reason":"contradiction", "review_after":review,
+    });
+    assert!(crate::authored_controls::parse_dnd(&contradictory.to_string(), 1).is_err());
+    let empty_penetration = serde_json::json!({
+        "state":"active", "phase":"off", "reason":"done",
+        "penetration":{"sources":[],"tasks":[]},
+    });
+    assert!(crate::authored_controls::parse_dnd(&empty_penetration.to_string(), 1).is_err());
 }
 
 /// AW14/R108: expiry is one durable `dnd.ended` fact. It snapshots the
@@ -5351,7 +5478,10 @@ async fn an_expired_pause_emits_one_durable_summary_without_acknowledging_inputs
         AttentionPolicy {
             intent_id,
             state: AttentionState::Off,
+            phase: None,
             sources: vec!["napcat".to_string()],
+            tasks: vec![],
+            penetration: None,
             reason: "集中处理当前任务".into(),
             review_after: Some(review_after),
             created_step_id,
@@ -5428,7 +5558,10 @@ async fn a_policy_request_is_unbound_and_visible_not_blocked() -> anyhow::Result
         AttentionPolicy {
             intent_id: EntityId::new(),
             state: AttentionState::Active,
+            phase: None,
             sources: vec![],
+            tasks: vec![],
+            penetration: None,
             reason: "这一轮只处理资源分配".into(),
             review_after: None,
             created_step_id: step_id,
@@ -5506,7 +5639,10 @@ async fn typed_resource_share_updates_broker_and_returns_a_visible_revision() ->
         AttentionPolicy {
             intent_id: EntityId::new(),
             state: AttentionState::Active,
+            phase: None,
             sources: vec![],
+            tasks: vec![],
+            penetration: None,
             reason: "这一轮只处理资源分配".into(),
             review_after: None,
             created_step_id: step_id,

@@ -45,6 +45,9 @@ pub const NATIVE_ASSIGNMENT: &str = "native_execution_assignment";
 pub const NATIVE_IMPLEMENTATION_ARTIFACT: &str = "native_implementation_artifact";
 pub const NATIVE_SETTLEMENT_ONLY: &str = "native_settlement_only";
 pub const NATIVE_DISPATCH: &str = "native_dispatch_committed";
+/// A running native generation was asked to yield at its next safe boundary.
+/// This is not an abort: the original provider request still owns its E1.
+pub const NATIVE_GENERATION_YIELD: &str = "native_generation_yield";
 pub const COGNITION_IMPORTED: &str = "cognition_imported";
 /// The contract of a real child dialogue delivery: the owner's message is
 /// bound to one live endpoint task and delivered into that endpoint's inbox.
@@ -1658,6 +1661,126 @@ impl Store {
             },
             storage_failure,
         )
+    }
+
+    /// Ask one running native generation to yield at its next safe boundary.
+    /// The task revision and invocation stay current so the original request
+    /// can finish and record E1; only the mutable record revision advances.
+    /// Repeated interactive inputs share the first request instead of stacking
+    /// cancellations on the same generation.
+    pub fn request_native_generation_yield(
+        &self,
+        task_id: EntityId,
+        request_id: EntityId,
+        reason: &str,
+    ) -> Result<bool> {
+        {
+            let conn = self.ledger.conn.lock();
+            let Some(task) = read_task(&conn, task_id)? else { return Ok(false); };
+            let head = read_head(&conn, task.agent_id)?;
+            if task.is_terminal()
+                || !task.is_running()
+                || task.memos.contains_key(NATIVE_GENERATION_YIELD)
+                || !task_in_current_branch(&conn, &task, &head)?
+            {
+                return Ok(false);
+            }
+        }
+        let reason: String = reason.chars().take(600).collect();
+        let authority = self.reserve_task_control(task_id, "generation-yield", &serde_json::json!({
+            "kind":"native.generation_yield", "task_id":task_id,
+            "request_id":request_id, "reason":reason,
+        }))?;
+        authority.with_mutation(
+            &self.ledger,
+            || {
+                let mut conn = self.ledger.conn.lock();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                authority.check(&tx, self.capabilities.incarnation, None)?;
+                self.check_dispatch_owner(&tx)?;
+                let Some(mut task) = read_task(&tx, task_id)? else { return Ok(false); };
+                let head = read_head(&tx, task.agent_id)?;
+                if task.is_terminal()
+                    || !task.is_running()
+                    || task.memos.contains_key(NATIVE_GENERATION_YIELD)
+                    || !task_in_current_branch(&tx, &task, &head)?
+                {
+                    return Ok(false);
+                }
+                let seq = self.ledger.allocate_seq(&tx)?;
+                let commit = CommitRef::new(self.ledger.ledger_id(), seq);
+                let checkpoint = task.updated_commit;
+                task.record_revision = task.record_revision.next();
+                task.memos.insert(
+                    NATIVE_GENERATION_YIELD.into(),
+                    serde_json::json!({
+                        "request_id":request_id,
+                        "reason":reason,
+                        "checkpoint_commit":checkpoint,
+                        "requested_commit":commit,
+                    }),
+                );
+                task.updated_commit = commit;
+                write_task(&tx, &task)?;
+                authority.record_admission(&tx, commit)?;
+                child_log(&tx, self, commit, 1)?;
+                tx.commit()?;
+                authority.materialized();
+                Ok(true)
+            },
+            storage_failure,
+        )
+    }
+
+    /// The first durable generation-yield request for this task, if any.
+    pub fn native_generation_yield_request(&self, task_id: EntityId) -> Result<Option<EntityId>> {
+        let conn = self.ledger.conn.lock();
+        let Some(task) = read_task(&conn, task_id)? else { return Ok(None); };
+        let Some(request) = task.memos.get(NATIVE_GENERATION_YIELD) else { return Ok(None); };
+        let request_id = request.get("request_id").and_then(|value| serde_json::from_value::<EntityId>(value.clone()).ok())
+            .context("native generation yield request has no valid identity")?;
+        Ok(Some(request_id))
+    }
+
+    /// The durable task checkpoint at which the generation yield was asked.
+    /// Equal checkpoints across a continuation lineage prove no durable
+    /// progress happened between interruptions.
+    pub fn native_generation_yield_checkpoint(&self, task_id: EntityId) -> Result<Option<CommitRef>> {
+        let conn = self.ledger.conn.lock();
+        let Some(task) = read_task(&conn, task_id)? else { return Ok(None); };
+        let Some(request) = task.memos.get(NATIVE_GENERATION_YIELD) else { return Ok(None); };
+        Ok(request.get("checkpoint_commit")
+            .and_then(|value| serde_json::from_value::<CommitRef>(value.clone()).ok()))
+    }
+
+    /// Bounded newest-first scan of tasks that carry a generation-yield
+    /// request. Terminal tasks remain visible to the interrupt policy so a
+    /// cancelled continuation lineage can be evaluated without replaying it.
+    pub fn native_generation_yield_tasks(
+        &self,
+        agent_id: EntityId,
+        limit: usize,
+    ) -> Result<Vec<TaskRecord>> {
+        let conn = self.ledger.conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT data FROM tasks
+             WHERE json_extract(data,'$.agent_id')=?1
+               AND json_extract(data,'$.memos.native_generation_yield') IS NOT NULL
+             ORDER BY updated_commit_seq DESC, task_id DESC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![agent_id.to_string(), limit as i64], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|data| serde_json::from_str(&data).map_err(Into::into))
+            .collect()
+    }
+
+    /// Whether started native subtasks still own effects for this task.
+    /// Cancellation of a parent generation never revokes those effects.
+    pub fn has_unfinished_native_children(&self, task_id: EntityId) -> Result<bool> {
+        let conn = self.ledger.conn.lock();
+        unfinished_children(&conn, task_id)
     }
 
     /// Recheck an armed, possibly queued inference at its actual send boundary.

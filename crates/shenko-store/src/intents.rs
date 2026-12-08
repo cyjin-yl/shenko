@@ -446,8 +446,8 @@ impl Store {
             tx.execute(
                 "INSERT INTO subject_attention_policies
                     (intent_id,agent_id,step_id,state,sources,reason,review_after,
-                     decision_ref,queue_cursor,created_seq,updated_seq)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)",
+                     decision_ref,queue_cursor,phase,tasks,penetration,created_seq,updated_seq)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13)",
                 params![
                     policy.intent_id.to_string(),
                     head.agent_id.to_string(),
@@ -458,6 +458,9 @@ impl Store {
                     policy.review_after.map(|review| review.to_rfc3339()),
                     serde_json::to_string(decision_ref)?,
                     queue_cursor,
+                    policy.phase.as_ref().map(serde_json::to_string).transpose()?,
+                    serde_json::to_string(&policy.tasks)?,
+                    policy.penetration.as_ref().map(serde_json::to_string).transpose()?,
                     commit.seq.0 as i64,
                 ],
             )
