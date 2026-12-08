@@ -1,7 +1,7 @@
 //! Cognition installation and native readers over the existing Node authority.
 use std::{path::Path, sync::Arc};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use tracing::info;
 
 use crate::{compat, node_sync, obelisk};
@@ -163,7 +163,7 @@ pub(crate) async fn install(
     let contracts: Vec<shenko_awareness_core::SelfContractRecord> = native_child
         .installed_descriptors()
         .into_iter()
-        .map(|descriptor| {
+        .map(|descriptor| -> Result<_> {
             let contract_digest = shenko_types::object::Digest::blake3(
                 &serde_json::to_vec(&serde_json::json!({
                     "kind": descriptor.kind,
@@ -171,9 +171,9 @@ pub(crate) async fn install(
                     "role_revision": descriptor.role_revision,
                     "authority_refs": descriptor.authority_refs,
                 }))
-                .expect("native descriptor contract JSON"),
+                .context("native descriptor contract JSON")?,
             );
-            shenko_awareness_core::SelfContractRecord {
+            Ok(shenko_awareness_core::SelfContractRecord {
                 capability_id: descriptor.kind.clone(),
                 contract: format!("self://runtime/contracts/{}", descriptor.kind),
                 contract_digest: contract_digest.0,
@@ -181,9 +181,9 @@ pub(crate) async fn install(
                 documentation: vec![],
                 recovery: vec![],
                 conformance_cases: vec![],
-            }
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     self_knowledge.install_contracts(&contracts);
     // The live agent-visible capability catalog names what this
     // process currently offers; the snapshot is a registry view, not

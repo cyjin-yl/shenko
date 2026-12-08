@@ -324,7 +324,7 @@ impl SelfKnowledgeHandler {
                         &resolution,
                         before_generation,
                         vec![],
-                    ),
+                    )?,
                     OperationOutcome::Succeeded,
                 ))
             }
@@ -344,7 +344,7 @@ impl SelfKnowledgeHandler {
                         &resolution,
                         before_generation,
                         vec![],
-                    ),
+                    )?,
                     OperationOutcome::Succeeded,
                 ))
             }
@@ -363,7 +363,7 @@ impl SelfKnowledgeHandler {
                             &resolution,
                             before_generation,
                             vec![SelfMissing { kind: "resource".into(), reason: format!("resource '{uri}' is absent from the selected target") }],
-                        ),
+                        )?,
                         OperationOutcome::Failed,
                     ));
                 };
@@ -374,7 +374,7 @@ impl SelfKnowledgeHandler {
                         &resolution,
                         before_generation,
                         vec![],
-                    ),
+                    )?,
                     OperationOutcome::Succeeded,
                 ))
             }
@@ -393,7 +393,7 @@ impl SelfKnowledgeHandler {
                             &resolution,
                             before_generation,
                             vec![SelfMissing { kind: "capability".into(), reason: format!("capability '{capability_id}' has no installed contract") }],
-                        ),
+                        )?,
                         OperationOutcome::Failed,
                     ));
                 };
@@ -411,7 +411,7 @@ impl SelfKnowledgeHandler {
                             &resolution,
                             before_generation,
                             vec![SelfMissing { kind: "target".into(), reason: "the selected target does not contain the installed contract".into() }],
-                        ),
+                        )?,
                         OperationOutcome::Failed,
                     ));
                 }
@@ -445,7 +445,7 @@ impl SelfKnowledgeHandler {
                         &resolution,
                         before_generation,
                         missing,
-                    ),
+                    )?,
                     OperationOutcome::Succeeded,
                 ))
             }
@@ -459,7 +459,7 @@ impl SelfKnowledgeHandler {
         resolution: &SelfTargetResolution,
         before_generation: u64,
         extra_missing: Vec<SelfMissing>,
-    ) -> serde_json::Value {
+    ) -> Result<serde_json::Value> {
         let mut missing = resolution.missing.clone();
         missing.extend(extra_missing);
         if resolution.anchor.artifact_digest.is_none() {
@@ -477,14 +477,16 @@ impl SelfKnowledgeHandler {
         let completeness = if missing.is_empty() { "complete_for_query" } else { "partial" };
         let active_changed_to = (self.knowledge.generation_revision() != before_generation)
             .then(|| self.knowledge.manifest().generation);
-        let object = result.as_object_mut().expect("self-knowledge result object");
-        object.insert("anchor".into(), serde_json::to_value(&resolution.anchor).expect("anchor JSON"));
+        let object = result
+            .as_object_mut()
+            .context("self-knowledge result is not an object")?;
+        object.insert("anchor".into(), serde_json::to_value(&resolution.anchor)?);
         object.insert("completeness".into(), serde_json::Value::String(completeness.into()));
-        object.insert("missing".into(), serde_json::to_value(&missing).expect("missing JSON"));
+        object.insert("missing".into(), serde_json::to_value(&missing)?);
         if let Some(changed) = active_changed_to {
             object.insert("active_changed_to".into(), serde_json::Value::String(changed));
         }
-        result
+        Ok(result)
     }
 
     fn observe(
@@ -831,7 +833,7 @@ mod tests {
             &resolution,
             before,
             vec![],
-        );
+        ).unwrap();
         assert_eq!(answer["anchor"]["generation"], "seed");
         assert_eq!(answer["active_changed_to"], "generation-2");
     }
