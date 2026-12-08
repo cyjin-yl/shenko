@@ -17,6 +17,7 @@ use shenko_types::output::{
     PolicySpec,
     ReconcileSpec,
     SteerSpec,
+    TaskCancelSpec,
 };
 use shenko_types::subject::{AttentionPhase, AttentionState, Disposition, ObligationTerminalChange};
 fn invalid(line: u64, reason: &str) -> ShenkoError {
@@ -119,6 +120,17 @@ pub(super) fn parse_dialogue(value: &str, line_no: u64) -> Result<DialogueSpec, 
             line_no,
             "dialogue from the subject addresses a child; to_subject is a child's own direction",
         ));
+    }
+    Ok(spec)
+}
+
+pub(super) fn parse_task_cancel(value: &str, line_no: u64) -> Result<TaskCancelSpec, ShenkoError> {
+    let spec: TaskCancelSpec = parse_json(value, line_no, "task:cancel")?;
+    if spec.task_id == EntityId::nil() {
+        return Err(invalid(line_no, "task cancellation requires a real task id"));
+    }
+    if spec.reason.trim().is_empty() || spec.reason.len() > 600 {
+        return Err(invalid(line_no, "task cancellation requires a bounded reason"));
     }
     Ok(spec)
 }

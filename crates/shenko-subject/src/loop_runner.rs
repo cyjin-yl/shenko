@@ -2884,6 +2884,7 @@ async fn execute_step_with_hooks(
                     created_step_id: step_id,
                 });
             }
+            OutputAction::TaskCancel { .. } => {}
             OutputAction::Steer { spec } => {
                 steer_specs.push((control.action_id, spec.clone()));
             }
@@ -3154,6 +3155,9 @@ async fn execute_step_with_hooks(
                 debug!(seq, hooks=%dispatch.results.len(), graph=%reg.graph_digest(), "PostEffect hooks ran");
             }
 
+            let native = state.plugin_context.try_service::<crate::NativeChildService>().ok();
+            crate::NativeChildService::dispatch_ready_task_cancellations(&store, native.as_ref())
+                .map_err(|error| ShenkoError::other(format!("task cancellation dispatch failed: {error:#}")))?;
             crate::resource_policy::dispatch_ready_resource_policies(
                 &store,
                 state.broker.as_ref(),

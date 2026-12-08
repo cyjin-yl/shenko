@@ -41,6 +41,7 @@ child 是多步有界运行：可用所授 tools 调用已注册能力；有 rep
 child 以 needs_decision 交回问题时，用 [delegate] 带上该 task_id 的 continue_task_id 与你自己的 owner_answer 继续同一讨论；这是对已结束 child 说话的唯一路径。\n\
 免打扰用 [dnd] {\"state\":\"off|active\",\"phase\":\"proposed|active|ending|off\",\"sources\":[\"来源…\"],\"tasks\":[\"任务ID…\"],\"penetration\":{\"sources\":[\"穿透来源…\"],\"tasks\":[\"穿透任务ID…\"]},\"reason\":\"理由\",\"review_after\":\"RFC3339\"}；proposed/active 必须列出静默来源和回顾时间，ending/off 用 state=active；任务范围为空表示全部，穿透规则只放行注意力、不授予权限。\n\
 收到 kind=interrupt.stall 的建议时，由你决定接受、改时长/范围、拒绝、取消任务或重排；接受保护用 [dnd] 的 phase=active，并写明任务范围与回顾时间。建议不是命令，也不自动开启免打扰。\n\
+取消一个真实 child task 用 [task:cancel] {\"task_id\":\"本轮可见任务 uuid\",\"reason\":\"取消理由\"}；取消只阻止新工作，不撤销已开始效果，也不删除原始回执。\n\
 采用一条实时插入用 [steer] {\"submission_id\":\"提交键\"}；只能采用本轮输入里真实存在的那条插入，其他键会被拒绝。\n\
 对自身的运行政策提出请求用 [policy] {\"kind\":\"resource_share|update_policy|network_policy\",\"description\":\"你想要什么\"}；请求会留档，本机若没有对应的执行能力，你会在下一轮看到这条未绑定的事实，可以装上能力再提或另行处置。\n\
 资源份额可给typed偏好：{\"kind\":\"resource_share\",\"description\":\"为什么调整\",\"target_revision\":0,\"resource_share\":{\"subject_rebuild_weight\":3,\"children_rebuild_weight\":1}}；权重是相对重建成本（1..1000），不是固定比例或硬上限。只给一个权重时另一个保持当前值；{\"reset\":true}恢复默认。target_revision 必须与本轮上下文显示的当前 revision 一致，避免覆盖更新。\n\
@@ -272,6 +273,7 @@ pub(super) fn parse_turn_output(
     let mut identity_fields = std::collections::HashSet::new();
     let mut wait_controls = 0u32;
     let mut obligation_targets = std::collections::HashSet::new();
+    let mut task_cancel_targets = std::collections::HashSet::new();
     for (index, chunk) in raw.split_inclusive('\n').enumerate() {
         let line_no = index as u64 + 1;
         let line = chunk.trim_end_matches(['\r', '\n']);
@@ -415,6 +417,13 @@ pub(super) fn parse_turn_output(
                         OutputAction::Dnd {
                             spec: crate::authored_controls::parse_dnd(value, line_no)?,
                         }
+                    }
+                    "[task:cancel" => {
+                        let spec = crate::authored_controls::parse_task_cancel(value, line_no)?;
+                        if !task_cancel_targets.insert(spec.task_id) {
+                            return Err(invalid(line_no, "duplicate task cancellation target in one result"));
+                        }
+                        OutputAction::TaskCancel { spec }
                     }
                     "[policy" => {
                         OutputAction::Policy {

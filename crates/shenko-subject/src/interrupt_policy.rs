@@ -77,7 +77,6 @@ impl InterruptObservation {
 
 #[derive(Debug, Clone)]
 struct YieldCheckpoint {
-    task_id: EntityId,
     checkpoint: Option<CommitRef>,
 }
 
@@ -101,7 +100,7 @@ pub(crate) fn observe_and_propose(
     let oldest_pending_in_sample_age_ms = oldest_pending.map(|created_at| {
         now.signed_duration_since(created_at).num_milliseconds().max(0) as u128
     });
-    let available_compute = broker.map(|broker| broker.domain().compute_budget().available).flatten();
+    let available_compute = broker.and_then(|broker| broker.domain().compute_budget().available);
     let mut suggested = 0usize;
     let mut seen_lineages = HashSet::new();
     for task in store.native_generation_yield_tasks(agent_id, PENDING_SAMPLE_LIMIT)? {
@@ -139,6 +138,7 @@ pub(crate) fn observe_and_propose(
                 "oldest_pending_in_sample_age_ms": observation.oldest_pending_in_sample_age_ms,
                 "suggestion": "Repeated external interruptions have not advanced this child's durable checkpoint. Protect the work with a bounded DND, change its duration or scope, reject, cancel it, or reschedule it.",
                 "options": ["accept", "change_duration_or_scope", "reject", "cancel_task", "reschedule"],
+                "cancel_control": "[task:cancel]",
             }),
             created_at: now,
             source: SUBJECT_ATTENTION_SOURCE.to_string(),
@@ -175,7 +175,6 @@ fn observe_lineage(
         }
         lineage_root = id;
         yields.push(YieldCheckpoint {
-            task_id: id,
             checkpoint: store.native_generation_yield_checkpoint(id)?,
         });
         for operation in store.external_task_operations(id, MODEL_CHILD_STEP_OPERATION)? {
@@ -198,7 +197,7 @@ fn observe_lineage(
         task_id,
         lineage_root,
         interruptions: yielded.len() as u32,
-        checkpoint: same_checkpoint.then_some(checkpoint).flatten(),
+        checkpoint: if same_checkpoint { Some(checkpoint) } else { None },
         completed_steps,
         replay_input_bytes,
         available_compute,

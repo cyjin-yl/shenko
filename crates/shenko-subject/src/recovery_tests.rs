@@ -5342,7 +5342,6 @@ async fn a_pause_that_ended_releases_the_held_fact() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 async fn dnd_phases_task_scope_and_penetration_are_durable() -> anyhow::Result<()> {
     let (dir, store, agent) = fixture();
     let mut subject = state(store.clone(), agent)?;
@@ -5403,10 +5402,11 @@ async fn dnd_phases_task_scope_and_penetration_are_durable() -> anyhow::Result<(
         vec![other_task.event_id, penetrated.event_id]);
     assert_eq!(store.inbox_event_original(agent, held.event_id)?.as_ref(), Some(&held));
     assert!(store.pending_inbox_events(agent, 8)?.iter().all(|(id, _)| *id != held.event_id));
-    let current = store.current_subject_attention(agent)?.unwrap();
+    let current = store.current_subject_attention(agent)?.context("active attention policy is durable")?;
     assert_eq!(current.phase, Some(AttentionPhase::Active));
     assert_eq!(current.tasks, vec![task_a]);
-    assert_eq!(current.penetration.unwrap().sources, vec!["web_ui".to_string()]);
+    assert_eq!(current.penetration.context("active policy keeps its penetration rule")?.sources,
+        vec!["web_ui".to_string()]);
 
     let policy = AttentionPolicy {
         intent_id: EntityId::new(),
@@ -5428,26 +5428,25 @@ async fn dnd_phases_task_scope_and_penetration_are_durable() -> anyhow::Result<(
     assert!(store.pending_inbox_events(agent, 8)?.iter().any(|(id, _)| *id == held.event_id));
 
     let reopened = Store::open(dir.join("store.db"), dir.join("cas"))?;
-    let current = reopened.current_subject_attention(agent)?.unwrap();
+    let current = reopened.current_subject_attention(agent)?.context("ending policy survives reopen")?;
     assert_eq!(current.phase, Some(AttentionPhase::Ending));
     assert_eq!(current.tasks, vec![task_a]);
     Ok(())
 }
 
 #[test]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-fn dnd_phase_grammar_distinguishes_proposal_active_ending_and_invalid_scope() {
+fn dnd_phase_grammar_distinguishes_proposal_active_ending_and_invalid_scope() -> anyhow::Result<()> {
     let review = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
     let proposed = serde_json::json!({
         "state":"off", "phase":"proposed", "sources":["napcat"],
         "reason":"protect a stalled child", "review_after":review.clone(),
     });
-    assert_eq!(crate::authored_controls::parse_dnd(&proposed.to_string(), 1).unwrap().phase,
+    assert_eq!(crate::authored_controls::parse_dnd(&proposed.to_string(), 1)?.phase,
         Some(AttentionPhase::Proposed));
     let ending = serde_json::json!({
         "state":"active", "phase":"ending", "reason":"release the held scope",
     });
-    assert_eq!(crate::authored_controls::parse_dnd(&ending.to_string(), 1).unwrap().phase,
+    assert_eq!(crate::authored_controls::parse_dnd(&ending.to_string(), 1)?.phase,
         Some(AttentionPhase::Ending));
     let contradictory = serde_json::json!({
         "state":"active", "phase":"active", "sources":["napcat"],
@@ -5459,6 +5458,20 @@ fn dnd_phase_grammar_distinguishes_proposal_active_ending_and_invalid_scope() {
         "penetration":{"sources":[],"tasks":[]},
     });
     assert!(crate::authored_controls::parse_dnd(&empty_penetration.to_string(), 1).is_err());
+    Ok(())
+}
+
+#[test]
+fn task_cancel_grammar_requires_a_real_task_and_reason() -> anyhow::Result<()> {
+    let task_id = EntityId::new();
+    let valid = serde_json::json!({"task_id":task_id,"reason":"stop spawning new work"});
+    assert_eq!(crate::authored_controls::parse_task_cancel(&valid.to_string(), 1)?.task_id,
+        task_id);
+    let nil = serde_json::json!({"task_id":EntityId::nil(),"reason":"invalid"});
+    assert!(crate::authored_controls::parse_task_cancel(&nil.to_string(), 1).is_err());
+    let blank = serde_json::json!({"task_id":task_id,"reason":" "});
+    assert!(crate::authored_controls::parse_task_cancel(&blank.to_string(), 1).is_err());
+    Ok(())
 }
 
 /// AW14/R108: expiry is one durable `dnd.ended` fact. It snapshots the

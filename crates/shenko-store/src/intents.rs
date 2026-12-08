@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS subject_dispatch_owner(singleton INTEGER PRIMARY KEY 
 
 /// Automatic KV resource-share policy dispatched by the subject runtime.
 pub const RESOURCE_SHARE_CONTRACT: &str = "shenko.policy/resource-share/1";
+pub const TASK_CANCEL_CONTRACT: &str = "shenko.task-cancel/1";
 
 /// Read the selector identity without replacing any of the frozen transport,
 /// credential, revision or physical-resource fields. The broker owns the typed
@@ -376,6 +377,16 @@ impl Store {
                 contract,
                 serde_json::to_value(intent)?,
             )?;
+        }
+        for control in &decision.output.controls {
+            if let OutputAction::TaskCancel { spec } = &control.action {
+                insert(
+                    control.action_id,
+                    "task_cancel",
+                    TASK_CANCEL_CONTRACT,
+                    serde_json::to_value(spec)?,
+                )?;
+            }
         }
         // The subject's own obligations and attention decision are durable
         // commitments, not notes: they are written in the SAME transaction
@@ -1078,6 +1089,51 @@ impl Store {
                 )?;
                 if updated != 1 {
                     return Err(ShenkoError::conflict("stale resource policy intent").into());
+                }
+                self.intent_log(&tx, CommitRef::new(self.ledger.ledger_id(), seq))?;
+                tx.commit()?;
+                Ok(())
+            },
+            storage_failure,
+        )
+    }
+
+    pub fn settle_task_cancel_intent(
+        &self,
+        intent_id: EntityId,
+        expected_revision: u64,
+        state: &str,
+        result_ref: &str,
+    ) -> anyhow::Result<()> {
+        if !matches!(state, "settled" | "blocked") {
+            return Err(ShenkoError::conflict(
+                "task cancel intent state must be settled or blocked",
+            )
+            .into());
+        }
+        let authority = self.reserve_authority()?;
+        authority.with_mutation(
+            &self.ledger,
+            || {
+                let mut conn = self.ledger.conn.lock();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                authority.check(&tx, self.capabilities.incarnation, None)?;
+                self.check_dispatch_owner(&tx)?;
+                let seq = self.ledger.allocate_seq(&tx)?;
+                let updated = tx.execute(
+                    "UPDATE subject_intents SET state=?2,owner=NULL,revision=revision+1,updated_seq=?3,result_ref=?4 \
+                     WHERE intent_id=?1 AND kind='task_cancel' AND contract=?5 AND state='ready' AND revision=?6",
+                    params![
+                        intent_id.to_string(),
+                        state,
+                        seq.0 as i64,
+                        result_ref,
+                        TASK_CANCEL_CONTRACT,
+                        expected_revision
+                    ],
+                )?;
+                if updated != 1 {
+                    return Err(ShenkoError::conflict("stale task cancel intent").into());
                 }
                 self.intent_log(&tx, CommitRef::new(self.ledger.ledger_id(), seq))?;
                 tx.commit()?;

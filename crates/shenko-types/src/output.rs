@@ -617,6 +617,15 @@ pub struct AttentionSpec {
     pub review_after: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+/// The subject's explicit cancellation of one native child task. Cancellation
+/// fences new work; it does not erase started effects or their receipts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskCancelSpec {
+    pub task_id: crate::ids::EntityId,
+    pub reason: String,
+}
+
 /// The subject's adoption of one live steer that was carried into this
 /// step's sealed request. The submission key must name a steer that was
 /// actually selected into this S0; the store re-checks that binding at S1.
@@ -734,6 +743,10 @@ pub enum OutputAction {
     /// Attention switch (do-not-disturb / resume).
     Dnd {
         spec: AttentionSpec,
+    },
+    /// Cancel one native child task through the installed native runtime.
+    TaskCancel {
+        spec: TaskCancelSpec,
     },
     /// The subject adopted one live steer carried into this step.
     Steer {
