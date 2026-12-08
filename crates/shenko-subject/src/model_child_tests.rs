@@ -807,7 +807,7 @@ async fn interactive_input_yields_child_after_original_generation_and_settles_ca
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let (mut socket, wire) = read_wire(&listener).await;
-        wire_tx.send(wire).context("send the observed child wire")?;
+        wire_tx.send(wire).map_err(|error| anyhow::anyhow!("send the observed child wire: {error:?}"))?;
         release_rx.await.context("wait for the test to release the provider")?;
         reply(&mut socket, "yield-child").await;
         Ok::<_, anyhow::Error>(tokio::time::timeout(Duration::from_millis(150), listener.accept()).await.is_err())
@@ -845,7 +845,7 @@ async fn interactive_input_yields_child_after_original_generation_and_settles_ca
     assert!(store.external_task(task.task_id)?.abort_request.is_none());
     assert_eq!(handle.active_count(), 1, "yield does not abandon the original provider waiter");
     assert!(store.native_task_result(task.task_id)?.is_none());
-    release_tx.send(()).context("release the original provider request")?;
+    release_tx.send(()).map_err(|error| anyhow::anyhow!("release the original provider request: {error:?}"))?;
     assert!(server.await??, "the yielded child started another generation");
     drive_until(
         &native,
