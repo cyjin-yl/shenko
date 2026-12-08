@@ -263,11 +263,13 @@ impl StubModel {
             let stop = stop.clone();
             tokio::spawn(async move {
                 loop {
-                    let accepted = tokio::select! {
+                    let _accepted = tokio::select! {
                         _ = stop.cancelled() => break,
-                        accepted = listener.accept() => accepted,
+                        _accepted = listener.accept() => _accepted,
                     };
-                    let Ok((mut socket, _)) = accepted else { break };
+                    let Ok((mut socket, _)) = _accepted else {
+                        break;
+                    };
                     let bodies = Arc::clone(&bodies);
                     let known = Arc::clone(&known);
                     tokio::spawn(async move {
@@ -572,13 +574,13 @@ async fn run_scenario(label: &str, second: Value) -> Result<Scenario> {
     let broker_task = tokio::spawn(broker.run());
 
     let context = cordis_core::Context::new();
-    context
+    let _ = context
         .provide(Arc::new(IdentityService::new(Arc::new(
             DefaultIdentityPolicy,
         ))))
         .map_err(|error| anyhow::anyhow!("identity service: {error}"))?;
     let (head, _) = installation.store.load_subject(installation.agent)?;
-    context
+    let _ = context
         .provide(Arc::new(PolicyRegistry::with_ledger(WindowLedger::new(
             Arc::new(StoreWindowLog::new(
                 Arc::clone(&installation.store),
