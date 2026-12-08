@@ -9,6 +9,11 @@ use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInv
 use shenko_store::Store;
 use shenko_store::message_filter::MessageFilterCandidate;
 use shenko_types::ids::*;
+use shenko_types::effect::{
+    CancelContract, CheckpointContract, EffectActionKind, EffectContract,
+    EffectContractBuilder, ExternalEffect, GuaranteeBasis, IdempotencyGuarantee,
+    LifecycleContract, ResourceAccess,
+};
 use shenko_types::object::Digest;
 use shenko_types::operation::{OperationOutcome, OperationRecord};
 use shenko_types::task::{ImplementationRef, TaskRecord};
@@ -199,6 +204,46 @@ impl NativeTaskHandler for MessageFilterHandler {
                     .into(),
             ),
         })
+    }
+
+    fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
+        let descriptor = self.descriptor()?;
+        Ok(vec![EffectContractBuilder::new(
+            descriptor.implementation_ref.plugin_id,
+            descriptor.implementation(),
+            "message.filter.v1",
+            descriptor.definition_version,
+        )
+        .resource("message_filter_rules", "own_subject_external_inbox", ResourceAccess::ReadWrite)
+        .resource("quarantined_message_events", "own_subject_event_ids", ResourceAccess::ReadWrite)
+        .action(EffectActionKind::Cancel)
+        .idempotency(IdempotencyGuarantee::BestEffort)
+        .external_effect(ExternalEffect {
+            kind: "message_filter_state".into(),
+            description: "apply/disable changes durable filtering; release makes selected original events eligible to re-enter subject input; health may emit an internal control notice".into(),
+            reversible: false,
+            compensation_possible: false,
+        })
+        .cancel(CancelContract {
+            can_cancel_before_start: true,
+            can_cancel_in_flight: false,
+            cancel_confirms_stopped: false,
+            may_have_partial_effect: true,
+        })
+        .checkpoint(CheckpointContract {
+            capturable: vec!["frozen rule/event selection and committed receipts".into()],
+            excluded: vec!["already delivered subject inputs and external senders".into()],
+            coordinated: false,
+            consistency: "receipt evidence only".into(),
+        })
+        .lifecycle(LifecycleContract {
+            on_upgrade: "re-drive only the frozen idempotent rule/event write; do not duplicate released input".into(),
+            on_uninstall: "new calls are withdrawn; rules, quarantined originals and receipts remain durable".into(),
+            on_crash: "reconcile the original rule/event ids before release or promotion is repeated".into(),
+            receipt_readable_after_removal: true,
+        })
+        .basis(GuaranteeBasis::ClaimOnly)
+        .build()])
     }
 
     async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {

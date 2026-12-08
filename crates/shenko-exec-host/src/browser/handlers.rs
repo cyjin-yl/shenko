@@ -12,6 +12,11 @@ use shenko_store::Store;
 use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
 use shenko_types::{
     commit::CommitRef,
+    effect::{
+        CancelContract, CheckpointContract, CompensationContract, EffectActionKind, EffectContract,
+        EffectContractBuilder, ExternalEffect, GuaranteeBasis, IdempotencyGuarantee,
+        LifecycleContract, ResourceAccess,
+    },
     evidence::{DecodeStatus, EvidenceReceipt, ObservationLevel},
     ids::*,
     object::*,
@@ -288,6 +293,36 @@ fn descriptor_for(kind: &str, authority: &str, prompt: &str) -> Result<NativeTas
         authority_refs: vec![authority.into()],
         prompt_section: Some(prompt.into()),
     })
+}
+
+fn effect_contract_builder(
+    descriptor: &NativeTaskDescriptor,
+    operation_name: &str,
+) -> EffectContractBuilder {
+    EffectContractBuilder::new(
+        descriptor.implementation_ref.plugin_id,
+        descriptor.implementation(),
+        operation_name,
+        descriptor.definition_version,
+    )
+    .checkpoint(CheckpointContract {
+        capturable: vec!["frozen input and committed receipts".into()],
+        excluded: vec![
+            "live tabs, page memory and WebSockets".into(),
+            "persistent profile files, cookies and site state".into(),
+            "remote sites and network effects".into(),
+        ],
+        coordinated: false,
+        consistency: "receipt evidence only".into(),
+    })
+    .lifecycle(LifecycleContract {
+        on_upgrade: "in-flight browser work is not replayed; the original receipt stays queryable"
+            .into(),
+        on_uninstall: "new calls are withdrawn; live sessions and persistent profiles remain external state for reconciliation".into(),
+        on_crash: "profile state may persist while live tabs and input are lost; the attempt stays unknown until the original session is observed".into(),
+        receipt_readable_after_removal: true,
+    })
+    .basis(GuaranteeBasis::ClaimOnly)
 }
 
 // ---------------------------------------------------------------------------
@@ -876,6 +911,35 @@ impl NativeTaskHandler for BrowserSessionHandler {
         descriptor_for("browser.session", "browser.session.manage/v1", SESSION_PROMPT)
     }
 
+    fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
+        let descriptor = self.descriptor()?;
+        Ok(vec![effect_contract_builder(&descriptor, "browser.session")
+            .resource("browser_process", "installed_engine_session", ResourceAccess::Execute)
+            .resource("browser_profile", "persistent_profile_identity", ResourceAccess::ReadWrite)
+            .action(EffectActionKind::Cancel)
+            .action(EffectActionKind::Compensate)
+            .idempotency(IdempotencyGuarantee::BestEffort)
+            .external_effect(ExternalEffect {
+                kind: "browser_session".into(),
+                description: "open starts a real browser process and close ends that session; persistent profile state is not reverted and remote page effects are not undone".into(),
+                reversible: false,
+                compensation_possible: true,
+            })
+            .cancel(CancelContract {
+                can_cancel_before_start: true,
+                can_cancel_in_flight: false,
+                cancel_confirms_stopped: false,
+                may_have_partial_effect: true,
+            })
+            .compensation(CompensationContract {
+                compensation_operation: "browser.session".into(),
+                preconditions: vec!["the original session_id is still known".into()],
+                may_fail: true,
+                leaves_traces: true,
+            })
+            .build()])
+    }
+
     async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
         self.exec(invocation).await
     }
@@ -889,6 +953,28 @@ impl NativeTaskHandler for BrowserSessionHandler {
 impl NativeTaskHandler for BrowserPageHandler {
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         descriptor_for("browser.page", "browser.page.observe/v1", PAGE_PROMPT)
+    }
+
+    fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
+        let descriptor = self.descriptor()?;
+        Ok(vec![effect_contract_builder(&descriptor, "browser.page")
+            .resource("browser_tab", "live_session_tab", ResourceAccess::ReadWrite)
+            .resource("remote_site", "navigated_url", ResourceAccess::ReadWrite)
+            .action(EffectActionKind::Cancel)
+            .idempotency(IdempotencyGuarantee::None)
+            .external_effect(ExternalEffect {
+                kind: "browser_navigation".into(),
+                description: "navigate/open_tab/close_tab changes live page state and may issue real network requests; observe/tabs only read the live session".into(),
+                reversible: false,
+                compensation_possible: false,
+            })
+            .cancel(CancelContract {
+                can_cancel_before_start: true,
+                can_cancel_in_flight: false,
+                cancel_confirms_stopped: false,
+                may_have_partial_effect: true,
+            })
+            .build()])
     }
 
     async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
@@ -906,6 +992,28 @@ impl NativeTaskHandler for BrowserActionHandler {
         descriptor_for("browser.action", "browser.action.perform/v1", ACTION_PROMPT)
     }
 
+    fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
+        let descriptor = self.descriptor()?;
+        Ok(vec![effect_contract_builder(&descriptor, "browser.action")
+            .resource("browser_input", "observation_bound_lease", ResourceAccess::Write)
+            .resource("remote_site", "current_page_origin", ResourceAccess::Unknown)
+            .action(EffectActionKind::Cancel)
+            .idempotency(IdempotencyGuarantee::None)
+            .external_effect(ExternalEffect {
+                kind: "browser_page_action".into(),
+                description: "click/fill/type/press/evaluate may submit forms, mutate remote state or run page code; delivery ACK is not proof of the application effect and nothing is replayed".into(),
+                reversible: false,
+                compensation_possible: false,
+            })
+            .cancel(CancelContract {
+                can_cancel_before_start: true,
+                can_cancel_in_flight: false,
+                cancel_confirms_stopped: false,
+                may_have_partial_effect: true,
+            })
+            .build()])
+    }
+
     async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
         self.exec(invocation).await
     }
@@ -921,6 +1029,27 @@ impl NativeTaskHandler for BrowserControlHandler {
         descriptor_for("browser.control", "browser.control.lease/v1", CONTROL_PROMPT)
     }
 
+    fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
+        let descriptor = self.descriptor()?;
+        Ok(vec![effect_contract_builder(&descriptor, "browser.control")
+            .resource("browser_controller_lease", "live_session_epoch", ResourceAccess::ReadWrite)
+            .action(EffectActionKind::Cancel)
+            .idempotency(IdempotencyGuarantee::BestEffort)
+            .external_effect(ExternalEffect {
+                kind: "browser_writer_epoch".into(),
+                description: "acquire/release/takeover/hand_back changes which controller may act; it does not undo actions already delivered".into(),
+                reversible: false,
+                compensation_possible: false,
+            })
+            .cancel(CancelContract {
+                can_cancel_before_start: true,
+                can_cancel_in_flight: false,
+                cancel_confirms_stopped: false,
+                may_have_partial_effect: true,
+            })
+            .build()])
+    }
+
     async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
         self.exec(invocation).await
     }
@@ -934,6 +1063,28 @@ impl NativeTaskHandler for BrowserControlHandler {
 impl NativeTaskHandler for BrowserIdentityHandler {
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         descriptor_for("browser.identity", "browser.identity.manage/v1", IDENTITY_PROMPT)
+    }
+
+    fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
+        let descriptor = self.descriptor()?;
+        Ok(vec![effect_contract_builder(&descriptor, "browser.identity")
+            .resource("browser_profile", "persistent_profile_identity", ResourceAccess::ReadWrite)
+            .resource("browser_storage_state", "cookies_and_origin_local_storage", ResourceAccess::ReadWrite)
+            .action(EffectActionKind::Cancel)
+            .idempotency(IdempotencyGuarantee::BestEffort)
+            .external_effect(ExternalEffect {
+                kind: "browser_identity_state".into(),
+                description: "create/import_state changes persistent cookies and storage; export_state reads them; live page state is never restored".into(),
+                reversible: false,
+                compensation_possible: false,
+            })
+            .cancel(CancelContract {
+                can_cancel_before_start: true,
+                can_cancel_in_flight: false,
+                cancel_confirms_stopped: false,
+                may_have_partial_effect: true,
+            })
+            .build()])
     }
 
     async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {

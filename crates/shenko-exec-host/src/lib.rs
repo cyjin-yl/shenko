@@ -117,3 +117,6 @@ pub use layerfs::*;
 
 #[cfg(target_os = "linux")]
 pub mod takeover_proof;
+
+#[cfg(test)]
+mod effect_contract_tests;

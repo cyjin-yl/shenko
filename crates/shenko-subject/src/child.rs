@@ -31,7 +31,8 @@ use shenko_types::{
     agent::CallContext,
     ids::{EntityId, RecordRevision, RuntimeGeneration},
     object::Digest,
-    operation::{AuthorityRef, OperationOutcome, OperationRecord, OperationState},
+    effect::EffectContract,
+    operation::{AuthorityRef, OperationOutcome, OperationRecord, OperationState, ResourceBindings},
     task::*,
 };
 use std::{
@@ -118,8 +119,8 @@ enum Admission {
 // registry that runs the contract, not the contract itself.
 use shenko_kernel::task::{
     ChildToolCall, ChildToolOutcome, ChildToolRuntime, NativeTaskDescriptor, NativeTaskHandler,
-    NativeTaskDeferred, NativeTaskInvocation,
-    execute_native_handler,
+    NativeEffectContractMismatch, NativeTaskDeferred, NativeTaskInvocation,
+    execute_native_handler_with_contracts, validated_effect_contracts,
 };
 
 /// The runtime handle handed to a child. It is the very service that owns
@@ -154,6 +155,7 @@ struct RegisteredHandler {
     /// Historical receipt reader only: never discoverable or executable.
     recovery_only: bool,
     descriptor: NativeTaskDescriptor,
+    contracts: Arc<[EffectContract]>,
     handler: Arc<dyn NativeTaskHandler>,
 }
 
@@ -266,6 +268,10 @@ impl NativeChildService {
                 .is_none_or(|section| { !section.trim().is_empty() && section.len() <= 8192 }),
             "invalid_native_prompt_section"
         );
+        // A live definition may not publish a contract for another plugin,
+        // artifact, operation version or a duplicate operation identity.
+        // Recovery-only readers obey the same frozen declaration boundary.
+        let contracts = validated_effect_contracts(handler.as_ref())?.into();
         if !recovery_only {
             let artifact = shenko_kernel::native_artifact::running_native_artifact()?;
             if descriptor.implementation_ref.artifact_digest == artifact.digest()
@@ -299,6 +305,7 @@ impl NativeChildService {
                 epoch,
                 recovery_only,
                 descriptor,
+                contracts,
                 handler,
             },
         );
@@ -1003,7 +1010,11 @@ impl NativeChildService {
             child_tools: Some(self.tool_runtime()),
             cancellation,
         };
-        let operation = match execute_native_handler(registered.handler.as_ref(), invocation).await {
+        let operation = match execute_native_handler_with_contracts(
+            registered.handler.as_ref(),
+            invocation,
+            registered.contracts.clone(),
+        ).await {
             Ok(operation) => operation,
             Err(error) => {
                 if error.is::<NativeTaskDeferred>()
@@ -1035,6 +1046,27 @@ impl NativeChildService {
         };
         ensure!(operation.operation_id == claim.operation_id && operation.task_id == claim.task.task_id,
             "handler returned a different task/operation identity");
+        if let Err(error) = validate_native_resource_binding(
+            &self.store,
+            &registered.contracts,
+            &operation,
+            claim.invocation.node_id,
+        ) {
+            park_managed(
+                &self.store,
+                &claim.task,
+                "reconciling",
+                &format!("native resource binding rejected: {error}"),
+                true,
+            );
+            return Ok(unavailable(
+                "unknown".into(),
+                serde_json::json!({
+                    "reason": format!("native resource binding rejected: {error}"),
+                    "kind": call.kind,
+                }),
+            ));
+        }
         if operation.state != OperationState::Resolved {
             // Tool calls use the same unresolved-operation boundary as the
             // managed dispatcher. An observed-but-unsettled attempt is not
@@ -1437,6 +1469,70 @@ fn park_or_report(
     Ok(())
 }
 
+fn validate_native_resource_binding(
+    store: &Store,
+    contracts: &[EffectContract],
+    operation: &OperationRecord,
+    expected_node: EntityId,
+) -> Result<()> {
+    if contracts.is_empty() {
+        return Ok(());
+    }
+    let mismatch = |field: &'static str, expected: String, actual: String| {
+        NativeEffectContractMismatch {
+            operation_name: operation.operation_name.clone(),
+            field,
+            expected,
+            actual,
+        }
+    };
+    let bytes = store.cas.read_object(&operation.resource_bindings_ref.digest)?;
+    ensure!(
+        bytes.len() as u64 == operation.resource_bindings_ref.bytes
+            && Digest::blake3(&bytes) == operation.resource_bindings_ref.digest,
+        mismatch(
+            "resource_bindings_ref bytes",
+            "the sealed object length and blake3 digest".into(),
+            format!(
+                "{} bytes, {}",
+                operation.resource_bindings_ref.bytes, operation.resource_bindings_ref.digest
+            ),
+        )
+    );
+    let bindings: ResourceBindings = serde_json::from_slice(&bytes).map_err(|error| {
+        mismatch(
+            "resource_bindings_ref codec",
+            "a ResourceBindings JSON object".into(),
+            error.to_string(),
+        )
+    })?;
+    ensure!(
+        !bindings.provider.trim().is_empty(),
+        mismatch(
+            "resource_bindings.provider",
+            "a non-empty provider identity".into(),
+            bindings.provider,
+        )
+    );
+    ensure!(
+        bindings.runtime_node == expected_node.to_string(),
+        mismatch(
+            "resource_bindings.runtime_node",
+            expected_node.to_string(),
+            bindings.runtime_node,
+        )
+    );
+    ensure!(
+        !bindings.capability_level.trim().is_empty(),
+        mismatch(
+            "resource_bindings.capability_level",
+            "a non-empty capability level".into(),
+            bindings.capability_level,
+        )
+    );
+    Ok(())
+}
+
 /// One managed execution lifetime: exactly one durable claim or settlement,
 /// one handler wait, then a single settlement attempt. Every outcome that is
 /// not a committed T2 leaves an explicit durable park; a lost worker is
@@ -1451,7 +1547,20 @@ async fn drive_execution(
         WorkerJob::Execute { claim, invocation } => {
             let task_id = invocation.task.task_id;
             let agent_id = invocation.task.agent_id;
-            let operation = match execute_native_handler(registered.handler.as_ref(), invocation).await {
+            let operation = match execute_native_handler_with_contracts(
+                registered.handler.as_ref(),
+                invocation,
+                registered.contracts.clone(),
+            ).await
+                .and_then(|operation| {
+                    validate_native_resource_binding(
+                        &store,
+                        &registered.contracts,
+                        &operation,
+                        claim.invocation.node_id,
+                    )?;
+                    Ok(operation)
+                }) {
                 Ok(operation) => operation,
                 Err(error) => {
                     if error.is::<NativeTaskDeferred>() {
@@ -1831,8 +1940,7 @@ fn register_native_definition(
     let implementation = descriptor.implementation();
     let provider_id = format!("native.{}", descriptor.kind);
     let declarations = handler.capabilities();
-    let operations = handler
-        .effect_contracts()
+    let operations = validated_effect_contracts(handler)
         .map_err(std::io::Error::other)?
         .into_iter()
         .map(|contract| shenko_types::plugin_runtime::OperationEffectView {
@@ -2025,7 +2133,21 @@ fn bind_egress_declarations(
 mod subject_prompt_tests {
     use super::*;
     use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
-    use shenko_types::task::ImplementationRef;
+    use shenko_kernel::Supervisor;
+    use shenko_types::commit::CommitRef;
+    use shenko_types::effect::{
+        EffectContract, EffectContractBuilder, GuaranteeBasis, IdempotencyGuarantee,
+        ResourceAccess,
+    };
+    use shenko_types::{
+        ids::LedgerSeq,
+        object::{ObjectRef, SchemaRef},
+        operation::{
+            EffectStatus, OperationContractRef, OperationOutcome, OperationRecord, OperationState,
+            ResourceBindings,
+        },
+        task::ImplementationRef,
+    };
 
     struct FakeHandler {
         kind: &'static str,
@@ -2038,7 +2160,7 @@ mod subject_prompt_tests {
                 kind: self.kind.into(),
                 definition_version: 1,
                 implementation_ref: ImplementationRef {
-                    plugin_id: EntityId::new(),
+                    plugin_id: EntityId::derived("native-plugin", self.kind.as_bytes()),
                     artifact_digest: Digest::blake3(self.kind.as_bytes()),
                     registry_revision: 0,
                 },
@@ -2046,6 +2168,20 @@ mod subject_prompt_tests {
                 authority_refs: vec![],
                 prompt_section: Some(format!("fixture help for {}", self.kind)),
             })
+        }
+
+        fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
+            let descriptor = self.descriptor()?;
+            Ok(vec![EffectContractBuilder::new(
+                descriptor.implementation_ref.plugin_id,
+                descriptor.implementation(),
+                format!("{}.v1", self.kind),
+                descriptor.definition_version,
+            )
+            .resource("fixture_resource", "fixture_selector", ResourceAccess::Read)
+            .idempotency(IdempotencyGuarantee::BestEffort)
+            .basis(GuaranteeBasis::ClaimOnly)
+            .build()])
         }
 
         async fn execute(&self, _invocation: NativeTaskInvocation) -> Result<OperationRecord> {
@@ -2077,6 +2213,124 @@ mod subject_prompt_tests {
         assert!(!subject.iter().any(|section| section.contains("[delegate:model.child:1]")));
         assert_eq!(service.installed_prompt_sections().len(), 3);
         drop(service);
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn installed_effect_contract_is_disclosed_and_withdrawn_with_its_handler() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-contract-view-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+        let generation = RuntimeGeneration::new("fixture");
+        let supervisor = Supervisor::new(generation.clone());
+        supervisor.publish_services().await?;
+        supervisor
+            .spawn(NativeChildPlugin, (store.clone(), generation))
+            .await?;
+        let handler = Arc::new(FakeHandler { kind: "history.query" });
+        let expected = handler.effect_contracts()?.remove(0);
+        let fiber = supervisor
+            .spawn(NativeTaskHandlerPlugin, handler)
+            .await?;
+        let provider = supervisor
+            .runtime
+            .provider("native.history.query")
+            .expect("installed provider");
+        assert_eq!(provider.operations.len(), 1);
+        assert_eq!(provider.operations[0].effect_contract, expected);
+        supervisor.uninstall(&fiber).await?;
+        assert!(supervisor.runtime.provider("native.history.query").is_none());
+        supervisor.stop().await?;
+        drop(supervisor);
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_sealed_resource_binding_for_another_node_is_refused() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-contract-binding-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let store = Store::open(dir.join("store.db"), dir.join("cas"))?;
+        let handler = FakeHandler {
+            kind: "history.query",
+        };
+        let wrong = ResourceBindings {
+            provider: "fixture".into(),
+            account_identity: String::new(),
+            runtime_node: "another-node".into(),
+            mount_generation: 0,
+            capability_level: "fixture".into(),
+            extra: serde_json::json!({}),
+        };
+        let sealed = store.cas.seal_object(
+            &serde_json::to_vec(&wrong)?,
+            "application/json",
+            "test",
+            "resource-binding",
+            1,
+        )?;
+        let empty = ObjectRef {
+            digest: Digest::blake3(b"empty"),
+            bytes: 0,
+            media_type: "application/json".into(),
+            store_namespace: "test".into(),
+            locator: "test".into(),
+            codec: SchemaRef {
+                name: "test/v1".into(),
+                major: 1,
+                digest: Digest::blake3(b"test-schema"),
+            },
+        };
+        let descriptor = handler.descriptor()?;
+        let operation = OperationRecord {
+            record_schema_version: 1,
+            operation_id: EntityId::new(),
+            record_revision: RecordRevision(0),
+            task_id: EntityId::new(),
+            logical_key: "fixture".into(),
+            operation_name: "history.query.v1".into(),
+            input_schema_version: 1,
+            output_schema_version: 1,
+            final_input_ref: empty.clone(),
+            input_digest: empty.digest.clone(),
+            contract_ref: OperationContractRef {
+                plugin_id: descriptor.implementation_ref.plugin_id,
+                artifact_digest: descriptor.implementation_ref.artifact_digest.clone(),
+                contract_digest: Digest::blake3(b"fixture-contract"),
+                receipt_reader_ref: descriptor.implementation(),
+            },
+            resource_bindings_ref: sealed.object,
+            authority_ref: AuthorityRef {
+                delegation_id: EntityId::new(),
+                delegation_revision: RecordRevision(0),
+                decision_ref: EntityId::new(),
+            },
+            acceptance_predicate_ref: empty.clone(),
+            retry_contract_ref: empty,
+            checkpoint_scope_ref: None,
+            state: OperationState::Resolved,
+            outcome: Some(OperationOutcome::Succeeded),
+            outcome_conflict: false,
+            effect_status: EffectStatus::None,
+            retry_of: None,
+            compensates: None,
+            possible_duplicate_of: vec![],
+            prepared_commit: CommitRef::new(EntityId::nil(), LedgerSeq::ZERO),
+            evidence_through: None,
+        };
+        let contracts = validated_effect_contracts(&handler)?;
+        let error = validate_native_resource_binding(&store, &contracts, &operation, EntityId::new())
+            .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<NativeEffectContractMismatch>()
+                .expect("typed binding refusal")
+                .field,
+            "resource_bindings.runtime_node"
+        );
         drop(store);
         std::fs::remove_dir_all(dir)?;
         Ok(())

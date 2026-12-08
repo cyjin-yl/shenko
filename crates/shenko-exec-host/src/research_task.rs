@@ -19,12 +19,53 @@ use shenko_store::research::{
 };
 use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
 use shenko_types::commit::CommitRef;
+use shenko_types::effect::{
+    CancelContract, CheckpointContract, EffectActionKind, EffectContract,
+    EffectContractBuilder, GuaranteeBasis, IdempotencyGuarantee, LifecycleContract,
+    ResourceAccess,
+};
 use shenko_types::evidence::{DecodeStatus, EvidenceReceipt};
 use shenko_types::ids::*;
 use shenko_types::object::*;
 use shenko_types::operation::*;
 use shenko_types::task::{ImplementationRef, TaskRecord};
 use std::sync::Arc;
+
+fn effect_contract_builder(
+    descriptor: &NativeTaskDescriptor,
+    operation_name: &str,
+    resource_kind: &str,
+    selector: &str,
+) -> EffectContractBuilder {
+    EffectContractBuilder::new(
+        descriptor.implementation_ref.plugin_id,
+        descriptor.implementation(),
+        operation_name,
+        descriptor.definition_version,
+    )
+    .resource(resource_kind, selector, ResourceAccess::ReadWrite)
+    .action(EffectActionKind::Cancel)
+    .idempotency(IdempotencyGuarantee::BestEffort)
+    .cancel(CancelContract {
+        can_cancel_before_start: true,
+        can_cancel_in_flight: false,
+        cancel_confirms_stopped: false,
+        may_have_partial_effect: true,
+    })
+    .checkpoint(CheckpointContract {
+        capturable: vec!["frozen input and committed receipts".into()],
+        excluded: vec!["append-only research epochs, candidates, bank entries and tombstones".into()],
+        coordinated: false,
+        consistency: "receipt evidence only".into(),
+    })
+    .lifecycle(LifecycleContract {
+        on_upgrade: "re-drive only the frozen idempotent write under the original attempt; never create a second fact".into(),
+        on_uninstall: "new calls are withdrawn; research facts and original receipts remain readable".into(),
+        on_crash: "reconcile the original identity before repeating a write; unknown stays unknown without conclusive evidence".into(),
+        receipt_readable_after_removal: true,
+    })
+    .basis(GuaranteeBasis::ClaimOnly)
+}
 
 // ---------------------------------------------------------------------------
 // Shared operation/evidence boilerplate.
@@ -490,6 +531,17 @@ impl NativeTaskHandler for ResearchResetHandler {
         })
     }
 
+    fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
+        let descriptor = self.descriptor()?;
+        Ok(vec![effect_contract_builder(
+            &descriptor,
+            "research.reset.v1",
+            "research_lineage",
+            "own_subject_lineage_epoch",
+        )
+        .build()])
+    }
+
     async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
         let frozen = self.freeze(&invocation.input)?;
         let task_id = invocation.task_invocation.task_id;
@@ -662,6 +714,17 @@ impl NativeTaskHandler for ResearchCandidateHandler {
                     .into(),
             ),
         })
+    }
+
+    fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
+        let descriptor = self.descriptor()?;
+        Ok(vec![effect_contract_builder(
+            &descriptor,
+            "research.candidate.v1",
+            "research_candidate",
+            "own_subject_epoch_artifact",
+        )
+        .build()])
     }
 
     async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
@@ -957,6 +1020,17 @@ impl NativeTaskHandler for ResearchBankHandler {
                     .into(),
             ),
         })
+    }
+
+    fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
+        let descriptor = self.descriptor()?;
+        Ok(vec![effect_contract_builder(
+            &descriptor,
+            "research.bank.v1",
+            "research_bank",
+            "own_subject_epoch_entries",
+        )
+        .build()])
     }
 
     async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {

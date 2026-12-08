@@ -24,6 +24,11 @@ use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInv
 use shenko_types::{
     commit::CommitRef,
     contacts::*,
+    effect::{
+        CancelContract, CheckpointContract, CompensationContract, EffectActionKind,
+        EffectContract, EffectContractBuilder, GuaranteeBasis, IdempotencyGuarantee,
+        LifecycleContract, ResourceAccess,
+    },
     error::ShenkoError,
     evidence::{DecodeStatus, EvidenceReceipt},
     ids::*,
@@ -1212,6 +1217,46 @@ impl NativeTaskHandler for PersonDirectoryHandler {
                     .into(),
             ),
         })
+    }
+
+    fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
+        let descriptor = self.descriptor()?;
+        Ok(vec![EffectContractBuilder::new(
+            descriptor.implementation_ref.plugin_id,
+            descriptor.implementation(),
+            "person.directory.v1",
+            descriptor.definition_version,
+        )
+        .resource("person_directory", "local_identity_claims", ResourceAccess::ReadWrite)
+        .action(EffectActionKind::Cancel)
+        .action(EffectActionKind::Compensate)
+        .idempotency(IdempotencyGuarantee::BestEffort)
+        .cancel(CancelContract {
+            can_cancel_before_start: true,
+            can_cancel_in_flight: false,
+            cancel_confirms_stopped: false,
+            may_have_partial_effect: true,
+        })
+        .compensation(CompensationContract {
+            compensation_operation: "person.directory.v1".into(),
+            preconditions: vec!["the original merge and both person identities are still known".into()],
+            may_fail: true,
+            leaves_traces: true,
+        })
+        .checkpoint(CheckpointContract {
+            capturable: vec!["frozen input and committed receipts".into()],
+            excluded: vec!["the append-only person claim history".into()],
+            coordinated: false,
+            consistency: "receipt evidence only".into(),
+        })
+        .lifecycle(LifecycleContract {
+            on_upgrade: "in-flight local writes are not replayed; original receipts stay queryable".into(),
+            on_uninstall: "new calls are withdrawn; person claims and history remain in the ledger".into(),
+            on_crash: "reconcile the original idempotent write; never mint a verified binding or admin grant".into(),
+            receipt_readable_after_removal: true,
+        })
+        .basis(GuaranteeBasis::ClaimOnly)
+        .build()])
     }
 
     async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
