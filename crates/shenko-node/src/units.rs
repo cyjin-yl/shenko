@@ -256,6 +256,19 @@ pub enum UnitRequest {
     /// The retained versions of one unit and the supersession relations
     /// between them.
     Lineage { unit_id: String },
+    /// Return to a retained version of one unit.
+    ///
+    /// It is a step on the append-only version chain, never a pointer moved
+    /// back over the history: the step is appended, every retained version
+    /// stays retained and nothing is deleted or rewritten
+    /// (cognition-units spec §51.4). Why the subject returns
+    /// belongs to its attitude record in the cognition ledger, not to this
+    /// installation fact.
+    RollbackVersion {
+        unit_id: String,
+        revision: String,
+        artifact_digest: Digest,
+    },
     /// Withdraw one installed version from this node.
     ///
     /// The version leaves discovery: it stops being current, its
@@ -432,6 +445,11 @@ impl Node {
                 self.unit_retained_observations(&unit_id)?
             }
             UnitRequest::Lineage { unit_id } => self.unit_lineage(&unit_id)?,
+            UnitRequest::RollbackVersion {
+                unit_id,
+                revision,
+                artifact_digest,
+            } => self.unit_rollback_version(&unit_id, &revision, &artifact_digest)?,
             UnitRequest::Uninstall {
                 unit_id,
                 revision,

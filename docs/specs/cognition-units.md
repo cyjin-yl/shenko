@@ -1255,6 +1255,8 @@ WASM 线性内存、执行栈和解释器对象图都在这个版本化根里。
 
 **当前落地状态（2026-11-24）。** 安装与账本层已有一等记录：`shenko-store::atoms` 的 `cognition_contents` / `cognition_attitudes`（内容按摘要封存、态度只追加、理由指针与置信显式），`shenko-store::cognitive_root` 的自有版本化根（链尾追加、回退不倒退指针），`crates/shenko-node/src/units/codec.rs` 的 `metapackage` kind 与成员查询，以及 `shenko-context-policy::taste` 的修订投影与 `shenko-store::atoms::revision_disclosure` 的计数。仍未闭合的是运行时采用面：主体 S0 仍以卡片和正文披露认知单元，单元自己的旧版本数量尚未进入披露投影；记忆默认 recall 的修订投影已按 [memory](memory.md) 接入；态度与认知根在主体提示中的投影仍由并行切片实现。存储机制的存在不构成上述采用面的验收，见决策 0002 的盘点表。
 
+**自我修改态度（2026-12-08）。** `cognition.unit.judge` 的 adopted 判断与 `cognition.unit.write` 对 `cap.subject-frame`、`cap.attention-policy`、`cap.idle-perception`、`cap.child-role-frame` 的能力修订在写入前要求非空理由；缺理由返回 `attitude_reason_required`，不记录采纳、不改变当前版本，也不写态度行。成功路径把 Exact 版本内容与理由指针写入现有 `cognition_attitudes`。`CognitionRollback` 回到保留版本时在 `unit_version_history` 尾部追加新节点，并写带理由的态度；旧版本与 artifact 不删除、不覆盖。插件安装入口目前没有显式理由字段，因此本切片不把安装说明冒充主体理由。
+
 <a id="spec-51-7"></a>
 <!-- migrated-contract: SPEC:51.7 -->
 ## 51.7 提议：遗忘与归档
