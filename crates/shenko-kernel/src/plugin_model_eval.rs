@@ -102,6 +102,7 @@ pub fn evaluate_plugin_model(
     let mut total_prefill_tokens = 0u64;
     let mut total_latency_ms = 0u64;
     let mut total_resource_cost_micros = 0u64;
+    let mut cost_known = true;
     for case in &rubric.cases {
         let observation = by_case[case.case_id.as_str()];
         match &case.expectation {
@@ -122,7 +123,11 @@ pub fn evaluate_plugin_model(
         add(&mut total_model_calls, u64::from(observation.model_calls), "model-call")?;
         add(&mut total_prefill_tokens, observation.prefill_tokens, "prefill")?;
         add(&mut total_latency_ms, observation.latency_ms, "latency")?;
-        add(&mut total_resource_cost_micros, observation.resource_cost_micros, "resource-cost")?;
+        if let Some(cost) = observation.resource_cost_micros {
+            add(&mut total_resource_cost_micros, cost, "resource-cost")?;
+        } else {
+            cost_known = false;
+        }
     }
 
     let discover_recall_bps = bps(correct_discoveries, uses)?;
@@ -145,7 +150,7 @@ pub fn evaluate_plugin_model(
         total_model_calls,
         total_prefill_tokens,
         total_latency_ms,
-        total_resource_cost_micros,
+        total_resource_cost_micros: cost_known.then_some(total_resource_cost_micros),
         passed,
     })
 }

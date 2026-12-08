@@ -405,7 +405,7 @@ pub struct PluginModelCaseObservation {
     pub model_calls: u32,
     pub prefill_tokens: u64,
     pub latency_ms: u64,
-    pub resource_cost_micros: u64,
+    pub resource_cost_micros: Option<u64>,
     pub evidence_ref: ObjectRef,
 }
 
@@ -422,7 +422,7 @@ pub struct PluginModelEvaluation {
     pub total_model_calls: u64,
     pub total_prefill_tokens: u64,
     pub total_latency_ms: u64,
-    pub total_resource_cost_micros: u64,
+    pub total_resource_cost_micros: Option<u64>,
     pub passed: bool,
 }
 
