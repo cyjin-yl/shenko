@@ -14,6 +14,8 @@ pub mod capability_growth;
 pub use capability_growth::*;
 
 pub mod workspace_tools;
+pub mod version_service;
+pub use version_service::*;
 
 pub mod computer_use;
 pub use computer_use::*;
@@ -57,6 +59,9 @@ pub use cognition_judge::*;
 
 pub mod cognition_query;
 pub use cognition_query::*;
+
+pub mod cognition_rollback;
+pub use cognition_rollback::*;
 
 pub mod cognition_trial;
 pub use cognition_trial::*;
@@ -112,3 +117,6 @@ pub use layerfs::*;
 
 #[cfg(target_os = "linux")]
 pub mod takeover_proof;
+
+#[cfg(test)]
+mod effect_contract_tests;

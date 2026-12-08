@@ -863,7 +863,7 @@ fn installed_awareness_reaches_the_sealed_prompt_as_advisory_text() {
     let catalog = install(&_dir);
     let mut subject = state(store.clone(), agent)
         .unwrap()
-        .with_awareness(Arc::clone(&catalog));
+        .with_cognition_projection(Arc::clone(&catalog));
     // The message mentions a word from the unit's own card, as ordinary
     // conversation would; retrieval must work from real input, not a keyword
     // command the user has to know.
@@ -900,7 +900,7 @@ fn installed_awareness_reaches_the_sealed_prompt_as_advisory_text() {
     let (_dir, store, agent) = fixture();
     let mut subject = state(store, agent)
         .unwrap()
-        .with_awareness(Arc::clone(&catalog));
+        .with_cognition_projection(Arc::clone(&catalog));
     let event = shenko_types::inbox::InboxEvent {
         source: "napcat".into(),
         ..message("上次的约定还算数吗？周末一起看展览")
@@ -1059,7 +1059,7 @@ async fn contribution_final_budget_rejects_underreported_body_before_s0() -> any
     let step_id = subject.step.step_id;
     let (registry, scope, item) = prepared_contribution_text(&mut subject, &"界".repeat(8192));
     let result = super::run_subject_loop(subject, tokio_util::sync::CancellationToken::new()).await;
-    assert!(matches!(result, Err(ShenkoError::Conflict(_))));
+    assert!(matches!(result, Err(ShenkoError::ContextPoliciesMissing { projected, available: 4032, .. }) if projected > 4032));
     let (_, step) = store.load_subject(agent).unwrap();
     assert_eq!(step.state, SubjectStepState::Planned);
     assert!(step.input_plan_ref.is_none());
@@ -1371,7 +1371,8 @@ fn retained_calibrated_budget_over_limit_blocks_dispatch() -> anyhow::Result<()>
     subject.previous_estimated_input_tokens = Some(1);
     let error = crate::context_projection::prepare_context(&mut subject, &[])
         .err().expect("calibrated over-budget retention must be rejected");
-    assert!(matches!(error, ShenkoError::Conflict(_)));
+    assert!(matches!(error, ShenkoError::ContextPoliciesMissing { projected, available: 990, policy_revision }
+        if projected > 990 && Some(policy_revision) == subject.context_registry.revision_if_empty()));
     assert_eq!(subject.step.state, SubjectStepState::Planned);
     assert_eq!(subject.step.active_request_id, None);
     drop(offline);
@@ -5634,8 +5635,8 @@ fn the_policy_control_line_parses_typed_resource_share() {
 /// AW13: the attention budget is the subject's own setting. The
 /// installed unit that provides `cap.attention-policy` states the numbers;
 /// the harness keeps only the bounds that prevent starvation.
-#[test]
-fn the_attention_budget_comes_from_the_subjects_own_policy() {
+#[tokio::test]
+async fn the_attention_budget_comes_from_the_subjects_own_policy() {
     let (dir, store, agent) = fixture();
 
     // No catalog: the harness's own bounds apply.
@@ -5659,8 +5660,15 @@ fn the_attention_budget_comes_from_the_subjects_own_policy() {
     shenko_awareness_core::install_dir(&catalog, &packages).unwrap();
     let subject = state(Arc::clone(&store), agent)
         .unwrap()
-        .with_awareness(Arc::clone(&catalog));
-    let budget = subject.attention_budget();
+        .with_cognition_projection(Arc::clone(&catalog));
+    let supervisor = shenko_kernel::Supervisor::new(RuntimeGeneration::default());
+    supervisor.publish_services().await.unwrap();
+    supervisor
+        .spawn(shenko_awareness_core::CognitionHookPlugin, Arc::clone(&catalog))
+        .await
+        .unwrap();
+    let hooks = supervisor.hooks.snapshot();
+    let budget = subject.attention_budget_for_hooks(Some(&hooks)).await;
     assert_eq!(budget.max_events_per_step, 8, "the subject's own budget");
     assert_eq!(budget.idle_wait_ms, 250);
 
@@ -5677,8 +5685,15 @@ fn the_attention_budget_comes_from_the_subjects_own_policy() {
     shenko_awareness_core::install_dir(&catalog, &packages).unwrap();
     let subject = state(Arc::clone(&store), agent)
         .unwrap()
-        .with_awareness(Arc::clone(&catalog));
-    let budget = subject.attention_budget();
+        .with_cognition_projection(Arc::clone(&catalog));
+    let supervisor = shenko_kernel::Supervisor::new(RuntimeGeneration::default());
+    supervisor.publish_services().await.unwrap();
+    supervisor
+        .spawn(shenko_awareness_core::CognitionHookPlugin, Arc::clone(&catalog))
+        .await
+        .unwrap();
+    let hooks = supervisor.hooks.snapshot();
+    let budget = subject.attention_budget_for_hooks(Some(&hooks)).await;
     assert!(
         budget.max_events_per_step <= 64 * 4,
         "the harness keeps the bound: {}",
@@ -5778,4 +5793,187 @@ async fn unreadable_child_dialogue_preserves_turns_and_rolls_back_delivery_and_s
             "{operation} must preserve prior delivery states and must not retain new intents");
     }
     Ok(())
+}
+
+fn install_capability_unit(
+    dir: &std::path::Path,
+    unit_id: &str,
+    revision: u32,
+    capability: &str,
+    body: &str,
+) -> Arc<shenko_awareness_core::CognitionCatalog> {
+    let node = Arc::new(parking_lot::Mutex::new(
+        shenko_node::Node::open(&dir.join("node")).unwrap(),
+    ));
+    let catalog = Arc::new(shenko_awareness_core::CognitionCatalog::new(node));
+    install_capability_revision(&catalog, dir, unit_id, revision, capability, body);
+    catalog
+}
+
+fn install_capability_revision(
+    catalog: &shenko_awareness_core::CognitionCatalog,
+    dir: &std::path::Path,
+    unit_id: &str,
+    revision: u32,
+    capability: &str,
+    body: &str,
+) {
+    let packages = dir.join(format!("capability-{unit_id}-{revision}"));
+    std::fs::create_dir_all(&packages).unwrap();
+    std::fs::write(
+        packages.join("AWARENESS.md"),
+        format!(
+            "---\nid: {unit_id}\nversion: {revision}\nkind: awareness\ncapability_card: {unit_id}\nprovides: [{capability}]\n---\n{body}\n"
+        ),
+    )
+    .unwrap();
+    shenko_awareness_core::install_dir(catalog, &packages).unwrap();
+}
+
+async fn cognition_hook_supervisor(
+    catalog: Arc<shenko_awareness_core::CognitionCatalog>,
+) -> shenko_kernel::Supervisor {
+    let supervisor = shenko_kernel::Supervisor::new(RuntimeGeneration::default());
+    supervisor.publish_services().await.unwrap();
+    supervisor
+        .spawn(shenko_awareness_core::CognitionHookPlugin, catalog)
+        .await
+        .unwrap();
+    supervisor
+}
+
+#[tokio::test]
+async fn installed_subject_frame_replaces_the_prefix_and_revision_changes_profile() {
+    use shenko_types::cognition::CAP_SUBJECT_FRAME;
+
+    let (dir, store, agent) = fixture();
+    let catalog = install_capability_unit(
+        &dir,
+        "test.r148.frame",
+        1,
+        CAP_SUBJECT_FRAME,
+        "R148-FRAME-ONE",
+    );
+    let supervisor = cognition_hook_supervisor(Arc::clone(&catalog)).await;
+    let hooks = supervisor.hooks.snapshot();
+    let mut subject = state(store, agent)
+        .unwrap()
+        .with_cognition_projection(Arc::clone(&catalog))
+        .with_hooks(Arc::clone(&supervisor.hooks));
+    let first = crate::context_projection::prepare_context_with_hooks(
+        &mut subject,
+        &[],
+        Some(&hooks),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(first.payload.system_prompt.starts_with(&crate::subject_prompt_with_frame(
+        "R148-FRAME-ONE",
+        &subject.channels,
+    )));
+    assert!(!first.payload.system_prompt.starts_with(&crate::canonical_system_prompt(
+        &subject.channels
+    )));
+
+    install_capability_revision(
+        &catalog,
+        &dir,
+        "test.r148.frame",
+        2,
+        CAP_SUBJECT_FRAME,
+        "R148-FRAME-TWO",
+    );
+    let hooks = supervisor.hooks.snapshot();
+    let mut subject = subject.with_cognition_projection(Arc::clone(&catalog));
+    let second = crate::context_projection::prepare_context_with_hooks(
+        &mut subject,
+        &[],
+        Some(&hooks),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(second.payload.system_prompt.starts_with(&crate::subject_prompt_with_frame(
+        "R148-FRAME-TWO",
+        &subject.channels,
+    )));
+    assert_ne!(first.context.profile_digest, second.context.profile_digest);
+}
+
+#[tokio::test]
+async fn installed_idle_perception_is_the_idle_observation() {
+    use shenko_broker::request::InferencePart;
+    use shenko_types::cognition::CAP_IDLE_PERCEPTION;
+
+    let (dir, store, agent) = fixture();
+    let catalog = install_capability_unit(
+        &dir,
+        "test.r150.idle",
+        1,
+        CAP_IDLE_PERCEPTION,
+        "R150-IDLE-OBSERVATION",
+    );
+    let supervisor = cognition_hook_supervisor(Arc::clone(&catalog)).await;
+    let hooks = supervisor.hooks.snapshot();
+    let mut subject = state(store, agent)
+        .unwrap()
+        .with_cognition_projection(Arc::clone(&catalog))
+        .with_hooks(Arc::clone(&supervisor.hooks));
+    let prepared = crate::context_projection::prepare_context_with_hooks(
+        &mut subject,
+        &[],
+        Some(&hooks),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(prepared.payload.messages.iter().any(|message| {
+        message.role == "user"
+            && message.parts.iter().any(|part| {
+                matches!(part, InferencePart::Text { text } if text == "R150-IDLE-OBSERVATION")
+            })
+    }));
+}
+
+#[tokio::test]
+async fn ambiguous_capability_is_disclosed_without_selecting_a_provider() {
+    use shenko_types::cognition::CAP_SUBJECT_FRAME;
+
+    let (dir, store, agent) = fixture();
+    install_capability_unit(
+        &dir,
+        "test.r149.frame-a",
+        1,
+        CAP_SUBJECT_FRAME,
+        "R149-FRAME-A",
+    );
+    let catalog = install_capability_unit(
+        &dir,
+        "test.r149.frame-b",
+        1,
+        CAP_SUBJECT_FRAME,
+        "R149-FRAME-B",
+    );
+    let supervisor = cognition_hook_supervisor(Arc::clone(&catalog)).await;
+    let hooks = supervisor.hooks.snapshot();
+    let mut subject = state(store, agent)
+        .unwrap()
+        .with_cognition_projection(Arc::clone(&catalog))
+        .with_hooks(Arc::clone(&supervisor.hooks));
+    let prepared = crate::context_projection::prepare_context_with_hooks(
+        &mut subject,
+        &[],
+        Some(&hooks),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let prompt = &prepared.payload.system_prompt;
+    assert!(prompt.starts_with(&crate::canonical_system_prompt(&subject.channels)));
+    assert!(prompt.contains("test.r149.frame-a@1"), "{prompt}");
+    assert!(prompt.contains("test.r149.frame-b@1"), "{prompt}");
+    assert!(prompt.contains(CAP_SUBJECT_FRAME), "{prompt}");
+    assert!(!prompt.contains("R149-FRAME-A"), "{prompt}");
+    assert!(!prompt.contains("R149-FRAME-B"), "{prompt}");
 }

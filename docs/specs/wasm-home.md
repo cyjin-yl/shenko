@@ -86,6 +86,8 @@
 
 分支重新准入仅允许把未找到的删除标记文件解释为空集合；其他打开、读取和解析错误都拒绝准入。生命周期扫描要求基底和覆盖目录实际存在，丢失任一所需根或遇到读取错误时，commit 必须在追加历史和发布 head 前失败并保留原状态。这些局部检查不代替不可变检查点闭包、分支写入者互斥、运行中撤回和根感知 GC 的完整验收。
 
+**版本服务（2026-12-08）。** `BranchStore` 新增 `fork_abs`、`merge_abs`、`merge_candidate_abs` 与 `promote_abs`。fork 只改写新分支的身份和父链接，复用不可变对象；merge 按累积覆盖层做三方合并，双侧不同修改保留为带双方 Exact entry 的 candidate，不移动 head；无冲突 candidate 显式 promote 后才追加新节点。candidate 引用的对象进入 GC roots，discard 不删除 candidate。有限 child 通过 `workspace.version` 调用 fork/checkpoint/diff/merge/promote/discard；分支、挂载基底与 checkpoint mount 来自宿主配置，child 不能传绝对路径，越权分支、缺理由或超预算调用被拒绝，armed mutation 恢复时不重放。
+
 ## 工件、调用与资源生命周期
 
 执行依据真实模块字节、实际 imports/exports 和运行时提供的 ABI。清单声明不能使一个不支持的 import 成为已实现能力；宿主同名程序、native 子进程或远程工具不能冒充模块内执行。
@@ -179,3 +181,11 @@ BoxLite 作为完整 Linux microVM 的可选 RuntimeProvider 候选列入 [§34]
 首个完整闭环建议在具备 tmux 与构建工具的 64 位 Linux 开发环境验证。macOS、Windows／WSL、Android 与路由器使用各自 profile，不因同一接口存在而宣称同时通过。QQ 账户登录和机器权限按实际已有配置接入；本规格不授权本轮连接、安装或修改开发者机器。
 
 <!-- /migrated-contract: SPEC:35.2 -->
+
+### 恢复阶梯的实现回执
+
+家园损坏继续使用 `HomeDamageKind` 的结构分类。检查点恢复另记录 `CheckpointMissing`、`CheckpointJournalUnreadable`、`CheckpointInvalid`、`RestoreInterrupted`、`RestoreFailed` 与 `CheckpointPublishFailed`，失败阶段不会被改写成成功恢复。
+
+`SeedConfig.recovery_max_closure_attempts` 限制一次恢复最多尝试的检查点数量，默认 2，允许 1..=8。存在有效未完成 restore intent 时先续用同一闭包；否则从发布日志最新条目向前尝试，校验失败才选择更早的 last-known-good。每次成功回执记录实际选择 `Latest`、`LastKnownGood` 或 `Resumed`、checkpoint、safety、head 与写入数量。
+
+没有可用闭包或达到尝试上限时进入 factory：原 manifest、`home` 与 `memory` 被重命名保留到 `home-checkpoints/factory-backups/<id>/`，随后真实 seed 重新生成可启动家园并发布新闭包。不可用或无法解析的未完成 intent 被保留到 `home-checkpoints/abandoned-restores/` 并附原因。每次 checkpoint/factory 恢复追加到 `home-checkpoints/recovery-receipts.jsonl`，记录实际选择与失败阶段；factory 回执保留备份路径。任何无法读取的原始事实仍是不可读，不因新家园存在而伪造恢复。

@@ -147,7 +147,7 @@ fn remember_keeps_the_stated_fact(raw: &str, parsed: &ParsedOutput) -> Result<()
         .controls
         .iter()
         .filter_map(|control| match &control.action {
-            OutputAction::Remember { text } => Some(text.clone()),
+            OutputAction::Remember { text, .. } => Some(text.clone()),
             _ => None,
         })
         .collect();

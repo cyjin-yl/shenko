@@ -25,6 +25,47 @@ use shenko_types::{
 };
 
 #[tokio::test]
+async fn a_missing_context_policy_waits_for_a_policy_change_on_the_same_planned_step() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("shenko-no-context-policy-{}", EntityId::new()));
+    std::fs::create_dir(&dir)?;
+    let store = Arc::new(open_native_fixture(&dir));
+    let home = shenko_seed::Bootstrap::new(shenko_seed::SeedConfig {
+        data_dir: dir.clone(), ..Default::default()
+    }).prepare(store.ledger.ledger_id())?;
+    let agent = bootstrap_genesis(&store, None, &home.manifest, &shenko_seed::ModelProfile::from_env())?;
+    let (_, planned) = store.load_subject(agent)?;
+    let policies = Arc::new(shenko_context_policy::PolicyRegistry::with_ledger(Default::default()));
+    let live = Arc::new(shenko_ui::ws::LiveStatus::new());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (attempt, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    let observed = Arc::clone(&policies);
+    let stopping = cancel.clone();
+    let supervisor = tokio::spawn(crate::runtime_subject::supervise(move || {
+        attempt.send(observed.configuration_revision()).unwrap();
+        if let Some(policy_revision) = observed.revision_if_empty() {
+            return Err(shenko_types::error::ShenkoError::ContextPoliciesMissing {
+                projected: 2400, available: 1200, policy_revision,
+            });
+        }
+        stopping.cancel();
+        Err(shenko_types::error::ShenkoError::other("fixture reached the restored installation"))
+    }, Arc::clone(&store), agent, Arc::clone(&policies), Arc::clone(&live), cancel.clone()));
+    assert_eq!(attempts.recv().await, Some(policies.configuration_revision()));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while live.subject_blocked().is_none() { tokio::task::yield_now().await; }
+    }).await?;
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(1500), attempts.recv()).await.is_err());
+    policies.install(Arc::new(shenko_compact_budget::BudgetCompact::new(Default::default())))?;
+    assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(4), attempts.recv()).await?,
+        Some(policies.configuration_revision()));
+    assert_eq!(store.load_subject(agent)?.1.step_id, planned.step_id);
+    assert!(store.subject_request_attempts_for_step(agent, planned.step_id)?.is_empty());
+    assert!(matches!(supervisor.await?, Err(shenko_types::error::ShenkoError::Other(message))
+        if message == "fixture reached the restored installation"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn node_capability_reader_is_discoverable_only_while_installed() {
     let dir = std::env::temp_dir().join(format!("shenko-node-reader-install-{}", EntityId::new()));
     std::fs::create_dir_all(&dir).unwrap();

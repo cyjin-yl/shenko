@@ -147,9 +147,12 @@ re-observes state, it never replays.
 - `cognition.unit.read:1` — input `{unit_id, revision}`; returns that exact
   version's body, provenance, learning record, adoption record, supersession
   and dependencies, or an explicit read failure. Read-only.
-- `cognition.unit.list:1` — input `{start, count, catalog_revision?}`; returns
+- `cognition.unit.list:1` — input `{start, count, catalog_revision?, provides?}`; returns
   one bounded page of cards with the total, the next index and the revision
-  the page was cut from. Read-only.
+  the page was cut from. `provides` selects a declared name or a contract at
+  its major version. This query includes disabled declarations. Each card
+  gives the descriptor's `provides` and current `enabled` flag. An exact
+  `cognition.unit.read` returns the declarations of the requested revision.
 - `cognition.unit.evidence:1` — input `{unit_id}`; returns the observations
   registered for the current version (`observations`), the same for every
   retained version (`retained`, each with `revision`, `artifact_digest`,
@@ -708,6 +711,8 @@ self_contract(capability_id: string, target?: SelfTarget): Promise<SelfContractR
 
 <!-- /migrated-contract: SPEC:41.13 -->
 
+**当前落地（2026-12-08）。** `SelfKnowledgeProvider` 为每次回答生成包含 generation、artifact、source、plugin-lock、docs 与 state revision 的 anchor；世代变化保留旧回答的 anchor，并单独报告 `active_changed_to`。`self.knowledge.query` 支持 active/generation/candidate/source target，新增 `op=contract` 读取实际注册 native descriptor 的合同摘要、实现标识与缺失项。`installed`、`enabled`、`observed` 分别由合同存在、当前选择和运行时 probe 结果决定，不再相互推导。文档、恢复与符合性用例没有声明时进入 `missing`，不编造引用。
+
 <a id="spec-45"></a>
 <!-- migrated-contract: SPEC:45 -->
 # 45 可独立安装的 Awareness、感知与依赖装配
@@ -1258,6 +1263,8 @@ WASM 线性内存、执行栈和解释器对象图都在这个版本化根里。
 
 **当前落地状态（2026-11-24）。** 安装与账本层已有一等记录：`shenko-store::atoms` 的 `cognition_contents` / `cognition_attitudes`（内容按摘要封存、态度只追加、理由指针与置信显式），`shenko-store::cognitive_root` 的自有版本化根（链尾追加、回退不倒退指针），`crates/shenko-node/src/units/codec.rs` 的 `metapackage` kind 与成员查询，以及 `shenko-context-policy::taste` 的修订投影与 `shenko-store::atoms::revision_disclosure` 的计数。仍未闭合的是运行时采用面：主体 S0 仍以卡片和正文披露认知单元，单元自己的旧版本数量尚未进入披露投影；记忆默认 recall 的修订投影已按 [memory](memory.md) 接入；态度与认知根在主体提示中的投影仍由并行切片实现。存储机制的存在不构成上述采用面的验收，见决策 0002 的盘点表。
 
+**自我修改态度（2026-12-08）。** `cognition.unit.judge` 的 adopted 判断与 `cognition.unit.write` 对 `cap.subject-frame`、`cap.attention-policy`、`cap.idle-perception`、`cap.child-role-frame` 的能力修订在写入前要求非空理由；缺理由返回 `attitude_reason_required`，不记录采纳、不改变当前版本，也不写态度行。成功路径把 Exact 版本内容与理由指针写入现有 `cognition_attitudes`。`CognitionRollback` 回到保留版本时在 `unit_version_history` 尾部追加新节点，并写带理由的态度；旧版本与 artifact 不删除、不覆盖。插件安装入口目前没有显式理由字段，因此本切片不把安装说明冒充主体理由。
+
 <a id="spec-51-7"></a>
 <!-- migrated-contract: SPEC:51.7 -->
 ## 51.7 提议：遗忘与归档
@@ -1351,7 +1358,7 @@ WASM 线性内存、执行栈和解释器对象图都在这个版本化根里。
 ## Native query input and frozen state
 
 The native task kind selects the query. `cognition.unit.list:1` accepts the
-object `{start, count, catalog_revision?}`; `cognition.unit.evidence:1` accepts
+object `{start, count, catalog_revision?, provides?}`; `cognition.unit.evidence:1` accepts
 `{unit_id}`. These public inputs do not contain an `op` field or fields belonging
 to another query kind. The operation's sealed input and result may still carry
 `op`: that tag identifies the durable query representation, not an additional

@@ -36,6 +36,20 @@ fn read_report(path: &Path) -> Value {
 }
 
 #[test]
+fn the_current_contracts_and_evidence_directory_produce_a_complete_inventory() {
+    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
+    let root = tempfile::tempdir().unwrap();
+    let out = root.path().join("report.json");
+    let run = report_command(&docs.join("contracts.json"), &docs.join("evidence"), &out)
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let report = read_report(&out);
+    let inventory = &report["evidence_inventory"];
+    assert_eq!(inventory["complete"], true, "{}", inventory["issues"]);
+}
+
+#[test]
 fn cli_writes_the_obligation_report_and_binds_a_sealed_long_run_report() {
     let root = tempfile::tempdir().unwrap();
     let spec = root.path().join("SPEC.md");
@@ -171,7 +185,18 @@ fn cli_keeps_appended_obligations_and_requires_document_local_owners()
 "#))?;
     let next = docs.join("next.md");
     // Reusing a name in a different document does not duplicate its owner.
-    fs::write(&next, "<a id=\"fixture\"></a>\n| R003 | new document | current | B03 |\n| B03 new | R003 | contract | A01/A03 |\n| A03 | new scenario | new condition |\n")?;
+    fs::write(&next, r#"<a id="fixture"></a>
+| R003 | new document | current | B03 |
+| B03 new | R003 | contract | A01/A03 |
+
+| 验收 ID | 可判定场景与结果 |
+| --- | --- |
+| A03 | new scenario and its condition |
+
+| 验收 ID | 引用章节 |
+| --- | --- |
+| A03 | reference to the case above |
+"#)?;
     let inventory = docs.join("contracts.json");
     fs::write(&inventory, serde_json::to_vec(&serde_json::json!({
         "schema_version": 1,

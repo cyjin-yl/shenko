@@ -236,7 +236,7 @@ impl ChannelPlugin for FeishuChannel {
             group: true,
             thread: true,
             guild_channel: false,
-            rich_text: true,
+            rich_text: false,
             attachments: true,
             edit: true,
             retract: true,
@@ -249,7 +249,7 @@ impl ChannelPlugin for FeishuChannel {
             typing: false,
             proactive: true,
             notes: vec![
-                "a message is a post document of typed blocks, not a plain string".to_string(),
+                "posts carry plain text and uploaded media blocks; inline Markdown is rendered as readable text".to_string(),
                 "a thread audience is the thread's root message; answering it posts into the thread".to_string(),
                 "an edit replaces the blocks and a recall removes the message; both are message-scoped".to_string(),
                 "the typing indicator is a chat-scoped endpoint of its own, but one reply is one effect: the indicator would arrive after the answer, so it is not offered as a capability".to_string(),

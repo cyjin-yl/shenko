@@ -184,6 +184,7 @@ impl Store {
         }
         let conn = Connection::open(&db_path)?;
         configure_sqlite(&conn)?;
+        crate::contacts::register_profile_slot(&conn)?;
 
         // Run migrations
         initialize_schema(&conn)?;

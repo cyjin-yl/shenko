@@ -6,14 +6,19 @@
 //! of ending the subject; unknown/lost dispatches and refusals still stop the
 //! loop for reconciliation.
 use crate::inbox::Inbox;
-use crate::context_projection::{ContextPreparer, CorrectionInput, FrozenContextInput, estimate_payload_tokens, prepare_context, prepare_corrected_context, wait_for_context_preparer};
+use crate::context_projection::{ContextPreparer, CorrectionInput, FrozenContextInput, estimate_payload_tokens, prepare_context_with_hooks, prepare_corrected_context, wait_for_context_preparer};
 use crate::outbox::OutboxMessage;
 use crate::quota_gate::{FrozenQuotaSelection, QuotaGate, QuotaRoute, QuotaRouteOwner, select_quota_route, subject_quota_dispatch_gate, observe_quota_response, settle_quota_terminal};
 use futures::future::{Either, select};
 use shenko_identity::IdentityService;
-use shenko_kernel::hooks::{HookPayload, HookRegistry, HookSnapshot};
+use shenko_kernel::hooks::{HookPayload, HookPointId, HookRegistry, HookSnapshot};
+use shenko_kernel::services::CognitionProjectionHandle;
 use shenko_store::subject_request::{SubjectRequestAttempt, SubjectRequestState};
 use shenko_types::commit::CommitRef;
+use shenko_types::cognition::{
+    CAP_ATTENTION_POLICY, CAP_IDLE_PERCEPTION, CAP_SUBJECT_FRAME, CapabilityDecision,
+    CognitionProjection,
+};
 use shenko_types::error::{ErrorScope, ProtocolError, RetryStrategy, ShenkoError};
 use shenko_types::identity::{
     IdentityIntent, IdentityOutcome, IdentityProfile, IdentityReceipt, IdentitySource,
@@ -786,12 +791,9 @@ pub struct SubjectLoopState {
     pub(super) stream_journal: Option<Arc<dyn shenko_broker::stream::StreamJournalSink>>,
     /// The reader surface of a provider stream, when one is installed.
     pub(super) stream_public: Option<Arc<dyn shenko_broker::stream::PublicStreamSink>>,
-    /// The cognition catalogue available to this subject. It is a READ MODEL
-    /// over the Node's unit store: the Node stays the sole install, version,
-    /// enable, supersession and provenance authority. The catalogue only
-    /// discloses; its bodies are advisory material for the model, never a
-    /// dispatch table.
-    pub(super) awareness: Option<Arc<shenko_awareness_core::CognitionCatalog>>,
+    /// The plugin-provided cognition read model. The subject depends on the
+    /// typed interface, not on the awareness implementation.
+    pub(super) cognition_projection: Option<Arc<dyn CognitionProjection>>,
     /// The installed quota strategy set.
     pub(super) quota_strategies: shenko_quota::QuotaStrategies,
     /// The notebook reminder this step's assembled request carries.
@@ -893,7 +895,7 @@ impl SubjectLoopState {
             identity_service,
             stream_journal: None,
             stream_public: None,
-            awareness: None,
+            cognition_projection: None,
             quota_strategies,
             pending_reminder: None,
         };
@@ -977,16 +979,24 @@ impl SubjectLoopState {
         self
     }
 
-    /// Attach the cognition catalog. Every installed unit's card travels as
-    /// advisory material for the step; the model decides what it means here, so
-    /// no kernel branch is created per topic and no unit body is injected
-    /// without the model asking for it at an exact version.
-    pub fn with_awareness(
+    /// Attach the plugin-provided cognition read model. Every installed unit's
+    /// card travels as advisory material; capability bodies arrive only
+    /// through their declared hook decisions.
+    pub fn with_cognition_projection<P: CognitionProjection + 'static>(
         mut self,
-        catalog: Arc<shenko_awareness_core::CognitionCatalog>,
+        projection: Arc<P>,
     ) -> Self {
-        self.awareness = Some(catalog);
+        self.cognition_projection = Some(projection as Arc<dyn CognitionProjection>);
         self
+    }
+
+    pub(super) fn cognition_projection(&self) -> Option<Arc<dyn CognitionProjection>> {
+        self.cognition_projection.clone().or_else(|| {
+            self.plugin_context
+                .try_service::<CognitionProjectionHandle>()
+                .ok()
+                .map(|projection| Arc::clone(&projection.0))
+        })
     }
 
     /// The subject's own role frame, when exactly one installed unit
@@ -996,25 +1006,21 @@ impl SubjectLoopState {
     /// distinct units providing it → `None` as well: which frame is in force
     /// is the subject's decision, so the harness keeps the compiled text and
     /// reports the ambiguity instead of picking one.
-    pub(super) fn subject_frame(&self) -> Option<String> {
-        let catalog = self.awareness.as_ref()?;
-        match catalog.capability_unit(shenko_awareness_core::cognition::CAP_SUBJECT_FRAME) {
-            Ok(resolution) => {
-                if resolution.is_ambiguous() {
-                    warn!(
-                        capability = shenko_awareness_core::cognition::CAP_SUBJECT_FRAME,
-                        "several units provide the subject frame; the compiled contract stays in force"
-                    );
-                }
-                resolution.body().map(|body| body.to_string())
-            }
-            Err(error) => {
+    pub(super) fn subject_frame_with(
+        &self,
+        decision: Option<&CapabilityDecision>,
+    ) -> Option<String> {
+        match decision {
+            Some(CapabilityDecision::Installed { body, .. }) => Some(body.clone()),
+            Some(CapabilityDecision::Ambiguous { candidates }) => {
                 warn!(
-                    error = format!("{error:#}"),
-                    "the subject frame could not be resolved; the compiled contract stays in force"
+                    capability = CAP_SUBJECT_FRAME,
+                    candidates = ?candidates,
+                    "several units provide the subject frame; the compiled contract stays in force"
                 );
                 None
             }
+            Some(CapabilityDecision::Absent) | None => None,
         }
     }
 
@@ -1026,17 +1032,17 @@ impl SubjectLoopState {
     /// prevent starvation — an upper limit on the batch, and a floor under
     /// the wait — so a policy can make the subject more or less attentive
     /// without ever making it deaf.
+    #[cfg(test)]
     pub(super) fn attention_budget(&self) -> AttentionBudget {
+        self.attention_budget_with(None)
+    }
+
+    pub(super) fn attention_budget_with(
+        &self,
+        decision: Option<&CapabilityDecision>,
+    ) -> AttentionBudget {
         let mut budget = AttentionBudget::default();
-        let Some(catalog) = self.awareness.as_ref() else {
-            return budget;
-        };
-        let Ok(resolution) =
-            catalog.capability_unit(shenko_awareness_core::cognition::CAP_ATTENTION_POLICY)
-        else {
-            return budget;
-        };
-        let Some(body) = resolution.body() else {
+        let Some(body) = decision.and_then(CapabilityDecision::body) else {
             return budget;
         };
         let Ok(value) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
@@ -1054,29 +1060,61 @@ impl SubjectLoopState {
         budget
     }
 
+    pub(super) async fn attention_budget_for_hooks(
+        &self,
+        hooks: Option<&HookSnapshot>,
+    ) -> AttentionBudget {
+        let decision = crate::cognition_hooks::dispatch_capability(
+            hooks,
+            HookPointId::SUBJECT_ATTENTION_POLICY,
+            CAP_ATTENTION_POLICY,
+        )
+        .await;
+        self.attention_budget_with(decision.as_ref())
+    }
+
     /// What the subject receives when no new external input arrived.
     ///
     ///
     /// The installed unit providing `cap.idle-perception` words it; the
     /// compiled sentence is the fallback. Idleness is a perception, not a
     /// command the runtime issues.
-    pub(super) fn idle_perception(&self) -> String {
-        let Some(catalog) = self.awareness.as_ref() else {
-            return crate::context_projection::IDLE_CONTINUATION_PROMPT.to_string();
-        };
-        match catalog.capability_unit(shenko_awareness_core::cognition::CAP_IDLE_PERCEPTION) {
-            Ok(resolution) => resolution
-                .body()
-                .map(|body| body.to_string())
-                .unwrap_or_else(|| crate::context_projection::IDLE_CONTINUATION_PROMPT.to_string()),
-            Err(error) => {
-                warn!(
-                    error = format!("{error:#}"),
-                    "the idle perception could not be resolved; the compiled sentence stays in force"
-                );
-                crate::context_projection::IDLE_CONTINUATION_PROMPT.to_string()
-            }
+    pub(super) fn idle_perception_with(
+        &self,
+        decision: Option<&CapabilityDecision>,
+    ) -> String {
+        decision
+            .and_then(CapabilityDecision::body)
+            .map(str::to_string)
+            .unwrap_or_else(|| crate::context_projection::IDLE_CONTINUATION_PROMPT.to_string())
+    }
+
+    pub(super) fn cognition_ambiguity_text(
+        &self,
+        decisions: [Option<&CapabilityDecision>; 3],
+    ) -> String {
+        let mut text = String::new();
+        for (capability, decision) in [
+            CAP_SUBJECT_FRAME,
+            CAP_IDLE_PERCEPTION,
+            CAP_ATTENTION_POLICY,
+        ]
+        .into_iter()
+        .zip(decisions)
+        {
+            let Some(CapabilityDecision::Ambiguous { candidates }) = decision else {
+                continue;
+            };
+            let candidates = candidates
+                .iter()
+                .map(|candidate| format!("{}@{}", candidate.unit_id, candidate.revision))
+                .collect::<Vec<_>>()
+                .join(", ");
+            text.push_str(&format!(
+                "\n认知能力歧义（{capability}）：{candidates}。运行时未选择任何提供者，编译回退仍在；是否停用或修订由你决定。\n"
+            ));
         }
+        text
     }
 
     /// Attach the outbound timeline broadcaster.
@@ -1184,11 +1222,16 @@ async fn run_subject_loop_owned(
         }
 
         let seq = state.step.step_no;
+        let hook_registry = state
+            .hooks
+            .clone()
+            .or_else(|| state.plugin_context.try_service::<HookRegistry>().ok());
+        let hooks_ref = hook_registry.as_ref().map(|registry| registry.snapshot());
 
         // Collect available events — the subject's own attention budget
         // decides how much one step reads and how long it waits for more;
         // the harness only keeps the bounds.
-        let budget = state.attention_budget();
+        let budget = state.attention_budget_for_hooks(hooks_ref.as_ref()).await;
         let mut events = if state.step.state == SubjectStepState::Planned {
             // The whole per-step budget is read from the wake channel in one
             // drain, so a burst never leaves the dispatcher blocked on this
@@ -1323,7 +1366,7 @@ async fn run_subject_loop_owned(
         }
         // Execute one subject step (S0 → AwaitingModel → Committed)
         let retry_seal_at_entry = state.step.retry_reason_ref.clone();
-        let outcome = execute_step(seq, &events, &mut state, &cancel).await;
+        let outcome = execute_step_with_hooks(seq, &events, &mut state, &cancel, hooks_ref.as_ref()).await;
         // The DURABLE step state decides continuation, not the error text. A
         // retry-pending step whose sealed evidence permits another attempt is
         // a real resource wait: the same serial step is re-attempted under a
@@ -1529,14 +1572,21 @@ pub(crate) const SUBJECT_CONTRACT: &str = "你是一个持续运行的个人 age
 /// reusable across steps; the context profile digest covers this text, not the
 /// per-step suffix.
 pub(super) fn stable_system_prompt(state: &SubjectLoopState) -> String {
+    stable_system_prompt_with_frame(state, None)
+}
+
+pub(super) fn stable_system_prompt_with_frame(
+    state: &SubjectLoopState,
+    frame: Option<&str>,
+) -> String {
     // The subject's own role frame is content, not a compiled constant:
     // the installed unit that provides `cap.subject-frame`
     // speaks for the subject, and the subject may revise it. The compiled
     // text stays as the fallback when nothing provides the capability or
     // when two distinct units both provide it (ambiguity is reported, not
     // silently resolved).
-    let mut prompt = match state.subject_frame() {
-        Some(frame) => crate::subject_prompt_with_frame(&frame, &state.channels),
+    let mut prompt = match frame {
+        Some(frame) => crate::subject_prompt_with_frame(frame, &state.channels),
         None => crate::canonical_system_prompt(&state.channels),
     };
 
@@ -1824,11 +1874,12 @@ fn seal_step_object(
 
 /// Execute one subject step: S0 (Planned→Preparing) → AwaitingModel → S1 (Committed).
 /// Returns the commit ref if S1 succeeded.
-async fn execute_step(
+async fn execute_step_with_hooks(
     seq: u64,
     events: &[InboxEvent],
     state: &mut SubjectLoopState,
     cancel: &tokio_util::sync::CancellationToken,
+    hooks_ref: Option<&HookSnapshot>,
 ) -> Result<Option<CommitRef>, ShenkoError> {
     state.refresh_contributions()?;
     let store = Arc::clone(&state.store);
@@ -1836,12 +1887,6 @@ async fn execute_step(
     // combine an old BeforeInference with a new AfterInference handler set.
     // The registry comes from the plugin runtime when it publishes one; an
     // absent runtime is a typed refusal at S0, never a silently empty graph.
-    let hook_registry = state
-        .hooks
-        .clone()
-        .or_else(|| state.plugin_context.try_service::<HookRegistry>().ok());
-    let hooks_ref = hook_registry.as_ref().map(|registry| registry.snapshot());
-
     let step_id = state.step.step_id;
     let next_step_id = EntityId::new();
     let mut step = state.step.clone();
@@ -1861,7 +1906,7 @@ async fn execute_step(
         // The hook graph this step dispatches under is sealed together with
         // the request. An absent hook runtime is a typed refusal: an empty
         // graph would pretend that hooks ran.
-        let hook_graph_ref = seal_hook_graph(&store, seq, hooks_ref.as_ref())?;
+        let hook_graph_ref = seal_hook_graph(&store, seq, hooks_ref)?;
         // The provider selection is resolved BEFORE the seal: the request
         // states the exact account/profile/model it will use, and the
         // dispatch resolves this exact installed binding, so a post-seal
@@ -1954,7 +1999,7 @@ async fn execute_step(
         // effect.
         let reconciliation_docket = store.open_reconciliation_docket(state.agent_id, 8)?;
         state.reconciliation_docket = reconciliation_docket.clone();
-        let prepared = match prepare_context(state, events) {
+        let prepared = match prepare_context_with_hooks(state, events, hooks_ref).await {
             Ok(Some(prepared)) => prepared,
             Ok(None) => {
                 wait_for_context_preparer(state, cancel).await;
@@ -2023,21 +2068,14 @@ async fn execute_step(
     // under. A hot swap between S0 and the send is a typed conflict, not a
     // silent re-run under a new graph.
     if let Some(sealed_ref) = input.hook_graph_ref.as_ref() {
-        let registry = hook_registry.as_ref().ok_or_else(|| {
-            ShenkoError::other(
-                "HOOK_RUNTIME_UNAVAILABLE: the sealed hook graph cannot be honoured; no dispatch is admitted",
-            )
-        })?;
         let sealed: serde_json::Value = serde_json::from_slice(&read_sealed(&store, sealed_ref)?)?;
         let sealed_digest = sealed
             .get("graph_digest")
             .and_then(|value| value.as_str())
             .unwrap_or_default();
         let pinned = hooks_ref
-            .as_ref()
             .map(|graph| graph.graph_digest().0.clone())
             .unwrap_or_default();
-        let _ = registry;
         if sealed_digest != pinned {
             return Err(ShenkoError::conflict(
                 "the sealed hook graph changed before dispatch; re-seal the step explicitly",
@@ -2128,7 +2166,7 @@ async fn execute_step(
         (Some(sealed), outcome.stop_reason)
     } else {
         if step.state == SubjectStepState::Preparing {
-            if let Some(reg) = &hooks_ref {
+            if let Some(reg) = hooks_ref {
                 let dispatch = reg
                     .dispatch(&HookPayload::BeforeInference {
                         request_id: step_id,
@@ -2425,7 +2463,7 @@ async fn execute_step(
     };
 
     // Hook: PostModel. Fires after inference completes, before S1 commit.
-    if let Some(reg) = &hooks_ref {
+    if let Some(reg) = hooks_ref {
         let dispatch = reg
             .dispatch(&HookPayload::AfterInference {
                 request_id: step_id,
@@ -2677,7 +2715,7 @@ async fn execute_step(
                 "CONTROL_PROTOCOL_INVALID" | "MODEL_RESULT_INCOMPLETE" | "MODEL_RESULT_EMPTY"
             ) =>
         {
-            replace_rejected_output(state, input, model_output.as_deref().unwrap_or(""), error, cancel).await?;
+            replace_rejected_output(state, input, model_output.as_deref().unwrap_or(""), error, cancel, hooks_ref).await?;
             return Ok(None);
         }
         Err(error) => return Err(error),
@@ -2698,7 +2736,7 @@ async fn execute_step(
                         "reason": "obligation terminal target was not shown in this step's S0",
                         "obligation_id": change.obligation_id,
                     }));
-                    replace_rejected_output(state, input, model_output.as_deref().unwrap_or(""), error, cancel).await?;
+                    replace_rejected_output(state, input, model_output.as_deref().unwrap_or(""), error, cancel, hooks_ref).await?;
                     return Ok(None);
                 }
             }
@@ -2709,7 +2747,7 @@ async fn execute_step(
     step.record_revision = RecordRevision(step.record_revision.0 + 1);
 
     // Hook: PreEffect. Fires before S1 commit is written to the ledger.
-    if let Some(reg) = &hooks_ref {
+    if let Some(reg) = hooks_ref {
         let dispatch = reg
             .dispatch(&HookPayload::BeforeOperation {
                 operation_id: step_id,
@@ -2742,7 +2780,7 @@ async fn execute_step(
     let mut steer_specs = vec![];
     for control in &output.controls {
         match &control.action {
-            OutputAction::Remember { text } => {
+            OutputAction::Remember { text, supersedes_entry_id, knowledge_kind, applicability, sources } => {
                 let content_ref = seal_step_object(
                     &store,
                     seq,
@@ -2758,6 +2796,10 @@ async fn execute_step(
                         kind: MemoryIntentKind::Save,
                         scope: "personal".into(),
                         content_ref: Some(content_ref),
+                        supersedes_entry_id: *supersedes_entry_id,
+                        knowledge_kind: knowledge_kind.clone(),
+                        applicability: applicability.clone(),
+                        sources: sources.clone(),
                     },
                     text.clone(),
                 ));
@@ -3083,7 +3125,7 @@ async fn execute_step(
             }
 
             // Hook: PostEffect. Fires after S1 is durably committed.
-            if let Some(reg) = &hooks_ref {
+            if let Some(reg) = hooks_ref {
                 let dispatch = reg
                     .dispatch(&HookPayload::AfterOperation {
                         operation_id: step_id,
@@ -3109,6 +3151,21 @@ async fn execute_step(
     }
 }
 
+#[cfg(test)]
+pub(super) async fn execute_step(
+    seq: u64,
+    events: &[InboxEvent],
+    state: &mut SubjectLoopState,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Option<CommitRef>, ShenkoError> {
+    let registry = state
+        .hooks
+        .clone()
+        .or_else(|| state.plugin_context.try_service::<HookRegistry>().ok());
+    let hooks = registry.as_ref().map(|registry| registry.snapshot());
+    execute_step_with_hooks(seq, events, state, cancel, hooks.as_ref()).await
+}
+
 /// A protocol rejection is conclusive, unlike an unknown provider outcome.
 /// R0 records it before another correction or a fresh input-selection boundary.
 /// Neither path admits any part of the rejected decision.
@@ -3118,6 +3175,7 @@ async fn replace_rejected_output(
     raw_output: &str,
     error: shenko_types::error::ProtocolError,
     cancel: &tokio_util::sync::CancellationToken,
+    hooks_ref: Option<&HookSnapshot>,
 ) -> Result<(), ShenkoError> {
     use shenko_types::subject::{ControlOutputRejection, ControlOutputReplacement};
     let store = Arc::clone(&state.store);
@@ -3126,7 +3184,7 @@ async fn replace_rejected_output(
         .model_result_ref
         .clone()
         .ok_or_else(|| ShenkoError::conflict("rejection missing recorded result"))?;
-    let page_limit = state.attention_budget().max_events_per_step;
+    let page_limit = state.attention_budget_for_hooks(hooks_ref).await.max_events_per_step;
     let correction = store.control_output_correction(&state.head, &retired, page_limit)?;
     let reselect = matches!(correction.replacement, ControlOutputReplacement::ReselectInput { .. });
     let replacement_id = EntityId::new();

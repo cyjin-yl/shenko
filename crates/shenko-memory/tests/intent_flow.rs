@@ -22,6 +22,10 @@ fn intent(kind: MemoryIntentKind) -> MemoryIntent {
         kind,
         scope: "personal".to_string(),
         content_ref: None,
+        supersedes_entry_id: None,
+        knowledge_kind: None,
+        applicability: None,
+        sources: Vec::new(),
     }
 }
 

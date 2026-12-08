@@ -641,17 +641,19 @@ async fn watch_installed_policy(ctx: Context, watch: PolicyWatch) -> Result<()> 
                     _ = watch.shutdown.cancelled() => return Ok(()),
                     _ = tick.tick() => {},
                 }
-                let fact = match watch.hosts.node.lock().installed_unit_fact(&watch.unit_id) {
-                    Ok(fact) => fact,
-                    // After the first pass, Node contention only delays this
-                    // tick; the resident strategy stays. Ending here would
-                    // withdraw it for the rest of the process.
+                let node = Arc::clone(&watch.hosts.node);
+                let unit_id = watch.unit_id.clone();
+                let observation = tokio::task::spawn_blocking(move || {
+                    node.lock().installed_unit_fact(&unit_id)
+                }).await?;
+                let fact = match observation {
                     Err(error) if ready.is_none() && shenko_node::node_contention(&error) => {
-                        tracing::warn!(unit = %watch.unit_id, error = %format!("{error:#}"),
-                            "context strategy observer met Node contention; keeping the resident strategy");
+                        // A contended read supplies no new installation fact. Keep
+                        // the confirmed Fiber and epoch until a read succeeds.
+                        tick.reset();
                         continue;
                     }
-                    Err(error) => return Err(error),
+                    result => result?,
                 };
                 let current = fact.filter(|fact| {
                     fact.enabled
@@ -937,6 +939,48 @@ mod installed_policy_tests {
         })
         .await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn busy_installation_keeps_resident_policies_and_observes_later_changes() {
+        let (dir, store, mut writer) = fixture("policy-busy");
+        let package_root = dir.join("policy-units");
+        reconcile_units(&mut writer, &package_root).unwrap();
+        let scope = EntityId::new();
+        let registry = Arc::new(PolicyRegistry::with_ledger(shenko_context_policy::WindowLedger::new(
+            Arc::new(shenko_context_policy::StoreWindowLog::new(Arc::clone(&store), scope)),
+        )));
+        let node_dir = dir.join("node");
+        let reader = Arc::new(Mutex::new(Node::open_inspect(&node_dir).unwrap().unwrap()));
+        let supervisor = Supervisor::new(RuntimeGeneration::default());
+        supervisor.spawn(shenko_context_policy::ContextPolicyHost, Arc::clone(&registry)).await.unwrap();
+        supervisor.spawn(shenko_subject::NativeChildPlugin, (Arc::clone(&store), RuntimeGeneration::default())).await.unwrap();
+        let _observers = spawn_installed_policies(&supervisor, PolicyHosts {
+            registry: Arc::clone(&registry),
+            notes: Arc::new(shenko_context_policy::StoreNotesJournal::new(Arc::clone(&store), scope)),
+            store,
+            node: Arc::clone(&reader),
+        }).await.unwrap();
+        let installed = registry.installed();
+        assert_eq!(installed.len(), catalog().len());
+        let lock = rusqlite::Connection::open(node_dir.join("node.sqlite3")).unwrap();
+        lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        // Observe a real read entering the locked database. Holding the exclusive
+        // transaction until that read returns forces its busy timeout to expire.
+        wait_for(|| reader.try_lock().is_none()).await;
+        tokio::task::spawn_blocking(move || drop(reader.lock())).await.unwrap();
+        assert_eq!(registry.installed(), installed);
+        lock.execute_batch("ROLLBACK").unwrap();
+        for (policy, _) in &installed {
+            set_enabled(&mut writer, &policy.id, false).unwrap();
+        }
+        wait_for(|| registry.installed().is_empty()).await;
+        for (policy, _) in &installed {
+            set_enabled(&mut writer, &policy.id, true).unwrap();
+        }
+        wait_for(|| installed.iter().all(|(policy, old)|
+            installed_epoch(&registry, &policy.id).is_some_and(|epoch| epoch > *old))).await;
+        supervisor.stop().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

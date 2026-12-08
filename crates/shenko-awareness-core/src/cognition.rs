@@ -31,6 +31,13 @@ use shenko_node::{
     AdoptionDecision, AdoptionEvidence, AdoptionMethod, Applicability, DependencySpec, Node,
     UnitDescriptor, UnitExport, UnitKind, UnitPackage, UnitRequest, UNIT_SCHEMA,
 };
+use shenko_kernel::services::CognitionProjectionHandle;
+use shenko_types::cognition::{
+    CAP_ATTENTION_POLICY, CAP_CHILD_ROLE_FRAME, CAP_IDLE_PERCEPTION, CAP_SUBJECT_FRAME,
+    CapabilityCandidate, CognitionAdoptionProjection, CognitionCall,
+    CognitionDependencyProjection, CognitionMetapackageProjection, CognitionProjection,
+    LIST_TOOL, READ_TOOL, TOOL_VERSION,
+};
 use shenko_types::object::Digest;
 
 use crate::perception::{
@@ -47,54 +54,6 @@ pub const MAX_PAGE_CARDS: usize = 32;
 pub const MAX_BODY_BYTES: usize = 16 * 1024;
 /// Maximum bytes of one authored package entry.
 pub const MAX_ENTRY_BYTES: usize = 64 * 1024;
-
-/// The native tool a reader calls to fetch one unit body at an exact version.
-pub const READ_TOOL: &str = "cognition.unit.read";
-/// The native tool a reader calls for one page of the discovery index.
-pub const LIST_TOOL: &str = "cognition.unit.list";
-/// The definition version of both native tools in this build.
-pub const TOOL_VERSION: u32 = 1;
-
-/// How a reader addresses the material behind the index.
-///
-/// The main subject reads a body by delegating a native task; a finite child
-/// calls the native tool its own delegation granted. The index itself is the
-/// same installed catalogue either way — main and children share every
-/// discoverable unit, while the role and the grant decide what each of them
-/// can execute.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CognitionCall {
-    /// The subject's own delegation syntax.
-    Delegate,
-    /// A finite child's granted native tools. Both grants travel separately:
-    /// a delegation may grant the exact-version read, the paginated index, or
-    /// only the index. The disclosure then never advertises a call the child
-    /// cannot make.
-    Tool { read: bool, list: bool },
-}
-
-impl CognitionCall {
-    /// Whether this reader can fetch one unit body at an exact version.
-    pub fn can_read(&self) -> bool {
-        match self {
-            CognitionCall::Delegate => true,
-            CognitionCall::Tool { read, .. } => *read,
-        }
-    }
-
-    /// Whether this reader can page the installed index.
-    pub fn can_list(&self) -> bool {
-        match self {
-            CognitionCall::Delegate => true,
-            CognitionCall::Tool { list, .. } => *list,
-        }
-    }
-
-    /// Whether this reader can make any call the index would name.
-    pub fn is_empty(&self) -> bool {
-        !self.can_read() && !self.can_list()
-    }
-}
 
 // ------------------------------------------------------------- metadata ---
 
@@ -534,31 +493,25 @@ pub fn seed_packages() -> Result<Vec<CognitionPackage>> {
 
 // ------------------------------------------------------- capabilities ----
 
-/// The capability contract the subject's own role frame is resolved
-/// against. the frame is a content unit the subject may revise,
-/// so the harness asks for a capability instead of naming a package.
-pub const CAP_SUBJECT_FRAME: &str = "cap.subject-frame";
-
-/// The capability contract for what the subject receives when no new
-/// external input arrived. idleness is a perception, not a
-/// command line.
-pub const CAP_IDLE_PERCEPTION: &str = "cap.idle-perception";
-
-/// The capability contract for the role frame a delegated child runs under.
+/// The capability contracts whose provider body the harness itself reads.
 ///
-/// the frame says what kind of worker the child is. It is the
-/// subject's to write — it can give different tasks different children — while
-/// the harness keeps the real protocol boundaries (the tool catalog, the reply
-/// grant, the budget).
-pub const CAP_CHILD_ROLE_FRAME: &str = "cap.child-role-frame";
+/// A revision that changes which version provides one of them changes what
+/// the subject's next step is built from, so it is a self-modification and
+/// leaves a reason-bearing attitude record
+/// (cognition-units spec §57.9).
+pub const HARNESS_READ_CAPABILITIES: [&str; 4] = [
+    CAP_SUBJECT_FRAME,
+    CAP_ATTENTION_POLICY,
+    CAP_IDLE_PERCEPTION,
+    CAP_CHILD_ROLE_FRAME,
+];
 
-/// The capability contract for the subject's own attention budget.
-///
-/// how many inputs one step reads, and how long the subject
-/// waits for more, are the subject's setting — not a constant the harness
-/// picked. The unit that provides this contract states the numbers; the
-/// harness keeps only the bounds that prevent starvation.
-pub const CAP_ATTENTION_POLICY: &str = "cap.attention-policy";
+/// Whether a version's declarations name a contract the harness reads.
+pub fn reads_harness_capability(provides: &[String]) -> bool {
+    provides
+        .iter()
+        .any(|name| HARNESS_READ_CAPABILITIES.contains(&name.as_str()))
+}
 
 /// The resolution of one capability contract against the installation.
 ///
@@ -578,7 +531,7 @@ pub enum CapabilityUnit {
     /// Nothing installed provides the capability.
     Absent,
     /// More than one distinct unit provides the capability.
-    Ambiguous { unit_ids: Vec<String> },
+    Ambiguous { candidates: Vec<CapabilityCandidate> },
 }
 
 impl CapabilityUnit {
@@ -621,9 +574,12 @@ impl CognitionCatalog {
                 })
             }
             _ => Ok(CapabilityUnit::Ambiguous {
-                unit_ids: providers
+                candidates: providers
                     .into_iter()
-                    .map(|unit| unit.unit_id.clone())
+                    .map(|unit| CapabilityCandidate {
+                        unit_id: unit.unit_id.clone(),
+                        revision: unit.revision.clone(),
+                    })
                     .collect(),
             }),
         }
@@ -698,6 +654,11 @@ pub struct CognitionCard {
     pub artifact_digest: String,
     pub title: String,
     pub capability_card: String,
+    /// Earlier archived cards did not record the descriptor's declarations or enable flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provides: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
     pub cues: Vec<String>,
     pub negative_cues: Vec<String>,
     pub applicability: Option<String>,
@@ -731,6 +692,9 @@ pub struct CognitionRead {
     pub current: bool,
     pub title: String,
     pub capability_card: String,
+    /// Declarations from this exact retained descriptor, when the reader recorded them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provides: Option<Vec<String>>,
     /// The intuition body, without the frontmatter.
     pub body: String,
     pub body_truncated: bool,
@@ -904,28 +868,37 @@ impl CognitionCatalog {
     /// nothing to disclose before it is read.
     pub fn cards(&self) -> Result<Vec<CognitionCard>> {
         let facts = self.facts()?;
-        self.cards_from(&facts)
+        self.cards_from(&facts, None)
     }
 
     /// The cards of one reading of the installation.
     fn cards_from(
         &self,
         facts: &[shenko_node::InstalledUnitFact],
+        provides: Option<&str>,
     ) -> Result<Vec<CognitionCard>> {
+        // Unversioned roles and topics are literal declarations. Typed contracts
+        // use the Node's name and major-version comparison, also used on install.
+        let contract = provides
+            .filter(|name| shenko_node::CapabilityContract::is_contract_ref(name) && name.contains('/'))
+            .map(shenko_node::CapabilityContract::parse)
+            .transpose()?;
         // Preparation owns source construction, reconciliation and archival.
         // The independently read installation selects the exact cache key;
         // a replacement cannot inherit its predecessor's observation.
         Ok(facts
             .iter()
+            .filter(|fact| match (&contract, provides) {
+                (Some(contract), _) => fact.descriptor.provides_contract(contract),
+                (_, Some(name)) => fact.descriptor.provides.iter().any(|declared| declared == name),
+                _ => true,
+            })
             .map(unit_from_fact)
             .filter(|unit| {
-                !unit.capability_card.is_empty()
-                    && matches!(
-                        unit.state,
-                        CognitionState::Enabled
-                            | CognitionState::Candidate
-                            | CognitionState::Adopted
-                    )
+                provides.is_some() || (!unit.capability_card.is_empty() && matches!(
+                    unit.state,
+                    CognitionState::Enabled | CognitionState::Candidate | CognitionState::Adopted
+                ))
             })
             .map(|unit| {
                 // A perception unit's card carries the observation this node
@@ -945,7 +918,9 @@ impl CognitionCatalog {
                     revision: unit.revision.clone(),
                     artifact_digest: unit.artifact_digest.clone(),
                     title: unit.title.clone(),
-                    capability_card: unit.capability_card.clone(),
+                    capability_card: unit.capability_card,
+                    provides: Some(unit.provides),
+                    enabled: Some(unit.enabled),
                     cues: unit.cues.clone(),
                     negative_cues: unit.negative_cues.clone(),
                     applicability: unit.applicability.clone(),
@@ -996,7 +971,7 @@ impl CognitionCatalog {
     pub fn render_index_at(&self, call: Option<CognitionCall>, rotation: u64) -> Result<String> {
         let facts = self.facts()?;
         let revision = revision_of(&facts)?;
-        let cards = self.cards_from(&facts)?;
+        let cards = self.cards_from(&facts, None)?;
         let total = cards.len();
         let start = if total == 0 { 0 } else { (rotation % total as u64) as usize };
         // The footer names the total, the revision and the exact next call.
@@ -1062,14 +1037,25 @@ impl CognitionCatalog {
     /// continues where the disclosure stopped never skips a card and never
     /// sees one twice.
     pub fn discovery(&self, start: usize, count: usize) -> Result<CognitionDiscovery> {
+        self.discovery_for(start, count, None)
+    }
+
+    /// With a declaration selector, include disabled providers and units with no
+    /// authored card. Their declaration and current enable state are distinct facts.
+    pub fn discovery_for(
+        &self,
+        start: usize,
+        count: usize,
+        provides: Option<&str>,
+    ) -> Result<CognitionDiscovery> {
         let count = count.clamp(1, MAX_PAGE_CARDS);
         let facts = self.facts()?;
         let revision = revision_of(&facts)?;
-        let cards = self.cards_from(&facts)?;
+        let cards = self.cards_from(&facts, provides)?;
         let total = cards.len();
         let start = start.min(total);
         let end = start.saturating_add(count).min(total);
-        let page = cards[start..end].to_vec();
+        let page: Vec<_> = cards.into_iter().skip(start).take(count).collect();
         let next_start = (end < total).then_some(end);
         Ok(CognitionDiscovery {
             catalog_revision: revision,
@@ -1103,7 +1089,8 @@ impl CognitionCatalog {
             enabled: content.enabled,
             current: content.current,
             title: metadata.title.clone(),
-            capability_card: metadata.capability_card.clone(),
+            capability_card: metadata.capability_card,
+            provides: Some(fact.descriptor.provides.clone()),
             body,
             body_truncated,
             entry_text,
@@ -1367,6 +1354,47 @@ impl CognitionCatalog {
             unit_id: unit_id.to_string(),
         })
     }
+
+    /// The exact retained bytes of one version, read from the installation
+    /// authority and digest-verified there.
+    ///
+    /// The content identity of a version is its artifact digest, so these are
+    /// the bytes a cognition content record of that version must carry.
+    pub fn version_bytes(
+        &self,
+        unit_id: &str,
+        revision: &str,
+        artifact_digest: &Digest,
+    ) -> Result<Vec<u8>> {
+        let node = self.node.lock();
+        ensure!(
+            node.retained_unit_fact(unit_id, revision, artifact_digest)?
+                .is_some(),
+            "unit '{unit_id}' has no retained revision '{revision}' with artifact {artifact_digest}"
+        );
+        node.unit_object_bytes(artifact_digest)
+    }
+
+    /// Return to a retained version of one unit, as a step appended to the
+    /// version chain.
+    ///
+    /// The installation authority owns the selection: it appends the step and
+    /// keeps every retained version, artifact and record
+    /// (cognition-units spec §51.4). Why the subject returns is
+    /// recorded as its attitude, not here.
+    pub fn rollback_version(
+        &self,
+        unit_id: &str,
+        revision: &str,
+        artifact_digest: &Digest,
+    ) -> Result<Value> {
+        let mut node = self.node.lock();
+        node.handle_unit_request(UnitRequest::RollbackVersion {
+            unit_id: unit_id.to_string(),
+            revision: revision.to_string(),
+            artifact_digest: artifact_digest.clone(),
+        })
+    }
 }
 
 // ------------------------------------------------------------- helpers -----
@@ -1433,6 +1461,21 @@ fn card_line(card: &CognitionCard, call: Option<CognitionCall>, now: DateTime<Ut
         card.kind.as_str(),
         card.capability_card
     );
+    if let Some(names) = &card.provides && !names.is_empty() {
+        line.push_str("（声明 ");
+        let start = line.len();
+        for (index, name) in names.iter().enumerate() {
+            if line.len() - start + name.len() > MAX_CARD_BYTES {
+                line.push_str(&format!("… 另 {} 项", names.len() - index));
+                break;
+            }
+            if index > 0 {
+                line.push_str(", ");
+            }
+            line.push_str(name);
+        }
+        line.push('）');
+    }
     if !card.cues.is_empty() {
         line.push_str(&format!("（何时想到：{}）", card.cues.join("；")));
     }
@@ -1763,6 +1806,57 @@ pub fn install_dir(catalog: &CognitionCatalog, package_root: &Path) -> Result<Ve
     Ok(installed)
 }
 
+impl CognitionProjection for CognitionCatalog {
+    fn disclosure_at(&self, step_no: u64) -> Result<Option<String>, String> {
+        self.disclosure_at(step_no)
+            .map(Some)
+            .map_err(|error| format!("{error:#}"))
+    }
+
+    fn metapackages(&self) -> Result<Vec<CognitionMetapackageProjection>, String> {
+        let units = self.units().map_err(|error| format!("{error:#}"))?;
+        Ok(units
+            .into_iter()
+            .filter(|unit| unit.is_metapackage() && unit.state != CognitionState::Superseded)
+            .map(|unit| CognitionMetapackageProjection {
+                unit_id: unit.unit_id,
+                revision: unit.revision,
+                artifact_digest: unit.artifact_digest,
+                state: unit.state.as_str().to_string(),
+                enabled: unit.enabled,
+                capability_card: unit.capability_card,
+                adoption: unit.adoption.map(|adoption| CognitionAdoptionProjection {
+                    stated_confidence: adoption.stated_confidence(),
+                    decision: adoption.decision,
+                    method: adoption.method,
+                    evidence_verified: adoption.evidence_verified,
+                    empirical: adoption.empirical,
+                    measurement: adoption.measurement,
+                }),
+                dependencies: unit
+                    .dependencies
+                    .into_iter()
+                    .map(|dependency| CognitionDependencyProjection {
+                        edge_id: dependency.edge_id,
+                        strength: dependency.strength,
+                        status: dependency.status,
+                        selected_unit_id: dependency.selected_unit_id,
+                        selected_revision: dependency.selected_revision,
+                        selected_artifact_digest: dependency.selected_artifact_digest,
+                        reason: dependency.reason,
+                    })
+                    .collect(),
+            })
+            .collect())
+    }
+
+    fn render_index(&self, call: CognitionCall) -> Result<Option<String>, String> {
+        self.render_index(Some(call))
+            .map(Some)
+            .map_err(|error| format!("{error:#}"))
+    }
+}
+
 impl Service for CognitionCatalog {
     const NAME: &'static str = "shenko.cognition.catalog";
 }
@@ -1790,6 +1884,10 @@ impl Plugin for CognitionCatalogHost {
 
     async fn apply(&self, ctx: Context, input: &Self::Input) -> Result<(), Self::ApplyError> {
         let _publication = ctx.provide(Arc::clone(input)).map_err(std::io::Error::other)?;
+        let projection = Arc::clone(input) as Arc<dyn CognitionProjection>;
+        let _projection = ctx
+            .provide(Arc::new(CognitionProjectionHandle(projection)))
+            .map_err(std::io::Error::other)?;
         Ok(())
     }
 }

@@ -1,6 +1,6 @@
 use axum::{
     body::Body,
-    extract::Path,
+    extract::{Extension, Path},
     http::{Response, StatusCode, header},
     response::Json,
 };
@@ -86,7 +86,34 @@ pub async fn react_dom_license_handler() -> Response<Body> {
 }
 
 pub async fn health_handler() -> Json<serde_json::Value> {
-    Json(json!({"status": "ok", "product": "Shenko", "version": "0.1.0"}))
+    health_response(shenko_kernel::resident_bytes())
+}
+
+pub async fn capacity_handler(
+    Extension(state): Extension<std::sync::Arc<crate::ws::WsState>>,
+) -> Json<serde_json::Value> {
+    let available = state.capacity.is_some();
+    let domains = state.capacity.as_ref()
+        .map(|registry| registry.capacity_diagnostics())
+        .unwrap_or_default();
+    Json(json!({
+        "schema_version": 1,
+        "status": if available { "ok" } else { "unavailable" },
+        "domains": domains,
+        "note": "empty domains means no live registry was attached; unknown capacity remains null, never zero or infinity",
+    }))
+}
+
+fn health_response(resident_bytes: Option<u64>) -> Json<serde_json::Value> {
+    Json(json!({
+        "status": "ok",
+        "product": "Shenko",
+        "version": "0.1.0",
+        "process_rss": {
+            "bytes": resident_bytes,
+            "source": resident_bytes.map(|_| "/proc/self/status:VmRSS"),
+        },
+    }))
 }
 
 /// The one served UI. Rust embeds only actual artifacts built from the pinned
@@ -105,3 +132,31 @@ const REACT_LICENSE: &str = include_str!("static/licenses/REACT-LICENSE");
 const REACT_DOM_LICENSE: &str = include_str!("static/licenses/REACT-DOM-LICENSE");
 
 include!(concat!(env!("OUT_DIR"), "/browser_modules.rs"));
+
+#[cfg(test)]
+mod resident_health_tests {
+    use super::*;
+
+    #[test]
+    fn reports_process_bytes_with_source_and_retains_unknown() {
+        let measured = health_response(Some(65536)).0;
+        assert_eq!(
+            measured["process_rss"],
+            json!({"bytes": 65536, "source": "/proc/self/status:VmRSS"})
+        );
+        let unknown = health_response(None).0;
+        assert_eq!(
+            unknown["process_rss"],
+            json!({"bytes": null, "source": null})
+        );
+    }
+
+    #[tokio::test]
+    async fn capacity_without_a_live_broker_is_unavailable_not_zero() {
+        let state = std::sync::Arc::new(crate::ws::WsState::new());
+        let Json(value) = capacity_handler(Extension(state)).await;
+        assert_eq!(value["status"], json!("unavailable"));
+        assert_eq!(value["domains"], json!([]));
+        assert!(value["note"].as_str().is_some_and(|note| note.contains("never zero")));
+    }
+}

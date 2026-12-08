@@ -48,6 +48,7 @@ mod runtime_subject;
 mod tool_install;
 mod update_control;
 mod update_runtime;
+mod version_service;
 pub mod workspace_tools;
 
 #[derive(Subcommand, Debug)]
@@ -396,3 +397,5 @@ pub fn run_owned(command: Command, data_dir: PathBuf) -> Result<()> {
 mod recovery_integration_tests;
 #[cfg(test)]
 mod reply_directive_tests;
+#[cfg(test)]
+mod notice_ingress_tests;

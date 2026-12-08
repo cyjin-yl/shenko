@@ -8,11 +8,15 @@ use shenko_context_policy::{
     Attempt, CONTRACT_VERSION, CallStatus, CommittedWindow, HistoryItem, HistorySource, ItemKind, ItemRef, ModelCaps,
     Projected, StorageError, StoreHistory, VisionCaps, estimate_tokens,
 };
+use shenko_kernel::hooks::HookSnapshot;
 use shenko_store::{Store, SubjectContextRef, SubjectHistoryInput};
 use shenko_types::{error::ShenkoError, ids::EntityId, object::Digest, task::TaskResult};
 
 use shenko_types::inbox::{InboxEvent, InboxEventKind};
-use crate::loop_runner::{SubjectLoopState, stable_system_prompt, system_prompt_suffix};
+use crate::cognition_hooks::{CognitionDecisions, resolve_cognition};
+use crate::loop_runner::{
+    SubjectLoopState, stable_system_prompt_with_frame, system_prompt_suffix,
+};
 
 #[path = "subject_attachment.rs"]
 mod subject_attachment;
@@ -1446,6 +1450,7 @@ struct WindowRequest<'a> {
     caps: Option<&'a ModelCaps>,
     preparation_caps: Option<&'a ModelCaps>,
     trigger: u32,
+    input_limit: Option<u32>,
     additional: bool,
 }
 
@@ -1459,7 +1464,7 @@ fn select_context_window(
     request: WindowRequest<'_>,
     mut recompactions: u32,
 ) -> Result<WindowSelection, ShenkoError> {
-    let WindowRequest { native_history_reasoning, boundary, caps, preparation_caps, trigger: trigger_budget_input_tokens, additional } = request;
+    let WindowRequest { native_history_reasoning, boundary, caps, preparation_caps, trigger: trigger_budget_input_tokens, input_limit, additional } = request;
     let Some(caps) = caps else {
         return Ok(WindowSelection {
             selection: ContextSelection::Unavailable {
@@ -1474,6 +1479,13 @@ fn select_context_window(
     registry
         .observe_pressure(caps, trigger_budget_input_tokens)
         .map_err(storage)?;
+    if let Some(available) = input_limit.filter(|limit| trigger_budget_input_tokens > *limit)
+        && let Some(policy_revision) = registry.revision_if_empty()
+    {
+        return Err(ShenkoError::ContextPoliciesMissing {
+            projected: trigger_budget_input_tokens, available, policy_revision,
+        });
+    }
     // Keep a completed owned worker until its candidate is needed; publication
     // and adoption below share its exact execution baseline in this call.
     if !additional && !registry.needs_preparation(caps, trigger_budget_input_tokens) {
@@ -1955,7 +1967,7 @@ pub(super) fn prepare_corrected_context(
             if additional { tighten_history_budget(&mut preparation_caps, budget, immutable, limit); }
             let selected = select_context_window(state, &history, &mut window, WindowRequest {
                 native_history_reasoning: parent_layout.native_history_reasoning,
-                boundary, caps: Some(caps), preparation_caps: Some(&preparation_caps), trigger: budget, additional,
+                boundary, caps: Some(caps), preparation_caps: Some(&preparation_caps), trigger: budget, input_limit: Some(limit), additional,
             }, recompactions)?;
             selection = selected.selection;
             recompactions = selected.recompactions;
@@ -2057,9 +2069,27 @@ fn obligation_frontier_text(frontier: &shenko_store::subject_state::ObligationFr
     Ok(text)
 }
 
+#[cfg(test)]
 pub(super) fn prepare_context(
     state: &mut SubjectLoopState,
     events: &[InboxEvent],
+) -> Result<Option<PreparedContextInput>, ShenkoError> {
+    prepare_context_inner(state, events, &CognitionDecisions::default())
+}
+
+pub(super) async fn prepare_context_with_hooks(
+    state: &mut SubjectLoopState,
+    events: &[InboxEvent],
+    hooks: Option<&HookSnapshot>,
+) -> Result<Option<PreparedContextInput>, ShenkoError> {
+    let decisions = resolve_cognition(hooks).await;
+    prepare_context_inner(state, events, &decisions)
+}
+
+fn prepare_context_inner(
+    state: &mut SubjectLoopState,
+    events: &[InboxEvent],
+    decisions: &CognitionDecisions,
 ) -> Result<Option<PreparedContextInput>, ShenkoError> {
     // Observe the durable cap before taking this new S0 snapshot. New input is
     // evidence for the model, not an automatic semantic-wait exit.
@@ -2086,7 +2116,10 @@ pub(super) fn prepare_context(
     }
     // 该 Planned 步重新投影时，已耐久暂存的原件仍占本轮席位。
     // 后到的消息留在入站队列，避免每次等待压缩都给同一步再加一整批。
-    let remaining = state.attention_budget().max_events_per_step.saturating_sub(originals.len());
+    let remaining = state
+        .attention_budget_with(decisions.attention.as_ref())
+        .max_events_per_step
+        .saturating_sub(originals.len());
     let mut pending = std::collections::HashMap::new();
     let mut inputs = Vec::new();
     for event in events {
@@ -2117,9 +2150,12 @@ pub(super) fn prepare_context(
     // Unit bodies never travel whole; the model reads the body it actually
     // wants at an exact version through cognition.unit.read.
     let awareness: Vec<String> = state
-        .awareness
-        .as_ref()
-        .map(|catalog| catalog.disclosure_at(state.step.step_no).map(|text| vec![text]))
+        .cognition_projection()
+        .map(|projection| {
+            projection
+                .disclosure_at(state.step.step_no)
+                .map(|text| text.into_iter().collect())
+        })
         .transpose()
         .map_err(|error| {
             ShenkoError::storage(format!("cognition disclosure failed: {error:#}"))
@@ -2135,9 +2171,15 @@ pub(super) fn prepare_context(
     // The once-per-window reminder is READ here and answered by the commit of
     // the request that carries it. Reading it twice is idempotent.
     state.pending_reminder = state.context_registry.pending_rollover_reminder();
-    let mut system_prompt = stable_system_prompt(state);
+    let frame = state.subject_frame_with(decisions.frame.as_ref());
+    let mut system_prompt = stable_system_prompt_with_frame(state, frame.as_deref());
     let stable_prefix_len = system_prompt.len();
     system_prompt.push_str(&system_prompt_suffix(state, &awareness, &[]));
+    system_prompt.push_str(&state.cognition_ambiguity_text([
+        decisions.frame.as_ref(),
+        decisions.idle.as_ref(),
+        decisions.attention.as_ref(),
+    ]));
     system_prompt.push_str(&attitude_application.text);
     // Leave three quarters of the remaining known input budget to raw input,
     // recovery controls and working history. The normal final budget check
@@ -2201,7 +2243,7 @@ pub(super) fn prepare_context(
     // The idle observation is content too: the installed unit
     // that provides `cap.idle-perception` words what "no new input" means to
     // this subject. The compiled sentence stays as the fallback.
-    let idle_text = state.idle_perception();
+    let idle_text = state.idle_perception_with(decisions.idle.as_ref());
     let turn_boundary = if !recovered.is_empty() && state.require_output_end {
         format!("{FRESH_TURN_BOUNDARY}\n写完可见正文和本轮所有控制行后，最后单独一行写 {} 表示已经写完。结束行从行首开始，放在代码块和引用之外。", crate::output::TURN_END)
     } else {
@@ -2280,7 +2322,7 @@ pub(super) fn prepare_context(
                 Some(tighter)
             } else { None };
             let selected = select_context_window(state, &history, &mut window, WindowRequest {
-                native_history_reasoning, boundary, caps: caps.as_ref(), preparation_caps: preparation_caps.as_ref(), trigger, additional: preparation_caps.is_some(),
+                native_history_reasoning, boundary, caps: caps.as_ref(), preparation_caps: preparation_caps.as_ref(), trigger, input_limit: limit, additional: preparation_caps.is_some(),
             }, recompactions)?;
             selection = selected.selection;
             recompactions = selected.recompactions;

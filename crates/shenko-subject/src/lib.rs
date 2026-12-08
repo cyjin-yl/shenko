@@ -5,6 +5,7 @@ pub mod dispatch;
 pub mod inbox;
 mod attitude_application;
 mod authored_controls;
+mod cognition_hooks;
 mod context_projection;
 pub mod loop_runner;
 pub mod outbox;

@@ -80,6 +80,8 @@
 
 这一步改变了提示文本到达模型的路径，按[本地模型行为验收](local-model-behavior.md)复测。
 
+**实现状态（2026-12-08）。** 四个 Decide 点已由 `shenko-awareness-core` 注册并在插件退出时撤回；主体与 child 在各自执行边界租用钩子图快照。角色、空闲、注意力和 child 角色框不再直接读取 `CognitionCatalog`，`shenko-subject → shenko-awareness-core` 生产依赖已移除。原生回归覆盖单提供者角色框与改版后的 `profile_digest`、空闲观察、双提供者歧义披露、注意力夹取及 child 角色框。真实模型行为验收仍为 pending，不能据此声称第 3 步的模型行为已通过。
+
 ### 第 4 步：只留一个收集点
 
 对应[内核 7](../specs/kernel.md#kernel-7)。可与第 3 步并行。

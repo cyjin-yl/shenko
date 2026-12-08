@@ -396,6 +396,10 @@ impl MemoryBackend for StoreMemoryBackend {
                     kind: shenko_types::subject::MemoryIntentKind::Forget,
                     scope: request.scope.clone(),
                     content_ref: None,
+                    supersedes_entry_id: None,
+                    knowledge_kind: None,
+                    applicability: None,
+                    sources: Vec::new(),
                 },
                 target,
             )

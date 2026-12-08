@@ -24,6 +24,12 @@ use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInv
 use shenko_types::{
     commit::CommitRef,
     contacts::*,
+    effect::{
+        CancelContract, CheckpointContract, CompensationContract, EffectActionKind,
+        EffectContract, EffectContractBuilder, GuaranteeBasis, IdempotencyGuarantee,
+        LifecycleContract, ResourceAccess,
+    },
+    error::ShenkoError,
     evidence::{DecodeStatus, EvidenceReceipt},
     ids::*,
     object::*,
@@ -587,6 +593,7 @@ fn claim_json(claim: &PersonClaim) -> serde_json::Value {
     serde_json::json!({
         "claim_id": claim.claim_id,
         "slot_id": claim.slot_id,
+        "person_id": claim.person_id,
         "kind": claim.kind.as_str(),
         "claim_key": claim.claim_key,
         "revision": claim.revision,
@@ -603,7 +610,7 @@ fn claim_json(claim: &PersonClaim) -> serde_json::Value {
 fn display_name_of(view: &PersonView) -> Option<String> {
     view.claims
         .iter()
-        .find(|c| c.kind == PersonClaimKind::Profile)
+        .find(|c| c.kind == PersonClaimKind::Profile && c.person_id == view.person_id)
         .and_then(|c| {
             c.payload
                 .get("display_name")
@@ -1075,6 +1082,40 @@ impl PersonDirectoryHandler {
         }
     }
 
+    /// The typed failure the subject can act on.
+    ///
+    /// A contacts protocol error keeps its own code, scope, retry strategy and
+    /// details: the contract requires a typed failure that names the current
+    /// owner of a merged person or the unknown slot, and a single opaque code
+    /// would leave the subject unable to record against the right person.
+    /// Anything that is not a typed protocol error stays a query failure.
+    fn failure(error: &anyhow::Error) -> serde_json::Value {
+        let protocol = error
+            .downcast_ref::<ShenkoError>()
+            .and_then(|error| match error {
+                ShenkoError::Protocol(protocol) => Some(protocol),
+                _ => None,
+            });
+        match protocol {
+            Some(protocol) => serde_json::json!({
+                "schema_version": 1,
+                "status": "failed",
+                "error": {
+                    "code": protocol.code,
+                    "scope": protocol.scope,
+                    "retry": protocol.retry,
+                    "message": format!("{error:#}"),
+                    "details": protocol.details,
+                },
+            }),
+            None => serde_json::json!({
+                "schema_version": 1,
+                "status": "failed",
+                "error": { "code": "person_directory_query_failed", "message": format!("{error:#}") },
+            }),
+        }
+    }
+
     fn observe(
         &self,
         operation: &OperationRecord,
@@ -1084,14 +1125,7 @@ impl PersonDirectoryHandler {
     ) -> Result<OperationRecord> {
         let (result, mut outcome) = match self.query(agent_id, frozen) {
             Ok((value, outcome)) => (value, outcome),
-            Err(error) => (
-                serde_json::json!({
-                    "schema_version": 1,
-                    "status": "failed",
-                    "error": { "code": "person_directory_query_failed", "message": format!("{error:#}") },
-                }),
-                OperationOutcome::Failed,
-            ),
+            Err(error) => (Self::failure(&error), OperationOutcome::Failed),
         };
         let bytes = serde_json::to_vec(&result)?;
         let raw = self.seal_bytes(&bytes, "person-directory-observation")?;
@@ -1183,6 +1217,46 @@ impl NativeTaskHandler for PersonDirectoryHandler {
                     .into(),
             ),
         })
+    }
+
+    fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
+        let descriptor = self.descriptor()?;
+        Ok(vec![EffectContractBuilder::new(
+            descriptor.implementation_ref.plugin_id,
+            descriptor.implementation(),
+            "person.directory.v1",
+            descriptor.definition_version,
+        )
+        .resource("person_directory", "local_identity_claims", ResourceAccess::ReadWrite)
+        .action(EffectActionKind::Cancel)
+        .action(EffectActionKind::Compensate)
+        .idempotency(IdempotencyGuarantee::BestEffort)
+        .cancel(CancelContract {
+            can_cancel_before_start: true,
+            can_cancel_in_flight: false,
+            cancel_confirms_stopped: false,
+            may_have_partial_effect: true,
+        })
+        .compensation(CompensationContract {
+            compensation_operation: "person.directory.v1".into(),
+            preconditions: vec!["the original merge and both person identities are still known".into()],
+            may_fail: true,
+            leaves_traces: true,
+        })
+        .checkpoint(CheckpointContract {
+            capturable: vec!["frozen input and committed receipts".into()],
+            excluded: vec!["the append-only person claim history".into()],
+            coordinated: false,
+            consistency: "receipt evidence only".into(),
+        })
+        .lifecycle(LifecycleContract {
+            on_upgrade: "in-flight local writes are not replayed; original receipts stay queryable".into(),
+            on_uninstall: "new calls are withdrawn; person claims and history remain in the ledger".into(),
+            on_crash: "reconcile the original idempotent write; never mint a verified binding or admin grant".into(),
+            receipt_readable_after_removal: true,
+        })
+        .basis(GuaranteeBasis::ClaimOnly)
+        .build()])
     }
 
     async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {

@@ -317,9 +317,9 @@ pub struct PersonClaimInput {
     pub confidence: Confidence,
     pub state: PersonClaimState,
     pub scope: ClaimScope,
-    /// Explicit slot identity. `None` derives a globally unique slot from
-    /// `(kind, claim_key)`; pass one when the key may legitimately exist for
-    /// more than one person (for example a shared nickname).
+    /// Profiles default to the person's profile slot. Other kinds default to
+    /// an agent-wide slot for `(kind, claim_key)`. Supply a person-specific
+    /// slot for facts such as a nickname that several people can share.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot_id: Option<EntityId>,
 }

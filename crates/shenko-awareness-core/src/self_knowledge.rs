@@ -7,10 +7,12 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, debug};
 use shenko_types::capabilities::ChannelCapabilities;
 use shenko_types::ids::EntityId;
+use shenko_types::object::{Digest, VersionedRef};
 use shenko_types::agent::AgentCapability;
 use chrono::{DateTime, Utc};
 use std::collections::HashSet;
 use std::path::{Component, Path};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Maximum number of files the source index covers.
 const MAX_INDEXED_FILES: usize = 160;
@@ -86,10 +88,90 @@ impl ResourceStatus {
     }
 }
 
+/// The fact status of one self-knowledge answer item.
+///
+/// Installation, enablement and observation are separate facts. A registered
+/// capability is not reported as observed until the runtime has probed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelfItemStatus {
+    Planned,
+    Candidate,
+    Installed,
+    Enabled,
+    Observed,
+    Unknown,
+}
+
+impl SelfItemStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SelfItemStatus::Planned => "planned",
+            SelfItemStatus::Candidate => "candidate",
+            SelfItemStatus::Installed => "installed",
+            SelfItemStatus::Enabled => "enabled",
+            SelfItemStatus::Observed => "observed",
+            SelfItemStatus::Unknown => "unknown",
+        }
+    }
+}
+
+/// The exact generation and content identities one self-knowledge answer used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfAnchor {
+    pub generation: String,
+    pub artifact_digest: Option<String>,
+    pub source_digest: Option<String>,
+    pub plugin_lock_digest: Option<String>,
+    pub docs_digest: Option<String>,
+    pub state_revision: String,
+}
+
+/// A target whose facts a self-knowledge answer may use.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SelfTarget {
+    #[default]
+    Active,
+    Generation { id: String },
+    Candidate { id: String },
+    Source { revision: String },
+}
+
+/// One honest gap in a self-knowledge answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfMissing {
+    pub kind: String,
+    pub reason: String,
+}
+
+/// The installed contract facts of one native capability.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelfContractRecord {
+    pub capability_id: String,
+    pub contract_digest: String,
+    pub contract: String,
+    pub implementation: VersionedRef,
+    pub documentation: Vec<String>,
+    pub recovery: Vec<String>,
+    pub conformance_cases: Vec<String>,
+}
+
+/// One resolved target and the exact resources it admits.
+#[derive(Debug, Clone)]
+pub struct SelfTargetResolution {
+    pub anchor: SelfAnchor,
+    pub resources: Vec<SelfResource>,
+    pub missing: Vec<SelfMissing>,
+}
+
 /// SelfKnowledgeProvider — answers "how do I work, why this way, is X enabled"
 pub struct SelfKnowledgeProvider {
     resources: RwLock<Vec<SelfResource>>,
     build_manifest: RwLock<BuildManifest>,
+    state_revision: AtomicU64,
+    generation_revision: AtomicU64,
+    contracts: RwLock<Vec<SelfContractRecord>>,
     /// The native finite-child definitions this instance actually registered.
     native_definitions: RwLock<Vec<(String, u32)>>,
     /// The cognition units this instance actually installed.
@@ -137,6 +219,9 @@ impl SelfKnowledgeProvider {
         let provider = Self {
             resources: RwLock::new(vec![]),
             build_manifest: RwLock::new(manifest),
+            state_revision: AtomicU64::new(1),
+            generation_revision: AtomicU64::new(1),
+            contracts: RwLock::new(vec![]),
             native_definitions: RwLock::new(vec![]),
             cognition_units: RwLock::new(vec![]),
             agent_capabilities: RwLock::new(vec![]),
@@ -240,6 +325,21 @@ impl SelfKnowledgeProvider {
         } else {
             resources.push(resource);
         }
+        self.bump_state();
+    }
+
+    fn bump_state(&self) {
+        self.state_revision.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The monotonic revision of this provider's installed facts.
+    pub fn state_revision(&self) -> u64 {
+        self.state_revision.load(Ordering::SeqCst)
+    }
+
+    /// The monotonic revision of active-generation changes.
+    pub fn generation_revision(&self) -> u64 {
+        self.generation_revision.load(Ordering::SeqCst)
     }
 
     /// Record what this instance actually installed, R124.
@@ -338,10 +438,15 @@ impl SelfKnowledgeProvider {
             content.push_str("\n- （无）");
         }
         for capability in &agent_capabilities {
-            let state = if capability.enabled { "启用" } else { "停用" };
+            let state = if capability.enabled { "可发现" } else { "不可发现" };
+            let verified = match &capability.model_verification {
+                shenko_types::plugin_runtime::ModelVerification::Unverified => "未做模型可用性验证".to_string(),
+                shenko_types::plugin_runtime::ModelVerification::Verified { evidence_ref, rubric_version } =>
+                    format!("模型可用性验证 rubric={rubric_version} evidence={}:{}", evidence_ref.locator, evidence_ref.digest),
+            };
             content.push_str(&format!(
-                "\n- {}@{}（{state}）— {}",
-                capability.capability_id, capability.version, capability.description
+                "\n- {}@{}（{state}；health={}；{verified}）— {}",
+                capability.capability_id, capability.version, capability.health.as_str(), capability.description
             ));
         }
         content.push_str("\n\n已安装通道的真实能力（插件自己的声明；false 表示不承诺该动作，不是平台也许接受）：");
@@ -418,6 +523,8 @@ impl SelfKnowledgeProvider {
         }
         let mut manifest = self.build_manifest.write();
         manifest.generation = new_generation.to_string();
+        self.generation_revision.fetch_add(1, Ordering::SeqCst);
+        self.bump_state();
         debug!("self-knowledge invalidated for generation {}", new_generation);
     }
 
@@ -484,6 +591,7 @@ impl SelfKnowledgeProvider {
                 cached_at: Utc::now(),
                 status: ResourceStatus::Unknown,
             });
+            self.bump_state();
             return Ok(0);
         }
         collect_indexed(root, &root.join("docs"), &mut entries);
@@ -541,12 +649,175 @@ impl SelfKnowledgeProvider {
             cached_at: Utc::now(),
             status: ResourceStatus::Current,
         });
+        self.bump_state();
         Ok(indexed)
+    }
+
+    /// The exact content identities used by one answer.
+    pub fn anchor(&self) -> SelfAnchor {
+        loop {
+            let revision = self.state_revision();
+            let manifest = self.manifest();
+            let (docs_digest, source_digest) = {
+                let resources = self.resources.read();
+                let mut docs: Vec<_> = resources
+                    .iter()
+                    .filter(|resource| matches!(resource.kind, SelfResourceKind::Docs | SelfResourceKind::Design))
+                    .map(|resource| (resource.uri.as_str(), resource.content.as_str()))
+                    .collect();
+                docs.sort();
+                let mut sources: Vec<_> = resources
+                    .iter()
+                    .filter(|resource| resource.kind == SelfResourceKind::Source)
+                    .filter_map(|resource| {
+                        resource.artifact_digest.as_ref().map(|digest| (resource.uri.as_str(), digest.as_str()))
+                    })
+                    .collect();
+                sources.sort();
+                let docs_digest = (!docs.is_empty())
+                    .then(|| serde_json::to_vec(&docs).ok().map(|bytes| Digest::blake3(&bytes).0))
+                    .flatten();
+                let source_digest = (!sources.is_empty())
+                    .then(|| serde_json::to_vec(&sources).ok().map(|bytes| Digest::blake3(&bytes).0))
+                    .flatten();
+                (docs_digest, source_digest)
+            };
+            if self.state_revision() != revision {
+                continue;
+            }
+            return SelfAnchor {
+                generation: manifest.generation,
+                artifact_digest: (!manifest.artifact_digest.is_empty()).then_some(manifest.artifact_digest),
+                source_digest,
+                plugin_lock_digest: serde_json::to_vec(&manifest.plugin_lock)
+                    .ok()
+                    .map(|bytes| Digest::blake3(&bytes).0),
+                docs_digest,
+                state_revision: revision.to_string(),
+            };
+        }
+    }
+
+    /// Resolve a target without blending another generation's facts into it.
+    pub fn resolve_target(&self, target: &SelfTarget) -> SelfTargetResolution {
+        loop {
+            let before = self.state_revision();
+            let anchor = self.anchor();
+            let resources = self.resources.read().clone();
+            if self.state_revision() != before {
+                continue;
+            }
+            return match target {
+            SelfTarget::Active => SelfTargetResolution { anchor, resources, missing: vec![] },
+            SelfTarget::Generation { id } if id == &anchor.generation => {
+                SelfTargetResolution { anchor, resources, missing: vec![] }
+            }
+            SelfTarget::Generation { id } => {
+                let mut target_anchor = anchor;
+                target_anchor.generation = id.clone();
+                target_anchor.artifact_digest = None;
+                target_anchor.source_digest = None;
+                target_anchor.plugin_lock_digest = None;
+                target_anchor.docs_digest = None;
+                SelfTargetResolution {
+                    anchor: target_anchor,
+                    resources: vec![],
+                    missing: vec![SelfMissing {
+                        kind: "generation".into(),
+                        reason: format!("generation '{id}' is not retained by this self-knowledge provider"),
+                    }],
+                }
+            }
+            SelfTarget::Candidate { id } => {
+                let resources: Vec<_> = resources
+                    .into_iter()
+                    .filter(|resource| {
+                        resource.status == ResourceStatus::Candidate
+                            || resource.applicable_version.as_deref() == Some(id.as_str())
+                    })
+                    .collect();
+                let missing = if resources.is_empty() {
+                    vec![SelfMissing { kind: "candidate".into(), reason: format!("candidate '{id}' has no installed self-knowledge resources") }]
+                } else { vec![] };
+                SelfTargetResolution { anchor, resources, missing }
+            }
+            SelfTarget::Source { revision } => {
+                let resources: Vec<_> = resources
+                    .into_iter()
+                    .filter(|resource| resource.source_revision.as_deref() == Some(revision.as_str()))
+                    .collect();
+                let missing = if resources.is_empty() {
+                    vec![SelfMissing { kind: "source".into(), reason: format!("source revision '{revision}' has no indexed self-knowledge resources") }]
+                } else { vec![] };
+                SelfTargetResolution { anchor, resources, missing }
+            }
+            };
+        }
+    }
+
+    /// The fact status of a resource, without deriving observation from install.
+    pub fn resource_status(&self, resource: &SelfResource) -> SelfItemStatus {
+        if let Some(capability_id) = resource.uri.strip_prefix("self://runtime/contracts/") {
+            return self.capability_status(capability_id);
+        }
+        match resource.status {
+            ResourceStatus::Candidate => SelfItemStatus::Candidate,
+            ResourceStatus::Unknown => SelfItemStatus::Unknown,
+            ResourceStatus::Current if resource.kind == SelfResourceKind::Runtime => SelfItemStatus::Observed,
+            ResourceStatus::Current | ResourceStatus::Stale => SelfItemStatus::Installed,
+        }
+    }
+
+    /// Installed, enabled and observed are separate capability facts.
+    pub fn capability_status(&self, capability_id: &str) -> SelfItemStatus {
+        let capabilities = self.agent_capabilities.read();
+        if let Some(capability) = capabilities.iter().find(|item| item.capability_id == capability_id) {
+            if capability.health != shenko_types::plugin_runtime::ProviderHealth::Installed {
+                return SelfItemStatus::Observed;
+            }
+            return if capability.enabled { SelfItemStatus::Enabled } else { SelfItemStatus::Installed };
+        }
+        if self.contracts.read().iter().any(|contract| contract.capability_id == capability_id) {
+            SelfItemStatus::Installed
+        } else {
+            SelfItemStatus::Unknown
+        }
+    }
+
+    /// Install the contract facts derived from the live native registry.
+    pub fn install_contracts(&self, contracts: &[SelfContractRecord]) {
+        *self.contracts.write() = contracts.to_vec();
+        let revision = self.build_manifest.read().source_revision.clone();
+        let mut resources = self.resources.write();
+        resources.retain(|resource| !resource.uri.starts_with("self://runtime/contracts/"));
+        for contract in contracts {
+            let content = serde_json::to_string_pretty(contract).unwrap_or_default();
+            resources.push(SelfResource {
+                resource_id: EntityId::new(),
+                kind: SelfResourceKind::Runtime,
+                uri: contract.contract.clone(),
+                title: format!("{} contract", contract.capability_id),
+                content,
+                source_revision: Some(revision.clone()),
+                artifact_digest: Some(contract.implementation.artifact.digest.0.clone()),
+                doc_revision: None,
+                applicable_version: None,
+                cached_at: Utc::now(),
+                status: ResourceStatus::Current,
+            });
+        }
+        self.bump_state();
+    }
+
+    /// Read one installed capability contract.
+    pub fn contract(&self, capability_id: &str) -> Option<SelfContractRecord> {
+        self.contracts.read().iter().find(|contract| contract.capability_id == capability_id).cloned()
     }
 
     /// Update build manifest
     pub fn update_manifest(&self, manifest: BuildManifest) {
         *self.build_manifest.write() = manifest;
+        self.bump_state();
     }
 
     /// Get current build manifest
@@ -665,5 +936,161 @@ fn collect_crate_entries(root: &Path, entries: &mut Vec<(String, SelfResourceKin
                 entries.push((relative, SelfResourceKind::Source, path.to_string_lossy().into_owned()));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod capability_state_tests {
+    use super::*;
+    use shenko_types::agent::AgentCapability;
+    use shenko_types::object::{ArtifactRef, Digest, ObjectRef, SchemaRef, VersionedRef};
+    use shenko_types::plugin_runtime::{ModelVerification, ProviderHealth};
+
+    fn evidence() -> ObjectRef {
+        let digest = Digest::blake3(b"model-verification-evidence");
+        ObjectRef {
+            digest: digest.clone(),
+            bytes: 1,
+            media_type: "application/json".into(),
+            store_namespace: "test".into(),
+            locator: "evidence:rubric".into(),
+            codec: SchemaRef {
+                name: "model-verification-v1".into(),
+                major: 1,
+                digest,
+            },
+        }
+    }
+
+    fn contract(capability_id: &str) -> SelfContractRecord {
+        let digest = Digest::blake3(capability_id.as_bytes());
+        SelfContractRecord {
+            capability_id: capability_id.into(),
+            contract_digest: digest.0.clone(),
+            contract: format!("self://runtime/contracts/{capability_id}"),
+            implementation: VersionedRef {
+                artifact: ArtifactRef { digest: digest.clone(), locator: format!("native:{capability_id}") },
+                symbol: format!("{capability_id}.execute"),
+                schema: SchemaRef { name: format!("{capability_id}-v1"), major: 1, digest },
+            },
+            documentation: vec![],
+            recovery: vec![],
+            conformance_cases: vec![],
+        }
+    }
+
+    #[test]
+    fn anchor_changes_with_generation_and_installed_state() {
+        let provider = SelfKnowledgeProvider::new("source-revision", "spec-1");
+        provider.install_manifest_resource();
+        let first = provider.anchor();
+        assert_eq!(first.generation, "seed");
+        assert!(first.artifact_digest.is_none());
+        assert!(first.source_digest.is_none());
+        assert!(first.plugin_lock_digest.is_some());
+        assert!(first.docs_digest.is_some());
+
+        provider.invalidate_on_generation_change("generation-2");
+        let second = provider.anchor();
+        assert_eq!(second.generation, "generation-2");
+        assert_ne!(first.state_revision, second.state_revision);
+        assert!(provider.generation_revision() > 1);
+
+        let mut manifest = provider.manifest();
+        manifest.artifact_digest = "artifact-generation-2".into();
+        provider.update_manifest(manifest);
+        let third = provider.anchor();
+        assert_eq!(third.artifact_digest.as_deref(), Some("artifact-generation-2"));
+        assert_ne!(second.state_revision, third.state_revision);
+    }
+
+    #[test]
+    fn capability_status_separates_installed_enabled_and_observed() {
+        let provider = SelfKnowledgeProvider::new("source-revision", "spec-1");
+        provider.install_contracts(&[contract("test.capability")]);
+        assert_eq!(provider.capability_status("test.capability"), SelfItemStatus::Installed);
+
+        let mut capability = AgentCapability {
+            capability_id: "test.capability".into(),
+            version: "1".into(),
+            description: "test capability".into(),
+            plugin_ref: None,
+            enabled: true,
+            health: ProviderHealth::Installed,
+            model_verification: ModelVerification::Unverified,
+        };
+        provider.install_agent_capabilities(&[capability.clone()]);
+        assert_eq!(provider.capability_status("test.capability"), SelfItemStatus::Enabled);
+
+        capability.health = ProviderHealth::Healthy;
+        provider.install_agent_capabilities(&[capability.clone()]);
+        assert_eq!(provider.capability_status("test.capability"), SelfItemStatus::Observed);
+
+        capability.enabled = false;
+        capability.health = ProviderHealth::Installed;
+        provider.install_agent_capabilities(&[capability]);
+        assert_eq!(provider.capability_status("test.capability"), SelfItemStatus::Installed);
+        assert_eq!(provider.capability_status("absent.capability"), SelfItemStatus::Unknown);
+    }
+
+    #[test]
+    fn target_resolution_does_not_blend_unavailable_generations() {
+        let provider = SelfKnowledgeProvider::new("source-revision", "spec-1");
+        provider.install_resource(SelfResource {
+            resource_id: EntityId::new(),
+            kind: SelfResourceKind::Design,
+            uri: "self://design/candidate".into(),
+            title: "candidate".into(),
+            content: "candidate".into(),
+            source_revision: Some("candidate-revision".into()),
+            artifact_digest: None,
+            doc_revision: None,
+            applicable_version: Some("candidate-1".into()),
+            cached_at: Utc::now(),
+            status: ResourceStatus::Candidate,
+        });
+        let candidate = provider.resolve_target(&SelfTarget::Candidate { id: "candidate-1".into() });
+        assert_eq!(candidate.resources.len(), 1);
+        assert!(candidate.missing.is_empty());
+        let source = provider.resolve_target(&SelfTarget::Source { revision: "candidate-revision".into() });
+        assert_eq!(source.resources.len(), 1);
+        let unavailable = provider.resolve_target(&SelfTarget::Generation { id: "not-retained".into() });
+        assert!(unavailable.resources.is_empty());
+        assert_eq!(unavailable.missing[0].kind, "generation");
+    }
+
+    #[test]
+    fn capability_index_separates_health_discovery_and_model_evidence() {
+        let provider = SelfKnowledgeProvider::new("test-revision", "test-spec");
+        provider.install_agent_capabilities(&[AgentCapability {
+            capability_id: "test.capability".into(),
+            version: "1".into(),
+            description: "test capability".into(),
+            plugin_ref: None,
+            enabled: true,
+            health: ProviderHealth::Healthy,
+            model_verification: ModelVerification::Unverified,
+        }]);
+        let content = provider.get("self://runtime/capabilities").unwrap().content;
+        assert!(content.contains("可发现"));
+        assert!(content.contains("health=healthy"));
+        assert!(content.contains("未做模型可用性验证"));
+
+        provider.install_agent_capabilities(&[AgentCapability {
+            capability_id: "test.capability".into(),
+            version: "1".into(),
+            description: "test capability".into(),
+            plugin_ref: None,
+            enabled: false,
+            health: ProviderHealth::Degraded,
+            model_verification: ModelVerification::Verified {
+                evidence_ref: evidence(),
+                rubric_version: 1,
+            },
+        }]);
+        let content = provider.get("self://runtime/capabilities").unwrap().content;
+        assert!(content.contains("不可发现"));
+        assert!(content.contains("health=degraded"));
+        assert!(content.contains("rubric=1 evidence=evidence:rubric:blake3:"));
     }
 }

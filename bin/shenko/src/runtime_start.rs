@@ -41,6 +41,7 @@ pub(crate) async fn start(
         data_dir: data_dir.clone(),
         agent_name: name.clone(),
         napcat_ws_url: channels.napcat.napcat.clone(),
+        recovery_max_closure_attempts: shenko_seed::DEFAULT_RECOVERY_MAX_CLOSURE_ATTEMPTS,
     });
     bootstrap.validate_target()?;
     let model_profile = shenko_seed::ModelProfile::from_env();
@@ -81,6 +82,9 @@ pub(crate) async fn start(
     info!(manifest=%prepared_home.manifest_path.display(), "WASM home ready");
     for recovery in &prepared_home.recovered {
         tracing::warn!(%recovery, "completed home recovery");
+    }
+    for failure in &prepared_home.recovery_failures {
+        tracing::warn!(kind=?failure.kind, checkpoint=?failure.checkpoint, detail=%failure.detail, "home recovery stage failed");
     }
 
     // 2. Bootstrap genesis if first run. The genesis
@@ -358,6 +362,7 @@ pub(crate) async fn start(
     );
     // Incarnations reopen from durable facts; their failure does not own the
     // ingress, native-worker or UI lifetimes.
+    let subject_broker = broker_handle.clone();
     let make_subject = {
         let store = Arc::clone(&store);
         let inbox = Arc::clone(&subject_inbox);
@@ -371,9 +376,9 @@ pub(crate) async fn start(
             identity_context.clone(), channel_registry.clone(),
         )?
         .with_output_end_required(require_output_end)
-        .with_broker(broker_handle.clone())
+        .with_broker(subject_broker.clone())
         .with_model_capabilities(capabilities.clone())
-        .with_awareness(Arc::clone(&cognition))
+        .with_cognition_projection(Arc::clone(&cognition))
         .with_hooks(Arc::clone(&hook_registry))
         .with_outbox(outbox_tx.clone())
         .with_stream_sinks(stream_journal.clone(), Some(stream_public.clone())))
@@ -399,6 +404,7 @@ pub(crate) async fn start(
         .with_inbox(subject_inbox.sender())
         .with_outbox(outbox_tx)
         .with_stream_sink(Arc::clone(&stream_sink))
+        .with_capacity(broker_handle.clone())
         .with_store(Arc::clone(&store))
         .with_media_ingress(Arc::clone(&media.ingress))
         .with_media_runtime(Arc::clone(&media.runtime))
@@ -429,7 +435,7 @@ pub(crate) async fn start(
         let task = tokio::spawn(async move {
             let _subject_driver = subject_driver;
             crate::runtime_subject::supervise(make_subject, subject_store, agent_id,
-                subject_live, cancel_subject).await
+                context_registry, subject_live, cancel_subject).await
         });
         // The host stop latch and this ownership transfer share one admission
         // boundary. A stop during installation cannot certify prior recovery.

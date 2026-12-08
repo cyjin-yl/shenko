@@ -46,6 +46,7 @@ use shenko_store::{
 };
 use shenko_types::{
     commit::CommitRef,
+    cognition::{CAP_CHILD_ROLE_FRAME, CognitionCall},
     evidence::{DecodeStatus, EvidenceReceipt, ObservationLevel},
     ids::*,
     object::*,
@@ -66,6 +67,8 @@ use shenko_kernel::task::{
     ChildToolCall, ChildToolOutcome, ChildToolRuntime, NativeTaskDescriptor, NativeTaskHandler,
     NativeTaskInvocation,
 };
+use shenko_kernel::hooks::{HookPointId, HookRegistry};
+use shenko_kernel::services::CognitionProjectionHandle;
 use crate::quota_gate::{
     FrozenQuotaSelection, QuotaGate, QuotaRouteOwner, observe_quota_response, quota_dispatch_gate,
     select_quota_route, settle_quota_terminal,
@@ -1156,29 +1159,27 @@ impl ModelChildHandler {
     /// a different frame for a different task. The compiled contract stays as
     /// the fallback when nothing provides the capability, and when two
     /// distinct units provide it the harness does not pick one.
-    fn role_frame(&self) -> String {
-        let Ok(cognition) = self
-            .plugin_context
-            .try_service::<shenko_awareness_core::CognitionCatalog>()
-        else {
-            return ROLE_CONTRACT.to_string();
-        };
-        match cognition.capability_unit(shenko_awareness_core::cognition::CAP_CHILD_ROLE_FRAME) {
-            Ok(resolution) if resolution.is_ambiguous() => {
+    async fn role_frame(&self) -> String {
+        let registry = self.plugin_context.try_service::<HookRegistry>().ok();
+        let hooks = registry.as_ref().map(|registry| registry.snapshot());
+        let decision = crate::cognition_hooks::dispatch_capability(
+            hooks.as_ref(),
+            HookPointId::CHILD_ROLE_FRAME,
+            CAP_CHILD_ROLE_FRAME,
+        )
+        .await;
+        match decision {
+            Some(shenko_types::cognition::CapabilityDecision::Installed { body, .. }) => {
+                body.trim_end().to_string()
+            }
+            Some(shenko_types::cognition::CapabilityDecision::Ambiguous { candidates }) => {
                 tracing::debug!(
+                    ?candidates,
                     "several units provide the child's role frame; the compiled contract stays in force"
                 );
                 ROLE_CONTRACT.to_string()
             }
-            Ok(resolution) => resolution
-                .body()
-                .map(|body| body.trim_end().to_string())
-                .unwrap_or_else(|| ROLE_CONTRACT.to_string()),
-            Err(error) => {
-                tracing::debug!(
-                    %error,
-                    "the child's role frame could not be resolved; the compiled contract stays in force"
-                );
+            Some(shenko_types::cognition::CapabilityDecision::Absent) | None => {
                 ROLE_CONTRACT.to_string()
             }
         }
@@ -1425,7 +1426,7 @@ impl ModelChildHandler {
     fn cognition_index(&self, catalog: &[(String, u32, String)]) -> Option<String> {
         let cognition = match self
             .plugin_context
-            .try_service::<shenko_awareness_core::CognitionCatalog>()
+            .try_service::<CognitionProjectionHandle>()
         {
             Ok(cognition) => cognition,
             Err(error) => {
@@ -1436,8 +1437,9 @@ impl ModelChildHandler {
                 return None;
             }
         };
-        match cognition.render_index(cognition_grant(catalog)) {
-            Ok(index) => Some(index),
+        let call = cognition_grant(catalog)?;
+        match cognition.0.render_index(call) {
+            Ok(index) => index,
             Err(error) => {
                 tracing::warn!(%error, "installed cognition index unavailable for this child run");
                 None
@@ -1983,7 +1985,7 @@ impl ModelChildHandler {
                     &contract,
                     &catalog,
                     cognition.as_deref(),
-                    &self.role_frame(),
+                    &self.role_frame().await,
                     team.as_ref(),
                 ),
                 messages,
@@ -3568,15 +3570,15 @@ fn read_original_terminal(
 /// callable.
 fn cognition_grant(
     catalog: &[(String, u32, String)],
-) -> Option<shenko_awareness_core::CognitionCall> {
+) -> Option<CognitionCall> {
     let granted = |kind: &str| {
         catalog.iter().any(|(name, version, _)| {
-            name == kind && *version == shenko_awareness_core::TOOL_VERSION
+            name == kind && *version == shenko_types::cognition::TOOL_VERSION
         })
     };
-    let call = shenko_awareness_core::CognitionCall::Tool {
-        read: granted(shenko_awareness_core::READ_TOOL),
-        list: granted(shenko_awareness_core::LIST_TOOL),
+    let call = CognitionCall::Tool {
+        read: granted(shenko_types::cognition::READ_TOOL),
+        list: granted(shenko_types::cognition::LIST_TOOL),
     };
     (!call.is_empty()).then_some(call)
 }
@@ -3746,8 +3748,8 @@ mod grant_account_tests {
     /// The unit that provides `cap.child-role-frame` speaks for the child;
     /// with nothing installed the compiled contract stays in force, and two
     /// distinct providers are an ambiguity the harness does not resolve.
-    #[test]
-    fn the_childs_role_frame_comes_from_the_installed_unit() -> anyhow::Result<()> {
+    #[tokio::test]
+    async fn the_childs_role_frame_comes_from_the_installed_unit() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("shenko-child-frame-{}", EntityId::new()));
         std::fs::create_dir_all(&dir).unwrap();
         let packages = dir.join("frames");
@@ -3763,8 +3765,15 @@ mod grant_account_tests {
         let catalog = Arc::new(shenko_awareness_core::CognitionCatalog::new(node));
         shenko_awareness_core::install_dir(&catalog, &packages).unwrap();
 
-        let ctx = cordis_core::Context::new();
-        let _published = ctx.provide(Arc::clone(&catalog)).unwrap();
+        let supervisor = shenko_kernel::Supervisor::new(shenko_types::ids::RuntimeGeneration::default());
+        supervisor.publish_services().await?;
+        let _hook_plugin = supervisor
+            .spawn(
+                shenko_awareness_core::CognitionHookPlugin,
+                Arc::clone(&catalog),
+            )
+            .await?;
+        let ctx = supervisor.context().clone();
         let handler = ModelChildHandler::new(
             Arc::new(
                 shenko_store::Store::open(dir.join("store.db"), dir.join("cas")).unwrap(),
@@ -3773,7 +3782,7 @@ mod grant_account_tests {
             ctx.clone(),
         )
         .unwrap();
-        let frame = handler.role_frame();
+        let frame = handler.role_frame().await;
         assert!(
             frame.contains("只做一件事的 worker"),
             "the installed unit speaks for the child: {frame}"
@@ -3793,7 +3802,7 @@ mod grant_account_tests {
             bare,
         )
         .unwrap();
-        assert_eq!(handler.role_frame(), ROLE_CONTRACT);
+        assert_eq!(handler.role_frame().await, ROLE_CONTRACT);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -3802,7 +3811,7 @@ mod grant_account_tests {
     /// granted name a call; nothing else is advertised.
     #[test]
     fn only_the_registered_grants_name_a_call() {
-        use shenko_awareness_core::{CognitionCall, LIST_TOOL, READ_TOOL, TOOL_VERSION};
+        use shenko_types::cognition::{CognitionCall, LIST_TOOL, READ_TOOL, TOOL_VERSION};
         let tool = |kind: &str, version: u32| (kind.to_string(), version, String::new());
         assert_eq!(
             cognition_grant(&[tool(READ_TOOL, TOOL_VERSION)]),

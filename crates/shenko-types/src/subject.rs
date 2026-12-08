@@ -92,6 +92,19 @@ pub struct MemoryIntent {
     pub kind: MemoryIntentKind,
     pub scope: String,
     pub content_ref: Option<ObjectRef>,
+    /// An earlier fact this request replaces; its bytes remain retained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes_entry_id: Option<EntityId>,
+    /// Open knowledge kind; absent legacy decisions keep the default `note`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub knowledge_kind: Option<String>,
+    /// Where the subject says the fact applies; never an audience selector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applicability: Option<String>,
+    /// Source references chosen by the subject. They preserve provenance and
+    /// never participate in recall admission or filtering.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -407,6 +407,9 @@ pub(crate) async fn napcat_inbox_event(
         envelope.received_at = original.created_at;
         envelope = prepare_channel_envelope(plugin, store, event_id, envelope).await?;
         original.payload = serde_json::to_value(&envelope)?;
+    } else if original.payload.get("post_type").and_then(serde_json::Value::as_str) == Some("notice") {
+        spool.ack_unclassified_notice(event_id)?;
+        return Ok(None);
     }
     Ok(Some(original))
 }

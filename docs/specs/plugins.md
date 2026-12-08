@@ -139,12 +139,23 @@ fn capabilities(&self) -> Vec<shenko_types::plugin_runtime::NativeCapabilityDecl
 派生，同一实现同一操作永远是同一份合同，不同实现是不同合同。`NativeTaskDescriptor` 提供
 `implementation()`，实时 provider 视图、操作合同和 ledger 中的工件摘要因此指名同一个实现。
 
-当前以真实声明装机的定义：`host.printf.v1`（只支持取消；无 reset/restore/replay/compensate；
+当前以真实声明装机的定义包括：`host.printf.v1`（只支持取消；无 reset/restore/replay/compensate；
 外部效果是启动宿主进程、stdout 成为证据）、`history.query.v1`（只读，五种动作都不适用）、
 `wasi.exec.v2`（取消在 guest epoch 生效、reset 重置沙箱、managed_home 挂载下的写是真实外部
-效果、checkpoint 是 guest epoch 级）。其余定义（computer_use、self.knowledge、errors.read、
-issue.submit、playground 等）的声明由各自所有者补全——契约类型、注册路径和
-`EffectContractBuilder` 已就位，缺的不是机制。
+效果、checkpoint 是 guest epoch 级），以及 computer-use 的 session/observe/input/lease/
+capabilities/vm、browser 的 session/page/action/control/identity、memory、person、contact、
+retention、research 与 node 的只读观测/选择记录。桌面输入、浏览器动作、VM 生命周期与归档
+迁移明确披露不可由本地 checkpoint 撤销的外部效果；只读记忆与节点观测不虚构外部效果。
+
+登记与派发共享 `validated_effect_contracts`：合同必须指名当前 descriptor 的 plugin、实现、
+operation 版本与确定性 `contract_id`，重复 operation 身份被拒绝。执行包装器在 handler 返回后、
+T2 接收前核验 operation/task 身份、输入 schema 版本、contract/receipt-reader 工件、实际资源引用、
+checkpoint 引用与原 authority；不一致返回类型化 `NativeEffectContractMismatch`，不把已发生的
+外部效果改写成成功或失败。合同在装机时验证并缓存在 `RegisteredHandler`，派发不重复读取 native
+artifact 或重建描述符。主体派发路径还会读取 `resource_bindings_ref` 的密封字节，核验长度、
+blake3、`ResourceBindings` 编码、provider、实际 node 与 capability level；另一个 node 的绑定
+同样被拒绝并保留为待对账。空声明仍是 trait 允许的显式情形，生产 handler 不得用空声明掩盖
+已知效果。
 
 ## 出网声明与根命名空间的一次准入
 
@@ -397,6 +408,18 @@ Skill 文档作为按需加载的任务指导，不因此获得高于用户/宿�
 安装后状态至少区分 installed、healthy、discoverable、verified-for-model 与 degraded。只有加载成功不算完成。示例命令跑通也不代表 Agent 会在自然任务里选中它；需要在未点名插件的请求上测到实际使用行为。
 
 <!-- /migrated-contract: SPEC:18.2 -->
+
+### 安装状态与模型验证的读模型
+
+`installed` 表示持久安装已经发布或附着；`discoverable` 表示当前运行时目录实际发现且启用了该能力；`health` 来自真实运行时信号，`installed`、`healthy`、`degraded` 与 `unavailable` 不互相替代。WASI 插件只有 provider、capability 与 help 的身份和数量全部匹配当前 live fiber 时才为 `healthy`；运行时缺失或身份不匹配为 `degraded`，已退休为 `unavailable`。
+
+`verified-for-model` 是独立证据状态。它只能由自然任务评测量表的实际选择与执行证据写入，记录不可为空的 `evidence_ref` 和非零 `rubric_version`。注册、加载、示例命令或健康检查只能保持 `unverified`。能力替换后，旧注册 token 不能把验证状态转移到新 generation；主体能力索引分别显示可发现性、health 与模型验证证据。
+
+### 能力自带的使用说明与自然任务评分
+
+原生 handler 可以为其 capability 提供 `CapabilityUsability`，分别说明适用条件、不适用条件、已知限制和恢复办法。注册表把实现自带的细节与稳定 capability index、schema identity 组合成可按需读取的 help；没有实现自带的细节时，只报告安装状态和通用恢复边界，不伪造能力特定的适用性。`memory.query/v1` 是首个完整声明：它用于主体回忆自己的持久事实，不用于公网搜索或受众披露判断，搜索预览也不等于全文。
+
+`PluginModelRubric` 固定 provider、model revision、量化、模板、context、sampling 和总预算，并至少包含中英用例、正例、近似误例、缺前置条件、旧版说明、长任务晚阶段和至少 32 个干扰能力。评分器只接受与用例集合完全一一对应、且每项都有非空 sealed `ObjectRef` 的观测，计算 discover recall、误用率、schema 有效率、端到端成功、重试/模型调用、prefill、时延与资源成本。缺少证据、用例或边界类别的评测不能通过；评分器本身不运行模型，也不把合成观测当成真实模型验证。
 
 <a id="spec-18-3"></a>
 <!-- migrated-contract: SPEC:18.3 -->

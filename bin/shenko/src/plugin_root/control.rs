@@ -32,7 +32,7 @@ use shenko_types::{
         AttemptDispatchStage, AttemptRecord, EffectStatus, OperationContractRef, OperationOutcome,
         OperationRecord, OperationState, ResourceBindings,
     },
-    plugin_runtime::{NativeCapabilityDeclaration, PluginRootPhase},
+    plugin_runtime::{CapabilityView, ModelVerification, NativeCapabilityDeclaration, PluginRootPhase, ProviderHealth},
     task::{ImplementationRef, TaskRecord},
 };
 use shenko_wasm::{ToolSource, WasiPluginInstallRequest};
@@ -44,7 +44,7 @@ const OPERATION: &str = "wasi.plugin.control.v1";
 const CONTRACT: &[u8] = b"shenko.wasi.plugin.control/v1: verified artifact -> existing Node/Store/Cordis lifecycle; inspect original state; retire owned live fiber; no replay after uncertainty";
 const PROMPT: &str = r#"安装、检查、撤下当前 Shenko 进程中的 WASI preview1 插件；使用既有 Node、Store 和实时 capability/help 目录。
 install 输入：{"action":"install","name":"my-tool","version":"0.1.0","artifact_path":"/absolute/host/path/my-tool.wasm","expected_digest":"blake3:<64 hex>","source":{"uri":"file:///absolute/source","release":"0.1.0","provenance":"实际源码与构建证据"},"description":"用途","capabilities":{"declared":{}},"expected_sha256":"可选64位hex","license":"可选SPDX","evidence":[]}。artifact_path 必须是本机绝对路径的普通文件，最大 256 MiB；expected_digest 必须对应实际编译工件；capabilities 是需求不是授权，{ "declared":{} } 明确声明无额外需求，{} 明确表示未记录。entrypoint 固定为 /tools/<name>，安装自动激活 Node 环境。可省略 expected_sha256、license、evidence。本入口不生成或编译源码。
-成功返回 installation_id、installed、record 及真实 provider/capability/help；只有 live=true 才已在当前进程发现。用 delegate:wasi.exec:2 {"tool":"my-tool@0.1.0","args":[],"mount_profile":"read_only"} 执行。安装不代表输出正确或已通过真实模型验收，provider health 保持 installed。
+成功返回 installation_id、installed、record 及真实 provider/capability/help；只有 live=true 才已在当前进程发现。用 delegate:wasi.exec:2 {"tool":"my-tool@0.1.0","args":[],"mount_profile":"read_only"} 执行。安装不代表输出正确或已通过真实模型验收；status 分开报告 installed、discoverable、health 与 model_verification。
 inspect 输入：{"action":"inspect","installation_id":"UUID"}。返回持久阶段、当前 runtime_state 和发现信息；runtime_absent 不能当作已就绪，重启后本接口不会盲目重新安装。
 retire 输入：{"action":"retire","installation_id":"UUID","reason":"撤下原因","evidence":[]}。撤下本进程拥有的 Cordis fiber，禁用该工具并在未被后续安装替换时回滚环境；保留工件与历史回执。
 安装或撤下出现 Unknown 时只检查原 operation/installation，不能自动重试；新操作不得用来猜测补做已发生的副作用。"#;
@@ -251,11 +251,13 @@ impl WasiPluginControlHandler {
         } else {
             "runtime_absent"
         };
+        let status = installation_status(record.phase, runtime_state, &capabilities);
         Ok(json!({
             "installation_id": installation_id, "record": record,
             "runtime_generation": host.lifecycle.generation, "runtime_state": runtime_state,
             "live": live, "owns_live_fiber": owned, "providers": providers,
             "capabilities": capabilities, "help": help,
+            "status": status,
             "registry_revision": host.runtime.revision(),
             "recovery": if runtime_state == "runtime_absent" { Some("inspect original lifecycle and operation evidence; no automatic reinstall or replay") } else { None },
         }))
@@ -565,6 +567,34 @@ impl WasiPluginControlHandler {
     }
 }
 
+fn installation_status(
+    phase: PluginRootPhase,
+    runtime_state: &str,
+    capabilities: &[CapabilityView],
+) -> Value {
+    let health = match runtime_state {
+        "live" => ProviderHealth::Healthy,
+        "retired" => ProviderHealth::Unavailable,
+        _ => ProviderHealth::Degraded,
+    };
+    let model_verification = if capabilities.is_empty() {
+        ModelVerification::Unverified
+    } else {
+        let first = &capabilities[0].model_verification;
+        if capabilities.iter().all(|capability| &capability.model_verification == first) {
+            first.clone()
+        } else {
+            ModelVerification::Unverified
+        }
+    };
+    json!({
+        "installed": matches!(phase, PluginRootPhase::Published | PluginRootPhase::Attached),
+        "discoverable": runtime_state == "live",
+        "health": health.as_str(),
+        "model_verification": model_verification,
+    })
+}
+
 #[async_trait]
 impl NativeTaskHandler for WasiPluginControlHandler {
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
@@ -640,4 +670,62 @@ pub async fn install(supervisor: &Supervisor, store: &Arc<Store>, data_dir: &Pat
         .spawn(shenko_subject::NativeTaskHandlerPlugin, handler)
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod installation_status_tests {
+    use super::*;
+
+    fn capability(verification: ModelVerification) -> CapabilityView {
+        CapabilityView {
+            capability_id: "test.wasi.capability".into(),
+            version: "1".into(),
+            description: "test".into(),
+            plugin_id: EntityId::new(),
+            provider_id: None,
+            enabled: true,
+            model_verification: verification,
+        }
+    }
+
+    fn evidence() -> ObjectRef {
+        let digest = Digest::blake3(b"wasi-model-verification-evidence");
+        ObjectRef {
+            digest: digest.clone(),
+            bytes: 1,
+            media_type: "application/json".into(),
+            store_namespace: "test".into(),
+            locator: "evidence:rubric".into(),
+            codec: SchemaRef {
+                name: "model-verification-v1".into(),
+                major: 1,
+                digest,
+            },
+        }
+    }
+
+    #[test]
+    fn installation_is_not_model_verification() {
+        let installed = installation_status(PluginRootPhase::Attached, "live", &[]);
+        assert_eq!(installed["installed"], json!(true));
+        assert_eq!(installed["discoverable"], json!(true));
+        assert_eq!(installed["health"], json!("healthy"));
+        assert_eq!(installed["model_verification"], json!({"state":"unverified"}));
+
+        let absent = installation_status(PluginRootPhase::Attached, "runtime_absent", &[]);
+        assert_eq!(absent["health"], json!("degraded"));
+        assert_eq!(absent["discoverable"], json!(false));
+
+        let verified = installation_status(
+            PluginRootPhase::Attached,
+            "live",
+            &[capability(ModelVerification::Verified {
+                evidence_ref: evidence(),
+                rubric_version: 1,
+            })],
+        );
+        assert_eq!(verified["model_verification"], json!({
+            "state":"verified", "evidence_ref":serde_json::to_value(evidence()).unwrap(), "rubric_version":1
+        }));
+    }
 }
