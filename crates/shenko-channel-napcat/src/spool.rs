@@ -78,7 +78,7 @@ pub struct SpooledEvent {
     pub consumed: bool,
     pub weak_dedup: bool,
     pub delivered_at: Option<DateTime<Utc>>,
-    /// 控制 ledger 已提交的处置引用；本库不拥有主体处置真相。
+    /// 控制 ledger 已提交的处置引用，或 transport 对未分类 notice 的显式忽略；本库不拥有主体处置真相。
     pub disposition_ref: Option<String>,
     pub raw: serde_json::Value,
 }
@@ -528,6 +528,27 @@ impl IngressSpool {
             }
             event.consumed = true;
             event.disposition_ref = Some(disposition_ref.to_owned());
+            save_event(tx, &event)
+        })
+    }
+
+    /// Consume an unclassified platform notice without creating subject input.
+    /// The raw frame remains retained; only its transport delivery is retired.
+    pub fn ack_unclassified_notice(&self, id: EntityId) -> Result<()> {
+        const IGNORED: &str = "ignored:unclassified_notice";
+        self.mutate(|tx| {
+            let mut event = read_event(tx, id)?;
+            anyhow::ensure!(
+                event.raw.get("post_type").and_then(serde_json::Value::as_str) == Some("notice"),
+                "only an unclassified platform notice may be ignored at transport admission"
+            );
+            if event.consumed {
+                anyhow::ensure!(event.disposition_ref.as_deref() == Some(IGNORED),
+                    "unclassified notice ignore conflicts with an existing disposition");
+                return Ok(());
+            }
+            event.consumed = true;
+            event.disposition_ref = Some(IGNORED.to_owned());
             save_event(tx, &event)
         })
     }
@@ -1487,5 +1508,22 @@ mod tests {
         assert_eq!(spool.pending_count().unwrap(), 0);
         assert_eq!(spool.ingest(message()).unwrap().event().unwrap().seq, 1);
         assert!(IngressSpool::open(scratch.0.join("missing").join("spool.sqlite"), 9).is_err());
+    }
+
+    #[test]
+    fn unclassified_notice_ignore_is_typed_idempotent_and_not_a_message_ack() {
+        let spool = IngressSpool::in_memory(9).unwrap();
+        let raw = json!({"post_type":"notice", "notice_type":"some_future_event", "time":1});
+        let notice = spool.ingest(raw.clone()).unwrap().event().unwrap();
+        spool.ack_unclassified_notice(notice.spool_id).unwrap();
+        spool.ack_unclassified_notice(notice.spool_id).unwrap();
+        assert_eq!(spool.pending_count().unwrap(), 0);
+        let retained = spool.event(notice.spool_id).unwrap();
+        assert!(retained.consumed);
+        assert_eq!(retained.raw, raw);
+        assert_eq!(retained.disposition_ref.as_deref(), Some("ignored:unclassified_notice"));
+
+        let message = spool.ingest(message()).unwrap().event().unwrap();
+        assert!(spool.ack_unclassified_notice(message.spool_id).is_err());
     }
 }
