@@ -59,7 +59,7 @@ fn observations(rubric: &PluginModelRubric) -> Vec<PluginModelCaseObservation> {
         model_calls: 1,
         prefill_tokens: 100,
         latency_ms: 200,
-        resource_cost_micros: 1,
+        resource_cost_micros: Some(1),
         evidence_ref: evidence(&case.case_id),
     }).collect()
 }
@@ -77,6 +77,7 @@ fn complete_natural_task_receipts_compute_all_required_metrics() {
     assert_eq!(evaluation.end_to_end_bps, 10_000);
     assert_eq!(evaluation.total_model_calls, rubric.cases.len() as u64);
     assert_eq!(evaluation.total_prefill_tokens, rubric.cases.len() as u64 * 100);
+    assert_eq!(evaluation.total_resource_cost_micros, Some(rubric.cases.len() as u64));
     assert_eq!(evaluation.implementation, implementation);
 }
 
