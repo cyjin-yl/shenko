@@ -5,7 +5,10 @@
 use anyhow::{Context as _, Result, ensure};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use shenko_awareness_core::{SelfKnowledgeProvider, SelfResource, SelfResourceKind};
+use shenko_awareness_core::{
+    SelfKnowledgeProvider, SelfMissing, SelfResource, SelfResourceKind, SelfTarget,
+    SelfTargetResolution,
+};
 use shenko_store::Store;
 use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
 use shenko_types::{
@@ -37,6 +40,8 @@ enum KnowledgeOp {
     List,
     /// Exact resource content by self:// URI.
     Get,
+    /// Exact installed contract facts of one native capability.
+    Contract,
 }
 
 #[derive(Debug, Deserialize)]
@@ -47,6 +52,8 @@ struct KnowledgeInput {
     uri: Option<String>,
     kind: Option<String>,
     limit: Option<usize>,
+    target: Option<SelfTarget>,
+    capability_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,11 +62,14 @@ enum FrozenQuery {
     Search { query: String, limit: usize },
     List { kind: Option<SelfResourceKind>, limit: usize },
     Get { uri: String },
+    Contract { capability_id: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct FrozenInput {
     schema_version: u32,
+    #[serde(default)]
+    target: SelfTarget,
     query: FrozenQuery,
 }
 
@@ -109,6 +119,8 @@ impl SelfKnowledgeHandler {
             uri,
             kind,
             limit,
+            target,
+            capability_id,
         } = serde_json::from_value(value)?;
         let limit_was_specified = limit.is_some();
         let limit = limit.unwrap_or(10);
@@ -119,10 +131,22 @@ impl SelfKnowledgeHandler {
                     .ok_or_else(|| anyhow::anyhow!("unknown resource kind '{kind}'"))
             })
             .transpose()?;
+        let mut target = target.unwrap_or(SelfTarget::Active);
+        match &mut target {
+            SelfTarget::Generation { id } | SelfTarget::Candidate { id } => {
+                *id = id.trim().to_string();
+                ensure!(!id.is_empty() && id.len() <= 128, "target id must be 1..=128 characters");
+            }
+            SelfTarget::Source { revision } => {
+                *revision = revision.trim().to_string();
+                ensure!(!revision.is_empty() && revision.len() <= 128, "target revision must be 1..=128 characters");
+            }
+            SelfTarget::Active => {}
+        }
         let query = match op {
             KnowledgeOp::Search => {
                 ensure!(
-                    uri.is_none() && kind.is_none(),
+                    uri.is_none() && kind.is_none() && capability_id.is_none(),
                     "search accepts only query and limit"
                 );
                 let query = query.context("search requires query")?;
@@ -136,14 +160,14 @@ impl SelfKnowledgeHandler {
             }
             KnowledgeOp::List => {
                 ensure!(
-                    query.is_none() && uri.is_none(),
+                    query.is_none() && uri.is_none() && capability_id.is_none(),
                     "list accepts only kind and limit"
                 );
                 FrozenQuery::List { kind, limit }
             }
             KnowledgeOp::Get => {
                 ensure!(
-                    query.is_none() && kind.is_none() && !limit_was_specified,
+                    query.is_none() && kind.is_none() && capability_id.is_none() && !limit_was_specified,
                     "get accepts exactly one uri"
                 );
                 let uri = uri.context("get requires uri")?;
@@ -151,9 +175,20 @@ impl SelfKnowledgeHandler {
                 ensure!(uri.starts_with("self://"), "get uri must be a self:// resource");
                 FrozenQuery::Get { uri: uri.into() }
             }
+            KnowledgeOp::Contract => {
+                ensure!(
+                    query.is_none() && uri.is_none() && kind.is_none() && !limit_was_specified,
+                    "contract accepts only capability_id and target"
+                );
+                let capability_id = capability_id.context("contract requires capability_id")?;
+                let capability_id = capability_id.trim();
+                ensure!(!capability_id.is_empty() && capability_id.len() <= 128, "capability_id must be 1..=128 characters");
+                FrozenQuery::Contract { capability_id: capability_id.into() }
+            }
         };
         Ok(FrozenInput {
             schema_version: 1,
+            target,
             query,
         })
     }
@@ -266,49 +301,190 @@ impl SelfKnowledgeHandler {
     }
 
     fn query(&self, frozen: &FrozenInput) -> Result<(serde_json::Value, OperationOutcome)> {
+        let before_generation = self.knowledge.generation_revision();
+        let resolution = self.knowledge.resolve_target(&frozen.target);
         match &frozen.query {
             FrozenQuery::Search { query, limit } => {
-                let mut resources = self.knowledge.query(query);
+                let query = query.to_lowercase();
+                let mut resources: Vec<SelfResource> = resolution
+                    .resources
+                    .iter()
+                    .filter(|resource| {
+                        resource.uri.to_lowercase().contains(&query)
+                            || resource.title.to_lowercase().contains(&query)
+                            || resource.content.to_lowercase().contains(&query)
+                    })
+                    .cloned()
+                    .collect();
                 resources.truncate(*limit);
                 Ok((
-                    collection_result("search", &resources),
+                    self.decorate_result(
+                        "search",
+                        collection_result(&self.knowledge, "search", &resources),
+                        &resolution,
+                        before_generation,
+                        vec![],
+                    ),
                     OperationOutcome::Succeeded,
                 ))
             }
             FrozenQuery::List { kind, limit } => {
-                let mut resources: Vec<SelfResource> = match kind {
-                    Some(kind) => self.knowledge.list(*kind),
-                    None => [
-                        SelfResourceKind::Runtime,
-                        SelfResourceKind::Docs,
-                        SelfResourceKind::Source,
-                        SelfResourceKind::Design,
-                    ]
+                let mut resources: Vec<SelfResource> = resolution
+                    .resources
                     .iter()
-                    .flat_map(|kind| self.knowledge.list(*kind))
-                    .collect(),
-                };
+                    .filter(|resource| kind.is_none_or(|kind| resource.kind == kind))
+                    .cloned()
+                    .collect();
                 resources.sort_by(|a, b| a.uri.cmp(&b.uri));
                 resources.truncate(*limit);
                 Ok((
-                    collection_result("list", &resources),
+                    self.decorate_result(
+                        "list",
+                        collection_result(&self.knowledge, "list", &resources),
+                        &resolution,
+                        before_generation,
+                        vec![],
+                    ),
                     OperationOutcome::Succeeded,
                 ))
             }
-            FrozenQuery::Get { uri } => match self.knowledge.get(uri) {
-                Some(resource) => Ok((get_result(&resource), OperationOutcome::Succeeded)),
-                None => Ok((
-                    serde_json::json!({
-                        "schema_version": 1,
-                        "status": "failed",
-                        "op": "get",
-                        "requested": {"uri": uri},
-                        "error": {"code": "resource_not_found", "message": "no such self:// resource installed"}
-                    }),
-                    OperationOutcome::Failed,
-                )),
-            },
+            FrozenQuery::Get { uri } => {
+                let Some(resource) = resolution.resources.iter().find(|resource| resource.uri == *uri) else {
+                    return Ok((
+                        self.decorate_result(
+                            "get",
+                            serde_json::json!({
+                                "schema_version": 1,
+                                "status": "failed",
+                                "op": "get",
+                                "requested": {"uri": uri},
+                                "error": {"code": "resource_not_found", "message": "no such self:// resource installed in the selected target"}
+                            }),
+                            &resolution,
+                            before_generation,
+                            vec![SelfMissing { kind: "resource".into(), reason: format!("resource '{uri}' is absent from the selected target") }],
+                        ),
+                        OperationOutcome::Failed,
+                    ));
+                };
+                Ok((
+                    self.decorate_result(
+                        "get",
+                        get_result(&self.knowledge, resource),
+                        &resolution,
+                        before_generation,
+                        vec![],
+                    ),
+                    OperationOutcome::Succeeded,
+                ))
+            }
+            FrozenQuery::Contract { capability_id } => {
+                let Some(contract) = self.knowledge.contract(capability_id) else {
+                    return Ok((
+                        self.decorate_result(
+                            "contract",
+                            serde_json::json!({
+                                "schema_version": 1,
+                                "status": "failed",
+                                "op": "contract",
+                                "requested": {"capability_id": capability_id},
+                                "error": {"code": "capability_not_installed", "message": "no installed contract for this capability"}
+                            }),
+                            &resolution,
+                            before_generation,
+                            vec![SelfMissing { kind: "capability".into(), reason: format!("capability '{capability_id}' has no installed contract") }],
+                        ),
+                        OperationOutcome::Failed,
+                    ));
+                };
+                if !resolution.resources.iter().any(|resource| resource.uri == contract.contract) {
+                    return Ok((
+                        self.decorate_result(
+                            "contract",
+                            serde_json::json!({
+                                "schema_version": 1,
+                                "status": "failed",
+                                "op": "contract",
+                                "requested": {"capability_id": capability_id},
+                                "error": {"code": "target_not_admitted", "message": "the selected target does not contain this capability contract"}
+                            }),
+                            &resolution,
+                            before_generation,
+                            vec![SelfMissing { kind: "target".into(), reason: "the selected target does not contain the installed contract".into() }],
+                        ),
+                        OperationOutcome::Failed,
+                    ));
+                }
+                let mut missing = Vec::new();
+                if contract.documentation.is_empty() {
+                    missing.push(SelfMissing { kind: "documentation".into(), reason: "no documentation reference is declared for this capability".into() });
+                }
+                if contract.recovery.is_empty() {
+                    missing.push(SelfMissing { kind: "recovery".into(), reason: "no recovery reference is declared for this capability".into() });
+                }
+                if contract.conformance_cases.is_empty() {
+                    missing.push(SelfMissing { kind: "conformance_cases".into(), reason: "no conformance cases are declared for this capability".into() });
+                }
+                let status = self.knowledge.capability_status(capability_id);
+                Ok((
+                    self.decorate_result(
+                        "contract",
+                        serde_json::json!({
+                            "schema_version": 1,
+                            "status": "ok",
+                            "op": "contract",
+                            "capability_id": capability_id,
+                            "contract_digest": contract.contract_digest,
+                            "contract": contract.contract,
+                            "implementation": contract.implementation,
+                            "documentation": contract.documentation,
+                            "recovery": contract.recovery,
+                            "conformance_cases": contract.conformance_cases,
+                            "fact_status": status.as_str(),
+                        }),
+                        &resolution,
+                        before_generation,
+                        missing,
+                    ),
+                    OperationOutcome::Succeeded,
+                ))
+            }
         }
+    }
+
+    fn decorate_result(
+        &self,
+        _op: &str,
+        mut result: serde_json::Value,
+        resolution: &SelfTargetResolution,
+        before_generation: u64,
+        extra_missing: Vec<SelfMissing>,
+    ) -> serde_json::Value {
+        let mut missing = resolution.missing.clone();
+        missing.extend(extra_missing);
+        if resolution.anchor.artifact_digest.is_none() {
+            missing.push(SelfMissing { kind: "artifact".into(), reason: "the active build manifest has no artifact digest".into() });
+        }
+        if resolution.anchor.source_digest.is_none() {
+            missing.push(SelfMissing { kind: "source".into(), reason: "no indexed source-content digest is available".into() });
+        }
+        if resolution.anchor.plugin_lock_digest.is_none() {
+            missing.push(SelfMissing { kind: "plugin_lock".into(), reason: "the plugin-lock digest is unavailable".into() });
+        }
+        if resolution.anchor.docs_digest.is_none() {
+            missing.push(SelfMissing { kind: "docs".into(), reason: "no indexed documentation digest is available".into() });
+        }
+        let completeness = if missing.is_empty() { "complete_for_query" } else { "partial" };
+        let active_changed_to = (self.knowledge.generation_revision() != before_generation)
+            .then(|| self.knowledge.manifest().generation);
+        let object = result.as_object_mut().expect("self-knowledge result object");
+        object.insert("anchor".into(), serde_json::to_value(&resolution.anchor).expect("anchor JSON"));
+        object.insert("completeness".into(), serde_json::Value::String(completeness.into()));
+        object.insert("missing".into(), serde_json::to_value(&missing).expect("missing JSON"));
+        if let Some(changed) = active_changed_to {
+            object.insert("active_changed_to".into(), serde_json::Value::String(changed));
+        }
+        result
     }
 
     fn observe(
@@ -397,7 +573,7 @@ impl NativeTaskHandler for SelfKnowledgeHandler {
             role_revision: "native-self-knowledge-reader/1".into(),
             authority_refs: vec!["self_knowledge.read/v1".into()],
             prompt_section: Some(
-                "self.knowledge.query/v1 是已安装的只读自解释 child。搜索：[delegate:self.knowledge.query:1] {\"op\":\"search\",\"query\":\"能力\"}；列出资料用 op=list（可选 kind: runtime/docs/source/design）；按 URI 取正文用 op=get 且只给一个 self:// URI。结果经后续真实 task_result 返回；search/list 只有有界 content_preview 与截断标志，正文用 get 读取。这些是安装的自身资料，回答以实际安装与来源为准；没命中的能力不凭印象宣称存在。"
+                "self.knowledge.query/v1 是已安装的只读自解释 child。搜索：[delegate:self.knowledge.query:1] {\"op\":\"search\",\"query\":\"能力\"}；列出资料用 op=list（可选 kind: runtime/docs/source/design）；按 URI 取正文用 op=get 且只给一个 self:// URI；读取能力合同用 op=contract 且给 capability_id。可给 target={\"kind\":\"active\"}、{\"kind\":\"generation\",\"id\":\"...\"}、{\"kind\":\"candidate\",\"id\":\"...\"} 或 {\"kind\":\"source\",\"revision\":\"...\"}。每个回答带 generation/artifact/source/plugin-lock/docs/state anchor、completeness 与 missing；installed、enabled、observed 不相互推导。search/list 只有有界 content_preview 与截断标志，正文用 get 读取。没命中的能力不凭印象宣称存在。"
                     .into(),
             ),
         })
@@ -434,41 +610,45 @@ impl NativeTaskHandler for SelfKnowledgeHandler {
     }
 }
 
-fn resource_summary(resource: &SelfResource) -> serde_json::Value {
+fn resource_summary(knowledge: &SelfKnowledgeProvider, resource: &SelfResource) -> serde_json::Value {
     let mut chars = resource.content.chars();
     let preview: String = chars.by_ref().take(MAX_PREVIEW_CHARS).collect();
     serde_json::json!({
+        "ref": resource.uri,
         "uri": resource.uri,
         "kind": resource.kind.as_str(),
         "title": resource.title,
-        "status": resource.status.as_str(),
+        "status": knowledge.resource_status(resource).as_str(),
         "source_revision": resource.source_revision,
+        "artifact_digest": resource.artifact_digest,
+        "source_refs": resource.source_revision.iter().cloned().collect::<Vec<_>>(),
         "content_preview": preview,
         "content_preview_truncated": chars.next().is_some(),
     })
 }
 
-fn collection_result(op: &str, resources: &[SelfResource]) -> serde_json::Value {
+fn collection_result(knowledge: &SelfKnowledgeProvider, op: &str, resources: &[SelfResource]) -> serde_json::Value {
     serde_json::json!({
         "schema_version": 1,
         "status": "ok",
         "op": op,
-        "resources": resources.iter().map(resource_summary).collect::<Vec<_>>(),
+        "items": resources.iter().map(|resource| resource_summary(knowledge, resource)).collect::<Vec<_>>(),
     })
 }
 
-fn get_result(resource: &SelfResource) -> serde_json::Value {
+fn get_result(knowledge: &SelfKnowledgeProvider, resource: &SelfResource) -> serde_json::Value {
     let mut chars = resource.content.chars();
     let content: String = chars.by_ref().take(MAX_CONTENT_CHARS).collect();
     serde_json::json!({
         "schema_version": 1,
         "status": "ok",
         "op": "get",
+        "items": [resource_summary(knowledge, resource)],
         "resource": {
             "uri": resource.uri,
             "kind": resource.kind.as_str(),
             "title": resource.title,
-            "status": resource.status.as_str(),
+            "status": knowledge.resource_status(resource).as_str(),
             "source_revision": resource.source_revision,
             "content": content,
             "content_truncated": chars.next().is_some(),
@@ -479,6 +659,7 @@ fn get_result(resource: &SelfResource) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shenko_awareness_core::{SelfContractRecord, SelfItemStatus};
     use shenko_types::task::TaskInvocation;
     use shenko_types::agent::CallContext;
     use shenko_types::ids::TaskRevision;
@@ -507,9 +688,21 @@ mod tests {
             handler.query(&frozen)
         };
 
+        let legacy: FrozenInput = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "query": {"op": "list", "limit": 10}
+        })).unwrap();
+        assert_eq!(legacy.target, SelfTarget::Active);
+
         let (listed, _) = query(serde_json::json!({"op":"list"})).unwrap();
         assert_eq!(listed["status"], "ok");
-        let uris: Vec<_> = listed["resources"]
+        assert_eq!(listed["anchor"]["generation"], "seed");
+        assert_eq!(listed["completeness"], "partial");
+        let missing: Vec<_> = listed["missing"].as_array().unwrap().iter()
+            .map(|item| item["kind"].as_str().unwrap()).collect();
+        assert!(missing.contains(&"artifact"));
+        assert!(missing.contains(&"source"));
+        let uris: Vec<_> = listed["items"]
             .as_array()
             .unwrap()
             .iter()
@@ -519,17 +712,25 @@ mod tests {
         assert!(uris.contains(&"self://design/philosophy"));
 
         let (search, _) = query(serde_json::json!({"op":"search","query":"thought loop"})).unwrap();
-        assert!(search["resources"].as_array().unwrap().iter().any(|r| r["uri"] == "self://design/philosophy"));
+        assert!(search["items"].as_array().unwrap().iter().any(|r| r["uri"] == "self://design/philosophy"));
 
         // A requested search limit is part of the frozen query and bounds the
         // returned resource set, not just the parse-time validation.
         let (limited, _) =
             query(serde_json::json!({"op":"search","query":"self://","limit":1})).unwrap();
-        let limited_resources = limited["resources"].as_array().unwrap();
+        let limited_resources = limited["items"].as_array().unwrap();
         assert_eq!(limited_resources.len(), 1);
         let (unbounded, _) =
             query(serde_json::json!({"op":"search","query":"self://"})).unwrap();
-        assert!(unbounded["resources"].as_array().unwrap().len() > 1);
+        assert!(unbounded["items"].as_array().unwrap().len() > 1);
+
+        let (unavailable, _) = query(serde_json::json!({
+            "op": "list",
+            "target": {"kind": "generation", "id": "not-retained"}
+        })).unwrap();
+        assert_eq!(unavailable["items"], serde_json::json!([]));
+        assert_eq!(unavailable["completeness"], "partial");
+        assert_eq!(unavailable["missing"][0]["kind"], "generation");
 
         let (get, outcome) =
             query(serde_json::json!({"op":"get","uri":"self://runtime/capabilities"})).unwrap();
@@ -554,6 +755,85 @@ mod tests {
         drop(handler);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn contract_answers_bind_anchor_and_report_missing_fields() {
+        let dir = std::env::temp_dir().join(format!("shenko-self-contract-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap());
+        let knowledge = Arc::new(SelfKnowledgeProvider::new("contract-source", "contract-spec"));
+        let digest = Digest::blake3(b"contract-implementation");
+        knowledge.install_contracts(&[SelfContractRecord {
+            capability_id: "test.capability".into(),
+            contract_digest: Digest::blake3(b"contract").0,
+            contract: "self://runtime/contracts/test.capability".into(),
+            implementation: VersionedRef {
+                artifact: ArtifactRef { digest: digest.clone(), locator: "native:test.capability".into() },
+                symbol: "test.capability.execute".into(),
+                schema: SchemaRef { name: "test-capability-v1".into(), major: 1, digest },
+            },
+            documentation: vec![],
+            recovery: vec![],
+            conformance_cases: vec![],
+        }]);
+        let handler = SelfKnowledgeHandler::new(store.clone(), knowledge.clone());
+        let query = |input: serde_json::Value| -> Result<(serde_json::Value, OperationOutcome)> {
+            let frozen = handler.freeze(input)?;
+            handler.query(&frozen)
+        };
+
+        let (answer, outcome) = query(serde_json::json!({
+            "op": "contract",
+            "capability_id": "test.capability"
+        })).unwrap();
+        assert_eq!(outcome, OperationOutcome::Succeeded);
+        assert_eq!(answer["anchor"]["generation"], "seed");
+        assert_eq!(answer["status"], "ok");
+        assert_eq!(answer["completeness"], "partial");
+        assert_eq!(answer["fact_status"], serde_json::json!(SelfItemStatus::Installed.as_str()));
+        let missing: Vec<_> = answer["missing"].as_array().unwrap().iter()
+            .map(|item| item["kind"].as_str().unwrap()).collect();
+        assert!(missing.contains(&"documentation"));
+        assert!(missing.contains(&"recovery"));
+        assert!(missing.contains(&"conformance_cases"));
+
+        knowledge.install_agent_capabilities(&[shenko_types::agent::AgentCapability {
+            capability_id: "test.capability".into(),
+            version: "1".into(),
+            description: "test capability".into(),
+            plugin_ref: None,
+            enabled: true,
+            health: shenko_types::plugin_runtime::ProviderHealth::Installed,
+            model_verification: shenko_types::plugin_runtime::ModelVerification::Unverified,
+        }]);
+        let (enabled, _) = query(serde_json::json!({
+            "op": "contract",
+            "capability_id": "test.capability"
+        })).unwrap();
+        assert_eq!(enabled["fact_status"], serde_json::json!(SelfItemStatus::Enabled.as_str()));
+        assert_ne!(enabled["anchor"]["state_revision"], answer["anchor"]["state_revision"]);
+    }
+
+    #[test]
+    fn an_answer_keeps_its_anchor_and_reports_a_later_generation() {
+        let dir = std::env::temp_dir().join(format!("shenko-self-anchor-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap());
+        let knowledge = Arc::new(SelfKnowledgeProvider::new("anchor-source", "anchor-spec"));
+        let handler = SelfKnowledgeHandler::new(store, knowledge.clone());
+        let before = knowledge.generation_revision();
+        let resolution = knowledge.resolve_target(&SelfTarget::Active);
+        knowledge.invalidate_on_generation_change("generation-2");
+        let answer = handler.decorate_result(
+            "list",
+            serde_json::json!({"schema_version": 1, "status": "ok", "op": "list", "items": []}),
+            &resolution,
+            before,
+            vec![],
+        );
+        assert_eq!(answer["anchor"]["generation"], "seed");
+        assert_eq!(answer["active_changed_to"], "generation-2");
     }
 
     /// T1 arms the original attempt; reconcile re-observes the frozen query on

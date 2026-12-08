@@ -813,6 +813,20 @@ impl NativeChildService {
             .collect()
     }
 
+    /// The exact registered descriptors, including implementation and role
+    /// identity, for self-knowledge contract answers.
+    pub fn installed_descriptors(&self) -> Vec<NativeTaskDescriptor> {
+        let registry = self.registry.read();
+        registry
+            .current
+            .iter()
+            .filter_map(|((kind, version), digest)| {
+                let registered = registry.handlers.get(&(kind.clone(), *version, digest.clone()))?;
+                Some(registered.descriptor.clone())
+            })
+            .collect()
+    }
+
     /// The runtime handle a finite model child receives. It is this very
     /// service, so a child calls the same registered handlers the subject
     /// can delegate to, with the same authority and the same ledger.

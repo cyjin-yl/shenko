@@ -160,6 +160,31 @@ pub(crate) async fn install(
         &native_child.installed_definitions(),
         &cognition.units()?,
     );
+    let contracts: Vec<shenko_awareness_core::SelfContractRecord> = native_child
+        .installed_descriptors()
+        .into_iter()
+        .map(|descriptor| {
+            let contract_digest = shenko_types::object::Digest::blake3(
+                &serde_json::to_vec(&serde_json::json!({
+                    "kind": descriptor.kind,
+                    "definition_version": descriptor.definition_version,
+                    "role_revision": descriptor.role_revision,
+                    "authority_refs": descriptor.authority_refs,
+                }))
+                .expect("native descriptor contract JSON"),
+            );
+            shenko_awareness_core::SelfContractRecord {
+                capability_id: descriptor.kind.clone(),
+                contract: format!("self://runtime/contracts/{}", descriptor.kind),
+                contract_digest: contract_digest.0,
+                implementation: descriptor.implementation(),
+                documentation: vec![],
+                recovery: vec![],
+                conformance_cases: vec![],
+            }
+        })
+        .collect();
+    self_knowledge.install_contracts(&contracts);
     // The live agent-visible capability catalog names what this
     // process currently offers; the snapshot is a registry view, not
     // a product list. Providers that register later (e.g. the broker)
