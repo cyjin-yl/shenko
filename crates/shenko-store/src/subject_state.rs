@@ -588,7 +588,7 @@ impl Store {
                 .transpose().map_err(ShenkoError::Serde)?.unwrap_or(shenko_types::subject::AttentionPhase::Active);
             let tasks: Vec<EntityId> = tasks.as_deref().map(serde_json::from_str)
                 .transpose().map_err(ShenkoError::Serde)?.unwrap_or_default();
-            let penetration = penetration.as_deref().map(serde_json::from_str::<shenko_types::subject::AttentionPenetration>())
+            let penetration = penetration.as_deref().map(serde_json::from_str::<shenko_types::subject::AttentionPenetration>)
                 .transpose().map_err(ShenkoError::Serde)?;
             let sources_json = serde_json::to_string(&sources)?;
             let tasks_json = serde_json::to_string(&tasks)?;
