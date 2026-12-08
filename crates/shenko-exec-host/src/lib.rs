@@ -58,6 +58,9 @@ pub use cognition_judge::*;
 pub mod cognition_query;
 pub use cognition_query::*;
 
+pub mod cognition_rollback;
+pub use cognition_rollback::*;
+
 pub mod cognition_trial;
 pub use cognition_trial::*;
 

@@ -19,7 +19,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use shenko_types::cognition::{
     AdoptionEvidence, AdoptionEvidenceVerifier, AdoptionTarget, AttitudeConfidence, AttitudeRole,
     ContentAdoption, ContentAttitude, ContentRecord, ContentRevisionDisclosure, ContentRevisionEntry,
-    ProjectionStage, ReasonAdmission, ReasonAdmissionReport, ReasonPointer,
+    ProjectionStage, ReasonAdmission, ReasonAdmissionReport, ReasonPointer, ReasonTermination,
 };
 use shenko_types::commit::CommitRef;
 use shenko_types::error::ShenkoError;
@@ -256,6 +256,53 @@ pub struct RecordedAttitude {
     pub commit: CommitRef,
 }
 
+/// Why the attitude a self-modification has to leave was not written.
+///
+/// The subject changing its own role frame, attention policy, unit or plugin
+/// must leave a reason-bearing attitude record
+/// (cognition-units spec §57.9), so this boundary refuses a
+/// draft that states no reason instead of writing a row that reads as
+/// `Unstated`. The refusal is typed: a caller reports
+/// [`SelfModificationRefusal::code`] instead of matching this module's prose.
+#[derive(Debug)]
+pub enum SelfModificationRefusal {
+    /// The draft carried no reason pointer at all.
+    ReasonRequired { role: &'static str },
+    /// The ledger itself refused the draft or the write.
+    Ledger(ShenkoError),
+}
+
+impl SelfModificationRefusal {
+    /// The stable code a caller reports for this refusal.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::ReasonRequired { .. } => "attitude_reason_required",
+            Self::Ledger(_) => "attitude_not_recorded",
+        }
+    }
+}
+
+impl std::fmt::Display for SelfModificationRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ReasonRequired { role } => write!(
+                f,
+                "a self-modification attitude must carry a reason; the {role} draft stated none"
+            ),
+            Self::Ledger(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for SelfModificationRefusal {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::ReasonRequired { .. } => None,
+            Self::Ledger(error) => Some(error),
+        }
+    }
+}
+
 /// Bound on the rows one per-step attitude-application read inspects.
 ///
 /// It bounds the S0 read, not what the ledger holds: a read that exhausts the
@@ -344,6 +391,54 @@ impl Store {
             COGNITION_CONTENT_CODEC_MAJOR,
         )?;
         self.record_attitude_for_digest(agent_id, sealed.object, draft)
+    }
+
+    /// The write boundary of a self-modification attitude.
+    ///
+    /// It refuses a draft that states no reason **before** anything is sealed
+    /// or written, so a caller can order a durable effect behind this refusal
+    /// without leaving an unattributed change behind.
+    ///
+    /// The pointer a revision owes to the version it replaces names what
+    /// changed, not why: a revision carrying only that pointer still states
+    /// no reason and is refused here.
+    pub fn require_self_modification_reason(
+        draft: &AttitudeDraft,
+    ) -> Result<(), SelfModificationRefusal> {
+        let stated = draft
+            .reasons
+            .iter()
+            .filter(|reason| match (&draft.role, &reason.termination) {
+                (AttitudeRole::Revision { supersedes }, ReasonTermination::Content(digest)) => {
+                    digest != supersedes
+                }
+                _ => true,
+            })
+            .count();
+        if stated == 0 {
+            return Err(SelfModificationRefusal::ReasonRequired {
+                role: draft.role.kind(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Seal the content and write the attitude a self-modification leaves.
+    ///
+    /// It is [`Store::record_content_attitude`] with the reason requirement
+    /// of cognition-units spec §57.9 on top: an adoption or a
+    /// revision that states no reason is refused with a typed error, never
+    /// written as a row that reads as `Unstated`, and never turned into a
+    /// panic.
+    pub fn record_self_modification_attitude(
+        &self,
+        agent_id: EntityId,
+        write: ContentWrite,
+        draft: AttitudeDraft,
+    ) -> Result<RecordedAttitude, SelfModificationRefusal> {
+        Self::require_self_modification_reason(&draft)?;
+        self.record_content_attitude(agent_id, write, draft)
+            .map_err(SelfModificationRefusal::Ledger)
     }
 
     /// 为已经在 CAS 里的一版内容写态度（例如内容就是某个证据对象的 raw_ref）。
