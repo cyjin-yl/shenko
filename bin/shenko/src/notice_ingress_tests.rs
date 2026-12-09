@@ -372,7 +372,7 @@ async fn serve(
             last["usage"] = usage;
             let mut delta = json!({"role": "assistant", "content": thought});
             if !calls.is_empty() {
-                delta["tool_calls"] = calls
+                delta["tool_calls"] = Value::Array(calls
                     .iter()
                     .enumerate()
                     .map(|(index, call)| {
@@ -380,7 +380,7 @@ async fn serve(
                         call["index"] = json!(index);
                         call
                     })
-                    .collect::<Vec<Value>>();
+                    .collect::<Vec<Value>>());
             }
             (
                 "text/event-stream",
