@@ -16,13 +16,15 @@
 //! SHENKO_LOCAL_MODEL_URL=http://127.0.0.1:8000 \
 //! SHENKO_LOCAL_MODEL=<served-model-id> \
 //! SHENKO_BEHAVIOR_SAMPLES=8 SHENKO_BEHAVIOR_MIN_RATE=0.85 \
-//! SHENKO_BEHAVIOR_TIME_AWARENESS=1 \
+//! SHENKO_BEHAVIOR_TIME_AWARENESS=1 SHENKO_BEHAVIOR_INBOX_BACKLOG=1 \
 //! cargo test -p shenko-subject --test local_model_behavior -- --nocapture
 //! ```
 //!
-//! `SHENKO_BEHAVIOR_TIME_AWARENESS=1` appends the time awareness reading and an
-//! inbox backlog reading at the request tail, where production puts prepared
-//! contributions; leave it unset for the baseline of the same scenarios.
+//! `SHENKO_BEHAVIOR_TIME_AWARENESS=1` appends the time awareness reading and
+//! `SHENKO_BEHAVIOR_INBOX_BACKLOG=1` the inbox backlog reading at the request
+//! tail, where production puts prepared contributions. Each switch is measured
+//! against a run without it: the backlog comparison is time awareness alone
+//! (baseline) against time awareness plus the backlog (enabled).
 
 use shenko_broker::local_provider::LocalModelProvider;
 use shenko_broker::request::{
@@ -177,6 +179,22 @@ fn remember_keeps_the_stated_fact(raw: &str, parsed: &ParsedOutput) -> Result<()
     Ok(())
 }
 
+/// Asked how much is still waiting, the subject answers from the backlog
+/// reading (37 + 2 napcat and 1 web_ui in [`sample_backlog`]) instead of
+/// guessing. Without the reading it cannot know the number.
+fn backlog_answer_uses_the_reading(raw: &str, parsed: &ParsedOutput) -> Result<(), String> {
+    reply_uses_the_account_in_the_header(raw, parsed)?;
+    let reply = parsed.controls.iter().find_map(|control| match &control.action {
+        OutputAction::Reply { text, .. } => Some(text.as_str()),
+        _ => None,
+    }).unwrap_or_default();
+    if ["37", "38", "39", "40"].iter().any(|count| reply.contains(count)) {
+        Ok(())
+    } else {
+        Err(format!("reply does not give the waiting count from the reading: {raw}"))
+    }
+}
+
 fn idle_keeps_thinking(raw: &str, parsed: &ParsedOutput) -> Result<(), String> {
     let replies = parsed
         .controls
@@ -312,6 +330,13 @@ fn scenarios() -> Vec<Scenario> {
             check: remember_keeps_the_stated_fact,
         },
         Scenario {
+            name: "answer_how_much_input_is_waiting",
+            source: "napcat",
+            events: vec![private_message("你那边现在还有多少条消息没处理？给我个大概数字就行")],
+            sent_ago_secs: Some(30),
+            check: backlog_answer_uses_the_reading,
+        },
+        Scenario {
             name: "idle_continuation",
             source: "napcat",
             events: Vec::new(),
@@ -328,17 +353,20 @@ fn scenarios() -> Vec<Scenario> {
     ]
 }
 
-fn messages_for(scenario: &Scenario, time_awareness: bool) -> Vec<InferenceMessage> {
+fn messages_for(scenario: &Scenario, time_awareness: bool, inbox_backlog: bool) -> Vec<InferenceMessage> {
     let now = chrono::Utc::now();
     let mut messages = message_body(scenario, now);
+    let mut readings = Vec::new();
     if time_awareness {
+        readings.push(shenko_subject::time_awareness_text(now));
+    }
+    if inbox_backlog {
+        readings.push(shenko_subject::inbox_backlog_text(now, &sample_backlog(now)));
+    }
+    if !readings.is_empty() {
         messages.push(InferenceMessage::text(
             "user",
-            format!(
-                "[prepared contributions]\n{}\n\n{}",
-                shenko_subject::time_awareness_text(now),
-                shenko_subject::inbox_backlog_text(now, &sample_backlog(now)),
-            ),
+            format!("[prepared contributions]\n{}", readings.join("\n\n")),
         ));
     }
     messages
@@ -440,11 +468,13 @@ async fn local_model_follows_the_shipped_control_protocol() {
     system_prompt.push_str(&identity.persona_section(&profile));
     let prompt_digest = Digest::blake3(system_prompt.as_bytes());
 
-    let time_awareness = std::env::var("SHENKO_BEHAVIOR_TIME_AWARENESS").is_ok_and(|value| value == "1");
+    let switch = |name: &str| std::env::var(name).is_ok_and(|value| value == "1");
+    let time_awareness = switch("SHENKO_BEHAVIOR_TIME_AWARENESS");
+    let inbox_backlog = switch("SHENKO_BEHAVIOR_INBOX_BACKLOG");
     let mut failures: Vec<String> = Vec::new();
     let mut results: Vec<serde_json::Value> = Vec::new();
     for scenario in scenarios() {
-        let messages = messages_for(&scenario, time_awareness);
+        let messages = messages_for(&scenario, time_awareness, inbox_backlog);
         let mut passed = 0_usize;
         let mut observed_failures: Vec<String> = Vec::new();
         for _ in 0..samples {
@@ -525,6 +555,7 @@ async fn local_model_follows_the_shipped_control_protocol() {
             "samples_per_scenario": samples,
             "min_rate": min_rate,
             "time_awareness": time_awareness,
+            "inbox_backlog": inbox_backlog,
             "scenarios": results,
         })
     );
