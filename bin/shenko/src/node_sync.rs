@@ -612,6 +612,13 @@ where
             "StrictHostKeyChecking=yes",
             "-o",
             "ConnectTimeout=8",
+            // A peer that accepted the connection and then went silent
+            // (suspended VM, wedged sshd) fails within about ten seconds
+            // instead of holding the caller for the full 120 s budget.
+            "-o",
+            "ServerAliveInterval=5",
+            "-o",
+            "ServerAliveCountMax=2",
             "--",
         ])
         .arg(&peer.ssh_target)
