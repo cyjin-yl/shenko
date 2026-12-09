@@ -434,18 +434,43 @@ impl Drop for CancelExecutionOnDrop {
     fn drop(&mut self) { self.0.cancel(); }
 }
 
-fn lock_session<'a>(session: &'a std::sync::Mutex<crate::session::WasiReplSession>,
+fn lock_session<'a>(sessions: &SessionStore, session_id: EntityId,
+    session: &'a std::sync::Mutex<crate::session::WasiReplSession>,
     execution: &crate::session::ExecutionControl)
     -> Result<std::sync::MutexGuard<'a, crate::session::WasiReplSession>>
 {
+    let mut queued = None;
     loop {
         execution.check()?;
         match session.try_lock() {
             Ok(session) => return Ok(session),
             Err(std::sync::TryLockError::Poisoned(_)) =>
                 anyhow::bail!("REPL_SESSION_INVALID: session lock poisoned"),
-            Err(std::sync::TryLockError::WouldBlock) =>
-                std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if queued.is_none() {
+                    *sessions.queued.lock().entry(session_id).or_default() += 1;
+                    queued = Some(QueuedForSession { sessions, session_id });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+/// Counts one invocation for as long as it waits for a session's execution
+/// lock, so a queued invocation is an observable state and not a delay a
+/// caller has to guess.
+struct QueuedForSession<'a> {
+    sessions: &'a SessionStore,
+    session_id: EntityId,
+}
+
+impl Drop for QueuedForSession<'_> {
+    fn drop(&mut self) {
+        let mut queued = self.sessions.queued.lock();
+        if let Some(count) = queued.get_mut(&self.session_id) {
+            *count -= 1;
+            if *count == 0 { queued.remove(&self.session_id); }
         }
     }
 }
@@ -532,6 +557,8 @@ pub struct SessionStore {
     quiesced: parking_lot::Mutex<Vec<(EntityId, bool)>>,
     upgrading: std::sync::atomic::AtomicBool,
     cancellations: parking_lot::Mutex<BTreeMap<EntityId, Arc<parking_lot::Mutex<Option<shenko_wasm::WasiCancellation>>>>>,
+    /// Invocations currently waiting for a session's execution lock, by session.
+    queued: parking_lot::Mutex<BTreeMap<EntityId, usize>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -547,7 +574,7 @@ impl SessionStore {
         }
         Ok(Self { data_dir, sessions: parking_lot::Mutex::new(BTreeMap::new()),
             quiesced: parking_lot::Mutex::new(Vec::new()), upgrading: std::sync::atomic::AtomicBool::new(false),
-            cancellations: Default::default() })
+            cancellations: Default::default(), queued: Default::default() })
     }
 
     pub fn quiesce_for_upgrade(&self) -> Result<QuiesceReport> {
@@ -1342,7 +1369,7 @@ fn run_session_op(
             let frozen = SessionObservedBinding { op: input.op.wire_name().into(),
                 kernel_id: None, entry: None, module: None, module_digest: None,
                 session_id: Some(session_id), limits: None };
-            let mut session = lock_session(&handle, execution)?;
+            let mut session = lock_session(sessions, session_id, &handle, execution)?;
             session.verify_native_binding(prepared.session_binding.as_ref()
                 .context("REPL_SESSION_INVALID: no frozen session binding")?)?;
             let observed = session.with_execution_control(execution.clone(), |session| match input.op {
@@ -1716,7 +1743,7 @@ impl ReplCellHandler {
             frozen.session_binding.verify_manifest(&sessions.session_dir(session_id))
                 .map_err(BeforeReplExecution)?;
             let handle = sessions.open(session_id)?;
-            let mut session = lock_session(&handle, &worker_execution)?;
+            let mut session = lock_session(&sessions, session_id, &handle, &worker_execution)?;
             // Opening can already heal a manifest or finish a reset. Any
             // later refusal therefore keeps this original attempt unknown;
             // it cannot prove that no session mutation happened.
@@ -2379,9 +2406,20 @@ mod tests {
         let (waiting_result, running_was_owned, guest_was_cancelled) = {
             let waiting = harness.handler.execute(waiting);
             tokio::pin!(waiting);
+            // Wait for the real queued state: the restore's worker has passed
+            // every pre-execution check and is waiting for the session lock the
+            // cell owns. A fixed delay races that startup; cancelling earlier
+            // is a provable pre-execution refusal, not a queued cancellation.
+            let wait_until_queued = async {
+                loop {
+                    if harness.handler.sessions.queued.lock().contains_key(&session_id) { break; }
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            };
             tokio::select! {
                 _result = &mut waiting => panic!("restore bypassed the executing cell: {_result:?}"),
-                _ = tokio::time::sleep(std::time::Duration::from_millis(40)) => {},
+                queued = tokio::time::timeout(std::time::Duration::from_secs(3), wait_until_queued) =>
+                    queued.context("restore did not queue behind the executing cell")?,
             }
             waiting_stop.cancel();
             let waiting_result = tokio::time::timeout(std::time::Duration::from_secs(2), &mut waiting).await;
