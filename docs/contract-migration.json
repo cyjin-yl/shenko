@@ -170,7 +170,7 @@
       "path": "docs/specs/nodes.md",
       "anchor": "spec-5-4-1",
       "heading": "5.4.1 选举控制与真实经历分别保存",
-      "migrated_sha256": "92c30bbeffc8e823f0b55e9d12dd314661442042966c079f34c6931ef8ce1428"
+      "migrated_sha256": "354193851b7f6c5c771ec280aaec9b5b8fa5e5fe671ed69e3f29d1592f3d6d6c"
     },
     {
       "id": "SPEC:5.4.2",
@@ -1127,7 +1127,7 @@
       "path": "docs/specs/web-interface.md",
       "anchor": "spec-21-10",
       "heading": "21.10 Magpie 视觉参照与比较方法",
-      "migrated_sha256": "d5862d217a19eeecb8132ad99002aaaecd905cb2a0eac26988c24e902e9a9b31"
+      "migrated_sha256": "a151d42ac91a90c5556a2f3252cd32a63c7a25bc258b1c2306d3b24364102634"
     },
     {
       "id": "SPEC:21.11",
@@ -1138,7 +1138,7 @@
       "path": "docs/specs/web-interface.md",
       "anchor": "spec-21-11",
       "heading": "21.11 流式输出的阅读稳定性：Magpie 与 Alma 参照",
-      "migrated_sha256": "d69c15aeb26c4eae97dc3a37a7b097d3dca91abe0855a1e27373651058a68cb1"
+      "migrated_sha256": "421e57e38e3c718bf0f2002eb00796fad4d9d3dc94219099f332324b47f5c762"
     },
     {
       "id": "SPEC:21.12",
@@ -1457,7 +1457,7 @@
       "path": "docs/requirements/research-sources.md",
       "anchor": "spec-31",
       "heading": "31 研究版本清单与证据使用规则",
-      "migrated_sha256": "ab3c3e8982576e529727ce4414953001caa6b88a099c6796462049281a73558e"
+      "migrated_sha256": "d2817958319bb9255d45fd6be74859dec8dbafbe8477ba73610fccab0c2a5e0a"
     },
     {
       "id": "SPEC:32",
@@ -2040,7 +2040,7 @@
       "path": "docs/requirements/design-provenance.md",
       "anchor": "spec-39-2",
       "heading": "39.2 来源登记",
-      "migrated_sha256": "de20072335bb97b8a3449e0a3fe818df8a331eca4c3c9f22f50c1ed087ebf9d3"
+      "migrated_sha256": "63604e19d55c55f6754bc7d413d110b68d7c6f97401c893eda5cd4bd9397395e"
     },
     {
       "id": "SPEC:39.3",

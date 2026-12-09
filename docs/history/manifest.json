@@ -427,5 +427,9 @@
       "prior_archive_path": "docs/research/archive/user_requirements_verbatim.md"
     }
   ],
-  "archive_root": "docs/history"
+  "archive_root": "docs/history",
+  "link_normalization": {
+    "file": "docs/history/link-normalization-20261207.json",
+    "sha256": "d935e62e7a85ac5951983e5d8bda29e7abd1776872a5b53530de36acb651a1b3"
+  }
 }

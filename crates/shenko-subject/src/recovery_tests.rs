@@ -1284,11 +1284,19 @@ async fn budget_projection_commits_window_and_keeps_unknown_call_verbatim() -> a
     let mut subject = state(store.clone(), agent).unwrap().with_broker(handle)
         .with_model_capabilities(Some(capabilities.clone()));
     subject.max_tokens = Some(10);
-    // Reserve 400 tokens for compacted history in addition to the actual
-    // mandatory prefix. The test does not pin the prompt's incidental size.
+    // Reserve room for compacted history in addition to the actual mandatory
+    // prefix. The test does not pin the prompt's incidental size, so the
+    // reserve is measured from the prefix instead of being a constant: the
+    // policy's recent tail is `recent_ratio` of the whole context (prefix
+    // included), and a fixed reserve shrank against it as the prompt grew
+    // until one more history unit no longer fit. A quarter of the prefix
+    // keeps the tail at most half of the reserve for any prompt length, and
+    // the fixture history stays larger than the tail, so old history is
+    // still dropped.
     let prefix = crate::context_projection::prepare_context(&mut subject, &[]).unwrap().expect("fixture projection must fit")
         .context.estimated_input_tokens.unwrap();
-    capabilities.max_context_tokens = Some(prefix + 400 + subject.max_tokens.unwrap() as u32);
+    let reserve = prefix / 4;
+    capabilities.max_context_tokens = Some(prefix + reserve + subject.max_tokens.unwrap() as u32);
     subject = subject.with_model_capabilities(Some(capabilities.clone()));
     // Establish the final binding before the preparer captures its generation.
     crate::context_projection::prepare_context(&mut subject, &[]).unwrap().expect("fixture projection must fit");
@@ -6030,6 +6038,46 @@ async fn cognition_hook_supervisor(
         .await
         .unwrap();
     supervisor
+}
+
+/// The shipped seed, not a fixture unit, is what a fresh installation's
+/// subject reads: the `subject.frame` package from `seed_packages()`,
+/// installed into a real catalog and resolved through the real hook, is the
+/// head of the next step's system prompt.
+#[tokio::test]
+async fn the_shipped_frame_seed_is_the_prompt_prefix_of_a_fresh_subject() {
+    let (dir, store, agent) = fixture();
+    let node = Arc::new(parking_lot::Mutex::new(
+        shenko_node::Node::open(&dir.join("node")).unwrap(),
+    ));
+    let catalog = Arc::new(shenko_awareness_core::CognitionCatalog::new(node));
+    let seed = shenko_awareness_core::seed_packages()
+        .unwrap()
+        .into_iter()
+        .find(|package| package.unit_id == "subject.frame")
+        .expect("the shipped seeds include subject.frame");
+    catalog.install(&seed, &dir.join("cognition")).unwrap();
+    let supervisor = cognition_hook_supervisor(Arc::clone(&catalog)).await;
+    let hooks = supervisor.hooks.snapshot();
+    let mut subject = state(store, agent)
+        .unwrap()
+        .with_cognition_projection(Arc::clone(&catalog))
+        .with_hooks(Arc::clone(&supervisor.hooks));
+    let prepared = crate::context_projection::prepare_context_with_hooks(
+        &mut subject,
+        &[],
+        Some(&hooks),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        prepared
+            .payload
+            .system_prompt
+            .starts_with(&crate::subject_prompt_with_frame(&seed.body, &subject.channels)),
+        "the installed seed body, not a fixture, opens the system prompt"
+    );
 }
 
 #[tokio::test]

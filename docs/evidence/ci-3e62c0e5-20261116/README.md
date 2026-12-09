@@ -23,7 +23,7 @@ The 152 original [workspace test summaries](workspace-test.log) aggregate to **1
 
 `original_native_e1_arrives_over_authenticated_ssh_without_t2_or_reexecution` passed on this tree. The previous run's nonexistent `operations.task_id` query had been replaced with the actual JSON field predicate before this run. Its old failure remains in [the earlier archive](../ci-10d4a325-20261116/README.md).
 
-The original [native E1 observations](native-e1/observations.jsonl), [transport record](native-e1/transport.json), command streams, [cleanup](native-e1/cleanup.json) and [nested ledger/CAS archive](native-e1/020-native-e1-originals.zip) retain what happened:
+The original [native E1 observations](native-e1/observations.jsonl), [transport record](native-e1/transport.json), command streams, [cleanup](native-e1/cleanup.json) and `nested ledger/CAS archive`（`native-e1/020-native-e1-originals.zip`） retain what happened:
 
 - The physical output is exactly two `effect` lines. The observations record two physical effects and zero chosen T2 executions; learning the original facts did not repeat those effects.
 - The initial delivery applied two original facts and a replay recognized both as already applied. The successor group records seven distinct windows.
@@ -61,10 +61,10 @@ All four original ZIP byte counts and SHA-256 digests match their API metadata. 
 
 | Original ZIP | Bytes | Members | SHA-256 |
 | --- | ---: | ---: | --- |
-| [Rust](rust-evidence.original.zip) | 8,855,832 | 1,836 | `871cdc7b29fbd6326932575d783172ec7624b9880b56188a7388278a9d7aa292` |
-| [Clippy](clippy-ratchet-evidence.original.zip) | 2,735,684 | 18 | `f6de891ffe2529c1d8de780939ed221bd15d5c5a24dbac33c11f38a04d75f986` |
-| [Web](web-rebuild-evidence.original.zip) | 2,287,316 | 49 | `2b46ede87beb85e6b4092a7cf797f736dc7e53beab5e0aadc3f5fa409d04c0ff` |
-| [Kernel boundary](kernel-boundary-evidence.original.zip) | 232 | 1 | `d6cfb596ea8fe4160ca7200d36c040fcbcc80e014ef18125fa07cb9c5dc6c0e9` |
+| `Rust`（`rust-evidence.original.zip`） | 8,855,832 | 1,836 | `871cdc7b29fbd6326932575d783172ec7624b9880b56188a7388278a9d7aa292` |
+| `Clippy`（`clippy-ratchet-evidence.original.zip`） | 2,735,684 | 18 | `f6de891ffe2529c1d8de780939ed221bd15d5c5a24dbac33c11f38a04d75f986` |
+| `Web`（`web-rebuild-evidence.original.zip`） | 2,287,316 | 49 | `2b46ede87beb85e6b4092a7cf797f736dc7e53beab5e0aadc3f5fa409d04c0ff` |
+| `Kernel boundary`（`kernel-boundary-evidence.original.zip`） | 232 | 1 | `d6cfb596ea8fe4160ca7200d36c040fcbcc80e014ef18125fa07cb9c5dc6c0e9` |
 
 The nested native ZIP is 780,804 bytes, SHA-256 `3ef6d9d1f1ff202457a2a976b29684e761f95d4f326fc3b3a33321b5a3f72c41`. All 52 original native E1 files and five complete decoded job logs are preserved, in addition to the unchanged outer ZIPs. [The source mapping](source-blobs.json) binds relevant fixture, implementation, gate and workflow bytes to the exact candidate; `.blob` copies retain those bytes without representing a new source location. Original connector responses are losslessly gzip-compressed. No original log whitespace was normalized.
 

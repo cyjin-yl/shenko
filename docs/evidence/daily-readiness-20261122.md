@@ -220,10 +220,10 @@ Rust 的 E0599 来自新测试对 `anyhow::Error` 直接调用 typed helper；Cl
 或持久化屏障。[原 CI 诊断回执](daily-readiness-20261122/ci-f70-diagnostic-summary.json)保留两项失败与
 旧日志、artifact 身份。修正后的[四项实际容器回归](daily-readiness-20261122/scoped-86b05db0/summary.json)
 在 `86b05db0` 全部通过，原始完整日志按字节校验并以 gzip 原样保留（[归档索引](daily-readiness-20261122/scoped-86b05db0/archive-index.json)）：
-[主体循环](daily-readiness-20261122/scoped-86b05db0/shutdown-loop.log.gz)、
-[Node authority](daily-readiness-20261122/scoped-86b05db0/shutdown-authority.log.gz)、
-[目录屏障故障](daily-readiness-20261122/scoped-86b05db0/cas-graph-barrier.log.gz)、
-[跨账本恢复](daily-readiness-20261122/scoped-86b05db0/canonical-recovery.log.gz)。
+`主体循环`（`daily-readiness-20261122/scoped-86b05db0/shutdown-loop.log.gz`）、
+`Node authority`（`daily-readiness-20261122/scoped-86b05db0/shutdown-authority.log.gz`）、
+`目录屏障故障`（`daily-readiness-20261122/scoped-86b05db0/cas-graph-barrier.log.gz`）、
+`跨账本恢复`（`daily-readiness-20261122/scoped-86b05db0/canonical-recovery.log.gz`）。
 它们使用 Rust 1.98.1、`--offline --locked --all-features`，每项 exact filter 实际执行一个测试。
 这仍不是全工作区、断电或真实模型完整任务证据。
 
@@ -262,7 +262,7 @@ UTC/monotonic 观测；调用返回仍不等于应用接收，30 秒停止窗口
 11 项通过，1 项失败，原进程退出码为 1。已通过的包括带 post-choice S0 推进的 129 MiB 原生链、
 8 项 archive admission、新 writer 的 obligation 归档重开/中继，以及跨账本 canonical S1 恢复。
 
-[原 first-claim 失败日志](daily-readiness-20261122/scoped-66a7935c/first-claim.log.gz)
+`原 first-claim 失败日志`（`daily-readiness-20261122/scoped-66a7935c/first-claim.log.gz`）
 在最后正例恢复处取得 `ReconciliationRequired`。
 [失败安装的只读比较](daily-readiness-20261122/scoped-66a7935c/first-claim-fixture-comparison.json)
 证明测试负控的恢复 SQL 漏了第八列 `created_at`：source creator 仍符合冻结见证，

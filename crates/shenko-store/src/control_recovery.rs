@@ -185,7 +185,12 @@ impl Store {
     fn control_recovery_predecessor_evidence(
         &self, envelope: &AdmissionEnvelope, admission: &CommitAdmission,
     ) -> Result<ControlPredecessorEvidence> {
-        if envelope.action["kind"] == "subject.request_dispatch" {
+        // The request transitions are admitted with the complete control
+        // predecessor; only a predecessor sealed in its own typed codec takes
+        // the typed reader, and every other action keeps the full snapshot.
+        if envelope.action["kind"] == "subject.request_dispatch"
+            && envelope.predecessor_ref.codec.name == "store-control-request-dispatch-predecessor"
+        {
             let predecessor = request_dispatch_predecessor(self, &envelope.predecessor_ref, envelope)?;
             let attempt: crate::SubjectRequestAttempt = serde_json::from_value(
                 envelope.action["attempt"].clone())?;
@@ -206,7 +211,9 @@ impl Store {
                 original_source: envelope.source_ledger_id == self.ledger.ledger_id(),
                 original_head: predecessor.head,
             })
-        } else if envelope.action["kind"] == "subject.request_arm" {
+        } else if envelope.action["kind"] == "subject.request_arm"
+            && envelope.predecessor_ref.codec.name == "store-control-request-arming-predecessor"
+        {
             let predecessor = request_arming_predecessor(self, &envelope.predecessor_ref, envelope)?;
             let previous: SubjectStep = serde_json::from_value(
                 envelope.action["expected_revision_previous"].clone())?;
@@ -362,7 +369,7 @@ impl Store {
                 && read.head.controller_epoch == grant.admission.controller_epoch
                 && read.head.software_generation == grant.admission.software_generation,
                 "chosen control envelope disagrees with its immutable admission");
-            let evidence = self.inspect_control_predecessor(&read.predecessor_ref, &grant.admission)?;
+            let evidence = self.control_recovery_predecessor_evidence(read, &grant.admission)?;
             ensure!(evidence.source_ledger_id == read.source_ledger_id
                 && serde_json::to_value(&evidence.original_head)? == serde_json::to_value(&read.head)?,
                 "chosen control predecessor disagrees with its source envelope");

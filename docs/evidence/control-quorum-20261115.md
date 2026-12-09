@@ -34,10 +34,10 @@ and a persistent follower remain implementation gaps.
 ## Protocol and assumptions
 
 This is a sequential prepare/accept control log, using the state-machine
-construction and highest-accepted-value rule from [Lamport, Paxos Made Simple,
-§§2.2–2.5 and 3](https://lamport.azurewebsites.net/pubs/paxos-simple.pdf). It is
-not an implementation of Raft. [Ongaro and Ousterhout, extended Raft paper,
-§§5.4 and 6](https://raft.github.io/raft.pdf) provides the comparison: log safety
+construction and highest-accepted-value rule from `Lamport, Paxos Made Simple,
+§§2.2–2.5 and 3`（`https://lamport.azurewebsites.net/pubs/paxos-simple.pdf`）. It is
+not an implementation of Raft. `Ongaro and Ousterhout, extended Raft paper,
+§§5.4 and 6`（`https://raft.github.io/raft.pdf`） provides the comparison: log safety
 and configuration transitions require actual persistence rules, not just an
 additional election certificate.
 

@@ -26,13 +26,13 @@ output was filtered from these originals.
 
 | Actual check | Observed result | Original output |
 |---|---|---|
-| Initial Store/Node/CLI library metadata | Exit 101: two CLI `E0308` errors. `local_node_id()` and `peer_route()` returned `Option` values that the initial adapter did not unwrap with an explicit refusal. | [Combined stdout/stderr](raw/native-e1-metadata-initial.log.gz) |
-| New CLI journey metadata | Exit 0, 1m16s. New `dead_code`: the shared HTTP `health()` helper was unused by this non-HTTP journey. | [Combined stdout/stderr](raw/native-e1-journey-metadata.log.gz) |
-| Existing Store roundtrip after helper extraction | Exit 0, 25.79s. Original journey assertions remain present. | [Combined stdout/stderr](raw/native-e1-store-metadata.log.gz) |
-| First scoped Clippy metadata | Exit 0, 1m46s. Moving HTTP health left an unused `ensure` import, reported for the affected test targets. | [Complete JSON stdout](raw/native-e1-clippy.jsonl.gz), [stderr](raw/native-e1-clippy.log.gz) |
-| Final scoped Clippy metadata | Exit 0, 2.92s. No remaining diagnostic on a new/changed Rust line, excluding test-only unwrap/expect under the existing CI policy. | [Complete JSON stdout](raw/native-e1-clippy-final.jsonl.gz), [stderr](raw/native-e1-clippy-final.log.gz) |
-| Corrected intermediate docs, including migration verification | Exit 0, `errors=[]`. | [Combined stdout/stderr](raw/native-e1-docs.log.gz) |
-| Docs after the source commit, including migration verification | Exit 0, `errors=[]`, bound to the source commit above. | [Combined stdout/stderr](raw/native-e1-docs-final.log.gz) |
+| Initial Store/Node/CLI library metadata | Exit 101: two CLI `E0308` errors. `local_node_id()` and `peer_route()` returned `Option` values that the initial adapter did not unwrap with an explicit refusal. | `Combined stdout/stderr`（`raw/native-e1-metadata-initial.log.gz`） |
+| New CLI journey metadata | Exit 0, 1m16s. New `dead_code`: the shared HTTP `health()` helper was unused by this non-HTTP journey. | `Combined stdout/stderr`（`raw/native-e1-journey-metadata.log.gz`） |
+| Existing Store roundtrip after helper extraction | Exit 0, 25.79s. Original journey assertions remain present. | `Combined stdout/stderr`（`raw/native-e1-store-metadata.log.gz`） |
+| First scoped Clippy metadata | Exit 0, 1m46s. Moving HTTP health left an unused `ensure` import, reported for the affected test targets. | `Complete JSON stdout`（`raw/native-e1-clippy.jsonl.gz`）, `stderr`（`raw/native-e1-clippy.log.gz`） |
+| Final scoped Clippy metadata | Exit 0, 2.92s. No remaining diagnostic on a new/changed Rust line, excluding test-only unwrap/expect under the existing CI policy. | `Complete JSON stdout`（`raw/native-e1-clippy-final.jsonl.gz`）, `stderr`（`raw/native-e1-clippy-final.log.gz`） |
+| Corrected intermediate docs, including migration verification | Exit 0, `errors=[]`. | `Combined stdout/stderr`（`raw/native-e1-docs.log.gz`） |
+| Docs after the source commit, including migration verification | Exit 0, `errors=[]`, bound to the source commit above. | `Combined stdout/stderr`（`raw/native-e1-docs-final.log.gz`） |
 
 The final Clippy command checks the related Store, Node, Types and CLI libraries,
 the new E1 journey, the moved Store helper's roundtrip target, and the two

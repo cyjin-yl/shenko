@@ -15,7 +15,7 @@
 | Artifact | `14258178649`，2,152,524 字节，98 个 entry |
 | 原 ZIP SHA256 | `56ac75e7ca5580b4c0ce19c5a7dcc96f61ffb31e049f67f323194fb33fb8b73d` |
 
-[原始完整 ZIP](original-artifact.zip) 保留全部 98 个文件，包含完整的 `compile.stdout`、`compile.stderr`、640 份资源样本、执行过的工具版本、下载校验、生成配置、固定源码关键文件、原 driver 与原 framed inputs。原 ZIP digest 与 GitHub artifact 元数据相符，逐 entry 的 CRC 与 SHA256 已独立核对；内部 `files.json` 的 97 项大小和 SHA256 全部匹配，第 98 项是清单本身。详见 [ZIP 校验与全部 entry 清单](zip-verification.json)。
+`原始完整 ZIP`（`original-artifact.zip`） 保留全部 98 个文件，包含完整的 `compile.stdout`、`compile.stderr`、640 份资源样本、执行过的工具版本、下载校验、生成配置、固定源码关键文件、原 driver 与原 framed inputs。原 ZIP digest 与 GitHub artifact 元数据相符，逐 entry 的 CRC 与 SHA256 已独立核对；内部 `files.json` 的 97 项大小和 SHA256 全部匹配，第 98 项是清单本身。详见 [ZIP 校验与全部 entry 清单](zip-verification.json)。
 
 [job 原日志](original-job.log)、[完整 jobs API](original-jobs-full-api.json)、[run API](original-run-api.json)、[artifact API](original-artifacts-api.json) 与 [实际 checkout commit API](original-checkout-commit-api.json) 保留来源身份。为便于审阅，部分原件另按原字节展开在 [artifact](artifact/)；没有展开到 Git 的两个大编译日志仍完整保留在 ZIP，公开的小 [错误定位索引](compile-error-excerpt.json) 明确标注源文件 hash 和行号。分析写入独立的 [observation.json](observation.json)，不重写原 summary。
 

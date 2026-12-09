@@ -28,9 +28,9 @@
 
 ## 完整原件
 
-- [Rust ZIP](rust-original.zip)：artifact 14258012778，8,339,388 bytes，SHA-256 `0a3e8622533b889df0cd66a6d5dc0942eb50784a8367d35ec4f9c0273f5c71bb`；1,867 个成员均独立校验 CRC 与 SHA-256。
-- [Clippy ZIP](clippy-original.zip)：artifact 14256759220，2,730,084 bytes，SHA-256 `3ca26ccc8429c976e404afe79cdbdb69c6e64ce02a610de752891c544a85f01e`；18 个成员均独立校验。
-- [完整 Rust job 日志](rust-job-133515356476.log.gz)：解压后与 connector 原文 473,287 字符逐字读回一致。
+- `Rust ZIP`（`rust-original.zip`）：artifact 14258012778，8,339,388 bytes，SHA-256 `0a3e8622533b889df0cd66a6d5dc0942eb50784a8367d35ec4f9c0273f5c71bb`；1,867 个成员均独立校验 CRC 与 SHA-256。
+- `Clippy ZIP`（`clippy-original.zip`）：artifact 14256759220，2,730,084 bytes，SHA-256 `3ca26ccc8429c976e404afe79cdbdb69c6e64ce02a610de752891c544a85f01e`；18 个成员均独立校验。
+- `完整 Rust job 日志`（`rust-job-133515356476.log.gz`）：解压后与 connector 原文 473,287 字符逐字读回一致。
 - run、jobs、artifacts、cancelled run、checkout、全 member 清单、verification、workspace counts 和 Clippy 原 ratchet 均在同目录；archive-index.json 给出归档字节哈希。
 
 这些结果绑定 7905／419ca5c6 实际 source tree。后续 main 合并、handler 说明或产品逻辑变更需要按影响验证；本轮通过不代表真实模型单机闭环、S2、Node/Bun、真实服务、屏幕阅读器、7／30 天或完整 S1–S5。

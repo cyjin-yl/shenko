@@ -1,7 +1,6 @@
 # Russh
 
-[![Crate](https://img.shields.io/crates/v/russh.svg)](https://crates.io/crates/russh) 
-[![Docs](https://docs.rs/russh/badge.svg)](https://docs.rs/russh)
+[Crate](https://crates.io/crates/russh) · [Docs](https://docs.rs/russh)
 
 A low-level, `async` SSH 2.0 client and server library for Rust / Tokio.
 

@@ -20,12 +20,12 @@
 记录每一项的原路径、长度、CRC 和 SHA-256。原 ZIP 完整保留；这里保存
 必要成员原件、SSH 原件与完整日志，没有复制兼容性数据库目录。
 
-本轮成功取得[完整 job 日志](job.log.gz)，包括 setup、checkout、构建、
+本轮成功取得`完整 job 日志`（`job.log.gz`），包括 setup、checkout、构建、
 测试、artifact 上传、post-job 和清理。GitHub 日志工具返回的 UTF-8
 文本保留原 BOM；未去 ANSI、删行或归一化。原日志为 484,030 bytes，
 SHA-256 为 `2bf79356d9f8428988f1b8b70cc583577f5f4e8f2a00c5916faf95689a501eda`。
-[workspace-check.log.gz](workspace-check.log.gz)和
-[workspace-test.log.gz](workspace-test.log.gz)也保存完整原输出。
+`workspace-check.log.gz`和
+`workspace-test.log.gz`也保存完整原输出。
 所有 gzip 均可逆，解压后逐字节核对；文件及原件 hash 列于
 [observation.json](observation.json)。这次完整 job 日志获取成功，
 与上一轮仅有 artifact 内 cargo 输出的范围不同。
@@ -122,7 +122,7 @@ bootstrap SIGINT 和 sshd SIGTERM 均实际 joined exit 0，`forced: false`。
 root 后续在整合源码 `c1c915fa` 上执行了
 `cargo check --offline --locked -p shenko --test component_process -j1`，
 exit 0、耗时 1 分 29 秒。完整原输出保存于
-[followup/component-local-time-metadata.log.gz](followup/component-local-time-metadata.log.gz)，
+`followup/component-local-time-metadata.log.gz`，
 完整源码 SHA、原日志 SHA 和范围列于 `observation.json`。
 这只是目标 metadata 编译，不是旅程执行，也不能把本轮原 failure 改为 success。
 

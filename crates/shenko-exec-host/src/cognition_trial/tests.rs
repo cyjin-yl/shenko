@@ -102,15 +102,30 @@ fn fixture_selected_input(root: &Path, request: &serde_json::Value)
     selected.context("fixture wire request has no matching awaiting-model S0")
 }
 
-fn fixture_acknowledgements(events: &[InboxEvent], answer: &str) -> String {
-    let mut content = String::new();
-    for event in events {
-        content.push_str(&format!("[dispose] {}\n", serde_json::json!({
-            "event_id": event.event_id, "disposition": "acknowledged",
-        })));
+/// The native-protocol shape of one fixture decision: the visible answer plus
+/// one offered tool call per control the sealed request asks for. Every staged
+/// event is acknowledged, and `delegation` is the native read's input JSON.
+fn fixture_decision(
+    events: &[InboxEvent],
+    answer: &str,
+    delegation: Option<&str>
+) -> (String, Vec<serde_json::Value>) {
+    let mut calls: Vec<serde_json::Value> = events
+        .iter()
+        .map(|event| {
+            serde_json::json!({"id": format!("dispose-{}", event.event_id), "type": "function",
+                "function": {"name": "dispose", "arguments": serde_json::json!({
+                    "event_id": event.event_id, "disposition": "acknowledged",
+                }).to_string()}})
+        })
+        .collect();
+    if let Some(arguments) = delegation {
+        calls.push(serde_json::json!({"id": "native-read", "type": "function", "function": {
+            "name": shenko_types::tool::provider_tool_name("task", "cognition.unit.read", 1),
+            "arguments": arguments,
+        }}));
     }
-    content.push_str(answer);
-    content
+    (answer.to_owned(), calls)
 }
 
 #[tokio::test]
@@ -164,18 +179,19 @@ async fn native_read_fixture(followup: bool, missing: bool) -> Result<()> {
                 .any(|message| message["content"].as_str().is_some_and(|text| text.contains(BODY_MARKER)));
             let has_second = request["messages"].as_array().context("messages missing")?.iter()
                 .any(|message| message["content"].as_str().is_some_and(|text| text.contains(FOLLOWUP_MARKER)));
-            let content = if followup && has_body && !delegated_second {
+            let (answer, delegation) = if followup && has_body && !delegated_second {
                 delegated_second = true;
-                &second_delegate
+                ("", Some(second_delegate.as_str()))
             } else if (followup && has_second) || (!followup && has_body) {
-                "native body reached this continuation"
+                ("native body reached this continuation", None)
             } else if !delegated {
                 delegated = true;
-                &delegate
+                ("", Some(delegate.as_str()))
             } else { "intervening thought while the native read runs" };
-            let content = fixture_acknowledgements(&selected, content);
+            let (content, calls) = fixture_decision(&selected, answer, delegation);
             let body = serde_json::to_vec(&serde_json::json!({
-                "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+                "choices": [{"message": {"content": content, "tool_calls": calls},
+                    "finish_reason": if calls.is_empty() { "stop" } else { "tool_calls" }}],
                 "usage": {"prompt_tokens": 1, "completion_tokens": 1}
             }))?;
             socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await?;
@@ -348,20 +364,23 @@ async fn prepared_fixture(learned: bool, empty_judge: bool, entry: FixtureEntry)
             };
             let body_or_failure = messages.iter().any(|message| message["content"].as_str()
                 .is_some_and(|text| text.contains(BODY_MARKER) || text.contains("unit_not_readable")));
-            let content = if is_judge {
-                if empty_judge { "" } else { "EFFECTIVE the native read reached this decision" }
+            let (answer, delegation) = if is_judge {
+                (if empty_judge { "" } else { "EFFECTIVE the native read reached this decision" }, None)
             } else if body_or_failure {
-                "native body reached this continuation"
+                ("native body reached this continuation", None)
             } else if !delegated {
                 delegated = true;
-                &delegate
+                ("", Some(delegate.as_str()))
             } else {
-                "intervening thought while the native read runs"
+                ("intervening thought while the native read runs", None)
             };
-            let content = selected.as_ref().map(|events| fixture_acknowledgements(events, content))
-                .unwrap_or_else(|| content.to_owned());
+            let (content, calls) = match selected.as_ref() {
+                Some(events) => fixture_decision(events, answer, delegation),
+                None => (answer.to_owned(), Vec::new()),
+            };
             let body = serde_json::to_vec(&serde_json::json!({
-                "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+                "choices": [{"message": {"content": content, "tool_calls": calls},
+                    "finish_reason": if calls.is_empty() { "stop" } else { "tool_calls" }}],
                 "usage": {"prompt_tokens": 37, "completion_tokens": 3},
             }))?;
             socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await?;

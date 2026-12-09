@@ -53,7 +53,7 @@ A local documentation-check attempt lacked the parsers declared by
 
 ## Evidence and acceptance boundary
 
-[Raw evidence archive](proto-ui-mainline-b939afe-20261124.tar.gz)
+`Raw evidence archive`（`proto-ui-mainline-b939afe-20261124.tar.gz`）
 contains the executed build driver, stage commands/exit codes, public build
 receipt, normal-build source binding, type/test/build logs, generated
 manifest and original browser reports/screenshots.

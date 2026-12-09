@@ -24,8 +24,8 @@ guest 源输入 SHA-256 全部匹配候选，不能据此把整个工作目录�
 workspace 日志和 SSH 关键原件，不复制大批兼容性数据库。
 
 [observation.json](observation.json)列出每个保留文件的原路径、字节数、
-SHA-256 和变换方式。[workspace-check.log.gz](workspace-check.log.gz)与
-[workspace-test.log.gz](workspace-test.log.gz)是完整原日志的可逆 gzip，
+SHA-256 和变换方式。`workspace-check.log.gz`与
+`workspace-test.log.gz`是完整原日志的可逆 gzip，
 没有截断、去 ANSI、删行或归一化。解压后的 test log SHA-256 为
 `69ad82d230a0ee96c42418cd59e8a748c41080a3c0aabc76035cd1269a1b4585`。
 原日志中失败断言输出的两条数 MB 数组行也完整保留。

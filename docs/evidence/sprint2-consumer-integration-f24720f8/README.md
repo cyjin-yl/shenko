@@ -49,7 +49,7 @@ claim a live backend, physical hardware or a screen-reader session.
 
 The complete executed argument vectors, environment, timestamps, exit codes,
 source hashes, production assets, original observers and screenshots are retained
-in [consumer-evidence.tar.xz](consumer-evidence.tar.xz).
+in `consumer-evidence.tar.xz`.
 [manifest.json](manifest.json) lists every original payload and SHA-256;
 [validation.json](validation.json) records the measured lanes and exact receipt
 locations. Every archive member was decoded and compared byte for byte after

@@ -234,7 +234,7 @@ $$
 | R2 | [SCAFFOLD](https://proceedings.mlr.press/v119/karimireddy20a.html)，ICML 2020 | 非 IID 的 client drift 与控制变量；不能直接给任意 LLM adapter 套用理论保证 |
 | R3 | [Ditto](https://proceedings.mlr.press/v139/li21h.html)，ICML 2021 | 共享与个性化优化的取舍；节点专长不等于多个独立用户 |
 | R4 | [FedWeIT](https://proceedings.mlr.press/v139/yoon21b.html)，ICML 2021 | 联邦持续学习中的选择性迁移与干扰；原始任务增量实验不等于 LLM agent 验收 |
-| R5 | [FLoRA](https://proceedings.neurips.cc/paper_files/paper/2024/hash/28312c9491d60ed0c77f7fff4ad86dd1-Abstract-Conference.html)，NeurIPS 2024；[论文全文](https://proceedings.neurips.cc/paper_files/paper/2024/file/28312c9491d60ed0c77f7fff4ad86dd1-Paper-Conference.pdf) | 因子平均偏差、stacking 与异构 rank；不等于异构基座直接相加 |
+| R5 | [FLoRA](https://proceedings.neurips.cc/paper_files/paper/2024/hash/28312c9491d60ed0c77f7fff4ad86dd1-Abstract-Conference.html)，NeurIPS 2024；`论文全文`（`https://proceedings.neurips.cc/paper_files/paper/2024/file/28312c9491d60ed0c77f7fff4ad86dd1-Paper-Conference.pdf`） | 因子平均偏差、stacking 与异构 rank；不等于异构基座直接相加 |
 | R6 | [FlexLoRA](https://papers.nips.cc/paper/2024/hash/1a134b50202088aa8c595cc99b310e5a-Abstract-Conference.html)，NeurIPS 2024 | 完整更新聚合与 SVD/rank 分配；需记录压缩和资源成本 |
 | R7 | [FedEx-LoRA](https://aclanthology.org/2025.acl-long.67/)，ACL 2025 | 残差补偿的精确聚合；有效基座及残差也属于版本血缘 |
 | R8 | [FedMKT](https://aclanthology.org/2025.coling-main.17/)，COLING 2025 | 大小模型选择性知识迁移、token 对齐；[官方实现入口](https://github.com/FederatedAI/FATE-LLM/tree/main/python/fate_llm/algo/fedmkt)仅作后续参考，本次未安装或运行 |

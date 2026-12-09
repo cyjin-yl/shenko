@@ -370,6 +370,9 @@ fn start(
     command
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        // The endpoints surface keeps its private keys under the node's own
+        // config directory; a sanitized process has to name one.
+        .env("XDG_CONFIG_HOME", root.join("xdg-config"))
         .arg("--data-dir")
         .arg(data)
         .args(["--log", "info"])
@@ -427,6 +430,7 @@ fn control(root: &Path, data: &Path, arguments: &[&str], label: &str) -> Result<
     command
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("XDG_CONFIG_HOME", root.join("xdg-config"))
         .arg("--data-dir")
         .arg(data)
         .args(["--log", "warn", "runtime"])

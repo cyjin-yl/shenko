@@ -271,28 +271,22 @@ async fn continuation(unknown: bool, defer_first: bool, provider_rejected: bool)
             // everything staged is disposed in the same step, so no event can
             // stall the loop.
             let selected = delegated_identity.is_some();
-            let deferred_output;
-            let consumed_output;
-            let delegated_output;
-            let waiting_output;
-            let ack_lines = |events: &[Value]| -> String {
+            let dispose = |event_id: &str, disposition: &str, reason: Option<&str>| -> Value {
+                let mut arguments = json!({"event_id": event_id, "disposition": disposition});
+                if let Some(reason) = reason {
+                    arguments["reason"] = json!(reason);
+                }
+                json!({"id": format!("dispose-{event_id}"), "type": "function", "function": {
+                    "name": "dispose", "arguments": arguments.to_string()}})
+            };
+            let acks = |events: &[Value]| -> Vec<Value> {
                 events
                     .iter()
                     .filter_map(|event| event["event_id"].as_str())
-                    .map(|event_id| {
-                        format!(
-                            "[dispose] {}",
-                            json!({
-                                "event_id": event_id,
-                                "disposition": "acknowledged",
-                            })
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                    .map(|event_id| dispose(event_id, "acknowledged", None))
+                    .collect()
             };
-            let acks = ack_lines(&events);
-            let content: &str = if selected && defer_first && !deferred {
+            let (content, calls): (String, Vec<Value>) = if selected && defer_first && !deferred {
                 let deferred_event = identity.clone()
                     .or_else(|| delegated_identity.clone())
                     .context("selected step has no event identity")?;
@@ -301,57 +295,58 @@ async fn continuation(unknown: bool, defer_first: bool, provider_rejected: bool)
                     "event_id":deferred_event,
                 }))?)?;
                 deferred = true;
-                let others = ack_lines(&events.iter()
+                let mut calls = acks(&events.iter()
                     .filter(|event| event["event_id"].as_str() != Some(deferred_event.as_str()))
                     .cloned()
                     .collect::<Vec<_>>());
-                deferred_output = format!("Deferring this selected observation for one step.\n{others}\n[dispose] {}", json!({
-                    "event_id":deferred_event,
-                    "disposition":"deferred","reason":"Observe this input on the next step",
-                }));
-                &deferred_output
+                calls.push(dispose(
+                    &deferred_event,
+                    "deferred",
+                    Some("Observe this input on the next step"),
+                ));
+                ("Deferring this selected observation for one step.".to_owned(), calls)
             } else if selected {
-                consumed_output = if acks.is_empty() {
-                    "original protocol observation reached this continuation".to_owned()
-                } else {
-                    format!("{acks}\noriginal protocol observation reached this continuation")
-                };
-                &consumed_output
+                ("original protocol observation reached this continuation".to_owned(), acks(&events))
             } else if !delegated {
-                    let system = request["messages"].as_array().context("provider messages missing")?
-                        .iter().filter(|message| message["role"] == "system")
-                        .filter_map(|message| message["content"].as_str())
-                        .collect::<Vec<_>>().join("\n");
-                    ensure!(!system.contains("[delegate:compat.mcp.request:1]"),
-                        "the subject was directly advertised an execution-only native definition");
-                    let delegation = json!({
-                        "goal":"Perform the requested MCP protocol operation and report its actual observation.",
-                        "system_prompt":"Use the granted compat.mcp.request tool once. Preserve failed or unknown outcomes; do not infer success.",
-                        "model":"mcp-child","max_tokens":128,
-                        "budget":{"max_total_tokens":512,"max_steps":3,"max_tool_calls":1},
-                        "tools":[{"kind":"compat.mcp.request","definition_version":1}],
-                    });
-                    delegated_output = if acks.is_empty() {
-                        format!("[delegate] {delegation}")
-                    } else {
-                        format!("[delegate] {delegation}\n{acks}")
-                    };
-                    std::fs::write(observed_root.join("advertised-model-child.json"), serde_json::to_vec_pretty(&json!({
-                        "provider_request":request,"output":delegated_output.clone(),
-                    }))?)?;
-                    delegated = true;
-                    &delegated_output
-                }
-                else {
-                    if acks.is_empty() {
-                        waiting_output = "intervening thought while the finite child runs".to_owned();
-                    } else {
-                        waiting_output = format!("{acks}\nintervening thought while the finite child runs");
-                    }
-                    &waiting_output
-                };
+                let system = request["messages"].as_array().context("provider messages missing")?
+                    .iter().filter(|message| message["role"] == "system")
+                    .filter_map(|message| message["content"].as_str())
+                    .collect::<Vec<_>>().join("\n");
+                ensure!(!system.contains("[delegate:compat.mcp.request:1]"),
+                    "the subject was directly advertised an execution-only native definition");
+                let delegation = json!({
+                    "goal":"Perform the requested MCP protocol operation and report its actual observation.",
+                    "system_prompt":"Use the granted compat.mcp.request tool once. Preserve failed or unknown outcomes; do not infer success.",
+                    "model":"mcp-child","max_tokens":128,
+                    "budget":{"max_total_tokens":512,"max_steps":3,"max_tool_calls":1},
+                    "tools":[{"kind":"compat.mcp.request","definition_version":1}],
+                });
+                // The model child is the one offered task tool whose input is
+                // the authored child contract.
+                let model_child = request["tools"].as_array()
+                    .and_then(|tools| tools.iter().find_map(|tool| {
+                        let name = tool["function"]["name"].as_str()?;
+                        let properties = tool["function"]["parameters"]["properties"].as_object()?;
+                        (name.starts_with("task_")
+                            && ["goal", "system_prompt", "model", "max_tokens"]
+                                .iter().all(|key| properties.contains_key(*key)))
+                            .then(|| name.to_owned())
+                    }))
+                    .context("the model child tool is offered")?;
+                let mut calls = acks(&events);
+                calls.push(json!({"id": "delegate-model-child", "type": "function", "function": {
+                    "name": model_child, "arguments": delegation.to_string()}}));
+                std::fs::write(observed_root.join("advertised-model-child.json"), serde_json::to_vec_pretty(&json!({
+                    "provider_request":request,"output":{"content":"","tool_calls":calls.clone()},
+                }))?)?;
+                delegated = true;
+                (String::new(), calls)
+            } else {
+                ("intervening thought while the finite child runs".to_owned(), acks(&events))
+            };
             let body = serde_json::to_vec(&json!({
-                "choices":[{"message":{"content":content},"finish_reason":"stop"}],
+                "choices":[{"message":{"content":content,"tool_calls":calls},
+                    "finish_reason": if calls.is_empty() {"stop"} else {"tool_calls"}}],
                 "usage":{"prompt_tokens":1,"completion_tokens":1},
             }))?;
             socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await?;

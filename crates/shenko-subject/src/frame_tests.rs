@@ -6,9 +6,10 @@
 //! unit that provides `cap.idle-perception` words idleness, and an ambiguity
 //! between two providers is reported rather than silently resolved.
 //!
-//! They do not claim the model behaves differently — the seed bodies are
-//! verbatim today's text, so behaviour is unchanged. What changed is who owns
-//! the words.
+//! They do not claim the model behaves differently — the seed body for
+//! `cap.subject-frame` is the compiled contract text byte for byte, so what
+//! the subject reads is the same with or without the seed. What changed is
+//! who owns the words.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -145,4 +146,25 @@ fn a_disabled_unit_is_not_a_provider() {
         "a unit the subject retired is not a provider"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The shipped seed and the compiled fallback are one text. An installation
+/// that has the seed and one that falls back to `SUBJECT_CONTRACT` read the
+/// same words, so a revision of the seed cannot quietly drift from the
+/// fallback (the default address of decision 0013 is in both).
+#[test]
+fn the_shipped_frame_seed_is_the_compiled_contract_verbatim() {
+    let seed = shenko_awareness_core::seed_packages()
+        .unwrap()
+        .into_iter()
+        .find(|package| package.unit_id == "subject.frame")
+        .expect("the shipped seeds include subject.frame");
+    assert_eq!(seed.revision, "0.2.0");
+    assert_eq!(seed.body, super::SUBJECT_CONTRACT);
+    assert!(
+        seed.body.ends_with(
+            "需要称呼对方时，默认使用小写的 user。对方明确指定了其他称呼时，使用对方指定的称呼。"
+        ),
+        "the owner's default-address ruling is the last sentence of the frame"
+    );
 }

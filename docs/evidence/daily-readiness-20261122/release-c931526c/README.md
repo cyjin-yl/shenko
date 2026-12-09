@@ -25,7 +25,7 @@ records; it does not execute a new build, test or model request.
 | Rust / Cargo / Node | 1.98.1 / 1.98.1 / 24.22.1 |
 
 The build, host and tool timings retain their different scopes and precision.
-The [original build log](build.log.gz) contains the successful Cargo completion
+The `original build log`（`build.log.gz`） contains the successful Cargo completion
 and its warnings. No claim is made that those warnings were pre-existing.
 [The tool completion](collection/build-completion.tool.json) records the
 verified container image, original preflight, binary manifest and natural host

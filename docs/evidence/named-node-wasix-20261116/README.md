@@ -4,7 +4,7 @@
 
 ## 两次原始观测
 
-[完整小型原件包](original-local-evidence.zip) 为 60,145 字节，SHA256 为 `6dc5f0c0267027e6f5ee36cf32c45d99733fb464b068753ab213d357bc9d0289`。其中保留原脚本、driver、完整 framed input、stdout/stderr、逐秒资源样本、终止与退出结果、发布资产清单和哈希。包内 `evidence-files.json` 记录 43 个原件条目；大型 SDK executable/module 仅保留精确来源和哈希，没有重复纳入 Git。公开资源记录保留 cgroup/内存必要信息，省略无关私有 mount 路径。原件包在后续整理中没有重写。
+`完整小型原件包`（`original-local-evidence.zip`） 为 60,145 字节，SHA256 为 `6dc5f0c0267027e6f5ee36cf32c45d99733fb464b068753ab213d357bc9d0289`。其中保留原脚本、driver、完整 framed input、stdout/stderr、逐秒资源样本、终止与退出结果、发布资产清单和哈希。包内 `evidence-files.json` 记录 43 个原件条目；大型 SDK executable/module 仅保留精确来源和哈希，没有重复纳入 Git。公开资源记录保留 cgroup/内存必要信息，省略无关私有 mount 路径。原件包在后续整理中没有重写。
 
 | 本机尝试 | 唯一配置差别 | 实际结果 |
 | --- | --- | --- |
@@ -19,9 +19,9 @@
 
 | 输入 | 精确身份 |
 | --- | --- |
-| 官方 Wasmer v7.5.0 | [发布资产](https://github.com/wasmerio/wasmer/releases/download/v7.5.0/wasmer-linux-amd64.tar.gz)，302,721,336 字节；SHA256 `23f99818deaad93859f8bb8292af81f0c39f25aea19eaccfb72fc7c9e8a3fae9` |
+| 官方 Wasmer v7.5.0 | `发布资产`（`https://github.com/wasmerio/wasmer/releases/download/v7.5.0/wasmer-linux-amd64.tar.gz`），302,721,336 字节；SHA256 `23f99818deaad93859f8bb8292af81f0c39f25aea19eaccfb72fc7c9e8a3fae9` |
 | Wasmer executable | 219,153,104 字节；SHA256 `72c57ef6be45d500cb528c0a684b13159620ddfb4b50d3e429a3a352d0b3f116`；发布源提交 `82ff099e082da586b38af79986abbb8b677f8baf` |
-| 第三方 Node-WASIX release asset | [node.wasm](https://github.com/Multi-V-VM/node-wasix32/releases/download/wasix32/node.wasm)，112,379,740 字节；SHA256 `3e0b4c9f9c258fef4ecf522bf86c42844d50368138abb86d5c2700775cf84a1d` |
+| 第三方 Node-WASIX release asset | `node.wasm`（`https://github.com/Multi-V-VM/node-wasix32/releases/download/wasix32/node.wasm`），112,379,740 字节；SHA256 `3e0b4c9f9c258fef4ecf522bf86c42844d50368138abb86d5c2700775cf84a1d` |
 | 原 Shenko JS driver | `crates/shenko-repl/src/drivers/js_cell_driver.mjs`；SHA256 `a9419c9aa0abbced7c69145806768153971d37121a8c20e63e0c623f0991f150`；本机来源 `ce18c5ec89163d19f07037e5e9489ef33c376fc9` |
 | 原首轮 framed input | SHA256 `f1c895141dd1cbb589de36e6c93900da14b1f24f96ee24c2016afc303d43c0dc`；hosted 脚本启动时验证相等 |
 
