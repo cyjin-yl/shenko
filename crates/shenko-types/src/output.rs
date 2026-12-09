@@ -9,6 +9,18 @@ pub struct OutputSpan {
     pub line: u64,
 }
 
+/// Return a control line's content after CommonMark's optional paragraph
+/// indentation. Up to three leading spaces do not form an indented code block;
+/// four spaces or a tab keep the line literal.
+pub fn control_line_content(line: &str) -> Option<&str> {
+    let content = line.trim_start_matches(' ');
+    if line.len() - content.len() > 3 || content.starts_with('\t') {
+        None
+    } else {
+        Some(content)
+    }
+}
+
 /// Source-level control boundaries shared by complete decoders and streams.
 /// This classifies syntax only; the subject/child decoder still owns the
 /// control's schema, authority and canonical public text.
@@ -65,12 +77,13 @@ impl<'a> OutputSource<'a> {
     /// Lazy quote/list continuations and resolved reference links are literal
     /// according to CommonMark, even when their bytes begin at column zero.
     pub fn is_control_line(&self, offset: usize, line: &str) -> bool {
-        if line.starts_with([' ', '\t']) {
+        let Some(content) = control_line_content(line) else {
             return false;
-        }
-        let tag = line.strip_prefix('[')
+        };
+        let content_offset = offset + line.len() - content.len();
+        let tag = content.strip_prefix('[')
             .and_then(|value| value.split_once(']').map(|(header, _)| header));
-        let markdown_reference = line.split_once(']')
+        let markdown_reference = content.split_once(']')
             .is_some_and(|(_, suffix)| suffix.starts_with(['(', '[', ':']));
         let candidate = !markdown_reference && (
             tag.is_some_and(|header| {
@@ -81,16 +94,16 @@ impl<'a> OutputSource<'a> {
                 name.bytes().next().is_some_and(|byte| byte.is_ascii_alphabetic())
                     && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte))
             })
-            || (tag.is_none() && line.strip_prefix('[')
+            || (tag.is_none() && content.strip_prefix('[')
                 .is_some_and(|value| value.bytes().next().is_some_and(|byte| byte.is_ascii_lowercase())))
-            || line.starts_with("dispatch:")
+            || content.starts_with("dispatch:")
         );
         if !candidate {
             return false;
         }
         let literal_ranges = self.literal_ranges();
-        let preceding = literal_ranges.partition_point(|range| range.start <= offset);
-        preceding == 0 || !literal_ranges[preceding - 1].contains(&offset)
+        let preceding = literal_ranges.partition_point(|range| range.start <= content_offset);
+        preceding == 0 || !literal_ranges[preceding - 1].contains(&content_offset)
     }
 
     /// Raw-source bound whose display classification cannot change when a
@@ -106,13 +119,19 @@ impl<'a> OutputSource<'a> {
         let mut offset = 0;
         for chunk in self.source.split_inclusive('\n') {
             let line = chunk.trim_end_matches(['\r', '\n']);
-            let bracket = line.strip_prefix('[').is_some_and(|tail| {
-                tail.is_empty() || tail.bytes().next().is_some_and(|byte| byte.is_ascii_alphabetic())
+            let possible = control_line_content(line);
+            let bracket = possible.is_some_and(|content| {
+                content.strip_prefix('[').is_some_and(|tail| {
+                    tail.is_empty() || tail.bytes().next().is_some_and(|byte| byte.is_ascii_alphabetic())
+                })
             });
-            let dispatch = !line.is_empty()
-                && (line.starts_with("dispatch:")
-                    || (!chunk.ends_with('\n') && "dispatch:".starts_with(line)));
-            if bracket || dispatch {
+            let dispatch = possible.is_some_and(|content| {
+                !content.is_empty()
+                    && (content.starts_with("dispatch:")
+                        || (!chunk.ends_with('\n') && "dispatch:".starts_with(content)))
+            });
+            let partial_indent = !chunk.ends_with('\n') && possible.is_some_and(str::is_empty);
+            if bracket || dispatch || partial_indent {
                 return offset;
             }
             offset += chunk.len();
@@ -274,11 +293,19 @@ mod tests {
     fn control_boundaries_preserve_commonmark_literals() {
         let raw = concat!(
             "```text\n[tool:literal:1] {}\n```\n\n",
+            " ```text\n[tool:literal:1] {}\n ```\n\n",
             "> quoted example\n[reply] lazy quote data\n\n",
+            "> quoted example\n [reply] indented lazy quote data\n\n",
             "- listed example\n[ask] lazy list data\n\n",
+            "- listed example\n [ask] indented lazy list data\n\n",
             "`inline\n[reply] code data\n`\n\n",
             "Example <!--\n[tool:literal:1] {}\n[remember] comment data\n-->\n\n",
             "[remember] link data\n\n[remember]: /evidence\n\n",
+            " [tool:space-one:1] {}\n\n",
+            "  [tool:space-two:1] {}\n\n",
+            "   [tool:space-three:1] {}\n\n",
+            "    [tool:literal:1] {}\n\n",
+            "\t[tool:literal:1] {}\n\n",
             "[tool:actual:1] {}\n",
         );
         let source = OutputSource::new(raw);
@@ -289,7 +316,12 @@ mod tests {
             let line = chunk.trim_end_matches(['\r', '\n']);
             source.is_control_line(start, line).then_some(line)
         }).collect();
-        assert_eq!(controls, vec!["[tool:actual:1] {}"]);
+        assert_eq!(controls, vec![
+            " [tool:space-one:1] {}",
+            "  [tool:space-two:1] {}",
+            "   [tool:space-three:1] {}",
+            "[tool:actual:1] {}",
+        ]);
     }
 
     #[test]
@@ -308,6 +340,11 @@ mod tests {
         let partial_prose = "观察记录：内容仍在继续";
         assert_eq!(OutputSource::new(partial_prose).stable_prefix_end(false), partial_prose.len());
         assert_eq!(OutputSource::new("观察\ndi").stable_prefix_end(false), "观察\n".len());
+        assert_eq!(OutputSource::new("观察\n [reply").stable_prefix_end(false), "观察\n".len());
+        assert_eq!(OutputSource::new("观察\n  di").stable_prefix_end(false), "观察\n".len());
+        assert_eq!(OutputSource::new("观察\n ").stable_prefix_end(false), "观察\n".len());
+        let indented_code = "观察\n    [reply";
+        assert_eq!(OutputSource::new(indented_code).stable_prefix_end(false), indented_code.len());
     }
 
     /// The versioned target round-trips; older shapes are only readable
