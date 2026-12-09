@@ -1196,6 +1196,10 @@ async fn run_subject_loop_owned(
     // durable journal fact. A retry streak is a degradation the subject can
     // read; each individual pacing interval is not a new fact.
     let mut retry_journaled = false;
+    // The open retry streak: when it began, the last cause and the attempt
+    // count. Only its first retry is journaled while it lasts; when the step
+    // finally commits, the subject is told it was late and why.
+    let mut retry_streak: Option<(chrono::DateTime<chrono::Utc>, String, usize)> = None;
     let mut retry_state_error = None;
     let result = loop {
         if cancel.is_cancelled() {
@@ -1428,6 +1432,8 @@ async fn run_subject_loop_owned(
                 Err(error) => error.to_string(),
                 Ok(_) => "recorded retry evidence scheduled another attempt".to_string(),
             };
+            let started = retry_streak.as_ref().map_or_else(chrono::Utc::now, |streak| streak.0);
+            retry_streak = Some((started, reason.clone(), attempts));
             if !retry_journaled {
                 retry_journaled = true;
                 state.store.journal_runtime_error(
@@ -1460,6 +1466,26 @@ async fn run_subject_loop_owned(
             continue;
         }
         retry_journaled = false;
+        if let (Ok(_), Some((started, last_reason, attempts))) = (&outcome, retry_streak.take()) {
+            let waited_secs = (chrono::Utc::now() - started).num_seconds().max(0);
+            state.store.journal_runtime_error(
+                state.agent_id,
+                shenko_store::RuntimeErrorContext {
+                    kind: "subject_retry_settled".into(),
+                    source_module: module_path!().into(),
+                    message: format!(
+                        "subject step {seq} committed after {attempts} retried attempt(s) over {waited_secs}s; the last cause was: {last_reason}. Its inputs were selected before the first attempt, so newer input may have arrived meanwhile."
+                    ),
+                    step_no: Some(seq),
+                    task_id: None,
+                    extra: serde_json::json!({
+                        "step_id": state.head.committed_step_id,
+                        "attempts": attempts,
+                        "waited_secs": waited_secs,
+                    }),
+                },
+            );
+        }
         if let Err(error) = outcome {
             // 失败或结果未知后关闭本运行器；不能在旧内存状态中造一个新步骤。
             break Err(error);
