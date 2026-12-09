@@ -20,9 +20,9 @@
 //! cargo test -p shenko-subject --test local_model_behavior -- --nocapture
 //! ```
 //!
-//! `SHENKO_BEHAVIOR_TIME_AWARENESS=1` appends the time awareness reading at
-//! the request tail, where production puts prepared contributions; leave it
-//! unset for the baseline of the same scenarios.
+//! `SHENKO_BEHAVIOR_TIME_AWARENESS=1` appends the time awareness reading and an
+//! inbox backlog reading at the request tail, where production puts prepared
+//! contributions; leave it unset for the baseline of the same scenarios.
 
 use shenko_broker::local_provider::LocalModelProvider;
 use shenko_broker::request::{
@@ -334,10 +334,35 @@ fn messages_for(scenario: &Scenario, time_awareness: bool) -> Vec<InferenceMessa
     if time_awareness {
         messages.push(InferenceMessage::text(
             "user",
-            format!("[prepared contributions]\n{}", shenko_subject::time_awareness_text(now)),
+            format!(
+                "[prepared contributions]\n{}\n\n{}",
+                shenko_subject::time_awareness_text(now),
+                shenko_subject::inbox_backlog_text(now, &sample_backlog(now)),
+            ),
         ));
     }
     messages
+}
+
+/// A pupu-shaped backlog: a busy group source with hours-old input and a
+/// returning deferral, beside the owner's direct channel. Its text is the
+/// production `perception.inbox-backlog` reading.
+fn sample_backlog(now: chrono::DateTime<chrono::Utc>) -> Vec<shenko_store::PendingSourceSummary> {
+    let ago = |secs: i64| (now - chrono::Duration::seconds(secs)).to_rfc3339();
+    vec![
+        shenko_store::PendingSourceSummary {
+            source: "napcat".into(),
+            fresh: 37,
+            returning: 2,
+            oldest_created_at: ago(3 * 3600),
+        },
+        shenko_store::PendingSourceSummary {
+            source: "web_ui".into(),
+            fresh: 1,
+            returning: 0,
+            oldest_created_at: ago(90),
+        },
+    ]
 }
 
 fn message_body(scenario: &Scenario, now: chrono::DateTime<chrono::Utc>) -> Vec<InferenceMessage> {
