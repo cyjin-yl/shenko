@@ -187,7 +187,7 @@ async fn native_read_fixture(followup: bool, missing: bool) -> Result<()> {
             } else if !delegated {
                 delegated = true;
                 ("", Some(delegate.as_str()))
-            } else { "intervening thought while the native read runs" };
+            } else { ("intervening thought while the native read runs", None) };
             let (content, calls) = fixture_decision(&selected, answer, delegation);
             let body = serde_json::to_vec(&serde_json::json!({
                 "choices": [{"message": {"content": content, "tool_calls": calls},
