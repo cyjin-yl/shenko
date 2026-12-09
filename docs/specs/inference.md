@@ -134,9 +134,11 @@ uncached prefill。缺少输入报告时不创建 lease、不更新既有需求�
 
 - 解析：`parse_anthropic_frame`（Messages SSE）与 `parse_openai_frame`（OpenAI-compatible chunk）。
 - 公开与内部分开：`StreamEvent::visibility()`；`ReasoningDelta` 是内部事件，既不发布也不写入日志。工具调用的部分参数同样是内部事件。
-- 控制语法闸门：`ControlGate` 按主体输出合同的同一列规则判断——行首 `[` 或 `dispatch:` 的行在整行到齐前被扣留，到齐后按同一规则判定；控制行不进入公开流与日志，原始 provider 证据仍完整留给主体解析。散文行即时发布。
+- 控制语法闸门：模型可见合同要求控制动作只在独立、无缩进、非引用/代码块的整行生效；解析器与 `ControlGate` 在此基础上额外容忍 CommonMark 段落缩进（0–3 个前导 ASCII 空格），用于吸收小模型输出格式偏差，不放宽合同。控制行必须是 Markdown 字面区域之外的整行；4 个及以上空格或 tab 仍是字面文本，引用、列表延续、代码块、HTML、reference link 等字面区域仍由 `pulldown-cmark` literal ranges 保护。流式阶段，行首 `[` 或 `dispatch:`（含允许的前导空格）在整行到齐前被扣留，到齐后按同一规则判定；控制行不进入公开流与日志，原始 provider 证据仍完整留给主体解析。散文行即时发布。
 - 有界分批：`BoundedStreamPublisher` 以 100 ms 或 4 KiB 序列化字节为界；单条超大文本事件按字符边界切分，绝不切断 UTF-8。
 - 终局回执独立于调用方：`publisher.finish()` 写终局单元并关闭流，无论主体是否还在等待、是否被取消。`submit_stream` 没有持久日志实现时直接拒绝，不静默丢内容。
+
+合同是面向模型的规范性输出要求，解析器容忍是接收端的健壮性处理；二者不必逐字相同。0–3 个空格的容差只扩大可接受的输入形式，不改变控制行的权限、schema、字面区域边界或未知标签的拒绝规则，也不应被模型当作可以依赖的输出格式。
 
 ## 版本化的 Claude 规则
 
