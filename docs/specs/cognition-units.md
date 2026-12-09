@@ -135,7 +135,12 @@ The same worker also binds the shipped `perception.host-clock` unit when it is
 installed and enabled, through `HostClockSource` under its exact revision.
 Every clock reading is archived (an older reading is a fact about its own
 instant), so the clock is read initially and then every 60 s instead of every
-250 ms: about 1,440 retained readings a day. Its card states the reading's own
+250 ms: about 1,440 retained readings a day. Every reading's bytes stay in the
+Node `objects` table by digest; the version row lists only the latest 64
+`perception_observation` entries (other observation kinds are never evicted),
+and registering an observation adds no `unit_version_history` row, because it
+changes neither the descriptor nor adoption. Copying the row per reading would
+grow that history quadratically under a once-a-minute source. Its card states the reading's own
 `observed_at`; a reading up to a minute old still dates input that waited
 hours. Before this, the installed unit had no production source and its card
 read Unknown on every step.
