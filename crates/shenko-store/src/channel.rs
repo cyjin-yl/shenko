@@ -810,6 +810,19 @@ impl Store {
                         object.locator.clone(),
                     ],
                 )?;
+                // The subject reads the reason in its own history: without
+                // this fact a refused reply showed only as an unexplained
+                // status, and the reason lived only in the operator's view.
+                self.append_intent_result_fact(
+                    &tx,
+                    intent_id,
+                    EntityId::new(),
+                    &serde_json::json!({
+                        "kind": "publication_refused",
+                        "dispatched": false,
+                        "detail": detail.clone(),
+                    }),
+                )?;
                 let task: Option<String> = tx
                     .query_row(
                         "SELECT data FROM tasks WHERE task_id=?1",

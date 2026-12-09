@@ -464,6 +464,54 @@ the original failed model acquisition or establish physical-crash recovery.
 * An operator edit commits through the control ledger like every other
   durable fact. The operator is not a writer outside the ledger.
 
+## The subject is told what the runtime decided for it — 2026-12-09
+
+The runtime makes decisions about the subject's own input and actions: which
+page of input it sees, what it defers, which branch it continues on, which
+reply is refused and which outcome is unknown. Each such decision that changes
+what the subject sees or what its actions did is disclosed to the subject, in
+its own context, with the cause the runtime holds. It is not enough for the
+decision to be in a journal that only an operator reads. A subject that sees an
+operator-only trace acts on a world that is not the one it is in. It promises to
+look at an image it never received, answers an input twice, or treats a
+refusal as "maybe sent".
+
+Disclosure states facts. It does not add procedures: the subject decides what
+to do with them. Where the runtime does not know, it says it does not know and
+what it observed. It never fills the gap with a guess.
+
+Current disclosures:
+
+* **Backlog.** `perception.inbox-backlog` gives, per source, how much input the
+  selector still considers waiting and how long the oldest has waited, and
+  states that unselected input is neither dropped nor handled.
+* **Re-presentation.** On `[本轮待处置事件]`, an event deferred earlier on this
+  lineage is marked with the step that deferred it and whether the subject or
+  the runtime deferred it (with the subject's own reason). The control protocol
+  says when an undisposed event comes back.
+* **Recovery fork.** The first step of a fork names the fork reason and the
+  parent step that did not commit, and says that its replies were not sent.
+  Publication happens only after S1, so an uncommitted step never sent one. It
+  also says how many inputs were carried over. A disposition the subject
+  writes for an event already settled earlier in the lineage is not recorded.
+  That is journaled as a `disposition_not_recorded` fact after commit, not
+  dropped with only a log line.
+* **Refused replies.** A publication refused while still `ready` appends its
+  sealed reason as a `publication_refused` result fact, and history shows it as
+  executed-and-failed rather than Unknown. It was certainly not sent.
+* **Unknown inference outcomes.** The journal and the retry fact carry what
+  was observed (stop reason, token counts, stream events) instead of a fixed
+  string.
+* **Channel attachments.** An attachment whose bytes were not resolved, a
+  non-image kind, or one beyond the per-message limit is named with the reason
+  it was not delivered. A historical image that was dropped is stated as not
+  viewable, with no reference to a vision tool that does not exist.
+* **Reminders name usable tools.** The rollover reminder names
+  `context.notebook`, so `context.notebook` is on the subject's direct
+  delegation allowlist. It is the subject's own branch-journaled notebook, and
+  its handler accepts only tasks created by a step on the current subject
+  branch.
+
 ## What is not proven yet
 
 This document describes the implemented source contract. One bounded native
