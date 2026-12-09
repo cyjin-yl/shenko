@@ -37,9 +37,9 @@ fn clock_plugin_id() -> EntityId {
 pub fn time_awareness_text(now: chrono::DateTime<chrono::Utc>) -> String {
     let local = now.with_timezone(&chrono::Local);
     format!(
-        "[时间感知] 现在是 {utc}（UTC），本机时区 {local}。本条每分钟刷新。\n\
+        "[时间感知] 现在是 {utc}（UTC），本机时区 {local}；分钟级读数，每 30 秒刷新。\n\
          每条输入前的发送/接收时间是那条消息发出的时刻，不是现在：与现在相差数小时的消息已经过去了，\
-         先判断对方是否还在等你，不要把旧消息当成刚收到的新消息来回答；只剩闲聊价值的过期群消息可以直接处置为 ignored 并写明“已过期”。\n\
+         回应前先判断对方是否还在等你，不要把旧消息当成刚收到的新消息。\n\
          你写过的 review_after、due_at 早于现在的，已经到期。",
         utc = now.format("%Y-%m-%d %H:%M"),
         local = local.format("%Y-%m-%d %H:%M %:z"),
@@ -73,7 +73,7 @@ impl ContributionProvider for ClockContributionProvider {
             .cas
             .seal_object(&bytes, "application/json", "context-contribution", "time-awareness", 1)
             .map_err(|error| provider_error(error.to_string()))?;
-        let tokens = (text.chars().count() as u64).div_ceil(2);
+        let tokens = u64::from(shenko_context_policy::policy::estimate_tokens(&text));
         let now_ms = now.timestamp_millis();
         Ok(vec![ContextContribution {
             key: "perception.time-awareness".into(),
@@ -124,7 +124,10 @@ impl ClockContributionRuntime {
             return Ok(());
         }
         let (head, _) = self.store.load_subject(self.agent_id)?;
-        let scope = scope_wide(EntityId(head.branch_id.0));
+        self.publish_for(&mut state, scope_wide(EntityId(head.branch_id.0)))
+    }
+
+    fn publish_for(&self, state: &mut RuntimeState, scope: ContributionScope) -> anyhow::Result<()> {
         // A recovery fork moves the subject to a new branch: withdraw the
         // reading from the branch it left so nothing collects it there.
         if let Some(previous) = state.scope.as_ref().filter(|previous| **previous != scope) {
@@ -222,11 +225,51 @@ impl Plugin for ClockContributionPlugin {
 mod tests {
     use super::*;
 
+    fn runtime() -> ClockContributionRuntime {
+        let root = std::env::temp_dir().join(format!("shenko-time-awareness-{}", EntityId::new()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Arc::new(Store::open(root.join("store.db"), root.join("cas")).unwrap());
+        let provider = Arc::new(ClockContributionProvider { store: store.clone() });
+        let registry = Arc::new(ContributionRegistry::new());
+        let registration = registry.register(provider.clone());
+        ClockContributionRuntime {
+            store, agent_id: EntityId::new(), provider, registry, registration,
+            stop: CancellationToken::new(), state: Mutex::new(RuntimeState::default()),
+        }
+    }
+
     #[test]
     fn reading_names_the_current_minute_and_how_to_weigh_age() {
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-05T18:14:30Z").unwrap().to_utc();
         let text = time_awareness_text(now);
         assert!(text.contains("2026-12-05 18:14（UTC）"), "{text}");
         assert!(text.contains("不是现在"), "{text}");
+    }
+
+    #[test]
+    fn published_reading_reaches_the_request_scope_and_expires_without_failing_collection() {
+        let runtime = runtime();
+        let scope = scope_wide(EntityId::new());
+        runtime.publish_for(&mut runtime.state.lock(), scope.clone()).unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let plan = runtime.registry.collect(&scope, now_ms);
+        assert_eq!(plan.contributions.len(), 1);
+        let bytes = runtime.store.cas.read_object(&plan.contributions[0].data.digest).unwrap();
+        assert!(ContributionPayload::read(&bytes).unwrap().starts_with("[时间感知] 现在是 "));
+        // A producer that stopped refreshing leaves no time, never an old one.
+        let stale = runtime.registry.collect(&scope, now_ms + VALID_FOR_MS + 1_000);
+        assert!(stale.contributions.is_empty() && stale.missing_required.is_empty());
+        assert!(stale.omitted[0].reason.starts_with("expired:"), "{:?}", stale.omitted);
+    }
+
+    #[test]
+    fn a_branch_switch_withdraws_the_reading_from_the_branch_left_behind() {
+        let runtime = runtime();
+        let (old, new) = (scope_wide(EntityId::new()), scope_wide(EntityId::new()));
+        runtime.publish_for(&mut runtime.state.lock(), old.clone()).unwrap();
+        runtime.publish_for(&mut runtime.state.lock(), new.clone()).unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        assert!(runtime.registry.collect(&old, now_ms).contributions.is_empty());
+        assert_eq!(runtime.registry.collect(&new, now_ms).contributions.len(), 1);
     }
 }
