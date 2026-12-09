@@ -7,9 +7,10 @@
 //! Two rules shape the projection:
 //!
 //! * Control syntax is gated incrementally. The subject's control actions are
-//!   lines at column zero; a line that could become one is withheld until it
-//!   is complete and only then classified. A partial control line and raw
-//!   reasoning never reach the public stream or the durable journal.
+//!   whole lines outside Markdown literals, with up to three optional paragraph
+//!   spaces; a line that could become one is withheld until it is complete and
+//!   only then classified. A partial control line and raw reasoning never reach
+//!   the public stream or the durable journal.
 //! * The terminal receipt is independent of the caller. A subject that
 //!   disappears, is cancelled or never reads its channel does not change
 //!   whether the terminal evidence is recorded.
@@ -21,7 +22,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use shenko_types::ids::EntityId;
+use shenko_types::{ids::EntityId, output::control_line_content};
 
 use crate::request::{InferenceResponse, ProviderBinding, TerminationEvidence, TokenUsage};
 
@@ -196,11 +197,13 @@ impl Default for StreamIdentity {
 
 /// The incremental gate that keeps control syntax out of the public stream.
 ///
-/// A control action is a line at column zero. A line that starts with `[` (or
-/// with the `dispatch:` prefix) is withheld until the line is complete, then
-/// classified with the same rule the subject's parser uses. Prose is
-/// published as it arrives; a control line is dropped from the public stream
-/// and remains in the original provider evidence for the subject to parse.
+/// A control action is a whole line outside Markdown literals, with up to
+/// three optional paragraph spaces. A line that starts with `[` after that
+/// indentation (or with the `dispatch:` prefix) is withheld until the line is
+/// complete, then classified with the same rule the subject's parser uses.
+/// Prose is published as it arrives; a control line is dropped from the public
+/// stream and remains in the original provider evidence for the subject to
+/// parse.
 pub struct ControlGate {
     pending: String,
     in_fence: bool,
@@ -252,28 +255,34 @@ impl ControlGate {
         if self.in_fence {
             return false;
         }
-        pending.starts_with('[') || "dispatch:".starts_with(pending)
+        let Some(content) = control_line_content(pending) else {
+            return false;
+        };
+        content.is_empty() || content.starts_with('[') || "dispatch:".starts_with(content)
     }
 
     /// Classify one complete line. `None` means the line is a control action
     /// and must not be published.
     fn classify_line(&mut self, line: &str) -> Option<String> {
         let trimmed = line.trim_end_matches(['\r', '\n']);
+        let Some(content) = control_line_content(trimmed) else {
+            return Some(line.to_string());
+        };
         if self.in_fence {
             // Inside a fenced block every line is literal prose.
-            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            if content.starts_with("```") || content.starts_with("~~~") {
                 self.in_fence = false;
             }
             return Some(line.to_string());
         }
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+        if content.starts_with("```") || content.starts_with("~~~") {
             self.in_fence = true;
             return Some(line.to_string());
         }
         // `[reply:kind:id] body` contributes `body` to committed `result.text`
         // (`shenko-subject/src/output.rs`), so stream its public body here too
         // while keeping the control prefix hidden.
-        if let Some(after_reply) = trimmed.strip_prefix("[reply:")
+        if let Some(after_reply) = content.strip_prefix("[reply:")
             && let Some((target, rest)) = after_reply.split_once(']')
             && target.contains(':')
         {
@@ -284,7 +293,7 @@ impl ControlGate {
                 Some(format!("{value}{}", &line[trimmed.len()..]))
             };
         }
-        if is_control_line(trimmed) {
+        if is_control_line(content) {
             return None;
         }
         Some(line.to_string())
@@ -292,18 +301,18 @@ impl ControlGate {
 }
 
 /// Whether a complete line is a control action under the subject's output
-/// contract: column zero, not indented, and either a bracketed tag with an
-/// ASCII alphanumeric header or the `dispatch:` prefix. A markdown reference
-/// link is prose.
+/// contract: outside Markdown literals, with up to three optional paragraph
+/// spaces, and either a bracketed tag with an ASCII alphanumeric header or the
+/// `dispatch:` prefix. A markdown reference link is prose.
 pub fn is_control_line(line: &str) -> bool {
-    if line.starts_with([' ', '\t']) {
+    let Some(content) = control_line_content(line) else {
         return false;
-    }
-    if line.starts_with("dispatch:") {
+    };
+    if content.starts_with("dispatch:") {
         return true;
     }
-    let tag = line.strip_prefix('[').and_then(|value| value.split_once(']').map(|(header, _)| header));
-    let markdown_reference = line
+    let tag = content.strip_prefix('[').and_then(|value| value.split_once(']').map(|(header, _)| header));
+    let markdown_reference = content
         .split_once(']')
         .is_some_and(|(_, suffix)| suffix.starts_with(['(', '[', ':']));
     if markdown_reference {
@@ -315,7 +324,7 @@ pub fn is_control_line(line: &str) -> bool {
             .next()
             .is_some_and(|byte| byte.is_ascii_alphabetic())
             && header.bytes().all(|byte| byte.is_ascii_alphanumeric() || b":_-.".contains(&byte)),
-        None => line
+        None => content
             .strip_prefix('[')
             .is_some_and(|value| value.bytes().next().is_some_and(|byte| byte.is_ascii_lowercase())),
     }
@@ -715,6 +724,31 @@ mod reply_gate_tests {
             out.push_str(&chunk);
         }
         assert_eq!(out, "思考一下。\n你好呀！\n继续正文");
+    }
+
+    #[test]
+    fn control_gate_handles_paragraph_indentation_without_publishing_literals() {
+        let mut gate = ControlGate::default();
+        let mut out = String::new();
+        for piece in [
+            "思考一下。\n",
+            " ",
+            "[remember] hidden\n",
+            "  [reply:private:1] 正文\n",
+            "    [remember] literal code\n",
+            "\t[remember] literal tab\n",
+            " ```text\n",
+            " [remember] fenced literal\n",
+            " ```\n",
+        ] {
+            for chunk in gate.push(piece) {
+                out.push_str(&chunk);
+            }
+        }
+        for chunk in gate.finish() {
+            out.push_str(&chunk);
+        }
+        assert_eq!(out, "思考一下。\n正文\n    [remember] literal code\n\t[remember] literal tab\n ```text\n [remember] fenced literal\n ```\n");
     }
 }
 
