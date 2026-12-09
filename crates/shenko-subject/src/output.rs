@@ -38,7 +38,7 @@ child 是多步有界运行：可用所授 tools 调用已注册能力；有 rep
 语义等待不是事件阻塞也不是新建任务：仍在同一条思考流里用同一个模型结合前文与新上下文持续轮询，直到条件成立、你的判断改变或期限到达；\n\
 等待最长 600 秒，继续等待不会延长原截止时间；新消息不会被框架自动当成结束，但你应判断它是否满足原条件或使你改变关注；不要用相同条件反复新建等待来绕过上限。\n\
 输入处置用 [dispose] {\"event_id\":\" durable 事件 uuid\",\"disposition\":\"acknowledged|deferred|delegated|ignored\",\"reason\":\"你的理由\",\"priority\":\"low|normal|high\",\"review_after\":\"RFC3339 时间\"}；除 acknowledged 外必须给 reason；带 priority 必须给 review_after。\n\
-本轮已选入却没有显式 dispose 的事件，系统记录为 deferred 并保留待复查；没有写处置不表示 acknowledged 或 ignored，也不能自行当作已完成、已忽略。\n\
+本轮已选入却没有显式 dispose 的事件，系统记录为 deferred 并保留待复查，之后会再次呈现（本步发出了 reply 时约 20 秒后），再次呈现时会标明；没有写处置不表示 acknowledged 或 ignored，也不能自行当作已完成、已忽略。\n\
 持久义务用 [obligation] {\"description\":\"要做什么\",\"depends_on_task_id\":\"uuid 可选\",\"resume_condition\":\"恢复条件 可选\",\"origin_event_id\":\"对应的输入事件 uuid 可选\",\"due_at\":\"RFC3339 可选\"}；义务持续保存在账本中直到完成或取消。每轮输入只展示有界的一部分待办，未展示的义务仍然开放。\n\
 通过已安装的 [delegate:history.query:1] {\"op\":\"obligations\",\"limit\":20} 可分页读取完整义务目录：page.total_open 是总数，page.obligations 是摘要，续页把 page.next 原样放入 after。读取一项完整内容用 {\"op\":\"read_obligation\",\"obligation_id\":\"uuid\"}；摘要截断不等于原义务内容丢失。\n\
 完成或取消本轮持久事实中的义务用 [obligation:terminal] {\"obligation_id\":\"本轮义务 uuid\",\"state\":\"completed|cancelled\",\"reason\":\"完成或取消的理由\"}；同一义务一次结果最多改变一次，两个终态都不可再改变。\n\
@@ -225,6 +225,11 @@ pub(crate) const SUBJECT_DELEGABLE_KINDS: &[&str] = &[
     "node.capabilities.query",
     "message.filter",
     "config.manage",
+    // The subject's own branch-journaled working notes. The rollover reminder
+    // tells the subject to write them, and the handler only accepts tasks
+    // created by a step on the current subject branch; leaving it out made
+    // that reminder point at a tool the subject was refused.
+    "context.notebook",
 ];
 
 pub(crate) fn subject_delegable_kind(kind: &str) -> bool {
@@ -603,7 +608,7 @@ mod delegation_boundary_tests {
 
     #[test]
     fn subject_can_directly_delegate_only_named_reads_and_policies() {
-        for kind in ["history.query", "memory.query", "errors.read", "cognition.unit.read", "message.filter", "config.manage"] {
+        for kind in ["history.query", "memory.query", "errors.read", "cognition.unit.read", "message.filter", "config.manage", "context.notebook"] {
             let parsed = parse(&format!("[delegate:{kind}:1] {{}}\n")).unwrap();
             let shenko_types::output::OutputAction::Delegate { definition: Some(definition), .. } = &parsed.controls[0].action else {
                 panic!("expected native delegation");

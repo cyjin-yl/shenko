@@ -429,7 +429,7 @@ fn subject_attachment_max_images_per_request_keeps_newest_and_replaces_older_wit
         })
         .collect();
     assert_eq!(retained_images, pngs[2..7], "oldest 2 images must be omitted, newest 5 kept");
-    let expected_notice = "[历史图片未内联] 目标推理引擎单次请求最多允许 5 张图片，本轮已保留最新 5 张，共省略较早的 2 张图片以防超限报错；原始附件摘要见相邻文字标注，如需查看旧图请带具体问题调用视觉工具/子代理读图。";
+    let expected_notice = "[历史图片未内联] 目标推理引擎单次请求最多允许 5 张图片，本轮已保留最新 5 张，共省略较早的 2 张图片以防超限报错；原始附件摘要见相邻文字标注；这些较早的图片本轮看不到。";
     let notice_hits = prepared
         .payload
         .messages
