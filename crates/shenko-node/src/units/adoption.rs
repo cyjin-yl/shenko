@@ -10,6 +10,12 @@ use super::codec::{MAX_ARTIFACT_BYTES, MAX_EDGES, MAX_TEXT_BYTES, UnitDescriptor
 use super::installation::{StoredVersion, bump_unit_selection_revision, now, set_config_section};
 use super::trials::AttemptMeasurement;
 
+/// Observation kind the passive perception sources register per reading.
+const PERCEPTION_OBSERVATION_KIND: &str = "perception_observation";
+/// Perception readings listed inline per unit version; older readings stay
+/// in `objects` and are no longer listed.
+const MAX_LISTED_PERCEPTION_READINGS: usize = 64;
+
 /// How one unit version was judged on this installation.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -671,16 +677,32 @@ impl Node {
             "bytes": bytes.len(),
             "recorded_at": recorded_at,
         }));
+        // A recurring perception source (the host clock reads once a minute)
+        // would otherwise grow this row without bound, and the installation
+        // observer parses it several times a second. Only the latest readings
+        // stay listed; every reading's bytes stay in `objects` by digest.
+        let readings = entries
+            .iter()
+            .filter(|entry| entry.get("kind").and_then(Value::as_str) == Some(PERCEPTION_OBSERVATION_KIND))
+            .count();
+        let mut excess = readings.saturating_sub(MAX_LISTED_PERCEPTION_READINGS);
+        entries.retain(|entry| {
+            let reading = entry.get("kind").and_then(Value::as_str) == Some(PERCEPTION_OBSERVATION_KIND);
+            if reading && excess > 0 {
+                excess -= 1;
+                return false;
+            }
+            true
+        });
         set_config_section(
             &mut stored.unit.config,
             "cognition",
             "observations",
             Value::Array(entries.clone()),
         );
-        tx.execute(
-            "INSERT INTO unit_version_history(unit_id,revision,artifact_digest,imported_at,data) SELECT unit_id,revision,artifact_digest,imported_at,data FROM unit_versions WHERE unit_id=?1 AND revision=?2 AND artifact_digest=?3",
-            params![unit_id, revision, artifact_digest.0],
-        )?;
+        // No `unit_version_history` copy: an observation changes neither the
+        // descriptor nor adoption, and copying the whole row per reading made
+        // the history grow quadratically under a once-a-minute source.
         tx.execute(
             "INSERT INTO unit_versions(unit_id,revision,artifact_digest,imported_at,data) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(unit_id,revision,artifact_digest) DO UPDATE SET data=excluded.data,imported_at=excluded.imported_at",
             params![
@@ -1038,6 +1060,53 @@ mod tests {
                 .unwrap()["versions"][0]["revision"],
             json!(identity.revision)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A once-a-minute perception source must not grow the version row or its
+    /// history without bound: only the latest readings stay listed, older
+    /// readings stay held by digest, and other observation kinds are kept.
+    #[test]
+    fn recurring_perception_readings_stay_bounded_and_add_no_history() {
+        let dir = scratch("bounded-readings-node");
+        let root = scratch("bounded-readings-packages");
+        let mut node = Node::open(&dir).unwrap();
+        let unit_id = "perception.bounded-readings";
+        let version = package(unit_id, "1.0.0", b"a recurring source\n", vec![]);
+        import(&mut node, &root, vec![version.clone()]);
+        let register = |node: &mut Node, kind: &str, bytes: Vec<u8>| {
+            node.handle_unit_request(UnitRequest::RegisterObservation {
+                unit_id: unit_id.into(),
+                revision: "1.0.0".into(),
+                artifact_digest: version.unit.artifact_digest.clone(),
+                kind: kind.into(),
+                bytes,
+            })
+            .unwrap();
+        };
+        register(&mut node, "probe", b"a one-off probe".to_vec());
+        let history = |node: &Node| -> i64 {
+            node.conn.query_row("SELECT count(*) FROM unit_version_history", [], |r| r.get(0)).unwrap()
+        };
+        let before = history(&node);
+        use super::{MAX_LISTED_PERCEPTION_READINGS, PERCEPTION_OBSERVATION_KIND};
+        let total = MAX_LISTED_PERCEPTION_READINGS + 6;
+        for reading in 0..total {
+            register(&mut node, PERCEPTION_OBSERVATION_KIND, format!("reading {reading}").into_bytes());
+        }
+        assert_eq!(history(&node), before, "an observation is not a descriptor revision");
+        let listed = node
+            .handle_unit_request(UnitRequest::Observations { unit_id: unit_id.into() })
+            .unwrap();
+        let entries = listed["observations"].as_array().unwrap();
+        let readings: Vec<&Value> = entries.iter().filter(|e| e["kind"] == json!(PERCEPTION_OBSERVATION_KIND)).collect();
+        assert_eq!(readings.len(), MAX_LISTED_PERCEPTION_READINGS);
+        assert_eq!(readings.last().unwrap()["digest"], json!(Digest::blake3(format!("reading {}", total - 1).as_bytes()).0));
+        assert!(entries.iter().any(|e| e["kind"] == json!("probe")), "other kinds are never evicted");
+        let oldest = Digest::blake3(b"reading 0");
+        let held: i64 = node.conn.query_row("SELECT count(*) FROM objects WHERE digest=?1", [&oldest.0], |r| r.get(0)).unwrap();
+        assert_eq!(held, 1, "an unlisted reading keeps its bytes");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&root);
     }
