@@ -613,12 +613,14 @@ where
             "-o",
             "ConnectTimeout=8",
             // A peer that accepted the connection and then went silent
-            // (suspended VM, wedged sshd) fails within about ten seconds
-            // instead of holding the caller for the full 120 s budget.
+            // (suspended VM, wedged sshd) fails within about 30 s instead of
+            // holding the caller for the full 120 s budget. Slower than that
+            // would keep a dead peer blocking; faster would cut off a peer
+            // that is only loaded and slow to answer keepalives.
             "-o",
-            "ServerAliveInterval=5",
+            "ServerAliveInterval=10",
             "-o",
-            "ServerAliveCountMax=2",
+            "ServerAliveCountMax=3",
             "--",
         ])
         .arg(&peer.ssh_target)
