@@ -140,6 +140,17 @@ instant), so the clock is read initially and then every 60 s instead of every
 hours. Before this, the installed unit had no production source and its card
 read Unknown on every step.
 
+The perception card is shown only when the rotating card page reaches it, so
+the clock card alone does not put the current time in front of every request.
+A separate expiring contribution (`perception.time-awareness`, plugin
+`shenko-time-awareness`) does: every 30 s it republishes the host time in UTC
+and the host time zone for the subject's current branch, with a 90 s expiry,
+plus one short rule — an input's send time is not now, and a `review_after` or
+`due_at` earlier than now is due. Like every contribution it is appended after
+history, so it does not move the cached prefix, and it is frozen into the
+sealed input plan, so replay never re-reads the clock. A stalled producer lets
+the reading expire: the request then has no time rather than a stale one.
+
 This production slice observes the installation catalogue and the host clock.
 Other passive providers can use `PerceptionObserver`, exact named registry registrations and
 `ArchivedPerceptionSource` under the same preparation lifecycle. Adding recurring
