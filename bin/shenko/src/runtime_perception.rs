@@ -129,4 +129,42 @@ mod tests {
             (Err(primary), Err(cleanup)) => Err(primary.context(format!("owner cleanup also failed: {cleanup:#}"))),
         }
     }
+
+    // pupu's installed host-clock card read "unknown" for days because the
+    // production owner bound only the catalogue source.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn production_owner_reads_the_installed_host_clock_on_its_own_cadence() -> Result<()> {
+        use shenko_awareness_core::HOST_CLOCK;
+        let base = std::env::var_os("SHENKO_COMPAT_EVIDENCE_ROOT")
+            .map(std::path::PathBuf::from).context("native owner requires persistent evidence root")?;
+        let root = base.join(EntityId::new().to_string());
+        std::fs::create_dir_all(&root)?;
+        let sandbox = shenko_exec_host::PreparedSandbox::fresh("perception-clock", &root)?;
+        let store = sandbox.store().clone();
+        let node = Arc::new(Mutex::new(crate::node_sync::open_node(sandbox.installation(), &store)?));
+        let catalog = Arc::new(CognitionCatalog::new(node.clone()));
+        let package = shenko_awareness_core::seed_packages()?.into_iter()
+            .find(|package| package.unit_id == HOST_CLOCK).context("clock seed")?;
+        catalog.install(&package, &root.join("packages"))?;
+        let binding = PerceptionBinding::of(&node.lock().installed_unit_fact(HOST_CLOCK)?
+            .context("installed clock seed")?);
+        let supervisor = shenko_kernel::Supervisor::new(RuntimeGeneration("perception-clock".into()));
+        supervisor.publish_services().await?;
+        let plugin = supervisor.spawn(RuntimePerceptionPlugin, catalog.clone()).await?;
+        let PerceptionStatus::Observed { fact } = catalog.perception().cached(&binding) else {
+            anyhow::bail!("startup did not read the installed clock")
+        };
+        ensure!(fact.summary.contains("本机当前时间"), "{}", fact.summary);
+        let age = chrono::Utc::now() - chrono::DateTime::parse_from_rfc3339(&fact.observed_at)?.with_timezone(&chrono::Utc);
+        ensure!(age < chrono::TimeDelta::seconds(30), "clock reading is {age} old");
+        // Every reading is archived, so the 250 ms catalogue cadence must not
+        // drive the clock.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let archived = catalog.observations(HOST_CLOCK)?.len();
+        ensure!(archived == 1, "{archived} clock readings archived in about a second");
+        supervisor.uninstall(&plugin).await?;
+        ensure!(matches!(catalog.perception().cached(&binding), PerceptionStatus::Unknown { .. }),
+            "the retired owner left its clock registration");
+        supervisor.stop().await
+    }
 }
