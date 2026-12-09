@@ -588,7 +588,7 @@ async fn obligation_origin_outside_the_selected_events_corrects_instead_of_abort
     assert_eq!(retired.state, SubjectStepState::Retired);
     assert_eq!(retired.model_result_ref, rejected.model_result_ref);
     assert_eq!(retired.input_plan_ref, rejected.input_plan_ref);
-    assert_eq!(runner::read_sealed(&store, retired.model_result_ref.as_ref().unwrap()).unwrap(), raw.as_bytes());
+    assert_native_result_retains(&store, &subject, &retired, &raw);
     let rejection: ControlOutputRejection = serde_json::from_slice(
         &runner::read_sealed(&store, retired.retry_reason_ref.as_ref().unwrap()).unwrap(),
     ).unwrap();

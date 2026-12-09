@@ -487,8 +487,14 @@ async fn idle_history_reopens_as_new_anthropic_turn_not_assistant_prefill() {
     assert_eq!(last["role"], "user");
     assert!(last["content"].as_str().unwrap().contains("本轮输入已呈现完毕"));
     let messages = tool_body["messages"].as_array().unwrap();
-    let tool_text = messages[messages.len() - 2]["content"].as_str().unwrap();
-    assert!(tool_text.contains("runtime tool_result") && tool_text.contains("observed tool output"));
+    // The runtime tool result is history in the provider's own turn shape: a
+    // user-role message, found by its content rather than by position, because
+    // the step's own runtime record sits between history and the turn prompt.
+    let tool_message = messages.iter()
+        .find(|message| message["content"].as_str().is_some_and(|text| text.contains("runtime tool_result")))
+        .expect("the runtime tool result is projected into the wire history");
+    assert_eq!(tool_message["role"], "user");
+    assert!(tool_message["content"].as_str().unwrap().contains("observed tool output"));
 }
 
 /// 构造已落盘的旧文本协议 S0。调用方在第一次提交前决定原事件和结束约定。
@@ -1243,8 +1249,8 @@ async fn contribution_recovery_keeps_retired_and_correction_request_usage() {
     let first_id = subject.step.step_id;
     let first_input = super::frozen_input(&store, &subject.step).unwrap();
     let first_usage = registry.usage(&first_input.request_id).unwrap();
-    // A recorded malformed control exercises R0 without a model transport.
-    record_result(&store, &mut subject, "[delegate]");
+    // A recorded malformed tool call exercises R0 without a model transport.
+    record_malformed_result(&store, &mut subject, "[delegate]");
     assert!(execute_step(1, &[], &mut subject, &tokio_util::sync::CancellationToken::new())
         .await.unwrap().is_none());
     assert_eq!(store.get_step(&subject.head.branch_id, first_id).unwrap().unwrap().state,
@@ -1313,18 +1319,25 @@ async fn budget_projection_commits_window_and_keeps_unknown_call_verbatim() -> a
         "v":1,"text":"unresolved fixture call", "call_id":call_id,
         "intent_id":EntityId::new(), "tool":"fixture", "args_ref":"unbound-fixture",
     })).unwrap();
+    // The tail is a share of the whole context, so the fixture history is
+    // sized from that same tail instead of a fixed text length: 18 units of a
+    // third of the tail leave the oldest units outside the window for any
+    // prompt length, which is what makes the compaction a real reduction.
+    let context = capabilities.max_context_tokens.unwrap() - subject.max_tokens.unwrap() as u32;
+    let tail = (context as f32 * 0.1) as u32;
+    let unit_chars = (tail as usize / 3) * 4;
     let mut raw_ids = Vec::new();
     for index in 0..18 {
         let fact = store.append_subject_raw_fact(&subject.head, EntityId::new(),
             if index % 2 == 0 { "user" } else { "assistant" },
-            &serde_json::json!({"v":1,"text":format!("history-{index}-{}", "x".repeat(80))})).unwrap();
+            &serde_json::json!({"v":1,"text":format!("history-{index}-{}", "x".repeat(unit_chars))})).unwrap();
         raw_ids.push(fact.event_id);
     }
     let history = shenko_context_policy::StoreHistory::new(store.clone(),
         EntityId(subject.head.branch_id.0), Arc::new(shenko_context_policy::estimate_tokens));
     subject.context_registry.prepare_and_publish(&history, &shenko_context_policy::ModelCaps {
         model_id: capabilities.binding.model().into(),
-        max_context: capabilities.max_context_tokens.unwrap() - subject.max_tokens.unwrap() as u32, vision: None,
+        max_context: context, vision: None,
     }, subject.previous_input_tokens.unwrap()).unwrap();
     let prepared = crate::context_projection::prepare_context(&mut subject, &[]).unwrap().expect("fixture projection must fit");
     assert!(prepared.context.trigger_budget_input_tokens.unwrap() > 700);
@@ -1401,7 +1414,7 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
     // own prompt: this test is about a fresh batch surviving a reopen, not
     // about a particular amount of history. The count is a fixture
     // parameter; the assertions below are the contract.
-    for index in 0..10 {
+    for index in 0..7 {
         store.append_subject_raw_fact(&subject.head, EntityId::new(), "user",
             &serde_json::json!({"v":1,"text":format!("old-{index}-{}", "x".repeat(400))})).unwrap();
     }
@@ -1453,28 +1466,13 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
     assert_eq!(resumed.context.source.input_raw_event_ids, raw_ids);
     assert_eq!(serde_json::to_vec(&resumed.payload).unwrap(), sealed_payload);
     // Feed the same durable result boundary used by recovery: this fixture
-    // exercises real S1, not a live provider or network claim.
-    let mut step = subject.step.clone();
-    step.state = SubjectStepState::AwaitingModel;
-    step.active_request_id = Some(EntityId::new());
-    let revision = step.record_revision;
-    step.record_revision = RecordRevision(revision.0 + 1);
-    store.upsert_step(&step, &subject.head, revision).unwrap();
-    step.state = SubjectStepState::ResultRecorded;
+    // exercises real S1, not a live provider or network claim. The decision is
+    // one offered dispose tool call per input, recorded as the provider
+    // returned it.
     let acknowledged = events.iter().map(|event| format!("[dispose] {}",
         serde_json::json!({"event_id":event.event_id,"disposition":"acknowledged"})))
         .collect::<Vec<_>>().join("\n");
-    step.model_result_ref = Some(store.cas.seal_object(format!("batch understood\n{acknowledged}").as_bytes(),
-        "text/plain", "model_results", "text", 1).unwrap().object);
-    step.model_outcome_ref = Some(store.cas.seal_object(&serde_json::to_vec(&SubjectModelOutcome {
-        schema_version: 2, tool_calls: vec![], request_id: step.active_request_id.unwrap(),
-        result_ref: step.model_result_ref.clone().unwrap(), stop_reason: "end_turn".into(),
-        raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(), usage: None,
-    }).unwrap(), "application/json", "model_outcomes", "SubjectModelOutcome", 2).unwrap().object);
-    let revision = step.record_revision;
-    step.record_revision = RecordRevision(revision.0 + 1);
-    store.upsert_step(&step, &subject.head, revision).unwrap();
-    subject.step = step;
+    record_result(&store, &mut subject, &format!("batch understood\n{acknowledged}"));
     execute_step(1, &[], &mut subject, &tokio_util::sync::CancellationToken::new()).await.unwrap().unwrap();
     assert_eq!(subject.head.committed_step_no, 1);
     for event in &events {
@@ -2198,6 +2196,16 @@ fn correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail()
             .context("initial unbounded observation")?;
         let limit = initial.context.budget_input_tokens.context("initial estimate")?
             .checked_add(64 + 8).context("fixture context capacity")?;
+        // The S0 sealed below is the legacy text protocol and carries no tool
+        // declarations, so its own capacity is measured from that same shape:
+        // the correction is meant to be a little larger than the room the
+        // frozen legacy payload leaves, which a native tool envelope hides.
+        let mut legacy_initial = initial.payload.clone();
+        legacy_initial.tools.clear();
+        let legacy_limit = crate::context_projection::estimate_payload_tokens(&legacy_initial,
+                initial.context.payload_layout.as_ref().map_or(0, |layout| layout.vision_tokens))
+            .context("legacy initial estimate")?
+            .checked_add(64 + 8).context("legacy fixture context capacity")?;
         subject = subject.with_model_capabilities(Some(shenko_broker::request::ProviderCapabilities {
             binding: handle.binding().clone(), max_context_tokens: Some(limit), vision: None,
         }));
@@ -2206,6 +2214,7 @@ fn correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail()
         let parent = super::frozen_input(&store, &step)?;
         let mut legacy_parent = serde_json::to_value(&parent)?;
         legacy_parent["context"]["payload_layout"].as_object_mut().unwrap().remove("fresh_input_tokens");
+        legacy_parent["context"]["capabilities"]["max_context_tokens"] = serde_json::json!(legacy_limit);
         let legacy_bytes = serde_json::to_vec(&legacy_parent)?;
         let legacy_ref = super::seal_step_object(&store, step.step_no,
             &legacy_bytes, "application/json", "input_plans", "subject_step_input", parent.schema_version)?;
@@ -2278,7 +2287,7 @@ fn correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail()
         let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
         let mut subject = state(Arc::clone(&store), agent)?;
         anyhow::ensure!(serde_json::to_vec(&subject.step)? == serde_json::to_vec(&original)?);
-        let policy = Arc::new(MispricedPointerPolicy::with_recompaction(limit, 50));
+        let policy = Arc::new(MispricedPointerPolicy::with_recompaction(legacy_limit, 50));
         let (calls, context_caps) = policy.observations();
         subject.context_registry.install(policy)?;
         let cancel = tokio_util::sync::CancellationToken::new();
@@ -2308,7 +2317,7 @@ fn correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail()
             && corrected.payload.max_tokens == parent.payload.max_tokens
             && corrected.events == parent.events && corrected.provider_binding == parent.provider_binding);
         anyhow::ensure!(corrected.context.budget_input_tokens.context("corrected budget")?
-            + corrected.context.reserved_output_tokens <= limit);
+            + corrected.context.reserved_output_tokens <= legacy_limit);
         let layout = corrected.context.payload_layout.as_ref().context("corrected payload layout")?;
         let (_, _, tail) = layout.partitions(&corrected.payload)?;
         anyhow::ensure!(corrected.payload.messages.len() - tail == 2);
@@ -2328,7 +2337,7 @@ fn correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail()
         anyhow::ensure!(serde_json::to_vec(&super::frozen_input(&store, &subject.step)?)? == corrected_bytes);
         // This next recorded malformed output cannot fit even after every old
         // history entry is compacted. Its complete immutable tail must remain.
-        let oversized = format!("[delegate]{}", "x".repeat(usize::try_from(limit)?.checked_mul(4).context("tail length")?));
+        let oversized = format!("[delegate]{}", "x".repeat(usize::try_from(legacy_limit)?.checked_mul(4).context("tail length")?));
         record_result(&store, &mut subject, &oversized);
         let blocked = subject.step.clone();
         let failure = execute_step(1, &[], &mut subject, &cancel).await.err()
@@ -2718,44 +2727,13 @@ async fn identity_s1_crash_and_concurrent_editor_keep_durable_decision() -> anyh
         .await
         .unwrap();
     let head = subject.head.clone();
-    let mut step = subject.step.clone();
-    step.state = SubjectStepState::AwaitingModel;
-    step.active_request_id = Some(EntityId::new());
-    step.record_revision = RecordRevision(2);
-    store.upsert_step(&step, &head, RecordRevision(1)).unwrap();
+    // The result is recorded through the same durable boundary recovery uses,
+    // and the decision is decoded by the real S1 parser for this native step.
     let raw = "[identity:name] 岚\n[identity:soul] 记住关系，不靠 delegate 或委派替代理解";
-    let raw_ref = store
-        .cas
-        .seal_object(raw.as_bytes(), "text/plain", "model_results", "text", 1)
-        .unwrap()
-        .object;
-    step.state = SubjectStepState::ResultRecorded;
-    step.model_result_ref = Some(raw_ref.clone());
-    step.record_revision = RecordRevision(3);
-    step.model_outcome_ref = Some(
-        store
-            .cas
-            .seal_object(
-                &serde_json::to_vec(&shenko_types::subject::SubjectModelOutcome {
-                    schema_version: 2,
-                    tool_calls: vec![], request_id: step.active_request_id.unwrap(),
-                    result_ref: step.model_result_ref.clone().unwrap(),
-                    stop_reason: "end_turn".into(),
-                    raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(),
-                    usage: None,
-                })
-                .unwrap(),
-                "application/json",
-                "model_outcomes",
-                "SubjectModelOutcome",
-                2,
-            )
-            .unwrap()
-            .object,
-    );
-    store.upsert_step(&step, &head, RecordRevision(2)).unwrap();
-    let output = crate::output::parse_output(step.step_id, raw_ref.clone(), raw, &subject.identity_service, &subject.channels, None)
-    .unwrap();
+    record_result(&store, &mut subject, raw);
+    let mut step = subject.step.clone();
+    let raw_ref = step.model_result_ref.clone().unwrap();
+    let output = recorded_decision_output(&store, &subject);
     assert_eq!(output.controls.len(), 2);
     let changes: Vec<_> = output
         .controls
@@ -2890,11 +2868,8 @@ async fn identity_s1_crash_and_concurrent_editor_keep_durable_decision() -> anyh
             .as_deref(),
         Some("岚")
     );
-    assert_eq!(
-        store.cas.read_object(&raw_ref.digest).unwrap(),
-        raw.as_bytes()
-    );
     let mut subject = state(store.clone(), agent).unwrap();
+    assert_native_result_retains(&store, &subject, &step, raw);
     execute_step(2, &[], &mut subject, &close)
         .await
         .unwrap();
@@ -2908,49 +2883,9 @@ async fn identity_s1_crash_and_concurrent_editor_keep_durable_decision() -> anyh
     )
     .unwrap();
     store.append_identity(&operator, 2).unwrap();
-    let head = subject.head.clone();
-    let mut step = subject.step.clone();
-    step.state = SubjectStepState::AwaitingModel;
-    step.active_request_id = Some(EntityId::new());
-    step.record_revision = RecordRevision(2);
-    store.upsert_step(&step, &head, RecordRevision(1)).unwrap();
-    step.state = SubjectStepState::ResultRecorded;
-    step.record_revision = RecordRevision(3);
-    step.model_result_ref = Some(
-        store
-            .cas
-            .seal_object(
-                "[identity:name] stale model choice".as_bytes(),
-                "text/plain",
-                "model_results",
-                "text",
-                1,
-            )
-            .unwrap()
-            .object,
-    );
-    step.model_outcome_ref = Some(
-        store
-            .cas
-            .seal_object(
-                &serde_json::to_vec(&shenko_types::subject::SubjectModelOutcome {
-                    schema_version: 2,
-                    tool_calls: vec![], request_id: step.active_request_id.unwrap(),
-                    result_ref: step.model_result_ref.clone().unwrap(),
-                    stop_reason: "end_turn".into(),
-                    raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(),
-                    usage: None,
-                })
-                .unwrap(),
-                "application/json",
-                "model_outcomes",
-                "SubjectModelOutcome",
-                2,
-            )
-            .unwrap()
-            .object,
-    );
-    store.upsert_step(&step, &head, RecordRevision(2)).unwrap();
+    // The stale model choice is recorded through the same durable boundary;
+    // its identity tool call is what S1 admits.
+    let stale_id = record_result(&store, &mut subject, "[identity:name] stale model choice");
     drop(subject);
     let mut subject = state(store.clone(), agent).unwrap();
     let (tx, mut rx) = tokio::sync::broadcast::channel(4);
@@ -2959,7 +2894,7 @@ async fn identity_s1_crash_and_concurrent_editor_keep_durable_decision() -> anyh
     .await
     .unwrap();
     assert_eq!(rx.try_recv().unwrap().identity_revision, Some(3));
-    let conflict = store.identity_receipt(step.step_id).unwrap().unwrap();
+    let conflict = store.identity_receipt(stale_id).unwrap().unwrap();
     assert!(matches!(
         conflict.outcome,
         IdentityOutcome::Conflict {
@@ -3288,6 +3223,71 @@ fn record_result_with_response(
     step_id
 }
 
+/// Record a result the native protocol cannot admit: two tool calls that share
+/// one provider ID, so no call can be attributed to a decision and the whole
+/// result is rejected at R0. The visible text stays exactly what the model
+/// wrote, so a correction's immutable tail is that text and nothing else.
+fn record_malformed_result(
+    store: &Arc<Store>, subject: &mut SubjectLoopState, visible: &str,
+) -> shenko_types::ids::EntityId {
+    let call = |text: &str| serde_json::json!({"id":"call_0","type":"function",
+        "function":{"name":"remember","arguments":serde_json::json!({"text":text}).to_string()}});
+    let body = serde_json::json!({"choices":[{"message":{"role":"assistant","content":visible,
+        "tool_calls":[call("first"), call("second")]},"finish_reason":"tool_calls"}]}).to_string();
+    record_result_with_response(store, subject, visible, &body)
+}
+
+/// What a retired native step retains of the legacy control text its fixture
+/// wrote. The sealed result is exactly the visible body the provider returned,
+/// the whole provider response is the terminal outcome's raw response, and the
+/// retained tool calls still decode — through the real S1 parser, against this
+/// step's own frozen request — to the same decision the control text expresses.
+pub(super) fn assert_native_result_retains(
+    store: &Store, subject: &SubjectLoopState, step: &SubjectStep, raw: &str,
+) {
+    let input = super::frozen_input(store, step).unwrap();
+    let visible = String::from_utf8(super::read_sealed(
+        store, step.model_result_ref.as_ref().expect("the step keeps its model result")).unwrap()).unwrap();
+    let outcome: SubjectModelOutcome = serde_json::from_slice(&super::read_sealed(
+        store, step.model_outcome_ref.as_ref().expect("the step keeps its terminal outcome")).unwrap()).unwrap();
+    let provider: serde_json::Value = serde_json::from_str(&outcome.raw_response).unwrap();
+    assert_eq!(provider["choices"][0]["message"]["content"].as_str(), Some(visible.as_str()),
+        "the sealed result is exactly the visible content of the retained provider response");
+    let wait_id = input.semantic_wait.as_ref().filter(|wait| wait.is_active()).map(|wait| wait.wait_id);
+    let legacy_ref = store.cas.seal_object(raw.as_bytes(), "text/plain", "model_results", "text", 1).unwrap().object;
+    let legacy = crate::output::parse_output(
+        step.step_id, legacy_ref, raw, &subject.identity_service, &subject.channels, wait_id).unwrap();
+    let native = crate::native_output::parse(
+        step.step_id, outcome.result_ref.clone(), &visible, &outcome,
+        input.offered_tools.as_deref().expect("a native step seals the tools it offered"),
+        &crate::native_output::DecisionContext { channels: &subject.channels, events: &input.events,
+            store, source: &input.context.source, wait: wait_id },
+        false).unwrap();
+    assert_eq!(native.text, legacy.text, "the visible body is retained");
+    assert_eq!(native.controls.len(), legacy.controls.len(),
+        "every control line is retained as one offered tool call");
+    for (native_control, legacy_control) in native.controls.iter().zip(&legacy.controls) {
+        assert_eq!(
+            serde_json::to_value(&native_control.action).unwrap(),
+            serde_json::to_value(&legacy_control.action).unwrap(),
+            "the retained tool call still decodes to the decision the control text expresses");
+    }
+}
+
+/// The decision output the real S1 parser decodes from an already-recorded
+/// native result. A hand-built decision must carry this native shape.
+fn recorded_decision_output(store: &Arc<Store>, subject: &SubjectLoopState) -> shenko_types::output::ParsedOutput {
+    let step = &subject.step;
+    let outcome = store.recorded_model_outcome(step).unwrap();
+    let input = super::frozen_input(store, step).unwrap();
+    let visible = String::from_utf8(super::read_sealed(store, step.model_result_ref.as_ref().unwrap()).unwrap()).unwrap();
+    crate::native_output::parse(step.step_id, outcome.result_ref.clone(), &visible, &outcome,
+        input.offered_tools.as_deref().unwrap(),
+        &crate::native_output::DecisionContext { channels: &subject.channels, events: &input.events,
+            store, source: &input.context.source, wait: None },
+        false).unwrap()
+}
+
 #[tokio::test]
 async fn unselected_disposition_preserves_evidence_and_reopens_a_correction() {
     let (dir, store, agent) = fixture();
@@ -3318,7 +3318,7 @@ async fn unselected_disposition_preserves_evidence_and_reopens_a_correction() {
     assert_eq!(retired.model_result_ref, rejected.model_result_ref);
     assert_eq!(retired.model_outcome_ref, rejected.model_outcome_ref);
     assert_eq!(retired.input_plan_ref, rejected.input_plan_ref);
-    assert_eq!(super::read_sealed(&store, retired.model_result_ref.as_ref().unwrap()).unwrap(), raw.as_bytes());
+    assert_native_result_retains(&store, &subject, &retired, &raw);
     let rejection: ControlOutputRejection = serde_json::from_slice(
         &super::read_sealed(&store, retired.retry_reason_ref.as_ref().unwrap()).unwrap()
     ).unwrap();
@@ -3408,7 +3408,7 @@ async fn unselected_obligation_origin_preserves_evidence_and_reopens_correction(
     assert_eq!(retired.model_result_ref, rejected.model_result_ref);
     assert_eq!(retired.model_outcome_ref, rejected.model_outcome_ref);
     assert_eq!(retired.input_plan_ref, rejected.input_plan_ref);
-    assert_eq!(super::read_sealed(&store, retired.model_result_ref.as_ref().unwrap()).unwrap(), raw.as_bytes());
+    assert_native_result_retains(&store, &subject, &retired, &raw);
     let rejection: ControlOutputRejection = serde_json::from_slice(
         &super::read_sealed(&store, retired.retry_reason_ref.as_ref().unwrap()).unwrap()
     ).unwrap();
@@ -3441,7 +3441,7 @@ async fn unselected_obligation_origin_preserves_evidence_and_reopens_correction(
     assert_eq!(disposition.prior_pinned_corrections, MAX_PINNED_CONTROL_CORRECTIONS);
     assert!(matches!(disposition.replacement,
         ControlOutputReplacement::ReselectInput { cause: ControlInputReselection::CorrectionLimit }));
-    assert_eq!(super::read_sealed(&reopened, rejected.model_result_ref.as_ref().unwrap()).unwrap(), raw.as_bytes());
+    assert_native_result_retains(&reopened, &subject, &rejected, &raw);
     let mut unknown = reopened.recorded_model_outcome(&rejected).unwrap();
     unknown.stop_reason = "unknown".into();
     assert!(!unknown.permits_control_correction());
@@ -3605,8 +3605,16 @@ async fn semantic_wait_is_durable_and_never_renewed_by_polling() -> anyhow::Resu
         SemanticWaitOutcome::Continued
     ));
     let history = store.session_events_range(EntityId(subject.head.branch_id.0), 0, i64::MAX).unwrap();
-    assert!(history.iter().any(|event| event.event_type == "assistant"
-        && event.data.contains("[wait:continue]")));
+    // The continue decision is durable history as the native tool call the
+    // model made: the call carries the decision, and the recorded assistant
+    // result is the visible body alone.
+    assert!(history.iter().any(|event| event.event_type == "tool_call"
+        && serde_json::from_str::<serde_json::Value>(&event.data).ok()
+            .is_some_and(|data| data["tool"] == "semantic_wait"
+                && data["text"].as_str().is_some_and(|text| text.contains("\"action\":\"continue\"")))));
+    assert!(!history.iter().any(|event| event.event_type == "assistant"
+        && event.data.contains("[wait:continue]")),
+        "the wait control is a tool call, not visible assistant text");
     assert!(!history.iter().any(|event| event.event_type == "tool_call"
         && serde_json::from_str::<serde_json::Value>(&event.data).ok()
             .is_some_and(|data| data["tool"] == "policy")));
@@ -3648,18 +3656,29 @@ async fn semantic_wait_is_durable_and_never_renewed_by_polling() -> anyhow::Resu
         SemanticWaitOutcome::Ended
     ));
 
-    let late = commit_output(
+    let late = subject.step.step_id;
+    commit_tools(
         &store,
         &mut subject,
         5,
         &[],
-        "[wait:continue]\n迟到的继续。",
+        "迟到的继续。",
+        &[("semantic_wait", serde_json::json!({"action":"continue"}))],
     )
     .await;
-    assert!(matches!(
-        store.semantic_wait_receipt(late).unwrap().unwrap().outcome,
-        SemanticWaitOutcome::Rejected { .. }
-    ));
+    // A late continue is a rejected tool call under the native contract: the
+    // turn commits, the ended wait is untouched, and the rejection is durable
+    // history the model reads back instead of a wait receipt.
+    assert!(store.semantic_wait_receipt(late).unwrap().is_none(),
+        "a late continue makes no semantic-wait decision");
+    let late_history = store.session_events_range(EntityId(subject.head.branch_id.0), 0, i64::MAX).unwrap();
+    let rejected = late_history.iter()
+        .filter(|event| event.event_type == "tool_result")
+        .filter_map(|event| serde_json::from_str::<serde_json::Value>(&event.data).ok())
+        .find(|data| data["step_id"] == serde_json::json!(late) && data["tool"] == "semantic_wait")
+        .expect("the rejected continue is durable history");
+    assert_eq!(rejected["is_error"], true);
+    assert_eq!(rejected["evidence"]["status"], "rejected");
     assert!(matches!(
         store.semantic_wait(agent).unwrap().unwrap().status,
         SemanticWaitStatus::Ended { .. }
@@ -3946,6 +3965,21 @@ async fn a_slow_child_never_blocks_a_finished_childs_result_projection() {
     let (_dir, store, agent) = fixture();
     store.start_subject_dispatcher().unwrap();
     let mut subject = state(store.clone(), agent).unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let service = Arc::new(crate::NativeChildService::new(
+        store.clone(),
+        subject.head.software_generation.clone(),
+    ));
+    service
+        .install(Arc::new(GatedHandler {
+            store: store.clone(),
+            started: started.clone(),
+            release: release.clone(),
+            hold_reconcile: false,
+        }))
+        .unwrap();
+    let _publication = subject.plugin_context.provide(service.clone()).unwrap();
     commit_output(
         &store,
         &mut subject,
@@ -3983,20 +4017,6 @@ async fn a_slow_child_never_blocks_a_finished_childs_result_projection() {
     let slow = holds[0];
     let fast = frees[0];
 
-    let started = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let service = Arc::new(crate::NativeChildService::new(
-        store.clone(),
-        subject.head.software_generation.clone(),
-    ));
-    service
-        .install(Arc::new(GatedHandler {
-            store: store.clone(),
-            started: started.clone(),
-            release: release.clone(),
-            hold_reconcile: false,
-        }))
-        .unwrap();
 
     // One pass claims both durable candidates synchronously. The gated child
     // is Running and its handler is still parked on `release` while the pass
@@ -4082,6 +4102,19 @@ async fn an_unresolved_reconciliation_wave_cannot_starve_a_later_ready_child() {
         .map(|n| format!("[delegate:cognition.unit.read:1] {{\"unresolved\":true,\"n\":{n}}}"))
         .collect::<Vec<_>>()
         .join("\n");
+    let service = Arc::new(crate::NativeChildService::new(
+        store.clone(),
+        subject.head.software_generation.clone(),
+    ));
+    service
+        .install(Arc::new(GatedHandler {
+            store: store.clone(),
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            hold_reconcile: false,
+        }))
+        .unwrap();
+    let _publication = subject.plugin_context.provide(service.clone()).unwrap();
     commit_output(&store, &mut subject, 1, &[], &format!("{wave}\n八个 child 持续对账中。"))
         .await;
     // Task rows carry second-resolution created_at; a later durable decision
@@ -4127,18 +4160,6 @@ async fn an_unresolved_reconciliation_wave_cannot_starve_a_later_ready_child() {
     assert_eq!(wave_ids.len(), 8);
     let ready = ready.expect("one ready child committed");
 
-    let service = Arc::new(crate::NativeChildService::new(
-        store.clone(),
-        subject.head.software_generation.clone(),
-    ));
-    service
-        .install(Arc::new(GatedHandler {
-            store: store.clone(),
-            started: Arc::new(tokio::sync::Notify::new()),
-            release: Arc::new(tokio::sync::Notify::new()),
-            hold_reconcile: false,
-        }))
-        .unwrap();
 
     // First pass: the eight wave children claim every worker slot and each
     // lands a retryable reconciling park; the ready child does not fit.
@@ -4218,6 +4239,36 @@ async fn stop_joins_workers_even_while_a_service_handle_is_retained() {
     let stopped = dir.join("blocking-worker-stopped");
     store.start_subject_dispatcher().unwrap();
     let mut subject = state(store.clone(), agent).unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let supervisor = shenko_kernel::Supervisor::new(subject.head.software_generation.clone());
+    supervisor
+        .spawn(
+            crate::NativeChildPlugin,
+            (
+                store.clone(),
+                subject.head.software_generation.clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    supervisor
+        .spawn(
+            crate::NativeTaskHandlerPlugin,
+            Arc::new(GatedHandler {
+                store: store.clone(),
+                started: started.clone(),
+                release: release.clone(),
+                hold_reconcile: false,
+            }) as Arc<dyn shenko_kernel::task::NativeTaskHandler>,
+        )
+        .await
+        .unwrap();
+    let service = supervisor
+        .context()
+        .try_service::<crate::NativeChildService>()
+        .unwrap();
+    let _publication = subject.plugin_context.provide(service.clone()).unwrap();
     commit_output(
         &store,
         &mut subject,
@@ -4256,35 +4307,6 @@ async fn stop_joins_workers_even_while_a_service_handle_is_retained() {
         .map(|(_, task)| task.task_id)
         .expect("one gated child committed");
 
-    let started = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let supervisor = shenko_kernel::Supervisor::new(subject.head.software_generation.clone());
-    supervisor
-        .spawn(
-            crate::NativeChildPlugin,
-            (
-                store.clone(),
-                subject.head.software_generation.clone(),
-            ),
-        )
-        .await
-        .unwrap();
-    supervisor
-        .spawn(
-            crate::NativeTaskHandlerPlugin,
-            Arc::new(GatedHandler {
-                store: store.clone(),
-                started: started.clone(),
-                release: release.clone(),
-                hold_reconcile: false,
-            }) as Arc<dyn shenko_kernel::task::NativeTaskHandler>,
-        )
-        .await
-        .unwrap();
-    let service = supervisor
-        .context()
-        .try_service::<crate::NativeChildService>()
-        .unwrap();
     service.run_once().await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
         .await
@@ -4317,9 +4339,6 @@ async fn catalog_publication_does_not_recover_or_fence_a_live_dispatcher() {
     let (dir, store, agent) = fixture();
     store.start_subject_dispatcher().unwrap();
     let mut subject = state(store.clone(), agent).unwrap();
-    commit_output(&store, &mut subject, 1, &[],
-        "[delegate:cognition.unit.read:1] {\"hold\":true}\nRetain this live effect during discovery.").await;
-    let task = store.native_task_candidates_after(None, 8).unwrap()[0].1.task_id;
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let generation = subject.head.software_generation.clone();
@@ -4329,6 +4348,10 @@ async fn catalog_publication_does_not_recover_or_fence_a_live_dispatcher() {
         store: store.clone(), started: started.clone(), release: release.clone(), hold_reconcile: false,
     }) as Arc<dyn shenko_kernel::task::NativeTaskHandler>).await.unwrap();
     let service = live.context().try_service::<crate::NativeChildService>().unwrap();
+    let _publication = subject.plugin_context.provide(service.clone()).unwrap();
+    commit_output(&store, &mut subject, 1, &[],
+        "[delegate:cognition.unit.read:1] {\"hold\":true}\nRetain this live effect during discovery.").await;
+    let task = store.native_task_candidates_after(None, 8).unwrap()[0].1.task_id;
     service.run_once().await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), started.notified()).await.unwrap();
     let running = store.external_task(task).unwrap();
@@ -4366,22 +4389,6 @@ async fn same_fiber_restart_recovers_aborted_claims_and_reopens_dispatch() {
     let (_dir, store, agent) = fixture();
     store.start_subject_dispatcher().unwrap();
     let mut subject = state(store.clone(), agent).unwrap();
-    commit_output(
-        &store,
-        &mut subject,
-        1,
-        &[],
-        "[delegate:cognition.unit.read:1] {\"hold\":true}\n再起動で中断される child。",
-    )
-    .await;
-    let gated = store
-        .native_task_candidates_after(None, 8)
-        .unwrap()
-        .into_iter()
-        .map(|(_, task)| task.task_id)
-        .next()
-        .expect("gated child committed");
-
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let supervisor = shenko_kernel::Supervisor::new(subject.head.software_generation.clone());
@@ -4408,6 +4415,23 @@ async fn same_fiber_restart_recovers_aborted_claims_and_reopens_dispatch() {
         .context()
         .try_service::<crate::NativeChildService>()
         .unwrap();
+    let _publication = subject.plugin_context.provide(service.clone()).unwrap();
+    commit_output(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        "[delegate:cognition.unit.read:1] {\"hold\":true}\n再起動で中断される child。",
+    )
+    .await;
+    let gated = store
+        .native_task_candidates_after(None, 8)
+        .unwrap()
+        .into_iter()
+        .map(|(_, task)| task.task_id)
+        .next()
+        .expect("gated child committed");
+
     service.run_once().await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
         .await
@@ -4516,6 +4540,21 @@ async fn a_single_gated_reconciliation_cannot_block_a_later_ready_child() {
     let (_dir, store, agent) = fixture();
     store.start_subject_dispatcher().unwrap();
     let mut subject = state(store.clone(), agent).unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let service = Arc::new(crate::NativeChildService::new(
+        store.clone(),
+        subject.head.software_generation.clone(),
+    ));
+    service
+        .install(Arc::new(GatedHandler {
+            store: store.clone(),
+            started: started.clone(),
+            release: release.clone(),
+            hold_reconcile: true,
+        }))
+        .unwrap();
+    let _publication = subject.plugin_context.provide(service.clone()).unwrap();
     commit_output(
         &store,
         &mut subject,
@@ -4532,20 +4571,6 @@ async fn a_single_gated_reconciliation_cannot_block_a_later_ready_child() {
         .next()
         .expect("one unresolved child committed");
 
-    let started = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let service = Arc::new(crate::NativeChildService::new(
-        store.clone(),
-        subject.head.software_generation.clone(),
-    ));
-    service
-        .install(Arc::new(GatedHandler {
-            store: store.clone(),
-            started: started.clone(),
-            release: release.clone(),
-            hold_reconcile: true,
-        }))
-        .unwrap();
 
     // Pass 1 claims the unresolved child; its worker arms the operation and
     // parks reconciling. The ready child trails it in scan order.
@@ -4631,9 +4656,6 @@ async fn an_empty_upper_read_with_inserted_page_still_bounds_the_round() -> anyh
         .map(|n| format!("[delegate:cognition.unit.read:1] {{\"unresolved\":true,\"n\":{n}}}"))
         .collect::<Vec<_>>()
         .join("\n");
-    commit_output(&store, &mut subject, 1, &[], &format!("{wave}\n[delegate:cognition.unit.read:1] {{\"unresolved\":true,\"n\":8}}\n插入期间到达的一页。"))
-        .await;
-
     let service = Arc::new(crate::NativeChildService::new(
         store.clone(),
         subject.head.software_generation.clone(),
@@ -4646,6 +4668,10 @@ async fn an_empty_upper_read_with_inserted_page_still_bounds_the_round() -> anyh
             hold_reconcile: false,
         }))
         .unwrap();
+    let _publication = subject.plugin_context.provide(service.clone()).unwrap();
+    commit_output(&store, &mut subject, 1, &[], &format!("{wave}\n[delegate:cognition.unit.read:1] {{\"unresolved\":true,\"n\":8}}\n插入期间到达的一页。"))
+        .await;
+
 
     // Replay the recorded race state: fresh round, upper bound observed empty,
     // but the fetch now returns a page larger than the worker budget: the
@@ -5251,13 +5277,10 @@ async fn commit_step_with_policy(
     close.cancel();
     execute_step(subject.step.step_no, &[event.clone()], subject, &close).await.unwrap();
     let head = subject.head.clone();
-    let mut step = subject.step.clone();
-    step.state = SubjectStepState::AwaitingModel;
-    step.active_request_id = Some(EntityId::new());
-    step.record_revision = RecordRevision(2);
-    store.upsert_step(&step, &head, RecordRevision(1)).unwrap();
     // A real `[dnd]` control line: the grammar is one JSON object, and an
-    // `off` decision names the silenced sources and a review time.
+    // `off` decision names the silenced sources and a review time. It is
+    // recorded as the native tool call a provider would have returned, and
+    // the decision is decoded by the real S1 parser for this native step.
     let raw = format!(
         "[dnd] {}",
         serde_json::json!({
@@ -5273,46 +5296,9 @@ async fn commit_step_with_policy(
             "review_after": attention.review_after,
         })
     );
-    let raw_ref = store
-        .cas
-        .seal_object(raw.as_bytes(), "text/plain", "model_results", "text", 1)
-        .unwrap()
-        .object;
-    step.state = SubjectStepState::ResultRecorded;
-    step.model_result_ref = Some(raw_ref.clone());
-    step.record_revision = RecordRevision(3);
-    step.model_outcome_ref = Some(
-        store
-            .cas
-            .seal_object(
-                &serde_json::to_vec(&shenko_types::subject::SubjectModelOutcome {
-                    schema_version: 2,
-                    tool_calls: vec![],
-                    request_id: step.active_request_id.unwrap(),
-                    result_ref: step.model_result_ref.clone().unwrap(),
-                    stop_reason: "end_turn".into(),
-                    raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(),
-                    usage: None,
-                })
-                .unwrap(),
-                "application/json",
-                "model_outcomes",
-                "SubjectModelOutcome",
-                2,
-            )
-            .unwrap()
-            .object,
-    );
-    store.upsert_step(&step, &head, RecordRevision(2)).unwrap();
-    let output = crate::output::parse_output(
-        step.step_id,
-        raw_ref.clone(),
-        &raw,
-        &subject.identity_service,
-        &subject.channels,
-        None,
-    )
-    .unwrap();
+    record_result(&store, subject, &raw);
+    let mut step = subject.step.clone();
+    let output = recorded_decision_output(&store, subject);
     let next = EntityId::new();
     let decision = StepDecision {
         schema_version: 8,
@@ -5721,9 +5707,15 @@ async fn typed_resource_share_updates_broker_and_returns_a_visible_revision() ->
         id: "call_0".into(), name: "policy".into(), arguments: arguments.to_string(),
     }.action_id(request_id);
 
+    // The committed step itself drives the ready intent: the real S1 path
+    // dispatches typed resource-share policies with the subject's broker right
+    // after the commit. A second pass is the retry that path relies on after a
+    // crash between the broker apply and the settlement, so it finds nothing
+    // ready and must not advance the revision again.
     assert_eq!(
         crate::resource_policy::dispatch_ready_resource_policies(&store, Some(&handle))?,
-        1
+        0,
+        "the committed step already dispatched the typed intent"
     );
     let snapshot = handle.kv_allocation_snapshot();
     assert_eq!(snapshot.revision, 1);
@@ -5908,6 +5900,19 @@ async fn unreadable_child_dialogue_preserves_turns_and_rolls_back_delivery_and_s
     for operation in ["delivery", "settlement"] {
         let (dir, store, agent) = fixture();
         let mut subject = state(store.clone(), agent)?;
+        let service = Arc::new(crate::NativeChildService::new(
+            store.clone(),
+            subject.head.software_generation.clone(),
+        ));
+        service
+            .install(Arc::new(GatedHandler {
+                store: store.clone(),
+                started: Arc::new(tokio::sync::Notify::new()),
+                release: Arc::new(tokio::sync::Notify::new()),
+                hold_reconcile: false,
+            }))
+            .unwrap();
+        let _publication = subject.plugin_context.provide(service.clone()).unwrap();
         commit_output(&store, &mut subject, 1, &[], concat!(
             "[delegate:cognition.unit.read:1] {\"hold\":false,\"endpoint\":\"first\"}\n",
             "[delegate:cognition.unit.read:1] {\"hold\":false,\"endpoint\":\"second\"}\n",

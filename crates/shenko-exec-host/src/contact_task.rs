@@ -168,6 +168,26 @@ pub struct NapCatContactsHandler {
     client: Arc<NapCatClient>,
 }
 
+/// One verified inbound speaker whose sealed message authorized conversation reads.
+#[derive(Debug, Clone)]
+struct ConversationGrant {
+    sender: u64,
+    kind: String,
+    peer: u64,
+    private: bool,
+    admin: bool,
+}
+
+impl ConversationGrant {
+    fn covers(&self, query: &FrozenQuery) -> bool {
+        self.admin || match query {
+            FrozenQuery::GroupHistory { group_id, .. } => self.kind == "group" && *group_id == self.peer,
+            FrozenQuery::PrivateHistory { user_id, .. } => self.private && *user_id == self.sender,
+            _ => false,
+        }
+    }
+}
+
 impl NapCatContactsHandler {
     /// The handler is only constructed with the real connected client; without
     /// a NapCat connection it is not installed and not advertised.
@@ -687,26 +707,6 @@ impl NapCatContactsHandler {
         )
     }
 
-    /// One verified inbound speaker whose sealed message authorized conversation reads.
-    #[derive(Debug, Clone)]
-    struct ConversationGrant {
-        sender: u64,
-        kind: String,
-        peer: u64,
-        private: bool,
-        admin: bool,
-    }
-
-    impl ConversationGrant {
-        fn covers(&self, query: &FrozenQuery) -> bool {
-            self.admin || match query {
-                FrozenQuery::GroupHistory { group_id, .. } => self.kind == "group" && *group_id == self.peer,
-                FrozenQuery::PrivateHistory { user_id, .. } => self.private && *user_id == self.sender,
-                _ => false,
-            }
-        }
-    }
-
     /// 历史读取只对创建步骤里已核实的入站授权开放。工具续跑的步骤只有上一轮
     /// 查询的结果事件，所以沿该结果回溯到原查询的创建步骤，重新核实同一份封存
     /// 授权；任何一步都重新验证，不信任任务上的记录。
@@ -740,7 +740,7 @@ impl NapCatContactsHandler {
         use shenko_types::{inbox::{InboxEvent, InboxEventKind}, subject::SubjectStepState, task::TaskResult};
         use shenko_channel_napcat::{QQ_CHANNEL_ID, QQ_SOURCE, QQ_TRANSPORT_IDENTITY_DOMAIN};
         use shenko_types::channel::ChannelEnvelope;
-        let seal = step.input_plan_ref.context("QQ 历史查询缺少冻结输入")?;
+        let seal = step.input_plan_ref.clone().context("QQ 历史查询缺少冻结输入")?;
         let bytes = self.store.cas.read_object(&seal.digest)?;
         ensure!(seal.store_namespace == "input_plans" && seal.codec.name == "subject_step_input"
             && bytes.len() as u64 == seal.bytes && Digest::blake3(&bytes) == seal.digest, "QQ 历史查询输入校验失败");

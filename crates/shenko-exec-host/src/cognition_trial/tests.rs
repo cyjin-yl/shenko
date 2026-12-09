@@ -108,7 +108,7 @@ fn fixture_selected_input(root: &Path, request: &serde_json::Value)
 fn fixture_decision(
     events: &[InboxEvent],
     answer: &str,
-    delegation: Option<&str>
+    delegation: Option<&serde_json::Value>
 ) -> (String, Vec<serde_json::Value>) {
     let mut calls: Vec<serde_json::Value> = events
         .iter()
@@ -122,10 +122,17 @@ fn fixture_decision(
     if let Some(arguments) = delegation {
         calls.push(serde_json::json!({"id": "native-read", "type": "function", "function": {
             "name": shenko_types::tool::provider_tool_name("task", "cognition.unit.read", 1),
-            "arguments": arguments,
+            "arguments": arguments.to_string(),
         }}));
     }
     (answer.to_owned(), calls)
+}
+
+/// The native read's own input object. The native protocol carries the
+/// structured arguments of the offered tool, not the legacy control line that
+/// once spelled the same request out.
+fn native_read_input(unit_id: &str, revision: &str) -> serde_json::Value {
+    serde_json::json!({"unit_id": unit_id, "revision": revision})
 }
 
 #[tokio::test]
@@ -163,10 +170,15 @@ async fn native_read_fixture(followup: bool, missing: bool) -> Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let requested = if missing { "uninstalled.fixture.unit" } else { &package.unit_id };
-    let delegate = format!("[delegate:cognition.unit.read:1] {{\"unit_id\":\"{requested}\",\"revision\":\"{}\"}}", package.revision);
+    let delegate = native_read_input(requested, &package.revision);
     // The reader accepts surrounding whitespace; observation must validate
-    // the same normalized identity when this later read is consumed.
-    let second_delegate = format!("[delegate:cognition.unit.read:1] {{\"unit_id\":\" {} \",\"revision\":\" {} \"}}", second.unit_id, second.revision);
+    // the same normalized identity when this later read is consumed. The
+    // whitespace belongs inside the addressed values, because that is what the
+    // reader normalizes before it looks the unit up.
+    let second_delegate = serde_json::json!({
+        "unit_id": format!(" {} ", second.unit_id),
+        "revision": format!(" {} ", second.revision),
+    });
     let fixture_root = root.clone();
     let server = tokio::spawn(async move {
         let mut delegated = false;
@@ -181,14 +193,14 @@ async fn native_read_fixture(followup: bool, missing: bool) -> Result<()> {
                 .any(|message| message["content"].as_str().is_some_and(|text| text.contains(FOLLOWUP_MARKER)));
             let (answer, delegation) = if followup && has_body && !delegated_second {
                 delegated_second = true;
-                ("", Some(second_delegate.as_str()))
+                ("", Some(second_delegate.clone()))
             } else if (followup && has_second) || (!followup && has_body) {
                 ("native body reached this continuation", None)
             } else if !delegated {
                 delegated = true;
-                ("", Some(delegate.as_str()))
+                ("", Some(delegate.clone()))
             } else { ("intervening thought while the native read runs", None) };
-            let (content, calls) = fixture_decision(&selected, answer, delegation);
+            let (content, calls) = fixture_decision(&selected, answer, delegation.as_ref());
             let body = serde_json::to_vec(&serde_json::json!({
                 "choices": [{"message": {"content": content, "tool_calls": calls},
                     "finish_reason": if calls.is_empty() { "stop" } else { "tool_calls" }}],
@@ -339,7 +351,7 @@ async fn prepared_fixture(learned: bool, empty_judge: bool, entry: FixtureEntry)
         .find(|unit| unit.unit_id == unit_id).context("source candidate missing")?)?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
-    let delegate = format!("[delegate:cognition.unit.read:1] {{\"unit_id\":\"{unit_id}\",\"revision\":\"{revision}\"}}");
+    let delegate = native_read_input(&unit_id, &revision);
     let fixture_root = root.clone();
     let server = tokio::spawn(async move {
         let mut delegated = false;
@@ -370,12 +382,12 @@ async fn prepared_fixture(learned: bool, empty_judge: bool, entry: FixtureEntry)
                 ("native body reached this continuation", None)
             } else if !delegated {
                 delegated = true;
-                ("", Some(delegate.as_str()))
+                ("", Some(delegate.clone()))
             } else {
                 ("intervening thought while the native read runs", None)
             };
             let (content, calls) = match selected.as_ref() {
-                Some(events) => fixture_decision(events, answer, delegation),
+                Some(events) => fixture_decision(events, answer, delegation.as_ref()),
                 None => (answer.to_owned(), Vec::new()),
             };
             let body = serde_json::to_vec(&serde_json::json!({

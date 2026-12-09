@@ -134,6 +134,8 @@ async fn nested_siblings_share_durable_budget_and_leave_room_for_final_text() ->
     });
     let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
     let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
     commit_output(&store, &mut subject, 1, &[], &format!("[delegate] {}", serde_json::json!({
         "goal":"Review the supplied fact.","system_prompt":"Use the granted finite child and report.",
         "model":"parent-child","max_tokens":128,
@@ -141,7 +143,6 @@ async fn nested_siblings_share_durable_budget_and_leave_room_for_final_text() ->
         "tools":[{"kind":"model.child","definition_version":1}],
     }))).await;
     let task = store.native_task_candidates_after(None, 8)?.pop().context("parent task")?.1;
-    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
     let run = tokio::spawn(broker.run());
     drive_until(&native, || store.native_task_result(task.task_id).unwrap().is_some(),
         || format!("usage={:?}", store.model_child_budget_usage(task.task_id))).await;
@@ -188,13 +189,14 @@ async fn invalid_child_controls_exhaust_the_same_finite_repair_budget() -> anyho
     });
     let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
     let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let native = service(&store, handle, subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
     commit_output(&store, &mut subject, 1, &[], &format!("[delegate] {}", serde_json::json!({
         "goal":"Return a finite observation.","system_prompt":"Report the supplied fact.",
         "model":"invalid-child","max_tokens":64,
         "budget":{"max_total_tokens":128,"max_steps":2,"max_tool_calls":0},
     }))).await;
     let task = store.native_task_candidates_after(None, 8)?.pop().context("child task")?.1;
-    let native = service(&store, handle, subject.head.software_generation.clone());
     let run = tokio::spawn(broker.run());
     drive_until(&native, || store.native_task_result(task.task_id).unwrap().is_some(),
         || "invalid control repair remains pending".into()).await;
@@ -225,6 +227,34 @@ fn service(store: &Arc<Store>, handle: BrokerHandle, generation: RuntimeGenerati
     service.install(Arc::new(ModelChildHandler::new(Arc::clone(store), handle, cordis_core::Context::new()).unwrap())).unwrap();
     service.recover().unwrap();
     service
+}
+/// The subject's own native-child service, published in its plugin context
+/// before any step seals S0: the frozen request then offers the same
+/// model-child tool a live subject has, and S1 admits the tool call the
+/// fixture records for the legacy control line.
+fn publish_service(
+    subject: &mut crate::loop_runner::SubjectLoopState,
+    service: &Arc<NativeChildService>,
+) -> cordis_core::service::ServicePublication<NativeChildService> {
+    subject.plugin_context.provide(Arc::clone(service)).unwrap()
+}
+
+/// The implementation reference the subject's own registry offers for a native
+/// kind. The dispatcher claims with this exact registered reference, so a
+/// manual claim in a test uses it too instead of the handler's unregistered one.
+fn offered_implementation(
+    service: &NativeChildService,
+    kind: &str,
+) -> shenko_types::task::ImplementationRef {
+    use shenko_types::tool::ToolExecutor;
+    service
+        .offered_tools(None)
+        .into_iter()
+        .find_map(|tool| match tool.executor {
+            ToolExecutor::Native { kind: offered, implementation, .. } if offered == kind => Some(implementation),
+            _ => None,
+        })
+        .expect("the subject offers this native kind")
 }
 
 /// The one durable model step of a child run. Every model step of a finite
@@ -267,10 +297,11 @@ fn child_step_decodes_late_references_before_bounding_display_text() -> anyhow::
             });
             let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
             let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+            let native = service(&store, handle, subject.head.software_generation.clone());
+            let _publication = publish_service(&mut subject, &native);
             commit_output(&store, &mut subject, 1, &[], &delegation(
                 "literal-review", "Keep source examples literal.", "Review the complete source.", 64,
             )).await;
-            let native = service(&store, handle, subject.head.software_generation.clone());
             let task = store.native_task_candidates_after(None, 8)?.pop()
                 .context("the delegation creates a native child task")?.1;
             let run = tokio::spawn(broker.run());
@@ -352,8 +383,9 @@ async fn assert_failed_generation(truncated: bool) -> anyhow::Result<()> {
         "goal":"Return this finite review.", "max_tokens":64,
         "reply_grant":{"target":{"schema_version":2,"channel":"qq","kind":"group","id":"12345","account":"qq:9"},
             "allowed_message_types":["text"],"expires_at":chrono::Utc::now()+chrono::Duration::hours(1)}});
-    commit_output(&store, &mut subject, 1, &[], &format!("[delegate] {spec}")).await;
     let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
+    commit_output(&store, &mut subject, 1, &[], &format!("[delegate] {spec}")).await;
     let task = store.native_task_candidates_after(None, 8).unwrap().pop().unwrap().1;
     let run = tokio::spawn(broker.run());
     drive_until(&native, || store.native_task_result(task.task_id).is_ok_and(|result| result.is_some()),
@@ -424,13 +456,14 @@ async fn failed_generation_reopens_after_e1_without_a_second_send() -> anyhow::R
     });
     let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint.clone(), "subject-model".into()), 1).unwrap();
     let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
-    commit_output(&store, &mut subject, 1, &[], &delegation("failed-child", "Keep the original evidence.", "Report the provider outcome.", 64)).await;
-    let task = store.native_task_candidates_after(None, 8).unwrap().pop().unwrap().1;
     let handler = Arc::new(ModelChildHandler::new(store.clone(), handle.clone(), cordis_core::Context::new()).unwrap());
     let descriptor = handler.descriptor()?;
     let native = Arc::new(NativeChildService::new(store.clone(), subject.head.software_generation.clone()));
     native.install(handler.clone()).unwrap();
-    let claim = store.claim_native_task(task.task_id, descriptor.implementation_ref, false).unwrap().unwrap();
+    let _publication = publish_service(&mut subject, &native);
+    commit_output(&store, &mut subject, 1, &[], &delegation("failed-child", "Keep the original evidence.", "Report the provider outcome.", 64)).await;
+    let task = store.native_task_candidates_after(None, 8).unwrap().pop().unwrap().1;
+    let claim = store.claim_native_task(task.task_id, offered_implementation(&native, crate::model_child::MODEL_CHILD_KIND), false).unwrap().unwrap();
     let decision: shenko_types::subject::StepDecision = serde_json::from_slice(&store.cas.read_object(&task.input_ref.digest).unwrap()).unwrap();
     let input = decision.delegated_task_intents.iter().find(|intent| intent.intent_id == task.task_id).unwrap().definition.as_ref().unwrap().input.clone();
     let invocation = NativeTaskInvocation {
@@ -642,8 +675,9 @@ async fn distinct_authored_children_use_selected_wire_and_reopen_owned_results()
     let mut second: serde_json::Value = serde_json::from_str(second.strip_prefix("[delegate] ").unwrap()).unwrap();
     second["profile_id"] = serde_json::json!("fixture.anthropic.child");
     let second = format!("[delegate] {second}");
-    commit_output(&store, &mut subject, 1, &[], &format!("{first}\n{second}\n两项有限研究已委派。")).await;
     let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
+    commit_output(&store, &mut subject, 1, &[], &format!("{first}\n{second}\n两项有限研究已委派。")).await;
     local_domain.register_external_client(ExternalClientUsage {
         client_ref: "busy-local-engine".into(), units: 1, enforceable: true, evidence: Some("fixture reservation".into()),
     });
@@ -768,8 +802,9 @@ async fn cancelled_stopped_waiter_retains_late_provider_e1_without_t2() -> anyho
     });
     let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
     let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
-    commit_output(&store, &mut subject, 1, &[], &delegation("cancel-child", "Report only the supplied facts.", "Return this finite review.", 64)).await;
     let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
+    commit_output(&store, &mut subject, 1, &[], &delegation("cancel-child", "Report only the supplied facts.", "Return this finite review.", 64)).await;
     let run = tokio::spawn(broker.run());
     native.run_once().await.unwrap();
     let wire = tokio::time::timeout(Duration::from_secs(5), wire_rx).await.unwrap().unwrap();
@@ -814,8 +849,9 @@ async fn interactive_input_yields_child_after_original_generation_and_settles_ca
     });
     let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
     let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
-    commit_output(&store, &mut subject, 1, &[], &delegation("yield-child", "Report only the supplied facts.", "Return this finite review.", 64)).await;
     let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
+    commit_output(&store, &mut subject, 1, &[], &delegation("yield-child", "Report only the supplied facts.", "Return this finite review.", 64)).await;
     let run = tokio::spawn(broker.run());
     native.run_once().await?;
     let wire = tokio::time::timeout(Duration::from_secs(5), wire_rx).await?
@@ -901,8 +937,9 @@ async fn uncertain_child_restores_original_debt_and_never_redispatches() {
     });
     let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint.clone(), "subject-model".into()), 1).unwrap();
     let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
-    commit_output(&store, &mut subject, 1, &[], &delegation("uncertain-child", "Keep uncertainty explicit.", "Review the supplied finite evidence.", 64)).await;
     let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
+    commit_output(&store, &mut subject, 1, &[], &delegation("uncertain-child", "Keep uncertainty explicit.", "Review the supplied finite evidence.", 64)).await;
     let run = tokio::spawn(broker.run());
     native.run_once().await.unwrap();
     let (wire, listener) = tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
@@ -970,6 +1007,13 @@ async fn child_contributions_survive_registry_replacement_and_reopen_without_reu
     });
     let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint.clone(), "subject-model".into()), 1).unwrap();
     let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
+    let supervisor = shenko_kernel::Supervisor::new(subject.head.software_generation.clone());
+    let registry = Arc::new(ContributionRegistry::new());
+    let host = supervisor.spawn(ContributionHost, registry.clone()).await.unwrap();
+    let native = Arc::new(NativeChildService::new(store.clone(), subject.head.software_generation.clone()));
+    native.install(Arc::new(ModelChildHandler::new(store.clone(), handle.clone(), supervisor.context().clone()).unwrap())).unwrap();
+    native.recover().unwrap();
+    let _publication = publish_service(&mut subject, &native);
     commit_output(&store, &mut subject, 1, &[], &format!("[delegate] {}", serde_json::json!({
         "goal":"Observe prepared context.","system_prompt":"Use only supplied facts.","model":"child-contributions","max_tokens":64,
         "budget":{"max_steps":3,"max_total_tokens":192,"max_tool_calls":3},
@@ -990,13 +1034,7 @@ async fn child_contributions_survive_registry_replacement_and_reopen_without_reu
         let registration = registry.register_publisher(item.source.clone());
         registry.publish(registry.begin_publication(registration, &scope).unwrap(), material).unwrap();
     };
-    let supervisor = shenko_kernel::Supervisor::new(subject.head.software_generation.clone());
-    let registry = Arc::new(ContributionRegistry::new());
-    let host = supervisor.spawn(ContributionHost, registry.clone()).await.unwrap();
     publish(&registry, vec![item.clone()]);
-    let native = Arc::new(NativeChildService::new(store.clone(), subject.head.software_generation.clone()));
-    native.install(Arc::new(ModelChildHandler::new(store.clone(), handle.clone(), supervisor.context().clone()).unwrap())).unwrap();
-    native.recover().unwrap();
     let run = tokio::spawn(broker.run());
     native.run_once().await.unwrap();
     let first = tokio::time::timeout(Duration::from_secs(5), wires_rx.recv()).await.unwrap().unwrap();
@@ -1078,7 +1116,9 @@ async fn child_authored_budget_is_not_capped_by_defaults() {
     let (_dir, store, agent) = fixture();
     let (_, handle) = Broker::with_local_provider(LocalModelProvider::new("http://127.0.0.1:1".into(), "subject-model".into()), 1).unwrap();
     let output_budget = handle.binding().default_max_tokens().checked_add(1).unwrap();
-    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle);
+    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
+    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
     subject.max_tokens = Some(32);
     let stop = tokio_util::sync::CancellationToken::new(); stop.cancel();
     execute_step(1, &[], &mut subject, &stop).await.unwrap();
@@ -1126,6 +1166,8 @@ async fn cloud_child_t1_and_result_keep_the_selected_send_not_a_later_budget() -
     )
     .unwrap();
     let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
+    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
     commit_output(&store, &mut subject, 1, &[], &delegation("cloud-child", "Independent finite reviewer.", "Review the supplied evidence.", 64)).await;
     let task = store.native_task_candidates_after(None, 8).unwrap().pop().unwrap().1;
     // Install the synthetic policy after the scripted parent result; that
@@ -1161,7 +1203,6 @@ async fn cloud_child_t1_and_result_keep_the_selected_send_not_a_later_budget() -
         ("anthropic-ratelimit-tokens-reset", "2099-01-01T00:00:00Z"),
     ]);
     store.record_quota_snapshot(&snapshot).unwrap();
-    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
     let run = tokio::spawn(broker.run());
     native.run_once().await.unwrap();
     let wire = tokio::time::timeout(Duration::from_secs(5), wire_rx).await.unwrap().unwrap();
@@ -1261,6 +1302,8 @@ async fn owner_message_reaches_a_running_child_and_is_settled_once() {
         Broker::with_local_provider(LocalModelProvider::new(endpoint.clone(), "subject-model".into()), 1)
             .unwrap();
     let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
+    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
     commit_output(
         &store,
         &mut subject,
@@ -1275,7 +1318,6 @@ async fn owner_message_reaches_a_running_child_and_is_settled_once() {
     )
     .await;
     let task = store.native_task_candidates_after(None, 8).unwrap().pop().unwrap().1;
-    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
     let run = tokio::spawn(broker.run());
     native.run_once().await.unwrap();
     let first = tokio::time::timeout(Duration::from_secs(5), wires_rx.recv())
@@ -1457,6 +1499,8 @@ async fn a_child_question_is_answered_by_the_same_discussion_after_reopen_body()
         Broker::with_local_provider(LocalModelProvider::new(endpoint.clone(), "subject-model".into()), 1)
             .unwrap();
     let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
+    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
     let task = {
         commit_output(
             &store,
@@ -1473,7 +1517,6 @@ async fn a_child_question_is_answered_by_the_same_discussion_after_reopen_body()
         .await;
         store.native_task_candidates_after(None, 8).unwrap().pop().unwrap().1
     };
-    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
     let run = tokio::spawn(broker.run());
     drive_until(
         &native,
@@ -1535,6 +1578,8 @@ async fn a_child_question_is_answered_by_the_same_discussion_after_reopen_body()
         Broker::with_local_provider(LocalModelProvider::new(endpoint.clone(), "subject-model".into()), 1)
             .unwrap();
     let mut subject = state(reopened.clone(), agent).unwrap().with_broker(handle.clone());
+    let native = service(&reopened, handle.clone(), subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
     let continuation = format!("[delegate] {}", serde_json::json!({
         "goal": "观察一次实验并交回结论。", "system_prompt": "只报告观察事实。",
         "model": "question-child", "max_tokens": 64,
@@ -1572,7 +1617,6 @@ async fn a_child_question_is_answered_by_the_same_discussion_after_reopen_body()
         .unwrap()
         .1;
     assert_ne!(continued.task_id, task.task_id, "a continuation is its own finite run");
-    let native = service(&reopened, handle.clone(), subject.head.software_generation.clone());
     let run = tokio::spawn(broker.run());
     drive_until(
         &native,
@@ -1690,6 +1734,8 @@ async fn a_child_question_is_delivered_to_the_subject_inbox() -> anyhow::Result<
         LocalModelProvider::new(endpoint, "subject-model".into()), 1,
     )?;
     let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
     let task = {
         commit_output(
             &store,
@@ -1700,7 +1746,6 @@ async fn a_child_question_is_delivered_to_the_subject_inbox() -> anyhow::Result<
         ).await;
         store.native_task_candidates_after(None, 8)?.pop().unwrap().1
     };
-    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
     let run = tokio::spawn(broker.run());
     drive_until(
         &native,
@@ -1779,6 +1824,16 @@ async fn decided_run_reopens_with_its_sealed_tell(needs_decision: bool) -> anyho
     let member = |model: &str, name: &str, goal: &str| format!("[delegate] {}",
         serde_json::json!({"goal":goal,"system_prompt":"只报告观察事实。","model":model,
             "max_tokens":64,"name":name,"team":"recovered observations"}));
+    let handler = Arc::new(
+        ModelChildHandler::new(store.clone(), handle.clone(), cordis_core::Context::new()).unwrap(),
+    );
+    let native = Arc::new(NativeChildService::new(
+        store.clone(),
+        subject.head.software_generation.clone(),
+    ));
+    native.install(handler.clone()).unwrap();
+    let descriptor = handler.descriptor()?;
+    let _publication = publish_service(&mut subject, &native);
     commit_output(
         &store,
         &mut subject,
@@ -1796,18 +1851,9 @@ async fn decided_run_reopens_with_its_sealed_tell(needs_decision: bool) -> anyho
         .context("the decision admitted the sending child")?.clone();
     let peer = tasks.iter().find(|peer| peer.task_id != task.task_id)
         .context("the same decision admitted its peer")?.clone();
-    let handler = Arc::new(
-        ModelChildHandler::new(store.clone(), handle.clone(), cordis_core::Context::new()).unwrap(),
-    );
-    let native = Arc::new(NativeChildService::new(
-        store.clone(),
-        subject.head.software_generation.clone(),
-    ));
-    native.install(handler.clone()).unwrap();
-    let descriptor = handler.descriptor()?;
-    let implementation = descriptor.implementation_ref.clone();
+    let implementation = offered_implementation(&native, crate::model_child::MODEL_CHILD_KIND);
     let claim = store
-        .claim_native_task(task.task_id, descriptor.implementation_ref, false)
+        .claim_native_task(task.task_id, implementation.clone(), false)
         .unwrap()
         .unwrap();
     let decision: shenko_types::subject::StepDecision =
@@ -2022,6 +2068,8 @@ async fn a_nested_child_cannot_widen_its_parents_granted_tools() -> anyhow::Resu
         Broker::with_local_provider(LocalModelProvider::new(endpoint.clone(), "subject-model".into()), 1)
             ?;
     let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
     commit_output(
         &store,
         &mut subject,
@@ -2044,7 +2092,6 @@ async fn a_nested_child_cannot_widen_its_parents_granted_tools() -> anyhow::Resu
     .await;
     let task = store.native_task_candidates_after(None, 8)?.pop()
         .context("the delegation creates the parent child task")?.1;
-    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
     let run = tokio::spawn(broker.run());
     drive_until(
         &native,
@@ -2154,6 +2201,12 @@ async fn team_members_talk_directly_and_share_one_prompt_prefix() {
                 "max_tokens":64,"name":name,"team":"核对组"})
         )
     };
+    let native = service(
+        &store,
+        handle.clone(),
+        subject.head.software_generation.clone(),
+    );
+    let _publication = publish_service(&mut subject, &native);
     commit_output(
         &store,
         &mut subject,
@@ -2187,11 +2240,6 @@ async fn team_members_talk_directly_and_share_one_prompt_prefix() {
             ("甲".into(), "核对组".into(), "检查 alpha 数据集的缺失值。".into()),
         ],
         "the task list names each member from its frozen input"
-    );
-    let native = service(
-        &store,
-        handle.clone(),
-        subject.head.software_generation.clone(),
     );
     let run = tokio::spawn(broker.run());
     drive_until(
@@ -2466,6 +2514,8 @@ async fn unresolved_tool_e1_reaches_the_next_child_wire_without_t2_or_replay() -
     });
     let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
     let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let native = service(&store, handle, subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
     commit_output(&store, &mut subject, 1, &[], &format!("[delegate] {}", serde_json::json!({
         "goal":"Report the original tool observation.","system_prompt":"Keep unresolved effects unknown.",
         "model":"evidence-child","max_tokens":64,
@@ -2474,7 +2524,6 @@ async fn unresolved_tool_e1_reaches_the_next_child_wire_without_t2_or_replay() -
     }))).await;
     let task = store.native_task_candidates_after(None, 8)?.pop()
         .context("the subject admitted the finite child")?.1;
-    let native = service(&store, handle, subject.head.software_generation.clone());
     let tool = Arc::new(UnsettledTool { store: store.clone(), plugin_id: EntityId::new(), executions: AtomicUsize::new(0) });
     native.install(tool.clone())?;
     let run = tokio::spawn(broker.run());
