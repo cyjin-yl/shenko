@@ -156,6 +156,15 @@ history, so it does not move the cached prefix, and it is frozen into the
 sealed input plan, so replay never re-reads the clock. A stalled producer lets
 the reading expire: the request then has no time rather than a stale one.
 
+The same plugin publishes `perception.inbox-backlog` alongside it, so the subject
+knows what is waiting for it. It is computed with the selector's own eligibility
+query, so it cannot disagree with what the next page may select. For each source
+it gives the count of fresh interactive input, the count of returning deferrals
+or non-dialogue events, and how long the oldest one has waited. It also states
+that input left out of a page is neither dropped nor handled. Without this the
+subject saw one page and could not tell whether it was everything; the runtime
+knew there was a backlog and the subject did not.
+
 This production slice observes the installation catalogue and the host clock.
 Other passive providers can use `PerceptionObserver`, exact named registry registrations and
 `ArchivedPerceptionSource` under the same preparation lifecycle. Adding recurring

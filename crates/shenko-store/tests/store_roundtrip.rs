@@ -1674,6 +1674,14 @@ fn message_filter_dry_run_quarantine_health_and_replay_are_durable() -> Result<(
         };
         store.admit_inbox_event(id, agent, "message", "web_ui", &serde_json::to_value(&event)?)?;
     }
+    // The subject's backlog reading counts the same eligible rows the
+    // selector would page through, per source.
+    let waiting = store.pending_inbox_summary(agent)?;
+    let count = |waiting: &[shenko_store::PendingSourceSummary], source: &str| {
+        waiting.iter().find(|s| s.source == source).map(|s| (s.fresh, s.returning))
+    };
+    assert_eq!(count(&waiting, "napcat"), Some((12, 0)), "{waiting:?}");
+    assert_eq!(count(&waiting, "web_ui"), Some((2, 0)), "{waiting:?}");
     let candidate = MessageFilterCandidate {
         name: "spam filter".into(),
         source_glob: Some("napcat".into()),
@@ -1693,6 +1701,10 @@ fn message_filter_dry_run_quarantine_health_and_replay_are_durable() -> Result<(
     let pending = store.pending_inbox_events(agent, 32)?;
     assert!(pending.iter().all(|(id, _)| !spam_ids.contains(id)));
     assert!(legal_ids.iter().all(|id| pending.iter().any(|(pending_id, _)| pending_id == id)));
+    // Quarantined originals are no longer waiting, in the reading as in the page.
+    let waiting = store.pending_inbox_summary(agent)?;
+    assert_eq!(count(&waiting, "napcat"), None, "{waiting:?}");
+    assert_eq!(count(&waiting, "web_ui"), Some((2, 0)), "{waiting:?}");
 
     let health = store.message_filter_health(agent, 4)?;
     assert_eq!(health.total_messages, 14);
