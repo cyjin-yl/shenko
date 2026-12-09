@@ -1,8 +1,11 @@
 //! Decode once at the model-result boundary; consumers never inspect raw text.
-//! Controls are whole lines outside Markdown literals. CommonMark paragraph
-//! indentation of up to three spaces is accepted; four spaces or a tab keep the
-//! line literal. There is no natural-language trigger, legacy alias, or
-//! raw-publication fallback.
+//! Controls are whole lines outside Markdown literals. The model-visible
+//! contract still requires controls to start at column zero. The decoder
+//! additionally tolerates CommonMark paragraph indentation (0–3 ASCII spaces)
+//! as input robustness, not as a relaxation of that contract. Four spaces or a
+//! tab keep the line literal, and Markdown literal ranges still protect block
+//! quotes, list continuations, code blocks, HTML and reference links. There is no
+//! natural-language trigger, legacy alias, or raw-publication fallback.
 use serde::Deserialize;
 use shenko_identity::IdentityService;
 use shenko_types::{

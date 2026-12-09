@@ -11,7 +11,8 @@ pub struct OutputSpan {
 
 /// Return a control line's content after CommonMark's optional paragraph
 /// indentation. Up to three leading spaces do not form an indented code block;
-/// four spaces or a tab keep the line literal.
+/// four spaces or a tab keep the line literal. This is parser tolerance only:
+/// the model-visible contract still asks for controls at column zero.
 pub fn control_line_content(line: &str) -> Option<&str> {
     let content = line.trim_start_matches(' ');
     if line.len() - content.len() > 3 || content.starts_with('\t') {
