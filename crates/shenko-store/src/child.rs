@@ -26,6 +26,14 @@ CREATE TABLE IF NOT EXISTS task_results(
 );
 CREATE INDEX IF NOT EXISTS task_results_agent ON task_results(agent_id,commit_seq,result_id);
 CREATE INDEX IF NOT EXISTS inbox_task_result_ready ON inbox_events(agent_id,kind,consumed,event_id);
+-- The native dispatcher scans live tasks four times a second while `tasks`
+-- keeps every historical row; this index holds only the live ones, in scan
+-- order. Its WHERE must stay textually identical to the scans' status term.
+CREATE INDEX IF NOT EXISTS tasks_dispatchable ON tasks(created_at,task_id)
+ WHERE json_extract(data,'$.state.status') IN ('pending','running','completing');
+-- Child lookups by owning task (a Completing parent asks every pass).
+CREATE INDEX IF NOT EXISTS tasks_owner_task ON tasks(json_extract(data,'$.owner.id'))
+ WHERE json_extract(data,'$.owner.kind')='task';
 CREATE TABLE IF NOT EXISTS child_subject_dialogue(
  message_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, event_id TEXT NOT NULL,
  payload TEXT NOT NULL, decision_ref TEXT NOT NULL, state TEXT NOT NULL,
@@ -2388,6 +2396,20 @@ fn parked(
     }
 }
 
+const CANDIDATE_PAGE_SQL: &str = "SELECT data, created_at FROM tasks
+         WHERE json_extract(data,'$.kind') NOT IN ('subject_publication','subject_root')
+           AND json_extract(data,'$.memos.cognition_imported') IS NULL
+           AND json_extract(data,'$.state.status') IN ('pending','running','completing')
+           AND (?1='' OR created_at>?1 OR (created_at=?1 AND task_id>?2))
+         ORDER BY created_at,task_id LIMIT ?3";
+
+const SCAN_UPPER_SQL: &str = "SELECT data,created_at FROM tasks
+             WHERE json_extract(data,'$.kind') NOT IN ('subject_publication','subject_root')
+               AND json_extract(data,'$.memos.cognition_imported') IS NULL
+               AND json_extract(data,'$.state.status') IN ('pending','running','completing')
+               AND (?1='' OR created_at<?1 OR (created_at=?1 AND task_id<?2))
+             ORDER BY created_at DESC, task_id DESC LIMIT 256";
+
 fn read_candidate_page(
     conn: &rusqlite::Connection,
     after: Option<(&str, EntityId)>,
@@ -2396,14 +2418,7 @@ fn read_candidate_page(
     let (created_after, id_after) = after
         .map(|(created, id)| (created.to_string(), id.to_string()))
         .unwrap_or_default();
-    let mut query = conn.prepare(
-        "SELECT data, created_at FROM tasks
-         WHERE json_extract(data,'$.kind') NOT IN ('subject_publication','subject_root')
-           AND json_extract(data,'$.memos.cognition_imported') IS NULL
-           AND json_extract(data,'$.state.status') IN ('pending','running','completing')
-           AND (?1='' OR created_at>?1 OR (created_at=?1 AND task_id>?2))
-         ORDER BY created_at,task_id LIMIT ?3",
-    )?;
+    let mut query = conn.prepare_cached(CANDIDATE_PAGE_SQL)?;
     let rows = query
         .query_map(rusqlite::params![created_after, id_after, limit as i64], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -2439,13 +2454,7 @@ fn read_candidates_tx(
 fn read_scan_upper_tx(conn: &rusqlite::Connection) -> Result<Option<(String, EntityId)>> {
     let mut before = (String::new(), String::new());
     loop {
-        let mut query = conn.prepare(
-            "SELECT data,created_at FROM tasks
-             WHERE json_extract(data,'$.kind') NOT IN ('subject_publication','subject_root')
-               AND json_extract(data,'$.memos.cognition_imported') IS NULL
-               AND json_extract(data,'$.state.status') IN ('pending','running','completing')
-               AND (?1='' OR created_at<?1 OR (created_at=?1 AND task_id<?2))
-             ORDER BY created_at DESC, task_id DESC LIMIT 256")?;
+        let mut query = conn.prepare_cached(SCAN_UPPER_SQL)?;
         let rows = query.query_map(params![before.0, before.1],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2555,15 +2564,14 @@ fn operation_exists(conn: &rusqlite::Connection, id: EntityId) -> Result<bool> {
 
 pub(crate) fn unfinished_children(conn: &rusqlite::Connection, task_id: EntityId) -> Result<bool> {
     Ok(conn
-        .query_row(
+        .prepare_cached(
             "SELECT 1 FROM tasks
              WHERE json_extract(data,'$.owner.kind')='task'
                AND json_extract(data,'$.owner.id')=?1
                AND json_extract(data,'$.background')=0
                AND json_extract(data,'$.state.status')!='terminal' LIMIT 1",
-            [task_id.to_string()],
-            |_| Ok(()),
-        )
+        )?
+        .query_row([task_id.to_string()], |_| Ok(()))
         .optional()?
         .is_some())
 }
@@ -2609,4 +2617,39 @@ pub(crate) fn has_native_dispatch(
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod dispatch_index_tests {
+    use rusqlite::{Connection, params};
+
+    fn plan(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Vec<String> {
+        let mut explain = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        explain.query_map(args, |row| row.get::<_, String>(3)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    }
+
+    /// The per-tick dispatcher scans and the child lookup walk only their
+    /// partial indexes, not the whole ever-growing `tasks` table. Only stable
+    /// plan properties are pinned: the named index is used and no temporary
+    /// sort is built.
+    #[test]
+    fn dispatcher_scans_and_child_lookup_use_their_partial_indexes() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::migrations::run_migrations(&conn).unwrap();
+        for (sql, args) in [
+            (super::CANDIDATE_PAGE_SQL, params!["", "", 32]),
+            (super::SCAN_UPPER_SQL, params!["", ""]),
+        ] {
+            let plan = plan(&conn, sql, args);
+            assert!(plan.iter().any(|detail| detail.contains("tasks_dispatchable")), "{plan:?}");
+            assert!(!plan.iter().any(|detail| detail.contains("TEMP B-TREE")), "{plan:?}");
+        }
+        let child = plan(&conn, "SELECT 1 FROM tasks
+             WHERE json_extract(data,'$.owner.kind')='task'
+               AND json_extract(data,'$.owner.id')=?1
+               AND json_extract(data,'$.background')=0
+               AND json_extract(data,'$.state.status')!='terminal' LIMIT 1", params!["t"]);
+        assert!(child.iter().any(|detail| detail.contains("tasks_owner_task")), "{child:?}");
+    }
 }
