@@ -212,22 +212,32 @@ impl Plugin for ClockContributionPlugin {
 mod tests {
     use super::*;
 
-    fn runtime() -> ClockContributionRuntime {
+    /// Removes the test's Store and CAS directories, also when it panics.
+    struct TempRoot(std::path::PathBuf);
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn runtime() -> (TempRoot, ClockContributionRuntime) {
         let root = std::env::temp_dir().join(format!("shenko-time-awareness-{}", EntityId::new()));
         std::fs::create_dir_all(&root).unwrap();
+        let guard = TempRoot(root.clone());
         let store = Arc::new(Store::open(root.join("store.db"), root.join("cas")).unwrap());
         let provider = Arc::new(ClockContributionProvider { store: store.clone() });
         let registry = Arc::new(ContributionRegistry::new());
         let registration = registry.register(provider.clone());
-        ClockContributionRuntime {
+        (guard, ClockContributionRuntime {
             store, agent_id: EntityId::new(), provider, registry, registration,
             stop: CancellationToken::new(), state: Mutex::new(RuntimeState::default()),
-        }
+        })
     }
 
     #[test]
     fn published_reading_reaches_the_request_scope_and_expires_without_failing_collection() {
-        let runtime = runtime();
+        let (_root, runtime) = runtime();
         let scope = scope_wide(EntityId::new());
         runtime.publish_for(&mut runtime.state.lock(), scope.clone()).unwrap();
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -243,7 +253,7 @@ mod tests {
 
     #[test]
     fn a_branch_switch_withdraws_the_reading_from_the_branch_left_behind() {
-        let runtime = runtime();
+        let (_root, runtime) = runtime();
         let (old, new) = (scope_wide(EntityId::new()), scope_wide(EntityId::new()));
         runtime.publish_for(&mut runtime.state.lock(), old.clone()).unwrap();
         runtime.publish_for(&mut runtime.state.lock(), new.clone()).unwrap();
