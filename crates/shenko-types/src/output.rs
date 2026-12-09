@@ -326,6 +326,27 @@ mod tests {
     }
 
     #[test]
+    fn complete_decoder_keeps_lazy_quote_and_list_continuations_literal() {
+        for raw in [
+            "> 引言\n  [reply:private:10001] 正文\n",
+            "- 条目\n [remember] 记一笔\n",
+        ] {
+            let source = OutputSource::new(raw);
+            let mut offset = 0;
+            let controls: Vec<_> = raw
+                .split_inclusive('\n')
+                .filter_map(|chunk| {
+                    let start = offset;
+                    offset += chunk.len();
+                    let line = chunk.trim_end_matches(['\r', '\n']);
+                    source.is_control_line(start, line).then_some(line)
+                })
+                .collect();
+            assert!(controls.is_empty(), "{raw:?}: {controls:?}");
+        }
+    }
+
+    #[test]
     fn streamed_reference_tail_stays_unpublished_until_eof() {
         let prose = "观察记录\n";
         let prefix = format!("{prose}[reply] evidence\n");
