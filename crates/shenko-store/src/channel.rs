@@ -761,6 +761,17 @@ impl Store {
                 [intent_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
             let Some((state, revision)) = row else { ensure!(!strict, "publication missing"); return Ok(false); };
             if state != "ready" { ensure!(!strict, "publication is not ready: {state}"); return Ok(false); }
+            // Same rule as admission: a `ready` intent that already owns an
+            // operation may have an armed attempt (legacy or restored record).
+            // Refusing it would assert "never dispatched" about an effect that
+            // may have happened; leave it for reconciliation instead.
+            let owns_operation: Option<i64> = conn.query_row(
+                "SELECT 1 FROM operations WHERE operation_id=?1",
+                [intent_id.to_string()], |row| row.get(0)).optional()?;
+            if owns_operation.is_some() {
+                ensure!(!strict, "a ready publication already owns an operation; reconcile it instead");
+                return Ok(false);
+            }
             let task = crate::child::read_task(&conn, intent_id)?.context("publication task missing")?;
             let head_data: String = conn.query_row("SELECT data FROM subject_branch_heads WHERE agent_id=?1",
                 [task.agent_id.to_string()], |row| row.get(0))?;
@@ -792,6 +803,14 @@ impl Store {
                     .optional()?;
                 if state.as_deref() != Some("ready") {
                     ensure!(!strict, "publication is not ready: {state:?}");
+                    tx.commit()?;
+                    return Ok(false);
+                }
+                let owns_operation: Option<i64> = tx.query_row(
+                    "SELECT 1 FROM operations WHERE operation_id=?1",
+                    [intent_id.to_string()], |row| row.get(0)).optional()?;
+                if owns_operation.is_some() {
+                    ensure!(!strict, "a ready publication already owns an operation; reconcile it instead");
                     tx.commit()?;
                     return Ok(false);
                 }

@@ -720,6 +720,37 @@ fn browser_withdrawal_does_not_suppress_other_ingress() {
     }
 }
 
+/// A `[dispose]` naming an unselected real event is tolerated only when that
+/// event is already settled. An undecided event (here: admitted but not
+/// selected) is corrected, never silently dropped.
+#[tokio::test]
+async fn unselected_dispose_is_dropped_only_when_already_settled() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let settled = message("first");
+    let undecided = message("second");
+    admit_web_event(&store, agent, "settled", &settled);
+    admit_web_event(&store, agent, "undecided", &undecided);
+    let mut subject = state(store.clone(), agent)?;
+    let ack = |event: &shenko_types::inbox::InboxEvent| format!("[dispose] {}",
+        serde_json::json!({"event_id":event.event_id,"disposition":"acknowledged"}));
+    commit_output(&store, &mut subject, 1, std::slice::from_ref(&settled), &ack(&settled)).await;
+    let settled_at = store.event_disposition_commit(agent, settled.event_id)?;
+    assert!(settled_at.is_some());
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    execute_step(2, &[], &mut subject, &cancel).await?;
+    assert!(!super::frozen_input(&store, &subject.step)?.events.iter()
+        .any(|event| event.event_id == undecided.event_id));
+    record_result(&store, &mut subject, &format!("{}\n{}", ack(&settled), ack(&undecided)));
+    let outcome = execute_step(2, &[], &mut subject, &tokio_util::sync::CancellationToken::new()).await?;
+    assert!(outcome.is_none(), "the undecided event's disposition is corrected, not committed");
+    assert_eq!(subject.head.committed_step_no, 1);
+    assert!(store.event_disposition_commit(agent, undecided.event_id)?.is_none());
+    assert_eq!(store.event_disposition_commit(agent, settled.event_id)?, settled_at);
+    Ok(())
+}
+
 #[tokio::test]
 async fn deferred_channel_restage_preserves_first_projection() -> anyhow::Result<()> {
     let (dir, store, agent) = fixture();
@@ -756,10 +787,20 @@ async fn deferred_channel_restage_preserves_first_projection() -> anyhow::Result
     let first_step = commit_output(&store, &mut subject, 1, &[], &deferred).await;
     assert_ne!(subject.step.step_id, first_step);
     assert!(store.event_disposition_commit(agent, original.event_id)?.is_none());
+    let prior = store.prior_deferrals(agent, &[original.event_id])?;
+    assert_eq!(prior.len(), 1);
+    assert_eq!((prior[0].step_no, prior[0].reason.as_deref()), (Some(1), Some("Keep the original pending")));
     drop(subject);
     drop(store);
 
+    // Sealed history from before reasons were recorded stores the bare enum;
+    // the re-presented event must still be recognised as deferred.
+    rusqlite::Connection::open(dir.join("store.db"))?.execute(
+        "UPDATE subject_event_dispositions SET disposition='\"deferred\"' WHERE event_id=?1",
+        [original.event_id.to_string()])?;
     let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+    let legacy = store.prior_deferrals(agent, &[original.event_id])?;
+    assert_eq!((legacy.len(), legacy[0].step_no, legacy[0].reason.as_deref()), (1, Some(1), None));
     let mut subject = state(store.clone(), agent)?;
     let mut replayed = original.clone();
     replayed.created_at += chrono::Duration::seconds(5);
