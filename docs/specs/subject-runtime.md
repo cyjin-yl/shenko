@@ -502,6 +502,15 @@ Current disclosures:
 * **Unknown inference outcomes.** The journal and the retry fact carry what
   was observed (stop reason, token counts, stream events) instead of a fixed
   string.
+* **Late steps.** A step that commits after retried attempts is followed by
+  a `subject_retry_settled` fact. It gives the attempt count, the time spent
+  and the last cause, and notes that the step's inputs were selected before
+  the first attempt.
+* **Omitted contributions.** Prepared material that did not reach the request
+  is listed under `[未注入的上下文材料]` with the sealed reason (expired, over
+  budget, conflict). An expired time reading then reads as "no current time
+  here", not as silence. At most six are listed, and the count of the rest is
+  given.
 * **Channel attachments.** An attachment whose bytes were not resolved, a
   non-image kind, or one beyond the per-message limit is named with the reason
   it was not delivered. A historical image that was dropped is stated as not

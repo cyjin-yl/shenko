@@ -239,6 +239,23 @@ pub(super) fn collect_contributions(
             None => { material = Some(format!("[prepared contributions]\n{text}")); }
         }
     }
+    // An omitted reading is a fact about this request: an expired time
+    // reading means there is no current time here, not that nothing was
+    // ever prepared. The sealed plan records it; the subject reads it too.
+    const MAX_LISTED_OMISSIONS: usize = 6;
+    if !plan.omitted.is_empty() {
+        let mut lines = String::from("[未注入的上下文材料] 以下准备好的材料本轮没有送到你这里：");
+        for omission in plan.omitted.iter().take(MAX_LISTED_OMISSIONS) {
+            lines.push_str(&format!("\n- {}：{}", omission.key, omission.reason));
+        }
+        if plan.omitted.len() > MAX_LISTED_OMISSIONS {
+            lines.push_str(&format!("\n- 另有 {} 条未列出。", plan.omitted.len() - MAX_LISTED_OMISSIONS));
+        }
+        match &mut material {
+            Some(material) => { material.push('\n'); material.push_str(&lines); }
+            None => { material = Some(format!("[prepared contributions]\n{lines}")); }
+        }
+    }
     Ok(Some(CollectedContributions { plan, material }))
 }
 
