@@ -30,7 +30,7 @@ const REFRESH: Duration = Duration::from_secs(30);
 const VALID_FOR_MS: i64 = 90_000;
 
 fn clock_plugin_id() -> EntityId {
-    "6d1f0c3e-2b7a-4f58-9c41-8e5a7d2b3c10".parse().expect("fixed clock contribution UUID")
+    EntityId(uuid::Uuid::from_u128(0x6d1f0c3e_2b7a_4f58_9c41_8e5a7d2b3c10))
 }
 
 /// The model-facing text for one reading.
