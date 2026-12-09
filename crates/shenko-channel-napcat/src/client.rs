@@ -919,7 +919,9 @@ mod tests {
 
     /// A peer that accepts the socket and then never sends a frame (a wedged
     /// NapCat, a half-open connection) is treated as dead: the connector
-    /// records the silent window as a disconnect and connects again.
+    /// records the silent window as a disconnect and connects again. The
+    /// server below never reads, so the connector's pings also go unanswered:
+    /// this is the "ping sent, no pong" case.
     #[tokio::test]
     async fn a_silent_connection_is_reconnected_after_the_idle_deadline() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -948,6 +950,49 @@ mod tests {
         assert!(second.is_ok(), "the connector never gave up on the silent socket");
         cancel.cancel();
         tokio::time::timeout(Duration::from_secs(5), connector).await.unwrap().unwrap().unwrap();
+    }
+
+    /// A quiet but live peer is kept: it sends no events, but it answers the
+    /// connector's pings, and those pongs alone keep the idle deadline from
+    /// expiring, so the connector never reconnects.
+    #[tokio::test]
+    async fn a_quiet_peer_that_answers_pings_keeps_its_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = NapCatConfig {
+            ws_url: format!("ws://{}", listener.local_addr().unwrap()),
+            bot_qq: 9,
+            reconnect_interval_ms: 50,
+            idle_deadline_ms: 300,
+            ..Default::default()
+        };
+        let (client, _events, actions) = NapCatClient::new(config.clone());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let connector = tokio::spawn(NapCatClient::run_connection_loop(
+            config.clone(),
+            client.event_sender(),
+            actions,
+            client.pending_actions.clone(),
+            client.spool.clone(),
+            cancel.clone(),
+        ));
+        let (first, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(first).await.unwrap();
+        // Reading drives tungstenite's automatic pong; no data frame is sent.
+        let pings = tokio::spawn(async move {
+            let mut pings = 0_u32;
+            while let Some(Ok(message)) = ws.next().await {
+                if matches!(message, Message::Ping(_)) {
+                    pings += 1;
+                }
+            }
+            pings
+        });
+        // Several idle deadlines pass without a reconnect.
+        let second = tokio::time::timeout(Duration::from_millis(1_500), listener.accept()).await;
+        assert!(second.is_err(), "a live peer answering pings was reconnected");
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), connector).await.unwrap().unwrap().unwrap();
+        assert!(pings.await.unwrap() >= 3, "the connector did not keep pinging the quiet peer");
     }
 
     /// Loopback OneBot read: the request is echo-correlated, the untouched raw
