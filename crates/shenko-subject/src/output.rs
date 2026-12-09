@@ -214,9 +214,6 @@ fn parse_wait_replace(value: &str, line_no: u64, wait_id: EntityId) -> Result<Se
     })
 }
 
-/// 只在 S0 明确要求时，独立末行才具有结束本轮的含义。
-pub(crate) const TURN_END: &str = "[end]";
-
 /// Native definitions the continuous subject may delegate directly. This is
 /// a host-enforced allowlist, not prompt advice. Execution, filesystem,
 /// network, desktop and arbitrary-code definitions stay available to finite
@@ -571,44 +568,6 @@ fn parse_remember(value: &str, line_no: u64) -> Result<RememberPayload, ShenkoEr
         return Err(invalid(line_no, "remember sources allow at most 16 non-empty 512-byte references"));
     }
     Ok(payload)
-}
-
-/// The sealed output-end contract under the native tool protocol. The model
-/// closes its visible content with the same standalone `[end]` control line
-/// the legacy parser requires, and a result without it stays incomplete.
-/// Content after the end line is refused exactly as the legacy parser refuses
-/// it, and the returned text never carries the end line itself.
-pub(crate) fn require_turn_end(raw: &str) -> Result<String, ShenkoError> {
-    let source = OutputSource::new(raw);
-    let mut offset = 0;
-    let mut ended_at = None;
-    for (index, chunk) in raw.split_inclusive('\n').enumerate() {
-        let line_no = index as u64 + 1;
-        let line = chunk.trim_end_matches(['\r', '\n']);
-        let start = offset;
-        offset += chunk.len();
-        if ended_at.is_some() {
-            if !line.trim().is_empty() {
-                return Err(invalid(line_no, "结束行之后仍有内容，请把结束行放在所有正文和工具调用之后。"));
-            }
-            continue;
-        }
-        if line == TURN_END && source.is_control_line(start, line) {
-            ended_at = Some(start);
-        }
-    }
-    match ended_at {
-        Some(start) => Ok(raw[..start].to_owned()),
-        None => Err(ProtocolError::new(
-            "MODEL_RESULT_INCOMPLETE",
-            ErrorScope::Request,
-            RetryStrategy::NewRevision,
-        )
-        .with_details(serde_json::json!({
-            "reason": format!("没有收到本轮要求的结束行。请重新写出完整可见正文并完成本轮所有工具调用，最后单独一行写 {TURN_END}。"),
-        }))
-        .into()),
-    }
 }
 
 #[cfg(test)]

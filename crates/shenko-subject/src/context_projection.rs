@@ -2300,7 +2300,7 @@ fn prepare_context_inner(
     // this subject. The compiled sentence stays as the fallback.
     let idle_text = state.idle_perception_with(decisions.idle.as_ref());
     let turn_boundary = if !recovered.is_empty() && state.require_output_end {
-        format!("{FRESH_TURN_BOUNDARY}\n写完可见正文和本轮所有工具调用后，最后单独一行写 {} 表示已经写完。结束行从行首开始，放在代码块和引用之外。", crate::output::TURN_END)
+        format!("{FRESH_TURN_BOUNDARY}\n写完可见正文和本轮所有工具调用后，最后单独一行写 {} 表示已经写完。结束行从行首开始，放在代码块和引用之外。", shenko_types::output::TURN_END)
     } else {
         FRESH_TURN_BOUNDARY.to_owned()
     };

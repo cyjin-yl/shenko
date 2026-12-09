@@ -75,9 +75,23 @@ impl InterruptObservation {
     }
 }
 
-#[derive(Debug, Clone)]
-struct YieldCheckpoint {
-    checkpoint: Option<CommitRef>,
+/// The durable work progress one continuation lineage had reached when a
+/// generation yield was asked: how many child steps had resolved by then, and
+/// the commit of the last one. A task's own claim/update commit is bookkeeping
+/// — every continuation is a new task with new ones — so it can never show
+/// whether the work advanced between two interruptions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct YieldProgress {
+    steps: u32,
+    checkpoint: CommitRef,
+}
+
+#[derive(Debug)]
+struct LineageTask {
+    yielded: bool,
+    resolved_steps: u32,
+    last_step_commit: Option<CommitRef>,
+    created_commit: CommitRef,
 }
 
 /// Observe durable child lineages and retain at most one merged suggestion per
@@ -141,7 +155,7 @@ pub(crate) fn observe_and_propose(
                 "oldest_pending_in_sample_age_ms": observation.oldest_pending_in_sample_age_ms,
                 "suggestion": "Repeated external interruptions have not advanced this child's durable checkpoint. Protect the work with a bounded DND, change its duration or scope, reject, cancel it, or reschedule it.",
                 "options": ["accept", "change_duration_or_scope", "reject", "cancel_task", "reschedule"],
-                "cancel_control": "[task:cancel]",
+                "cancel_control": "task_cancel",
             }),
             created_at: now,
             source: SUBJECT_ATTENTION_SOURCE.to_string(),
@@ -159,7 +173,7 @@ fn observe_lineage(
     pending_sample_count: usize,
     oldest_pending_in_sample_age_ms: Option<u128>,
 ) -> Result<Option<InterruptObservation>> {
-    let mut yields = Vec::new();
+    let mut lineage = Vec::new();
     let mut completed_steps = 0u32;
     let mut replay_input_bytes = 0u64;
     let mut seen = HashSet::new();
@@ -175,30 +189,58 @@ fn observe_lineage(
             break;
         }
         lineage_root = id;
-        yields.push(YieldCheckpoint {
-            checkpoint: store.native_generation_yield_checkpoint(id)?,
-        });
+        let yielded = store.native_generation_yield_checkpoint(id)?.is_some();
+        let mut resolved_steps = 0u32;
+        let mut last_step_commit = None;
         for operation in store.external_task_operations(id, MODEL_CHILD_STEP_OPERATION)? {
             replay_input_bytes = replay_input_bytes.saturating_add(operation.final_input_ref.bytes);
             if operation.state == OperationState::Resolved {
                 completed_steps = completed_steps.saturating_add(1);
+                resolved_steps = resolved_steps.saturating_add(1);
+                if let Some(commit) = operation.evidence_through {
+                    last_step_commit = Some(commit);
+                }
             }
         }
+        lineage.push(LineageTask { yielded, resolved_steps, last_step_commit, created_commit: task.created_commit });
         let input = store.native_task_input(&task)?;
         current = input.get("continued_from")
             .and_then(|value| serde_json::from_value::<EntityId>(value.clone()).ok());
     }
-    let yielded: Vec<_> = yields.into_iter().filter(|entry| entry.checkpoint.is_some()).collect();
-    if yielded.is_empty() {
-        return Ok(None);
+    // Oldest first: a yield's progress is everything the lineage had resolved
+    // up to and including that task. A run of consecutive yields at the same
+    // progress is a stall; the longest such run is what the policy reports.
+    lineage.reverse();
+    let Some(root) = lineage.first() else { return Ok(None) };
+    let mut progress = YieldProgress { steps: 0, checkpoint: root.created_commit };
+    let mut run: Option<(u32, YieldProgress)> = None;
+    let mut longest: Option<(u32, YieldProgress)> = None;
+    for task in &lineage {
+        if task.resolved_steps > 0 {
+            progress.steps = progress.steps.saturating_add(task.resolved_steps);
+            if let Some(commit) = task.last_step_commit {
+                progress.checkpoint = commit;
+            }
+        }
+        if !task.yielded {
+            continue;
+        }
+        run = match run {
+            Some((count, at)) if at == progress => Some((count.saturating_add(1), at)),
+            _ => Some((1, progress)),
+        };
+        if let Some((count, at)) = run
+            && longest.as_ref().is_none_or(|(longest, _)| count >= *longest)
+        {
+            longest = Some((count, at));
+        }
     }
-    let checkpoint = yielded[0].checkpoint;
-    let same_checkpoint = yielded.iter().all(|entry| entry.checkpoint == checkpoint);
+    let Some((interruptions, at)) = longest else { return Ok(None) };
     Ok(Some(InterruptObservation {
         task_id,
         lineage_root,
-        interruptions: yielded.len() as u32,
-        checkpoint: if same_checkpoint { checkpoint } else { None },
+        interruptions,
+        checkpoint: Some(at.checkpoint),
         completed_steps,
         replay_input_bytes,
         available_compute,

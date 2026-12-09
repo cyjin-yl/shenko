@@ -535,13 +535,16 @@ pub fn restore_inference_accounting(store: &Arc<shenko_store::Store>, agent_id: 
     let current = store.subject_request_attempts_for_step(agent_id, step.step_id)?;
     let retired = store.retired_inference_debts(agent_id)?;
     for (original, attempt) in current.into_iter().map(|attempt| (step.clone(), attempt)).chain(retired) {
-        if attempt.agent_id != agent_id || original.step_id != attempt.step_id
-            || original.input_plan_ref.as_ref() != Some(&attempt.input_plan_ref)
-        {
+        if attempt.agent_id != agent_id || original.step_id != attempt.step_id {
             return Err(ShenkoError::conflict("original request does not own its frozen step"));
         }
         if attempt.state == SubjectRequestState::Armed { continue; }
-        let input = frozen_input(store, &original)?;
+        // A historical attempt is restored from its OWN sealed S0. The step's
+        // current plan may be a later reseal of the same step; the debt being
+        // rebuilt is the one this attempt actually sent.
+        let mut sealed = original.clone();
+        sealed.input_plan_ref = Some(attempt.input_plan_ref.clone());
+        let input = frozen_input(store, &sealed)?;
         let binding = input.provider_binding.clone()
             .ok_or_else(|| ShenkoError::conflict("original request has no frozen provider binding"))?;
         if Digest::blake3(&serde_json::to_vec(&input.payload)?) != attempt.payload_digest

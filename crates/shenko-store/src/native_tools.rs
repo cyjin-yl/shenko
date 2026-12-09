@@ -21,7 +21,14 @@ pub(crate) struct NativePlan {
 #[derive(Deserialize)]
 struct WireTools { tools: Vec<Value> }
 #[derive(Deserialize)]
-struct NativeContext { source: crate::raw_session::SubjectContextRef }
+struct NativeContext {
+    source: crate::raw_session::SubjectContextRef,
+    /// 这份 S0 向模型说明过的可见输出结束约定；旧封存没有该字段。
+    #[serde(default)]
+    payload_layout: Option<NativePayloadLayout>,
+}
+#[derive(Deserialize)]
+struct NativePayloadLayout { #[serde(default)] require_output_end: bool }
 
 impl Store {
     pub(crate) fn native_plan(&self, decision: &StepDecision) -> Result<NativePlan, ShenkoError> {
@@ -50,10 +57,16 @@ impl Store {
         let catalog: HashMap<_, _> = plan.offered_tools.iter().map(|tool| (tool.name.as_str(), tool)).collect();
         let invalid = || ShenkoError::conflict("native decision differs from sealed request, provider calls or resulting intents");
         if outcome.schema_version != 3 || outcome.result_ref != output.raw_ref
-            || output.raw_ref.digest != Digest::blake3(output.text.as_bytes()) || output.raw_ref.bytes != output.text.len() as u64
             || output.direct_input_ids != plan.direct_input_ids || output.controls.len() != outcome.tool_calls.len()
             || catalog.len() != plan.offered_tools.len()
             || !plan.offered_tools.iter().map(OfferedTool::declaration).eq(plan.payload.tools) { return Err(invalid()); }
+        // 原始引用指向 provider 的完整响应；可见正文是该响应去掉 S0 要求的结束行。
+        let raw = self.obligation_object_bytes(&output.raw_ref).map_err(|error| ShenkoError::storage(error.to_string()))?;
+        let raw = String::from_utf8(raw).map_err(|_| invalid())?;
+        let visible = if plan.context.payload_layout.as_ref().is_some_and(|layout| layout.require_output_end) {
+            shenko_types::output::require_turn_end(&raw).map_err(|_| invalid())?
+        } else { raw };
+        if output.text != visible { return Err(invalid()); }
         let mut seen = HashSet::new();
         let mut delegates = HashSet::new();
         let mut publications = HashSet::new();

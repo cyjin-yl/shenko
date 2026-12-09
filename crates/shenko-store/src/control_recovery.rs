@@ -369,6 +369,11 @@ impl Store {
                 && read.head.controller_epoch == grant.admission.controller_epoch
                 && read.head.software_generation == grant.admission.software_generation,
                 "chosen control envelope disagrees with its immutable admission");
+            // A narrowed predecessor (frozen S1, request arming/dispatch) is
+            // verified by its own action-specific reader here too: this closure
+            // is the first validation after a crash, and the generic reader
+            // refuses those codecs, which would turn a recoverable chosen S1
+            // into reconciliation debt.
             let evidence = self.control_recovery_predecessor_evidence(read, &grant.admission)?;
             ensure!(evidence.source_ledger_id == read.source_ledger_id
                 && serde_json::to_value(&evidence.original_head)? == serde_json::to_value(&read.head)?,

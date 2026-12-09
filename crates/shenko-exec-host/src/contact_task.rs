@@ -32,6 +32,8 @@ const CONTRACT: &[u8] = b"shenko.napcat.contacts/v1: read-only OneBot v11 contac
 const MAX_PAGE: usize = 200;
 const MAX_OFFSET: usize = 1_000_000;
 const MAX_NORMALIZED_BYTES: u64 = 480 * 1024;
+/// 工具续跑沿结果回溯授权的深度上限。
+const MAX_CONTINUATION_DEPTH: usize = 8;
 
 #[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -685,9 +687,31 @@ impl NapCatContactsHandler {
         )
     }
 
+    /// One verified inbound speaker whose sealed message authorized conversation reads.
+    #[derive(Debug, Clone)]
+    struct ConversationGrant {
+        sender: u64,
+        kind: String,
+        peer: u64,
+        private: bool,
+        admin: bool,
+    }
+
+    impl ConversationGrant {
+        fn covers(&self, query: &FrozenQuery) -> bool {
+            self.admin || match query {
+                FrozenQuery::GroupHistory { group_id, .. } => self.kind == "group" && *group_id == self.peer,
+                FrozenQuery::PrivateHistory { user_id, .. } => self.private && *user_id == self.sender,
+                _ => false,
+            }
+        }
+    }
+
+    /// 历史读取只对创建步骤里已核实的入站授权开放。工具续跑的步骤只有上一轮
+    /// 查询的结果事件，所以沿该结果回溯到原查询的创建步骤，重新核实同一份封存
+    /// 授权；任何一步都重新验证，不信任任务上的记录。
     fn authorize_conversation(&self, invocation: &NativeTaskInvocation, query: &FrozenQuery) -> Result<()> {
-        use shenko_types::{channel::ChannelEnvelope, inbox::{InboxEvent, InboxEventKind}};
-        use shenko_channel_napcat::{QQ_CHANNEL_ID, QQ_SOURCE, QQ_TRANSPORT_IDENTITY_DOMAIN};
+        use shenko_types::subject::SubjectStepState;
         let task = &invocation.task;
         let claim = &invocation.task_invocation;
         let origin = task.created_by_step_id.context("QQ 历史查询缺少创建步骤")?;
@@ -698,7 +722,24 @@ impl NapCatContactsHandler {
             && invocation.authority.decision_ref == origin, "QQ 历史查询的授权与原任务不符");
         let (head, _) = self.store.load_subject(task.agent_id)?;
         let step = self.store.get_step(&head.branch_id, origin)?.context("QQ 历史查询的创建步骤缺失")?;
-        ensure!(step.state == shenko_types::subject::SubjectStepState::Committed, "QQ 历史查询缺少已提交决定");
+        ensure!(step.state == SubjectStepState::Committed, "QQ 历史查询缺少已提交决定");
+        let mut grants = Vec::new();
+        self.step_grants(task.agent_id, &step, &mut grants, 0)?;
+        ensure!(!grants.is_empty(), "QQ 历史查询缺少有权访问该会话的入站发言人");
+        // 同一批次的每个授权来源都必须能看到本次结果，其他收件不能借用管理员身份。
+        for grant in &grants {
+            ensure!(grant.covers(query), "本次收件没有授予所请求的 QQ 会话范围");
+        }
+        Ok(())
+    }
+
+    fn step_grants(
+        &self, agent_id: EntityId, step: &shenko_types::subject::SubjectStep,
+        grants: &mut Vec<ConversationGrant>, depth: usize,
+    ) -> Result<()> {
+        use shenko_types::{inbox::{InboxEvent, InboxEventKind}, subject::SubjectStepState, task::TaskResult};
+        use shenko_channel_napcat::{QQ_CHANNEL_ID, QQ_SOURCE, QQ_TRANSPORT_IDENTITY_DOMAIN};
+        use shenko_types::channel::ChannelEnvelope;
         let seal = step.input_plan_ref.context("QQ 历史查询缺少冻结输入")?;
         let bytes = self.store.cas.read_object(&seal.digest)?;
         ensure!(seal.store_namespace == "input_plans" && seal.codec.name == "subject_step_input"
@@ -706,37 +747,50 @@ impl NapCatContactsHandler {
         #[derive(Deserialize)]
         struct Origin { step_id: EntityId, events: Vec<InboxEvent> }
         let input: Origin = serde_json::from_slice(&bytes)?;
-        ensure!(input.step_id == origin, "QQ 历史查询的输入步骤不符");
-        let mut has_sender = false;
-        for event in input.events.iter().filter(|event| event.kind == InboxEventKind::Message) {
-            // 同一批次的每个对话参与者都必须能看到本次结果，其他收件不能借用管理员身份。
-            ensure!(event.source == QQ_SOURCE, "跨渠道历史读取缺少对应授权");
-            let original = self.store.inbox_event_original(task.agent_id, event.event_id)?
+        ensure!(input.step_id == step.step_id, "QQ 历史查询的输入步骤不符");
+        for event in input.events.iter() {
+            let original = self.store.inbox_event_original(agent_id, event.event_id)?
                 .context("QQ 历史查询缺少平台原件")?;
-            ensure!(original.source == QQ_SOURCE && original.kind == event.kind && original.payload == event.payload,
+            ensure!(original.source == event.source && original.kind == event.kind && original.payload == event.payload,
                 "QQ 历史查询的收件与原件不符");
-            let envelope: ChannelEnvelope = serde_json::from_value(original.payload)?;
-            ensure!(envelope.schema_version == 1 && envelope.provider == QQ_CHANNEL_ID
-                && envelope.account == self.client.config.account_scope()
-                && envelope.transport_identity_domain == QQ_TRANSPORT_IDENTITY_DOMAIN
-                && envelope.actor.own_account == Some(false), "QQ 历史查询缺少绑定账号的入站发言人");
-            let sender: u64 = envelope.actor.platform_id.parse()?;
-            let target = envelope.reply_target.context("QQ 入站会话缺失")?;
-            ensure!(target.account == envelope.account && target.tenant == envelope.tenant
-                && target.conversation == envelope.conversation && target.conversation.as_deref() == Some(target.id.as_str()),
-                "QQ 入站会话归属不符");
-            let peer: u64 = target.id.parse()?;
-            let private = target.kind == "private" && peer == sender;
-            let admin = private && self.client.config.is_admin(sender)
-                && envelope.actor.role_grant_ref == Some(format!("qq-admin:{sender}"));
-            ensure!(admin || match query {
-                FrozenQuery::GroupHistory { group_id, .. } => target.kind == "group" && *group_id == peer,
-                FrozenQuery::PrivateHistory { user_id, .. } => private && *user_id == sender,
-                _ => false,
-            }, "本次收件没有授予所请求的 QQ 会话范围");
-            has_sender = true;
+            match event.kind {
+                InboxEventKind::Message => {
+                    ensure!(event.source == QQ_SOURCE, "跨渠道历史读取缺少对应授权");
+                    let envelope: ChannelEnvelope = serde_json::from_value(original.payload)?;
+                    ensure!(envelope.schema_version == 1 && envelope.provider == QQ_CHANNEL_ID
+                        && envelope.account == self.client.config.account_scope()
+                        && envelope.transport_identity_domain == QQ_TRANSPORT_IDENTITY_DOMAIN
+                        && envelope.actor.own_account == Some(false), "QQ 历史查询缺少绑定账号的入站发言人");
+                    let sender: u64 = envelope.actor.platform_id.parse()?;
+                    let target = envelope.reply_target.context("QQ 入站会话缺失")?;
+                    ensure!(target.account == envelope.account && target.tenant == envelope.tenant
+                        && target.conversation == envelope.conversation && target.conversation.as_deref() == Some(target.id.as_str()),
+                        "QQ 入站会话归属不符");
+                    let peer: u64 = target.id.parse()?;
+                    let private = target.kind == "private" && peer == sender;
+                    let admin = private && self.client.config.is_admin(sender)
+                        && envelope.actor.role_grant_ref == Some(format!("qq-admin:{sender}"));
+                    grants.push(ConversationGrant { sender, kind: target.kind, peer, private, admin });
+                }
+                InboxEventKind::TaskResult => {
+                    // 工具续跑：结果是本账号早先的会话查询，原查询的创建步骤必须在
+                    // 本步骤之前（同一分支）。跨分支的续跑没有新的入站授权，不放行。
+                    ensure!(depth < MAX_CONTINUATION_DEPTH, "QQ 历史查询的授权链过长");
+                    ensure!(event.source == "native-child", "QQ 历史查询的续跑来源不符");
+                    let result: TaskResult = serde_json::from_value(original.payload)?;
+                    let parent = self.store.external_task(result.task_id)?;
+                    ensure!(parent.agent_id == agent_id && parent.kind == self.surface.kind()
+                        && parent.definition_version == 1, "QQ 历史查询的续跑来源不是本账号的会话查询");
+                    let parent_origin = parent.created_by_step_id.context("QQ 历史查询的续跑来源缺少创建步骤")?;
+                    let parent_step = self.store.get_step(&step.branch_id, parent_origin)?
+                        .context("QQ 历史查询的续跑来源步骤缺失")?;
+                    ensure!(parent_step.step_id != step.step_id && parent_step.step_no < step.step_no
+                        && parent_step.state == SubjectStepState::Committed, "QQ 历史查询的续跑来源不在本步骤之前");
+                    self.step_grants(agent_id, &parent_step, grants, depth + 1)?;
+                }
+                _ => {}
+            }
         }
-        ensure!(has_sender, "QQ 历史查询缺少有权访问该会话的入站发言人");
         Ok(())
     }
 

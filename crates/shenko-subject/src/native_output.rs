@@ -79,6 +79,7 @@ pub fn catalog_for(
         subject_tool::<PolicySpec>("policy", "记录对运行政策的请求。", &artifact),
         subject_tool::<ReconcileSpec>("reconcile", "基于本轮列出的收据接受一项仍未知的外部效果。", &artifact),
         subject_tool::<Wait>("semantic_wait", "开始、继续、结束或替换语义等待。最长 600 秒，继续和替换都不能延长原截止时间。", &artifact),
+        subject_tool::<TaskCancelSpec>("task_cancel", "取消一个真实子任务。取消只阻止新工作，不撤销已开始的效果，也不删除原始回执。", &artifact),
     ];
     if identity.is_some() {
         tools.push(subject_tool::<shenko_types::identity::IdentityChange>("identity", "修订自己的名字、灵魂或性格。", &artifact));
@@ -204,6 +205,12 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                 "steer" => Ok(OutputAction::Steer { spec: crate::authored_controls::parse_steer(&call.arguments, call).map_err(diagnostic)? }),
                 "policy" => Ok(OutputAction::Policy { spec: crate::authored_controls::parse_policy(&call.arguments, call).map_err(diagnostic)? }),
                 "reconcile" => Ok(OutputAction::Reconcile { spec: crate::authored_controls::parse_reconcile(&call.arguments, call).map_err(diagnostic)? }),
+                "task_cancel" => {
+                    let spec: TaskCancelSpec = argument(value)?;
+                    if spec.task_id == EntityId::nil() { return Err("取消需要真实的任务 ID".into()); }
+                    if spec.reason.trim().is_empty() || spec.reason.len() > 600 { return Err("取消需要不超过 600 字的非空理由".into()); }
+                    Ok(OutputAction::TaskCancel { spec })
+                }
                 "semantic_wait" => {
                     let wait_id = || wait.ok_or_else(|| "本轮没有活动的语义等待".to_owned());
                     let secs = |n: u64| if (1..=SemanticWait::MAX_WAIT_SECS).contains(&n) { Ok(n) } else { Err("等待时长须为 1 至 600 秒".to_owned()) };
@@ -230,10 +237,13 @@ pub fn parse(step_id: EntityId, raw_ref: ObjectRef, content: &str, outcome: &she
     // The sealed output-end contract is protocol-independent: the same
     // standalone `[end]` line closes a native-tool result, so a provider that
     // stops mid-identifier cannot pass a truncated turn off as complete.
-    let visible = if require_end { crate::output::require_turn_end(content)? } else { content.to_owned() };
+    let visible = if require_end { shenko_types::output::require_turn_end(content)? } else { content.to_owned() };
     let mut seen = HashSet::new();
     let mut controls = Vec::new();
     let mut conversations = HashSet::new();
+    // 一轮结果只承载一项语义等待决定、一个取消目标；重复的调用在构建 S1 前拒绝。
+    let mut wait_decided = false;
+    let mut cancelled = HashSet::new();
     for call in &outcome.tool_calls {
         if call.id.trim().is_empty() || !seen.insert(&call.id) {
             return Err(ProtocolError::new("CONTROL_PROTOCOL_INVALID", ErrorScope::Request, RetryStrategy::NewRevision)
@@ -244,6 +254,14 @@ pub fn parse(step_id: EntityId, raw_ref: ObjectRef, content: &str, outcome: &she
                 if let OutputAction::Participation { target: Some(target), .. } = &action
                     && !conversations.insert((target.channel.clone(), target.account.clone(), target.tenant.clone(), target.kind.clone(), target.id.clone())) {
                     return Err("本轮已为同一会话提交了参与决定".to_owned());
+                }
+                if let OutputAction::SemanticWait { .. } = &action {
+                    if wait_decided { return Err("本轮已经提交了一项语义等待决定".to_owned()); }
+                    wait_decided = true;
+                }
+                if let OutputAction::TaskCancel { spec } = &action
+                    && !cancelled.insert(spec.task_id) {
+                    return Err("本轮已经对同一任务提交了取消".to_owned());
                 }
                 Ok(action)
             }).unwrap_or_else(|reason| OutputAction::ToolError { reason });

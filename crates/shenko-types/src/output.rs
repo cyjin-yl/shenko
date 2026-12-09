@@ -9,6 +9,56 @@ pub struct OutputSpan {
     pub line: u64,
 }
 
+/// The standalone line that closes a visible turn under the sealed
+/// output-end contract. One definition: the subject parsers strip it and the
+/// Store re-derives the visible text from the sealed response at S1.
+pub const TURN_END: &str = "[end]";
+
+/// The sealed output-end contract. The model closes its visible content with
+/// the same standalone `[end]` control line the legacy parser requires, and a
+/// result without it stays incomplete. Content after the end line is refused
+/// exactly as the legacy parser refuses it, and the returned text never
+/// carries the end line itself.
+pub fn require_turn_end(raw: &str) -> Result<String, crate::error::ShenkoError> {
+    use crate::error::{ErrorScope, ProtocolError, RetryStrategy};
+
+    let invalid = |line: u64, reason: &str| -> crate::error::ShenkoError {
+        ProtocolError::new("CONTROL_PROTOCOL_INVALID", ErrorScope::Request, RetryStrategy::NewRevision)
+            .with_details(serde_json::json!({"line":line,"reason":reason,"protocol":3}))
+            .into()
+    };
+    let source = OutputSource::new(raw);
+    let mut offset = 0;
+    let mut ended_at = None;
+    for (index, chunk) in raw.split_inclusive('\n').enumerate() {
+        let line_no = index as u64 + 1;
+        let line = chunk.trim_end_matches(['\r', '\n']);
+        let start = offset;
+        offset += chunk.len();
+        if ended_at.is_some() {
+            if !line.trim().is_empty() {
+                return Err(invalid(line_no, "结束行之后仍有内容，请把结束行放在所有正文和工具调用之后。"));
+            }
+            continue;
+        }
+        if line == TURN_END && source.is_control_line(start, line) {
+            ended_at = Some(start);
+        }
+    }
+    match ended_at {
+        Some(start) => Ok(raw[..start].to_owned()),
+        None => Err(ProtocolError::new(
+            "MODEL_RESULT_INCOMPLETE",
+            ErrorScope::Request,
+            RetryStrategy::NewRevision,
+        )
+        .with_details(serde_json::json!({
+            "reason": format!("没有收到本轮要求的结束行。请重新写出完整可见正文并完成本轮所有工具调用，最后单独一行写 {TURN_END}。"),
+        }))
+        .into()),
+    }
+}
+
 /// Source-level control boundaries shared by complete decoders and streams.
 /// This classifies syntax only; the subject/child decoder still owns the
 /// control's schema, authority and canonical public text.
@@ -640,7 +690,7 @@ pub struct AttentionSpec {
 
 /// The subject's explicit cancellation of one native child task. Cancellation
 /// fences new work; it does not erase started effects or their receipts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskCancelSpec {
     pub task_id: crate::ids::EntityId,
