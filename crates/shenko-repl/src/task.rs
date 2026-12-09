@@ -2418,8 +2418,8 @@ mod tests {
             };
             tokio::select! {
                 _result = &mut waiting => panic!("restore bypassed the executing cell: {_result:?}"),
-                queued = tokio::time::timeout(std::time::Duration::from_secs(3), wait_until_queued) =>
-                    queued.context("restore did not queue behind the executing cell")?,
+                _queued = tokio::time::timeout(std::time::Duration::from_secs(3), wait_until_queued) =>
+                    _queued.context("restore did not queue behind the executing cell")?,
             }
             waiting_stop.cancel();
             let waiting_result = tokio::time::timeout(std::time::Duration::from_secs(2), &mut waiting).await;
