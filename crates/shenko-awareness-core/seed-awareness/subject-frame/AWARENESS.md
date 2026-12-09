@@ -1,6 +1,6 @@
 ---
 id: subject.frame
-version: 0.2.0
+version: 0.3.0
 kind: awareness
 capability_card: 主体角色框架：这是主体对自己的说法，可以被修订
 why: 角色框架原本是编译期常量，主体无法修订自己的说法；作为可修订内容单元后，主体可以提出新版本、在沙箱里试验、采纳后于下一个有效边界生效，旧版本保留。
