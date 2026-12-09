@@ -6,11 +6,12 @@
 //!
 //! Two rules shape the projection:
 //!
-//! * Control syntax is gated incrementally. The subject's control actions are
-//!   whole lines outside Markdown literals, with up to three optional paragraph
-//!   spaces; a line that could become one is withheld until it is complete and
-//!   only then classified. A partial control line and raw reasoning never reach
-//!   the public stream or the durable journal.
+//! * Control syntax is gated incrementally. The gate retains the complete
+//!   source and withholds a partial line that could still become control
+//!   syntax. Once a candidate line is complete, the shared `OutputSource`
+//!   classifies the whole line outside Markdown literal ranges. A partial
+//!   control line and raw reasoning never reach the public stream or the
+//!   durable journal.
 //! * The terminal receipt is independent of the caller. A subject that
 //!   disappears, is cancelled or never reads its channel does not change
 //!   whether the terminal evidence is recorded.
@@ -22,7 +23,10 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use shenko_types::{ids::EntityId, output::control_line_content};
+use shenko_types::{
+    ids::EntityId,
+    output::{OutputSource, control_line_content},
+};
 
 use crate::request::{InferenceResponse, ProviderBinding, TerminationEvidence, TokenUsage};
 
@@ -197,21 +201,30 @@ impl Default for StreamIdentity {
 
 /// The incremental gate that keeps control syntax out of the public stream.
 ///
-/// A control action is a whole line outside Markdown literals, with up to
-/// three optional paragraph spaces. A line that starts with `[` after that
-/// indentation (or with the `dispatch:` prefix) is withheld until the line is
-/// complete, then classified with the same rule the subject's parser uses.
-/// Prose is published as it arrives; a control line is dropped from the public
-/// stream and remains in the original provider evidence for the subject to
-/// parse.
+/// The gate retains the complete source and absolute byte offsets. A partial
+/// line that could still become control syntax is withheld; once a candidate
+/// line is complete, the shared `OutputSource` classifies the whole line
+/// against the source received so far, including Markdown literal ranges.
+/// Prose that cannot become a control line still streams incrementally.
+///
+/// A later reference definition can reclassify an earlier line in the complete
+/// decoder. The streaming gate cannot retract text it already projected, so it
+/// favors the control interpretation of an ambiguous prefix (suppressing the
+/// marker or projecting only a reply body); committed text remains the
+/// complete decoder's projection.
 pub struct ControlGate {
-    pending: String,
-    in_fence: bool,
+    source: String,
+    line_start: usize,
+    published: usize,
 }
 
 impl Default for ControlGate {
     fn default() -> Self {
-        Self { pending: String::new(), in_fence: false }
+        Self {
+            source: String::new(),
+            line_start: 0,
+            published: 0,
+        }
     }
 }
 
@@ -222,63 +235,64 @@ impl ControlGate {
 
     /// Feed a text delta and receive the publishable pieces.
     pub fn push(&mut self, delta: &str) -> Vec<String> {
-        self.pending.push_str(delta);
+        self.source.push_str(delta);
         let mut published = Vec::new();
-        while let Some(index) = self.pending.find('\n') {
-            // The drained line keeps its own newline; it is the line break
-            // that ended it.
-            let line: String = self.pending.drain(..=index).collect();
-            if let Some(text) = self.classify_line(&line) {
+
+        while let Some(index) = self.source[self.line_start..].find('\n') {
+            let end = self.line_start + index + 1;
+            let line = &self.source[self.line_start..end];
+            if let Some(text) = self.classify_line(self.line_start, line) {
                 published.push(text);
             }
+            self.line_start = end;
+            self.published = end;
         }
-        if !self.pending.is_empty() && !self.may_be_control(&self.pending) {
-            published.push(std::mem::take(&mut self.pending));
+
+        let pending = &self.source[self.line_start..];
+        if !pending.is_empty() && !may_be_control(pending) {
+            published.push(self.source[self.published..].to_owned());
+            self.published = self.source.len();
         }
+
         published
     }
 
     /// The remaining incomplete line at the end of a stream.
     pub fn finish(&mut self) -> Vec<String> {
-        if self.pending.is_empty() {
+        if self.line_start == self.source.len() {
             return Vec::new();
         }
-        let line = std::mem::take(&mut self.pending);
-        match self.classify_line(&line) {
-            Some(text) => vec![text],
-            None => Vec::new(),
-        }
-    }
 
-    /// Whether the incomplete line could still become a control line.
-    fn may_be_control(&self, pending: &str) -> bool {
-        if self.in_fence {
-            return false;
-        }
-        let Some(content) = control_line_content(pending) else {
-            return false;
-        };
-        content.is_empty() || content.starts_with('[') || "dispatch:".starts_with(content)
+        let start = self.line_start;
+        let end = self.source.len();
+        let published = self.classify_line(start, &self.source[start..end]);
+        self.line_start = end;
+        self.published = end;
+        published.into_iter().collect()
     }
 
     /// Classify one complete line. `None` means the line is a control action
     /// and must not be published.
-    fn classify_line(&mut self, line: &str) -> Option<String> {
+    fn classify_line(&self, start: usize, line: &str) -> Option<String> {
+        let end = start + line.len();
         let trimmed = line.trim_end_matches(['\r', '\n']);
+        let prose = || self.source[self.published..end].to_owned();
         let Some(content) = control_line_content(trimmed) else {
-            return Some(line.to_string());
+            return Some(prose());
         };
-        if self.in_fence {
-            // Inside a fenced block every line is literal prose.
-            if content.starts_with("```") || content.starts_with("~~~") {
-                self.in_fence = false;
-            }
-            return Some(line.to_string());
+
+        // Keep the gate's cheap candidate rule, but leave the final control /
+        // literal decision to the same classifier used by complete decoders.
+        // Markdown is parsed only when a candidate line is actually complete.
+        if !content.starts_with('[') && !content.starts_with("dispatch:") {
+            return Some(prose());
         }
-        if content.starts_with("```") || content.starts_with("~~~") {
-            self.in_fence = true;
-            return Some(line.to_string());
+
+        let source = OutputSource::new(&self.source);
+        if !source.is_control_line(start, trimmed) {
+            return Some(prose());
         }
+
         // `[reply:kind:id] body` contributes `body` to committed `result.text`
         // (`shenko-subject/src/output.rs`), so stream its public body here too
         // while keeping the control prefix hidden.
@@ -293,41 +307,23 @@ impl ControlGate {
                 Some(format!("{value}{}", &line[trimmed.len()..]))
             };
         }
-        if is_control_line(content) {
-            return None;
-        }
-        Some(line.to_string())
+
+        None
     }
 }
 
-/// Whether a complete line is a control action under the subject's output
-/// contract: outside Markdown literals, with up to three optional paragraph
-/// spaces, and either a bracketed tag with an ASCII alphanumeric header or the
-/// `dispatch:` prefix. A markdown reference link is prose.
-pub fn is_control_line(line: &str) -> bool {
-    let Some(content) = control_line_content(line) else {
-        return false;
-    };
-    if content.starts_with("dispatch:") {
+fn may_be_control(pending: &str) -> bool {
+    // An indentation-only delta is not yet known to be prose. Four spaces or a
+    // tab make the completed line literal, but publishing the indent alone
+    // would lose that context before a following `[remember]` (or other
+    // control-looking text) arrives in the next delta.
+    if pending.bytes().all(|byte| matches!(byte, b' ' | b'\t')) {
         return true;
     }
-    let tag = content.strip_prefix('[').and_then(|value| value.split_once(']').map(|(header, _)| header));
-    let markdown_reference = content
-        .split_once(']')
-        .is_some_and(|(_, suffix)| suffix.starts_with(['(', '[', ':']));
-    if markdown_reference {
+    let Some(content) = control_line_content(pending) else {
         return false;
-    }
-    match tag {
-        Some(header) => header
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_alphabetic())
-            && header.bytes().all(|byte| byte.is_ascii_alphanumeric() || b":_-.".contains(&byte)),
-        None => content
-            .strip_prefix('[')
-            .is_some_and(|value| value.bytes().next().is_some_and(|byte| byte.is_ascii_lowercase())),
-    }
+    };
+    content.is_empty() || content.starts_with('[') || "dispatch:".starts_with(content)
 }
 
 /// The state of one publisher.
@@ -705,6 +701,21 @@ pub fn parse_openai_frame(frame: &SseFrame) -> Result<Vec<StreamEvent>, StreamPa
 mod reply_gate_tests {
     use super::ControlGate;
 
+    fn project(chunks: &[&str]) -> String {
+        let mut gate = ControlGate::default();
+        let mut out = String::new();
+        for piece in chunks {
+            for chunk in gate.push(piece) {
+                out.push_str(&chunk);
+            }
+        }
+        for chunk in gate.finish() {
+            out.push_str(&chunk);
+        }
+        assert!(gate.finish().is_empty(), "finish must be idempotent");
+        out
+    }
+
     #[test]
     fn control_gate_streams_reply_body_and_hides_other_controls() {
         let mut gate = ControlGate::default();
@@ -749,6 +760,75 @@ mod reply_gate_tests {
             out.push_str(&chunk);
         }
         assert_eq!(out, "思考一下。\n正文\n    [remember] literal code\n\t[remember] literal tab\n ```text\n [remember] fenced literal\n ```\n");
+    }
+
+    #[test]
+    fn control_gate_keeps_indentation_context_across_deltas() {
+        for (indent, text) in [
+            ("    ", "[remember] literal code\n"),
+            ("\t", "[remember] literal tab\n"),
+            ("    ", "[reply:private:10001] literal reply code\n"),
+            ("\t", "[reply:private:10001] literal reply tab\n"),
+        ] {
+            let mut gate = ControlGate::default();
+            assert!(gate.push(indent).is_empty(), "indent must wait for its line");
+
+            let mut out = String::new();
+            for chunk in gate.push(text) {
+                out.push_str(&chunk);
+            }
+            for chunk in gate.finish() {
+                out.push_str(&chunk);
+            }
+            assert_eq!(out, format!("{indent}{text}"));
+        }
+    }
+
+    #[test]
+    fn control_gate_keeps_quote_and_list_continuations_literal() {
+        assert_eq!(
+            project(&["> 引言\n", "  [reply:private:10001] 正文\n"]),
+            "> 引言\n  [reply:private:10001] 正文\n"
+        );
+        assert_eq!(
+            project(&["- 条目\n", " [remember] 记一笔\n"]),
+            "- 条目\n [remember] 记一笔\n"
+        );
+    }
+
+    #[test]
+    fn control_gate_keeps_html_and_fenced_controls_literal() {
+        for raw in [
+            "<div>\n  [remember] html literal\n</div>\n",
+            "```text\n [remember] fenced literal\n```\n",
+            "- 条目\n\n  ```text\n  [remember] list fenced literal\n  ```\n",
+            "> ```text\n> [remember] quote fenced literal\n> ```\n",
+        ] {
+            assert_eq!(project(&[raw]), raw, "literal region changed: {raw:?}");
+        }
+    }
+
+    #[test]
+    fn control_gate_still_projects_only_top_level_control_bodies() {
+        assert_eq!(
+            project(&["[remember] x\n", "dispatch: hidden\n", "[reply:private:10001] 正文\n"]),
+            "正文\n"
+        );
+        assert_eq!(
+            project(&["hello ", "[remember] not a control\n"]),
+            "hello [remember] not a control\n"
+        );
+    }
+
+    #[test]
+    fn control_gate_cannot_reclassify_text_before_a_later_reference_definition() {
+        // The prefix is an apparent reply control, so its body streams. Only a
+        // later reference definition reveals the complete decoder's literal
+        // reading; the public stream cannot retract the earlier projection.
+        assert_eq!(
+            project(&["[reply:private:1] evidence\n", "[reply:private:1]: /target\n"]),
+            "evidence\n[reply:private:1]: /target\n"
+        );
     }
 }
 
