@@ -468,7 +468,9 @@ impl NapCatClient {
             params,
             echo: Some(echo.clone()),
         };
-        if self.action_tx.send(action).await.is_err() {
+        // A queue that stays full (a long outage) must not hang the caller.
+        // An action that never entered the queue never left the process.
+        if !matches!(tokio::time::timeout(SEND_RESPONSE_TIMEOUT, self.action_tx.send(action)).await, Ok(Ok(()))) {
             self.pending_actions.lock().remove(&echo);
             return Err(SendError::Disconnected);
         }
@@ -668,10 +670,21 @@ impl NapCatClient {
 
                     if enter_steady_state {
                         let (mut write, mut read) = ws_stream.split();
+                        // A dead peer (half-open socket, wedged NapCat) never
+                        // closes the stream; the idle deadline notices it, and
+                        // pings keep a live but quiet peer answering.
+                        let idle_deadline = std::time::Duration::from_millis(config.idle_deadline_ms.max(1));
+                        let ping_interval = idle_deadline / 3;
+                        let mut last_frame = tokio::time::Instant::now();
+                        let mut ping = tokio::time::interval_at(last_frame + ping_interval, ping_interval);
+                        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
                         loop {
                             tokio::select! {
                                 msg = read.next() => {
+                                    if matches!(msg, Some(Ok(_))) {
+                                        last_frame = tokio::time::Instant::now();
+                                    }
                                     match msg {
                                         Some(Ok(Message::Text(text))) => {
                                             let value: serde_json::Value = match serde_json::from_str(&text) {
@@ -720,15 +733,45 @@ impl NapCatClient {
                                 action = action_rx.recv() => {
                                     match action {
                                         Some(a) => {
+                                            // A caller that already timed out recorded this
+                                            // action as Unknown; writing it now would deliver
+                                            // it late and unreconciled.
+                                            if a.echo.as_ref().is_some_and(|echo| !pending_actions.lock().contains_key(echo)) {
+                                                tracing::debug!(action = %a.action, "NapCat: dropping an action whose caller stopped waiting");
+                                                continue;
+                                            }
                                             let json = serde_json::to_string(&a)?;
-                                            if let Err(e) = write.send(Message::Text(json.into())).await {
-                                                warn!(err=%e, "NapCat: send failed");
-                                                spool.record_disconnect()?;
-                                                break;
+                                            match tokio::time::timeout(SEND_RESPONSE_TIMEOUT, write.send(Message::Text(json.into()))).await {
+                                                Ok(Ok(())) => {}
+                                                Ok(Err(e)) => {
+                                                    warn!(err=%e, "NapCat: send failed");
+                                                    spool.record_disconnect()?;
+                                                    break;
+                                                }
+                                                Err(_) => {
+                                                    warn!("NapCat: socket write stalled; reconnecting");
+                                                    spool.record_disconnect()?;
+                                                    break;
+                                                }
                                             }
                                         }
                                         None => break,
                                     }
+                                }
+                                _ = ping.tick() => {
+                                    if !matches!(tokio::time::timeout(SEND_RESPONSE_TIMEOUT, write.send(Message::Ping(Vec::new().into()))).await, Ok(Ok(()))) {
+                                        warn!("NapCat: ping could not be written; reconnecting");
+                                        spool.record_disconnect()?;
+                                        break;
+                                    }
+                                }
+                                _ = tokio::time::sleep_until(last_frame + idle_deadline) => {
+                                    // A half-open socket or a wedged NapCat never
+                                    // closes; recording the disconnect lets the
+                                    // reconnect path backfill the silent window.
+                                    warn!(idle_ms = config.idle_deadline_ms, "NapCat: no frame received; reconnecting");
+                                    spool.record_disconnect()?;
+                                    break;
                                 }
                                 _ = cancel.cancelled() => { spool.record_disconnect()?; break; }
                             }
@@ -872,6 +915,39 @@ mod tests {
         assert_eq!(reopened.pending_count().unwrap(), 601);
         assert_eq!(reopened.consume(1).unwrap()[0].spool_id, first.unwrap());
         // Keep the fixture on container disk for independent inspection.
+    }
+
+    /// A peer that accepts the socket and then never sends a frame (a wedged
+    /// NapCat, a half-open connection) is treated as dead: the connector
+    /// records the silent window as a disconnect and connects again.
+    #[tokio::test]
+    async fn a_silent_connection_is_reconnected_after_the_idle_deadline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = NapCatConfig {
+            ws_url: format!("ws://{}", listener.local_addr().unwrap()),
+            bot_qq: 9,
+            reconnect_interval_ms: 50,
+            idle_deadline_ms: 300,
+            ..Default::default()
+        };
+        let (client, _events, actions) = NapCatClient::new(config.clone());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let connector = tokio::spawn(NapCatClient::run_connection_loop(
+            config.clone(),
+            client.event_sender(),
+            actions,
+            client.pending_actions.clone(),
+            client.spool.clone(),
+            cancel.clone(),
+        ));
+        // Hold the first socket open without ever reading or answering it,
+        // so not even the ping gets a pong.
+        let (first, _) = listener.accept().await.unwrap();
+        let _silent = tokio_tungstenite::accept_async(first).await.unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await;
+        assert!(second.is_ok(), "the connector never gave up on the silent socket");
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), connector).await.unwrap().unwrap().unwrap();
     }
 
     /// Loopback OneBot read: the request is echo-correlated, the untouched raw
