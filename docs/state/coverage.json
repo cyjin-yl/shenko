@@ -6644,7 +6644,7 @@
         "crates/shenko-ui/src/stream.rs#<UiPublicStreamSink as shenko_broker::stream::PublicStreamSink>::publish_text",
         "crates/shenko-broker/src/broker.rs#BrokerHandle::submit_stream_recorded",
         "crates/shenko-broker/src/stream.rs#ControlGate::classify_line",
-        "crates/shenko-broker/src/stream.rs#is_control_line",
+        "crates/shenko-types/src/output.rs#OutputSource::is_control_line",
         "crates/shenko-subject/src/loop_runner.rs#execute_step",
         "crates/shenko-ui/src/ws.rs#recv_stream",
         "crates/shenko-broker/src/broker.rs#tests::a_streamed_call_reaches_the_reader_surface_and_the_receipt_owner",
@@ -6655,7 +6655,7 @@
         "crates/shenko-ui/web/tests/live-controller.test.mjs#stream"
       ],
       "audit_evidence_refs": [
-        "crates/shenko-broker/src/stream.rs:340-460 StreamPublisher (control gate -> public chunks; journal batches on flush); :197-296 ControlGate::classify_line and is_control_line",
+        "crates/shenko-broker/src/stream.rs:340-460 StreamPublisher (control gate -> public chunks; journal batches on flush); :202-327 ControlGate::classify_line delegates candidate literal classification to OutputSource::is_control_line",
         "crates/shenko-broker/src/broker.rs:717-736 submit_stream_recorded refuses a stream without a durable journal sink",
         "crates/shenko-subject/src/stream_journal.rs:36 SubjectStreamJournal (store-backed content-stream journal)",
         "crates/shenko-ui/src/stream.rs:107-124 StreamSink::publish persists with append_output_part before tx.send (durable before visible); :191-230 UiPublicStreamSink::publish_text",

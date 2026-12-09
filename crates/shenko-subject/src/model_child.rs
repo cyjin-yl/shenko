@@ -811,12 +811,16 @@ fn parse_output(text: &str, in_team: bool) -> ModelChildOutput {
         let trimmed = line.trim_end_matches(['\r', '\n']);
         let start = offset;
         offset += line.len();
+        let Some(control_line) = shenko_types::output::control_line_content(trimmed) else {
+            rest.push_str(line);
+            continue;
+        };
         if !source.is_control_line(start, trimmed) {
             rest.push_str(line);
             continue;
         }
         if in_team
-            && let Some(body) = trimmed.strip_prefix("[tell:")
+            && let Some(body) = control_line.strip_prefix("[tell:")
             && let Some((to, message)) = body.split_once(']')
             && ModelChildSpec::valid_label(to)
             && !message.trim().is_empty()
@@ -829,12 +833,12 @@ fn parse_output(text: &str, in_team: bool) -> ModelChildOutput {
         }
         if in_team
             && wait.is_none()
-            && let Some(body) = trimmed.strip_prefix("[wait]")
+            && let Some(body) = control_line.strip_prefix("[wait]")
         {
             wait = Some(body.trim().to_owned());
             continue;
         }
-        if let Some(body) = trimmed.strip_prefix("[tool:") {
+        if let Some(body) = control_line.strip_prefix("[tool:") {
             if let Some((header, body)) = body.split_once(']') {
                 if let Some((kind, version)) = header.rsplit_once(':') {
                     if let Ok(version) = version.trim().parse::<u32>() {
@@ -857,7 +861,7 @@ fn parse_output(text: &str, in_team: bool) -> ModelChildOutput {
             protocol_errors.push(format!("byte {start}: expected [tool:<kind>:<positive version>] <complete JSON input>"));
             continue;
         }
-        if let Some(body) = trimmed.strip_prefix("[reply]") {
+        if let Some(body) = control_line.strip_prefix("[reply]") {
             if !body.trim().is_empty() && reply.is_none() {
                 reply = Some(ModelChildReply {
                     body: body.trim_start_matches(' ').to_owned(),
@@ -868,7 +872,7 @@ fn parse_output(text: &str, in_team: bool) -> ModelChildOutput {
             protocol_errors.push(format!("byte {start}: [reply] requires one non-empty body and may occur only once"));
             continue;
         }
-        if let Some(body) = trimmed.strip_prefix("[ask]") {
+        if let Some(body) = control_line.strip_prefix("[ask]") {
             if !body.trim().is_empty() && question.is_none() {
                 let message = body.trim().to_owned();
                 question = Some(message.clone());
@@ -879,7 +883,7 @@ fn parse_output(text: &str, in_team: bool) -> ModelChildOutput {
             protocol_errors.push(format!("byte {start}: [ask] requires one non-empty question and may occur only once"));
             continue;
         }
-        if let Some(body) = trimmed.strip_prefix("[subject]") {
+        if let Some(body) = control_line.strip_prefix("[subject]") {
             if !body.trim().is_empty() {
                 subject_turns.push(ModelChildSubjectTurn::Message {
                     message: body.trim().to_owned(),
@@ -890,7 +894,7 @@ fn parse_output(text: &str, in_team: bool) -> ModelChildOutput {
             protocol_errors.push(format!("byte {start}: [subject] requires one non-empty message"));
             continue;
         }
-        if trimmed == "[tool]" {
+        if control_line == "[tool]" {
             protocol_errors.push(format!("byte {start}: tool control is missing its kind, version and JSON input"));
         }
         rest.push_str(line);
@@ -3625,14 +3629,18 @@ mod grant_account_tests {
             "> quoted example\n[ask] literal question\n\n",
             "Example <!--\n[tool:example.read:1] {}\n[reply] HTML reply\n[ask] HTML question\n-->\n\n",
             "[delegate] literal child data\n",
-            "[tool:broken:zero] this remains data\n",
+            "[tool:broken:zero] this remains data\n\n",
+            "    [tool:literal:1] {}\n\n",
+            "\t[tool:literal:1] {}\n",
         );
-        let raw = format!("{literal}[tool:actual.read:1] {{\"path\":\"evidence\"}}\n[subject] The selected item is not visible to the current tool.\n[ask] Which source?\n[reply] Granted reply\n");
+        let raw = format!("{literal} [tool:indented.read:1] {{\"path\":\"draft\"}}\n[tool:actual.read:1] {{\"path\":\"evidence\"}}\n[subject] The selected item is not visible to the current tool.\n[ask] Which source?\n[reply] Granted reply\n");
         let parsed = parse_output(&raw, false);
         assert_eq!(parsed.text, literal);
-        assert_eq!(parsed.tool_calls.len(), 1);
-        assert_eq!(parsed.tool_calls[0].kind, "actual.read");
-        assert_eq!(parsed.tool_calls[0].input, serde_json::json!({"path":"evidence"}));
+        assert_eq!(parsed.tool_calls.len(), 2);
+        assert_eq!(parsed.tool_calls[0].kind, "indented.read");
+        assert_eq!(parsed.tool_calls[0].input, serde_json::json!({"path":"draft"}));
+        assert_eq!(parsed.tool_calls[1].kind, "actual.read");
+        assert_eq!(parsed.tool_calls[1].input, serde_json::json!({"path":"evidence"}));
         assert_eq!(parsed.question.as_deref(), Some("Which source?"));
         assert_eq!(parsed.subject_turns, vec![
             ModelChildSubjectTurn::Message { message: "The selected item is not visible to the current tool.".into() },

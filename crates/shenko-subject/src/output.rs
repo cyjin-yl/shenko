@@ -1,6 +1,11 @@
 //! Decode once at the model-result boundary; consumers never inspect raw text.
-//! Controls are whole unindented lines outside Markdown fences/quotes. There is
-//! no natural-language trigger, legacy alias, or raw-publication fallback.
+//! Controls are whole lines outside Markdown literals. The model-visible
+//! contract still requires controls to start at column zero. The decoder
+//! additionally tolerates CommonMark paragraph indentation (0–3 ASCII spaces)
+//! as input robustness, not as a relaxation of that contract. Four spaces or a
+//! tab keep the line literal, and Markdown literal ranges still protect block
+//! quotes, list continuations, code blocks, HTML and reference links. There is no
+//! natural-language trigger, legacy alias, or raw-publication fallback.
 use serde::Deserialize;
 use shenko_identity::IdentityService;
 use shenko_types::{
@@ -298,12 +303,14 @@ pub(super) fn parse_turn_output(
             }
             continue;
         }
-        if source.is_control_line(span.start, line) {
-            if require_end && line == TURN_END {
+        if let Some(control_line) = control_line_content(line)
+            && source.is_control_line(span.start, line)
+        {
+            if require_end && control_line == TURN_END {
                 ended = true;
                 continue;
             }
-            if line.starts_with("[memory]") || line.starts_with("dispatch:") {
+            if control_line.starts_with("[memory]") || control_line.starts_with("dispatch:") {
                 return Err(invalid(
                     line_no,
                     "obsolete control protocol; use [remember] / [delegate]",
@@ -312,11 +319,11 @@ pub(super) fn parse_turn_output(
             // The wait bodies are JSON, so the body is taken from the end of
             // the exact control prefix. A `]` inside a JSON string can never
             // end the control early.
-            if let Some(prefix) = wait_prefix(line) {
+            if let Some(prefix) = wait_prefix(control_line) {
                 if wait_controls > 0 {
                     return Err(invalid(line_no, "only one semantic wait control per result"));
                 }
-                let body = &line[prefix.len()..];
+                let body = &control_line[prefix.len()..];
                 let body = body.strip_prefix(' ').unwrap_or(body);
                 let change = match prefix {
                     "[wait]" => parse_wait_start(body, line_no)?,
@@ -339,7 +346,7 @@ pub(super) fn parse_turn_output(
                 });
                 continue;
             }
-            let (header, value) = line
+            let (header, value) = control_line
                 .split_once(']')
                 .ok_or_else(|| invalid(line_no, "missing ]"))?;
             let value = value.strip_prefix(' ').unwrap_or(value);
@@ -636,6 +643,24 @@ mod delegation_boundary_tests {
             &revised.controls[0].action,
             OutputAction::Remember { supersedes_entry_id: Some(previous), .. } if *previous == old
         ));
+    }
+
+    #[test]
+    fn remember_accepts_paragraph_indentation_but_not_indented_code() {
+        for indent in [" ", "  ", "   "] {
+            let raw = format!("{indent}[remember] 保留出处\n");
+            let parsed = parse(&raw).unwrap();
+            assert!(parsed.text.is_empty(), "{indent:?}: {:?}", parsed.text);
+            assert_eq!(parsed.controls.len(), 1);
+            assert_eq!(parsed.controls[0].spans[0].start, 0);
+            assert_eq!(parsed.controls[0].spans[0].end, raw.len());
+        }
+        for indent in ["    ", "\t"] {
+            let raw = format!("{indent}[remember] 这是字面示例\n");
+            let parsed = parse(&raw).unwrap();
+            assert_eq!(parsed.text, raw);
+            assert!(parsed.controls.is_empty());
+        }
     }
 
     #[test]

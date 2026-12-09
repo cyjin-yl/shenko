@@ -1084,16 +1084,21 @@ for inspection; they are never reinterpreted with a newer parser. The root
 timeline similarly consumes the already-parsed `ParsedOutput.text` from S1.
 
 `shenko_types::output::OutputSource` owns the shared CommonMark source
-classifier used by subject/child decoders and the stream gate. It preserves
-quoted/list continuations, fenced/inline code, block and inline HTML
-(including multiline comments), and resolved reference links. It classifies
-the structural control tag without constraining the opaque platform reply
-identity; the owning channel resolver retains target validation.
-Its byte-based `stable_prefix_end(false)` allows ordinary partial
-prose to stream, but retains the tail from the first possible control while
-future Markdown/reference input could still change its classification.
-Only genuine EOF fixes that tail; interrupted or unknown responses do not
-acquire a false EOF. Markdown ranges are computed lazily on first complete
+classifier used by the complete subject/child decoders and the broker
+`ControlGate`. It preserves quoted/list continuations, fenced/inline code,
+block and inline HTML (including multiline comments), and resolved reference
+links. It classifies the structural control tag without constraining the
+opaque platform reply identity; the owning channel resolver retains target
+validation. The broker gate retains the complete source and absolute byte
+offsets, withholds candidate partial lines, and calls `is_control_line` only
+when a candidate line is complete; non-candidate prose still streams
+incrementally. `stable_prefix_end(false)` remains available to an owner that
+needs to withhold the tail from the first possible control until genuine EOF,
+but the broker gate does not use it. The only remaining streaming divergence
+is a later reference definition reclassifying an earlier line: the gate acts
+on the prefix it has received (suppressing the marker or projecting only a
+reply body), cannot retract that projection, and leaves committed text to the
+complete decoder. Markdown ranges are computed lazily on first complete
 classification, rather than on each incremental prefix query.
 
 <a id="current-ui-evidence-20261113"></a>

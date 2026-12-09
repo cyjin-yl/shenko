@@ -50,6 +50,16 @@ pub struct NapCatConfig {
     /// enables it.
     #[serde(default)]
     pub backfill_on_reconnect: bool,
+    /// A connection that delivers no frame for this long is treated as dead
+    /// and reconnected, so the silent window is recorded as an ingress gap.
+    /// The connector pings at a third of it; NapCat's own heartbeat (30 s by
+    /// default) also counts.
+    #[serde(default = "default_idle_deadline_ms")]
+    pub idle_deadline_ms: u64,
+}
+
+fn default_idle_deadline_ms() -> u64 {
+    90_000
 }
 
 impl Default for NapCatConfig {
@@ -63,6 +73,7 @@ impl Default for NapCatConfig {
             file_root: None,
             file_host: None,
             backfill_on_reconnect: false,
+            idle_deadline_ms: default_idle_deadline_ms(),
         }
     }
 }
