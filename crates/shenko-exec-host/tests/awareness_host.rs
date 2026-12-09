@@ -510,11 +510,22 @@ async fn a_native_read_reports_the_capability_and_grants_nothing() -> Result<()>
     // has no finite work yet; acquire it before querying recovery candidates.
     sandbox.store.start_subject_dispatcher()?;
     native.recover()?;
+    // The admitted task is bound to the exact registration that accepted the
+    // handler, so it carries the registered implementation identity.
+    let implementation = native
+        .installed_descriptors()
+        .into_iter()
+        .find(|registered| {
+            registered.kind == descriptor.kind
+                && registered.definition_version == descriptor.definition_version
+        })
+        .context("the notice reader is registered")?
+        .implementation_ref;
     let (head, _) = sandbox.store.load_subject(sandbox.agent)?;
     let task = admit_notice_task(
         &sandbox.store,
         sandbox.agent,
-        descriptor.implementation_ref.clone(),
+        implementation.clone(),
         8,
     )?;
     drive_until(&native, &sandbox.store, task).await?;
@@ -557,7 +568,7 @@ async fn a_native_read_reports_the_capability_and_grants_nothing() -> Result<()>
     let second = admit_notice_task(
         &sandbox.store,
         sandbox.agent,
-        descriptor.implementation_ref.clone(),
+        implementation.clone(),
         8,
     )?;
     drive_until(&native, &sandbox.store, second).await?;

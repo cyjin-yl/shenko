@@ -3110,8 +3110,118 @@ fn record_result(
     subject: &mut SubjectLoopState,
     raw: &str,
 ) -> shenko_types::ids::EntityId {
+    if let Some((text, calls)) = native_fixture(store, subject, raw) {
+        let calls: Vec<(&str, serde_json::Value)> = calls
+            .iter()
+            .map(|(name, arguments)| (name.as_str(), arguments.clone()))
+            .collect();
+        let body = chat_body(&text, &calls);
+        return record_result_with_response(store, subject, &text, &body);
+    }
     let body = serde_json::json!({"choices":[{"message":{"role":"assistant","content":raw},"finish_reason":"stop"}]}).to_string();
     record_result_with_response(store, subject, raw, &body)
+}
+
+/// Translate a legacy control-line fixture into the native tool-call shape the
+/// sealed request actually offers. Tests keep writing the compact control text;
+/// the helper records what a provider would have returned for the same decision
+/// under the native protocol: the visible body without protocol lines and one
+/// tool call per control. `None` means the step is not native, or the text is
+/// not a decision the legacy protocol accepts, and the caller records the
+/// original bytes.
+fn native_fixture(
+    store: &Arc<Store>,
+    subject: &SubjectLoopState,
+    raw: &str,
+) -> Option<(String, Vec<(String, serde_json::Value)>)> {
+    let input = super::frozen_input(store, &subject.step).ok()?;
+    let tools = input.offered_tools.as_ref()?;
+    let raw_ref = store
+        .cas
+        .seal_object(raw.as_bytes(), "text/plain", "model_results", "text", 1)
+        .ok()?
+        .object;
+    let wait_id = input
+        .semantic_wait
+        .as_ref()
+        .filter(|wait| wait.is_active())
+        .map(|wait| wait.wait_id);
+    let parsed = crate::output::parse_output(
+        subject.step.step_id,
+        raw_ref,
+        raw,
+        &subject.identity_service,
+        &subject.channels,
+        wait_id,
+    )
+    .ok()?;
+    let calls = parsed
+        .controls
+        .iter()
+        .map(|control| native_call(&control.action, tools))
+        .collect::<Option<Vec<_>>>()?;
+    Some((parsed.text, calls))
+}
+
+/// One offered provider tool call that decodes to the same decision as the
+/// legacy control it replaces.
+fn native_call(
+    action: &shenko_types::output::OutputAction,
+    tools: &[shenko_types::tool::OfferedTool],
+) -> Option<(String, serde_json::Value)> {
+    use shenko_types::tool::ToolExecutor;
+    let encoded = serde_json::to_value(action).ok()?;
+    match action {
+        shenko_types::output::OutputAction::Reply { target, text } => {
+            let tool = tools.iter().find(|tool| {
+                matches!(&tool.executor, ToolExecutor::Channel { channel, account, .. }
+                    if channel == &target.channel && account == &target.account)
+            })?;
+            let mut arguments = serde_json::json!({
+                "audience": target.kind.clone(), "id": target.id.clone(), "text": text.clone(),
+            });
+            if tool.parameters["properties"].get("reply_to_message_id").is_some() {
+                arguments["reply_to_message_id"] =
+                    serde_json::to_value(&target.reply_to_message_id).ok()?;
+            }
+            Some((tool.name.clone(), arguments))
+        }
+        shenko_types::output::OutputAction::Delegate { definition: Some(definition), .. } => {
+            let tool = tools.iter().find(|tool| {
+                matches!(&tool.executor, ToolExecutor::Native { kind, definition_version, .. }
+                    if kind == &definition.kind && *definition_version == definition.definition_version)
+            })?;
+            Some((tool.name.clone(), definition.input.clone()))
+        }
+        shenko_types::output::OutputAction::DelegateModel { spec } => {
+            let tool = tools.iter().find(|tool| {
+                matches!(&tool.executor, ToolExecutor::Native { kind, .. }
+                    if kind == crate::model_child::MODEL_CHILD_KIND)
+            })?;
+            Some((tool.name.clone(), serde_json::to_value(spec.as_ref()).ok()?))
+        }
+        shenko_types::output::OutputAction::SemanticWait { change } => {
+            let mut arguments = serde_json::to_value(change).ok()?;
+            arguments.as_object_mut()?.remove("wait_id");
+            Some(("semantic_wait".to_owned(), arguments))
+        }
+        shenko_types::output::OutputAction::Remember { .. } => {
+            let mut arguments = encoded.as_object()?.clone();
+            arguments.remove("kind");
+            Some(("remember".to_owned(), serde_json::Value::Object(arguments)))
+        }
+        _ => {
+            let name = encoded.get("kind")?.as_str()?.to_owned();
+            let field = if encoded.get("spec").is_some() {
+                "spec"
+            } else if encoded.get("change").is_some() {
+                "change"
+            } else {
+                return None;
+            };
+            Some((name, encoded.get(field)?.clone()))
+        }
+    }
 }
 
 fn record_result_with_response(
