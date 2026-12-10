@@ -26,14 +26,16 @@ use shenko_types::{
     operation::*,
     task::TaskRecord,
 };
-use std::sync::Arc;
+use std::{num::NonZeroU64, sync::Arc};
 
 const CONTRACT: &[u8] = b"shenko.napcat.contacts/v1: read-only OneBot v11 contact/identity queries over the connected socket; echo-correlated raw receipt sealed; typed unavailable/unknown/rejected outcomes; never an empty list in place of a missing answer";
 const MAX_PAGE: usize = 200;
 const MAX_OFFSET: usize = 1_000_000;
 const MAX_NORMALIZED_BYTES: u64 = 480 * 1024;
+/// 工具续跑沿结果回溯授权的深度上限。
+const MAX_CONTINUATION_DEPTH: usize = 8;
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum ContactOp {
     Identity,
@@ -44,7 +46,7 @@ enum ContactOp {
     Member,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ContactInput {
     op: ContactOp,
@@ -57,9 +59,22 @@ struct ContactInput {
     no_cache: bool,
 }
 
+fn default_count() -> usize { 20 }
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum ConversationInput {
+    Recent { #[serde(default = "default_count")] #[schemars(range(min = 1, max = 200))] count: usize },
+    GroupHistory { group_id: NonZeroU64, #[serde(default = "default_count")] #[schemars(range(min = 1, max = 200))] count: usize, message_seq: Option<u64> },
+    PrivateHistory { user_id: NonZeroU64, #[serde(default = "default_count")] #[schemars(range(min = 1, max = 200))] count: usize, message_seq: Option<u64> },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum FrozenQuery {
+    Recent { count: usize },
+    GroupHistory { group_id: u64, count: usize, message_seq: Option<u64> },
+    PrivateHistory { user_id: u64, count: usize, message_seq: Option<u64> },
     Identity,
     Friends { offset: usize, limit: usize },
     Contact { user_id: u64, no_cache: bool },
@@ -71,6 +86,9 @@ enum FrozenQuery {
 impl FrozenQuery {
     fn label(&self) -> &'static str {
         match self {
+            Self::Recent { .. } => "recent",
+            Self::GroupHistory { .. } => "group_history",
+            Self::PrivateHistory { .. } => "private_history",
             Self::Identity => "identity",
             Self::Friends { .. } => "friends",
             Self::Contact { .. } => "contact",
@@ -82,6 +100,9 @@ impl FrozenQuery {
 
     fn wire(&self) -> ContactQuery {
         match *self {
+            Self::Recent { count } => ContactQuery::Recent { count },
+            Self::GroupHistory { group_id, count, message_seq } => ContactQuery::GroupHistory { group_id, count, message_seq },
+            Self::PrivateHistory { user_id, count, message_seq } => ContactQuery::PrivateHistory { user_id, count, message_seq },
             Self::Identity => ContactQuery::LoginInfo,
             Self::Friends { .. } => ContactQuery::FriendList,
             Self::Contact { user_id, no_cache } => ContactQuery::StrangerInfo {
@@ -128,19 +149,60 @@ enum WireExchange {
     Unknown(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuerySurface { Contacts, Conversations }
+
+impl QuerySurface {
+    fn kind(self) -> &'static str {
+        match self { Self::Contacts => "napcat.contacts", Self::Conversations => "napcat.conversations" }
+    }
+    fn operation(self) -> String { format!("{}.v1", self.kind()) }
+    fn allowlist(self) -> &'static [&'static str] {
+        match self { Self::Contacts => ContactQuery::ACTIONS, Self::Conversations => ContactQuery::CONVERSATION_ACTIONS }
+    }
+}
+
 pub struct NapCatContactsHandler {
+    surface: QuerySurface,
     store: Arc<Store>,
     client: Arc<NapCatClient>,
+}
+
+/// One verified inbound speaker whose sealed message authorized conversation reads.
+#[derive(Debug, Clone)]
+struct ConversationGrant {
+    sender: u64,
+    kind: String,
+    peer: u64,
+    private: bool,
+    admin: bool,
+}
+
+impl ConversationGrant {
+    fn covers(&self, query: &FrozenQuery) -> bool {
+        self.admin || match query {
+            FrozenQuery::GroupHistory { group_id, .. } => self.kind == "group" && *group_id == self.peer,
+            FrozenQuery::PrivateHistory { user_id, .. } => self.private && *user_id == self.sender,
+            _ => false,
+        }
+    }
 }
 
 impl NapCatContactsHandler {
     /// The handler is only constructed with the real connected client; without
     /// a NapCat connection it is not installed and not advertised.
     pub fn new(store: Arc<Store>, client: Arc<NapCatClient>) -> Self {
-        Self { store, client }
+        Self { store, client, surface: QuerySurface::Contacts }
     }
 
-    fn plugin_id() -> EntityId {
+    pub fn conversations(store: Arc<Store>, client: Arc<NapCatClient>) -> Self {
+        Self { store, client, surface: QuerySurface::Conversations }
+    }
+
+    fn plugin_id(&self) -> EntityId {
+        if self.surface == QuerySurface::Conversations {
+            return EntityId::derived("shenko.napcat.conversations.v1", &self.client.config.bot_qq.to_be_bytes());
+        }
         "4a3d8e9f-6b2c-4d5e-a7f8-9c1d2e3f4a5b"
             .parse()
             .expect("fixed napcat-contacts plugin UUID")
@@ -163,6 +225,16 @@ impl NapCatContactsHandler {
     }
 
     fn freeze(&self, value: serde_json::Value) -> Result<FrozenInput> {
+        if self.surface == QuerySurface::Conversations {
+            let input: ConversationInput = serde_json::from_value(value)?;
+            let (count, query) = match input {
+                ConversationInput::Recent { count } => (count, FrozenQuery::Recent { count }),
+                ConversationInput::GroupHistory { group_id, count, message_seq } => (count, FrozenQuery::GroupHistory { group_id: group_id.get(), count, message_seq }),
+                ConversationInput::PrivateHistory { user_id, count, message_seq } => (count, FrozenQuery::PrivateHistory { user_id: user_id.get(), count, message_seq }),
+            };
+            ensure!((1..=MAX_PAGE).contains(&count), "count must be 1..=200");
+            return Ok(FrozenInput { schema_version: 1, query });
+        }
         let ContactInput {
             op,
             user_id,
@@ -255,10 +327,10 @@ impl NapCatContactsHandler {
             account_identity: self.client.config.bot_qq.to_string(),
             runtime_node: invocation.task_invocation.node_id.to_string(),
             mount_generation: 0,
-            capability_level: "read_only_onebot_contacts".into(),
+            capability_level: match self.surface { QuerySurface::Contacts => "read_only_onebot_contacts", QuerySurface::Conversations => "read_only_onebot_conversations" }.into(),
             extra: serde_json::json!({
                 "ws_url": shenko_channel_napcat::endpoint_provenance(&self.client.config.ws_url),
-                "action_allowlist": ContactQuery::ACTIONS,
+                "action_allowlist": self.surface.allowlist(),
             }),
         };
         let resource = self.seal(&bindings, "napcat-contacts-binding")?;
@@ -270,13 +342,16 @@ impl NapCatContactsHandler {
             &"a read-only query may be re-issued only when the original attempt provably ended without a request reaching the socket; an answered-or-unknown armed attempt is never replayed",
             "napcat-contacts-retry",
         )?;
-        let contract_digest = Digest::blake3(CONTRACT);
+        let contract_digest = Digest::blake3(match self.surface {
+            QuerySurface::Contacts => CONTRACT,
+            QuerySurface::Conversations => b"shenko.napcat.conversations/v1: account and chat scoped recent contacts and message history; matched echo, original evidence, bounded page, no sends",
+        });
         let version = VersionRef {
             artifact: ArtifactRef {
                 digest: shenko_kernel::native_artifact::native_artifact_digest()?,
-                locator: "builtin:napcat-contacts-v1".into(),
+                locator: format!("builtin:{}-v1", self.surface.kind().replace('.', "-")),
             },
-            symbol: "napcat.contacts.execute".into(),
+            symbol: format!("{}.execute", self.surface.kind()),
             schema: SchemaRef {
                 name: "napcat-contacts-observation-v1".into(),
                 major: 1,
@@ -290,13 +365,13 @@ impl NapCatContactsHandler {
             record_revision: RecordRevision(0),
             task_id: invocation.task_invocation.task_id,
             logical_key: "native-handler".into(),
-            operation_name: "napcat.contacts.v1".into(),
+            operation_name: self.surface.operation(),
             input_schema_version: 1,
             output_schema_version: 1,
             input_digest: input_ref.digest.clone(),
             final_input_ref: input_ref,
             contract_ref: OperationContractRef {
-                plugin_id: Self::plugin_id(),
+                plugin_id: self.plugin_id(),
                 artifact_digest: shenko_kernel::native_artifact::native_artifact_digest()?,
                 contract_digest,
                 receipt_reader_ref: version.clone(),
@@ -407,6 +482,20 @@ impl NapCatContactsHandler {
             });
             return (result, OperationOutcome::Failed);
         }
+        if self.surface == QuerySurface::Conversations {
+            match self.conversation_page(&frozen.query, &parsed.data, receipt.observed_at) {
+                Ok(page) => {
+                    result["status"] = "ok".into();
+                    result["page"] = page;
+                    return (result, OperationOutcome::Succeeded);
+                }
+                Err(error) => {
+                    result["status"] = "malformed".into();
+                    result["error"] = serde_json::json!({"code":"unexpected_history", "message":error.to_string()});
+                    return (result, OperationOutcome::Failed);
+                }
+            }
+        }
         match frozen.query.page() {
             Some((offset, limit)) => {
                 let Some(items) = parsed.data.as_array() else {
@@ -461,6 +550,27 @@ impl NapCatContactsHandler {
                 (result, OperationOutcome::Succeeded)
             }
         }
+    }
+
+    fn conversation_page(&self, query: &FrozenQuery, data: &serde_json::Value, observed_at: chrono::DateTime<chrono::Utc>) -> Result<serde_json::Value> {
+        use serde_json::{Value, json};
+        let (items, count) = match *query {
+            FrozenQuery::Recent { count } => {
+                let rows = data.as_array().context("expected recent contact array")?;
+                let values = rows.iter().take(count).map(|row| shenko_channel_napcat::backfill::recent_conversation(row)
+                    .context("unrecognized recent contact")).collect::<Result<Vec<_>>>()?;
+                (values, count)
+            }
+            FrozenQuery::GroupHistory { group_id: peer, count, .. } | FrozenQuery::PrivateHistory { user_id: peer, count, .. } => {
+                let audience = if matches!(query, FrozenQuery::GroupHistory { .. }) { "group" } else { "private" };
+                let rows = data.get("messages").and_then(Value::as_array).context("expected data.messages array")?;
+                let channel = shenko_channel_napcat::NapCatChannel::new(self.client.config.clone(), Arc::clone(&self.client));
+                let values = rows.iter().take(count).map(|row| channel.history_message(row, audience, peer, observed_at)).collect::<Result<Vec<_>>>()?;
+                (values, count)
+            }
+            _ => anyhow::bail!("unexpected conversation query"),
+        };
+        Ok(json!({"count":items.len(), "requested":count, "items":items, "full_page":items.len() == count}))
     }
 
     async fn observe(
@@ -575,7 +685,7 @@ impl NapCatContactsHandler {
             receipt_id: EntityId::new(),
             operation_id: Some(operation.operation_id),
             attempt_id: Some(attempt.attempt_id),
-            source_id: "napcat.contacts.v1".into(),
+            source_id: self.surface.operation(),
             source_instance_id: attempt.node_id.to_string(),
             source_event_key: Some(format!("onebot-echo:{}", attempt.attempt_id)),
             producer_epoch: Some(attempt.epoch.0),
@@ -597,13 +707,132 @@ impl NapCatContactsHandler {
         )
     }
 
+    /// 历史读取只对创建步骤里已核实的入站授权开放。工具续跑的步骤只有上一轮
+    /// 查询的结果事件，所以沿该结果回溯到原查询的创建步骤，重新核实同一份封存
+    /// 授权；任何一步都重新验证，不信任任务上的记录。
+    fn authorize_conversation(&self, invocation: &NativeTaskInvocation, query: &FrozenQuery) -> Result<()> {
+        use shenko_types::subject::SubjectStepState;
+        let task = &invocation.task;
+        let origin = self.conversation_origin(invocation)?;
+        let (head, _) = self.store.load_subject(task.agent_id)?;
+        let step = self.store.get_step(&head.branch_id, origin)?.context("QQ 历史查询的创建步骤缺失")?;
+        ensure!(step.state == SubjectStepState::Committed, "QQ 历史查询缺少已提交决定");
+        let mut grants = Vec::new();
+        self.step_grants(task.agent_id, &step, &mut grants, 0)?;
+        ensure!(!grants.is_empty(), "QQ 历史查询缺少有权访问该会话的入站发言人");
+        // 同一批次的每个授权来源都必须能看到本次结果，其他收件不能借用管理员身份。
+        for grant in &grants {
+            ensure!(grant.covers(query), "本次收件没有授予所请求的 QQ 会话范围");
+        }
+        Ok(())
+    }
+
+    /// Bind the invocation to the subject decision that created its work. A
+    /// direct subject tool owns its delegation; a finite model child's tool
+    /// subtask inherits the parent's delegation and decision instead.
+    fn conversation_origin(&self, invocation: &NativeTaskInvocation) -> Result<EntityId> {
+        let task = &invocation.task;
+        let claim = &invocation.task_invocation;
+        let origin = task.created_by_step_id.context("QQ 历史查询缺少创建步骤")?;
+        ensure!(claim.task_id == task.task_id && claim.task_revision == task.task_revision
+            && invocation.context.task_id == Some(claim.task_id)
+            && invocation.context.invocation_id == Some(claim.invocation_id),
+            "QQ 历史查询的授权与原任务不符");
+        if let Some(parent) = task.memos.get("child_tool_parent") {
+            let parent_id = parent.as_str().context("QQ 历史查询的父任务标识无效")?
+                .parse::<EntityId>()?;
+            ensure!(task.owner == shenko_types::task::TaskOwner::Task { id: parent_id },
+                "QQ 历史查询的子任务所有权不符");
+            let parent = self.store.external_task(parent_id)?;
+            ensure!(parent.agent_id == task.agent_id
+                && parent.kind == shenko_store::external::MODEL_CHILD_KIND
+                && parent.created_by_step_id == Some(origin)
+                && invocation.authority.delegation_id == parent.task_id
+                && invocation.authority.delegation_revision == RecordRevision(parent.task_revision.0)
+                && invocation.authority.decision_ref == origin,
+                "QQ 历史查询的子任务授权与父任务不符");
+        } else {
+            ensure!(invocation.authority.delegation_id == task.task_id
+                && invocation.authority.delegation_revision == RecordRevision(task.task_revision.0)
+                && invocation.authority.decision_ref == origin,
+                "QQ 历史查询的授权与原任务不符");
+        }
+        Ok(origin)
+    }
+
+    fn step_grants(
+        &self, agent_id: EntityId, step: &shenko_types::subject::SubjectStep,
+        grants: &mut Vec<ConversationGrant>, depth: usize,
+    ) -> Result<()> {
+        use shenko_types::{inbox::{InboxEvent, InboxEventKind}, subject::SubjectStepState, task::TaskResult};
+        use shenko_channel_napcat::{QQ_CHANNEL_ID, QQ_SOURCE, QQ_TRANSPORT_IDENTITY_DOMAIN};
+        use shenko_types::channel::ChannelEnvelope;
+        let seal = step.input_plan_ref.clone().context("QQ 历史查询缺少冻结输入")?;
+        let bytes = self.store.cas.read_object(&seal.digest)?;
+        ensure!(seal.store_namespace == "input_plans" && seal.codec.name == "subject_step_input"
+            && bytes.len() as u64 == seal.bytes && Digest::blake3(&bytes) == seal.digest, "QQ 历史查询输入校验失败");
+        #[derive(Deserialize)]
+        struct Origin { step_id: EntityId, events: Vec<InboxEvent> }
+        let input: Origin = serde_json::from_slice(&bytes)?;
+        ensure!(input.step_id == step.step_id, "QQ 历史查询的输入步骤不符");
+        for event in input.events.iter() {
+            let original = self.store.inbox_event_original(agent_id, event.event_id)?
+                .context("QQ 历史查询缺少平台原件")?;
+            ensure!(original.source == event.source && original.kind == event.kind && original.payload == event.payload,
+                "QQ 历史查询的收件与原件不符");
+            match event.kind {
+                InboxEventKind::Message => {
+                    ensure!(event.source == QQ_SOURCE, "跨渠道历史读取缺少对应授权");
+                    let envelope: ChannelEnvelope = serde_json::from_value(original.payload)?;
+                    ensure!(envelope.schema_version == 1 && envelope.provider == QQ_CHANNEL_ID
+                        && envelope.account == self.client.config.account_scope()
+                        && envelope.transport_identity_domain == QQ_TRANSPORT_IDENTITY_DOMAIN
+                        && envelope.actor.own_account == Some(false), "QQ 历史查询缺少绑定账号的入站发言人");
+                    let sender: u64 = envelope.actor.platform_id.parse()?;
+                    let target = envelope.reply_target.context("QQ 入站会话缺失")?;
+                    ensure!(target.account == envelope.account && target.tenant == envelope.tenant
+                        && target.conversation == envelope.conversation && target.conversation.as_deref() == Some(target.id.as_str()),
+                        "QQ 入站会话归属不符");
+                    let peer: u64 = target.id.parse()?;
+                    let private = target.kind == "private" && peer == sender;
+                    let admin = private && self.client.config.is_admin(sender)
+                        && envelope.actor.role_grant_ref == Some(format!("qq-admin:{sender}"));
+                    grants.push(ConversationGrant { sender, kind: target.kind, peer, private, admin });
+                }
+                InboxEventKind::TaskResult => {
+                    // 工具续跑：结果是本账号早先的会话查询，原查询的创建步骤必须在
+                    // 本步骤之前（同一分支）。跨分支的续跑没有新的入站授权，不放行。
+                    ensure!(depth < MAX_CONTINUATION_DEPTH, "QQ 历史查询的授权链过长");
+                    ensure!(event.source == "native-child", "QQ 历史查询的续跑来源不符");
+                    let result: TaskResult = serde_json::from_value(original.payload)?;
+                    let parent = self.store.external_task(result.task_id)?;
+                    // A subject step may batch results from unrelated tools. Only
+                    // conversation-query results carry this authorization chain;
+                    // other results neither grant access nor invalidate valid grants.
+                    if parent.kind != self.surface.kind() { continue; }
+                    ensure!(parent.agent_id == agent_id && parent.definition_version == 1,
+                        "QQ 历史查询的续跑来源不是本账号的会话查询");
+                    let parent_origin = parent.created_by_step_id.context("QQ 历史查询的续跑来源缺少创建步骤")?;
+                    let parent_step = self.store.get_step(&step.branch_id, parent_origin)?
+                        .context("QQ 历史查询的续跑来源步骤缺失")?;
+                    ensure!(parent_step.step_id != step.step_id && parent_step.step_no < step.step_no
+                        && parent_step.state == SubjectStepState::Committed, "QQ 历史查询的续跑来源不在本步骤之前");
+                    self.step_grants(agent_id, &parent_step, grants, depth + 1)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     async fn run(&self, mut invocation: NativeTaskInvocation) -> Result<OperationRecord> {
         ensure!(
-            invocation.task.kind == "napcat.contacts"
+            invocation.task.kind == self.surface.kind()
                 && invocation.task.definition_version == 1,
             "contacts_task_identity_mismatch"
         );
         let frozen = self.freeze(std::mem::take(&mut invocation.input))?;
+        if self.surface == QuerySurface::Conversations { self.authorize_conversation(&invocation, &frozen.query)?; }
         let input_ref = self.seal(&frozen, "napcat-contacts-frozen-input")?;
         let (mut operation, mut attempt) =
             self.operation_parts(&invocation, input_ref)?;
@@ -621,12 +850,29 @@ impl NapCatContactsHandler {
 
 #[async_trait]
 impl NativeTaskHandler for NapCatContactsHandler {
+    fn input_schema(&self) -> serde_json::Value {
+        match self.surface {
+            QuerySurface::Contacts => shenko_types::tool::parameters_for::<ContactInput>(),
+            QuerySurface::Conversations => shenko_types::tool::parameters_for::<ConversationInput>(),
+        }
+    }
+
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
+        if self.surface == QuerySurface::Conversations {
+            return Ok(NativeTaskDescriptor {
+                kind: self.surface.kind().into(), definition_version: 1,
+                implementation_ref: shenko_types::task::ImplementationRef { plugin_id: self.plugin_id(),
+                    artifact_digest: shenko_kernel::native_artifact::native_artifact_digest()?, registry_revision: 0 },
+                role_revision: "napcat-conversation-reader/1".into(),
+                authority_refs: vec![format!("napcat.onebot.read.conversations/v1/{}", self.client.config.account_scope())],
+                prompt_section: Some(format!("查询 QQ 账号 {} 的近期会话、群聊或私聊消息。recent 给出会话类型、目标和时间。group_history 或 private_history 按目标读取，支持 count 和平台 message_seq。每条历史消息区分本机账号、发言人、平台提及和原始时间。回复某条发言时，用它的 message_id 填写发送工具的 reply_to_message_id。", self.client.config.account_scope())),
+            });
+        }
         Ok(NativeTaskDescriptor {
             kind: "napcat.contacts".into(),
             definition_version: 1,
             implementation_ref: shenko_types::task::ImplementationRef {
-                plugin_id: Self::plugin_id(),
+                plugin_id: self.plugin_id(),
                 artifact_digest: shenko_kernel::native_artifact::native_artifact_digest()?,
                 registry_revision: 0,
             },
@@ -634,7 +880,7 @@ impl NativeTaskHandler for NapCatContactsHandler {
             authority_refs: vec!["napcat.onebot.read.contacts/v1".into()],
             prompt_section: Some(
                 "napcat.contacts/v1 是已安装的只读 QQ 联系人与身份 child（NapCat OneBot，现有连接）。\
-                 查询：[delegate:napcat.contacts:1] {\"op\":\"identity\"} 读当前 bot 账号身份；\
+                 查询参数：{\"op\":\"identity\"} 读当前 bot 账号身份；\
                  {\"op\":\"friends\",\"offset\":0,\"limit\":50} 列好友；\
                  {\"op\":\"contact\",\"user_id\":123456} 按精确 QQ 号读资料；\
                  {\"op\":\"groups\",\"offset\":0,\"limit\":50} 列群；\
@@ -699,7 +945,7 @@ impl NativeTaskHandler for NapCatContactsHandler {
         let operation = self.store.external_operation(operation_id)?;
         ensure!(
             operation.task_id == task.task_id
-                && operation.operation_name == "napcat.contacts.v1",
+                && operation.operation_name == self.surface.operation(),
             "original_operation_contract_mismatch"
         );
         if operation.state == OperationState::Resolved {
@@ -726,7 +972,7 @@ impl NativeTaskHandler for NapCatContactsHandler {
                     receipt_id: EntityId::new(),
                     operation_id: Some(operation_id),
                     attempt_id: Some(attempt.attempt_id),
-                    source_id: "napcat.contacts.recovery".into(),
+                    source_id: format!("{}.recovery", self.surface.kind()),
                     source_instance_id: self.store.capabilities.incarnation.to_string(),
                     source_event_key: Some(format!("controller-recovery:{}", attempt.attempt_id)),
                     producer_epoch: None,
@@ -1179,6 +1425,163 @@ mod tests {
                 .unwrap(),
         )
         .unwrap())
+    }
+
+    /// Conversation authority is derived from the exact sealed inbound
+    /// originals, not from a task memo: two speakers in one group authorize that
+    /// group only, and a rewritten input projection is rejected.
+    #[tokio::test]
+    async fn conversation_grants_come_from_originals_and_do_not_cross_audiences() -> Result<()> {
+        use shenko_channel_napcat::{NapCatChannel, QQ_SOURCE};
+        use shenko_types::channel::ChannelPlugin;
+        use shenko_types::inbox::{InboxEvent, InboxEventKind};
+
+        let dir = std::env::temp_dir().join(format!("shenko-conversation-auth-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+        let config = NapCatConfig { bot_qq: 10000, ..Default::default() };
+        let (client, _events, _actions) = NapCatClient::open_isolated(config.clone())?;
+        let client = Arc::new(client);
+        let channel = NapCatChannel::new(config.clone(), Arc::clone(&client));
+        let handler = NapCatContactsHandler::conversations(store.clone(), client);
+        let agent = EntityId::new();
+        install_subject_head(&store, agent, EntityId::new());
+        let (_head, mut step) = store.load_subject(agent)?;
+        let mut events = Vec::new();
+        for (message_id, sender) in [(41, 20001), (42, 20002)] {
+            let raw = json!({
+                "post_type": "message", "message_type": "group", "group_id": 7,
+                "self_id": 10000, "user_id": sender, "message_id": message_id,
+                "sender": {"user_id": sender, "nickname": "发言人"},
+                "message": "请读这个群的历史"
+            });
+            let envelope = channel.classify(QQ_SOURCE, &raw).context("inbound fixture classifies")?;
+            let event = InboxEvent {
+                event_id: EntityId::new(),
+                kind: InboxEventKind::Message,
+                source: QQ_SOURCE.into(),
+                payload: serde_json::to_value(envelope)?,
+                created_at: chrono::Utc::now(),
+            };
+            store.retain_inbox_event(agent, &event)?;
+            events.push(event);
+        }
+        // Subject steps batch every completed native tool. An unrelated result
+        // must not invalidate the two verified inbound grants in this step.
+        let (mut unrelated, _, _) = make_task(&handler)?;
+        unrelated.agent_id = agent;
+        unrelated.kind = "history.query".into();
+        unrelated.state = TaskState::Terminal { outcome_ref: unrelated.input_ref.clone() };
+        unrelated.terminal_at = Some(chrono::Utc::now());
+        let mut batch = WriteBatch::new();
+        batch.task_upserts.push(unrelated.clone());
+        store.commit(batch)?;
+        let unrelated_result = shenko_types::task::TaskResult {
+            schema_version: 1,
+            result_id: EntityId::new(),
+            task_id: unrelated.task_id,
+            task_revision: unrelated.task_revision,
+            task_record_revision: unrelated.record_revision,
+            invocation_id: EntityId::new(),
+            operation_id: EntityId::new(),
+            receipt_id: EntityId::new(),
+            outcome: shenko_types::task::TaskOutcome::Succeeded,
+            result: Some(json!({"status": "ok"})),
+            evidence_ref: unrelated.input_ref.clone(),
+            commit_ref: CommitRef::new(store.ledger.ledger_id(), LedgerSeq::ZERO),
+        };
+        // Native results use the internal bare T2 lane, not public envelope
+        // admission. Write the same durable shape as finalize_task.
+        rusqlite::Connection::open(dir.join("shenko.db"))?.execute(
+            "INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data)
+             VALUES(?1,?2,'task_result','native-child',0,?3)",
+            rusqlite::params![
+                unrelated_result.result_id.to_string(), agent.to_string(),
+                serde_json::to_string(&unrelated_result)?,
+            ],
+        )?;
+        let unrelated_event = store.inbox_event_original(agent, unrelated_result.result_id)?
+            .context("unrelated native result original is retained")?;
+        events.push(unrelated_event);
+        let seal_input = |events: &[InboxEvent]| -> Result<_> {
+            Ok(store.cas.seal_object(
+                &serde_json::to_vec(&json!({"step_id": step.step_id, "events": events}))?,
+                "application/json", "input_plans", "subject_step_input", 17,
+            )?.object)
+        };
+        step.input_plan_ref = Some(seal_input(&events)?);
+        let mut grants = Vec::new();
+        handler.step_grants(agent, &step, &mut grants, 0)?;
+        assert_eq!(grants.len(), 2);
+        let same_group = FrozenQuery::GroupHistory { group_id: 7, count: 20, message_seq: None };
+        let other_group = FrozenQuery::GroupHistory { group_id: 8, count: 20, message_seq: None };
+        let private = FrozenQuery::PrivateHistory { user_id: 20001, count: 20, message_seq: None };
+        assert!(grants.iter().all(|grant| grant.covers(&same_group)));
+        assert!(grants.iter().all(|grant| !grant.covers(&other_group) && !grant.covers(&private)));
+
+        let mut rewritten = events.clone();
+        rewritten[0].payload["message_id"] = json!("forged");
+        step.input_plan_ref = Some(seal_input(&rewritten)?);
+        let error = handler.step_grants(agent, &step, &mut Vec::new(), 0).unwrap_err();
+        assert!(error.to_string().contains("收件与原件不符"), "{error:#}");
+        Ok(())
+    }
+
+    /// A finite model child's conversation tool keeps the parent's delegation
+    /// and decision; the subtask id is not a new authority source.
+    #[tokio::test]
+    async fn conversation_authority_accepts_inherited_child_delegation() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-conversation-child-auth-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+        let (client, _events, _actions) = NapCatClient::open_isolated(NapCatConfig {
+            bot_qq: 10000,
+            ..Default::default()
+        })?;
+        let handler = NapCatContactsHandler::conversations(store.clone(), Arc::new(client));
+        let origin = EntityId::new();
+
+        let (mut parent, _, _) = make_task(&handler)?;
+        parent.kind = shenko_store::external::MODEL_CHILD_KIND.into();
+        parent.created_by_step_id = Some(origin);
+        let (mut child, child_claim, child_operation) = make_task(&handler)?;
+        child.agent_id = parent.agent_id;
+        child.kind = "napcat.conversations".into();
+        child.created_by_step_id = Some(origin);
+        child.owner = TaskOwner::Task { id: parent.task_id };
+        child.memos.insert("child_tool_parent".into(), json!(parent.task_id.to_string()));
+        let (mut direct, direct_claim, direct_operation) = make_task(&handler)?;
+        direct.agent_id = parent.agent_id;
+        direct.kind = "napcat.conversations".into();
+        direct.created_by_step_id = Some(origin);
+        direct.owner = TaskOwner::Task { id: EntityId::new() };
+        install_subject_head(&store, parent.agent_id, EntityId::new());
+        let mut batch = WriteBatch::new();
+        batch.task_upserts.extend([parent.clone(), child.clone(), direct.clone()]);
+        store.commit(batch)?;
+
+        let mut child_invocation = invocation(
+            child.clone(), child_claim, child_operation, json!({"op":"recent","count":20}),
+        );
+        child_invocation.authority = AuthorityRef {
+            delegation_id: parent.task_id,
+            delegation_revision: RecordRevision(parent.task_revision.0),
+            decision_ref: origin,
+        };
+        assert_eq!(handler.conversation_origin(&child_invocation)?, origin);
+        child_invocation.authority.delegation_id = child.task_id;
+        assert!(handler.conversation_origin(&child_invocation).is_err());
+
+        let mut direct_invocation = invocation(
+            direct.clone(), direct_claim, direct_operation, json!({"op":"recent","count":20}),
+        );
+        direct_invocation.authority = AuthorityRef {
+            delegation_id: direct.task_id,
+            delegation_revision: RecordRevision(direct.task_revision.0),
+            decision_ref: origin,
+        };
+        assert_eq!(handler.conversation_origin(&direct_invocation)?, origin);
+        Ok(())
     }
 
     /// An armed operation whose controller vanished between T1 and the wire

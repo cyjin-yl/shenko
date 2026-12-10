@@ -446,6 +446,7 @@ fn attach_wait(
     .unwrap();
     decision.output.controls.push(OutputControl {
         action_id,
+        tool_call: None,
         spans: vec![],
         action: OutputAction::SemanticWait {
             change: change.clone(),
@@ -2119,7 +2120,7 @@ fn channel_conversations_interleave_publications_with_recorded_message_times() -
         .find(|task| task.task_id == publication.intent_id.to_string())
         .context("the committed publication must have a task summary")?;
     let published = DateTime::parse_from_rfc3339(&task.created_at)?.to_utc();
-    let admit = |text: &str, at: chrono::DateTime<chrono::Utc>| -> Result<EntityId> {
+    let admit = |text: &str, at: chrono::DateTime<chrono::Utc>, stage: bool| -> Result<EntityId> {
         let event_id = EntityId::new();
         let envelope: ChannelEnvelope = serde_json::from_value(serde_json::json!({
             "schema_version": 1, "provider": "qq", "account": "qq:10001",
@@ -2133,6 +2134,10 @@ fn channel_conversations_interleave_publications_with_recorded_message_times() -
             event_id, kind: InboxEventKind::Message, payload: serde_json::to_value(envelope)?,
             created_at: at, source: "channel/qq".into(),
         };
+        let prior = store.conversation_inbox_revision(agent)?;
+        store.retain_inbox_event(agent, &event)?;
+        assert!(store.conversation_inbox_revision(agent)? > prior);
+        if !stage { return Ok(event_id); }
         let (head, planned) = store.load_subject(agent)?;
         store.stage_subject_inputs(&head, &planned, &[shenko_store::raw_session::SubjectHistoryInput {
             event_id, event_type: "user".into(),
@@ -2142,15 +2147,15 @@ fn channel_conversations_interleave_publications_with_recorded_message_times() -
     };
     // A delayed delivery can precede an already committed publication in
     // event time. The later message must follow that same publication.
-    let before = admit("较早的来信", published - Duration::seconds(1))?;
-    let after = admit("较后的来信", published + Duration::seconds(1))?;
+    let before = admit("较早的来信", published - Duration::seconds(1), true)?;
+    let after = admit("较后的来信", published + Duration::seconds(1), false)?;
     let expected = vec![before.to_string(), publication.intent_id.to_string(), after.to_string()];
     let messages = store.channel_conversation_messages(agent, 10)?;
     assert_eq!(messages.iter().map(|message| message.message_id.clone()).collect::<Vec<_>>(), expected);
     assert_eq!(messages.iter().map(|message| message.direction).collect::<Vec<_>>(),
         vec!["unknown", "outbound", "unknown"],
         "historical envelopes without ownership facts do not assert a counterpart");
-    assert!(messages.iter().all(|message| message.thread_key == "qq:10001|group|123456789"));
+    assert!(messages.iter().all(|message| message.thread_key == r#"["qq","qq:10001",null,"group","123456789"]"#));
     drop(store);
     let reopened = Store::open(dir.join("head.db"), dir.join("cas")).unwrap();
     assert_eq!(reopened.channel_conversation_messages(agent, 10)?.into_iter()
@@ -2579,6 +2584,7 @@ fn armed_publication_survives_a_real_process_death_without_a_second_send() -> Re
     }
 
     let (dir, store, agent) = initialized_subject();
+    let (publication_head, _) = store.load_subject(agent)?;
     store.start_subject_dispatcher().unwrap();
     let intent = publication_intent();
     let intent_id = intent.intent_id;
@@ -2632,6 +2638,21 @@ fn armed_publication_survives_a_real_process_death_without_a_second_send() -> Re
     assert_eq!(operation.effect_status, EffectStatus::Unknown);
     assert_eq!(operation.outcome, None);
     assert_eq!(publication_state(&store, intent_id), "unknown");
+    let publication_receipt_facts = |store: &Store| -> Result<Vec<serde_json::Value>> {
+        Ok(store
+            .branch_history_range(
+                shenko_types::ids::EntityId(publication_head.branch_id.0),
+                0,
+                i64::MAX,
+            )?
+            .into_iter()
+            .filter(|event| event.event_type == "tool_result")
+            .filter_map(|event| serde_json::from_str::<serde_json::Value>(&event.data).ok())
+            .filter(|fact| fact["evidence"]["kind"] == "publication_receipt")
+            .collect())
+    };
+    assert!(publication_receipt_facts(&store)?.is_empty(),
+        "a reconciling operation is not a resolved publication receipt");
     let attempt = store
         .external_operation_attempts(intent_id)
         .unwrap()
@@ -2665,6 +2686,10 @@ fn armed_publication_survives_a_real_process_death_without_a_second_send() -> Re
     assert_eq!(operation.state, OperationState::Resolved);
     assert_eq!(operation.effect_status, EffectStatus::Complete);
     assert_eq!(publication_state(&store, intent_id), "settled");
+    let receipt_facts = publication_receipt_facts(&store)?;
+    assert_eq!(receipt_facts.len(), 1,
+        "the resolved publication has one receipt fact");
+    assert_eq!(receipt_facts[0]["evidence"]["kind"], "publication_receipt");
     assert_eq!(
         store
             .committed_intent(intent_id)
@@ -3060,8 +3085,9 @@ fn channel_conversation_reads_staged_messages_and_hides_publication_echoes() -> 
 
     let rows: Vec<_> = all_rows
         .iter()
-        .filter(|row| row.thread_key == "qq:10001|group|123456789")
+        .filter(|row| row.thread_key == r#"["qq","qq:10001",null,"group","123456789"]"#)
         .collect();
+    assert!(!rows.iter().any(|row| row.message_id == other_provider.event_id.to_string()));
     let lines: Vec<_> = rows.iter().map(|row| (row.direction, row.text.as_str())).collect();
     assert!(lines.contains(&("inbound", "有人在吗")), "{lines:?}");
     assert!(lines.contains(&("own", "手机上补一句")), "{lines:?}");
@@ -3427,6 +3453,78 @@ fn canonical_s1_capacity_is_local_to_captured_rows_and_retains_the_decision() ->
             |row| row.get::<_, String>(0))?)?;
         assert_eq!(applied["committed_at"], serde_json::to_value(receipt.commit_ref)?);
         assert_eq!(applied["transition_ref"], serde_json::to_value(reference)?);
+        assert!(source.control_admission_applied_here(&grant.admission)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn chosen_s1_recovers_with_typed_and_legacy_root_predecessors() -> Result<()> {
+    use shenko_store::ControlRecoveryOutcome;
+    use shenko_types::{authority::CommitAuthorityGrant, ids::EntityId, object::Digest};
+
+    for legacy_root in [false, true] {
+        let installation = tempfile::tempdir()?;
+        let dir = installation.path();
+        let source = Arc::new(Store::open(dir.join("head.db"), dir.join("cas"))?);
+        let agent = initialize_subject_in(&source, b"chosen S1 predecessor recovery");
+        let chosen = canonical_source(&source, agent, true)?;
+        let (head, planned) = source.load_subject(agent)?;
+        let legacy_predecessor = if legacy_root {
+            let root = source.prepare_control_predecessor(&head)?;
+            let mut legacy: serde_json::Value = serde_json::from_slice(&source.cas.read_object(&root.digest)?)?;
+            let tree = legacy.as_object_mut().context("predecessor root")?
+                .remove("inventory").context("paged inventory")?;
+            let tree: shenko_types::object::ObjectRef = serde_json::from_value(tree)?;
+            let page: serde_json::Value = serde_json::from_slice(&source.cas.read_object(&tree.digest)?)?;
+            let mut listed: Vec<Digest> = serde_json::from_value(page["entries"].clone())?;
+            listed.sort();
+            legacy["object_inventory"] = serde_json::to_value(&listed)?;
+            legacy["schema_version"] = 2.into();
+            legacy.as_object_mut().unwrap().remove("object_inventory");
+            legacy["schema_version"] = 1.into();
+            legacy["manifest"]["schema"] = 12.into();
+            legacy["manifest"]["fact_classes"].as_array_mut().context("predecessor fact classes")?
+                .retain(|class| !matches!(class.as_str(), Some(
+                    "evidence_receipt_conflicts" | "cognitive_root_nodes" | "cognitive_root_requests"
+                    | "cognitive_root_effects" | "cognitive_root_applications"
+                )));
+            Some(source.cas.seal_object(&serde_json::to_vec(&legacy)?, "application/json",
+                "commit-authority", "store-control-predecessor", 1)?.object)
+        } else { None };
+        let result = recorded_result(&source, &head, planned)?;
+        let next = EntityId::new();
+        let step = committed_candidate(&source, result, next);
+        let error = source.commit_step_and_advance_head(&step, &head, next).unwrap_err();
+        assert!(error.to_string().contains("fixture lost chosen reply"), "{error}");
+        assert_eq!(serde_json::to_value(source.load_subject(agent)?.0)?, serde_json::to_value(&head)?);
+        assert!(source.get_step(&head.branch_id, next)?.is_none());
+
+        let mut grant = chosen.lock().clone().context("retained chosen S1 grant")?;
+        if let Some(predecessor) = legacy_predecessor {
+            let original_ref = &grant.admission.payload_ref;
+            let mut envelope: serde_json::Value = serde_json::from_slice(
+                &source.cas.read_object(&original_ref.digest)?)?;
+            assert_eq!(envelope["action"]["kind"], "subject.step_commit");
+            envelope["predecessor_ref"] = serde_json::to_value(&predecessor)?;
+            let payload_ref = source.cas.seal_object(&serde_json::to_vec(&envelope)?,
+                &original_ref.media_type, &original_ref.store_namespace,
+                &original_ref.codec.name, original_ref.codec.major)?.object;
+            grant = CommitAuthorityGrant {
+                admission: shenko_types::authority::CommitAdmission {
+                    payload_ref, ..grant.admission.clone()
+                },
+                ..grant
+            };
+            *chosen.lock() = Some(grant.clone());
+        }
+        let objects = source.admission_objects(&grant.admission.payload_ref)?;
+        assert_eq!(source.recover_control_admission(&grant, &objects, true)?,
+            ControlRecoveryOutcome::RecoveredCanonical);
+        let (advanced, successor) = source.load_subject(agent)?;
+        assert_eq!(advanced.committed_step_no, 1);
+        assert_eq!(advanced.committed_step_id, Some(step.step_id));
+        assert_eq!(successor.step_id, next);
         assert!(source.control_admission_applied_here(&grant.admission)?);
     }
     Ok(())
@@ -4111,7 +4209,7 @@ fn canonical_direct_native_chain_retains_original_e1_and_only_one_effect() -> Re
     let arm_objects = source.admission_objects(&arm.admission.payload_ref)?;
     let envelope: serde_json::Value = serde_json::from_slice(&source.cas.read_object(&arm.admission.payload_ref.digest)?)?;
     let arm_ref: ObjectRef = serde_json::from_value(envelope["action"]["transition_ref"].clone())?;
-    assert_eq!(arm_ref.codec.major, 6);
+    assert_eq!(arm_ref.codec.major, 8);
     // Independent receivers preserve each refused chosen fact. A concurrent
     // logical-key collision and a JSON UUID alias under another physical PK
     // must both invalidate absence; neither failure is repaired for reuse.
@@ -4385,7 +4483,7 @@ fn canonical_direct_native_chain_retains_original_e1_and_only_one_effect() -> Re
     let delayed_arm = chosen()?;
     let envelope: serde_json::Value = serde_json::from_slice(&reopened.cas.read_object(&delayed_arm.admission.payload_ref.digest)?)?;
     let delayed_ref: ObjectRef = serde_json::from_value(envelope["action"]["transition_ref"].clone())?;
-    assert_eq!(delayed_ref.codec.major, 6);
+    assert_eq!(delayed_ref.codec, arm_ref.codec);
     let original_path = reopened.cas.verified_object_path(&implementation_object)?;
     let saved_path = dir.join("temporarily-unavailable-implementation");
     std::fs::rename(&original_path, &saved_path)?;
@@ -5121,7 +5219,7 @@ fn s1_dialogue_inbox_decode_failure_rolls_back_ordinary_and_captured_writes() ->
                 intent_id: EntityId::new(), target_task_id, message: message.into(),
                 in_reply_to: None, direction: DialogueDirection::ToChild,
             };
-            decision.output.controls.push(OutputControl {
+            decision.output.controls.push(OutputControl { tool_call: None,
                 action_id: intent.intent_id, spans: vec![],
                 action: OutputAction::Dialogue { spec: DialogueSpec {
                     target_task_id, message: message.into(), in_reply_to: None,
@@ -5271,6 +5369,46 @@ fn s1_dialogue_inbox_decode_failure_rolls_back_ordinary_and_captured_writes() ->
 }
 
 #[test]
+fn live_replay_skips_previous_step_parts_until_the_current_step_has_output() -> Result<()> {
+    use shenko_store::output_parts::{OutputPart, OutputPartKind};
+    use shenko_types::ids::EntityId;
+
+    let (_dir, store, agent) = initialized_subject();
+    let (head, _step) = store.load_subject(agent)?;
+    let request = EntityId::new();
+    let attempt = EntityId::new();
+    let stream = EntityId::new();
+    let append = |message, text: &str, chunk_seq| {
+        store.append_output_part(agent, &OutputPart {
+            stream_id: stream,
+            request_id: request,
+            attempt_id: attempt,
+            message_id: message,
+            part_id: format!("text/{chunk_seq}"),
+            part_revision: "1".into(),
+            chunk_seq,
+            content: text.into(),
+            kind: OutputPartKind::PublicText,
+            terminal: false,
+        })
+    };
+
+    append(EntityId::new(), "previous step", 0)?;
+    let start = store.live_output_replay_start(agent)?.expect("replay cursor");
+    assert!(store.output_parts_after(agent, Some(&start), 10)?.is_empty(),
+        "a new connection must not receive fragments from the previous step");
+
+    append(head.next_step_id, "current step", 0)?;
+    let start = store.live_output_replay_start(agent)?.expect("replay cursor");
+    let parts = store.output_parts_after(agent, Some(&start), 10)?;
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].part.message_id, head.next_step_id);
+    assert_eq!(parts[0].part.content, "current step");
+    assert!(store.output_parts_after(agent, Some(&(&parts[0]).into()), 10)?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn branch_fork_preserves_committed_lineage_monotonic_steps_dispositions_and_inspect() -> Result<()> {
     use shenko_store::output_parts::{OutputPart, OutputPartKind};
     use shenko_types::{
@@ -5371,7 +5509,8 @@ fn branch_fork_preserves_committed_lineage_monotonic_steps_dispositions_and_insp
         },
         "payload": {
             "system_prompt": "SYSTEM FRAME TEST",
-            "messages": [{"role": "user", "parts": [{"text": "S0 CONTEXT PROMPT"}]}],
+            "messages": [{"role": "user", "parts": [{"text": "S0 CONTEXT PROMPT"}]},
+                         {"role": "assistant", "parts": [{"text": "a".repeat(8 * 1024 * 1024)}]}],
             "max_tokens": 4096,
             "tools": []
         }
@@ -5395,7 +5534,7 @@ fn branch_fork_preserves_committed_lineage_monotonic_steps_dispositions_and_insp
     let sse_raw = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"思考过程A\"}}]}\ndata: [DONE]\n";
     let outcome = SubjectModelOutcome {
         schema_version: 2,
-        request_id: req_id,
+        tool_calls: vec![], request_id: req_id,
         result_ref: res_ref.clone(),
         stop_reason: "stop".into(),
         raw_response: sse_raw.into(),
@@ -5432,7 +5571,7 @@ fn branch_fork_preserves_committed_lineage_monotonic_steps_dispositions_and_insp
         schema_version: shenko_store::channel::DECISION_SCHEMA_VERSION,
         step_id: step1.step_id,
         output: ParsedOutput {
-            schema_version: shenko_store::channel::OUTPUT_SCHEMA_VERSION,
+            direct_input_ids: Vec::new(), schema_version: shenko_store::channel::OUTPUT_SCHEMA_VERSION,
             step_id: step1.step_id,
             raw_ref: res_ref.clone(),
             text: out_text.into(),
@@ -5558,7 +5697,7 @@ fn branch_fork_preserves_committed_lineage_monotonic_steps_dispositions_and_insp
     let child_out_ref = store.cas.seal_object(
         &serde_json::to_vec(&SubjectModelOutcome {
             schema_version: 2,
-            request_id: child_req,
+            tool_calls: vec![], request_id: child_req,
             result_ref: child_res_ref.clone(),
             stop_reason: "end_turn".into(),
             raw_response: r#"{"stop_reason":"end_turn"}"#.into(),
@@ -5588,7 +5727,7 @@ fn branch_fork_preserves_committed_lineage_monotonic_steps_dispositions_and_insp
     assert_eq!(inspect.inputs.len(), 1);
     assert_eq!(inspect.inputs[0].preview, "你好..");
     assert!(inspect.system_prompts.iter().any(|p| p.kind == "system_prompt" && p.text == "SYSTEM FRAME TEST"));
-    assert!(inspect.system_prompts.iter().any(|p| p.kind == "step_context" && p.text == "S0 CONTEXT PROMPT"));
+    assert!(!inspect.system_prompts.iter().any(|p| p.kind == "step_context" && p.text == "S0 CONTEXT PROMPT"), "codec 12 did not record the source of this user message");
     assert!(inspect.committed_at.is_some());
     assert!(store.step_timestamps(step1.step_id)?.and_then(|(_, c)| c).is_some());
     Ok(())

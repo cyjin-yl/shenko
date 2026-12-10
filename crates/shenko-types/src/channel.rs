@@ -632,7 +632,7 @@ pub trait ChannelPlugin: Send + Sync {
     fn resolve_reply(&self, kind: &str, id: &str) -> Option<PublicationTarget>;
 
     /// Describe the platform action for a sealed target.
-    fn describe(&self, target: &PublicationTarget) -> Result<ChannelDispatch, ChannelError>;
+    fn describe(&self, target: &PublicationTarget, content: &str) -> Result<ChannelDispatch, ChannelError>;
 
     /// Execute one described action and return the provider's answer.
     ///
@@ -910,13 +910,16 @@ impl InstalledChannel {
 
     /// Describe one sealed target. A displaced generation is a deterministic
     /// refusal before any platform action exists.
-    pub fn describe(&self, target: &PublicationTarget) -> Result<ChannelDispatch, ChannelError> {
+    pub fn describe(&self, target: &PublicationTarget, content: &str) -> Result<ChannelDispatch, ChannelError> {
         self.ensure_bound()
             .map_err(|error| ChannelError::GenerationRefused {
                 channel: self.plugin.channel_id().to_string(),
                 detail: error.to_string(),
             })?;
-        self.plugin.describe(target)
+        if target.reply_to_message_id.is_some() && !self.plugin.capabilities().message_reference {
+            return Err(ChannelError::Rejected { channel: target.channel.clone(), detail: "此渠道不能引用指定消息".into() });
+        }
+        self.plugin.describe(target, content)
     }
 
     /// Execute one described action. The generation is proven before the
@@ -1688,6 +1691,7 @@ mod tests {
                 thread: false,
                 guild_channel: false,
                 rich_text: false,
+                message_reference: false,
                 attachments: false,
                 edit: false,
                 retract: false,
@@ -1726,7 +1730,7 @@ mod tests {
             ))
         }
 
-        fn describe(&self, target: &PublicationTarget) -> Result<ChannelDispatch, ChannelError> {
+        fn describe(&self, target: &PublicationTarget, _content: &str) -> Result<ChannelDispatch, ChannelError> {
             Ok(ChannelDispatch {
                 channel: self.channel.to_string(),
                 action: ChannelAction::Send,
@@ -1928,7 +1932,7 @@ mod tests {
             Err(ChannelBindingError::StaleGeneration { .. })
         ));
         assert!(matches!(
-            handle.describe(&target()),
+            handle.describe(&target(), "test"),
             Err(ChannelError::GenerationRefused { .. })
         ));
         assert!(
@@ -1972,7 +1976,7 @@ mod tests {
             Err(ChannelBindingError::ForeignPlugin { .. })
         ));
         assert!(matches!(
-            handle.describe(&target()),
+            handle.describe(&target(), "test"),
             Err(ChannelError::GenerationRefused { .. })
         ));
         assert_eq!(original.dispatches(), 0);

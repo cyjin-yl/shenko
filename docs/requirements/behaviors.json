@@ -2,7 +2,7 @@
   "schema_version": 3,
   "spec_version": "0.6.2",
   "spec_path": "docs/INDEX.md",
-  "count": 70,
+  "count": 75,
   "items": [
     {
       "id": "B01",
@@ -1825,6 +1825,76 @@
       "source_row": "| B70 有时效的能力披露 | R172 / REF-DESIGN | [§58.7](#spec-58-7) 能力目录、工具披露与封存材料共用有来源的能力读模型，分别表达契约声明、实际安装以及节点当前可达性。 | S58-13, S58-14 |",
       "source_path": "docs/specs/self-observation-and-policy.md",
       "source_anchor": "spec-58-behaviors"
+    },
+    {
+      "id": "B71",
+      "title": "原生调用到持久意图的一致性",
+      "refs": "R173 / REF-DESIGN",
+      "contract": "[§59.1](#spec-59-1) 原生工具调用从 S0 声明到 S1 动作和持久意图使用同一身份与类型语义，非法或重复结果在提交前进入可纠正路径。",
+      "verification": "S59-01",
+      "status": "已规定，待运行验证",
+      "requirements": [
+        "R173"
+      ],
+      "source_row": "| B71 原生调用到持久意图的一致性 | R173 / REF-DESIGN | [§59.1](#spec-59-1) 原生工具调用从 S0 声明到 S1 动作和持久意图使用同一身份与类型语义，非法或重复结果在提交前进入可纠正路径。 | S59-01 |",
+      "source_path": "docs/specs/subject-runtime.md",
+      "source_anchor": "spec-59-behaviors"
+    },
+    {
+      "id": "B72",
+      "title": "原身份恢复与实现稳定性",
+      "refs": "R174 / REF-DESIGN",
+      "contract": "[§59.2](#spec-59-2) 丢失派发与未物化决策能够沿原身份自动核对恢复，冻结实现不因注册 epoch 变化而失效。",
+      "verification": "S59-02",
+      "status": "已规定，待运行验证",
+      "requirements": [
+        "R174"
+      ],
+      "source_row": "| B72 原身份恢复与实现稳定性 | R174 / REF-DESIGN | [§59.2](#spec-59-2) 丢失派发与未物化决策能够沿原身份自动核对恢复，冻结实现不因注册 epoch 变化而失效。 | S59-02 |",
+      "source_path": "docs/specs/subject-runtime.md",
+      "source_anchor": "spec-59-behaviors"
+    },
+    {
+      "id": "B73",
+      "title": "渠道原件与受众授权",
+      "refs": "R175 / REF-DESIGN",
+      "contract": "[§60](#spec-60-1) 渠道发送与跨会话历史读取以核实的原消息和会话授权为边界，工具续步不得扩大范围。",
+      "verification": "S60-01",
+      "status": "已规定，待运行验证",
+      "requirements": [
+        "R175"
+      ],
+      "source_row": "| B73 渠道原件与受众授权 | R175 / REF-DESIGN | [§60](#spec-60-1) 渠道发送与跨会话历史读取以核实的原消息和会话授权为边界，工具续步不得扩大范围。 | S60-01 |",
+      "source_path": "docs/specs/channels.md",
+      "source_anchor": "spec-60-behaviors"
+    },
+    {
+      "id": "B74",
+      "title": "节点私有端点配置",
+      "refs": "R176 / REF-DESIGN",
+      "contract": "[§61.1](#spec-61-1) 推理端点凭据作为节点私有配置安全保存和读取，不依赖 HOME/XDG，也不把秘密放进浏览器状态。",
+      "verification": "S61-01",
+      "status": "已规定，待运行验证",
+      "requirements": [
+        "R176"
+      ],
+      "source_row": "| B74 节点私有端点配置 | R176 / REF-DESIGN | [§61.1](#spec-61-1) 推理端点凭据作为节点私有配置安全保存和读取，不依赖 HOME/XDG，也不把秘密放进浏览器状态。 | S61-01 |",
+      "source_path": "docs/specs/web-interface.md",
+      "source_anchor": "spec-61-behaviors"
+    },
+    {
+      "id": "B75",
+      "title": "幂等而有限的重连读取",
+      "refs": "R177 / REF-DESIGN",
+      "contract": "[§61.2](#spec-61-2) 网页重连和重放按持久身份幂等，读取失败保持有界且不扩大授权。",
+      "verification": "S61-02",
+      "status": "已规定，待运行验证",
+      "requirements": [
+        "R177"
+      ],
+      "source_row": "| B75 幂等而有限的重连读取 | R177 / REF-DESIGN | [§61.2](#spec-61-2) 网页重连和重放按持久身份幂等，读取失败保持有界且不扩大授权。 | S61-02 |",
+      "source_path": "docs/specs/web-interface.md",
+      "source_anchor": "spec-61-behaviors"
     }
   ],
   "contract_manifest": "docs/contracts.json"

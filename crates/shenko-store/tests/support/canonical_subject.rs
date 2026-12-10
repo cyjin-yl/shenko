@@ -94,7 +94,7 @@ pub fn recorded_result_with_docket(
             .seal_object(
                 &serde_json::to_vec(&shenko_types::subject::SubjectModelOutcome {
                     schema_version: 2,
-                    request_id: step.active_request_id.unwrap(),
+                    tool_calls: vec![], request_id: step.active_request_id.unwrap(),
                     result_ref: step.model_result_ref.clone().unwrap(),
                     stop_reason: "end_turn".into(),
                     raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(),
@@ -125,7 +125,7 @@ pub fn committed_candidate_with(
     let decision = StepDecision {
         schema_version: 8,
         output: shenko_types::output::ParsedOutput {
-            schema_version: 5,
+            direct_input_ids: Vec::new(), schema_version: 5,
             step_id: step.step_id,
             raw_ref: step.model_result_ref.clone().unwrap(),
             text: "继续先前关注".into(),

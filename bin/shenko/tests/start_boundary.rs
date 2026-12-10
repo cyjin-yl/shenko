@@ -28,6 +28,9 @@ fn command(root: &Path, log_level: &str) -> Command {
     command
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        // The endpoints surface keeps its private keys under the node's own
+        // config directory; a sanitized process has to name one.
+        .env("XDG_CONFIG_HOME", root.join("xdg-config"))
         .arg("--data-dir")
         .arg(root)
         .arg("--log")
@@ -264,6 +267,18 @@ impl Observer {
                         let original = logs.join("inference-cancelled.txt");
                         if !original.exists() { fs::write(original, ending)?; }
                         inference_closed.send(ending)?;
+                    } else if headers.starts_with("GET /metrics ") {
+                        // This journey isolates request recovery, not the
+                        // broker's unknown-capacity cautious startup. Publish
+                        // real KV geometry so the recovered Unknown charge does
+                        // not turn the fixture into a permanent one-slot domain.
+                        let body = concat!(
+                            "# HELP vllm:cache_config_info Information of the LLMEngine CacheConfig\n",
+                            "# TYPE vllm:cache_config_info gauge\n",
+                            "vllm:cache_config_info{block_size=\"16\",enable_prefix_caching=\"True\",num_gpu_blocks=\"1024\"} 1.0\n",
+                        );
+                        let response = format!("HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                        stream.write_all(response.as_bytes())?;
                     } else {
                         stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")?;
                     }
@@ -602,9 +617,9 @@ fn journey(root: &Path) -> Result<()> {
     drop(reopened);
 
     let agent: EntityId = first["subject_id"].as_str().context("subject identity")?.parse()?;
-    let (request_id, attempt_id, terminal_ref) = {
+    let (request_id, attempt_id, terminal_ref, step_id, committed_step_no) = {
         let store = Arc::new(shenko_store::Store::open(data_dir.join("shenko.db"), data_dir.join("cas"))?);
-        let (_, step) = store.load_subject(agent)?;
+        let (head, step) = store.load_subject(agent)?;
         ensure!(step.state == shenko_types::subject::SubjectStepState::AwaitingModel,
             "shutdown manufactured a committed decision for the held generation");
         let request_id = step.active_request_id.context("held request identity")?;
@@ -623,27 +638,53 @@ fn journey(root: &Path) -> Result<()> {
             "request_id":request_id,"attempt_id":attempt.attempt_id,"termination":result.termination,
             "recovered_compute_debt":handle.active_count(),"remote_stopped":false,"result_ref":result_ref,
         }))?)?;
-        (request_id, attempt.attempt_id, result_ref)
+        (request_id, attempt.attempt_id, result_ref, step.step_id, head.committed_step_no)
     };
 
-    // Reopen the exact uncertain request, with its original identity and
-    // physical debt already restored. The UI remains available and blocked;
-    // no replacement generation or S1 is invented by process restart.
+    // Reopen the exact uncertain request with its original identity and physical
+    // debt restored. The runtime checks the original receipts before admitting a
+    // replacement request, which must keep the same sealed step while using a
+    // new request identity; the original attempt and Unknown result stay immutable.
     let mut reopened = start(root, &data_dir, port, None, observer.address, "unknown-reopened")?;
-    ready(&mut reopened, port).with_context(|| runtime_log(root, "unknown-reopened"))?;
-    let blocked = wait_for_self(&mut reopened, port, Duration::from_secs(10), Some("blocked"))
+    let reopened_self = ready(&mut reopened, port)
         .with_context(|| runtime_log(root, "unknown-reopened"))?;
-    ensure!(blocked["subject_id"] == first["subject_id"]);
-    ensure!(blocked["blocked_reason"].is_string());
-    ensure!(observer.requests.try_recv().is_err(), "unknown generation was replayed");
+    ensure!(reopened_self["subject_id"] == first["subject_id"]);
+    let body = observer
+        .requests
+        .recv_timeout(Duration::from_secs(90))
+        .context("reopened subject did not admit the reconciled replacement request")
+        .with_context(|| runtime_log(root, "unknown-reopened"))?;
+    let request: Value = serde_json::from_slice(&body)?;
+    ensure!(
+        request["model"] == "dispatch-observer" && request["stream"] == true,
+        "reopen did not admit the actual local-provider HTTP request"
+    );
+    let replacement_request_id = {
+        let store = shenko_store::Store::open(data_dir.join("shenko.db"), data_dir.join("cas"))?;
+        let (head, step) = store.load_subject(agent)?;
+        ensure!(step.step_id == step_id, "Unknown recovery opened a different subject step");
+        ensure!(step.state == shenko_types::subject::SubjectStepState::AwaitingModel,
+            "replacement request did not remain in the original sealed step");
+        ensure!(head.committed_step_no == committed_step_no,
+            "Unknown recovery manufactured a committed S1");
+        let replacement = step.active_request_id.context("replacement request identity")?;
+        ensure!(replacement != request_id, "Unknown recovery reused the spent request identity");
+        replacement
+    };
+    ensure!(observer.closed_inference.try_recv().is_err(), "replacement peer closed before SIGINT");
     reopened
         .stop()
+        .with_context(|| runtime_log(root, "unknown-reopened"))?;
+    observer.closed_inference.recv_timeout(Duration::from_secs(5))
         .with_context(|| runtime_log(root, "unknown-reopened"))?;
     drop(reopened);
     let store = shenko_store::Store::open(data_dir.join("shenko.db"), data_dir.join("cas"))?;
     let attempt = store.subject_request_attempt(request_id)?.context("original attempt disappeared")?;
     ensure!(attempt.attempt_id == attempt_id && attempt.terminal.and_then(|terminal| terminal.result_ref) == Some(terminal_ref));
-    ensure!(observer.requests.try_recv().is_err(), "Unknown shutdown request was resent during reopen");
+    let replacement = store.subject_request_attempt(replacement_request_id)?
+        .context("replacement attempt disappeared")?;
+    ensure!(replacement.attempt_id != attempt_id, "replacement reused the original attempt");
+    ensure!(observer.requests.try_recv().is_err(), "Unknown shutdown admitted another request during reopen");
     drop(store);
     recovery_stop_during_owned_teardown(root, port, &observer)
         .with_context(|| runtime_log(root, "recovery-stopped"))?;

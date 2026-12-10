@@ -277,6 +277,7 @@ impl ChannelPlugin for QqOfficialChannel {
             thread: false,
             guild_channel: true,
             rich_text: true,
+            message_reference: false,
             attachments: true,
             // The official platform has no message-edit endpoint: its API
             // index offers send, retract and media upload for private and
@@ -404,7 +405,7 @@ impl ChannelPlugin for QqOfficialChannel {
         Some(target)
     }
 
-    fn describe(&self, target: &PublicationTarget) -> Result<ChannelDispatch, ChannelError> {
+    fn describe(&self, target: &PublicationTarget, _content: &str) -> Result<ChannelDispatch, ChannelError> {
         if target.channel != QQ_OFFICIAL_CHANNEL_ID {
             return Err(ChannelError::UnsupportedTarget {
                 channel: target.channel.clone(),

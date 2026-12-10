@@ -88,6 +88,18 @@ impl Sandbox {
         supervisor
             .spawn(NativeTaskHandlerPlugin, Arc::clone(&handler))
             .await?;
+        // A generic task is dispatched only against the exact registration
+        // that accepted the handler, so it carries that registered identity
+        // rather than the descriptor read before installation.
+        let implementation = native
+            .installed_descriptors()
+            .into_iter()
+            .find(|registered| {
+                registered.kind == descriptor.kind
+                    && registered.definition_version == descriptor.definition_version
+            })
+            .context("the directory is registered")?
+            .implementation_ref;
         // Recovery checks the real dispatcher owner even when this
         // installation has no finite work yet.
         store.start_subject_dispatcher()?;
@@ -98,7 +110,7 @@ impl Sandbox {
             agent,
             supervisor,
             native,
-            implementation: descriptor.implementation_ref,
+            implementation,
         })
     }
 

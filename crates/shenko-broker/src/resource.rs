@@ -646,6 +646,29 @@ impl ResourceDomainRegistry {
         Ok(())
     }
 
+    /// 旧端点只登记资源归属。没有运行时的域可以保留债务，不能派发。
+    pub fn bind_recovery_origin(&self, origin: &str, id: &str) -> anyhow::Result<()> {
+        let url = reqwest::Url::parse(origin)?;
+        anyhow::ensure!(matches!(url.scheme(), "http" | "https") && url.host().is_some()
+            && url.username().is_empty() && url.password().is_none() && url.query().is_none()
+            && url.fragment().is_none() && !id.trim().is_empty(), "invalid recovery origin or domain");
+        if let Some(existing) = self.domain_for_alias(origin) {
+            anyhow::ensure!(existing.identity().domain_id == id, "recovery mapping conflicts with installed domain");
+            return Ok(());
+        }
+        if self.domain(id).is_none() {
+            self.register(ResourceDomain::new(ResourceDomainIdentity {
+                domain_id: id.into(), engine_identity: id.into(), engine_incarnation: None, epoch: 1,
+            }, 0, CapacityProvenance::Unknown, None, CapacityProvenance::Unknown))?;
+        }
+        self.bind_alias(origin, id)
+    }
+
+    pub(crate) fn domain_for_alias(&self, origin: &str) -> Option<Arc<ResourceDomain>> {
+        let id = self.aliases.read().get(origin)?.clone();
+        self.domain(&id)
+    }
+
     pub fn aliases(&self) -> Vec<(String, String)> {
         self.aliases.read().iter().map(|(alias, domain)| (alias.clone(), domain.clone())).collect()
     }

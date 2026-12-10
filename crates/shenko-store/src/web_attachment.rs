@@ -65,6 +65,16 @@ impl WebAttachment {
     }
 }
 
+/// 只识别浏览器可内联显示的栅格图像签名。
+pub fn raster_media_type(head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") { Some("image/png") }
+    else if head.starts_with(&[0xff, 0xd8, 0xff]) { Some("image/jpeg") }
+    else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") { Some("image/gif") }
+    else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP") { Some("image/webp") }
+    else if matches!(head.get(4..12), Some(b"ftypavif" | b"ftypavis")) { Some("image/avif") }
+    else { None }
+}
+
 fn valid_media_type(value: &str) -> bool {
     let Some((kind, sub)) = value.split_once('/') else { return false };
     let token = |part: &str| {

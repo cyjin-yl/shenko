@@ -128,7 +128,7 @@ pub struct SelfAnchor {
 }
 
 /// A target whose facts a self-knowledge answer may use.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SelfTarget {
     #[default]

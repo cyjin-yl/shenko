@@ -322,6 +322,15 @@ WebUI 通道的 `PublicationTarget` 指向浏览器会话而非外部 IM 平台�
 
 <!-- /migrated-contract: SPEC:57.4 -->
 
+<a id="spec-57-16"></a>
+### 57.16 原生渠道工具与会话参与（2026-12-03）
+
+本节是新封存决定的现行读法，明确取代 [§57.4](#spec-57-4) 中“内核回复动词仍是 `[reply:kind:id]`”与“主动外发无需入站触发”两条对新决定的约束：原生渠道工具使用本轮封存的 `reply_to_message_id`，`speak` 必须依据本轮收到的新发言。已封存的旧决定仍按其版本读取，不改写历史。
+
+2026-12-03 起，S2 持续主体在 S0 收到各已安装渠道的原生工具声明。NapCat 的 `id` 指群或私聊会话，`reply_to_message_id` 指同一账号和会话内的原消息。T1 封存出站段，连接器查证原件后发送，E1 保存新消息的平台 ID。已封存的旧决定按其版本读取。
+
+主体可用 `participation` 引用真实入站 `event_id`。`listen` 也可援引这次 S0 以前、在该分支可见的历史发言。`speak` 须依据本轮收到的新发言。决定保留原件和理由。生效范围由原信封确定。`listen` 持续接收输入，在 T1 拦住这个会话的新发送，直到新的参与决定生效。主体自行判断话语的对象与含义。
+
 <a id="spec-57-15"></a>
 <!-- migrated-contract: SPEC:57.15 -->
 ## 57.15 通道优先级的现行读法（2026-11-09）
@@ -557,3 +566,31 @@ bind no socket.
   reopen idempotence ([record](../evidence/encounter-lan-receive-20261202/README.md)).
   No product Shenko announces its card yet, so two real subjects have not met.
   How a real model reacts to the staged card has not been observed.
+
+<a id="spec-60-1"></a>
+## 60 渠道原件与会话读取授权
+
+原生渠道工具把账号、会话和原消息身份封存为发送目标。连接器在 T1 发送边界核对原消息仍属于该账号和会话；原件缺失、受众变化或无法确定时拒绝发送，不根据任务自述补造授权。
+
+跨会话历史读取必须沿已经核实的入站消息取得账号与管理员授权，并在工具续步中携带和重新核验同一范围。读取结果、recent 列表和后续分页不能扩大原授权；不同群或私聊之间不共享受众。`napcat-cli` 只提供第二个接收 source，没有 OneBot action transport 时不得广告发送能力。
+
+<a id="spec-60-requirements"></a>
+## 需求追踪
+
+| ID | 一句需求 | 正文落点 | 来源与行为 |
+| --- | --- | --- | --- |
+| R175 | 渠道发送与跨会话历史读取以核实的原消息和会话授权为边界，工具续步不得扩大范围。 | [§60](#spec-60-1) | REF-DESIGN / B73 |
+
+<a id="spec-60-behaviors"></a>
+## 行为与验收归属
+
+| 行为 | 来源与需求 | 对应合同 | 验收 |
+| --- | --- | --- | --- |
+| B73 渠道原件与受众授权 | R175 / REF-DESIGN | [§60](#spec-60-1) 渠道发送与跨会话历史读取以核实的原消息和会话授权为边界，工具续步不得扩大范围。 | S60-01 |
+
+<a id="spec-60-2"></a>
+## 验收场景
+
+| ID | 场景 | 验收范围 | 可判定结果 |
+| --- | --- | --- | --- |
+| S60-01 | 两个群的管理员分别请求 recent 与 history，工具结果驱动续步；另一次发送的原消息已被删除或属于其他会话 | native, failure, recovery | 每个请求只读取授权范围内的会话，续步与分页保留原范围；发送前重新核对原件，缺失或跨会话时不出站。 |

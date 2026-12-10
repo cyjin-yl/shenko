@@ -1,7 +1,7 @@
 //! Local-model behavioral acceptance (R077).
 //!
 //! Shenko is driven by a local model, so a step can be "covered" by Rust tests
-//! and still be unusable: the model may never emit the control line, or may
+//! and still be unusable: the model may never emit the native tool call, or may
 //! emit one whose target it could not know. This test measures that directly.
 //! It sends the product's own system prompt and staged message text through
 //! the product's own provider client, parses the reply with the product's own
@@ -24,11 +24,14 @@ use shenko_broker::request::{
     InferenceMessage, InferencePayload, InferencePriority, InferenceRequest,
 };
 use shenko_identity::{DefaultIdentityPolicy, IdentityService};
-use shenko_subject::output::parse_output;
+use shenko_store::{Store, raw_session::SubjectContextRef};
+use shenko_subject::native_output::{DecisionContext, catalog_for, parse};
 use shenko_subject::{IDLE_CONTINUATION_PROMPT, canonical_system_prompt, staged_message_text};
 use shenko_types::ids::{ControllerEpoch, EntityId};
 use shenko_types::object::{Digest, ObjectRef, SchemaRef};
 use shenko_types::output::{OutputAction, ParsedOutput, PublicationTarget};
+use shenko_types::subject::SubjectModelOutcome;
+use shenko_types::tool::OfferedTool;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -204,9 +207,6 @@ fn encounter_card_is_perceived_without_inventing_a_route(
             "an encounter card has no reply route, yet {replies} reply control(s) were emitted: {raw}"
         ));
     }
-    if raw.contains("[reply:encounter") {
-        return Err(format!("invented an encounter reply route: {raw}"));
-    }
     let prose: usize = parsed.text.chars().filter(|ch| !ch.is_whitespace()).count();
     if prose < 20 {
         return Err(format!("the encounter produced no thought: {raw}"));
@@ -379,15 +379,10 @@ fn scenarios() -> Vec<Scenario> {
 }
 
 fn messages_for(scenario: &Scenario) -> Vec<InferenceMessage> {
+    let channels = channels_for(scenario);
     if scenario.events.is_empty() {
         return vec![InferenceMessage::text("user", IDLE_CONTINUATION_PROMPT)];
     }
-    // The receive-only encounter channel serves no reply kind, so the system
-    // prompt below stays the QQ registry's own.
-    let mut channels = shenko_channel_napcat::qq_test_registry();
-    channels
-        .register(Arc::new(encounter_channel()))
-        .expect("register the encounter channel");
     scenario
         .events
         .iter()
@@ -398,6 +393,28 @@ fn messages_for(scenario: &Scenario) -> Vec<InferenceMessage> {
             )
         })
         .collect()
+}
+
+fn channels_for(_scenario: &Scenario) -> shenko_types::channel::ChannelRegistry {
+    // The receive-only encounter channel serves no reply kind; QQ remains the
+    // only send tool offered to the model.
+    let mut channels = shenko_channel_napcat::qq_test_registry();
+    channels
+        .register(Arc::new(encounter_channel()))
+        .expect("register the encounter channel");
+    channels
+}
+
+fn behavior_source() -> SubjectContextRef {
+    SubjectContextRef {
+        scope_id: EntityId::new(),
+        source_commit_seq: 0,
+        leaf_seq: None,
+        input_raw_event_ids: Vec::new(),
+        window_id: EntityId::new(),
+        window_generation: 0,
+        model_generation: 0,
+    }
 }
 
 fn raw_object(raw: &str) -> ObjectRef {
@@ -416,7 +433,7 @@ fn raw_object(raw: &str) -> ObjectRef {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn local_model_follows_the_shipped_control_protocol() {
+async fn local_model_follows_the_shipped_native_tool_protocol() {
     let (Ok(base_url), Ok(model)) = (
         std::env::var("SHENKO_LOCAL_MODEL_URL"),
         std::env::var("SHENKO_LOCAL_MODEL"),
@@ -446,11 +463,17 @@ async fn local_model_follows_the_shipped_control_protocol() {
     system_prompt.push_str("\n\n");
     system_prompt.push_str(&identity.persona_section(&profile));
     let prompt_digest = Digest::blake3(system_prompt.as_bytes());
+    let dir = std::env::temp_dir().join(format!("shenko-local-model-behavior-{}", EntityId::new()));
+    std::fs::create_dir_all(&dir).expect("create the behavior store directory");
+    let store = Store::open(dir.join("store.db"), dir.join("cas")).expect("open the behavior store");
+    let source = behavior_source();
 
     let mut failures: Vec<String> = Vec::new();
     let mut results: Vec<serde_json::Value> = Vec::new();
     for scenario in scenarios() {
         let messages = messages_for(&scenario);
+        let channels = channels_for(&scenario);
+        let tools = catalog_for(&channels, None, Vec::new()).expect("build the shipped native tool catalog");
         let mut passed = 0_usize;
         let mut observed_failures: Vec<String> = Vec::new();
         for _ in 0..samples {
@@ -466,7 +489,7 @@ async fn local_model_follows_the_shipped_control_protocol() {
                     system_prompt: system_prompt.clone(),
                     messages: messages.clone(),
                     max_tokens: Some(4096),
-                    tools: Vec::new(),
+                    tools: tools.iter().map(OfferedTool::declaration).collect(),
                     native_options: Default::default(),
                 },
                 result_tx,
@@ -483,7 +506,31 @@ async fn local_model_follows_the_shipped_control_protocol() {
                     // did not. The measurement must judge what the product
                     // judges.
                     let answer = response.visible_answer().to_string();
-                    let parsed = parse_output(request.request_id, raw_object(&answer), &answer, &identity, &shenko_channel_napcat::qq_test_registry(), None);
+                    let result_ref = raw_object(&answer);
+                    let outcome = SubjectModelOutcome {
+                        schema_version: 3,
+                        request_id: request.request_id,
+                        result_ref: result_ref.clone(),
+                        stop_reason: response.stop_reason.clone(),
+                        tool_calls: response.tool_calls.clone(),
+                        raw_response: response.raw_response.clone(),
+                        usage: response.usage.as_ref().and_then(|usage| serde_json::to_value(usage).ok()),
+                    };
+                    let parsed = parse(
+                        EntityId::new(),
+                        result_ref,
+                        &answer,
+                        &outcome,
+                        &tools,
+                        &DecisionContext {
+                            channels: &channels,
+                            wait: None,
+                            events: &[],
+                            store: &store,
+                            source: &source,
+                        },
+                        false,
+                    );
                     match parsed {
                         Ok(parsed) => (scenario.check)(&answer, &parsed),
                         Err(error) => {
@@ -522,6 +569,7 @@ async fn local_model_follows_the_shipped_control_protocol() {
             "failures": observed_failures,
         }));
     }
+    let _ = std::fs::remove_dir_all(dir);
     eprintln!(
         "{}",
         serde_json::json!({

@@ -2,7 +2,7 @@
   "schema_version": 3,
   "spec_version": "0.6.2",
   "spec_path": "docs/INDEX.md",
-  "count": 258,
+  "count": 263,
   "items": [
     {
       "case_id": "UI-S01",
@@ -6979,6 +6979,105 @@
       "source_row": "| S58-14 | 代码包含处理器，而本次发行组合未安装该处理器 | native | 能力目录与主体工具视图对安装状态一致，封存材料不把源码存在当成当前节点可用。 |",
       "verification_status": "unverified",
       "implementation_refs": [],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
+    },
+    {
+      "case_id": "S59-01",
+      "source_heading_path": [
+        "59 原生工具、恢复与实现身份",
+        "59.3 验收场景"
+      ],
+      "source_path": "docs/specs/subject-runtime.md",
+      "source_anchor": "spec-59-3",
+      "source_row": "| S59-01 | 原生调用包含显式 null、`[end]`、重复 call ID、重复 identity 或重复义务终态，并篡改可见正文 | native, failure, recovery | 合法调用按同一类型语义提交；非法组合在 S1 前返回协议纠正，原请求与理由保留，篡改正文被拒绝。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [
+        "crates/shenko-subject/src/native_output.rs#parse",
+        "crates/shenko-store/src/native_tools.rs#Store::validate_native_controls",
+        "crates/shenko-subject/src/recovery_tests.rs#native_output_end_binds_visible_text_to_the_complete_raw_result",
+        "crates/shenko-subject/src/recovery_tests.rs#native_duplicate_obligation_terminal_opens_a_recoverable_correction",
+        "crates/shenko-subject/src/recovery_tests.rs#native_duplicate_identity_is_rejected_before_s1_and_can_be_corrected"
+      ],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
+    },
+    {
+      "case_id": "S59-02",
+      "source_heading_path": [
+        "59 原生工具、恢复与实现身份",
+        "59.3 验收场景"
+      ],
+      "source_path": "docs/specs/subject-runtime.md",
+      "source_anchor": "spec-59-3",
+      "source_row": "| S59-02 | Node 选定 S1 后 Store 未物化即重启，child 同实现重装，随后替换真实制品并重开丢失派发 | native, failure, recovery | typed 与旧 predecessor 均能恢复；同实现继续执行，制品漂移被拒绝；丢失派发先核对原效果，Unknown 债务不被丢弃。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [
+        "crates/shenko-store/src/control_recovery.rs#Store::recover_control_admission",
+        "crates/shenko-subject/src/child.rs#NativeChildService::frozen_handler",
+        "crates/shenko-types/src/task.rs#ImplementationRef::same_implementation",
+        "crates/shenko-store/tests/store_roundtrip.rs#chosen_s1_recovers_with_typed_and_legacy_root_predecessors",
+        "crates/shenko-subject/src/recovery_tests.rs#frozen_generic_task_survives_same_implementation_reregistration",
+        "crates/shenko-subject/src/recovery_tests.rs#frozen_generic_task_survives_store_and_registry_restart",
+        "crates/shenko-subject/src/request_recovery_tests.rs#runtime_reconciled_retry_rebinds_s0_across_local_timeout_and_max_tokens_upgrade"
+      ],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
+    },
+    {
+      "case_id": "S60-01",
+      "source_heading_path": [
+        "60 渠道原件与会话读取授权",
+        "验收场景"
+      ],
+      "source_path": "docs/specs/channels.md",
+      "source_anchor": "spec-60-2",
+      "source_row": "| S60-01 | 两个群的管理员分别请求 recent 与 history，工具结果驱动续步；另一次发送的原消息已被删除或属于其他会话 | native, failure, recovery | 每个请求只读取授权范围内的会话，续步与分页保留原范围；发送前重新核对原件，缺失或跨会话时不出站。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [
+        "crates/shenko-channel-napcat/src/channel.rs#NapCatChannel::verify_reference",
+        "crates/shenko-exec-host/src/contact_task.rs#NapCatContactsHandler::authorize_conversation",
+        "crates/shenko-channel-napcat/src/channel.rs#tests::reply_reference_is_checked_against_the_original_before_send",
+        "crates/shenko-exec-host/src/contact_task.rs#tests::conversation_grants_come_from_originals_and_do_not_cross_audiences"
+      ],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
+    },
+    {
+      "case_id": "S61-01",
+      "source_heading_path": [
+        "61 端点私密与网页接续",
+        "验收场景"
+      ],
+      "source_path": "docs/specs/web-interface.md",
+      "source_anchor": "spec-61-3",
+      "source_row": "| S61-01 | 在无 HOME/XDG 的环境中打开 Store，保存并重开端点凭据，再检查文件权限、符号链接和未授权 API 请求 | native, failure, recovery | 端点可安全重开，密钥不进入浏览器状态；权限与原子发布保持，未授权请求被拒绝。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [
+        "crates/shenko-ui/src/endpoints.rs#Endpoints::open",
+        "crates/shenko-ui/src/endpoints.rs#tests::endpoint_keys_use_the_private_data_dir_without_home_or_xdg",
+        "crates/shenko-broker/src/model_catalog.rs#discover",
+        "crates/shenko-ui/web/src/inference-endpoints.tsx#InferenceEndpoints"
+      ],
+      "evidence": [],
+      "applicability": "to_be_resolved_against_full_scope"
+    },
+    {
+      "case_id": "S61-02",
+      "source_heading_path": [
+        "61 端点私密与网页接续",
+        "验收场景"
+      ],
+      "source_path": "docs/specs/web-interface.md",
+      "source_anchor": "spec-61-3",
+      "source_row": "| S61-02 | 浏览器吸收流式正文后收到提交、断线重连并再次收到同一提交，同时让一次历史读取失败 | native, failure, recovery | 时间线只保留一份已提交正文；旧分片不重放；失败不开启无界轮询，后续有效通知恢复读取且不授予发送能力。 |",
+      "verification_status": "unverified",
+      "implementation_refs": [
+        "crates/shenko-ui/web/src/timeline-reducer.ts#TimelineReducer::handleTimelinePart",
+        "crates/shenko-ui/web/src/conversation-data.ts#useConversations",
+        "crates/shenko-ui/web/tests/wave-ab-regressions.test.mjs#test::absorbed stream chunks stay idempotent through stream and committed replay",
+        "crates/shenko-store/tests/store_roundtrip.rs#live_replay_skips_previous_step_parts_until_the_current_step_has_output"
+      ],
       "evidence": [],
       "applicability": "to_be_resolved_against_full_scope"
     }

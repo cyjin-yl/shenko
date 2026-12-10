@@ -6,6 +6,7 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
+schemars.workspace = true
 cordis-core.workspace = true
 shenko-identity = { path = "../shenko-identity" }
 shenko-types = { path = "../shenko-types" }

@@ -28,7 +28,7 @@ Playground 让它长期保留兴趣和交流产生的作品。作品可以有前
 
 | type | 语义 |
 |---|---|
-| `hello` (v2) | `server_version` + `capabilities`（append/steer/withdraw/actions/documents/attachments/durable_input_receipts/committed_replay/streaming）+ `surface`（基线能力事实，revision 0） |
+| `hello` (v2) | `subject_id`（当前连接真实绑定的主体，未绑定时为 null）+ `server_version` + `capabilities`（append/steer/withdraw/actions/documents/attachments/durable_input_receipts/committed_replay/streaming）+ `surface`（基线能力事实，revision 0） |
 | `capabilities` (v2) | `client_hello` 的应答：`surface` 重算（revision 递增，含 `valid_until`） |
 | `timeline_part` (v2) | 已提交 part：全量正文，`chunk_seq=0`，`terminal=true`，`committed_only=true`；`stream/request/attempt` 缺省（当前 OutboxMessage 无此绑定，不推断）。流式前缀与正式正文不一致时，发出修正 part（`part_id="text/0@<commit>"`），客户端按替换处理 |
 | `stream_part` (v2) | 流式 public-text chunk（仅当真实生产者接入；`streaming:false` 时永不发送）。`step` 可为 0（尚无已提交步；客户端不得虚构）；其余 identity 与 `timeline_part` 同构 |
@@ -42,6 +42,12 @@ Playground 让它长期保留兴趣和交流产生的作品。作品可以有前
 待补分片；先收到修正或先收到旧流，以及重连重放，都保留实际 corrected part_id
 和完整提交正文。不同消息、part 或其他提交引用的事实不被替换。原流式账本不改写，
 也不把其 stream/request/attempt 身份推断到修正 part；对话与静默轮次仍按 §5.2 归类。
+
+Inspect 打开时用握手中的主体绑定和能力启用输入，按原提交 ID 查询待确认的回执。
+`GET /api/steps?summary=true` 提供持久时间与轮次，进入视口的轮次通过 `/api/steps/{id}`
+读取完整思考、输入和来源。带分段索引的 S0 按拼装时封存的 UTF-8 字节边界展示角色、
+回复语法、每个注册定义、身份、认知目录与本轮上下文。旧 S0 保留全量原文，精确匹配的
+协议段可以独立显示，其余材料的来源以旧记录能证明的范围为限。
 
 ### 1.2 客户端 → 服务器
 
@@ -1012,7 +1018,9 @@ and the UI's adoption action selects the newest retained candidate.
 
 ## Conversation publication facts
 
-Channel conversations combine canonically staged inbox envelopes with committed publication intents. Each direction selects its newest bounded history. A publication's displayed time uses its receipt observation when available, then the task created in the same S1 transaction, then the recorded deciding step time. The task fallback also covers publications created by a delegated child. Imported metadata keeps its recorded time; a publication without any of these recorded times retains an unknown time. Messages use normalized UTC timestamps and stable message identities for ordering. Existing inbox rows do not carry a cross-table commit sequence, so the projection does not infer a causal order from unrelated row numbers.
+渠道会话从本主体已接纳且带回复受众的原始信封与已提交发布意图读取，各方向分别限制最近条数。入站在 S0 选入前即可见，旧库中的暂存副本按原事件身份去重。WebSocket 在新收件时通知已打开的会话，重连时浏览器重新读取快照。每条气泡按浏览器本地时区显示平台发生时刻，平台未给出时采用持久化的收件时刻。
+
+ A publication's displayed time uses its receipt observation when available, then the task created in the same S1 transaction, then the recorded deciding step time. The task fallback also covers publications created by a delegated child. Imported metadata keeps its recorded time; a publication without any of these recorded times retains an unknown time. Messages use normalized UTC timestamps and stable message identities for ordering. Existing inbox rows do not carry a cross-table commit sequence, so the projection does not infer a causal order from unrelated row numbers.
 
 Publication labels follow the actual `ready`, `claimed`, `acknowledged`, `settled`, `blocked` and `unknown` ledger states. `settled` is displayed as an ended operation: cancellation can settle a publication that was never dispatched, so this state alone does not prove that a message was sent or read.
 
@@ -1023,6 +1031,10 @@ Publication labels follow the actual `ready`, `claimed`, `acknowledged`, `settle
 The shared receipt reader recovers `selected_step_id` from the sealed input plan even after S1 committed a disposition. The browser hydrates existing submission IDs and original payload/time, merges durable facts without sending an input, and keeps locally pending or conflicting attempts. It does not save recovered historical messages as new local submissions. Owner messages precede their actual selected step; replay arrival time does not substitute for historical order. Until all owner history is available, unpaired steps are shown without claiming that they were independent thought. `selected` means selected into sealed input; `committed` means durably handled, and neither receipt alone proves that the model read the message or produced a reply.
 
 Timeline and stream DTOs carry the receiving-ledger `commit_seq` separately from the immutable source `commit_ref`. The browser orders durable inputs and replies in that local sequence space, including imported source commits, while unadmitted browser attempts retain an unknown position after durable history. Historical receipt polling updates the displayed facts without writing a browser outbox record; only this browser's own send or explicit retry creates that record. The IM viewport captures the visible message before DOM mutation and holds that anchor across the intermediate history-loading control, without combining manual restoration with native scroll anchoring.
+
+Inspect 显示首份公开流片段的落盘时刻，S1 完成后显示该提交引用的时间，日期分组沿用同一时刻。网页输入使用自身接纳时间。本地 S1 按其提交序号排序，导入的步骤保留接收账本顺序。找不到原提交的墙钟时刻时保留未知。
+
+同一标签页短线重连会保留已读内容。重新加载时，服务器提供主体与分支范围，页面在该范围内恢复最近的双向记录和上次确认的回执，然后按持久身份与账本对账。浏览器历史副本不授予发送能力；新连接从服务端取得能力后才可发送。
 
 The reading anchor prefers a visible concrete message over a temporary unpaired-round summary, because history hydration can replace that summary while retaining the message. Transport `observed_at` remains available as an observation fact and is not printed as a reply's historical creation time; an unknown reply time stays unknown. The conversation list retains the latest known message time instead of inventing a timestamp for the replayed reply.
 
@@ -1388,3 +1400,41 @@ HTML 产物通过已有 WorkFrame 的 adopted-page 读取路径打开；没有�
 等独立条件不由本增量宣布通过。具体源码、输入、失败与真实浏览器
 回执由本次 Tree 证据记录绑定；既有 #522 Inspector 记录保持自己的
 冻结源边界。
+
+<a id="spec-61-1"></a>
+## 61.1 节点私有推理端点目录
+
+推理端点目录是安装私有配置，不是浏览器共享状态。API 在既有所有者授权下读取、探测和保存端点；凭据保存在 `data_dir` 下的私有文件中，目录与文件分别限制为 0700 和 0600，并使用不跟随符号链接和原子发布。缺少 HOME 或 XDG 环境不得使已打开的 Store 在启动时失败，也不得把密钥写到不安全位置。
+
+模型目录、连接协议、鉴权方式和当前启动绑定保持可区分的事实；探测失败或过期结果保留未知，不伪造模型能力。浏览器只保存非秘密的显示与选择状态，重新连接后从服务端取得当前能力和端点事实。
+
+<a id="spec-61-2"></a>
+## 61.2 持久身份上的网页接续与重放
+
+流式增量、已提交 part 和重连后的同一提交按持久消息、part 与 commit 身份幂等吸收；迟到流片不能覆盖已提交正文，重复提交不能产生第二条时间线条目。当前步骤尚无分片时，重放游标跳过上一步的最后一片。
+
+读取失败保留已有记录和明确错误，由下一次已提交步骤、渠道通知或 WebSocket 重连触发新的有界读取；失败本身不启动无界轮询。重新加载在同一主体与分支范围恢复最近记录和待确认回执，历史副本不授予发送能力。
+
+<a id="spec-61-requirements"></a>
+## 需求追踪
+
+| ID | 一句需求 | 正文落点 | 来源与行为 |
+| --- | --- | --- | --- |
+| R176 | 推理端点凭据作为节点私有配置安全保存和读取，不依赖 HOME/XDG，也不把秘密放进浏览器状态。 | [§61.1](#spec-61-1) | REF-DESIGN / B74 |
+| R177 | 网页重连和重放按持久身份幂等，读取失败保持有界且不扩大授权。 | [§61.2](#spec-61-2) | REF-DESIGN / B75 |
+
+<a id="spec-61-behaviors"></a>
+## 行为与验收归属
+
+| 行为 | 来源与需求 | 对应合同 | 验收 |
+| --- | --- | --- | --- |
+| B74 节点私有端点配置 | R176 / REF-DESIGN | [§61.1](#spec-61-1) 推理端点凭据作为节点私有配置安全保存和读取，不依赖 HOME/XDG，也不把秘密放进浏览器状态。 | S61-01 |
+| B75 幂等而有限的重连读取 | R177 / REF-DESIGN | [§61.2](#spec-61-2) 网页重连和重放按持久身份幂等，读取失败保持有界且不扩大授权。 | S61-02 |
+
+<a id="spec-61-3"></a>
+## 验收场景
+
+| ID | 场景 | 验收范围 | 可判定结果 |
+| --- | --- | --- | --- |
+| S61-01 | 在无 HOME/XDG 的环境中打开 Store，保存并重开端点凭据，再检查文件权限、符号链接和未授权 API 请求 | native, failure, recovery | 端点可安全重开，密钥不进入浏览器状态；权限与原子发布保持，未授权请求被拒绝。 |
+| S61-02 | 浏览器吸收流式正文后收到提交、断线重连并再次收到同一提交，同时让一次历史读取失败 | native, failure, recovery | 时间线只保留一份已提交正文；旧分片不重放；失败不开启无界轮询，后续有效通知恢复读取且不授予发送能力。 |

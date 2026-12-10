@@ -740,13 +740,7 @@ impl TerminationEvidence {
     }
 }
 
-/// One structured tool call emitted by a provider (blocking or streamed).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderToolCall {
-    pub id: String,
-    pub name: String,
-    pub arguments: String,
-}
+pub use shenko_types::output::ProviderToolCall;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InferenceResponse {

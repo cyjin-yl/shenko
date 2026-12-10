@@ -1571,9 +1571,8 @@ impl Store {
         if let Some(prepared) = self.prepared_transition(action_id, &input_digest)? {
             return Ok(prepared);
         }
-        let predecessor_ref = self.prepare_control_predecessor_for_admission(
+        let predecessor_ref = self.prepare_step_commit_predecessor_for_admission(
             head,
-            &position.expected_tasks,
             &position.expected_steps,
         )?;
         let authority = self.reserve_authority()?.with_read_conditions(
