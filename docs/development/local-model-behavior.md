@@ -14,12 +14,13 @@ Shenko 由**本地模型**驱动。一个行为即使有完整的 Rust 测试、
 
 ## What is measured / 测什么
 
-同一份证据必须绑定四件事，缺一不可：
+同一份证据必须绑定这些事，缺一不可：
 
 | 组成 | 实际来源（不得复制） |
 | --- | --- |
 | system prompt | `shenko_subject::canonical_system_prompt()` + `IdentityService::persona_section()` |
-| 事件投影 | `shenko_subject::staged_message_text()`、`IDLE_CONTINUATION_PROMPT` |
+| 事件投影 | `shenko_subject::staged_message_text()`、`selectable_events_prompt()`、`IDLE_CONTINUATION_PROMPT` |
+| 运行时历史 | `shenko_subject::runtime_tool_result_message()`、`recovery_branch_notice()` 与 Store 的 publication evidence |
 | 模型调用 | `shenko_broker::local_provider::LocalModelProvider`（真实 OpenAI wire） |
 | 输出判定 | `shenko_subject::output::parse_output()` |
 
@@ -28,7 +29,9 @@ Shenko 由**本地模型**驱动。一个行为即使有完整的 Rust 测试、
 
 评测对每个行为采样 N 次（默认 8），统计成功率，要求不低于阈值（默认 0.85）。
 采样使用真实采样参数：vLLM/OpenAI 端默认温度，不由评测偷偷设为贪心，因为产品运行
-时就是那个分布。失败样本原样打印并被计数。
+时就是那个分布。失败样本原样打印并被计数。新增的运行时决策提示场景在同一测试进程、
+同一模型和端点下先跑 disabled baseline，再跑两轮 enabled；baseline 只记录，不替代
+enabled 门槛，单轮波动也不能当作对照结论。
 
 ## 与具体模型解耦 / Model-agnostic
 
@@ -101,7 +104,7 @@ Store/CAS，并写入 `plan.json`、每回合的 sealed input、原始模型输�
 3. 同一连贯增量不要为每个行为新写一个测试文件。评测是一个 harness + 一张小场景表；
    只有出现**真正独立的新行为要求**时才加一行场景。
 4. 证据写进 `docs/evidence/local-model-behavior-<date>.json`：模型 ID、端点、prompt
-   digest、每个场景的样本数与成功率、失败原文（截断）、以及未覆盖范围。日志与原始
+   digest、每个场景的样本数与成功率、失败原文、以及未覆盖范围。日志与原始
    输出留在私有位置，仓库只保留不含凭据的摘要与哈希。
 5. 失败的运行也保留。一次"失败→修复→通过"的真实记录，比一个从未失败的绿灯更有价值。
 

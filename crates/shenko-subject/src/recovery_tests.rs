@@ -5308,6 +5308,69 @@ async fn a_paused_source_is_held_out_of_the_window() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 真正 pending 但被 DND 藏在受限 pending 页面之外的事件并没有结算。
+/// 未选中的 `[dispose]` 必须开启纠错，不能被当作冗余决定静默丢弃。
+#[tokio::test]
+async fn a_dnd_hidden_pending_event_is_not_treated_as_already_settled() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let event = shenko_types::inbox::InboxEvent {
+        event_id: EntityId::new(),
+        kind: shenko_types::inbox::InboxEventKind::Message,
+        payload: serde_json::json!({"v": 1, "text": "群里在叫我"}),
+        source: "napcat".into(),
+        created_at: chrono::Utc::now(),
+    };
+    store.retain_inbox_event(agent, &event)?;
+    let step_id = subject.step.step_id;
+    commit_attention_policy(
+        &mut subject,
+        &event,
+        AttentionPolicy {
+            intent_id: EntityId::new(),
+            state: AttentionState::Off,
+            phase: None,
+            sources: vec!["napcat".to_string()],
+            tasks: vec![],
+            penetration: None,
+            reason: "这一类先放着".into(),
+            review_after: Some(chrono::Utc::now() + chrono::Duration::minutes(10)),
+            created_step_id: step_id,
+        },
+    )
+    .await;
+    assert!(store.pending_inbox_events(agent, 64 * 16)?.is_empty());
+    assert_eq!(store.inbox_event_original(agent, event.event_id)?.as_ref(), Some(&event));
+    assert!(store.event_disposition_commit(agent, event.event_id)?.is_none());
+
+    let raw = format!(
+        "[dispose] {}",
+        serde_json::json!({
+            "event_id": event.event_id,
+            "disposition": "acknowledged",
+            "reason": "不能确认已经处理"
+        })
+    );
+    let rejected_id = record_result(&store, &mut subject, &raw);
+    assert!(execute_step(2, &[], &mut subject, &tokio_util::sync::CancellationToken::new())
+        .await?
+        .is_none());
+    assert_eq!(subject.head.committed_step_no, 1, "the unselected disposition did not commit");
+    assert!(store.event_disposition_commit(agent, event.event_id)?.is_none());
+    assert!(store.inbox_event_original(agent, event.event_id)?.is_some());
+    let retired = store.get_step(&subject.head.branch_id, rejected_id)?.unwrap();
+    assert_eq!(retired.state, SubjectStepState::Retired);
+    let rejection: ControlOutputRejection = serde_json::from_slice(
+        &super::read_sealed(&store, retired.retry_reason_ref.as_ref().unwrap())?,
+    )?;
+    assert_eq!(rejection.error.code, "CONTROL_PROTOCOL_INVALID");
+    assert_eq!(
+        rejection.error.details["reason"],
+        "disposition names an event that was not selected into this step"
+    );
+    Ok(())
+}
+
 /// AW14: a pause whose review time has passed is over — the source is not
 /// held any more, and the fact comes back into the window.
 #[tokio::test]

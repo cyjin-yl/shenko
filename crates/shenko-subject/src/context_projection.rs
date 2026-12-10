@@ -561,6 +561,53 @@ impl HistorySource for AdoptionHistory<'_, '_> {
     }
 }
 
+/// 按模型历史中的原样渲染 tool result。导出 formatter 让行为验收直接评测
+/// 主体读取的相同字节，而不是在测试里维护一份副本。
+pub fn runtime_tool_result_message(call_id: EntityId, status: &CallStatus, text: &str) -> String {
+    format!("[runtime tool_result call_id={call_id} ledger_status={status:?}]\n{text}")
+}
+
+/// 渲染 S0 可选事件边界，并带上持久化的历史 deferral 标记。
+/// 空选择明确禁止 `[dispose]`。
+pub fn selectable_events_prompt(
+    events: impl IntoIterator<Item = (EntityId, Option<&shenko_store::store::PriorDeferral>)>,
+) -> String {
+    let ids: Vec<String> = events
+        .into_iter()
+        .map(|(event_id, prior)| selectable_event_text(event_id, prior))
+        .collect();
+    if ids.is_empty() {
+        return "\n[本轮待处置事件] 无（切勿输出 [dispose]）。\n".into();
+    }
+    format!(
+        "\n[本轮待处置事件] 仅以下 event_id 属于本轮（仅可对这些 ID 使用 [dispose]）：{}\n",
+        ids.join(", ")
+    )
+}
+
+/// 渲染一个可选 event ID；若此 lineage 已呈现过，则带持久 deferral 标记。
+/// `None` 表示首次呈现。
+pub fn selectable_event_text(
+    event_id: EntityId,
+    prior: Option<&shenko_store::store::PriorDeferral>,
+) -> String {
+    let Some(prior) = prior else {
+        return event_id.to_string();
+    };
+    let at = prior.step_no.map_or_else(String::new, |n| format!(" step {n}"));
+    match prior.reason.as_deref() {
+        Some(crate::loop_runner::AUTO_DEFER_REASON) => format!(
+            "{event_id}（再次呈现：上次在{at}选入，你没有处置，系统自动延后）"
+        ),
+        None => format!(
+            "{event_id}（再次呈现：上次在{at}选入，旧记录只证明它被延后，没有保存理由）"
+        ),
+        Some(reason) => format!(
+            "{event_id}（再次呈现：你在{at}延后了它，理由：{reason}）"
+        ),
+    }
+}
+
 /// The visible text one accepted ingress event contributes to the model
 /// history.
 ///
@@ -1116,8 +1163,10 @@ fn project_payload(
                         "[cancelled assistant attempt; raw event {}]\n{}", item.at.event_id, item.text)),
                     ItemKind::ToolCall { call_id, tool, args_ref, status } => ("assistant", format!(
                         "[runtime tool_call call_id={call_id} tool={tool} args_ref={args_ref} ledger_status={status:?}]\n{}", item.text)),
-                    ItemKind::ToolResult { call_id, status } => ("user", format!(
-                        "[runtime tool_result call_id={call_id} ledger_status={status:?}]\n{}", item.text)),
+                    ItemKind::ToolResult { call_id, status } => (
+                        "user",
+                        runtime_tool_result_message(call_id, status, &item.text),
+                    ),
                     ItemKind::Other { event_type, role } => {
                         let native_role = if role == "assistant" { "assistant" } else { "user" };
                         (native_role, format!("[raw event {} kind={event_type} original_role={role}]\n{}", item.at.event_id, item.text))
@@ -2222,41 +2271,23 @@ fn prepare_context_inner(
     system_prompt.push_str(&obligation_text);
     // Unmistakable S0 selectable-event boundary: prevents models from guessing
     // historical event IDs in `[dispose]` and triggering CONTROL_PROTOCOL_INVALID.
-    if recovered.is_empty() {
-        system_prompt.push_str("\n[本轮待处置事件] 无（切勿输出 [dispose]）。\n");
+    // deferred 事件回来时看起来与新输入相同。说明哪些以前见过；读取失败
+    // 只会丢掉标记，不改变事件本身。
+    let event_ids: Vec<EntityId> = recovered.iter().map(|event| event.event_id).collect();
+    let prior = if event_ids.is_empty() {
+        Vec::new()
     } else {
-        // A deferred event comes back looking exactly like new input. Say
-        // which ones were seen before, and whether the subject or the
-        // runtime deferred them; a failed read only loses the marks.
-        let event_ids: Vec<EntityId> = recovered.iter().map(|e| e.event_id).collect();
-        let prior = state.store.prior_deferrals(state.agent_id, &event_ids).unwrap_or_else(|error| {
+        state.store.prior_deferrals(state.agent_id, &event_ids).unwrap_or_else(|error| {
             tracing::warn!(%error, "prior deferrals unavailable for the selectable-event line");
             Vec::new()
-        });
-        let ids: Vec<String> = recovered
-            .iter()
-            .map(|event| {
-                let Some(prior) = prior.iter().find(|p| p.event_id == event.event_id) else {
-                    return event.event_id.to_string();
-                };
-                let at = prior.step_no.map_or_else(String::new, |n| format!(" step {n}"));
-                match prior.reason.as_deref() {
-                    Some(crate::loop_runner::AUTO_DEFER_REASON) | None => format!(
-                        "{}（再次呈现：上次在{at}选入，你没有处置，系统自动延后）",
-                        event.event_id
-                    ),
-                    Some(reason) => format!(
-                        "{}（再次呈现：你在{at}延后了它，理由：{reason}）",
-                        event.event_id
-                    ),
-                }
-            })
-            .collect();
-        system_prompt.push_str(&format!(
-            "\n[本轮待处置事件] 仅以下 event_id 属于本轮（仅可对这些 ID 使用 [dispose]）：{}\n",
-            ids.join(", ")
-        ));
-    }
+        })
+    };
+    system_prompt.push_str(&selectable_events_prompt(recovered.iter().map(|event| {
+        (
+            event.event_id,
+            prior.iter().find(|prior| prior.event_id == event.event_id),
+        )
+    })));
     let registry = Arc::clone(&state.context_registry);
     let binding = state.context_binding();
     let native_history_reasoning = match binding {

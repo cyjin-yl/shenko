@@ -16,9 +16,11 @@ pub(crate) fn spawn(
     // model emits an explicit target so we never guess who to
     // answer. T1 (arm_publication) claims the intent and arms the
     // durable operation before the network is touched; the
-    // provider's answer is E1 evidence. A target no installed
-    // plugin serves is refused as never dispatched — durable,
-    // effect none, and it never cancels the runtime.
+    // provider's answer is E1 evidence. A ready target with no
+    // operation that no installed plugin serves is refused as
+    // never dispatched — durable, effect none, and it never
+    // cancels the runtime. A legacy ready row that already owns
+    // an operation stays pending reconciliation instead.
     // X03.
     let reply_registry = channel_registry.clone();
     let reply_store = Arc::clone(store);
@@ -37,8 +39,10 @@ pub(crate) fn spawn(
             for publication in reply_store.ready_publications(32)? {
                 let intent_id = publication.intent_id;
                 let Some(plugin) = reply_registry.channel(&publication.target.channel) else {
-                    // Never dispatched: durable refusal, runtime
-                    // keeps running.
+                    // Ordinary ready publications have no operation and are
+                    // safe to refuse as never dispatched. A legacy armed row
+                    // is excluded from the ready index; if a racing arm wins
+                    // here, refusal fails and leaves it for reconciliation.
                     if let Err(error) = reply_store.refuse_publication(
                         intent_id,
                         "no installed channel serves target.channel",

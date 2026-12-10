@@ -1953,7 +1953,8 @@ impl Store {
              JOIN lineage l ON l.branch_id=d.branch_id
              JOIN subject_steps s ON s.step_id=d.step_id
              WHERE d.event_id=?2
-               AND json_extract(d.disposition,'$.disposition')='deferred'
+               AND (d.disposition='\"deferred\"'
+                    OR json_extract(d.disposition,'$.disposition')='deferred')
              ORDER BY l.depth ASC LIMIT 1",
             )
             .map_err(storage_error)?;
