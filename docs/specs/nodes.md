@@ -785,6 +785,11 @@ component selection, and every retained observation also binds the full actual
 proof. Probe/results and their classification envelopes are retained in CAS
 before publishing eligibility. Failure to retain evidence leaves eligibility
 unrenewed and does not terminate deterministic recovery or factual ingress.
+A metadata probe identical to the last retained one, apart from its time, is
+retained again only after five minutes while it could change nothing but
+renew a proof (an `Unknown`, or an `Available` with no failure, block, cooldown
+or recovery window); any changed observation and every `Unavailable` is retained
+at once, so the probe journal does not grow by one state per interval.
 
 
 ### Metadata and generation health are distinct evidence

@@ -15,12 +15,19 @@ use tokio_util::sync::CancellationToken;
 const PROBE_DEADLINE: Duration = Duration::from_secs(15);
 const PROBE_INTERVAL: Duration = Duration::from_secs(30);
 const EVIDENCE_LIFETIME_MINUTES: i64 = 15;
+/// An unchanged metadata probe is retained again only after this long, well
+/// inside the evidence lifetime. Probing still happens every interval; what
+/// is skipped is re-sealing an identical observation and its ledger commit.
+const UNCHANGED_PROBE_RENEWAL_MINUTES: i64 = 5;
 
 pub(crate) struct RuntimeModelHealth {
     store: Arc<Store>,
     profile_digest: Digest,
     binding_digest: Digest,
     observation_head: parking_lot::Mutex<Option<ObjectRef>>,
+    /// Signature (observation without its time) and retention time of the
+    /// last retained metadata probe.
+    last_probe: parking_lot::Mutex<Option<(Digest, chrono::DateTime<chrono::Utc>)>>,
     binding: Option<ProviderBinding>,
     /// This handle owns a provider registry, but no dispatch loop is started
     /// for probing. It cannot accidentally consume an inference reservation.
@@ -99,6 +106,32 @@ impl RuntimeModelHealth {
         Ok(())
     }
 
+    /// Retain a metadata probe unless it repeats the last retained one and
+    /// retaining it could only renew a still-recent proof. An `Unknown`
+    /// probe never renews or shortens evidence, and a settled `Available`
+    /// one only renews it; `Unavailable` always counts toward the failure
+    /// threshold, and any change in the observation is retained at once.
+    fn retain_probe<T: serde::Serialize>(&self, outcome: BindingUsability,
+        observed_at: chrono::DateTime<chrono::Utc>, observation: &T) -> Result<()> {
+        let mut timeless = serde_json::to_value(observation)?;
+        if let Some(fields) = timeless.as_object_mut() { fields.remove("observed_at"); }
+        let signature = Digest::blake3(&serde_json::to_vec(&(outcome, timeless))?);
+        let now = chrono::Utc::now();
+        let repeats = self.last_probe.lock().as_ref().is_some_and(|(previous, retained_at)| {
+            *previous == signature
+                && now < *retained_at + chrono::Duration::minutes(UNCHANGED_PROBE_RENEWAL_MINUTES)
+        });
+        let renews_only = match outcome {
+            BindingUsability::Unknown => true,
+            BindingUsability::Available => self.eligibility.read().is_settled_available_at(now),
+            BindingUsability::Unavailable | BindingUsability::BindingRejected => false,
+        };
+        if repeats && renews_only { return Ok(()); }
+        self.retain(outcome, ModelUsabilitySource::CapabilityProbe, observed_at, observation)?;
+        *self.last_probe.lock() = Some((signature, now));
+        Ok(())
+    }
+
     async fn probe_once(&self, cancel: &CancellationToken) {
         let Some(handle) = &self.probe else { return; };
         let result = tokio::select! {
@@ -107,12 +140,11 @@ impl RuntimeModelHealth {
             _completed_probe = tokio::time::timeout(PROBE_DEADLINE, handle.probe_binding(shenko_broker::ProbeScope::ModelMetadata)) => _completed_probe,
         };
         let observed = match result {
-            Ok(Ok(probe)) => self.retain(probe.usability, ModelUsabilitySource::CapabilityProbe,
-                probe.observed_at, &probe),
-            Ok(Err(error)) => self.retain(BindingUsability::Unknown, ModelUsabilitySource::CapabilityProbe,
-                chrono::Utc::now(), &serde_json::json!({"probe_error":format!("{error:#}"),"generation_started":false})),
-            Err(_) => self.retain(BindingUsability::Unknown, ModelUsabilitySource::CapabilityProbe,
-                chrono::Utc::now(), &serde_json::json!({"probe_deadline_ms":PROBE_DEADLINE.as_millis(),
+            Ok(Ok(probe)) => self.retain_probe(probe.usability, probe.observed_at, &probe),
+            Ok(Err(error)) => self.retain_probe(BindingUsability::Unknown, chrono::Utc::now(),
+                &serde_json::json!({"probe_error":format!("{error:#}"),"generation_started":false})),
+            Err(_) => self.retain_probe(BindingUsability::Unknown, chrono::Utc::now(),
+                &serde_json::json!({"probe_deadline_ms":PROBE_DEADLINE.as_millis(),
                     "outcome":"unknown","generation_started":false})),
         };
         if let Err(error) = observed {
@@ -190,6 +222,7 @@ pub(crate) async fn initial_probe(profile: &shenko_seed::ModelProfile, store: Ar
     let health = Arc::new(RuntimeModelHealth {
         store, profile_digest, binding, binding_digest,
         observation_head: parking_lot::Mutex::new(observation_head), probe,
+        last_probe: parking_lot::Mutex::new(None),
         eligibility: Arc::new(parking_lot::RwLock::new(eligibility)),
         changed: tokio::sync::Notify::new(),
     });
@@ -202,4 +235,46 @@ pub(crate) async fn initial_probe(profile: &shenko_seed::ModelProfile, store: Ar
         health.probe_once(cancel).await;
     }
     Ok(health)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unchanged_probe_renews_only_after_its_window() -> Result<()> {
+        let directory = std::env::temp_dir().join(format!("shenko-model-health-{}", EntityId::new()));
+        std::fs::create_dir_all(&directory)?;
+        let store = Arc::new(Store::open(directory.join("shenko.db"), directory.join("cas"))?);
+        let health = tokio::runtime::Builder::new_current_thread().build()?.block_on(initial_probe(
+            &shenko_seed::ModelProfile { provider: None, model: None, configured: false,
+                capacity: shenko_seed::ModelCapacity::Blocked },
+            store, &CancellationToken::new(), None))?;
+        let head = || health.observation_head.lock().clone();
+        let probe = |outcome, observation: serde_json::Value| -> Result<bool> {
+            let before = head();
+            health.retain_probe(outcome, chrono::Utc::now(), &observation)?;
+            Ok(head() != before)
+        };
+        let listing = |at: i64| serde_json::json!({"observed_at": at, "models": ["m"]});
+        // A first and a changed observation are retained; an identical one at
+        // a later time is not, while it could only renew a recent proof.
+        assert!(probe(BindingUsability::Unknown, serde_json::json!({"probe_error": "a"}))?);
+        assert!(!probe(BindingUsability::Unknown, serde_json::json!({"probe_error": "a"}))?);
+        assert!(probe(BindingUsability::Available, listing(1))?);
+        assert!(!probe(BindingUsability::Available, listing(2))?);
+        // A refusal is always counted, including the repeat that withdraws.
+        assert!(probe(BindingUsability::Unavailable, listing(3))?);
+        assert!(probe(BindingUsability::Unavailable, listing(4))?);
+        // Recovery after a withdrawal is not a mere renewal.
+        assert!(probe(BindingUsability::Available, listing(5))?);
+        // Past the renewal window the same observation is retained again.
+        if let Some((_, retained_at)) = health.last_probe.lock().as_mut() {
+            *retained_at -= chrono::Duration::minutes(UNCHANGED_PROBE_RENEWAL_MINUTES);
+        }
+        assert!(probe(BindingUsability::Available, listing(6))?);
+        drop(health);
+        std::fs::remove_dir_all(&directory)?;
+        Ok(())
+    }
 }
