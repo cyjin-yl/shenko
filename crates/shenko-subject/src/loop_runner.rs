@@ -28,7 +28,7 @@ use shenko_types::inbox::InboxEvent;
 use shenko_types::object::{Digest, ObjectRef};
 use shenko_types::output::OutputAction;
 use shenko_types::subject::{
-    AttentionPolicy, DelegationIntent, DialogueDirection, DialogueIntent, Disposition,
+    AttentionPolicy, DelegationIntent, DialogueIntent, Disposition,
     EventDisposition, InferenceRetryFact, MemoryIntent, MemoryIntentKind, PendingObligation,
     PolicyIntent, PolicyKind, SemanticWait, SemanticWaitReceipt, SemanticWaitOutcome,
     StepDecision, SubjectBranchHead, SubjectRetryEvidence, SubjectStep, SubjectMode,

@@ -563,14 +563,18 @@ impl HistorySource for AdoptionHistory<'_, '_> {
 
 /// 按模型历史中的原样渲染 tool result。导出 formatter 让行为验收直接评测
 /// 主体读取的相同字节，而不是在测试里维护一份副本。
-pub fn runtime_tool_result_message(call_id: EntityId, status: &CallStatus, text: &str) -> String {
+pub fn runtime_tool_result_message(
+    call_id: impl std::fmt::Display,
+    status: &CallStatus,
+    text: &str,
+) -> String {
     format!("[runtime tool_result call_id={call_id} ledger_status={status:?}]\n{text}")
 }
 
 /// 渲染 S0 可选事件边界，并带上持久化的历史 deferral 标记。
 /// 空选择明确禁止 `[dispose]`。
-pub fn selectable_events_prompt(
-    events: impl IntoIterator<Item = (EntityId, Option<&shenko_store::store::PriorDeferral>)>,
+pub fn selectable_events_prompt<'a>(
+    events: impl IntoIterator<Item = (EntityId, Option<&'a shenko_store::store::PriorDeferral>)>,
 ) -> String {
     let ids: Vec<String> = events
         .into_iter()
