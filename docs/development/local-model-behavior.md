@@ -169,7 +169,7 @@ cargo test -p shenko-subject --test local_model_behavior -- --nocapture
 
 该过滤只改变被测场景集合，不改变任何场景判定；baseline 与 enabled 必须使用相同的
 过滤值、端点、模型、采样数和测试二进制。#514 的时间感知证据固定写入
-[`docs/evidence/local-model-behavior-time-awareness-2026-12-10.json`](../evidence/local-model-behavior-time-awareness-2026-12-10.json)，
+`docs/evidence/local-model-behavior-time-awareness-2026-12-10.json`，
 不覆盖 #515 的运行时决策证据。
 
 三个直接场景分别要求模型：

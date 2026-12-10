@@ -1138,8 +1138,10 @@ mod tests {
     use super::{default_address_text, remember_text_is_exactly, selected_scenarios};
     use shenko_types::ids::EntityId;
     use shenko_types::object::{Digest, ObjectRef, SchemaRef};
-    use shenko_types::output::{OutputAction, OutputControl, ParsedOutput, PublicationTarget};
-    use shenko_types::subject::{Disposition, DispositionSpec};
+    use shenko_types::output::{
+        DispositionSpec, OutputAction, OutputControl, ParsedOutput, PublicationTarget,
+    };
+    use shenko_types::subject::Disposition;
 
     fn parsed_with(actions: Vec<OutputAction>) -> ParsedOutput {
         ParsedOutput {
