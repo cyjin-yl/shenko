@@ -286,6 +286,11 @@ pub trait WindowLog: Send + Sync {
     fn scope_id(&self) -> EntityId;
     /// Current head; an empty log creates and returns its genesis window.
     fn head(&self) -> Result<CommittedWindow, StorageError>;
+    /// Identity of the current head, when it can be read without the body.
+    /// `None` means the log cannot tell cheaply; the ledger then reads `head`.
+    fn head_id(&self) -> Result<Option<EntityId>, StorageError> {
+        Ok(None)
+    }
     /// Every committed window, oldest first; none is ever discarded.
     fn all(&self) -> Result<Vec<CommittedWindow>, StorageError>;
     /// Atomically append while both the source head and model generation match.
@@ -397,6 +402,10 @@ pub struct WindowLedger {
     /// Serializes this process's validate-then-append; the log's
     /// compare-and-append covers any other writer.
     commit: Mutex<()>,
+    /// The last head this ledger decoded. Committed windows are immutable
+    /// and their identities unique, so it stays valid while the log's head
+    /// identity is unchanged; every read still asks the log for that identity.
+    head: Mutex<Option<Arc<CommittedWindow>>>,
 }
 
 impl Default for WindowLedger {
@@ -407,11 +416,21 @@ impl Default for WindowLedger {
 
 impl WindowLedger {
     pub fn new(log: Arc<dyn WindowLog>) -> Self {
-        Self { log, commit: Mutex::new(()) }
+        Self { log, commit: Mutex::new(()), head: Mutex::new(None) }
     }
 
-    pub fn current(&self) -> Result<CommittedWindow, StorageError> {
-        self.log.head()
+    /// The committed head. The request path reads it several times per
+    /// step; its body carries every call state of the branch, so it is
+    /// decoded once per head identity instead of once per read.
+    pub fn current(&self) -> Result<Arc<CommittedWindow>, StorageError> {
+        if let Some(id) = self.log.head_id()? {
+            if let Some(head) = self.head.lock().as_ref().filter(|head| head.id == id) {
+                return Ok(Arc::clone(head));
+            }
+        }
+        let head = Arc::new(self.log.head()?);
+        *self.head.lock() = Some(Arc::clone(&head));
+        Ok(head)
     }
 
     /// Every committed window, oldest first; none is ever discarded.
