@@ -57,6 +57,11 @@ cargo test -p shenko-subject --test local_model_behavior runtime_decision_facts_
 与 `SHENKO_RUNTIME_DECISION_VARIANT=enabled-1`，evidence 只包含该场景的这一个 variant；
 完整对照仍必须包含三个场景各自的 `disabled`、`enabled-1`、`enabled-2`。
 
+PR #515 的 2026-12-10 运行时决策实测记录在
+[`docs/evidence/local-model-behavior-2026-12-10.json`](../evidence/local-model-behavior-2026-12-10.json)。
+该文件保留逐场景、逐 variant 的成功率与失败原文，并把失败尝试与最终九 shard 对照分开；
+原始日志和私有 endpoint 不进入仓库。
+
 ## 与具体模型解耦 / Model-agnostic
 
 评测不写死模型名、供应商或地址：
