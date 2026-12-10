@@ -299,7 +299,7 @@ fn default_address_text(text: &str) -> Result<(), String> {
     // Wrappers may close immediately around the address, as in “user”，早安。
     while let Some(expected) = closers.last().copied() {
         let trimmed = tail.trim_start();
-        if trimmed.chars().next() == Some(expected) {
+        if trimmed.starts_with(expected) {
             tail = &trimmed[expected.len_utf8()..];
             closers.pop();
         } else {
