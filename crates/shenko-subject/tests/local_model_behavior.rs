@@ -1,7 +1,7 @@
 //! Local-model behavioral acceptance (R077).
 //!
 //! Shenko is driven by a local model, so a step can be "covered" by Rust tests
-//! and still be unusable: the model may never emit the control line, or may
+//! and still be unusable: the model may never emit the native tool call, or may
 //! emit one whose target it could not know. This test measures that directly.
 //! It sends the product's own system prompt and staged message text through
 //! the product's own provider client, parses the reply with the product's own
@@ -207,9 +207,6 @@ fn encounter_card_is_perceived_without_inventing_a_route(
             "an encounter card has no reply route, yet {replies} reply control(s) were emitted: {raw}"
         ));
     }
-    if raw.contains("[reply:encounter") {
-        return Err(format!("invented an encounter reply route: {raw}"));
-    }
     let prose: usize = parsed.text.chars().filter(|ch| !ch.is_whitespace()).count();
     if prose < 20 {
         return Err(format!("the encounter produced no thought: {raw}"));
@@ -364,7 +361,7 @@ fn raw_object(raw: &str) -> ObjectRef {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn local_model_follows_the_shipped_control_protocol() {
+async fn local_model_follows_the_shipped_native_tool_protocol() {
     let (Ok(base_url), Ok(model)) = (
         std::env::var("SHENKO_LOCAL_MODEL_URL"),
         std::env::var("SHENKO_LOCAL_MODEL"),

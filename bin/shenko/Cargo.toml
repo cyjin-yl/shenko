@@ -82,14 +82,13 @@ parking_lot = { workspace = true }
 dirs-next = "2"
 libc = "0.2"
 
-rusqlite = { workspace = true }
-
 [dev-dependencies]
 shenko-store = { path = "../../crates/shenko-store", features = ["test-support"] }
 russh = { workspace = true }
 async-trait = { workspace = true }
 x11rb = { workspace = true }
 sha2 = { workspace = true }
+rusqlite = { workspace = true }
 
 [[example]]
 name = "obelisk_acceptance"

@@ -57,39 +57,6 @@ child 以 needs_decision 交回问题时，用 [delegate] 带上该 task_id 的 
 即使本步在调整身份或保存记忆，也要写下此刻的想法，不要只有控制行。\n\
 只支持此协议；[memory]、dispatch: 等旧伪协议不执行。";
 
-/// Assemble the reply grammar lines from the registered channel plugins.
-/// With the shipped channel this is byte-identical to the historical text;
-/// with no channel the contract says plainly that replies cannot be delivered.
-pub fn reply_grammar(channels: &ChannelRegistry) -> String {
-    let mut targets: Vec<String> = Vec::new();
-    let mut names: Vec<String> = Vec::new();
-    for channel in channels.plugins() {
-        for kind in channel.kinds() {
-            targets.push(format!("[reply:{}:{}]", kind.tag, kind.id_hint));
-        }
-        if !channel.kinds().is_empty() {
-            names.push(channel.prompt_names().to_owned());
-        }
-    }
-    if targets.is_empty() {
-        return "当前没有注册的回复通道：无法对外发送回复，普通正文不会送达对方；".to_owned();
-    }
-    format!(
-        "{} 正文；你决定对用户说的话必须放在对应回复控制行，单独写普通正文不会送达；后续普通行续接该回复。\n\
-用户消息开头会标出发送者与可回复的 {}，回复就把那个标识原样写进回复行；",
-        targets.join(" 正文 或 "),
-        names.join("、")
-    )
-}
-
-/// The full output protocol section for a registry profile.
-pub fn output_contract(channels: &ChannelRegistry) -> String {
-    let mut contract = String::from(OUTPUT_CONTRACT_PREFIX);
-    contract.push_str(&reply_grammar(channels));
-    contract.push_str(OUTPUT_CONTRACT_SUFFIX);
-    contract
-}
-
 /// Recognize the exact protocol literals around the variable channel grammar in a historical seal.
 /// Historical seals have no per-section producer ids, so the role's producer is left unspecified.
 pub fn historical_protocol_ranges(text: &str) -> Option<(usize, usize, usize, usize)> {

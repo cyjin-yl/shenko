@@ -56,6 +56,9 @@ struct PrivateKey { connection: EndpointConnection, key: String }
 
 pub struct Endpoints {
     key_dir: PathBuf,
+    /// Credentials written by earlier releases remain readable until the node
+    /// explicitly saves them again under its private data directory.
+    legacy_key_dir: Option<PathBuf>,
     saves: Mutex<()>,
     installation: EntityId,
     current: RwLock<(u64, EndpointSettings)>,
@@ -64,11 +67,11 @@ pub struct Endpoints {
 }
 
 impl Endpoints {
-    pub fn open(store: Arc<Store>, installation: EntityId) -> Result<Arc<Self>> {
-        let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p|p.is_absolute())
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from).filter(|p|p.is_absolute()).map(|p|p.join(".config")))
-            .context("找不到节点专用配置目录")?;
-        let key_dir = base.join("shenko").join(installation.to_string()).join("endpoint-keys");
+    pub fn open(store: Arc<Store>, installation: EntityId, data_dir: &Path) -> Result<Arc<Self>> {
+        // 密钥属于当前安装节点，不依赖调用进程是否设置 HOME/XDG_CONFIG_HOME。
+        // 与 owner claim 一样放在安装私有根下；data_dir 由启动路径以 0700 创建。
+        let key_dir = data_dir.join("bootstrap").join("endpoint-keys");
+        let legacy_key_dir = legacy_key_dir(installation);
         let mut current = (0, EndpointSettings::default());
         if let Some(adoption) = store.config_adoptions(NAMESPACE, KEY)?.into_iter().find(|a|a.consumer_id==format!("{CONSUMER}/{installation}")) {
             let change=store.config_change_at_revision(NAMESPACE,KEY,adoption.adopted_revision)?.context("端点采用记录缺少原变更")?;
@@ -77,17 +80,21 @@ impl Endpoints {
             current=(adoption.adopted_revision,read_settings(&store,&object)?);
             current.1.validate()?;
         }
-        Ok(Arc::new(Self{key_dir,saves: Mutex::new(()),installation,current:RwLock::new(current),registry:RwLock::default(),startup:RwLock::default()}))
+        Ok(Arc::new(Self{key_dir,legacy_key_dir,saves: Mutex::new(()),installation,current:RwLock::new(current),registry:RwLock::default(),startup:RwLock::default()}))
     }
 
     fn key(&self, connection: &EndpointConnection, id: EntityId) -> Result<String> {
-        let mut file=private_file(&self.key_dir.join(id.to_string()), false)?;
-        let mut bytes=Vec::new();
-        std::io::Read::by_ref(&mut file).take(16_385).read_to_end(&mut bytes)?;
-        ensure!(bytes.len()<=16_384,"端点密钥记录超过上限");
-        let saved: PrivateKey=serde_json::from_slice(&bytes).context("端点密钥记录无法读取")?;
-        ensure!(&saved.connection==connection,"更改 URL、协议或认证方式后，请重新提供该端点的密钥");
-        Ok(saved.key)
+        match read_key(&self.key_dir, connection, id) {
+            Ok(key) => Ok(key),
+            Err(error) => {
+                if let Some(legacy) = &self.legacy_key_dir
+                    && error.chain().any(|cause| cause.downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)) {
+                    return read_key(legacy, connection, id);
+                }
+                Err(error)
+            }
+        }
     }
 
     fn store_key(&self, id: EntityId, connection: &EndpointConnection, key: String) -> Result<EntityId> {
@@ -149,6 +156,22 @@ impl Endpoints {
     }
 
     fn consumer(&self) -> String { format!("{CONSUMER}/{}",self.installation) }
+}
+
+fn legacy_key_dir(installation: EntityId) -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from).filter(|path| path.is_absolute()).map(|path| path.join(".config")))?;
+    Some(base.join("shenko").join(installation.to_string()).join("endpoint-keys"))
+}
+
+fn read_key(key_dir: &Path, connection: &EndpointConnection, id: EntityId) -> Result<String> {
+    let mut file = private_file(&key_dir.join(id.to_string()), false)?;
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file).take(16_385).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 16_384, "端点密钥记录超过上限");
+    let saved: PrivateKey = serde_json::from_slice(&bytes).context("端点密钥记录无法读取")?;
+    ensure!(&saved.connection == connection, "更改 URL、协议或认证方式后，请重新提供该端点的密钥");
+    Ok(saved.key)
 }
 
 fn read_settings(store: &Store, object: &ObjectRef) -> Result<EndpointSettings> {
@@ -280,4 +303,76 @@ pub(crate) async fn save(State(state): State<ApiState>, headers:HeaderMap, Json(
     let latest=config.read(NAMESPACE,KEY).map_err(|e|failure(StatusCode::INTERNAL_SERVER_ERROR,e))?;
     Ok(Json(json!({"settings":service.settings(),"revision":latest.entry.map_or(0,|e|e.desired_revision),"running_model":service.running_model(),
         "receipt_revision":result.change.desired_revision,"receipt":result.change.receipt.map(|r|r.receipt_id)})))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    #[test]
+    fn endpoint_keys_remain_readable_from_the_legacy_private_dir() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-endpoint-legacy-{}", EntityId::new()));
+        let legacy = dir.join("legacy");
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&legacy)?;
+        let installation = EntityId::new();
+        let id = EntityId::new();
+        let connection = EndpointConnection {
+            url: "http://127.0.0.1:1234/v1".into(),
+            protocol: shenko_broker::ApiProtocol::OpenAiCompletions,
+            auth: CatalogAuth::Bearer,
+        };
+        let mut file = private_file(&legacy.join(id.to_string()), true)?;
+        serde_json::to_writer(&mut file, &PrivateKey { connection: connection.clone(), key: "legacy-secret".into() })?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+
+        let endpoints = Endpoints {
+            key_dir: dir.join("new"),
+            legacy_key_dir: Some(legacy),
+            saves: Mutex::new(()),
+            installation,
+            current: RwLock::new((0, EndpointSettings::default())),
+            registry: RwLock::new(None),
+            startup: RwLock::new(None),
+        };
+        assert_eq!(endpoints.key(&connection, id)?, "legacy-secret");
+        assert!(!endpoints.key_dir.exists());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn endpoint_keys_use_the_private_data_dir_without_home_or_xdg() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-endpoint-keys-{}", EntityId::new()));
+        fs::create_dir_all(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+        let installation = EntityId::new();
+        let endpoints = Endpoints::open(store.clone(), installation, &dir)?;
+        let connection = EndpointConnection {
+            url: "http://127.0.0.1:1234/v1".into(),
+            protocol: shenko_broker::ApiProtocol::OpenAiCompletions,
+            auth: CatalogAuth::Bearer,
+        };
+        let id = EntityId::new();
+        assert_eq!(endpoints.store_key(id, &connection, "fixture-secret".into())?, id);
+        assert_eq!(endpoints.key(&connection, id)?, "fixture-secret");
+
+        let key_dir = dir.join("bootstrap").join("endpoint-keys");
+        let key_file = key_dir.join(id.to_string());
+        assert_eq!(fs::metadata(&key_dir)?.permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&key_file)?.permissions().mode() & 0o777, 0o600);
+        assert!(!dir.join(".config").exists());
+
+        drop(endpoints);
+        drop(store);
+        let reopened = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+        let endpoints = Endpoints::open(reopened, installation, &dir)?;
+        assert_eq!(endpoints.key(&connection, id)?, "fixture-secret");
+        drop(endpoints);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 }

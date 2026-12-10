@@ -41,7 +41,8 @@ export function useConversations(
         .catch((failure) => {
           if (!current) return;
           setError(failure instanceof Error ? failure.message : t('conversation.unavailable'));
-          pollTimer = window.setTimeout(load, 2500);
+          // A failed read does not create its own endless retry loop. The next
+          // committed step, channel notification or WS reconnect demands a new read.
         });
     };
     load();

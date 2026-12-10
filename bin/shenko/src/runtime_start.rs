@@ -61,7 +61,11 @@ pub(crate) async fn start(
     );
 
     let installation_id = store.installation_id_for_home()?;
-    let endpoints = shenko_ui::endpoints::Endpoints::open(Arc::clone(&store), installation_id)?;
+    let endpoints = shenko_ui::endpoints::Endpoints::open(
+        Arc::clone(&store),
+        installation_id,
+        &data_dir,
+    )?;
     let model_profile = match endpoints.settings().selected() {
         Some(row) => shenko_seed::ModelProfile { provider: Some(row.name.clone()), model: Some(row.model.clone()),
             configured: true, capacity: shenko_seed::ModelCapacity::Unprobed },

@@ -1396,6 +1396,69 @@ mod tests {
         .unwrap())
     }
 
+    /// Conversation authority is derived from the exact sealed inbound
+    /// originals, not from a task memo: two speakers in one group authorize that
+    /// group only, and a rewritten input projection is rejected.
+    #[tokio::test]
+    async fn conversation_grants_come_from_originals_and_do_not_cross_audiences() -> Result<()> {
+        use shenko_channel_napcat::{NapCatChannel, QQ_SOURCE};
+        use shenko_types::channel::ChannelPlugin;
+        use shenko_types::inbox::{InboxEvent, InboxEventKind};
+
+        let dir = std::env::temp_dir().join(format!("shenko-conversation-auth-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+        let config = NapCatConfig { bot_qq: 10000, ..Default::default() };
+        let (client, _events, _actions) = NapCatClient::open_isolated(config.clone())?;
+        let client = Arc::new(client);
+        let channel = NapCatChannel::new(config.clone(), Arc::clone(&client));
+        let handler = NapCatContactsHandler::conversations(store.clone(), client);
+        let agent = EntityId::new();
+        install_subject_head(&store, agent, EntityId::new());
+        let (_head, mut step) = store.load_subject(agent)?;
+        let mut events = Vec::new();
+        for (message_id, sender) in [(41, 20001), (42, 20002)] {
+            let raw = json!({
+                "post_type": "message", "message_type": "group", "group_id": 7,
+                "self_id": 10000, "user_id": sender, "message_id": message_id,
+                "sender": {"user_id": sender, "nickname": "发言人"},
+                "message": "请读这个群的历史"
+            });
+            let envelope = channel.classify(QQ_SOURCE, &raw).context("inbound fixture classifies")?;
+            let event = InboxEvent {
+                event_id: EntityId::new(),
+                kind: InboxEventKind::Message,
+                source: QQ_SOURCE.into(),
+                payload: serde_json::to_value(envelope)?,
+                created_at: chrono::Utc::now(),
+            };
+            store.retain_inbox_event(agent, &event)?;
+            events.push(event);
+        }
+        let seal_input = |events: &[InboxEvent]| -> Result<_> {
+            Ok(store.cas.seal_object(
+                &serde_json::to_vec(&json!({"step_id": step.step_id, "events": events}))?,
+                "application/json", "input_plans", "subject_step_input", 17,
+            )?.object)
+        };
+        step.input_plan_ref = Some(seal_input(&events)?);
+        let mut grants = Vec::new();
+        handler.step_grants(agent, &step, &mut grants, 0)?;
+        assert_eq!(grants.len(), 2);
+        let same_group = FrozenQuery::GroupHistory { group_id: 7, count: 20, message_seq: None };
+        let other_group = FrozenQuery::GroupHistory { group_id: 8, count: 20, message_seq: None };
+        let private = FrozenQuery::PrivateHistory { user_id: 20001, count: 20, message_seq: None };
+        assert!(grants.iter().all(|grant| grant.covers(&same_group)));
+        assert!(grants.iter().all(|grant| !grant.covers(&other_group) && !grant.covers(&private)));
+
+        let mut rewritten = events.clone();
+        rewritten[0].payload["message_id"] = json!("forged");
+        step.input_plan_ref = Some(seal_input(&rewritten)?);
+        let error = handler.step_grants(agent, &step, &mut Vec::new(), 0).unwrap_err();
+        assert!(error.to_string().contains("收件与原件不符"), "{error:#}");
+        Ok(())
+    }
+
     /// An armed operation whose controller vanished between T1 and the wire
     /// answer stays unresolved: recovery seals the gap as evidence and never
     /// replays a request that may already have been served.

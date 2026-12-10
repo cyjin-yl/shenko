@@ -791,3 +791,41 @@ resets any disposition; a missed/full channel recovers through ordinary durable
 pending selection. A failed partial page retains its previous cursor and safely
 retries admission, whose already-written rows return Replay. Restart starts a
 new sweep without duplicating any due fact.
+
+<a id="spec-59-1"></a>
+## 59.1 原生工具调用与 S1 的同一身份
+
+S0 封存实际提供给模型的原生工具声明、参数 schema 和本次输出布局。S1 必须绑定同一份 provider 原始响应、原始 tool call、按相同类型解码后的动作以及由这些动作产生的持久意图。可见正文与原始响应分开保存；要求 `[end]` 时，只按 S0 的约定剥离结束行，不把正文里的工具标记重新解析为控制行。
+
+解码失败、空或重复的 provider call ID、重复 identity、重复义务终态必须在构建 S1 前成为可纠正的协议错误。纠正步骤保留原请求、原结果和拒绝理由，不通过存储冲突把主体永久卡住。显式 `null`、缺省字段和时间表示按执行时的同一类型语义比较，同时保留 provider 原参数供审计。
+
+<a id="spec-59-2"></a>
+## 59.2 恢复核对与不可变实现身份
+
+`DispatchLost` 由运行时在后续巡检中核对原请求的终态、S1 和外部意图；采纳迟到结果或确认无原效果后，才以新请求身份继续同一步。原 attempt、Unknown 证据和债务引用保持不可变，不盲目重发，也不因重启重置核对责任。
+
+Node 已选定而 Store 尚未物化的 S1 按 action 对应的 typed predecessor 恢复；旧 root predecessor 仍可按原版本读取。冻结 child 的实现身份由插件与不可变制品决定，注册 epoch 只描述本次安装。同一实现重装或 Store/registry 重启不得使合法任务永久失去 handler；真实制品漂移仍须拒绝并保留恢复债务。
+
+<a id="spec-59-requirements"></a>
+## 需求追踪
+
+| ID | 一句需求 | 正文落点 | 来源与行为 |
+| --- | --- | --- | --- |
+| R173 | 原生工具调用从 S0 声明到 S1 动作和持久意图使用同一身份与类型语义，非法或重复结果在提交前进入可纠正路径。 | [§59.1](#spec-59-1) | REF-DESIGN / B71 |
+| R174 | 丢失派发与未物化决策能够沿原身份自动核对恢复，冻结实现不因注册 epoch 变化而失效。 | [§59.2](#spec-59-2) | REF-DESIGN / B72 |
+
+<a id="spec-59-behaviors"></a>
+## 行为与验收归属
+
+| 行为 | 来源与需求 | 对应合同 | 验收 |
+| --- | --- | --- | --- |
+| B71 原生调用到持久意图的一致性 | R173 / REF-DESIGN | [§59.1](#spec-59-1) 原生工具调用从 S0 声明到 S1 动作和持久意图使用同一身份与类型语义，非法或重复结果在提交前进入可纠正路径。 | S59-01 |
+| B72 原身份恢复与实现稳定性 | R174 / REF-DESIGN | [§59.2](#spec-59-2) 丢失派发与未物化决策能够沿原身份自动核对恢复，冻结实现不因注册 epoch 变化而失效。 | S59-02 |
+
+<a id="spec-59-3"></a>
+## 59.3 验收场景
+
+| ID | 场景 | 验收范围 | 可判定结果 |
+| --- | --- | --- | --- |
+| S59-01 | 原生调用包含显式 null、`[end]`、重复 call ID、重复 identity 或重复义务终态，并篡改可见正文 | native, failure, recovery | 合法调用按同一类型语义提交；非法组合在 S1 前返回协议纠正，原请求与理由保留，篡改正文被拒绝。 |
+| S59-02 | Node 选定 S1 后 Store 未物化即重启，child 同实现重装，随后替换真实制品并重开丢失派发 | native, failure, recovery | typed 与旧 predecessor 均能恢复；同实现继续执行，制品漂移被拒绝；丢失派发先核对原效果，Unknown 债务不被丢弃。 |

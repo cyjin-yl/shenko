@@ -205,9 +205,10 @@ impl RuntimeAuthority {
         let owns_current_branch = allow_preparation && (selected_here || is_availability(&snapshot));
         let mut local_preparation = false;
         if unresolved.is_none() && owns_current_branch && !self.active.load(Ordering::Acquire) {
-            eprintln!("control recovery resuming prepared step commits");
+            tracing::debug!("control recovery resuming prepared step commits");
             let prepared = store.resume_prepared_step_commits(snapshot.identity.agent_id)?;
-            eprintln!("control recovery prepared recovery applied={} unresolved={}", prepared.applied, prepared.unresolved.len());
+            tracing::debug!(applied = prepared.applied, unresolved = prepared.unresolved.len(),
+                "control recovery prepared step commits processed");
             if let Some(debt) = prepared.unresolved.into_iter().next() {
                 local_preparation = debt.grant_id.is_none();
                 unresolved = Some(debt.grant_id.unwrap_or_else(|| format!("prepared:{}", debt.action_id)));

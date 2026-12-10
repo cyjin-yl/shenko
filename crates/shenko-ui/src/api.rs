@@ -968,14 +968,14 @@ fn project_step_inspect(mut step: shenko_store::trajectory::StepInspect) -> shen
         && let Some((role, rules, grammar, protocol)) = shenko_subject::output::historical_protocol_ranges(&first.text)
     {
         let mut start = 0;
-        let sections = [(role, "主体角色", Some("shenko-subject · stable_system_prompt")), (rules, "控制行语法", Some("shenko-subject · output")),
-            (grammar, "回复通道", Some("ChannelRegistry · reply_grammar")),
-            (protocol, "动作协议", Some("shenko-subject · output")), (first.text.len(), "其他系统材料（旧记录无逐段来源）", None)];
+        let sections = [(role, "主体角色"), (rules, "控制行语法"),
+            (grammar, "回复通道"), (protocol, "动作协议"),
+            (first.text.len(), "其他系统材料（旧记录无逐段来源）")];
         let mut entries = Vec::new();
-        for (end, label, source) in sections {
+        for (end, label) in sections {
             if start < end {
                 entries.push(shenko_store::trajectory::StepSystemPrompt { kind: "system_prompt".into(),
-                    label: label.into(), text: first.text[start..end].into(), inserted_by: source.map(str::to_owned),
+                    label: label.into(), text: first.text[start..end].into(), inserted_by: None,
                     reason: (start == 0).then(|| "旧记录保留了角色原文，未记录选中的角色单元或内置回退。".into()) });
                 start = end;
             }

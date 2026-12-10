@@ -2584,6 +2584,7 @@ fn armed_publication_survives_a_real_process_death_without_a_second_send() -> Re
     }
 
     let (dir, store, agent) = initialized_subject();
+    let (publication_head, _) = store.load_subject(agent)?;
     store.start_subject_dispatcher().unwrap();
     let intent = publication_intent();
     let intent_id = intent.intent_id;
@@ -2637,6 +2638,21 @@ fn armed_publication_survives_a_real_process_death_without_a_second_send() -> Re
     assert_eq!(operation.effect_status, EffectStatus::Unknown);
     assert_eq!(operation.outcome, None);
     assert_eq!(publication_state(&store, intent_id), "unknown");
+    let publication_receipt_facts = |store: &Store| -> Result<Vec<serde_json::Value>> {
+        Ok(store
+            .branch_history_range(
+                shenko_types::ids::EntityId(publication_head.branch_id.0),
+                0,
+                i64::MAX,
+            )?
+            .into_iter()
+            .filter(|event| event.event_type == "tool_result")
+            .filter_map(|event| serde_json::from_str::<serde_json::Value>(&event.data).ok())
+            .filter(|fact| fact["evidence"]["kind"] == "publication_receipt")
+            .collect())
+    };
+    assert!(publication_receipt_facts(&store)?.is_empty(),
+        "a reconciling operation is not a resolved publication receipt");
     let attempt = store
         .external_operation_attempts(intent_id)
         .unwrap()
@@ -2670,6 +2686,10 @@ fn armed_publication_survives_a_real_process_death_without_a_second_send() -> Re
     assert_eq!(operation.state, OperationState::Resolved);
     assert_eq!(operation.effect_status, EffectStatus::Complete);
     assert_eq!(publication_state(&store, intent_id), "settled");
+    let receipt_facts = publication_receipt_facts(&store)?;
+    assert_eq!(receipt_facts.len(), 1,
+        "the resolved publication has one receipt fact");
+    assert_eq!(receipt_facts[0]["evidence"]["kind"], "publication_receipt");
     assert_eq!(
         store
             .committed_intent(intent_id)
@@ -3433,6 +3453,78 @@ fn canonical_s1_capacity_is_local_to_captured_rows_and_retains_the_decision() ->
             |row| row.get::<_, String>(0))?)?;
         assert_eq!(applied["committed_at"], serde_json::to_value(receipt.commit_ref)?);
         assert_eq!(applied["transition_ref"], serde_json::to_value(reference)?);
+        assert!(source.control_admission_applied_here(&grant.admission)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn chosen_s1_recovers_with_typed_and_legacy_root_predecessors() -> Result<()> {
+    use shenko_store::ControlRecoveryOutcome;
+    use shenko_types::{authority::CommitAuthorityGrant, ids::EntityId, object::Digest};
+
+    for legacy_root in [false, true] {
+        let installation = tempfile::tempdir()?;
+        let dir = installation.path();
+        let source = Arc::new(Store::open(dir.join("head.db"), dir.join("cas"))?);
+        let agent = initialize_subject_in(&source, b"chosen S1 predecessor recovery");
+        let chosen = canonical_source(&source, agent, true)?;
+        let (head, planned) = source.load_subject(agent)?;
+        let legacy_predecessor = if legacy_root {
+            let root = source.prepare_control_predecessor(&head)?;
+            let mut legacy: serde_json::Value = serde_json::from_slice(&source.cas.read_object(&root.digest)?)?;
+            let tree = legacy.as_object_mut().context("predecessor root")?
+                .remove("inventory").context("paged inventory")?;
+            let tree: shenko_types::object::ObjectRef = serde_json::from_value(tree)?;
+            let page: serde_json::Value = serde_json::from_slice(&source.cas.read_object(&tree.digest)?)?;
+            let mut listed: Vec<Digest> = serde_json::from_value(page["entries"].clone())?;
+            listed.sort();
+            legacy["object_inventory"] = serde_json::to_value(&listed)?;
+            legacy["schema_version"] = 2.into();
+            legacy.as_object_mut().unwrap().remove("object_inventory");
+            legacy["schema_version"] = 1.into();
+            legacy["manifest"]["schema"] = 12.into();
+            legacy["manifest"]["fact_classes"].as_array_mut().context("predecessor fact classes")?
+                .retain(|class| !matches!(class.as_str(), Some(
+                    "evidence_receipt_conflicts" | "cognitive_root_nodes" | "cognitive_root_requests"
+                    | "cognitive_root_effects" | "cognitive_root_applications"
+                )));
+            Some(source.cas.seal_object(&serde_json::to_vec(&legacy)?, "application/json",
+                "commit-authority", "store-control-predecessor", 1)?.object)
+        } else { None };
+        let result = recorded_result(&source, &head, planned)?;
+        let next = EntityId::new();
+        let step = committed_candidate(&source, result, next);
+        let error = source.commit_step_and_advance_head(&step, &head, next).unwrap_err();
+        assert!(error.to_string().contains("fixture lost chosen reply"), "{error}");
+        assert_eq!(serde_json::to_value(source.load_subject(agent)?.0)?, serde_json::to_value(&head)?);
+        assert!(source.get_step(&head.branch_id, next)?.is_none());
+
+        let mut grant = chosen.lock().clone().context("retained chosen S1 grant")?;
+        if let Some(predecessor) = legacy_predecessor {
+            let original_ref = &grant.admission.payload_ref;
+            let mut envelope: serde_json::Value = serde_json::from_slice(
+                &source.cas.read_object(&original_ref.digest)?)?;
+            assert_eq!(envelope["action"]["kind"], "subject.step_commit");
+            envelope["predecessor_ref"] = serde_json::to_value(&predecessor)?;
+            let payload_ref = source.cas.seal_object(&serde_json::to_vec(&envelope)?,
+                &original_ref.media_type, &original_ref.store_namespace,
+                &original_ref.codec.name, original_ref.codec.major)?.object;
+            grant = CommitAuthorityGrant {
+                admission: shenko_types::authority::CommitAdmission {
+                    payload_ref, ..grant.admission.clone()
+                },
+                ..grant
+            };
+            *chosen.lock() = Some(grant.clone());
+        }
+        let objects = source.admission_objects(&grant.admission.payload_ref)?;
+        assert_eq!(source.recover_control_admission(&grant, &objects, true)?,
+            ControlRecoveryOutcome::RecoveredCanonical);
+        let (advanced, successor) = source.load_subject(agent)?;
+        assert_eq!(advanced.committed_step_no, 1);
+        assert_eq!(advanced.committed_step_id, Some(step.step_id));
+        assert_eq!(successor.step_id, next);
         assert!(source.control_admission_applied_here(&grant.admission)?);
     }
     Ok(())
@@ -5273,6 +5365,46 @@ fn s1_dialogue_inbox_decode_failure_rolls_back_ordinary_and_captured_writes() ->
             assert_eq!(reopened.cas.read_object(&reference.digest)?, *bytes);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn live_replay_skips_previous_step_parts_until_the_current_step_has_output() -> Result<()> {
+    use shenko_store::output_parts::{OutputPart, OutputPartKind};
+    use shenko_types::ids::EntityId;
+
+    let (_dir, store, agent) = initialized_subject();
+    let (head, _step) = store.load_subject(agent)?;
+    let request = EntityId::new();
+    let attempt = EntityId::new();
+    let stream = EntityId::new();
+    let append = |message, text: &str, chunk_seq| {
+        store.append_output_part(agent, &OutputPart {
+            stream_id: stream,
+            request_id: request,
+            attempt_id: attempt,
+            message_id: message,
+            part_id: format!("text/{chunk_seq}"),
+            part_revision: "1".into(),
+            chunk_seq,
+            content: text.into(),
+            kind: OutputPartKind::PublicText,
+            terminal: false,
+        })
+    };
+
+    append(EntityId::new(), "previous step", 0)?;
+    let start = store.live_output_replay_start(agent)?.expect("replay cursor");
+    assert!(store.output_parts_after(agent, Some(&start), 10)?.is_empty(),
+        "a new connection must not receive fragments from the previous step");
+
+    append(head.next_step_id, "current step", 0)?;
+    let start = store.live_output_replay_start(agent)?.expect("replay cursor");
+    let parts = store.output_parts_after(agent, Some(&start), 10)?;
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].part.message_id, head.next_step_id);
+    assert_eq!(parts[0].part.content, "current step");
+    assert!(store.output_parts_after(agent, Some(&(&parts[0]).into()), 10)?.is_empty());
     Ok(())
 }
 

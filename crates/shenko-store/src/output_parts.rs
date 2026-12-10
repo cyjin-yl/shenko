@@ -147,6 +147,9 @@ pub struct OutputPartCursor {
     message_key: String,
     part_id: String,
     chunk_seq: u64,
+    /// The current step had no fragments when this cursor was created, so the
+    /// referenced commit belongs entirely to older output and must be skipped.
+    after_commit: bool,
 }
 
 impl From<&StoredOutputPart> for OutputPartCursor {
@@ -157,6 +160,7 @@ impl From<&StoredOutputPart> for OutputPartCursor {
             message_key: stored.message_key.clone(),
             part_id: stored.part.part_id.clone(),
             chunk_seq: stored.part.chunk_seq,
+            after_commit: false,
         }
     }
 }
@@ -265,20 +269,23 @@ impl Store {
     /// A standalone stream without a subject head still replays its entire journal.
     pub fn live_output_replay_start(&self, agent_id: EntityId) -> Result<Option<OutputPartCursor>, ShenkoError> {
         let conn = self.ledger.conn.lock();
-        let first: Option<i64> = conn.query_row(
+        let first: Option<(i64, bool)> = conn.query_row(
             "SELECT COALESCE((SELECT MIN(p.commit_seq) FROM subject_output_parts p
                                WHERE p.agent_id=h.agent_id AND lower(p.message_id)=lower(h.next_step_id)),
-                             (SELECT MAX(p.commit_seq) FROM subject_output_parts p WHERE p.agent_id=h.agent_id), 0)
+                             (SELECT MAX(p.commit_seq) FROM subject_output_parts p WHERE p.agent_id=h.agent_id), 0),
+                    EXISTS(SELECT 1 FROM subject_output_parts p
+                           WHERE p.agent_id=h.agent_id AND lower(p.message_id)=lower(h.next_step_id))
              FROM subject_branch_heads h WHERE h.agent_id=?1",
-            [agent_id.to_string()], |r| r.get(0),
+            [agent_id.to_string()], |r| Ok((r.get(0)?, r.get(1)?)),
         ).optional().map_err(storage_error)?;
-        first.map(|seq| Ok(OutputPartCursor {
+        first.map(|(seq, has_current)| Ok(OutputPartCursor {
             commit_seq: u64::try_from(seq).map_err(|_| ShenkoError::storage("negative stream commit"))?,
             // Every stored stream key is nonempty. An empty key includes all rows at this commit.
             stream_key: String::new(),
             message_key: String::new(),
             part_id: String::new(),
             chunk_seq: 0,
+            after_commit: !has_current,
         })).transpose()
     }
 
@@ -307,6 +314,7 @@ impl Store {
         let stream_key = after.map(|cursor| cursor.stream_key.as_str()).unwrap_or("");
         let message_key = after.map(|cursor| cursor.message_key.as_str()).unwrap_or("");
         let part_id = after.map(|cursor| cursor.part_id.as_str()).unwrap_or("");
+        let after_commit = after.is_some_and(|cursor| cursor.after_commit);
         let limit = i64::try_from(limit)
             .map_err(|_| ShenkoError::conflict("output part replay limit is too large"))?;
         let conn = self.ledger.conn.lock();
@@ -317,16 +325,18 @@ impl Store {
                         created_at
                  FROM subject_output_parts
                  WHERE agent_id=?1 AND commit_seq>=?2
-                   AND (commit_seq, stream_id, message_id, part_id, chunk_seq)
-                       > (?2, ?3, ?4, ?5, ?6)
-                 ORDER BY commit_seq, stream_id, message_id, part_id, chunk_seq LIMIT ?7",
+                   AND ((?7=1 AND commit_seq>?2)
+                        OR (?7=0 AND (commit_seq, stream_id, message_id, part_id, chunk_seq)
+                            > (?2, ?3, ?4, ?5, ?6)))
+                 ORDER BY commit_seq, stream_id, message_id, part_id, chunk_seq LIMIT ?8",
             )
             .map_err(storage_error)?;
         let rows = stmt
             .query_map(
                 params![
                     agent_id.to_string(), after_commit_seq,
-                    stream_key, message_key, part_id, after_chunk_seq, limit,
+                    stream_key, message_key, part_id, after_chunk_seq,
+                    after_commit as i64, limit,
                 ],
                 |row| {
                     // Column order must mirror the SELECT list exactly.

@@ -89,8 +89,11 @@ fn partition_write_receipt(path: &Path, value: &serde_json::Value) {
         std::fs::create_dir_all(parent).expect("receipt directory");
     }
     let temporary = PathBuf::from(format!("{}.tmp", path.display()));
-    std::fs::write(&temporary, serde_json::to_vec_pretty(value).expect("receipt json"))
-        .expect("write receipt");
+    std::fs::write(
+        &temporary,
+        serde_json::to_vec_pretty(value).expect("receipt json"),
+    )
+    .expect("write receipt");
     std::fs::rename(&temporary, path).expect("publish receipt");
 }
 
@@ -105,11 +108,17 @@ fn partition_executable() -> serde_json::Value {
 }
 
 fn partition_snapshot_options() -> CognitionSnapshotOptions {
-    CognitionSnapshotOptions { include_git_history: false, ..Default::default() }
+    CognitionSnapshotOptions {
+        include_git_history: false,
+        ..Default::default()
+    }
 }
 
 fn partition_import_options() -> CognitionImportOptions {
-    CognitionImportOptions { peer_id: Some(EntityId::new()), ..Default::default() }
+    CognitionImportOptions {
+        peer_id: Some(EntityId::new()),
+        ..Default::default()
+    }
 }
 
 fn partition_open(dir: &Path) -> Arc<Store> {
@@ -127,7 +136,13 @@ fn partition_genesis(dir: &Path, agent: EntityId) -> Arc<Store> {
     let precommit = CommitRef::new(ledger_id, LedgerSeq(0));
     let object = store
         .cas
-        .seal_object(b"obligation-partition-seed", "text/plain", "fixture", "raw", 1)
+        .seal_object(
+            b"obligation-partition-seed",
+            "text/plain",
+            "fixture",
+            "raw",
+            1,
+        )
         .unwrap()
         .object;
     let genesis = SubjectGenesis {
@@ -141,13 +156,17 @@ fn partition_genesis(dir: &Path, agent: EntityId) -> Arc<Store> {
         bootstrap_event_ref: object.clone(),
         created_commit: precommit,
     };
-    let head = SubjectBranchHead { branch_origin: None,
+    let head = SubjectBranchHead {
+        branch_origin: None,
         agent_id: agent,
         branch_id: BranchId::new(),
         subject_root_task_id: EntityId::new(),
         controller_epoch: ControllerEpoch(7),
         software_generation: RuntimeGeneration("obligation-partition".into()),
-        genesis_ref: GenesisRef { ledger_id, genesis_id },
+        genesis_ref: GenesisRef {
+            ledger_id,
+            genesis_id,
+        },
         committed_step_no: 0,
         committed_step_id: None,
         committed_at: precommit,
@@ -176,23 +195,26 @@ fn partition_genesis(dir: &Path, agent: EntityId) -> Arc<Store> {
         record_revision: RecordRevision(0),
         created_by_step_id: None,
     };
-    let root_task =
-        TaskRecord::subject_root(head.subject_root_task_id, agent, object, precommit);
-    store.initialize_genesis(&genesis, &head, &first, &root_task).unwrap();
+    let root_task = TaskRecord::subject_root(head.subject_root_task_id, agent, object, precommit);
+    store
+        .initialize_genesis(&genesis, &head, &first, &root_task)
+        .unwrap();
     store
 }
 
 /// Admit one durable input delivery the way the store really receives it.
 fn partition_admit(store: &Store, agent: EntityId, event: &shenko_types::inbox::InboxEvent) {
     let mut batch = shenko_types::store::WriteBatch::new();
-    batch.inbox_event_upserts.push(shenko_types::store::RawInboxEvent {
-        event_id: event.event_id,
-        agent_id: agent,
-        source: event.source.clone(),
-        kind: "message".into(),
-        payload_json: serde_json::to_string(&event.payload).unwrap(),
-        received_at_ms: event.created_at.timestamp_millis(),
-    });
+    batch
+        .inbox_event_upserts
+        .push(shenko_types::store::RawInboxEvent {
+            event_id: event.event_id,
+            agent_id: agent,
+            source: event.source.clone(),
+            kind: "message".into(),
+            payload_json: serde_json::to_string(&event.payload).unwrap(),
+            received_at_ms: event.created_at.timestamp_millis(),
+        });
     store.commit(batch).unwrap();
 }
 
@@ -215,9 +237,15 @@ fn partition_settlements(store: &Store) -> Vec<(serde_json::Value, ObligationTer
         .into_iter()
         .filter(|intent| intent.contract == TERMINAL_CONTRACT)
         .map(|intent| {
-            assert_eq!(intent.state, "settled", "a terminal settlement intent is not settled");
+            assert_eq!(
+                intent.state, "settled",
+                "a terminal settlement intent is not settled"
+            );
             let receipt: ObligationTerminalReceipt = serde_json::from_str(
-                intent.result_ref.as_deref().expect("a settled settlement carries its receipt"),
+                intent
+                    .result_ref
+                    .as_deref()
+                    .expect("a settled settlement carries its receipt"),
             )
             .expect("typed settlement receipt");
             (
@@ -301,12 +329,16 @@ fn partition_footprint(dir: &Path) -> serde_json::Value {
         "subject_steps",
     ] {
         let count: i64 = connection
-            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0))
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
             .unwrap();
         counts.insert(table.to_string(), serde_json::json!(count));
     }
     let max_seq: i64 = connection
-        .query_row("SELECT COALESCE(MAX(seq),-1) FROM commit_log", [], |row| row.get(0))
+        .query_row("SELECT COALESCE(MAX(seq),-1) FROM commit_log", [], |row| {
+            row.get(0)
+        })
         .unwrap();
     serde_json::json!({ "counts": counts, "ledger_max_seq": max_seq })
 }
@@ -337,7 +369,9 @@ fn partition_import_order(dir: &Path) -> serde_json::Value {
 
 fn partition_cas(dir: &Path) -> serde_json::Value {
     fn walk(directory: &Path, objects: &mut u64, bytes: &mut u64) {
-        let Ok(entries) = std::fs::read_dir(directory) else { return };
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             match entry.file_type() {
@@ -390,10 +424,16 @@ fn partition_manifest(path: &Path) -> anyhow::Result<serde_json::Value> {
         }
     };
     read_line(&mut file, &mut line)?;
-    anyhow::ensure!(line == "shenko-cognition-archive/1", "not a cognition archive: {line}");
+    anyhow::ensure!(
+        line == "shenko-cognition-archive/1",
+        "not a cognition archive: {line}"
+    );
     read_line(&mut file, &mut line)?;
     let mut parts = line.split(' ').filter(|part| !part.is_empty());
-    anyhow::ensure!(parts.next() == Some("manifest"), "archive does not start with its manifest");
+    anyhow::ensure!(
+        parts.next() == Some("manifest"),
+        "archive does not start with its manifest"
+    );
     let length: usize = parts
         .next()
         .ok_or_else(|| anyhow::anyhow!("manifest frame has no length"))?
@@ -434,7 +474,9 @@ fn partition_row(
     manifest["rows"]
         .as_array()?
         .iter()
-        .find(|row| row["table"] == serde_json::json!(table) && row["key"] == serde_json::json!(key))
+        .find(|row| {
+            row["table"] == serde_json::json!(table) && row["key"] == serde_json::json!(key)
+        })
         .cloned()
 }
 
@@ -449,7 +491,9 @@ fn partition_first_row(manifest: &serde_json::Value, table: &str) -> Option<serd
 }
 
 fn partition_store_manifest(store: &Store) -> serde_json::Value {
-    let export = store.export_cognition(&partition_snapshot_options()).unwrap();
+    let export = store
+        .export_cognition(&partition_snapshot_options())
+        .unwrap();
     serde_json::to_value(&export.manifest).unwrap()
 }
 
@@ -464,7 +508,11 @@ fn partition_export(store: &Store, archive: &Path) -> serde_json::Value {
             std::fs::File::create(archive).expect("create archive"),
         )
         .expect("write archive");
-    assert!(receipt.complete, "the exported archive is incomplete: {:?}", receipt.gaps);
+    assert!(
+        receipt.complete,
+        "the exported archive is incomplete: {:?}",
+        receipt.gaps
+    );
     serde_json::json!({
         "identity": partition_archive_identity(archive).expect("archive identity"),
         "receipt": {
@@ -494,10 +542,15 @@ async fn partition_try_commit_output(
     cancelled.cancel();
     execute_step(seq, events, subject, &cancelled).await?;
     let step_id = partition_record_result(store, subject, raw)?;
-    execute_step(seq, &[], subject, &tokio_util::sync::CancellationToken::new())
-        .await?
-        .map(|_| step_id)
-        .ok_or_else(|| ShenkoError::conflict("S1 did not commit"))
+    execute_step(
+        seq,
+        &[],
+        subject,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await?
+    .map(|_| step_id)
+    .ok_or_else(|| ShenkoError::conflict("S1 did not commit"))
 }
 
 fn partition_record_result(
@@ -525,7 +578,8 @@ fn partition_record_result(
             .seal_object(
                 &serde_json::to_vec(&SubjectModelOutcome {
                     schema_version: 2,
-                    tool_calls: vec![], request_id: step.active_request_id.unwrap(),
+                    tool_calls: vec![],
+                    request_id: step.active_request_id.unwrap(),
                     result_ref: raw_ref,
                     stop_reason: "end_turn".into(),
                     raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(),
@@ -548,7 +602,11 @@ fn partition_record_result(
 
 /// Wait until every counterpart process is alive, so the settlements really
 /// overlap instead of running one after the other.
-fn partition_rendezvous(root: &Path, peer: &str, counterparts: &str) -> anyhow::Result<serde_json::Value> {
+fn partition_rendezvous(
+    root: &Path,
+    peer: &str,
+    counterparts: &str,
+) -> anyhow::Result<serde_json::Value> {
     let directory = root.join("rendezvous");
     std::fs::create_dir_all(&directory)?;
     let arrived = partition_now_ms();
@@ -634,7 +692,9 @@ async fn partition_child_settle_peer_b() {
 #[ignore = "OS-process obligation partition proof: run through partition_orchestrator"]
 #[tokio::test]
 async fn partition_child_refuse_b_into_a() {
-    partition_run_refuse("peer-a", "required unit refusal onto a partitioned peer").await.unwrap();
+    partition_run_refuse("peer-a", "required unit refusal onto a partitioned peer")
+        .await
+        .unwrap();
 }
 
 #[ignore = "OS-process obligation partition proof: run through partition_orchestrator"]
@@ -646,9 +706,12 @@ async fn partition_child_converge_store_d() {
 #[ignore = "OS-process obligation partition proof: run through partition_orchestrator"]
 #[tokio::test]
 async fn partition_child_refuse_b_into_d() {
-    partition_run_refuse("store-d", "required unit refusal onto a store holding replicated facts")
-        .await
-        .unwrap();
+    partition_run_refuse(
+        "store-d",
+        "required unit refusal onto a store holding replicated facts",
+    )
+    .await
+    .unwrap();
 }
 
 #[ignore = "OS-process obligation partition proof: run through partition_orchestrator"]
@@ -659,7 +722,11 @@ async fn partition_child_relay_store_e() {
 
 /// One partitioned peer commits its own terminal settlement for the shared
 /// obligation, then exports what it really holds.
-async fn partition_run_settle(peer: &str, target_state: &str, counterpart: &str) -> anyhow::Result<()> {
+async fn partition_run_settle(
+    peer: &str,
+    target_state: &str,
+    counterpart: &str,
+) -> anyhow::Result<()> {
     let started_at_ms = partition_now_ms();
     let receipt_path = partition_receipt_path();
     let result = partition_settle_body(peer, target_state, counterpart, started_at_ms).await;
@@ -692,7 +759,10 @@ async fn partition_settle_body(
     started_at_ms: u64,
 ) -> anyhow::Result<serde_json::Value> {
     anyhow::ensure!(partition_env(MODE_ENV) == "settle", "wrong child mode");
-    anyhow::ensure!(partition_env(PEER_ENV) == peer, "this binary was started for another peer");
+    anyhow::ensure!(
+        partition_env(PEER_ENV) == peer,
+        "this binary was started for another peer"
+    );
     let root = PathBuf::from(partition_env(ROOT_ENV));
     let store_dir = PathBuf::from(partition_env(STORE_ENV));
     let agent = partition_id(AGENT_ENV);
@@ -716,8 +786,10 @@ async fn partition_settle_body(
         origin["bytes"].as_u64() == Some(partition_env(EXPECT_BYTES_ENV).parse()?),
         "the origin archive size is not the one the orchestrator recorded"
     );
-    anyhow::ensure!(origin["schema"] == serde_json::json!(shenko_store::cognition_archive::ARCHIVE_SCHEMA),
-        "the origin archive does not use the current writer format");
+    anyhow::ensure!(
+        origin["schema"] == serde_json::json!(shenko_store::cognition_archive::ARCHIVE_SCHEMA),
+        "the origin archive does not use the current writer format"
+    );
     let store = partition_open(&store_dir);
     // The fork must hold the committed origin obligation verbatim: compare the
     // local row with the row the origin archive declares.
@@ -725,8 +797,12 @@ async fn partition_settle_body(
     let local_row = partition_row(&local, "subject_obligations", &obligation.to_string())
         .ok_or_else(|| anyhow::anyhow!("this peer holds no such obligation"))?;
     let origin_manifest = partition_manifest(&origin_archive)?;
-    let origin_row = partition_row(&origin_manifest, "subject_obligations", &obligation.to_string())
-        .ok_or_else(|| anyhow::anyhow!("the origin archive declares no such obligation"))?;
+    let origin_row = partition_row(
+        &origin_manifest,
+        "subject_obligations",
+        &obligation.to_string(),
+    )
+    .ok_or_else(|| anyhow::anyhow!("the origin archive declares no such obligation"))?;
     anyhow::ensure!(
         local_row == origin_row,
         "the forked peer does not hold the committed origin obligation verbatim"
@@ -757,17 +833,36 @@ async fn partition_settle_body(
     );
     let mut subject = state(store.clone(), agent).map_err(|error| anyhow::anyhow!("{error:#}"))?;
     // The real S0/S1 path: sealed input, recorded result, atomic settlement.
-    let step_id = commit_output(&store, &mut subject, 2, &[], &partition_terminal(obligation, target_state)).await;
+    let step_id = commit_output(
+        &store,
+        &mut subject,
+        2,
+        &[],
+        &partition_terminal(obligation, target_state),
+    )
+    .await;
     let settlements = partition_settlements(&store);
-    anyhow::ensure!(settlements.len() == 1, "the peer must hold exactly one settlement");
+    anyhow::ensure!(
+        settlements.len() == 1,
+        "the peer must hold exactly one settlement"
+    );
     let (intent, receipt) = &settlements[0];
     anyhow::ensure!(
         matches!(&receipt.outcome, ObligationTerminalOutcome::Applied),
         "the first settlement of an open obligation must be applied"
     );
-    anyhow::ensure!(receipt.change.obligation_id == obligation, "the settlement names another obligation");
-    anyhow::ensure!(receipt.change.state == expected_state, "the settlement applied another state");
-    anyhow::ensure!(receipt.step_id == step_id, "the settlement belongs to another step");
+    anyhow::ensure!(
+        receipt.change.obligation_id == obligation,
+        "the settlement names another obligation"
+    );
+    anyhow::ensure!(
+        receipt.change.state == expected_state,
+        "the settlement applied another state"
+    );
+    anyhow::ensure!(
+        receipt.step_id == step_id,
+        "the settlement belongs to another step"
+    );
     let settlement_step = store
         .get_step(&subject.head.branch_id, step_id)?
         .ok_or_else(|| anyhow::anyhow!("the settlement step is missing"))?;
@@ -812,22 +907,26 @@ async fn partition_settle_body(
     // order is correctly refused as source equivocation before the required
     // obligation-unit check this journey is meant to exercise. Never patch
     // archive metadata to bypass either check.
-    let preliminary_export = (peer == "b").then(|| {
-        partition_export(&store, &root.join("artifacts/peer-b-preliminary.archive"))
-    });
+    let preliminary_export = (peer == "b")
+        .then(|| partition_export(&store, &root.join("artifacts/peer-b-preliminary.archive")));
     let exported = partition_export(&store, &archive);
     drop(subject);
     drop(store);
     // Reopen: the durable state, not the process, is what this receipt claims.
     let reopened = partition_open(&store_dir);
-    reopened.start_subject_dispatcher().map_err(|error| anyhow::anyhow!("{error:#}"))?;
+    reopened
+        .start_subject_dispatcher()
+        .map_err(|error| anyhow::anyhow!("{error:#}"))?;
     let reopened_settlements = partition_settlement_json(&partition_settlements(&reopened));
     anyhow::ensure!(
         reopened_settlements == partition_settlement_json(&settlements),
         "reopening changed the typed settlement"
     );
     let reopened_row = partition_obligation(&store_dir, obligation);
-    anyhow::ensure!(reopened_row == obligation_after, "reopening changed the obligation projection");
+    anyhow::ensure!(
+        reopened_row == obligation_after,
+        "reopening changed the obligation projection"
+    );
     Ok(serde_json::json!({
         "mode": "settle",
         "peer": peer,
@@ -914,10 +1013,9 @@ fn partition_refuse_body(
     let local_settlements_before = partition_settlement_json(&partition_settlements(&store));
     let footprint_before = partition_footprint(&store_dir);
     let cas_before = partition_cas(&store_dir);
-    let error = match store.import_cognition_archive(
-        std::fs::File::open(&archive)?,
-        &partition_import_options(),
-    ) {
+    let error = match store
+        .import_cognition_archive(std::fs::File::open(&archive)?, &partition_import_options())
+    {
         Ok(outcome) => anyhow::bail!(
             "a competing settlement was accepted: inserted={} updated={} conflicts={:?}",
             outcome.inserted,
@@ -926,7 +1024,10 @@ fn partition_refuse_body(
         ),
         Err(error) => format!("{error:#}"),
     };
-    anyhow::ensure!(error.contains(UNIT_REFUSAL), "refused for another reason: {error}");
+    anyhow::ensure!(
+        error.contains(UNIT_REFUSAL),
+        "refused for another reason: {error}"
+    );
     let footprint_after = partition_footprint(&store_dir);
     let cas_after = partition_cas(&store_dir);
     anyhow::ensure!(
@@ -938,8 +1039,7 @@ fn partition_refuse_body(
         "a refused archive changed the local obligation projection"
     );
     anyhow::ensure!(
-        partition_settlement_json(&partition_settlements(&store))
-            == local_settlements_before,
+        partition_settlement_json(&partition_settlements(&store)) == local_settlements_before,
         "a refused archive changed the local typed settlement"
     );
     anyhow::ensure!(
@@ -948,14 +1048,15 @@ fn partition_refuse_body(
     );
     drop(store);
     let reopened = partition_open(&store_dir);
-    reopened.start_subject_dispatcher().map_err(|error| anyhow::anyhow!("{error:#}"))?;
+    reopened
+        .start_subject_dispatcher()
+        .map_err(|error| anyhow::anyhow!("{error:#}"))?;
     anyhow::ensure!(
         partition_obligation(&store_dir, obligation) == local_row_before,
         "reopening the refused store changed the obligation projection"
     );
     anyhow::ensure!(
-        partition_settlement_json(&partition_settlements(&reopened))
-            == local_settlements_before,
+        partition_settlement_json(&partition_settlements(&reopened)) == local_settlements_before,
         "reopening the refused store changed the typed settlement"
     );
     let local_row = partition_obligation(&store_dir, obligation);
@@ -1040,22 +1141,28 @@ async fn partition_converge_body(started_at_ms: u64) -> anyhow::Result<serde_jso
         partition_footprint(&store_dir)["counts"]["subject_obligations"] == serde_json::json!(0),
         "the convergence store must start empty"
     );
-    let outcome = store.import_cognition_archive(
-        std::fs::File::open(&archive)?,
-        &partition_import_options(),
-    )?;
+    let outcome = store
+        .import_cognition_archive(std::fs::File::open(&archive)?, &partition_import_options())?;
     anyhow::ensure!(
         outcome.ack(EntityId::new()).verified,
         "the settlement archive was not verified: conflicts={:?}",
         outcome.conflicts
     );
-    anyhow::ensure!(outcome.conflicts.is_empty(), "a convergent import reported conflicts: {:?}", outcome.conflicts);
+    anyhow::ensure!(
+        outcome.conflicts.is_empty(),
+        "a convergent import reported conflicts: {:?}",
+        outcome.conflicts
+    );
     let obligation_after_import = partition_obligation(&store_dir, obligation);
     anyhow::ensure!(
         replicated_obligation_projection(&obligation_after_import)?
-            == partition_row(&incoming_manifest, "subject_obligations", &obligation.to_string())
-                .map(|row| archive_row_as_projection(&row))
-                .ok_or_else(|| anyhow::anyhow!("the archive declares no such obligation"))?,
+            == partition_row(
+                &incoming_manifest,
+                "subject_obligations",
+                &obligation.to_string()
+            )
+            .map(|row| archive_row_as_projection(&row))
+            .ok_or_else(|| anyhow::anyhow!("the archive declares no such obligation"))?,
         "the imported obligation projection differs from the archive"
     );
     partition_check_import_watermark(&store_dir, &obligation_after_import)?;
@@ -1077,7 +1184,8 @@ async fn partition_converge_body(started_at_ms: u64) -> anyhow::Result<serde_jso
     // The converged store now attempts the competing settlement for real.
     let store = partition_open(&store_dir);
     let attempt = {
-        let mut subject = state(store.clone(), agent).map_err(|error| anyhow::anyhow!("{error:#}"))?;
+        let mut subject =
+            state(store.clone(), agent).map_err(|error| anyhow::anyhow!("{error:#}"))?;
         let head = subject.head.committed_step_no;
         let next = subject.step.step_no;
         let next_state = format!("{:?}", subject.step.state);
@@ -1135,9 +1243,13 @@ async fn partition_converge_body(started_at_ms: u64) -> anyhow::Result<serde_jso
         .iter()
         .filter(|(_, receipt)| matches!(&receipt.outcome, ObligationTerminalOutcome::Applied))
         .collect();
-    anyhow::ensure!(applied.len() == 1, "the converged store must hold exactly one applied settlement");
     anyhow::ensure!(
-        applied[0].0["intent_id"] == archive_settlements(&incoming_manifest)[0]["intent"]["intent_id"],
+        applied.len() == 1,
+        "the converged store must hold exactly one applied settlement"
+    );
+    anyhow::ensure!(
+        applied[0].0["intent_id"]
+            == archive_settlements(&incoming_manifest)[0]["intent"]["intent_id"],
         "the applied settlement is not the one the archive delivered"
     );
     anyhow::ensure!(
@@ -1153,9 +1265,13 @@ async fn partition_converge_body(started_at_ms: u64) -> anyhow::Result<serde_jso
             continue;
         }
         match &receipt.outcome {
-            ObligationTerminalOutcome::Rejected { current_state, reason } => {
+            ObligationTerminalOutcome::Rejected {
+                current_state,
+                reason,
+            } => {
                 anyhow::ensure!(
-                    *current_state == ObligationTerminalState::Completed && !reason.trim().is_empty(),
+                    *current_state == ObligationTerminalState::Completed
+                        && !reason.trim().is_empty(),
                     "a rejected settlement must name the applied terminal state"
                 );
             }
@@ -1165,7 +1281,9 @@ async fn partition_converge_body(started_at_ms: u64) -> anyhow::Result<serde_jso
     let exported = partition_export(&store, &root.join("artifacts/store-d.archive"));
     drop(store);
     let reopened = partition_open(&store_dir);
-    reopened.start_subject_dispatcher().map_err(|error| anyhow::anyhow!("{error:#}"))?;
+    reopened
+        .start_subject_dispatcher()
+        .map_err(|error| anyhow::anyhow!("{error:#}"))?;
     let reopened_settlements = partition_settlement_json(&partition_settlements(&reopened));
     anyhow::ensure!(
         reopened_settlements == typed_after_attempt,
@@ -1242,10 +1360,8 @@ fn partition_relay_body(started_at_ms: u64) -> anyhow::Result<serde_json::Value>
     );
     let incoming_manifest = partition_manifest(&archive)?;
     let store = partition_open(&store_dir);
-    let outcome = store.import_cognition_archive(
-        std::fs::File::open(&archive)?,
-        &partition_import_options(),
-    )?;
+    let outcome = store
+        .import_cognition_archive(std::fs::File::open(&archive)?, &partition_import_options())?;
     anyhow::ensure!(
         outcome.ack(EntityId::new()).verified,
         "the relayed archive was not verified: conflicts={:?}",
@@ -1258,15 +1374,21 @@ fn partition_relay_body(started_at_ms: u64) -> anyhow::Result<serde_json::Value>
     );
     anyhow::ensure!(
         replicated_obligation_projection(&partition_obligation(&store_dir, obligation))?
-            == partition_row(&incoming_manifest, "subject_obligations", &obligation.to_string())
-                .map(|row| archive_row_as_projection(&row))
-                .ok_or_else(|| anyhow::anyhow!("the archive declares no such obligation"))?,
+            == partition_row(
+                &incoming_manifest,
+                "subject_obligations",
+                &obligation.to_string()
+            )
+            .map(|row| archive_row_as_projection(&row))
+            .ok_or_else(|| anyhow::anyhow!("the archive declares no such obligation"))?,
         "the relayed obligation projection differs from the archive"
     );
     partition_check_import_watermark(&store_dir, &partition_obligation(&store_dir, obligation))?;
     drop(store);
     let reopened = partition_open(&store_dir);
-    reopened.start_subject_dispatcher().map_err(|error| anyhow::anyhow!("{error:#}"))?;
+    reopened
+        .start_subject_dispatcher()
+        .map_err(|error| anyhow::anyhow!("{error:#}"))?;
     let reopened_settlements = partition_settlement_json(&partition_settlements(&reopened));
     anyhow::ensure!(
         reopened_settlements == settlements,
@@ -1311,8 +1433,10 @@ fn archive_settlements(manifest: &serde_json::Value) -> serde_json::Value {
         if field("contract") != Some(serde_json::json!(TERMINAL_CONTRACT)) {
             continue;
         }
-        let receipt = field("result_ref")
-            .and_then(|text| text.as_str().and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok()));
+        let receipt = field("result_ref").and_then(|text| {
+            text.as_str()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        });
         out.push(serde_json::json!({
             "intent": {
                 "intent_id": row["key"],
@@ -1331,7 +1455,9 @@ fn archive_settlements(manifest: &serde_json::Value) -> serde_json::Value {
 /// Replicated facts exclude `updated_seq`: it records the receiver's local
 /// import transaction, not the source's settlement commit. Creation and
 /// settlement provenance still travel in `created_seq` and the typed receipt.
-fn replicated_obligation_projection(projection: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+fn replicated_obligation_projection(
+    projection: &serde_json::Value,
+) -> anyhow::Result<serde_json::Value> {
     let mut replicated = projection.clone();
     replicated
         .as_object_mut()
@@ -1346,12 +1472,14 @@ fn partition_check_import_watermark(
     dir: &Path,
     projection: &serde_json::Value,
 ) -> anyhow::Result<()> {
-    let updated = projection["updated_seq"].as_str()
+    let updated = projection["updated_seq"]
+        .as_str()
         .and_then(|seq| seq.parse::<i64>().ok())
         .ok_or_else(|| anyhow::anyhow!("imported obligation has no local update sequence"))?;
-    anyhow::ensure!(updated > 0
-        && partition_footprint(dir)["ledger_max_seq"].as_i64() == Some(updated),
-        "the imported obligation does not name the receiver's import commit");
+    anyhow::ensure!(
+        updated > 0 && partition_footprint(dir)["ledger_max_seq"].as_i64() == Some(updated),
+        "the imported obligation does not name the receiver's import commit"
+    );
     Ok(())
 }
 
@@ -1414,7 +1542,8 @@ impl PartitionRun {
     }
 
     fn check(&mut self, name: &str, passed: bool, detail: serde_json::Value) {
-        self.checks.push(serde_json::json!({ "check": name, "passed": passed, "detail": detail }));
+        self.checks
+            .push(serde_json::json!({ "check": name, "passed": passed, "detail": detail }));
     }
 
     fn child(&self, name: &str) -> PathBuf {
@@ -1460,7 +1589,10 @@ impl PartitionRun {
         });
         let path = self.root.join("receipt.json");
         partition_write_receipt(&path, &receipt);
-        println!("{}", serde_json::to_string(&receipt).unwrap_or_else(|_| "{}".into()));
+        println!(
+            "{}",
+            serde_json::to_string(&receipt).unwrap_or_else(|_| "{}".into())
+        );
         assert!(
             receipt["failed_checks"].as_array().map(Vec::len) == Some(0),
             "obligation partition proof failed: {}",
@@ -1475,12 +1607,20 @@ async fn partition_orchestrator() {
     let root = PathBuf::from(partition_env(ROOT_ENV));
     let mut run = PartitionRun::new(root);
     if let Err(error) = partition_prepare_root(&mut run) {
-        run.check("fresh_root", false, serde_json::json!({ "error": format!("{error:#}") }));
+        run.check(
+            "fresh_root",
+            false,
+            serde_json::json!({ "error": format!("{error:#}") }),
+        );
         run.finish();
         return;
     }
     if let Err(error) = partition_orchestrate(&mut run).await {
-        run.check("orchestration", false, serde_json::json!({ "error": format!("{error:#}") }));
+        run.check(
+            "orchestration",
+            false,
+            serde_json::json!({ "error": format!("{error:#}") }),
+        );
     }
     run.finish();
 }
@@ -1522,7 +1662,10 @@ async fn partition_orchestrate(run: &mut PartitionRun) -> anyhow::Result<()> {
     );
     commit_output(&store, &mut subject, 1, &[origin_event.clone()], &control).await;
     let open = store.open_subject_obligations(agent).unwrap();
-    anyhow::ensure!(open.len() == 1, "the origin must hold exactly one open obligation");
+    anyhow::ensure!(
+        open.len() == 1,
+        "the origin must hold exactly one open obligation"
+    );
     let obligation = open[0].obligation_id;
     let origin_row = partition_obligation(&origin_dir, obligation);
     let origin_projection = origin_row.clone();
@@ -1539,15 +1682,18 @@ async fn partition_orchestrate(run: &mut PartitionRun) -> anyhow::Result<()> {
     let origin_counts = partition_footprint(&origin_dir);
     drop(subject);
     drop(store);
-    run.evidence.insert("origin".into(), serde_json::json!({
-        "store": origin_dir.to_string_lossy(),
-        "agent_id": agent.to_string(),
-        "obligation_id": obligation.to_string(),
-        "origin_event_id": origin_event.event_id.to_string(),
-        "obligation": origin_row.clone(),
-        "archive": origin_export.clone(),
-        "counts": origin_counts,
-    }));
+    run.evidence.insert(
+        "origin".into(),
+        serde_json::json!({
+            "store": origin_dir.to_string_lossy(),
+            "agent_id": agent.to_string(),
+            "obligation_id": obligation.to_string(),
+            "origin_event_id": origin_event.event_id.to_string(),
+            "obligation": origin_row.clone(),
+            "archive": origin_export.clone(),
+            "counts": origin_counts,
+        }),
+    );
     run.check(
         "origin_commits_one_open_obligation",
         origin_projection["state"] == serde_json::json!("open")
@@ -1556,8 +1702,14 @@ async fn partition_orchestrate(run: &mut PartitionRun) -> anyhow::Result<()> {
         serde_json::json!({ "obligation": origin_projection, "archive": origin_export["identity"] }),
     );
     let origin_identity = origin_export["identity"].clone();
-    let origin_fingerprint = origin_identity["fingerprint"].as_str().unwrap_or_default().to_owned();
-    let origin_bytes = origin_identity["bytes"].as_u64().unwrap_or_default().to_string();
+    let origin_fingerprint = origin_identity["fingerprint"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let origin_bytes = origin_identity["bytes"]
+        .as_u64()
+        .unwrap_or_default()
+        .to_string();
 
     // 2. Fork the quiesced origin into two partitioned peers.
     for peer in ["peer-a", "peer-b"] {
@@ -1571,36 +1723,72 @@ async fn partition_orchestrate(run: &mut PartitionRun) -> anyhow::Result<()> {
     );
 
     // 3. Two independent OS processes settle in overlapping lifetimes.
-    let (child_a, start_a) = partition_start(CHILD_SETTLE_A, vec![
-        (MODE_ENV, "settle".to_string()),
-        (PEER_ENV, "a".to_string()),
-        (STORE_ENV, run.root.join("peer-a").to_string_lossy().to_string()),
-        (AGENT_ENV, agent.to_string()),
-        (OBLIGATION_ENV, obligation.to_string()),
-        (STATE_ENV, "completed".to_string()),
-        (ARCHIVE_ENV, run.root.join("artifacts/peer-a.archive").to_string_lossy().to_string()),
-        (ORIGIN_ARCHIVE_ENV, origin_archive.to_string_lossy().to_string()),
-        (EXPECT_FINGERPRINT_ENV, origin_fingerprint.clone()),
-        (EXPECT_BYTES_ENV, origin_bytes.clone()),
-        (RENDEZVOUS_ENV, "b".to_string()),
-        (ROOT_ENV, run.root.to_string_lossy().to_string()),
-        (RECEIPT_ENV, run.child("settle-a").to_string_lossy().to_string()),
-    ])?;
-    let (child_b, start_b) = partition_start(CHILD_SETTLE_B, vec![
-        (MODE_ENV, "settle".to_string()),
-        (PEER_ENV, "b".to_string()),
-        (STORE_ENV, run.root.join("peer-b").to_string_lossy().to_string()),
-        (AGENT_ENV, agent.to_string()),
-        (OBLIGATION_ENV, obligation.to_string()),
-        (STATE_ENV, "cancelled".to_string()),
-        (ARCHIVE_ENV, run.root.join("artifacts/peer-b.archive").to_string_lossy().to_string()),
-        (ORIGIN_ARCHIVE_ENV, origin_archive.to_string_lossy().to_string()),
-        (EXPECT_FINGERPRINT_ENV, origin_fingerprint.clone()),
-        (EXPECT_BYTES_ENV, origin_bytes.clone()),
-        (RENDEZVOUS_ENV, "a".to_string()),
-        (ROOT_ENV, run.root.to_string_lossy().to_string()),
-        (RECEIPT_ENV, run.child("settle-b").to_string_lossy().to_string()),
-    ])?;
+    let (child_a, start_a) = partition_start(
+        CHILD_SETTLE_A,
+        vec![
+            (MODE_ENV, "settle".to_string()),
+            (PEER_ENV, "a".to_string()),
+            (
+                STORE_ENV,
+                run.root.join("peer-a").to_string_lossy().to_string(),
+            ),
+            (AGENT_ENV, agent.to_string()),
+            (OBLIGATION_ENV, obligation.to_string()),
+            (STATE_ENV, "completed".to_string()),
+            (
+                ARCHIVE_ENV,
+                run.root
+                    .join("artifacts/peer-a.archive")
+                    .to_string_lossy()
+                    .to_string(),
+            ),
+            (
+                ORIGIN_ARCHIVE_ENV,
+                origin_archive.to_string_lossy().to_string(),
+            ),
+            (EXPECT_FINGERPRINT_ENV, origin_fingerprint.clone()),
+            (EXPECT_BYTES_ENV, origin_bytes.clone()),
+            (RENDEZVOUS_ENV, "b".to_string()),
+            (ROOT_ENV, run.root.to_string_lossy().to_string()),
+            (
+                RECEIPT_ENV,
+                run.child("settle-a").to_string_lossy().to_string(),
+            ),
+        ],
+    )?;
+    let (child_b, start_b) = partition_start(
+        CHILD_SETTLE_B,
+        vec![
+            (MODE_ENV, "settle".to_string()),
+            (PEER_ENV, "b".to_string()),
+            (
+                STORE_ENV,
+                run.root.join("peer-b").to_string_lossy().to_string(),
+            ),
+            (AGENT_ENV, agent.to_string()),
+            (OBLIGATION_ENV, obligation.to_string()),
+            (STATE_ENV, "cancelled".to_string()),
+            (
+                ARCHIVE_ENV,
+                run.root
+                    .join("artifacts/peer-b.archive")
+                    .to_string_lossy()
+                    .to_string(),
+            ),
+            (
+                ORIGIN_ARCHIVE_ENV,
+                origin_archive.to_string_lossy().to_string(),
+            ),
+            (EXPECT_FINGERPRINT_ENV, origin_fingerprint.clone()),
+            (EXPECT_BYTES_ENV, origin_bytes.clone()),
+            (RENDEZVOUS_ENV, "a".to_string()),
+            (ROOT_ENV, run.root.to_string_lossy().to_string()),
+            (
+                RECEIPT_ENV,
+                run.child("settle-b").to_string_lossy().to_string(),
+            ),
+        ],
+    )?;
     let settle_a = partition_collect("settle_a", child_a, start_a, &run.child("settle-a"))?;
     let settle_b = partition_collect("settle_b", child_b, start_b, &run.child("settle-b"))?;
     run.children.push(settle_a.clone());
@@ -1657,9 +1845,11 @@ async fn partition_orchestrate(run: &mut PartitionRun) -> anyhow::Result<()> {
     for (name, receipt) in [("peer-a", &a), ("peer-b", &b)] {
         run.check(
             &format!("{name}_archive_is_genuine_current_format"),
-            receipt["archive"]["identity"]["schema"] == serde_json::json!(shenko_store::cognition_archive::ARCHIVE_SCHEMA)
+            receipt["archive"]["identity"]["schema"]
+                == serde_json::json!(shenko_store::cognition_archive::ARCHIVE_SCHEMA)
                 && receipt["archive"]["receipt"]["complete"] == serde_json::json!(true)
-                && receipt["archive"]["identity"]["row_counts"]["subject_obligations"] == serde_json::json!(1),
+                && receipt["archive"]["identity"]["row_counts"]["subject_obligations"]
+                    == serde_json::json!(1),
             receipt["archive"]["identity"].clone(),
         );
     }
@@ -1669,24 +1859,45 @@ async fn partition_orchestrate(run: &mut PartitionRun) -> anyhow::Result<()> {
     let b_archive = run.root.join("artifacts/peer-b.archive");
     let a_identity = partition_archive_identity(&a_archive)?;
     let b_identity = partition_archive_identity(&b_archive)?;
-    let (refuse_child, refuse_start) = partition_start(CHILD_REFUSE_B, vec![
-        (MODE_ENV, "refuse".to_string()),
-        (STORE_ENV, run.root.join("peer-a").to_string_lossy().to_string()),
-        (AGENT_ENV, agent.to_string()),
-        (OBLIGATION_ENV, obligation.to_string()),
-        (ARCHIVE_ENV, b_archive.to_string_lossy().to_string()),
-        (EXPECT_FINGERPRINT_ENV, b_identity["fingerprint"].as_str().unwrap_or_default().to_string()),
-        (ROOT_ENV, run.root.to_string_lossy().to_string()),
-        (RECEIPT_ENV, run.child("refuse-b-into-a").to_string_lossy().to_string()),
-    ])?;
-    let refused_into_a =
-        partition_collect("refuse_b_into_a", refuse_child, refuse_start, &run.child("refuse-b-into-a"))?;
+    let (refuse_child, refuse_start) = partition_start(
+        CHILD_REFUSE_B,
+        vec![
+            (MODE_ENV, "refuse".to_string()),
+            (
+                STORE_ENV,
+                run.root.join("peer-a").to_string_lossy().to_string(),
+            ),
+            (AGENT_ENV, agent.to_string()),
+            (OBLIGATION_ENV, obligation.to_string()),
+            (ARCHIVE_ENV, b_archive.to_string_lossy().to_string()),
+            (
+                EXPECT_FINGERPRINT_ENV,
+                b_identity["fingerprint"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            ),
+            (ROOT_ENV, run.root.to_string_lossy().to_string()),
+            (
+                RECEIPT_ENV,
+                run.child("refuse-b-into-a").to_string_lossy().to_string(),
+            ),
+        ],
+    )?;
+    let refused_into_a = partition_collect(
+        "refuse_b_into_a",
+        refuse_child,
+        refuse_start,
+        &run.child("refuse-b-into-a"),
+    )?;
     run.children.push(refused_into_a.clone());
     let into_a = run.child_receipt("refuse-b-into-a");
     run.check(
         "competing_settlement_refused_as_one_unit",
         refused_into_a["success"] == serde_json::json!(true)
-            && into_a["error"].as_str().is_some_and(|error| error.contains(UNIT_REFUSAL))
+            && into_a["error"]
+                .as_str()
+                .is_some_and(|error| error.contains(UNIT_REFUSAL))
             && into_a["local_obligation"] == a["obligation_after"]
             && into_a["incoming_obligation"]
                 .as_object()
@@ -1712,16 +1923,33 @@ async fn partition_orchestrate(run: &mut PartitionRun) -> anyhow::Result<()> {
 
     // 5. A fresh store accepts the winning settlement and then tries the
     //    competing one for real.
-    let (converge_child, converge_start) = partition_start(CHILD_CONVERGE, vec![
-        (MODE_ENV, "converge".to_string()),
-        (AGENT_ENV, agent.to_string()),
-        (OBLIGATION_ENV, obligation.to_string()),
-        (ARCHIVE_ENV, a_archive.to_string_lossy().to_string()),
-        (EXPECT_FINGERPRINT_ENV, a_identity["fingerprint"].as_str().unwrap_or_default().to_string()),
-        (ROOT_ENV, run.root.to_string_lossy().to_string()),
-        (RECEIPT_ENV, run.child("converge-store-d").to_string_lossy().to_string()),
-    ])?;
-    let converged = partition_collect("converge_store_d", converge_child, converge_start, &run.child("converge-store-d"))?;
+    let (converge_child, converge_start) = partition_start(
+        CHILD_CONVERGE,
+        vec![
+            (MODE_ENV, "converge".to_string()),
+            (AGENT_ENV, agent.to_string()),
+            (OBLIGATION_ENV, obligation.to_string()),
+            (ARCHIVE_ENV, a_archive.to_string_lossy().to_string()),
+            (
+                EXPECT_FINGERPRINT_ENV,
+                a_identity["fingerprint"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            ),
+            (ROOT_ENV, run.root.to_string_lossy().to_string()),
+            (
+                RECEIPT_ENV,
+                run.child("converge-store-d").to_string_lossy().to_string(),
+            ),
+        ],
+    )?;
+    let converged = partition_collect(
+        "converge_store_d",
+        converge_child,
+        converge_start,
+        &run.child("converge-store-d"),
+    )?;
     run.children.push(converged.clone());
     let d = run.child_receipt("converge-store-d");
     run.check(
@@ -1745,7 +1973,10 @@ async fn partition_orchestrate(run: &mut PartitionRun) -> anyhow::Result<()> {
                 .is_some_and(|settlements| {
                     settlements
                         .iter()
-                        .filter(|settlement| settlement["receipt"]["outcome"]["outcome"] == serde_json::json!("applied"))
+                        .filter(|settlement| {
+                            settlement["receipt"]["outcome"]["outcome"]
+                                == serde_json::json!("applied")
+                        })
                         .count()
                         == 1
                         && settlements[0]["receipt"] == a["receipt"]
@@ -1761,26 +1992,50 @@ async fn partition_orchestrate(run: &mut PartitionRun) -> anyhow::Result<()> {
     //    settlement without advancing its baselines or import order.
     let d_archive = run.root.join("artifacts/store-d.archive");
     let d_identity = partition_archive_identity(&d_archive)?;
-    let (refuse_d_child, refuse_d_start) = partition_start(CHILD_REFUSE_D, vec![
-        (MODE_ENV, "refuse".to_string()),
-        (STORE_ENV, run.root.join("store-d").to_string_lossy().to_string()),
-        (AGENT_ENV, agent.to_string()),
-        (OBLIGATION_ENV, obligation.to_string()),
-        (ARCHIVE_ENV, b_archive.to_string_lossy().to_string()),
-        (EXPECT_FINGERPRINT_ENV, b_identity["fingerprint"].as_str().unwrap_or_default().to_string()),
-        (ROOT_ENV, run.root.to_string_lossy().to_string()),
-        (RECEIPT_ENV, run.child("refuse-b-into-d").to_string_lossy().to_string()),
-    ])?;
-    let refused_into_d =
-        partition_collect("refuse_b_into_d", refuse_d_child, refuse_d_start, &run.child("refuse-b-into-d"))?;
+    let (refuse_d_child, refuse_d_start) = partition_start(
+        CHILD_REFUSE_D,
+        vec![
+            (MODE_ENV, "refuse".to_string()),
+            (
+                STORE_ENV,
+                run.root.join("store-d").to_string_lossy().to_string(),
+            ),
+            (AGENT_ENV, agent.to_string()),
+            (OBLIGATION_ENV, obligation.to_string()),
+            (ARCHIVE_ENV, b_archive.to_string_lossy().to_string()),
+            (
+                EXPECT_FINGERPRINT_ENV,
+                b_identity["fingerprint"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            ),
+            (ROOT_ENV, run.root.to_string_lossy().to_string()),
+            (
+                RECEIPT_ENV,
+                run.child("refuse-b-into-d").to_string_lossy().to_string(),
+            ),
+        ],
+    )?;
+    let refused_into_d = partition_collect(
+        "refuse_b_into_d",
+        refuse_d_child,
+        refuse_d_start,
+        &run.child("refuse-b-into-d"),
+    )?;
     run.children.push(refused_into_d.clone());
     let into_d = run.child_receipt("refuse-b-into-d");
     run.check(
         "competing_settlement_refused_over_replicated_facts",
         refused_into_d["success"] == serde_json::json!(true)
-            && into_d["error"].as_str().is_some_and(|error| error.contains(UNIT_REFUSAL))
+            && into_d["error"]
+                .as_str()
+                .is_some_and(|error| error.contains(UNIT_REFUSAL))
             && into_d["footprint_before"] == into_d["footprint_after"]
-            && into_d["footprint_before"]["counts"]["cognition_baselines"].as_i64().unwrap_or(0) > 0
+            && into_d["footprint_before"]["counts"]["cognition_baselines"]
+                .as_i64()
+                .unwrap_or(0)
+                > 0
             && into_d["import_order"].as_array().map(Vec::len) == Some(1)
             && into_d["local_obligation"]["state"] == serde_json::json!("completed"),
         serde_json::json!({
@@ -1792,15 +2047,32 @@ async fn partition_orchestrate(run: &mut PartitionRun) -> anyhow::Result<()> {
 
     // 7. Relay the converged store's archive into a fresh store: the typed
     //    facts survive a real reopen of every hop.
-    let (relay_child, relay_start) = partition_start(CHILD_RELAY, vec![
-        (MODE_ENV, "relay".to_string()),
-        (OBLIGATION_ENV, obligation.to_string()),
-        (ARCHIVE_ENV, d_archive.to_string_lossy().to_string()),
-        (EXPECT_FINGERPRINT_ENV, d_identity["fingerprint"].as_str().unwrap_or_default().to_string()),
-        (ROOT_ENV, run.root.to_string_lossy().to_string()),
-        (RECEIPT_ENV, run.child("relay-store-e").to_string_lossy().to_string()),
-    ])?;
-    let relayed = partition_collect("relay_store_e", relay_child, relay_start, &run.child("relay-store-e"))?;
+    let (relay_child, relay_start) = partition_start(
+        CHILD_RELAY,
+        vec![
+            (MODE_ENV, "relay".to_string()),
+            (OBLIGATION_ENV, obligation.to_string()),
+            (ARCHIVE_ENV, d_archive.to_string_lossy().to_string()),
+            (
+                EXPECT_FINGERPRINT_ENV,
+                d_identity["fingerprint"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            ),
+            (ROOT_ENV, run.root.to_string_lossy().to_string()),
+            (
+                RECEIPT_ENV,
+                run.child("relay-store-e").to_string_lossy().to_string(),
+            ),
+        ],
+    )?;
+    let relayed = partition_collect(
+        "relay_store_e",
+        relay_child,
+        relay_start,
+        &run.child("relay-store-e"),
+    )?;
     run.children.push(relayed.clone());
     let e = run.child_receipt("relay-store-e");
     run.check(
@@ -1837,7 +2109,9 @@ async fn partition_orchestrate(run: &mut PartitionRun) -> anyhow::Result<()> {
     for name in ["origin", "peer-a", "peer-b", "store-d", "store-e"] {
         let dir = run.root.join(name);
         let store = partition_open(&dir);
-        store.start_subject_dispatcher().map_err(|error| anyhow::anyhow!("{error:#}"))?;
+        store
+            .start_subject_dispatcher()
+            .map_err(|error| anyhow::anyhow!("{error:#}"))?;
         reopened.push(serde_json::json!({
             "store": name,
             "obligation": partition_obligation(&dir, obligation),
@@ -1852,12 +2126,25 @@ async fn partition_orchestrate(run: &mut PartitionRun) -> anyhow::Result<()> {
     run.check(
         "every_store_reopens_and_validates",
         reopened.len() == 5
-            && distinct_states.iter().filter(|state| **state == "open").count() == 1
-            && distinct_states.iter().filter(|state| **state == "completed").count() == 3
-            && distinct_states.iter().filter(|state| **state == "cancelled").count() == 1,
+            && distinct_states
+                .iter()
+                .filter(|state| **state == "open")
+                .count()
+                == 1
+            && distinct_states
+                .iter()
+                .filter(|state| **state == "completed")
+                .count()
+                == 3
+            && distinct_states
+                .iter()
+                .filter(|state| **state == "cancelled")
+                .count()
+                == 1,
         serde_json::json!({ "stores": reopened.clone() }),
     );
-    run.evidence.insert("reopened".into(), serde_json::json!(reopened));
+    run.evidence
+        .insert("reopened".into(), serde_json::json!(reopened));
     run.evidence.insert("peer_a".into(), a.clone());
     run.evidence.insert("peer_b".into(), b.clone());
     run.evidence.insert("store_d".into(), d.clone());

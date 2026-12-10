@@ -101,7 +101,12 @@ pub(super) async fn install(input: NapCatInstall<'_>) -> Result<Vec<cordis_core:
                 Arc::clone(&client),
             ),
         );
-        channel_registry.register(qq_plugin.clone()).context("register qq channel plugin")?;
+        // napcat-cli is receive-only: it feeds the same ingress spool but has
+        // no OneBot action transport. Keep the plugin local for classification
+        // without advertising a send route that could only become Unknown.
+        if napcat.is_some() {
+            channel_registry.register(qq_plugin.clone()).context("register qq channel plugin")?;
+        }
         // Administration is an owner-set fact, recorded at startup and
         // never derived from a group role or the transport token.
         for admin in &napcat_config.admin_qq {

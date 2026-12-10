@@ -474,7 +474,7 @@ fn staged_event_ids(request: &Value) -> BTreeSet<EntityId> {
             .take_while(|message| message["role"] != "assistant")
         {
             if message["role"] == "user" {
-                walk_strings(&message["content"], &mut texts);
+                walk_strings(&message["parts"], &mut texts);
             }
         }
     }

@@ -517,8 +517,7 @@ impl NativeChildService {
         self.registry.read().handlers.get(&(task.kind.clone(), task.definition_version,
             task.implementation_ref.artifact_digest.clone())).filter(|registered|
                 !registered.recovery_only
-                && registered.descriptor.implementation_ref.plugin_id == task.implementation_ref.plugin_id
-                && (memo_flag(task, NATIVE_CHILD) || registered.descriptor.implementation_ref == task.implementation_ref)).cloned()
+                && registered.descriptor.implementation_ref.same_implementation(&task.implementation_ref)).cloned()
     }
 
     /// A historical reader can only query a genuine durable original attempt.

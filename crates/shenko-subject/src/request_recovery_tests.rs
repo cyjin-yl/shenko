@@ -1,11 +1,14 @@
 //! Durable crash-window fixtures, not provider/model or physical-crash proof.
-use super::{chat_body, admit_web_event, execute_step, fixture, message, state, SubjectLoopState};
+use super::{SubjectLoopState, admit_web_event, chat_body, execute_step, fixture, message, state};
 use shenko_broker::{
     broker::{Broker, InferenceReceiptSink},
     local_provider::LocalModelProvider,
     request::*,
 };
-use shenko_store::{Store, subject_request::{SubjectRequestAttempt, SubjectRequestState}};
+use shenko_store::{
+    Store,
+    subject_request::{SubjectRequestAttempt, SubjectRequestState},
+};
 use shenko_types::{commit::CommitRef, ids::*, object::Digest, subject::*};
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -16,8 +19,10 @@ use tokio_util::sync::CancellationToken;
 
 fn broker() -> (Broker, shenko_broker::broker::BrokerHandle) {
     Broker::with_local_provider(
-        LocalModelProvider::new("http://127.0.0.1:1".into(), "recovery-fixture".into()), 1,
-    ).unwrap()
+        LocalModelProvider::new("http://127.0.0.1:1".into(), "recovery-fixture".into()),
+        1,
+    )
+    .unwrap()
 }
 
 async fn arm(subject: &mut SubjectLoopState) -> SubjectRequestAttempt {
@@ -35,23 +40,36 @@ async fn arm(subject: &mut SubjectLoopState) -> SubjectRequestAttempt {
         state: SubjectRequestState::Armed,
         input_plan_ref: subject.step.input_plan_ref.clone().unwrap(),
         payload_digest: Digest::blake3(&serde_json::to_vec(&input.payload).unwrap()),
-        provider_binding_digest: Digest::blake3(&serde_json::to_vec(&input.provider_binding).unwrap()),
-        terminal: None, resolved_terminal: None,
+        provider_binding_digest: Digest::blake3(
+            &serde_json::to_vec(&input.provider_binding).unwrap(),
+        ),
+        terminal: None,
+        resolved_terminal: None,
         created_commit: CommitRef::new(EntityId::nil(), LedgerSeq::ZERO),
     };
     let old = subject.step.record_revision;
     subject.step.state = SubjectStepState::AwaitingModel;
     subject.step.active_request_id = Some(attempt.request_id);
     subject.step.record_revision = RecordRevision(old.0 + 1);
-    subject.store.upsert_step_arming_request(&subject.step, &subject.head, old, None, &attempt).unwrap();
+    subject
+        .store
+        .upsert_step_arming_request(&subject.step, &subject.head, old, None, &attempt)
+        .unwrap();
     attempt
 }
 
-fn receipt(subject: &SubjectLoopState, attempt: &SubjectRequestAttempt, status: InferenceStatus, kind: TerminationKind) {
+fn receipt(
+    subject: &SubjectLoopState,
+    attempt: &SubjectRequestAttempt,
+    status: InferenceStatus,
+    kind: TerminationKind,
+) {
     let input = super::super::frozen_input(&subject.store, &subject.step).unwrap();
     let binding = input.provider_binding.unwrap();
     let result = InferenceResult {
-        request_id: attempt.request_id, status, response: None,
+        request_id: attempt.request_id,
+        status,
+        response: None,
         effective: EffectiveInference {
             profile_id: binding.profile_id().into(),
             profile_revision: binding.profile_revision(),
@@ -60,14 +78,27 @@ fn receipt(subject: &SubjectLoopState, attempt: &SubjectRequestAttempt, status: 
             native_options: input.payload.native_options.clone(),
             provider_binding: binding.clone(),
         },
-        termination: TerminationEvidence { kind, stop_reason: None, max_tokens: None, output_tokens: None, length: false },
-        purpose: RequestPurpose::Subject, stream: None, quota_headers: vec![],
+        termination: TerminationEvidence {
+            kind,
+            stop_reason: None,
+            max_tokens: None,
+            output_tokens: None,
+            length: false,
+        },
+        purpose: RequestPurpose::Subject,
+        stream: None,
+        quota_headers: vec![],
     };
     let sink = crate::subject_receipt::SubjectReceiptSink {
-        store: subject.store.clone(), agent_id: subject.agent_id, step_id: subject.step.step_id,
-        request_id: attempt.request_id, input_plan_ref: attempt.input_plan_ref.clone(),
-        payload_digest: attempt.payload_digest.clone(), provider_binding_digest: attempt.provider_binding_digest.clone(),
-        binding, payload: input.payload,
+        store: subject.store.clone(),
+        agent_id: subject.agent_id,
+        step_id: subject.step.step_id,
+        request_id: attempt.request_id,
+        input_plan_ref: attempt.input_plan_ref.clone(),
+        payload_digest: attempt.payload_digest.clone(),
+        provider_binding_digest: attempt.provider_binding_digest.clone(),
+        binding,
+        payload: input.payload,
     };
     sink.record(&result).unwrap();
 }
@@ -83,36 +114,92 @@ async fn armed_unsent_reopen_records_positive_retry_without_capacity_debt() {
         let mut subject = state(store.clone(), agent).unwrap().with_broker(handle);
         let attempt = arm(&mut subject).await;
         if stopped_broker_receipt {
-            receipt(&subject, &attempt, InferenceStatus::Cancelled, TerminationKind::NeverDispatched);
+            receipt(
+                &subject,
+                &attempt,
+                InferenceStatus::Cancelled,
+                TerminationKind::NeverDispatched,
+            );
         }
         let original_seal = subject.step.input_plan_ref.clone();
         drop(subject);
         drop(store);
         let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
         let (_new_broker, handle) = broker();
-        let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
-        execute_step(1, &[], &mut subject, &CancellationToken::new()).await.unwrap();
-        assert_eq!(handle.active_count(), 0, "a request that never sent cannot consume a broker slot");
+        let mut subject = state(store.clone(), agent)
+            .unwrap()
+            .with_broker(handle.clone());
+        execute_step(1, &[], &mut subject, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.active_count(),
+            0,
+            "a request that never sent cannot consume a broker slot"
+        );
         assert_eq!(subject.step.state, SubjectStepState::RetryPending);
         assert_eq!(subject.step.input_plan_ref, original_seal);
         let proof: SubjectRetryEvidence = serde_json::from_slice(
-            &store.cas.read_object(&subject.step.retry_reason_ref.as_ref().unwrap().digest).unwrap(),
-        ).unwrap();
+            &store
+                .cas
+                .read_object(&subject.step.retry_reason_ref.as_ref().unwrap().digest)
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(proof.request_id, attempt.request_id);
         assert!(matches!(proof.fact, InferenceRetryFact::NeverDispatched));
-        let retained = store.subject_request_attempt(attempt.request_id).unwrap().unwrap().state;
-        assert_eq!(retained, if stopped_broker_receipt { SubjectRequestState::Terminal } else { SubjectRequestState::Armed });
-        assert_eq!(store.subject_request_attempts_for_step(agent, attempt.step_id).unwrap().len(), 1);
+        let retained = store
+            .subject_request_attempt(attempt.request_id)
+            .unwrap()
+            .unwrap()
+            .state;
+        assert_eq!(
+            retained,
+            if stopped_broker_receipt {
+                SubjectRequestState::Terminal
+            } else {
+                SubjectRequestState::Armed
+            }
+        );
+        assert_eq!(
+            store
+                .subject_request_attempts_for_step(agent, attempt.step_id)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }
 
 #[tokio::test]
 async fn terminal_refusals_reopen_with_live_policy_instead_of_model_text_adoption() {
     let cases = [
-        (InferenceStatus::Rejected { http_status: 429 }, TerminationKind::TransportRejected, true, "provider rejection persisted"),
-        (InferenceStatus::Rejected { http_status: 401 }, TerminationKind::TransportRejected, false, "PROVIDER_REJECTED"),
-        (InferenceStatus::Unavailable, TerminationKind::NeverDispatched, false, "MODEL_PROVIDER_UNAVAILABLE"),
-        (InferenceStatus::InvalidRequest { code: WireErrorCode::MessageRuleViolation }, TerminationKind::NeverDispatched, false, "PROVIDER_MESSAGE_RULE_VIOLATION"),
+        (
+            InferenceStatus::Rejected { http_status: 429 },
+            TerminationKind::TransportRejected,
+            true,
+            "provider rejection persisted",
+        ),
+        (
+            InferenceStatus::Rejected { http_status: 401 },
+            TerminationKind::TransportRejected,
+            false,
+            "PROVIDER_REJECTED",
+        ),
+        (
+            InferenceStatus::Unavailable,
+            TerminationKind::NeverDispatched,
+            false,
+            "MODEL_PROVIDER_UNAVAILABLE",
+        ),
+        (
+            InferenceStatus::InvalidRequest {
+                code: WireErrorCode::MessageRuleViolation,
+            },
+            TerminationKind::NeverDispatched,
+            false,
+            "PROVIDER_MESSAGE_RULE_VIOLATION",
+        ),
     ];
     for (status, kind, retry, expected_error) in cases {
         let (dir, store, agent) = fixture();
@@ -120,26 +207,55 @@ async fn terminal_refusals_reopen_with_live_policy_instead_of_model_text_adoptio
         let mut subject = state(store.clone(), agent).unwrap().with_broker(handle);
         let attempt = arm(&mut subject).await;
         receipt(&subject, &attempt, status, kind);
-        let terminal = store.subject_request_attempt(attempt.request_id).unwrap().unwrap().terminal.unwrap();
+        let terminal = store
+            .subject_request_attempt(attempt.request_id)
+            .unwrap()
+            .unwrap()
+            .terminal
+            .unwrap();
         drop(subject);
         drop(store);
         let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
         let (_new_broker, handle) = broker();
-        let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
-        let error = execute_step(1, &[], &mut subject, &CancellationToken::new()).await.unwrap_err();
-        assert!(error.to_string().contains(expected_error), "wrong typed refusal: {error}");
+        let mut subject = state(store.clone(), agent)
+            .unwrap()
+            .with_broker(handle.clone());
+        let error = execute_step(1, &[], &mut subject, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(expected_error),
+            "wrong typed refusal: {error}"
+        );
         assert_eq!(handle.active_count(), 0);
         assert!(subject.step.model_result_ref.is_none());
         assert_eq!(subject.head.committed_step_no, 0);
-        assert_eq!(subject.step.state, if retry { SubjectStepState::RetryPending } else { SubjectStepState::AwaitingModel });
+        assert_eq!(
+            subject.step.state,
+            if retry {
+                SubjectStepState::RetryPending
+            } else {
+                SubjectStepState::AwaitingModel
+            }
+        );
         if retry {
-            let proof: SubjectRetryEvidence = serde_json::from_slice(&store.cas.read_object(
-                &subject.step.retry_reason_ref.as_ref().unwrap().digest,
-            ).unwrap()).unwrap();
+            let proof: SubjectRetryEvidence = serde_json::from_slice(
+                &store
+                    .cas
+                    .read_object(&subject.step.retry_reason_ref.as_ref().unwrap().digest)
+                    .unwrap(),
+            )
+            .unwrap();
             assert_eq!(proof.request_id, attempt.request_id);
-            assert!(matches!(proof.fact, InferenceRetryFact::ProviderRejected { http_status: 429 }));
+            assert!(matches!(
+                proof.fact,
+                InferenceRetryFact::ProviderRejected { http_status: 429 }
+            ));
         }
-        let retained = store.subject_request_attempt(attempt.request_id).unwrap().unwrap();
+        let retained = store
+            .subject_request_attempt(attempt.request_id)
+            .unwrap()
+            .unwrap();
         assert_eq!(retained.state, SubjectRequestState::Terminal);
         assert_eq!(retained.terminal.unwrap().result_ref, terminal.result_ref);
     }
@@ -152,43 +268,104 @@ async fn unknown_dispatch_recovery_keeps_capacity_and_original_evidence() {
         let (_old_broker, handle) = broker();
         let mut subject = state(store.clone(), agent).unwrap().with_broker(handle);
         let attempt = arm(&mut subject).await;
-        store.mark_subject_request_dispatched(attempt.request_id).unwrap();
+        store
+            .mark_subject_request_dispatched(attempt.request_id)
+            .unwrap();
         if terminal_unknown {
-            receipt(&subject, &attempt, InferenceStatus::Failed, TerminationKind::Unknown);
+            receipt(
+                &subject,
+                &attempt,
+                InferenceStatus::Failed,
+                TerminationKind::Unknown,
+            );
         }
         if live_delivery {
-            let result = crate::subject_receipt::read_terminal_result(&store,
-                &store.subject_request_attempt(attempt.request_id).unwrap().unwrap()).unwrap().unwrap();
+            let result = crate::subject_receipt::read_terminal_result(
+                &store,
+                &store
+                    .subject_request_attempt(attempt.request_id)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap()
+            .unwrap();
             let input = super::super::frozen_input(&store, &subject.step).unwrap();
             assert!(super::super::admit_model_result(&mut subject, &input, &result, None).is_err());
             assert_eq!(subject.step.state, SubjectStepState::RetryPending);
-            let proof: SubjectRetryEvidence = serde_json::from_slice(&store.cas.read_object(
-                &subject.step.retry_reason_ref.as_ref().unwrap().digest).unwrap()).unwrap();
+            let proof: SubjectRetryEvidence = serde_json::from_slice(
+                &store
+                    .cas
+                    .read_object(&subject.step.retry_reason_ref.as_ref().unwrap().digest)
+                    .unwrap(),
+            )
+            .unwrap();
             assert_eq!(proof.request_id, attempt.request_id);
-            assert!(matches!(proof.fact, InferenceRetryFact::DispatchLost { .. }));
+            assert!(matches!(
+                proof.fact,
+                InferenceRetryFact::DispatchLost { .. }
+            ));
             assert!(subject.step.decision_ref.is_none());
-            assert_eq!(store.subject_request_attempts_for_step(agent, attempt.step_id).unwrap().len(), 1);
+            assert_eq!(
+                store
+                    .subject_request_attempts_for_step(agent, attempt.step_id)
+                    .unwrap()
+                    .len(),
+                1
+            );
             continue;
         }
-        let prior = store.subject_request_attempt(attempt.request_id).unwrap().unwrap();
+        let prior = store
+            .subject_request_attempt(attempt.request_id)
+            .unwrap()
+            .unwrap();
         drop(subject);
         drop(store);
         let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
         let (_new_broker, handle) = broker();
-        let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
-        execute_step(1, &[], &mut subject, &CancellationToken::new()).await.unwrap();
-        assert_eq!(handle.active_count(), 1, "unknown dispatch is not proof of release");
+        let mut subject = state(store.clone(), agent)
+            .unwrap()
+            .with_broker(handle.clone());
+        execute_step(1, &[], &mut subject, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.active_count(),
+            1,
+            "unknown dispatch is not proof of release"
+        );
         assert_eq!(subject.step.state, SubjectStepState::RetryPending);
-        let proof: SubjectRetryEvidence = serde_json::from_slice(&store.cas.read_object(
-            &subject.step.retry_reason_ref.as_ref().unwrap().digest,
-        ).unwrap()).unwrap();
-        assert!(matches!(proof.fact, InferenceRetryFact::DispatchLost { .. }));
+        let proof: SubjectRetryEvidence = serde_json::from_slice(
+            &store
+                .cas
+                .read_object(&subject.step.retry_reason_ref.as_ref().unwrap().digest)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            proof.fact,
+            InferenceRetryFact::DispatchLost { .. }
+        ));
         assert_eq!(proof.request_id, attempt.request_id);
-        let retained = store.subject_request_attempt(attempt.request_id).unwrap().unwrap();
+        let retained = store
+            .subject_request_attempt(attempt.request_id)
+            .unwrap()
+            .unwrap();
         assert_eq!(retained.state, prior.state);
         assert_eq!(retained.attempt_id, prior.attempt_id);
-        assert_eq!(retained.terminal.as_ref().and_then(|t|t.result_ref.as_ref()), prior.terminal.as_ref().and_then(|t|t.result_ref.as_ref()));
-        assert_eq!(store.subject_request_attempts_for_step(agent, attempt.step_id).unwrap().len(), 1);
+        assert_eq!(
+            retained
+                .terminal
+                .as_ref()
+                .and_then(|t| t.result_ref.as_ref()),
+            prior.terminal.as_ref().and_then(|t| t.result_ref.as_ref())
+        );
+        assert_eq!(
+            store
+                .subject_request_attempts_for_step(agent, attempt.step_id)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }
 
@@ -203,11 +380,21 @@ async fn the_live_loop_recovers_original_unknown_and_finishes_in_one_slot() {
         let (_old, old_handle) = Broker::with_local_provider(provider.clone(), 1).unwrap();
         let mut subject = state(store.clone(), agent).unwrap().with_broker(old_handle);
         let attempt = arm(&mut subject).await;
-        store.mark_subject_request_dispatched(attempt.request_id).unwrap();
+        store
+            .mark_subject_request_dispatched(attempt.request_id)
+            .unwrap();
         if terminal_unknown {
-            receipt(&subject, &attempt, InferenceStatus::Failed, TerminationKind::Unknown);
+            receipt(
+                &subject,
+                &attempt,
+                InferenceStatus::Failed,
+                TerminationKind::Unknown,
+            );
         }
-        let prior = store.subject_request_attempt(attempt.request_id).unwrap().unwrap();
+        let prior = store
+            .subject_request_attempt(attempt.request_id)
+            .unwrap()
+            .unwrap();
         drop((subject, store));
         let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
         let (signals, mut observations) = tokio::sync::mpsc::unbounded_channel();
@@ -216,29 +403,45 @@ async fn the_live_loop_recovers_original_unknown_and_finishes_in_one_slot() {
         let server = tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let mut method = [0; 1];
-                if socket.peek(&mut method).await.unwrap() == 0 { continue; }
+                if socket.peek(&mut method).await.unwrap() == 0 {
+                    continue;
+                }
                 let (mime, body) = if method == *b"G" {
                     let mut headers = Vec::new();
-                    while !headers.ends_with(b"\r\n\r\n") { headers.push(socket.read_u8().await.unwrap()); }
+                    while !headers.ends_with(b"\r\n\r\n") {
+                        headers.push(socket.read_u8().await.unwrap());
+                    }
                     assert!(headers.starts_with(b"GET /metrics "));
                     let busy = u8::from(!server_idle.load(std::sync::atomic::Ordering::Acquire));
                     let labels = r#"{model_name="recovery-fixture",engine="0"}"#;
-                    signals.send(if busy > 0 { "busy" } else { "idle" }).unwrap();
-                    ("text/plain", format!("vllm:num_requests_running{labels} {busy}\nvllm:num_requests_waiting{labels} 0\n"))
+                    signals
+                        .send(if busy > 0 { "busy" } else { "idle" })
+                        .unwrap();
+                    (
+                        "text/plain",
+                        format!(
+                            "vllm:num_requests_running{labels} {busy}\nvllm:num_requests_waiting{labels} 0\n"
+                        ),
+                    )
                 } else {
                     let wire = read_wire(&mut socket).await;
                     assert_eq!(wire["model"], "recovery-fixture");
                     signals.send("dispatch").unwrap();
                     ("application/json", observing_body())
                 };
-                let response = format!("HTTP/1.1 200 OK\r\ncontent-type: {mime}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {mime}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
                 socket.write_all(response.as_bytes()).await.unwrap();
             }
         });
         let (broker, handle) = Broker::with_local_provider(provider, 1).unwrap();
         super::super::restore_inference_accounting(&store, agent, &handle).unwrap();
         let runner = tokio::spawn(broker.run());
-        let subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
+        let subject = state(store.clone(), agent)
+            .unwrap()
+            .with_broker(handle.clone());
         let cancel = CancellationToken::new();
         let decision_loop = tokio::spawn(super::super::run_subject_loop(subject, cancel.clone()));
         tokio::time::timeout(Duration::from_secs(30), async {
@@ -247,14 +450,18 @@ async fn the_live_loop_recovers_original_unknown_and_finishes_in_one_slot() {
             assert_eq!(store.load_subject(agent).unwrap().0.committed_step_no, 0);
             idle.store(true, std::sync::atomic::Ordering::Release);
             while let Some(observation) = observations.recv().await {
-                if observation == "idle" { break; }
+                if observation == "idle" {
+                    break;
+                }
                 assert_eq!(observation, "busy");
             }
             assert_eq!(observations.recv().await, Some("dispatch"));
             while store.load_subject(agent).unwrap().0.committed_step_no == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await.expect("the new attempt must obtain a terminal result in the single slot");
+        })
+        .await
+        .expect("the new attempt must obtain a terminal result in the single slot");
         cancel.cancel();
         decision_loop.await.unwrap().unwrap();
         handle.request_stop();
@@ -262,25 +469,54 @@ async fn the_live_loop_recovers_original_unknown_and_finishes_in_one_slot() {
         server.abort();
         let (head, successor) = store.load_subject(agent).unwrap();
         assert_eq!(head.committed_step_no, 1);
-        let committed = store.get_step(&head.branch_id, attempt.step_id).unwrap().unwrap();
+        let committed = store
+            .get_step(&head.branch_id, attempt.step_id)
+            .unwrap()
+            .unwrap();
         assert_eq!(committed.state, SubjectStepState::Committed);
         assert_eq!(successor.created_by_step_id, Some(committed.step_id));
-        let attempts = store.subject_request_attempts_for_step(agent, attempt.step_id).unwrap();
+        let attempts = store
+            .subject_request_attempts_for_step(agent, attempt.step_id)
+            .unwrap();
         assert_eq!(attempts.len(), 2);
         assert_eq!(attempts[0].request_id, prior.request_id);
         assert_eq!(attempts[0].attempt_id, prior.attempt_id);
         assert_eq!(attempts[0].state, prior.state);
-        assert_eq!(attempts[0].terminal.as_ref().and_then(|t| t.result_ref.as_ref()), prior.terminal.as_ref().and_then(|t| t.result_ref.as_ref()));
+        assert_eq!(
+            attempts[0]
+                .terminal
+                .as_ref()
+                .and_then(|t| t.result_ref.as_ref()),
+            prior.terminal.as_ref().and_then(|t| t.result_ref.as_ref())
+        );
         assert_ne!(attempts[1].request_id, prior.request_id);
         assert_ne!(attempts[1].attempt_id, prior.attempt_id);
         assert_eq!(committed.active_request_id, Some(attempts[1].request_id));
-        assert_eq!(attempts[1].terminal.as_ref().unwrap().outcome["status"], "success");
-        let evidence: SubjectRetryEvidence = serde_json::from_slice(&super::super::read_sealed(&store, committed.retry_reason_ref.as_ref().unwrap()).unwrap()).unwrap();
-        let InferenceRetryFact::RuntimeReconciled { attempt_id, dispatch_lost_ref } = evidence.fact else { panic!("missing runtime reconciliation") };
+        assert_eq!(
+            attempts[1].terminal.as_ref().unwrap().outcome["status"],
+            "success"
+        );
+        let evidence: SubjectRetryEvidence = serde_json::from_slice(
+            &super::super::read_sealed(&store, committed.retry_reason_ref.as_ref().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let InferenceRetryFact::RuntimeReconciled {
+            attempt_id,
+            dispatch_lost_ref,
+        } = evidence.fact
+        else {
+            panic!("missing runtime reconciliation")
+        };
         assert_eq!(attempt_id, prior.attempt_id);
-        let original: SubjectRetryEvidence = serde_json::from_slice(&super::super::read_sealed(&store, &dispatch_lost_ref).unwrap()).unwrap();
+        let original: SubjectRetryEvidence =
+            serde_json::from_slice(&super::super::read_sealed(&store, &dispatch_lost_ref).unwrap())
+                .unwrap();
         assert_eq!(original.request_id, prior.request_id);
-        assert!(matches!(original.fact, InferenceRetryFact::DispatchLost { .. }));
+        assert!(matches!(
+            original.fact,
+            InferenceRetryFact::DispatchLost { .. }
+        ));
     }
 }
 
@@ -291,7 +527,12 @@ async fn operator_reconciliation_unblocks_dispatch_lost_and_keeps_original_unkno
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let (wires_tx, mut wires_rx) = tokio::sync::mpsc::unbounded_channel();
-    let server = tokio::spawn(serve(listener, vec![("200 OK", observing_body())], wires_tx));
+    let server = tokio::spawn(serve(
+        listener,
+        "reconcile-fixture",
+        vec![("200 OK", observing_body())],
+        wires_tx,
+    ));
 
     let (_old_broker, handle) = Broker::with_local_provider(
         LocalModelProvider::new(endpoint.clone(), "reconcile-fixture".into()),
@@ -300,9 +541,19 @@ async fn operator_reconciliation_unblocks_dispatch_lost_and_keeps_original_unkno
     .unwrap();
     let mut subject = state(store.clone(), agent).unwrap().with_broker(handle);
     let attempt = arm(&mut subject).await;
-    store.mark_subject_request_dispatched(attempt.request_id).unwrap();
-    receipt(&subject, &attempt, InferenceStatus::Failed, TerminationKind::Unknown);
-    let prior = store.subject_request_attempt(attempt.request_id).unwrap().unwrap();
+    store
+        .mark_subject_request_dispatched(attempt.request_id)
+        .unwrap();
+    receipt(
+        &subject,
+        &attempt,
+        InferenceStatus::Failed,
+        TerminationKind::Unknown,
+    );
+    let prior = store
+        .subject_request_attempt(attempt.request_id)
+        .unwrap()
+        .unwrap();
     drop(subject);
     drop(store);
 
@@ -314,7 +565,9 @@ async fn operator_reconciliation_unblocks_dispatch_lost_and_keeps_original_unkno
     )
     .unwrap();
     let mut subject = state(store.clone(), agent).unwrap().with_broker(h1);
-    execute_step(1, &[], &mut subject, &CancellationToken::new()).await.unwrap();
+    execute_step(1, &[], &mut subject, &CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(subject.step.state, SubjectStepState::RetryPending);
     drop(subject);
 
@@ -329,14 +582,24 @@ async fn operator_reconciliation_unblocks_dispatch_lost_and_keeps_original_unkno
     let mut subject = state(store.clone(), agent).unwrap().with_broker(h2);
     let decision = super::super::retry_continuation(&mut subject, None).unwrap();
     assert!(matches!(decision, super::super::RetryDecision::Stopped(_)));
-    assert_eq!(store.subject_request_attempts_for_step(agent, attempt.step_id).unwrap().len(), 1);
+    assert_eq!(
+        store
+            .subject_request_attempts_for_step(agent, attempt.step_id)
+            .unwrap()
+            .len(),
+        1
+    );
 
     let (head, step) = store.load_subject(agent).unwrap();
     let mut next = step.clone();
     next.state = SubjectStepState::AwaitingModel;
     next.record_revision = step.record_revision.next();
     next.active_request_id = Some(EntityId::new());
-    assert!(store.upsert_step(&next, &head, step.record_revision).is_err());
+    assert!(
+        store
+            .upsert_step(&next, &head, step.record_revision)
+            .is_err()
+    );
     assert!(wires_rx.try_recv().is_err());
     store.resume_subject_quiesce(agent, pause).unwrap();
 
@@ -347,11 +610,17 @@ async fn operator_reconciliation_unblocks_dispatch_lost_and_keeps_original_unkno
     assert_eq!(reconciled.state, SubjectStepState::RetryPending);
     assert_eq!(reconciled.active_request_id, Some(attempt.request_id));
     let proof: SubjectRetryEvidence = serde_json::from_slice(
-        &store.cas.read_object(&reconciled.retry_reason_ref.as_ref().unwrap().digest).unwrap(),
+        &store
+            .cas
+            .read_object(&reconciled.retry_reason_ref.as_ref().unwrap().digest)
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(proof.request_id, attempt.request_id);
-    assert!(matches!(proof.fact, InferenceRetryFact::OperatorReconciled { .. }));
+    assert!(matches!(
+        proof.fact,
+        InferenceRetryFact::OperatorReconciled { .. }
+    ));
 
     // Next loop pass resumes cleanly under a brand-new request id and commits step 1.
     let (broker, handle) = Broker::with_local_provider(
@@ -378,20 +647,38 @@ async fn operator_reconciliation_unblocks_dispatch_lost_and_keeps_original_unkno
     let stopped = tokio::time::timeout(Duration::from_secs(10), loop_task)
         .await
         .expect("loop settles cleanly after cancel");
-    assert!(matches!(&stopped, Ok(Ok(()))), "unexpected stop: {stopped:?}");
+    assert!(
+        matches!(&stopped, Ok(Ok(()))),
+        "unexpected stop: {stopped:?}"
+    );
     server.abort();
     broker_task.abort();
 
-    assert!(wires_rx.try_recv().is_ok(), "reconciled retry reached provider");
-    let attempts = store.subject_request_attempts_for_step(agent, attempt.step_id).unwrap();
-    assert_eq!(attempts.len(), 2, "must preserve original attempt and arm one fresh attempt");
+    assert!(
+        wires_rx.try_recv().is_ok(),
+        "reconciled retry reached provider"
+    );
+    let attempts = store
+        .subject_request_attempts_for_step(agent, attempt.step_id)
+        .unwrap();
+    assert_eq!(
+        attempts.len(),
+        2,
+        "must preserve original attempt and arm one fresh attempt"
+    );
     assert_eq!(attempts[0].request_id, attempt.request_id);
     assert_ne!(attempts[1].request_id, attempt.request_id);
-    let retained = store.subject_request_attempt(attempt.request_id).unwrap().unwrap();
+    let retained = store
+        .subject_request_attempt(attempt.request_id)
+        .unwrap()
+        .unwrap();
     assert_eq!(retained.state, prior.state);
     assert_eq!(retained.attempt_id, prior.attempt_id);
     assert_eq!(
-        retained.terminal.as_ref().and_then(|t| t.result_ref.as_ref()),
+        retained
+            .terminal
+            .as_ref()
+            .and_then(|t| t.result_ref.as_ref()),
         prior.terminal.as_ref().and_then(|t| t.result_ref.as_ref()),
     );
 }
@@ -402,7 +689,12 @@ async fn runtime_reconciled_retry_rebinds_s0_across_local_timeout_and_max_tokens
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let (wires_tx, mut wires_rx) = tokio::sync::mpsc::unbounded_channel();
-    let server = tokio::spawn(serve(listener, vec![("200 OK", observing_body())], wires_tx));
+    let server = tokio::spawn(serve(
+        listener,
+        "reconcile-upgrade",
+        vec![("200 OK", observing_body())],
+        wires_tx,
+    ));
 
     // Original Local binding with the default observation window
     // with bounded max_tokens = Some(8192) and live-probed capabilities (as on doesagent).
@@ -426,8 +718,15 @@ async fn runtime_reconciled_retry_rebinds_s0_across_local_timeout_and_max_tokens
         old_input.context.capabilities.as_ref().map(|c| &c.binding),
         Some(&old_binding)
     );
-    store.mark_subject_request_dispatched(attempt.request_id).unwrap();
-    receipt(&subject, &attempt, InferenceStatus::Failed, TerminationKind::Unknown);
+    store
+        .mark_subject_request_dispatched(attempt.request_id)
+        .unwrap();
+    receipt(
+        &subject,
+        &attempt,
+        InferenceStatus::Failed,
+        TerminationKind::Unknown,
+    );
     drop(subject);
     drop(store);
 
@@ -461,32 +760,61 @@ async fn runtime_reconciled_retry_rebinds_s0_across_local_timeout_and_max_tokens
     let stopped = tokio::time::timeout(Duration::from_secs(10), loop_task)
         .await
         .expect("loop settles cleanly after cancel");
-    assert!(matches!(&stopped, Ok(Ok(()))), "unexpected stop: {stopped:?}");
+    assert!(
+        matches!(&stopped, Ok(Ok(()))),
+        "unexpected stop: {stopped:?}"
+    );
     server.abort();
     broker_task.abort();
 
-    let wire = wires_rx.try_recv().expect("rebound retry must reach upgraded provider");
+    let wire = wires_rx
+        .try_recv()
+        .expect("rebound retry must reach upgraded provider");
     assert!(
         wire.get("max_tokens").is_none(),
         "upgraded unbounded max_tokens must take effect on wire: {wire}"
     );
-    let attempts = store.subject_request_attempts_for_step(agent, attempt.step_id).unwrap();
-    assert_eq!(attempts.len(), 2, "must preserve original attempt and arm rebound attempt");
+    let attempts = store
+        .subject_request_attempts_for_step(agent, attempt.step_id)
+        .unwrap();
+    assert_eq!(
+        attempts.len(),
+        2,
+        "must preserve original attempt and arm rebound attempt"
+    );
     assert_eq!(attempts[0].request_id, attempt.request_id);
-    assert_eq!(attempts[0].input_plan_ref, old_plan_ref, "original attempt input_plan_ref stays immutable");
-    assert_eq!(store.cas.read_object(&old_plan_ref.digest).unwrap(), old_plan_bytes);
+    assert_eq!(
+        attempts[0].input_plan_ref, old_plan_ref,
+        "original attempt input_plan_ref stays immutable"
+    );
+    assert_eq!(
+        store.cas.read_object(&old_plan_ref.digest).unwrap(),
+        old_plan_bytes
+    );
 
     let rebound_attempt = &attempts[1];
     assert_ne!(rebound_attempt.request_id, attempt.request_id);
     assert_ne!(rebound_attempt.input_plan_ref, old_plan_ref);
     let (head, _) = store.load_subject(agent).unwrap();
-    let committed = store.get_step(&head.branch_id, attempt.step_id).unwrap().unwrap();
+    let committed = store
+        .get_step(&head.branch_id, attempt.step_id)
+        .unwrap()
+        .unwrap();
     assert_eq!(committed.state, SubjectStepState::Committed);
-    assert_eq!(committed.input_plan_ref.as_ref(), Some(&rebound_attempt.input_plan_ref));
+    assert_eq!(
+        committed.input_plan_ref.as_ref(),
+        Some(&rebound_attempt.input_plan_ref)
+    );
     assert_eq!(committed.context_revision, old_context_revision);
     let rebound_input = super::super::frozen_input(&store, &committed).unwrap();
-    assert_eq!(rebound_input.provider_binding.as_ref(), Some(&upgraded_binding));
-    assert_eq!(rebound_input.provider_selection.binding.as_ref(), Some(&upgraded_binding));
+    assert_eq!(
+        rebound_input.provider_binding.as_ref(),
+        Some(&upgraded_binding)
+    );
+    assert_eq!(
+        rebound_input.provider_selection.binding.as_ref(),
+        Some(&upgraded_binding)
+    );
     assert_eq!(
         rebound_input
             .context
@@ -503,8 +831,14 @@ async fn runtime_reconciled_retry_rebinds_s0_across_local_timeout_and_max_tokens
     let other_binding =
         LocalModelProvider::new("http://127.0.0.1:1".into(), "other-model".into()).binding();
     super::super::rebind_reconciled_input(&mut diff_model_input, &other_binding, None, None);
-    assert_eq!(diff_model_input.provider_binding.as_ref(), Some(&other_binding));
-    assert_eq!(diff_model_input.provider_selection.binding.as_ref(), Some(&other_binding));
+    assert_eq!(
+        diff_model_input.provider_binding.as_ref(),
+        Some(&other_binding)
+    );
+    assert_eq!(
+        diff_model_input.provider_selection.binding.as_ref(),
+        Some(&other_binding)
+    );
     assert!(diff_model_input.context.capabilities.is_none());
 }
 
@@ -519,10 +853,14 @@ async fn non_reconciled_binding_mismatch_fails_closed_and_store_refuses_mutated_
         1,
     )
     .unwrap();
-    let mut subject_a = state(store_a.clone(), agent_a).unwrap().with_broker(old_h_a);
+    let mut subject_a = state(store_a.clone(), agent_a)
+        .unwrap()
+        .with_broker(old_h_a);
     let cancel_a = CancellationToken::new();
     cancel_a.cancel();
-    execute_step(1, &[], &mut subject_a, &cancel_a).await.unwrap();
+    execute_step(1, &[], &mut subject_a, &cancel_a)
+        .await
+        .unwrap();
     assert_eq!(subject_a.step.state, SubjectStepState::Preparing);
     let prep_plan_ref = subject_a.step.input_plan_ref.clone().unwrap();
 
@@ -530,7 +868,9 @@ async fn non_reconciled_binding_mismatch_fails_closed_and_store_refuses_mutated_
         .with_request_timeout_ms(600_000)
         .unwrap();
     let (_upg_b_a, upg_h_a) = Broker::with_local_provider(upgraded_a, 1).unwrap();
-    let mut subject_a = state(store_a.clone(), agent_a).unwrap().with_broker(upg_h_a);
+    let mut subject_a = state(store_a.clone(), agent_a)
+        .unwrap()
+        .with_broker(upg_h_a);
     let err_a = execute_step(1, &[], &mut subject_a, &CancellationToken::new())
         .await
         .unwrap_err();
@@ -540,7 +880,12 @@ async fn non_reconciled_binding_mismatch_fails_closed_and_store_refuses_mutated_
     }
     assert_eq!(subject_a.step.state, SubjectStepState::Preparing);
     assert_eq!(subject_a.step.input_plan_ref.as_ref(), Some(&prep_plan_ref));
-    assert!(store_a.subject_request_attempts_for_step(agent_a, subject_a.step.step_id).unwrap().is_empty());
+    assert!(
+        store_a
+            .subject_request_attempts_for_step(agent_a, subject_a.step.step_id)
+            .unwrap()
+            .is_empty()
+    );
 
     // Part B: RetryPending(NeverDispatched) fails closed on mismatch AND store
     // refuses mutated input_plan_ref without OperatorReconciled evidence.
@@ -550,7 +895,9 @@ async fn non_reconciled_binding_mismatch_fails_closed_and_store_refuses_mutated_
         1,
     )
     .unwrap();
-    let mut subject_b = state(store_b.clone(), agent_b).unwrap().with_broker(old_h_b);
+    let mut subject_b = state(store_b.clone(), agent_b)
+        .unwrap()
+        .with_broker(old_h_b);
     let attempt_b = arm(&mut subject_b).await;
     let orig_plan_ref = attempt_b.input_plan_ref.clone();
     drop(subject_b);
@@ -562,8 +909,12 @@ async fn non_reconciled_binding_mismatch_fails_closed_and_store_refuses_mutated_
         1,
     )
     .unwrap();
-    let mut subject_b = state(store_b.clone(), agent_b).unwrap().with_broker(reopen_h);
-    execute_step(1, &[], &mut subject_b, &CancellationToken::new()).await.unwrap();
+    let mut subject_b = state(store_b.clone(), agent_b)
+        .unwrap()
+        .with_broker(reopen_h);
+    execute_step(1, &[], &mut subject_b, &CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(subject_b.step.state, SubjectStepState::RetryPending);
     assert_eq!(subject_b.step.input_plan_ref.as_ref(), Some(&orig_plan_ref));
 
@@ -572,16 +923,26 @@ async fn non_reconciled_binding_mismatch_fails_closed_and_store_refuses_mutated_
         .unwrap();
     let upgraded_binding_b = upgraded_b.binding();
     let (_upg_b_b, upg_h_b) = Broker::with_local_provider(upgraded_b, 1).unwrap();
-    let mut subject_b = state(store_b.clone(), agent_b).unwrap().with_broker(upg_h_b);
+    let mut subject_b = state(store_b.clone(), agent_b)
+        .unwrap()
+        .with_broker(upg_h_b);
     let err_b = execute_step(1, &[], &mut subject_b, &CancellationToken::new())
         .await
         .unwrap_err();
     match err_b {
         ShenkoError::Protocol(p) => assert_eq!(p.code, "MODEL_PROVIDER_BINDING_MISMATCH"),
-        other => panic!("expected MODEL_PROVIDER_BINDING_MISMATCH for NeverDispatched, got {other:?}"),
+        other => {
+            panic!("expected MODEL_PROVIDER_BINDING_MISMATCH for NeverDispatched, got {other:?}")
+        }
     }
     assert_eq!(subject_b.step.input_plan_ref.as_ref(), Some(&orig_plan_ref));
-    assert_eq!(store_b.subject_request_attempts_for_step(agent_b, attempt_b.step_id).unwrap().len(), 1);
+    assert_eq!(
+        store_b
+            .subject_request_attempts_for_step(agent_b, attempt_b.step_id)
+            .unwrap()
+            .len(),
+        1
+    );
 
     // Store layer must also refuse direct input_plan_ref mutation on RetryPending(NeverDispatched).
     let (head_b, mut mutated_step) = store_b.load_subject(agent_b).unwrap();
@@ -615,8 +976,11 @@ async fn non_reconciled_binding_mismatch_fails_closed_and_store_refuses_mutated_
         state: SubjectRequestState::Armed,
         input_plan_ref: mutated_ref,
         payload_digest: Digest::blake3(&serde_json::to_vec(&mutated_input.payload).unwrap()),
-        provider_binding_digest: Digest::blake3(&serde_json::to_vec(&mutated_input.provider_binding).unwrap()),
-        terminal: None, resolved_terminal: None,
+        provider_binding_digest: Digest::blake3(
+            &serde_json::to_vec(&mutated_input.provider_binding).unwrap(),
+        ),
+        terminal: None,
+        resolved_terminal: None,
         created_commit: CommitRef::new(EntityId::nil(), LedgerSeq::ZERO),
     };
     let store_err = store_b
@@ -664,22 +1028,32 @@ async fn s1_commit_skips_already_terminally_disposed_lineage_events_in_frozen_s0
     // Parent branch step 1: terminally dispose ev_terminal and defer ev_deferred.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let dispose = |id, disposition, reason| ("dispose", serde_json::json!({
-        "event_id":id, "disposition":disposition, "reason":reason,
-    }));
-    let parent_body = chat_body("Ancestor step done.", &[
-        dispose(ev_terminal.event_id, "acknowledged", "handled on ancestor"),
-        dispose(ev_deferred.event_id, "deferred", "revisit later"),
-    ]);
+    let dispose = |id, disposition, reason| {
+        (
+            "dispose",
+            serde_json::json!({
+                "event_id":id, "disposition":disposition, "reason":reason,
+            }),
+        )
+    };
+    let parent_body = chat_body(
+        "Ancestor step done.",
+        &[
+            dispose(ev_terminal.event_id, "acknowledged", "handled on ancestor"),
+            dispose(ev_deferred.event_id, "deferred", "revisit later"),
+        ],
+    );
     let (wires_tx, _wires_rx) = tokio::sync::mpsc::unbounded_channel();
-    let server = tokio::spawn(serve(listener, vec![("200 OK", parent_body)], wires_tx));
+    let server = tokio::spawn(serve(listener, "s1-skip-disposed", vec![("200 OK", parent_body)], wires_tx));
     let (broker_runner, handle) = Broker::with_local_provider(
         LocalModelProvider::new(endpoint, "s1-skip-disposed".into()),
         1,
     )
     .unwrap();
     let broker_task = tokio::spawn(broker_runner.run());
-    let mut parent_subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
+    let mut parent_subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone());
     execute_step(
         1,
         &[ev_terminal.clone(), ev_deferred.clone()],
@@ -709,7 +1083,9 @@ async fn s1_commit_skips_already_terminally_disposed_lineage_events_in_frozen_s0
     store
         .fork_subject_branch(&parent_head, BranchId(EntityId::new().0), "pre-449 lineage")
         .unwrap();
-    let mut child_subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
+    let mut child_subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone());
     let child_step_no = child_subject.step.step_no;
     let cancel = CancellationToken::new();
     cancel.cancel();
@@ -724,16 +1100,21 @@ async fn s1_commit_skips_already_terminally_disposed_lineage_events_in_frozen_s0
     assert_eq!(child_subject.step.state, SubjectStepState::Preparing);
 
     let child_text = "Child branch reply.";
-    let child_body = chat_body(child_text, &[
-        dispose(ev_terminal.event_id, "acknowledged", "stale duplicate"),
-        dispose(ev_deferred.event_id, "acknowledged", "now resolved"),
-        dispose(ev_fresh.event_id, "acknowledged", "fresh handled"),
-    ]);
+    let child_body = chat_body(
+        child_text,
+        &[
+            dispose(ev_terminal.event_id, "acknowledged", "stale duplicate"),
+            dispose(ev_deferred.event_id, "acknowledged", "now resolved"),
+            dispose(ev_fresh.event_id, "acknowledged", "fresh handled"),
+        ],
+    );
     super::record_result_with_response(&store, &mut child_subject, child_text, &child_body);
 
     // Resuming from ResultRecorded must commit S1 cleanly without re-running inference,
     // skipping ev_terminal while disposing ev_deferred and ev_fresh.
-    let mut resumed_child = state(store.clone(), agent).unwrap().with_broker(handle.clone());
+    let mut resumed_child = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone());
     assert_eq!(resumed_child.step.state, SubjectStepState::ResultRecorded);
     let committed_step_id = resumed_child.step.step_id;
     let result = execute_step(
@@ -744,7 +1125,10 @@ async fn s1_commit_skips_already_terminally_disposed_lineage_events_in_frozen_s0
     )
     .await
     .unwrap();
-    assert!(result.is_some(), "ResultRecorded step must commit S1 cleanly");
+    assert!(
+        result.is_some(),
+        "ResultRecorded step must commit S1 cleanly"
+    );
 
     let (head_after, next_step) = store.load_subject(agent).unwrap();
     let committed = store
@@ -766,15 +1150,21 @@ async fn s1_commit_skips_already_terminally_disposed_lineage_events_in_frozen_s0
         .collect();
     assert_eq!(disposed_ids, vec![ev_deferred.event_id, ev_fresh.event_id]);
     assert_eq!(
-        store.event_disposition_commit(agent, ev_deferred.event_id).unwrap(),
+        store
+            .event_disposition_commit(agent, ev_deferred.event_id)
+            .unwrap(),
         committed.commit_ref
     );
     assert_eq!(
-        store.event_disposition_commit(agent, ev_fresh.event_id).unwrap(),
+        store
+            .event_disposition_commit(agent, ev_fresh.event_id)
+            .unwrap(),
         committed.commit_ref
     );
     assert_eq!(
-        store.event_disposition_commit(agent, ev_terminal.event_id).unwrap(),
+        store
+            .event_disposition_commit(agent, ev_terminal.event_id)
+            .unwrap(),
         Some(ancestor_commit),
         "ancestor terminal disposition must remain immutable"
     );
@@ -792,16 +1182,32 @@ async fn s1_commit_skips_already_terminally_disposed_lineage_events_in_frozen_s0
     .await
     .unwrap();
     let strict_input = super::super::frozen_input(&store, &strict_subject.step).unwrap();
-    let strict_body = chat_body("dup", &[dispose(ev_terminal.event_id, "acknowledged", "duplicate")]);
+    let strict_body = chat_body(
+        "dup",
+        &[dispose(ev_terminal.event_id, "acknowledged", "duplicate")],
+    );
     super::record_result_with_response(&store, &mut strict_subject, "dup", &strict_body);
     let mut strict_step = strict_subject.step.clone();
     let outcome = store.recorded_model_outcome(&strict_step).unwrap();
-    let mut strict_output = crate::native_output::parse(strict_step.step_id, outcome.result_ref.clone(), "dup",
-        &outcome, strict_input.offered_tools.as_deref().unwrap(), &crate::native_output::DecisionContext {
-            channels:&strict_subject.channels, events:&strict_input.events, wait:None, store:&store,
-            source:&strict_input.context.source,
-        }, false).unwrap();
-    strict_output.direct_input_ids.clone_from(&strict_input.direct_input_ids);
+    let mut strict_output = crate::native_output::parse(
+        strict_step.step_id,
+        outcome.result_ref.clone(),
+        "dup",
+        &outcome,
+        strict_input.offered_tools.as_deref().unwrap(),
+        &crate::native_output::DecisionContext {
+            channels: &strict_subject.channels,
+            events: &strict_input.events,
+            wait: None,
+            store: &store,
+            source: &strict_input.context.source,
+        },
+        false,
+    )
+    .unwrap();
+    strict_output
+        .direct_input_ids
+        .clone_from(&strict_input.direct_input_ids);
     let successor = EntityId::new();
     let dup_decision = StepDecision {
         schema_version: shenko_store::channel::DECISION_SCHEMA_VERSION,
@@ -859,7 +1265,9 @@ async fn broker_admission_rejection_stops_with_durable_primary_cause() {
 
     let (dir, store, agent) = fixture();
     let (broker, handle) = broker();
-    let subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
+    let subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone());
     let step_id = subject.step.step_id;
     let session_id = EntityId(subject.head.branch_id.0);
     // Closing the actual broker queue makes admission fail without a provider
@@ -868,7 +1276,10 @@ async fn broker_admission_rejection_stops_with_durable_primary_cause() {
     let error = tokio::time::timeout(
         Duration::from_secs(5),
         super::super::run_subject_loop(subject, CancellationToken::new()),
-    ).await.expect("a rejected admission stops instead of replaying").unwrap_err();
+    )
+    .await
+    .expect("a rejected admission stops instead of replaying")
+    .unwrap_err();
     let ShenkoError::Protocol(protocol) = &error else {
         panic!("admission must retain its typed request error: {error}");
     };
@@ -876,8 +1287,12 @@ async fn broker_admission_rejection_stops_with_durable_primary_cause() {
     assert_eq!(protocol.scope, ErrorScope::Request);
     assert_eq!(protocol.retry, RetryStrategy::AfterReconcile);
     let primary = protocol.details["admission_error"].as_str().unwrap();
-    assert!(primary.contains("BROKER_ADMISSION_CLOSED"), "wrong admission cause: {primary}");
-    let request_id: EntityId = serde_json::from_value(protocol.details["request_id"].clone()).unwrap();
+    assert!(
+        primary.contains("BROKER_ADMISSION_CLOSED"),
+        "wrong admission cause: {primary}"
+    );
+    let request_id: EntityId =
+        serde_json::from_value(protocol.details["request_id"].clone()).unwrap();
     assert_eq!(protocol.details["outcome"], "never_dispatched");
     assert_eq!(protocol.details["unknown_charge_restored"], false);
     assert!(protocol.details["recovery_error"].is_null());
@@ -893,22 +1308,35 @@ async fn broker_admission_rejection_stops_with_durable_primary_cause() {
     assert_eq!(head.next_step_id, step_id);
     assert_eq!(step.state, SubjectStepState::RetryPending);
     assert_eq!(step.active_request_id, Some(request_id));
-    let proof: SubjectRetryEvidence = serde_json::from_slice(&super::super::read_sealed(
-        &reopened, step.retry_reason_ref.as_ref().unwrap()).unwrap()).unwrap();
+    let proof: SubjectRetryEvidence = serde_json::from_slice(
+        &super::super::read_sealed(&reopened, step.retry_reason_ref.as_ref().unwrap()).unwrap(),
+    )
+    .unwrap();
     assert_eq!(proof.request_id, request_id);
     assert!(matches!(proof.fact, InferenceRetryFact::NeverDispatched));
-    let attempts = reopened.subject_request_attempts_for_step(agent, step_id).unwrap();
+    let attempts = reopened
+        .subject_request_attempts_for_step(agent, step_id)
+        .unwrap();
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0].request_id, request_id);
     assert_eq!(attempts[0].state, SubjectRequestState::Armed);
-    let events = reopened.list_session_events(session_id, &shenko_store::SessionEventFilter {
-        from_seq: 0,
-        to_seq: i64::MAX,
-        limit: 20,
-        event_types: vec![shenko_store::RUNTIME_ERROR_EVENT_TYPE.to_owned()],
-        roles: vec![],
-    }).unwrap();
-    assert_eq!(events.len(), 1, "a rejected admission journals one loop stop");
+    let events = reopened
+        .list_session_events(
+            session_id,
+            &shenko_store::SessionEventFilter {
+                from_seq: 0,
+                to_seq: i64::MAX,
+                limit: 20,
+                event_types: vec![shenko_store::RUNTIME_ERROR_EVENT_TYPE.to_owned()],
+                roles: vec![],
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        events.len(),
+        1,
+        "a rejected admission journals one loop stop"
+    );
     let data: serde_json::Value = serde_json::from_str(&events[0].data).unwrap();
     assert_eq!(data["kind"], "subject_loop");
     assert!(data["message"].as_str().unwrap().contains(primary));
@@ -926,22 +1354,26 @@ async fn broker_admission_retry_state_read_failure_preserves_primary_and_journal
 
     let (dir, store, agent) = fixture();
     let (broker, handle) = broker();
-    let subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
+    let subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone());
     let step_id = subject.step.step_id;
     let session_id = EntityId(subject.head.branch_id.0);
     // Corrupt only the armed step's JSON projection in its real arming
     // update. Both retry recording and the following load must then
     // fail to decode it, while the head and error journal remain writable.
     let connection = rusqlite::Connection::open(dir.join("store.db")).unwrap();
-    connection.execute_batch(
-        "CREATE TRIGGER corrupt_armed_step_projection AFTER UPDATE ON subject_steps
+    connection
+        .execute_batch(
+            "CREATE TRIGGER corrupt_armed_step_projection AFTER UPDATE ON subject_steps
          WHEN OLD.state='preparing' AND NEW.state='awaiting_model'
          BEGIN
              UPDATE subject_steps
              SET data=json_set(NEW.data, '$.record_revision', 'unreadable retry-state fixture')
              WHERE step_id=NEW.step_id;
          END;",
-    ).unwrap();
+        )
+        .unwrap();
     drop(connection);
     drop(broker);
 
@@ -950,7 +1382,10 @@ async fn broker_admission_retry_state_read_failure_preserves_primary_and_journal
     let error = tokio::time::timeout(
         Duration::from_secs(5),
         super::super::run_subject_loop(subject, CancellationToken::new()),
-    ).await.expect("an unreadable retry state must stop instead of replaying").unwrap_err();
+    )
+    .await
+    .expect("an unreadable retry state must stop instead of replaying")
+    .unwrap_err();
     let ShenkoError::Protocol(protocol) = &error else {
         panic!("the failed retry-state load replaced the primary error: {error}");
     };
@@ -958,34 +1393,58 @@ async fn broker_admission_retry_state_read_failure_preserves_primary_and_journal
     assert_eq!(protocol.scope, ErrorScope::Request);
     assert_eq!(protocol.retry, RetryStrategy::AfterReconcile);
     let primary = protocol.details["admission_error"].as_str().unwrap();
-    assert!(primary.contains("BROKER_ADMISSION_CLOSED"), "wrong admission cause: {primary}");
-    let request_id: EntityId = serde_json::from_value(protocol.details["request_id"].clone()).unwrap();
+    assert!(
+        primary.contains("BROKER_ADMISSION_CLOSED"),
+        "wrong admission cause: {primary}"
+    );
+    let request_id: EntityId =
+        serde_json::from_value(protocol.details["request_id"].clone()).unwrap();
     assert_eq!(protocol.details["outcome"], "never_dispatched");
     assert_eq!(protocol.details["unknown_charge_restored"], false);
     assert!(protocol.details["recovery_error"].is_null());
-    assert!(protocol.details["retry_record_error"].as_str().unwrap()
-        .contains("unreadable retry-state fixture"));
+    assert!(
+        protocol.details["retry_record_error"]
+            .as_str()
+            .unwrap()
+            .contains("unreadable retry-state fixture")
+    );
     assert_eq!(handle.active_count(), 0);
-    assert!(store.ledger.writer_is_open(), "a projection decode failure leaves journaling available");
+    assert!(
+        store.ledger.writer_is_open(),
+        "a projection decode failure leaves journaling available"
+    );
     assert_eq!(store.error_journal_dropped(), 0);
     drop(handle);
     drop(store);
 
     let reopened = Store::open(dir.join("store.db"), dir.join("cas")).unwrap();
-    assert!(matches!(reopened.load_subject(agent), Err(ShenkoError::Serde(_))),
-        "the malformed durable projection was not silently repaired");
-    let attempts = reopened.subject_request_attempts_for_step(agent, step_id).unwrap();
+    assert!(
+        matches!(reopened.load_subject(agent), Err(ShenkoError::Serde(_))),
+        "the malformed durable projection was not silently repaired"
+    );
+    let attempts = reopened
+        .subject_request_attempts_for_step(agent, step_id)
+        .unwrap();
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0].request_id, request_id);
     assert_eq!(attempts[0].state, SubjectRequestState::Armed);
-    let events = reopened.list_session_events(session_id, &shenko_store::SessionEventFilter {
-        from_seq: 0,
-        to_seq: i64::MAX,
-        limit: 20,
-        event_types: vec![shenko_store::RUNTIME_ERROR_EVENT_TYPE.to_owned()],
-        roles: vec![],
-    }).unwrap();
-    assert_eq!(events.len(), 1, "the compound failure journals one loop stop");
+    let events = reopened
+        .list_session_events(
+            session_id,
+            &shenko_store::SessionEventFilter {
+                from_seq: 0,
+                to_seq: i64::MAX,
+                limit: 20,
+                event_types: vec![shenko_store::RUNTIME_ERROR_EVENT_TYPE.to_owned()],
+                roles: vec![],
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        events.len(),
+        1,
+        "the compound failure journals one loop stop"
+    );
     let data: serde_json::Value = serde_json::from_str(&events[0].data).unwrap();
     assert_eq!(data["kind"], "subject_loop");
     assert_eq!(data["journal_dropped_total"], 0);
@@ -993,12 +1452,20 @@ async fn broker_admission_retry_state_read_failure_preserves_primary_and_journal
     assert_eq!(data["extra"]["error"]["scope"], "request");
     assert_eq!(data["extra"]["error"]["retry"], "after_reconcile");
     assert_eq!(data["extra"]["error"]["details"], protocol.details);
-    let secondary = data["extra"]["retry_state_error"]["message"].as_str().unwrap();
-    assert!(secondary.starts_with("serde error:"), "wrong retry-state failure: {secondary}");
+    let secondary = data["extra"]["retry_state_error"]["message"]
+        .as_str()
+        .unwrap();
+    assert!(
+        secondary.starts_with("serde error:"),
+        "wrong retry-state failure: {secondary}"
+    );
     assert!(secondary.contains("unreadable retry-state fixture"));
-    assert_eq!(data["message"], format!(
-        "subject loop stopped on error: {error}: {primary}; durable retry state unreadable: {secondary}"
-    ));
+    assert_eq!(
+        data["message"],
+        format!(
+            "subject loop stopped on error: {error}: {primary}; durable retry state unreadable: {secondary}"
+        )
+    );
     drop(reopened);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1032,22 +1499,42 @@ pub(super) async fn read_wire(socket: &mut TcpStream) -> serde_json::Value {
 /// scripted response; the last response is reused after the script runs out.
 async fn serve(
     listener: TcpListener,
+    model: &'static str,
     script: Vec<(&'static str, String)>,
     wires: tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
 ) {
     let mut index = 0usize;
     while let Ok((mut socket, _)) = listener.accept().await {
-        let wire = read_wire(&mut socket).await;
-        wires.send(wire).unwrap();
-        let (status, body) = script
-            .get(index)
-            .cloned()
-            .unwrap_or_else(|| script.last().cloned().expect("a scripted answer"));
-        index += 1;
+        let mut method = [0; 1];
+        if socket.peek(&mut method).await.unwrap() == 0 {
+            continue;
+        }
+        let (status, mime, body) = if method == *b"G" {
+            // A live-probed provider is checked for engine capacity before a
+            // rebound request. That probe is not an inference wire record.
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(socket.read_u8().await.unwrap());
+            }
+            assert!(headers.starts_with(b"GET /metrics "));
+            let body = format!(
+                "vllm:num_requests_running{{model_name=\"{model}\",engine=\"0\"}} 0\nvllm:num_requests_waiting{{model_name=\"{model}\",engine=\"0\"}} 0\n"
+            );
+            ("200 OK", "text/plain", body)
+        } else {
+            let wire = read_wire(&mut socket).await;
+            wires.send(wire).unwrap();
+            let (status, body) = script
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| script.last().cloned().expect("a scripted answer"));
+            index += 1;
+            (status, "application/json", body)
+        };
         socket
             .write_all(
                 format!(
-                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\ncontent-type: {mime}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 )
                 .as_bytes(),
@@ -1068,7 +1555,9 @@ fn wait_body(arguments: serde_json::Value) -> String {
 }
 
 fn observing_body() -> String {
-    wait_body(serde_json::json!({"action":"start","condition":"出现足以判断的新证据","max_wait_secs":120}))
+    wait_body(
+        serde_json::json!({"action":"start","condition":"出现足以判断的新证据","max_wait_secs":120}),
+    )
 }
 
 /// provider 可以在半个标识符后给 stop，只有原 seal 约定的正文结束行能够关闭该回合。
@@ -1080,41 +1569,88 @@ async fn interactive_output_end_survives_reopen_and_pinned_correction() -> anyho
     let (tx, mut wires) = tokio::sync::mpsc::unbounded_channel();
     let partial = "[remember] 尚未提交的草稿\n交接记录（56d6";
     let finished = "```text\n[end]\n```\n九本\n[end]\n";
-    let response = |content: &str| serde_json::json!({"choices":[{"message":{
+    let response = |content: &str| {
+        serde_json::json!({"choices":[{"message":{
         "role":"assistant", "content":content, "reasoning_content":"保留这段思考。\n[end]"
-    }, "finish_reason":"stop"}]}).to_string();
-    let server = tokio::spawn(serve(listener, vec![("200 OK", response(partial)), ("200 OK", response(finished))], tx));
-    let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint, "turn-end-fixture".into()), 1)?;
+    }, "finish_reason":"stop"}]})
+        .to_string()
+    };
+    let server = tokio::spawn(serve(
+        listener,
+        "turn-end-fixture",
+        vec![
+            ("200 OK", response(partial)),
+            ("200 OK", response(finished)),
+        ],
+        tx,
+    ));
+    let (broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint, "turn-end-fixture".into()),
+        1,
+    )?;
     let worker = tokio::spawn(broker.run());
-    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone()).with_output_end_required(true);
+    let mut subject = state(store.clone(), agent)?
+        .with_broker(handle.clone())
+        .with_output_end_required(true);
     let input = message("请在正文写下结论");
     admit_web_event(&store, agent, "explicit-end", &input);
     let original = subject.step.step_id;
     let step = super::sealed_preparing_step(&mut subject, std::slice::from_ref(&input), true);
     let sealed = super::super::frozen_input(&store, &step)?;
     super::super::commit_s0(&mut subject, step, &sealed)?;
-    assert!(execute_step(1, &[], &mut subject, &CancellationToken::new()).await?.is_none());
+    assert!(
+        execute_step(1, &[], &mut subject, &CancellationToken::new())
+            .await?
+            .is_none()
+    );
     let first = wires.recv().await.unwrap();
-    assert!(first["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains("[end]"));
+    assert!(
+        first["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("[end]")
+    );
     assert_eq!(subject.head.committed_step_no, 0);
     assert!(store.committed_intents(None, None, 10)?.is_empty());
-    assert!(store.event_disposition_commit(agent, input.event_id)?.is_none());
+    assert!(
+        store
+            .event_disposition_commit(agent, input.event_id)?
+            .is_none()
+    );
     let retired = store.get_step(&subject.head.branch_id, original)?.unwrap();
-    let rejection: ControlOutputRejection = serde_json::from_slice(&super::super::read_sealed(&store, retired.retry_reason_ref.as_ref().unwrap())?)?;
+    let rejection: ControlOutputRejection = serde_json::from_slice(&super::super::read_sealed(
+        &store,
+        retired.retry_reason_ref.as_ref().unwrap(),
+    )?)?;
     assert_eq!(rejection.error.code, "MODEL_RESULT_INCOMPLETE");
-    assert_eq!(super::super::read_sealed(&store, retired.model_result_ref.as_ref().unwrap())?, partial.as_bytes());
+    assert_eq!(
+        super::super::read_sealed(&store, retired.model_result_ref.as_ref().unwrap())?,
+        partial.as_bytes()
+    );
     drop((subject, store));
     let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
     // 重开时实例默认配置已关闭，固定补写仍按原 seal 的结束约定解析。
     let mut subject = state(store.clone(), agent)?.with_broker(handle);
     let fixed = subject.step.step_id;
-    assert!(execute_step(1, &[], &mut subject, &CancellationToken::new()).await?.is_some());
+    assert!(
+        execute_step(1, &[], &mut subject, &CancellationToken::new())
+            .await?
+            .is_some()
+    );
     let correction = wires.recv().await.unwrap();
     let messages = correction["messages"].as_array().unwrap();
     assert_eq!(messages[messages.len() - 2]["content"], partial);
-    assert!(messages.last().unwrap()["content"].as_str().unwrap().contains("MODEL_RESULT_INCOMPLETE"));
+    assert!(
+        messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("MODEL_RESULT_INCOMPLETE")
+    );
     let detail = store.step_inspect(agent, fixed)?.unwrap();
-    assert_eq!(detail.visible_output.as_deref(), Some("```text\n[end]\n```\n九本\n"));
+    assert_eq!(
+        detail.visible_output.as_deref(),
+        Some("```text\n[end]\n```\n九本\n")
+    );
     assert_eq!(detail.reasoning.as_deref(), Some("保留这段思考。\n[end]"));
     assert!(store.committed_intents(None, None, 10)?.is_empty());
     server.abort();
@@ -1141,10 +1677,17 @@ async fn reasoning_only_reply_controls_are_evidence_not_actions() {
     .to_string();
     let complete = serde_json::json!({"choices": [{"message": {
         "role": "assistant", "content": "这是完整的正文。", "reasoning_content": "推理结束。"
-    }, "finish_reason": "stop"}]}).to_string();
+    }, "finish_reason": "stop"}]})
+    .to_string();
     let server = tokio::spawn(serve(
         listener,
-        vec![("200 OK", body.clone()), ("200 OK", complete.clone()), ("200 OK", body.clone()), ("200 OK", complete)],
+        "reasoning-only-fixture",
+        vec![
+            ("200 OK", body.clone()),
+            ("200 OK", complete.clone()),
+            ("200 OK", body.clone()),
+            ("200 OK", complete),
+        ],
         wires_tx,
     ));
     let (broker, handle) = Broker::with_local_provider(
@@ -1153,7 +1696,9 @@ async fn reasoning_only_reply_controls_are_evidence_not_actions() {
     )
     .unwrap();
     let broker_task = tokio::spawn(broker.run());
-    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone());
     let original_step_id = subject.step.step_id;
     let cancel = CancellationToken::new();
 
@@ -1165,7 +1710,10 @@ async fn reasoning_only_reply_controls_are_evidence_not_actions() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(wires_rx.recv().await.unwrap()["model"], "reasoning-only-fixture");
+    assert_eq!(
+        wires_rx.recv().await.unwrap()["model"],
+        "reasoning-only-fixture"
+    );
     assert_eq!(subject.head.committed_step_no, 0);
     assert_eq!(subject.step.state, SubjectStepState::Preparing);
     assert_ne!(subject.step.step_id, original_step_id);
@@ -1177,12 +1725,16 @@ async fn reasoning_only_reply_controls_are_evidence_not_actions() {
         .unwrap();
     assert_eq!(retired.state, SubjectStepState::Retired);
     let visible_ref = retired.model_result_ref.unwrap();
-    assert!(store.cas.read_object(&visible_ref.digest).unwrap().is_empty());
+    assert!(
+        store
+            .cas
+            .read_object(&visible_ref.digest)
+            .unwrap()
+            .is_empty()
+    );
     let outcome_ref = retired.model_outcome_ref.unwrap();
-    let outcome: SubjectModelOutcome = serde_json::from_slice(
-        &store.cas.read_object(&outcome_ref.digest).unwrap(),
-    )
-    .unwrap();
+    let outcome: SubjectModelOutcome =
+        serde_json::from_slice(&store.cas.read_object(&outcome_ref.digest).unwrap()).unwrap();
     assert_eq!(outcome.extract_reasoning().as_deref(), Some(reasoning));
     assert!(outcome.raw_response.contains("[reply:group:7000001]"));
     let rejection: ControlOutputRejection = serde_json::from_slice(
@@ -1200,17 +1752,35 @@ async fn reasoning_only_reply_controls_are_evidence_not_actions() {
     let correction_wire = wires_rx.recv().await.unwrap();
     let messages = correction_wire["messages"].as_array().unwrap();
     assert_eq!(messages[messages.len() - 2]["reasoning_content"], reasoning);
-    assert!(messages[messages.len() - 2]["content"].as_str().unwrap_or("").is_empty());
-    assert!(messages.last().unwrap()["content"].as_str().unwrap().contains("MODEL_RESULT_EMPTY"));
+    assert!(
+        messages[messages.len() - 2]["content"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty()
+    );
+    assert!(
+        messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("MODEL_RESULT_EMPTY")
+    );
     let corrected = store.step_inspect(agent, corrected_id).unwrap().unwrap();
-    assert_eq!(corrected.visible_output.as_deref(), Some("这是完整的正文。"));
+    assert_eq!(
+        corrected.visible_output.as_deref(),
+        Some("这是完整的正文。")
+    );
     assert_eq!(corrected.reasoning.as_deref(), Some("推理结束。"));
     assert!(store.ready_publications(10).unwrap().is_empty());
 
     // 旧版本已封存非空回退文本时，重开后原对象和 R0 尾部仍可查，思考不进入控制解析。
     let (dir, legacy_store, legacy_agent) = fixture();
     let event = message("请补写正文");
-    admit_web_event(&legacy_store, legacy_agent, "legacy-reasoning-result", &event);
+    admit_web_event(
+        &legacy_store,
+        legacy_agent,
+        "legacy-reasoning-result",
+        &event,
+    );
     let mut legacy = state(legacy_store.clone(), legacy_agent).unwrap();
     let step = super::sealed_preparing_step(&mut legacy, &[event], false);
     let sealed = super::super::frozen_input(&legacy_store, &step).unwrap();
@@ -1222,30 +1792,51 @@ async fn reasoning_only_reply_controls_are_evidence_not_actions() {
     let reopened = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
     let mut legacy = state(reopened.clone(), legacy_agent).unwrap();
     execute_step(1, &[], &mut legacy, &cancel).await.unwrap();
-    let retired = reopened.get_step(&legacy.head.branch_id, old_id).unwrap().unwrap();
+    let retired = reopened
+        .get_step(&legacy.head.branch_id, old_id)
+        .unwrap()
+        .unwrap();
     assert_eq!(retired.state, SubjectStepState::Retired);
     assert_eq!(retired.input_plan_ref, old.input_plan_ref);
     assert_eq!(retired.model_result_ref, old.model_result_ref);
     assert_eq!(retired.model_outcome_ref, old.model_outcome_ref);
     assert!(reopened.ready_publications(10).unwrap().is_empty());
-    let inspect = reopened.step_inspect(legacy_agent, old_id).unwrap().unwrap();
+    let inspect = reopened
+        .step_inspect(legacy_agent, old_id)
+        .unwrap()
+        .unwrap();
     assert_eq!(inspect.visible_output.as_deref(), Some(""));
     assert_eq!(inspect.reasoning.as_deref(), Some(reasoning));
 
     // 同一原生输出发生在空闲回合时只保留思考，不产生动作，也不消耗纠错。
     let (_idle_dir, idle_store, idle_agent) = fixture();
-    let mut idle = state(idle_store.clone(), idle_agent).unwrap().with_broker(handle.clone());
+    let mut idle = state(idle_store.clone(), idle_agent)
+        .unwrap()
+        .with_broker(handle.clone());
     execute_step(1, &[], &mut idle, &cancel).await.unwrap();
     assert_eq!(idle.head.committed_step_no, 1);
     assert!(idle_store.ready_publications(10).unwrap().is_empty());
     let _first_idle_wire = wires_rx.recv().await.unwrap();
     {
         use shenko_context_policy::{HistorySource, ItemKind, StoreHistory, estimate_tokens};
-        let history = StoreHistory::new(idle_store.clone(), EntityId(idle.head.branch_id.0), Arc::new(estimate_tokens));
+        let history = StoreHistory::new(
+            idle_store.clone(),
+            EntityId(idle.head.branch_id.0),
+            Arc::new(estimate_tokens),
+        );
         let leaf = history.leaf_seq().unwrap().unwrap();
-        let raw = history.read_range(0, leaf).unwrap().into_iter().find(|item| matches!(item.kind, ItemKind::Assistant { .. })).unwrap();
+        let raw = history
+            .read_range(0, leaf)
+            .unwrap()
+            .into_iter()
+            .find(|item| matches!(item.kind, ItemKind::Assistant { .. }))
+            .unwrap();
         assert!(raw.text.is_empty());
-        let replay = history.with_native_reasoning(true).read_event(raw.at.event_id).unwrap().unwrap();
+        let replay = history
+            .with_native_reasoning(true)
+            .read_event(raw.at.event_id)
+            .unwrap()
+            .unwrap();
         assert_eq!(replay.kind, ItemKind::AssistantReasoning);
         assert_eq!(replay.text, reasoning);
         assert_eq!(replay.tokens, estimate_tokens(reasoning));
@@ -1254,9 +1845,19 @@ async fn reasoning_only_reply_controls_are_evidence_not_actions() {
     let next_step = idle.head.next_step_id;
     execute_step(2, &[], &mut idle, &cancel).await.unwrap();
     let wire = wires_rx.recv().await.unwrap();
-    assert!(wire["messages"].as_array().unwrap().iter().any(|history|
-        history["role"] == "assistant" && history["content"].as_str().unwrap_or("").is_empty() && history["reasoning_content"] == reasoning));
-    let entry = idle_store.step_inspect(idle_agent, next_step).unwrap().unwrap();
+    assert!(
+        wire["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|history| history["role"] == "assistant"
+                && history["content"].as_str().unwrap_or("").is_empty()
+                && history["reasoning_content"] == reasoning)
+    );
+    let entry = idle_store
+        .step_inspect(idle_agent, next_step)
+        .unwrap()
+        .unwrap();
     assert_eq!(entry.visible_output.as_deref(), Some("这是完整的正文。"));
     assert_eq!(entry.reasoning.as_deref(), Some("推理结束。"));
 
@@ -1278,6 +1879,7 @@ async fn a_recorded_provider_rejection_continues_the_same_sealed_subject_step() 
     let (wires_tx, mut wires_rx) = tokio::sync::mpsc::unbounded_channel();
     let server = tokio::spawn(serve(
         listener,
+        "continuation-fixture",
         vec![
             (
                 "429 Too Many Requests",
@@ -1321,8 +1923,12 @@ async fn a_recorded_provider_rejection_continues_the_same_sealed_subject_step() 
 
     // The retried attempt is the SAME sealed request projection, not a fresh
     // S0 or a new successor step.
-    let first = wires_rx.try_recv().expect("the first attempt reached the provider");
-    let second = wires_rx.try_recv().expect("the retried attempt reached the provider");
+    let first = wires_rx
+        .try_recv()
+        .expect("the first attempt reached the provider");
+    let second = wires_rx
+        .try_recv()
+        .expect("the retried attempt reached the provider");
     assert_eq!(
         first["messages"], second["messages"],
         "a retry must reuse the sealed request projection"
@@ -1370,7 +1976,10 @@ async fn a_recorded_provider_rejection_continues_the_same_sealed_subject_step() 
         "the retry is a new request identity, never a replay of the spent one"
     );
     assert_eq!(
-        store.subject_request_attempts_for_step(agent, step.step_id).unwrap().len(),
+        store
+            .subject_request_attempts_for_step(agent, step.step_id)
+            .unwrap()
+            .len(),
         2,
         "one armed attempt per request identity"
     );
@@ -1409,6 +2018,7 @@ async fn a_refusal_without_retry_evidence_stops_the_subject_instead_of_replaying
     let (wires_tx, mut wires_rx) = tokio::sync::mpsc::unbounded_channel();
     let server = tokio::spawn(serve(
         listener,
+        "continuation-fixture",
         vec![(
             "401 Unauthorized",
             serde_json::json!({"error": "invalid api key"}).to_string(),
@@ -1428,18 +2038,25 @@ async fn a_refusal_without_retry_evidence_stops_the_subject_instead_of_replaying
     )
     .await
     .expect("a non-retryable refusal stops the loop");
-    assert!(outcome
-        .expect_err("a refusal is not a continuation")
-        .to_string()
-        .contains("PROVIDER_REJECTED"));
+    assert!(
+        outcome
+            .expect_err("a refusal is not a continuation")
+            .to_string()
+            .contains("PROVIDER_REJECTED")
+    );
     server.abort();
     broker_task.abort();
 
     let (head, step) = store.load_subject(agent).unwrap();
     assert_eq!(head.committed_step_no, 0);
     assert_eq!(step.state, SubjectStepState::AwaitingModel);
-    assert!(step.retry_reason_ref.is_none(), "a refusal records no retry evidence");
-    wires_rx.try_recv().expect("the refusal reached the provider");
+    assert!(
+        step.retry_reason_ref.is_none(),
+        "a refusal records no retry evidence"
+    );
+    wires_rx
+        .try_recv()
+        .expect("the refusal reached the provider");
     assert!(
         wires_rx.try_recv().is_err(),
         "a non-retryable refusal is not replayed"
@@ -1460,6 +2077,7 @@ async fn the_loop_keeps_polling_an_active_semantic_wait_and_a_restart_keeps_its_
     let continuing = wait_body(serde_json::json!({"action":"continue"}));
     let server = tokio::spawn(serve(
         listener,
+        "continuation-fixture",
         vec![("200 OK", observing_body()), ("200 OK", continuing)],
         wires_tx,
     ));
@@ -1491,12 +2109,24 @@ async fn the_loop_keeps_polling_an_active_semantic_wait_and_a_restart_keeps_its_
     .await
     .expect("the subject keeps polling an active semantic wait without new input");
     let (head, _) = store.load_subject(agent).unwrap();
-    let wait = store.semantic_wait(agent).unwrap().expect("the wait is durable");
+    let wait = store
+        .semantic_wait(agent)
+        .unwrap()
+        .expect("the wait is durable");
     assert!(wait.is_active());
     let first = first_observation.expect("the wait was observable after the first committed step");
-    assert_eq!(first.wait_id, wait.wait_id, "polling never mints a second wait");
-    assert_eq!(first.started_at, wait.started_at, "polling never restarts the wait");
-    assert_eq!(first.deadline_at, wait.deadline_at, "polling never renews the deadline");
+    assert_eq!(
+        first.wait_id, wait.wait_id,
+        "polling never mints a second wait"
+    );
+    assert_eq!(
+        first.started_at, wait.started_at,
+        "polling never restarts the wait"
+    );
+    assert_eq!(
+        first.deadline_at, wait.deadline_at,
+        "polling never renews the deadline"
+    );
     assert_eq!(
         wait.deadline_at - wait.started_at,
         chrono::TimeDelta::seconds(120),
@@ -1508,18 +2138,25 @@ async fn the_loop_keeps_polling_an_active_semantic_wait_and_a_restart_keeps_its_
         .filter_map(|step| store.semantic_wait_receipt(step.step_id).unwrap())
         .collect();
     assert!(
-        receipts.iter().any(|receipt| matches!(receipt.outcome, SemanticWaitOutcome::Continued)),
+        receipts
+            .iter()
+            .any(|receipt| matches!(receipt.outcome, SemanticWaitOutcome::Continued)),
         "a later step must continue the same wait: {receipts:?}"
     );
     assert_eq!(
-        receipts.iter().filter(|receipt| matches!(receipt.outcome, SemanticWaitOutcome::Started)).count(),
+        receipts
+            .iter()
+            .filter(|receipt| matches!(receipt.outcome, SemanticWaitOutcome::Started))
+            .count(),
         1,
         "no step may start a second wait over an active one: {receipts:?}"
     );
-    assert!(receipts.iter().all(|receipt| receipt
-        .wait
-        .as_ref()
-        .is_none_or(|record| record.deadline_at == wait.deadline_at)));
+    assert!(receipts.iter().all(|receipt| {
+        receipt
+            .wait
+            .as_ref()
+            .is_none_or(|record| record.deadline_at == wait.deadline_at)
+    }));
 
     // Stop at a planned boundary, then take over the same installation.
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1562,6 +2199,7 @@ async fn a_requested_pause_is_honoured_at_a_retry_boundary() {
     let (wires_tx, mut wires_rx) = tokio::sync::mpsc::unbounded_channel();
     let server = tokio::spawn(serve(
         listener,
+        "continuation-fixture",
         vec![(
             "429 Too Many Requests",
             serde_json::json!({"error": "rate limited"}).to_string(),
@@ -1600,38 +2238,67 @@ async fn a_requested_pause_is_honoured_at_a_retry_boundary() {
         .open_subject_quiesce(agent)
         .unwrap()
         .expect("the requested pause is still open, never silently cleared");
-    assert_eq!(open.state, shenko_store::runtime_boundary::SubjectQuiesceState::Requested);
+    assert_eq!(
+        open.state,
+        shenko_store::runtime_boundary::SubjectQuiesceState::Requested
+    );
     // The pause is honoured at a boundary: no unbounded retry streak happened.
     let mut extra = 0;
     while wires_rx.try_recv().is_ok() {
         extra += 1;
     }
-    assert!(extra <= 2, "the pause must bound the retry streak, saw {extra} extra attempts");
+    assert!(
+        extra <= 2,
+        "the pause must bound the retry streak, saw {extra} extra attempts"
+    );
 }
 
 fn preseal_policy() -> shenko_quota::QuotaPolicy {
     use shenko_quota::*;
     QuotaPolicy {
-        policy_id: EntityId::new(), revision: 1,
+        policy_id: EntityId::new(),
+        revision: 1,
         profiles: vec![
             ModelProfile {
-                profile_id: "alternate".into(), model_ref: "quota-alternate".into(), local: false,
+                profile_id: "alternate".into(),
+                model_ref: "quota-alternate".into(),
+                local: false,
                 cost_per_request: vec![WindowCost {
-                    window: WindowRef { provider_id: "wire-fixture".into(),
-                        account_scope_ref: "preseal-quota".into(), window_key: "requests".into() },
-                    unit: "requests".into(), amount: Range::point(1.0).unwrap(),
-                }], effort_levels: Vec::new(), max_output_tokens: None,
+                    window: WindowRef {
+                        provider_id: "wire-fixture".into(),
+                        account_scope_ref: "preseal-quota".into(),
+                        window_key: "requests".into(),
+                    },
+                    unit: "requests".into(),
+                    amount: Range::point(1.0).unwrap(),
+                }],
+                effort_levels: Vec::new(),
+                max_output_tokens: None,
             },
-            ModelProfile { profile_id: "configured".into(), model_ref: "configured-fixed".into(),
-                local: true, cost_per_request: Vec::new(), effort_levels: Vec::new(), max_output_tokens: None },
+            ModelProfile {
+                profile_id: "configured".into(),
+                model_ref: "configured-fixed".into(),
+                local: true,
+                cost_per_request: Vec::new(),
+                effort_levels: Vec::new(),
+                max_output_tokens: None,
+            },
         ],
-        assumptions: Vec::new(), min_progress_per_hour: 0.0, switching_hysteresis: 0.0,
+        assumptions: Vec::new(),
+        min_progress_per_hour: 0.0,
+        switching_hysteresis: 0.0,
         // This fixture explicitly authorizes unknown quota. No synthetic
         // balance is recorded, and the real durable send is still charged.
-        on_unknown: UnknownQuota::Admit, allow_overage: false, spending_authority_ref: None,
-        decision_ttl: chrono::Duration::minutes(5), observation_sources: Vec::new(),
-        objective: PolicyObjective::Balanced, target_utilization_range: None, planning_horizon: None,
-        emergency_reserve_by_window: Vec::new(), uncertainty_margin: None,
+        on_unknown: UnknownQuota::Admit,
+        allow_overage: false,
+        spending_authority_ref: None,
+        decision_ttl: chrono::Duration::minutes(5),
+        observation_sources: Vec::new(),
+        objective: PolicyObjective::Balanced,
+        target_utilization_range: None,
+        planning_horizon: None,
+        emergency_reserve_by_window: Vec::new(),
+        uncertainty_margin: None,
         admission_pacing: AdmissionPacing::default(),
     }
 }
@@ -1651,11 +2318,16 @@ async fn serve_preseal_selection(
         assert_ne!(count, 0, "metadata read ended before its headers");
         headers.extend_from_slice(&buffer[..count]);
     }
-    assert!(std::str::from_utf8(&headers).unwrap().starts_with("GET /v1/models HTTP/1.1\r\n"));
+    assert!(
+        std::str::from_utf8(&headers)
+            .unwrap()
+            .starts_with("GET /v1/models HTTP/1.1\r\n")
+    );
     let body = serde_json::json!({"data": [
         {"id": "configured-fixed", "max_model_len": 1},
         {"id": "quota-alternate", "max_model_len": 32768}
-    ]}).to_string();
+    ]})
+    .to_string();
     metadata.write_all(format!(
         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len(),
     ).as_bytes()).await.unwrap();
@@ -1676,38 +2348,59 @@ async fn serve_preseal_selection(
 /// then force reopen to use the original terminal receipt and exact S0.
 #[tokio::test]
 async fn quota_selection_prepares_alternate_model_and_reopens_original_seal() {
-    use shenko_broker::{admission::CapacityProvenance, native_provider::NativeBackendProvider,
-        profile::native_backends, registry::ProviderRegistry,
-        resource::{ResourceDomain, ResourceDomainIdentity}};
+    use shenko_broker::{
+        admission::CapacityProvenance,
+        native_provider::NativeBackendProvider,
+        profile::native_backends,
+        registry::ProviderRegistry,
+        resource::{ResourceDomain, ResourceDomainIdentity},
+    };
     let (dir, store, agent) = fixture();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let (wire_tx, wire_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(serve_preseal_selection(listener, wire_tx, release_rx));
-    let configured = LocalModelProvider::new("http://127.0.0.1:1".into(), "configured-fixed".into())
-        .with_resource_domain("quota-selection", None);
+    let configured =
+        LocalModelProvider::new("http://127.0.0.1:1".into(), "configured-fixed".into())
+            .with_resource_domain("quota-selection", None);
     let configured_binding = configured.binding();
     // Strata's actual HTTP provider has one metadata read and no assumed
     // metrics endpoint. This fixture claims no physical KV capability.
-    let alternate = NativeBackendProvider::new(native_backends::strata(
-        &endpoint, "quota-alternate", "quota-selection",
-    ), None).unwrap();
+    let alternate = NativeBackendProvider::new(
+        native_backends::strata(&endpoint, "quota-alternate", "quota-selection"),
+        None,
+    )
+    .unwrap();
     let selected_binding = shenko_broker::registry::ProviderRuntime::binding(&alternate);
     let registry = Arc::new(ProviderRegistry::new());
     registry.install(Arc::new(configured.clone()));
     let alternate_epoch = registry.install(Arc::new(alternate));
-    let domain = ResourceDomain::new(ResourceDomainIdentity {
-        domain_id: "quota-selection".into(), engine_identity: "quota-selection-fixture".into(),
-        engine_incarnation: None, epoch: 1,
-    }, 1, CapacityProvenance::Unknown, None, CapacityProvenance::Unknown);
+    let domain = ResourceDomain::new(
+        ResourceDomainIdentity {
+            domain_id: "quota-selection".into(),
+            engine_identity: "quota-selection-fixture".into(),
+            engine_incarnation: None,
+            epoch: 1,
+        },
+        1,
+        CapacityProvenance::Unknown,
+        None,
+        CapacityProvenance::Unknown,
+    );
     let (runner, handle) = Broker::with_registry(registry.clone(), domain).unwrap();
     let broker_task = tokio::spawn(runner.run());
     let mut policy = preseal_policy();
-    store.record_quota_policy(&policy, chrono::Utc::now()).unwrap();
-    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone())
+    store
+        .record_quota_policy(&policy, chrono::Utc::now())
+        .unwrap();
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone())
         .with_model_capabilities(Some(ProviderCapabilities {
-            binding: configured_binding.clone(), max_context_tokens: Some(1), vision: None,
+            binding: configured_binding.clone(),
+            max_context_tokens: Some(1),
+            vision: None,
         }));
     subject.max_tokens = Some(73);
     let step_id = subject.step.step_id;
@@ -1720,85 +2413,174 @@ async fn quota_selection_prepares_alternate_model_and_reopens_original_seal() {
         }
     }).await.expect("selection and context preparation must reach the alternate provider");
     cancel.cancel();
-    assert!(tokio::time::timeout(Duration::from_secs(5), &mut execution).await.unwrap().unwrap().is_none());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), &mut execution)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
     drop(execution);
     assert_eq!(subject.step.state, SubjectStepState::AwaitingModel);
-    assert_eq!(subject.broker.as_ref().unwrap().binding(), &configured_binding,
-        "routing does not replace the configured broker or its recovery registry");
+    assert_eq!(
+        subject.broker.as_ref().unwrap().binding(),
+        &configured_binding,
+        "routing does not replace the configured broker or its recovery registry"
+    );
     let seal = subject.step.input_plan_ref.clone().unwrap();
     let sealed_bytes = store.cas.read_object(&seal.digest).unwrap();
     let input = super::super::frozen_input(&store, &subject.step).unwrap();
     assert_eq!(Digest::blake3(&sealed_bytes), seal.digest);
     assert_eq!(input.provider_binding.as_ref(), Some(&selected_binding));
-    assert_eq!(input.provider_selection.binding.as_ref(), Some(&selected_binding));
+    assert_eq!(
+        input.provider_selection.binding.as_ref(),
+        Some(&selected_binding)
+    );
     let selection = input.provider_selection.quota.as_ref().unwrap();
     assert_eq!(selection.profile_id, "alternate");
     assert_eq!(selection.policy_id, policy.policy_id);
     assert_eq!(selection.policy_revision, policy.revision);
-    assert_eq!(selection.policy_digest, shenko_quota::policy_digest(&policy).unwrap());
+    assert_eq!(
+        selection.policy_digest,
+        shenko_quota::policy_digest(&policy).unwrap()
+    );
     assert_ne!(selection.decision_id, EntityId::nil());
     let caps = input.context.capabilities.as_ref().unwrap();
     assert_eq!(caps.binding, selected_binding);
-    assert_eq!(caps.max_context_tokens, Some(32768), "metadata must select the exact model card");
+    assert_eq!(
+        caps.max_context_tokens,
+        Some(32768),
+        "metadata must select the exact model card"
+    );
     assert_eq!(input.payload.max_tokens, Some(73));
     assert_eq!(input.context.reserved_output_tokens, 73);
-    assert!(input.context.budget_input_tokens.unwrap() + input.context.reserved_output_tokens <= 32768);
-    let (generation, profile) = subject.context_registry.ledger().model_profile().unwrap().unwrap();
+    assert!(
+        input.context.budget_input_tokens.unwrap() + input.context.reserved_output_tokens <= 32768
+    );
+    let (generation, profile) = subject
+        .context_registry
+        .ledger()
+        .model_profile()
+        .unwrap()
+        .unwrap();
     assert_eq!(generation, input.context.source.model_generation);
     assert_eq!(profile, input.context.profile_digest.0);
     assert_eq!(wire["model"], "quota-alternate");
     assert_eq!(wire["max_tokens"], 73);
     let mut expected_messages = Vec::new();
     if !input.payload.system_prompt.is_empty() {
-        expected_messages.push(serde_json::json!({"role":"system", "content":input.payload.system_prompt}));
+        expected_messages
+            .push(serde_json::json!({"role":"system", "content":input.payload.system_prompt}));
     }
     for message in &input.payload.messages {
-        let text = message.parts.iter().map(|part| match part {
-            InferencePart::Text { text } => text.as_str(),
-            _ => panic!("the fixture has no image parts"),
-        }).collect::<String>();
+        let text = message
+            .parts
+            .iter()
+            .map(|part| match part {
+                InferencePart::Text { text } => text.as_str(),
+                _ => panic!("the fixture has no image parts"),
+            })
+            .collect::<String>();
         expected_messages.push(serde_json::json!({"role":message.role, "content":text}));
     }
     assert_eq!(wire["messages"], serde_json::json!(expected_messages));
-    let original = store.subject_request_attempt(input.request_id).unwrap().unwrap();
+    let original = store
+        .subject_request_attempt(input.request_id)
+        .unwrap()
+        .unwrap();
     assert_eq!(original.input_plan_ref, seal);
     assert_eq!(original.state, SubjectRequestState::Dispatched);
     let send = original.send_id.unwrap();
-    let admission = store.quota_pacer().unwrap().reservation(&send).unwrap().admission.clone();
+    let admission = store
+        .quota_pacer()
+        .unwrap()
+        .reservation(&send)
+        .unwrap()
+        .admission
+        .clone();
     assert_eq!(admission.profile_id.as_deref(), Some("alternate"));
-    assert_eq!(handle.active_count(), 1, "cancelling the waiter keeps the original physical owner");
+    assert_eq!(
+        handle.active_count(),
+        1,
+        "cancelling the waiter keeps the original physical owner"
+    );
 
     policy.revision += 1;
     policy.profiles[0].effort_levels = vec![shenko_quota::EffortLevel {
-        effort: "unmapped-effort".into(), cost_per_request: policy.profiles[0].cost_per_request.clone(),
+        effort: "unmapped-effort".into(),
+        cost_per_request: policy.profiles[0].cost_per_request.clone(),
     }];
-    store.record_quota_policy(&policy, chrono::Utc::now()).unwrap();
+    store
+        .record_quota_policy(&policy, chrono::Utc::now())
+        .unwrap();
     // 等待者已取消时先持久记录 Unknown，真实 HTTP 应答稍后由原 sink 落账。
-    receipt(&subject, &original, InferenceStatus::Failed, TerminationKind::Unknown);
-    let first_receipt = store.subject_request_attempt(input.request_id).unwrap().unwrap().terminal.unwrap();
+    receipt(
+        &subject,
+        &original,
+        InferenceStatus::Failed,
+        TerminationKind::Unknown,
+    );
+    let first_receipt = store
+        .subject_request_attempt(input.request_id)
+        .unwrap()
+        .unwrap()
+        .terminal
+        .unwrap();
     release_tx.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if store.subject_request_attempt(input.request_id).unwrap().unwrap().resolved_terminal.is_some() {
+            if store
+                .subject_request_attempt(input.request_id)
+                .unwrap()
+                .unwrap()
+                .resolved_terminal
+                .is_some()
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.expect("the original sink persists the late terminal without its waiter");
-    let resolved = store.subject_request_attempt(input.request_id).unwrap().unwrap();
-    assert_eq!(resolved.terminal.as_ref().unwrap().recorded_commit, first_receipt.recorded_commit);
-    assert_eq!(resolved.terminal.as_ref().unwrap().result_ref, first_receipt.result_ref);
+    })
+    .await
+    .expect("the original sink persists the late terminal without its waiter");
+    let resolved = store
+        .subject_request_attempt(input.request_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        resolved.terminal.as_ref().unwrap().recorded_commit,
+        first_receipt.recorded_commit
+    );
+    assert_eq!(
+        resolved.terminal.as_ref().unwrap().result_ref,
+        first_receipt.result_ref
+    );
     let terminal = resolved.resolved_terminal.unwrap();
     assert_ne!(terminal.recorded_commit, first_receipt.recorded_commit);
-    assert_eq!(store.record_subject_request_terminal(input.request_id, &terminal).unwrap(), terminal.recorded_commit);
-    let result: InferenceResult = serde_json::from_slice(&store.cas.read_object(
-        &terminal.result_ref.as_ref().unwrap().digest,
-    ).unwrap()).unwrap();
+    assert_eq!(
+        store
+            .record_subject_request_terminal(input.request_id, &terminal)
+            .unwrap(),
+        terminal.recorded_commit
+    );
+    let result: InferenceResult = serde_json::from_slice(
+        &store
+            .cas
+            .read_object(&terminal.result_ref.as_ref().unwrap().digest)
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(result.effective.provider_binding, selected_binding);
     assert_eq!(result.effective.max_tokens, Some(73));
     handle.request_stop();
-    tokio::time::timeout(Duration::from_secs(5), broker_task).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), broker_task)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(registry.uninstall(selected_binding.profile_id(), alternate_epoch));
     drop((subject, store, handle, registry));
 
@@ -1806,22 +2588,53 @@ async fn quota_selection_prepares_alternate_model_and_reopens_original_seal() {
     let (_runner, handle) = Broker::with_local_provider(configured, 1).unwrap();
     assert!(!handle.serves_model("quota-alternate"));
     super::super::restore_inference_accounting(&reopened, agent, &handle).unwrap();
-    let mut resumed = state(reopened.clone(), agent).unwrap().with_broker(handle.clone())
+    let mut resumed = state(reopened.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone())
         .with_model_capabilities(Some(ProviderCapabilities {
-            binding: configured_binding, max_context_tokens: Some(1), vision: None,
+            binding: configured_binding,
+            max_context_tokens: Some(1),
+            vision: None,
         }));
     resumed.max_tokens = Some(999);
-    assert!(tokio::time::timeout(Duration::from_secs(5),
-        execute_step(1, &[], &mut resumed, &CancellationToken::new()),
-    ).await.unwrap().unwrap().is_some());
-    let committed = reopened.get_step(&resumed.head.branch_id, step_id).unwrap().unwrap();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            execute_step(1, &[], &mut resumed, &CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .is_some()
+    );
+    let committed = reopened
+        .get_step(&resumed.head.branch_id, step_id)
+        .unwrap()
+        .unwrap();
     assert_eq!(committed.state, SubjectStepState::Committed);
     assert_eq!(committed.active_request_id, Some(input.request_id));
     assert_eq!(committed.input_plan_ref.as_ref(), Some(&seal));
-    assert_eq!(reopened.cas.read_object(&seal.digest).unwrap(), sealed_bytes);
-    assert_eq!(reopened.subject_request_attempts_for_step(agent, step_id).unwrap().len(), 1);
+    assert_eq!(
+        reopened.cas.read_object(&seal.digest).unwrap(),
+        sealed_bytes
+    );
+    assert_eq!(
+        reopened
+            .subject_request_attempts_for_step(agent, step_id)
+            .unwrap()
+            .len(),
+        1
+    );
     assert_eq!(reopened.quota_send_ids(input.request_id).unwrap().len(), 1);
-    assert_eq!(reopened.quota_pacer().unwrap().reservation(&send).unwrap().admission, admission);
+    assert_eq!(
+        reopened
+            .quota_pacer()
+            .unwrap()
+            .reservation(&send)
+            .unwrap()
+            .admission,
+        admission
+    );
     assert_eq!(handle.active_count(), 0);
     assert_eq!(resumed.head.committed_step_no, 1);
     assert_eq!(resumed.step.step_no, 2);
@@ -1832,17 +2645,28 @@ async fn quota_named_effort_refuses_fresh_subject_before_s0_or_send() {
     let (_dir, store, agent) = fixture();
     let (_runner, handle) = Broker::with_anthropic_provider(
         shenko_broker::provider::AnthropicProvider::with_endpoint(
-            "quota-effort-fixture".into(), "http://127.0.0.1:1".into(), "configured-fixed",
-        ), 1,
-    ).unwrap();
+            "quota-effort-fixture".into(),
+            "http://127.0.0.1:1".into(),
+            "configured-fixed",
+        ),
+        1,
+    )
+    .unwrap();
     let mut policy = preseal_policy();
     policy.profiles.truncate(1);
     policy.profiles[0].effort_levels = vec![shenko_quota::EffortLevel {
-        effort: "unmapped-effort".into(), cost_per_request: policy.profiles[0].cost_per_request.clone(),
+        effort: "unmapped-effort".into(),
+        cost_per_request: policy.profiles[0].cost_per_request.clone(),
     }];
-    store.record_quota_policy(&policy, chrono::Utc::now()).unwrap();
-    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
-    let error = execute_step(1, &[], &mut subject, &CancellationToken::new()).await.unwrap_err();
+    store
+        .record_quota_policy(&policy, chrono::Utc::now())
+        .unwrap();
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone());
+    let error = execute_step(1, &[], &mut subject, &CancellationToken::new())
+        .await
+        .unwrap_err();
     let shenko_types::error::ShenkoError::Protocol(error) = error else {
         panic!("named effort must return a typed semantic-binding refusal");
     };
@@ -1850,9 +2674,19 @@ async fn quota_named_effort_refuses_fresh_subject_before_s0_or_send() {
     let (_, step) = store.load_subject(agent).unwrap();
     assert_eq!(step.state, SubjectStepState::Planned);
     assert!(step.input_plan_ref.is_none());
-    assert!(store.subject_request_attempts_for_step(agent, step.step_id).unwrap().is_empty());
+    assert!(
+        store
+            .subject_request_attempts_for_step(agent, step.step_id)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(store.quota_pacer().unwrap().reservations().count(), 0);
-    assert!(store.quota_attempts("wire-fixture", "preseal-quota").unwrap().is_empty());
+    assert!(
+        store
+            .quota_attempts("wire-fixture", "preseal-quota")
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(handle.active_count(), 0);
 }
 
@@ -1877,26 +2711,39 @@ async fn serve_wait_routes(
         };
         let headers = std::str::from_utf8(&bytes[..end]).unwrap().to_owned();
         let (status, body) = if headers.starts_with("GET /v1/models ") {
-            ("200 OK", serde_json::json!({"data": [
-                {"id":"configured-fixed", "max_model_len":32768},
-                {"id":"quota-alternate", "max_model_len":32768},
-            ]}).to_string())
+            (
+                "200 OK",
+                serde_json::json!({"data": [
+                    {"id":"configured-fixed", "max_model_len":32768},
+                    {"id":"quota-alternate", "max_model_len":32768},
+                ]})
+                .to_string(),
+            )
         } else if headers.starts_with("GET /metrics ") {
             ("404 Not Found", "{}".into())
         } else {
             assert!(headers.starts_with("POST /v1/chat/completions "));
-            let len: usize = headers.lines().find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().unwrap())
-            }).unwrap();
+            let len: usize = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().unwrap())
+                })
+                .unwrap();
             while bytes.len() < end + 4 + len {
                 let mut chunk = [0_u8; 4096];
                 let count = socket.read(&mut chunk).await.unwrap();
                 assert_ne!(count, 0, "provider request ended before its body");
                 bytes.extend_from_slice(&chunk[..count]);
             }
-            wires.send(serde_json::from_slice(&bytes[end + 4..end + 4 + len]).unwrap()).unwrap();
-            let body = replies.get(index).unwrap_or_else(|| replies.last().unwrap()).clone();
+            wires
+                .send(serde_json::from_slice(&bytes[end + 4..end + 4 + len]).unwrap())
+                .unwrap();
+            let body = replies
+                .get(index)
+                .unwrap_or_else(|| replies.last().unwrap())
+                .clone();
             index += 1;
             ("200 OK", body)
         };
@@ -1909,42 +2756,76 @@ async fn serve_wait_routes(
 
 #[tokio::test]
 async fn quota_policy_change_and_reopen_preserve_active_wait_until_subject_ends_it() {
-    use shenko_broker::{admission::CapacityProvenance, native_provider::NativeBackendProvider,
-        profile::native_backends, registry::ProviderRegistry,
-        resource::{ResourceDomain, ResourceDomainIdentity}};
+    use shenko_broker::{
+        admission::CapacityProvenance,
+        native_provider::NativeBackendProvider,
+        profile::native_backends,
+        registry::ProviderRegistry,
+        resource::{ResourceDomain, ResourceDomainIdentity},
+    };
     let (dir, store, agent) = fixture();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let event = super::message("等待的结果到了，请继续处理这条新消息。");
     let (wires_tx, mut wires_rx) = tokio::sync::mpsc::unbounded_channel();
-    let server = tokio::spawn(serve_wait_routes(listener, vec![
-        wait_body(serde_json::json!({"action":"start", "condition":"出现新证据", "max_wait_secs":600})),
-        wait_body(serde_json::json!({"action":"continue"})),
-        chat_body("新证据已经到达。", &[
-            ("semantic_wait", serde_json::json!({"action":"end", "reason":"新证据已经到达"})),
-            ("dispose", serde_json::json!({"event_id":event.event_id, "disposition":"acknowledged"})),
-        ]),
-        chat_body("继续处理后续工作。", &[]),
-    ], wires_tx));
+    let server = tokio::spawn(serve_wait_routes(
+        listener,
+        vec![
+            wait_body(
+                serde_json::json!({"action":"start", "condition":"出现新证据", "max_wait_secs":600}),
+            ),
+            wait_body(serde_json::json!({"action":"continue"})),
+            chat_body(
+                "新证据已经到达。",
+                &[
+                    (
+                        "semantic_wait",
+                        serde_json::json!({"action":"end", "reason":"新证据已经到达"}),
+                    ),
+                    (
+                        "dispose",
+                        serde_json::json!({"event_id":event.event_id, "disposition":"acknowledged"}),
+                    ),
+                ],
+            ),
+            chat_body("继续处理后续工作。", &[]),
+        ],
+        wires_tx,
+    ));
     let configured = LocalModelProvider::new(endpoint.clone(), "configured-fixed".into())
         .with_resource_domain("wait-routing", None);
     let original_binding = configured.binding();
-    let alternate = NativeBackendProvider::new(native_backends::strata(
-        &endpoint, "quota-alternate", "wait-routing",
-    ), None).unwrap();
+    let alternate = NativeBackendProvider::new(
+        native_backends::strata(&endpoint, "quota-alternate", "wait-routing"),
+        None,
+    )
+    .unwrap();
     let alternate_binding = shenko_broker::registry::ProviderRuntime::binding(&alternate);
     let registry = Arc::new(ProviderRegistry::new());
     let original_epoch = registry.install(Arc::new(configured.clone()));
     registry.install(Arc::new(alternate));
-    let domain = ResourceDomain::new(ResourceDomainIdentity {
-        domain_id:"wait-routing".into(), engine_identity:"wait-routing-fixture".into(),
-        engine_incarnation:None, epoch:1,
-    }, 1, CapacityProvenance::Unknown, None, CapacityProvenance::Unknown);
+    let domain = ResourceDomain::new(
+        ResourceDomainIdentity {
+            domain_id: "wait-routing".into(),
+            engine_identity: "wait-routing-fixture".into(),
+            engine_incarnation: None,
+            epoch: 1,
+        },
+        1,
+        CapacityProvenance::Unknown,
+        None,
+        CapacityProvenance::Unknown,
+    );
     let (runner, handle) = Broker::with_registry(registry.clone(), domain.clone()).unwrap();
     let broker_task = tokio::spawn(runner.run());
-    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone());
     let cancel = CancellationToken::new();
-    execute_step(1, &[], &mut subject, &cancel).await.unwrap().unwrap();
+    execute_step(1, &[], &mut subject, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(wires_rx.recv().await.unwrap()["model"], "configured-fixed");
     let original_wait = store.semantic_wait(agent).unwrap().unwrap();
     assert!(original_wait.is_active());
@@ -1952,14 +2833,28 @@ async fn quota_policy_change_and_reopen_preserve_active_wait_until_subject_ends_
     // The current policy would normally choose the other installed provider.
     let mut policy = preseal_policy();
     policy.profiles[1].max_output_tokens = std::num::NonZeroU32::new(96);
-    store.record_quota_policy(&policy, chrono::Utc::now()).unwrap();
+    store
+        .record_quota_policy(&policy, chrono::Utc::now())
+        .unwrap();
     let candidate = crate::quota_gate::select_quota_route(
-        &store, Some(&handle), &cancel, &subject.quota_strategies,
-        crate::quota_gate::QuotaRouteOwner::Subject { agent, allow_rebind: true },
-    ).await.unwrap().unwrap();
+        &store,
+        Some(&handle),
+        &cancel,
+        &subject.quota_strategies,
+        crate::quota_gate::QuotaRouteOwner::Subject {
+            agent,
+            allow_rebind: true,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(candidate.broker.unwrap().binding(), &alternate_binding);
     let continued_step = subject.step.step_id;
-    execute_step(2, &[], &mut subject, &cancel).await.unwrap().unwrap();
+    execute_step(2, &[], &mut subject, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
     let wire = wires_rx.recv().await.unwrap();
     assert_eq!(wire["model"], "configured-fixed");
     assert_eq!(wire["max_tokens"], 96);
@@ -1967,14 +2862,37 @@ async fn quota_policy_change_and_reopen_preserve_active_wait_until_subject_ends_
     assert_eq!(continued_wait.wait_id, original_wait.wait_id);
     assert_eq!(continued_wait.started_at, original_wait.started_at);
     assert_eq!(continued_wait.deadline_at, original_wait.deadline_at);
-    let attempt = store.subject_request_attempts_for_step(agent, continued_step).unwrap().pop().unwrap();
-    let admission = store.quota_pacer().unwrap().reservation(&attempt.send_id.unwrap()).unwrap().admission.clone();
-    assert_eq!(admission.profile_id.as_deref(), Some("configured"), "the pinned wait still passes quota admission");
-    let input = super::super::frozen_input(&store,
-        &store.get_step(&subject.head.branch_id, continued_step).unwrap().unwrap()).unwrap();
+    let attempt = store
+        .subject_request_attempts_for_step(agent, continued_step)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let admission = store
+        .quota_pacer()
+        .unwrap()
+        .reservation(&attempt.send_id.unwrap())
+        .unwrap()
+        .admission
+        .clone();
+    assert_eq!(
+        admission.profile_id.as_deref(),
+        Some("configured"),
+        "the pinned wait still passes quota admission"
+    );
+    let input = super::super::frozen_input(
+        &store,
+        &store
+            .get_step(&subject.head.branch_id, continued_step)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(input.provider_binding.as_ref(), Some(&original_binding));
     assert_eq!(input.context.reserved_output_tokens, 96);
-    assert_eq!(input.semantic_wait.as_ref().unwrap().deadline_at, original_wait.deadline_at);
+    assert_eq!(
+        input.semantic_wait.as_ref().unwrap().deadline_at,
+        original_wait.deadline_at
+    );
     handle.request_stop();
     broker_task.await.unwrap();
     drop((subject, store, handle));
@@ -1986,32 +2904,61 @@ async fn quota_policy_change_and_reopen_preserve_active_wait_until_subject_ends_
     let (runner, handle) = Broker::with_registry(registry.clone(), domain).unwrap();
     let handle = handle.for_binding(&alternate_binding).unwrap();
     let broker_task = tokio::spawn(runner.run());
-    let mut resumed = state(reopened.clone(), agent).unwrap().with_broker(handle.clone())
+    let mut resumed = state(reopened.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone())
         .with_model_capabilities(Some(ProviderCapabilities {
-            binding:alternate_binding.clone(), max_context_tokens:Some(32768), vision:None,
+            binding: alternate_binding.clone(),
+            max_context_tokens: Some(32768),
+            vision: None,
         }));
     let stopped_step = resumed.step.step_id;
-    let error = execute_step(3, std::slice::from_ref(&event), &mut resumed, &cancel).await.unwrap_err();
-    assert!(error.to_string().contains("semantic wait original provider is unavailable"));
+    let error = execute_step(3, std::slice::from_ref(&event), &mut resumed, &cancel)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("semantic wait original provider is unavailable")
+    );
     assert_eq!(resumed.step.state, SubjectStepState::Planned);
     assert!(resumed.step.input_plan_ref.is_none());
-    assert!(reopened.subject_request_attempts_for_step(agent, stopped_step).unwrap().is_empty());
-    assert!(wires_rx.try_recv().is_err(), "withdrawal cannot dispatch through the replacement");
+    assert!(
+        reopened
+            .subject_request_attempts_for_step(agent, stopped_step)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        wires_rx.try_recv().is_err(),
+        "withdrawal cannot dispatch through the replacement"
+    );
     let waiting = reopened.semantic_wait(agent).unwrap().unwrap();
     assert_eq!(waiting.wait_id, original_wait.wait_id);
     assert_eq!(waiting.deadline_at, original_wait.deadline_at);
 
     registry.install(Arc::new(configured));
-    execute_step(3, std::slice::from_ref(&event), &mut resumed, &cancel).await.unwrap().unwrap();
+    execute_step(3, std::slice::from_ref(&event), &mut resumed, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
     let wire = wires_rx.recv().await.unwrap();
     assert_eq!(wire["model"], "configured-fixed");
     assert_eq!(wire["max_tokens"], 96);
     assert!(wire["messages"].to_string().contains("等待的结果到了"));
-    assert!(reopened.event_disposition_commit(agent, event.event_id).unwrap().is_some());
+    assert!(
+        reopened
+            .event_disposition_commit(agent, event.event_id)
+            .unwrap()
+            .is_some()
+    );
     let ended = reopened.semantic_wait(agent).unwrap().unwrap();
     assert!(matches!(ended.status, SemanticWaitStatus::Ended { .. }));
     assert_eq!(ended.deadline_at, original_wait.deadline_at);
-    execute_step(4, &[], &mut resumed, &cancel).await.unwrap().unwrap();
+    execute_step(4, &[], &mut resumed, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(wires_rx.recv().await.unwrap()["model"], "quota-alternate");
     assert_eq!(resumed.head.committed_step_no, 4);
     handle.request_stop();
@@ -2025,31 +2972,51 @@ async fn expired_wait_does_not_pin_a_reopened_subject_to_its_missing_original_mo
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let (wires_tx, mut wires_rx) = tokio::sync::mpsc::unbounded_channel();
-    let server = tokio::spawn(serve_wait_routes(listener, vec![
-        wait_body(serde_json::json!({"action":"start", "condition":"等待短时观察", "max_wait_secs":1})),
-        chat_body("等待已经失效，继续正常工作。", &[]),
-    ], wires_tx));
+    let server = tokio::spawn(serve_wait_routes(
+        listener,
+        vec![
+            wait_body(
+                serde_json::json!({"action":"start", "condition":"等待短时观察", "max_wait_secs":1}),
+            ),
+            chat_body("等待已经失效，继续正常工作。", &[]),
+        ],
+        wires_tx,
+    ));
     let (runner, handle) = Broker::with_local_provider(
-        LocalModelProvider::new(endpoint.clone(), "configured-fixed".into()), 1,
-    ).unwrap();
+        LocalModelProvider::new(endpoint.clone(), "configured-fixed".into()),
+        1,
+    )
+    .unwrap();
     let broker_task = tokio::spawn(runner.run());
-    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
-    execute_step(1, &[], &mut subject, &CancellationToken::new()).await.unwrap().unwrap();
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone());
+    execute_step(1, &[], &mut subject, &CancellationToken::new())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(wires_rx.recv().await.unwrap()["model"], "configured-fixed");
     let original = store.semantic_wait(agent).unwrap().unwrap();
     handle.request_stop();
     broker_task.await.unwrap();
     drop((subject, store, handle));
-    let until_expiry = (original.deadline_at - chrono::Utc::now()).to_std().unwrap_or_default();
+    let until_expiry = (original.deadline_at - chrono::Utc::now())
+        .to_std()
+        .unwrap_or_default();
     tokio::time::sleep(until_expiry + Duration::from_millis(20)).await;
 
     let reopened = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
-    let (runner, handle) = Broker::with_local_provider(
-        LocalModelProvider::new(endpoint, "replacement".into()), 1,
-    ).unwrap();
+    let (runner, handle) =
+        Broker::with_local_provider(LocalModelProvider::new(endpoint, "replacement".into()), 1)
+            .unwrap();
     let broker_task = tokio::spawn(runner.run());
-    let mut resumed = state(reopened.clone(), agent).unwrap().with_broker(handle.clone());
-    execute_step(2, &[], &mut resumed, &CancellationToken::new()).await.unwrap().unwrap();
+    let mut resumed = state(reopened.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone());
+    execute_step(2, &[], &mut resumed, &CancellationToken::new())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(wires_rx.recv().await.unwrap()["model"], "replacement");
     let expired = reopened.semantic_wait(agent).unwrap().unwrap();
     assert!(matches!(expired.status, SemanticWaitStatus::Expired { .. }));
@@ -2074,7 +3041,8 @@ async fn serve_effort_original(
         "id":"effort-original", "type":"message", "role":"assistant", "model":"quota-alternate",
         "content":[{"type":"text", "text":OBSERVING}], "stop_reason":"end_turn",
         "usage":{"input_tokens":31, "output_tokens":17}
-    }).to_string();
+    })
+    .to_string();
     socket.write_all(format!(
         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len(),
     ).as_bytes()).await.unwrap();
@@ -2097,32 +3065,49 @@ async fn quota_anthropic_effort_matches_wire_and_preserves_original_resume() {
     let server = tokio::spawn(serve_effort_original(listener, wire_tx, release_rx));
     let (runner, handle) = Broker::with_anthropic_provider(
         shenko_broker::provider::AnthropicProvider::with_endpoint(
-            "quota-effort-fixture".into(), endpoint, "quota-alternate",
-        ), 1,
-    ).unwrap();
+            "quota-effort-fixture".into(),
+            endpoint,
+            "quota-alternate",
+        ),
+        1,
+    )
+    .unwrap();
     let broker_task = tokio::spawn(runner.run());
     let binding = handle.binding().clone();
     let mut policy = preseal_policy();
     policy.profiles.truncate(1);
     let costs = policy.profiles[0].cost_per_request.clone();
     policy.profiles[0].effort_levels = vec![shenko_quota::EffortLevel {
-        effort: "high".into(), cost_per_request: costs,
+        effort: "high".into(),
+        cost_per_request: costs,
     }];
     policy.profiles[0].max_output_tokens = std::num::NonZeroU32::new(61);
-    store.record_quota_policy(&policy, chrono::Utc::now()).unwrap();
+    store
+        .record_quota_policy(&policy, chrono::Utc::now())
+        .unwrap();
     // Reuse the real StopUnit fixture. The same handler/graph later clears;
     // no test-only production callback or replacement graph admits the seal.
-    let (hooks, _registration, failing) = super::stop_registry(HookPointId::SUBJECT_BEFORE_INFERENCE);
+    let (hooks, _registration, failing) =
+        super::stop_registry(HookPointId::SUBJECT_BEFORE_INFERENCE);
     let hooks = Arc::new(hooks);
-    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone())
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone())
         .with_model_capabilities(Some(ProviderCapabilities {
-            binding: binding.clone(), max_context_tokens: Some(32768), vision: None,
-        })).with_hooks(hooks.clone());
+            binding: binding.clone(),
+            max_context_tokens: Some(32768),
+            vision: None,
+        }))
+        .with_hooks(hooks.clone());
     subject.max_tokens = Some(73);
     let implicit_profile = subject.bind_context_profile().unwrap();
-    let stopped = tokio::time::timeout(Duration::from_secs(5),
+    let stopped = tokio::time::timeout(
+        Duration::from_secs(5),
         execute_step(1, &[], &mut subject, &CancellationToken::new()),
-    ).await.unwrap().unwrap_err();
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
     assert!(stopped.to_string().contains("stopped the unit"));
     assert_eq!(subject.step.state, SubjectStepState::Preparing);
     let step_id = subject.step.step_id;
@@ -2135,22 +3120,38 @@ async fn quota_anthropic_effort_matches_wire_and_preserves_original_resume() {
     assert!(!input.payload.tools.is_empty());
     assert_eq!(quota.max_output_tokens.unwrap().get(), 61);
     assert_eq!(effort.requested, "high");
-    assert_eq!(effort.native, ProviderEffort::AnthropicMessages { level: AnthropicEffort::High });
-    assert_eq!(input.payload.native_options["output_config"]["effort"], "high");
+    assert_eq!(
+        effort.native,
+        ProviderEffort::AnthropicMessages {
+            level: AnthropicEffort::High
+        }
+    );
+    assert_eq!(
+        input.payload.native_options["output_config"]["effort"],
+        "high"
+    );
     assert_eq!(input.payload.max_tokens, Some(61));
     assert_eq!(input.context.reserved_output_tokens, 61);
-    assert_ne!(input.context.profile_digest, implicit_profile,
-        "explicit effort participates in context identity before preparation");
+    assert_ne!(
+        input.context.profile_digest, implicit_profile,
+        "explicit effort participates in context identity before preparation"
+    );
     assert_eq!(input.provider_binding.as_ref(), Some(&binding));
     assert_eq!(store.quota_pacer().unwrap().reservations().count(), 0);
 
     failing.store(false, std::sync::atomic::Ordering::SeqCst);
     policy.revision += 1;
     policy.profiles[0].effort_levels[0].effort = "medium".into();
-    store.record_quota_policy(&policy, chrono::Utc::now()).unwrap();
-    let changed = tokio::time::timeout(Duration::from_secs(5),
+    store
+        .record_quota_policy(&policy, chrono::Utc::now())
+        .unwrap();
+    let changed = tokio::time::timeout(
+        Duration::from_secs(5),
         execute_step(1, &[], &mut subject, &CancellationToken::new()),
-    ).await.unwrap().unwrap_err();
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
     let shenko_types::error::ShenkoError::Protocol(changed) = changed else {
         panic!("a new effort price cannot reinterpret the old native seal");
     };
@@ -2158,24 +3159,40 @@ async fn quota_anthropic_effort_matches_wire_and_preserves_original_resume() {
     assert_eq!(subject.step.state, SubjectStepState::Preparing);
     assert_eq!(subject.step.input_plan_ref.as_ref(), Some(&seal));
     assert_eq!(store.quota_pacer().unwrap().reservations().count(), 0);
-    assert!(store.subject_request_attempts_for_step(agent, step_id).unwrap().is_empty());
+    assert!(
+        store
+            .subject_request_attempts_for_step(agent, step_id)
+            .unwrap()
+            .is_empty()
+    );
 
     policy.revision += 1;
     policy.profiles[0].effort_levels[0].effort = "high".into();
     policy.profiles[0].max_output_tokens = std::num::NonZeroU32::new(47);
-    store.record_quota_policy(&policy, chrono::Utc::now()).unwrap();
-    let changed = execute_step(1, &[], &mut subject, &CancellationToken::new()).await.unwrap_err();
+    store
+        .record_quota_policy(&policy, chrono::Utc::now())
+        .unwrap();
+    let changed = execute_step(1, &[], &mut subject, &CancellationToken::new())
+        .await
+        .unwrap_err();
     let shenko_types::error::ShenkoError::Protocol(changed) = changed else {
         panic!("a changed price cap must refuse the original seal");
     };
     assert_eq!(changed.code, "QUOTA_OUTPUT_BUDGET_BINDING_MISMATCH");
     assert_eq!(subject.step.input_plan_ref.as_ref(), Some(&seal));
-    assert!(store.subject_request_attempts_for_step(agent, step_id).unwrap().is_empty());
+    assert!(
+        store
+            .subject_request_attempts_for_step(agent, step_id)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(store.quota_pacer().unwrap().reservations().count(), 0);
 
     policy.revision += 1;
     policy.profiles[0].max_output_tokens = std::num::NonZeroU32::new(61);
-    store.record_quota_policy(&policy, chrono::Utc::now()).unwrap();
+    store
+        .record_quota_policy(&policy, chrono::Utc::now())
+        .unwrap();
     subject.max_tokens = Some(901);
     let cancel = CancellationToken::new();
     let mut execution = Box::pin(execute_step(1, &[], &mut subject, &cancel));
@@ -2187,54 +3204,136 @@ async fn quota_anthropic_effort_matches_wire_and_preserves_original_resume() {
     }).await.expect("the exact original high-effort seal must reach Messages HTTP");
     assert_eq!(wire["model"], "quota-alternate");
     assert_eq!(wire["max_tokens"], 61);
-    assert_eq!(wire["output_config"], input.payload.native_options["output_config"]);
+    assert_eq!(
+        wire["output_config"],
+        input.payload.native_options["output_config"]
+    );
     assert_eq!(wire["output_config"]["effort"], "high");
     cancel.cancel();
-    assert!(tokio::time::timeout(Duration::from_secs(5), &mut execution).await.unwrap().unwrap().is_none());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), &mut execution)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
     drop(execution);
-    let attempt = store.subject_request_attempt(input.request_id).unwrap().unwrap();
+    let attempt = store
+        .subject_request_attempt(input.request_id)
+        .unwrap()
+        .unwrap();
     assert_eq!(attempt.input_plan_ref, seal);
     assert_eq!(attempt.state, SubjectRequestState::Dispatched);
     let send = attempt.send_id.unwrap();
-    let admission = store.quota_pacer().unwrap().reservation(&send).unwrap().admission.clone();
-    assert_eq!(handle.active_count(), 1, "the cancelled waiter does not release the original send");
+    let admission = store
+        .quota_pacer()
+        .unwrap()
+        .reservation(&send)
+        .unwrap()
+        .admission
+        .clone();
+    assert_eq!(
+        handle.active_count(),
+        1,
+        "the cancelled waiter does not release the original send"
+    );
 
     policy.revision += 1;
     policy.profiles[0].effort_levels[0].effort = "medium".into();
     policy.profiles[0].max_output_tokens = std::num::NonZeroU32::new(47);
-    store.record_quota_policy(&policy, chrono::Utc::now()).unwrap();
+    store
+        .record_quota_policy(&policy, chrono::Utc::now())
+        .unwrap();
     release_tx.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if store.subject_request_attempt(input.request_id).unwrap().unwrap().state == SubjectRequestState::Terminal { break; }
+            if store
+                .subject_request_attempt(input.request_id)
+                .unwrap()
+                .unwrap()
+                .state
+                == SubjectRequestState::Terminal
+            {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.expect("the original receipt owner retains the late terminal");
-    let terminal = store.subject_request_attempt(input.request_id).unwrap().unwrap().terminal.unwrap();
-    let result: InferenceResult = serde_json::from_slice(&store.cas.read_object(
-        &terminal.result_ref.as_ref().unwrap().digest,
-    ).unwrap()).unwrap();
-    assert_eq!(result.effective.native_options, input.payload.native_options);
+    })
+    .await
+    .expect("the original receipt owner retains the late terminal");
+    let terminal = store
+        .subject_request_attempt(input.request_id)
+        .unwrap()
+        .unwrap()
+        .terminal
+        .unwrap();
+    let result: InferenceResult = serde_json::from_slice(
+        &store
+            .cas
+            .read_object(&terminal.result_ref.as_ref().unwrap().digest)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        result.effective.native_options,
+        input.payload.native_options
+    );
     assert_eq!(result.effective.max_tokens, Some(61));
     handle.request_stop();
-    tokio::time::timeout(Duration::from_secs(5), broker_task).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), broker_task)
+        .await
+        .unwrap()
+        .unwrap();
     drop((subject, handle, store));
 
     let reopened = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
     let (_offline, handle) = Broker::offline().unwrap();
     super::super::restore_inference_accounting(&reopened, agent, &handle).unwrap();
-    let mut resumed = state(reopened.clone(), agent).unwrap().with_broker(handle.clone()).with_hooks(hooks);
+    let mut resumed = state(reopened.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone())
+        .with_hooks(hooks);
     resumed.max_tokens = Some(999);
-    assert!(tokio::time::timeout(Duration::from_secs(5),
-        execute_step(1, &[], &mut resumed, &CancellationToken::new()),
-    ).await.unwrap().unwrap().is_some());
-    let committed = reopened.get_step(&resumed.head.branch_id, step_id).unwrap().unwrap();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            execute_step(1, &[], &mut resumed, &CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .is_some()
+    );
+    let committed = reopened
+        .get_step(&resumed.head.branch_id, step_id)
+        .unwrap()
+        .unwrap();
     assert_eq!(committed.input_plan_ref.as_ref(), Some(&seal));
     assert_eq!(committed.active_request_id, Some(input.request_id));
-    assert_eq!(reopened.cas.read_object(&seal.digest).unwrap(), sealed_bytes);
-    assert_eq!(reopened.subject_request_attempts_for_step(agent, step_id).unwrap().len(), 1);
-    assert_eq!(reopened.quota_pacer().unwrap().reservation(&send).unwrap().admission, admission);
+    assert_eq!(
+        reopened.cas.read_object(&seal.digest).unwrap(),
+        sealed_bytes
+    );
+    assert_eq!(
+        reopened
+            .subject_request_attempts_for_step(agent, step_id)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        reopened
+            .quota_pacer()
+            .unwrap()
+            .reservation(&send)
+            .unwrap()
+            .admission,
+        admission
+    );
     assert_eq!(handle.active_count(), 0);
     assert_eq!(resumed.head.committed_step_no, 1);
     assert_eq!(resumed.step.step_no, 2);
@@ -2242,35 +3341,116 @@ async fn quota_anthropic_effort_matches_wire_and_preserves_original_resume() {
 
 #[tokio::test]
 async fn quota_known_effort_on_unmapped_runtime_refuses_before_s0() {
-    use shenko_broker::{admission::CapacityProvenance, native_provider::NativeBackendProvider,
-        profile::native_backends, resource::{ResourceDomain, ResourceDomainIdentity}};
+    use shenko_broker::{
+        admission::CapacityProvenance,
+        native_provider::NativeBackendProvider,
+        profile::native_backends,
+        resource::{ResourceDomain, ResourceDomainIdentity},
+    };
     let (_dir, store, agent) = fixture();
-    let runtime = NativeBackendProvider::new(native_backends::strata(
-        "http://127.0.0.1:1", "quota-alternate", "effort-unmapped",
-    ), None).unwrap();
-    let domain = ResourceDomain::new(ResourceDomainIdentity {
-        domain_id:"effort-unmapped".into(), engine_identity:"effort-unmapped".into(),
-        engine_incarnation:None, epoch:1,
-    }, 1, CapacityProvenance::Unknown, None, CapacityProvenance::Unknown);
+    let runtime = NativeBackendProvider::new(
+        native_backends::strata("http://127.0.0.1:1", "quota-alternate", "effort-unmapped"),
+        None,
+    )
+    .unwrap();
+    let domain = ResourceDomain::new(
+        ResourceDomainIdentity {
+            domain_id: "effort-unmapped".into(),
+            engine_identity: "effort-unmapped".into(),
+            engine_incarnation: None,
+            epoch: 1,
+        },
+        1,
+        CapacityProvenance::Unknown,
+        None,
+        CapacityProvenance::Unknown,
+    );
     let (_runner, handle) = Broker::with_runtime(Arc::new(runtime), domain).unwrap();
     let mut policy = preseal_policy();
     policy.profiles.truncate(1);
     policy.profiles[0].effort_levels = vec![shenko_quota::EffortLevel {
-        effort:"high".into(), cost_per_request:policy.profiles[0].cost_per_request.clone(),
+        effort: "high".into(),
+        cost_per_request: policy.profiles[0].cost_per_request.clone(),
     }];
-    store.record_quota_policy(&policy, chrono::Utc::now()).unwrap();
-    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
-    let error = execute_step(1, &[], &mut subject, &CancellationToken::new()).await.unwrap_err();
+    store
+        .record_quota_policy(&policy, chrono::Utc::now())
+        .unwrap();
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone());
+    let error = execute_step(1, &[], &mut subject, &CancellationToken::new())
+        .await
+        .unwrap_err();
     let shenko_types::error::ShenkoError::Protocol(error) = error else {
         panic!("a known name on an unmapped runtime must fail as unsupported");
     };
     assert_eq!(error.code, "QUOTA_EFFORT_BINDING_UNSUPPORTED");
     assert_eq!(subject.step.state, SubjectStepState::Planned);
     assert!(subject.step.input_plan_ref.is_none());
-    assert!(store.subject_request_attempts_for_step(agent, subject.step.step_id).unwrap().is_empty());
+    assert!(
+        store
+            .subject_request_attempts_for_step(agent, subject.step.step_id)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(store.quota_pacer().unwrap().reservations().count(), 0);
-    assert!(store.quota_attempts("wire-fixture", "preseal-quota").unwrap().is_empty());
+    assert!(
+        store
+            .quota_attempts("wire-fixture", "preseal-quota")
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(handle.active_count(), 0);
+}
+
+#[tokio::test]
+async fn provider_input_rejections_fail_closed_without_input_reselection() {
+    for status in [
+        "400 Bad Request",
+        "413 Payload Too Large",
+        "415 Unsupported Media Type",
+        "422 Unprocessable Entity",
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (wires_tx, _wires_rx) = tokio::sync::mpsc::unbounded_channel();
+        let body = r#"{"error":{"message":"fixture rejected the sealed input"}}"#.to_owned();
+        let server = tokio::spawn(serve(listener, "rejection-fixture", vec![(status, body)], wires_tx));
+        let (broker, handle) = Broker::with_local_provider(
+            LocalModelProvider::new(endpoint, "rejection-fixture".into()),
+            1,
+        )
+        .unwrap();
+        let broker_task = tokio::spawn(broker.run());
+        let (_dir, store, agent) = fixture();
+        let mut subject = state(store.clone(), agent).unwrap().with_broker(handle);
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            execute_step(1, &[], &mut subject, &CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .expect_err("provider refusal must not become a successful empty step");
+        match &error {
+            shenko_types::error::ShenkoError::Protocol(protocol) => {
+                assert_eq!(protocol.code, "PROVIDER_REJECTED", "{status}");
+                assert_eq!(
+                    protocol.details["http_status"].as_u64(),
+                    status.split(' ').next().unwrap().parse().ok()
+                );
+            }
+            other => panic!("expected PROVIDER_REJECTED for {status}, got {other:?}"),
+        }
+        assert_eq!(store.load_subject(agent).unwrap().0.committed_step_no, 0);
+        assert!(
+            store
+                .get_step(&subject.head.branch_id, subject.step.step_id)
+                .unwrap()
+                .is_some()
+        );
+        server.abort();
+        broker_task.abort();
+    }
 }
 
 #[tokio::test]
@@ -2320,7 +3500,8 @@ async fn http_400_rejection_records_reconcilable_dispatch_lost_and_reseals_under
         let (mut s1, _) = listener.accept().await.unwrap();
         let body1 = read_json_body(&mut s1).await;
         wires_tx.send(body1).unwrap();
-        let err_body = r#"{"error":{"message":"At most 5 image(s) may be provided in one request."}}"#;
+        let err_body =
+            r#"{"error":{"message":"At most 5 image(s) may be provided in one request."}}"#;
         s1.write_all(
             format!(
                 "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{err_body}",
@@ -2405,7 +3586,10 @@ async fn http_400_rejection_records_reconcilable_dispatch_lost_and_reseals_under
     )
     .unwrap();
     assert_eq!(evidence.request_id, orig_request_id);
-    assert!(matches!(evidence.fact, InferenceRetryFact::DispatchLost { .. }));
+    assert!(matches!(
+        evidence.fact,
+        InferenceRetryFact::DispatchLost { .. }
+    ));
 
     // Wire 1 carried all 7 images before cap was applied.
     let wire1 = wires_rx.recv().await.expect("attempt 1 wire payload");
@@ -2421,10 +3605,18 @@ async fn http_400_rejection_records_reconcilable_dispatch_lost_and_reseals_under
 
     let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
     let (_unchanged, same_handle) = Broker::with_local_provider(provider.clone(), 1).unwrap();
-    let mut unchanged = state(store.clone(), agent).unwrap().with_broker(same_handle);
+    let mut unchanged = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(same_handle);
     let check = super::super::retry_continuation(&mut unchanged, None).unwrap();
     assert!(matches!(check, super::super::RetryDecision::Stopped(_)));
-    assert_eq!(store.subject_request_attempts_for_step(agent, step_after_400.step_id).unwrap().len(), 1);
+    assert_eq!(
+        store
+            .subject_request_attempts_for_step(agent, step_after_400.step_id)
+            .unwrap()
+            .len(),
+        1
+    );
 
     let capped_caps = ProviderCapabilities {
         binding: binding.clone(),
@@ -2458,7 +3650,10 @@ async fn http_400_rejection_records_reconcilable_dispatch_lost_and_reseals_under
     let stopped = tokio::time::timeout(Duration::from_secs(10), loop_task)
         .await
         .expect("loop settles after cancel");
-    assert!(matches!(&stopped, Ok(Ok(()))), "unexpected stop: {stopped:?}");
+    assert!(
+        matches!(&stopped, Ok(Ok(()))),
+        "unexpected stop: {stopped:?}"
+    );
     server.abort();
     broker2_task.abort();
 
@@ -2470,24 +3665,41 @@ async fn http_400_rejection_records_reconcilable_dispatch_lost_and_reseals_under
         .flat_map(|m| m["content"].as_array().into_iter().flatten())
         .filter(|part| part["type"] == "image_url")
         .count();
-    assert_eq!(wire2_images, 5, "re-sealed wire request must cap images to newest 5");
+    assert_eq!(
+        wire2_images, 5,
+        "re-sealed wire request must cap images to newest 5"
+    );
     assert!(
-        wire2.to_string().contains("目标推理引擎单次请求最多允许 5 张图片"),
+        wire2
+            .to_string()
+            .contains("目标推理引擎单次请求最多允许 5 张图片"),
         "re-sealed wire request must include Chinese omission notice"
     );
 
-    let attempts = store.subject_request_attempts_for_step(agent, step_after_400.step_id).unwrap();
+    let attempts = store
+        .subject_request_attempts_for_step(agent, step_after_400.step_id)
+        .unwrap();
     assert_eq!(attempts.len(), 2);
     assert_eq!(attempts[0].input_plan_ref, old_plan_ref);
-    assert_eq!(store.cas.read_object(&old_plan_ref.digest).unwrap(), old_plan_bytes);
+    assert_eq!(
+        store.cas.read_object(&old_plan_ref.digest).unwrap(),
+        old_plan_bytes
+    );
     assert_ne!(attempts[1].input_plan_ref, old_plan_ref);
 
     let (head, _) = store.load_subject(agent).unwrap();
-    let committed = store.get_step(&head.branch_id, step_after_400.step_id).unwrap().unwrap();
+    let committed = store
+        .get_step(&head.branch_id, step_after_400.step_id)
+        .unwrap()
+        .unwrap();
     assert_eq!(committed.state, SubjectStepState::Committed);
     let resealed = super::super::frozen_input(&store, &committed).unwrap();
     assert_eq!(
-        resealed.context.capabilities.as_ref().and_then(|c| c.max_context_tokens),
+        resealed
+            .context
+            .capabilities
+            .as_ref()
+            .and_then(|c| c.max_context_tokens),
         Some(131_072)
     );
     assert_eq!(
@@ -2499,5 +3711,13 @@ async fn http_400_rejection_records_reconcilable_dispatch_lost_and_reseals_under
             .and_then(|v| v.max_images_per_request),
         Some(5)
     );
-    assert!(resealed.context.payload_layout.as_ref().unwrap().vision_tokens > 0);
+    assert!(
+        resealed
+            .context
+            .payload_layout
+            .as_ref()
+            .unwrap()
+            .vision_tokens
+            > 0
+    );
 }

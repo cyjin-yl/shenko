@@ -950,6 +950,87 @@ mod tests {
         assert!(plugin.staged_text(&envelope).contains("在吗"));
     }
 
+    /// A reply is sent only after the connector has read the exact original
+    /// message and confirmed that it belongs to the frozen account and audience.
+    #[tokio::test]
+    async fn reply_reference_is_checked_against_the_original_before_send() -> anyhow::Result<()> {
+        use futures::{SinkExt as _, StreamExt as _};
+        use std::time::Duration;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let config = NapCatConfig {
+            ws_url: format!("ws://{}", listener.local_addr()?),
+            bot_qq: 10000,
+            reconnect_interval_ms: 50,
+            ..Default::default()
+        };
+        let (client, _events, actions) = NapCatClient::new(config.clone());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let connector = tokio::spawn(NapCatClient::run_connection_loop(
+            config.clone(),
+            client.event_sender(),
+            actions,
+            client.pending_actions.clone(),
+            client.spool.clone(),
+            cancel.clone(),
+        ));
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            let mut ws = tokio_tungstenite::accept_async(stream).await?;
+            let mut observed = Vec::new();
+            for expected in ["get_msg", "send_group_msg", "get_msg"] {
+                let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) =
+                    tokio::time::timeout(Duration::from_secs(5), ws.next()).await?
+                else {
+                    anyhow::bail!("missing OneBot action {expected}");
+                };
+                let request: Value = serde_json::from_str(&text)?;
+                anyhow::ensure!(request["action"] == expected, "unexpected action: {request}");
+                observed.push(request["action"].as_str().unwrap_or_default().to_owned());
+                let echo = request["echo"].clone();
+                let data = if expected == "get_msg" {
+                    json!({
+                        "self_id": 10000,
+                        "message_type": "group",
+                        "group_id": if observed.len() == 1 { 7 } else { 8 },
+                        "user_id": 20001,
+                        "message_id": 42,
+                        "sender": {"user_id": 20001, "nickname": "甲"},
+                        "message": "原件"
+                    })
+                } else {
+                    json!({"message_id": 43})
+                };
+                ws.send(tokio_tungstenite::tungstenite::Message::Text(json!({
+                    "status": "ok", "retcode": 0, "echo": echo, "data": data
+                }).to_string().into())).await?;
+            }
+            anyhow::ensure!(
+                tokio::time::timeout(Duration::from_millis(200), ws.next()).await.is_err(),
+                "a rejected foreign original must not be followed by a send"
+            );
+            Ok::<_, anyhow::Error>(observed)
+        });
+
+        let plugin = NapCatChannel::new(config, Arc::new(client));
+        let target = PublicationTarget::new(QQ_CHANNEL_ID, "group", "7", "qq:10000")
+            .with_scope(None, Some("7".into()))
+            .with_message_reference(Some("42".into()));
+        let mut dispatch = plugin.describe(&target, "回应")?;
+        dispatch.echo = Some("valid-reference".into());
+        let receipt = plugin.dispatch(&dispatch, "回应").await?;
+        anyhow::ensure!(receipt.accepted && receipt.provider_message_id.as_deref() == Some("43"));
+
+        dispatch.echo = Some("foreign-reference".into());
+        let error = plugin.dispatch(&dispatch, "回应").await.expect_err("foreign original is rejected");
+        anyhow::ensure!(matches!(error, ChannelError::Rejected { .. }), "{error}");
+        anyhow::ensure!(error.to_string().contains("发送前无法核对原消息 42"), "{error}");
+        anyhow::ensure!(server.await?? == ["get_msg", "send_group_msg", "get_msg"]);
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), connector).await???;
+        Ok(())
+    }
+
     /// A private own message names its peer by `target_id`; without that field
     /// it is left unclassified instead of inventing a conversation.
     #[test]

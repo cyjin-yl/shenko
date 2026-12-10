@@ -1230,11 +1230,10 @@ impl Store {
                                 )?;
                             }
                         }
-                    }
                         let receipt: Option<(String, String)> = tx.query_row(
                             "SELECT receipt_id,data FROM evidence_receipts WHERE operation_id=?1
                             ORDER BY updated_commit_seq DESC LIMIT 1", [&id],
-                           |row| Ok((row.get(0)?, row.get(1)?)),
+                            |row| Ok((row.get(0)?, row.get(1)?)),
                         ).optional()?;
                         if let Some((receipt_id, receipt)) = receipt {
                             self.append_intent_result_fact(
@@ -1243,8 +1242,9 @@ impl Store {
                                 receipt_id.parse()?,
                                 &serde_json::json!({"kind":"publication_receipt", "operation":operation,
                                     "receipt":serde_json::from_str::<serde_json::Value>(&receipt)?}),
-                    )?;
+                            )?;
                         }
+                    }
                 }
                 authority.record_admission(&tx, commit)?;
                 self.intent_log(&tx, commit)?;

@@ -2177,12 +2177,6 @@ async fn execute_step_with_hooks(
             return Ok(None);
         }
     }
-    if matches!(step.state, SubjectStepState::Preparing | SubjectStepState::RetryPending)
-        && state.broker.as_ref().zip(input.provider_binding.as_ref()).is_some_and(|(broker, old)|
-            broker.binding() != old && broker.for_binding(old).is_err()) {
-        reselect_inference(state, "frozen provider is no longer installed")?;
-        return Ok(None);
-    }
     if step.state == SubjectStepState::AwaitingModel {
         // Restore the ORIGINAL request identity with the broker before any
         // new admission. A request that may still be in flight keeps its
@@ -3469,7 +3463,7 @@ fn result_needs_new_input(
     input: &FrozenStepInput,
     result: &shenko_broker::request::InferenceResult,
 ) -> Result<bool, ShenkoError> {
-    use shenko_broker::request::{InferenceStatus, TerminationKind};
+    use shenko_broker::request::TerminationKind;
     let binding = input.provider_binding.as_ref().ok_or_else(|| ShenkoError::conflict("missing original binding"))?;
     if !result.effective.matches_seal(binding, &input.payload) {
         return Err(ShenkoError::conflict("inference recovery receipt differs from frozen input"));
@@ -3478,8 +3472,6 @@ fn result_needs_new_input(
         TerminationKind::Unknown => "the original inference outcome is unknown",
         TerminationKind::NeverDispatched if state.broker.as_ref().is_some_and(|broker|
             broker.binding() != binding && broker.for_binding(binding).is_err()) => "the frozen provider is no longer installed",
-        TerminationKind::TransportRejected if matches!(result.status,
-            InferenceStatus::Rejected { http_status: 400 | 413 | 415 | 422 }) => "the provider rejected the original input",
         _ => return Ok(false),
     };
     reselect_inference(state, reason)?;

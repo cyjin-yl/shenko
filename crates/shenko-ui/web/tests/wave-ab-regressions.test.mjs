@@ -109,6 +109,39 @@ test('stream_retired removes uncommitted retired streams while leaving committed
   assert.equal(state.timeline.length, 1);
 });
 
+test('absorbed stream chunks stay idempotent through stream and committed replay', (t) => {
+  withBrowserLocation(t);
+  const state = mod.initialState();
+  state.streaming = true;
+  const reducer = new mod.TimelineReducer(state, () => {}, {
+    noteFreshlyCommitted() {},
+    scheduleTaskRefresh() {},
+  });
+  const identity = {
+    message_id: 'step-replay', part_id: 'text/0', part_revision: 'r1',
+    stream_id: 'stream-replay', request_id: 'request-replay', attempt_id: 'attempt-replay',
+  };
+  const stream = {
+    ...identity, schema_version: 2, type: 'stream_part', role: 'subject',
+    content: 'prefix', chunk_seq: 0, terminal: false, committed_only: true,
+    step: 0, commit_ref: 'ledger/stream-replay', observed_at: '',
+  };
+  const committed = {
+    ...identity, schema_version: 2, type: 'timeline_part', role: 'subject',
+    content: 'prefix complete', chunk_seq: 0, terminal: true, committed_only: true,
+    step: 1, step_id: identity.message_id, commit_ref: 'ledger/commit-replay', observed_at: '',
+  };
+  reducer.handleStreamPart(stream);
+  reducer.handleTimelinePart(committed);
+  reducer.handleStreamPart(stream);
+  reducer.handleStreamPart({ ...stream, chunk_seq: 1, content: 'late tail', terminal: true });
+  reducer.handleTimelinePart(committed);
+  assert.equal(state.timeline.length, 1);
+  assert.equal(state.timeline[0].content, 'prefix complete');
+  assert.equal(state.timeline[0].next_chunk_seq, 1);
+  assert.equal(state.timeline[0].committed, true);
+});
+
 test('FilePreviewPlugin registry resolves built-ins and honors higher-priority plugin overrides', () => {
   const fileEntry = (name, bytes) => ({ id: name, name, kind: 'file', bytes, modified: null });
   const pngPlugin = mod.resolveFilePreviewPlugin(fileEntry('photo.png', 120), 'image/png');

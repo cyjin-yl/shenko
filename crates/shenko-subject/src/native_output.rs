@@ -241,30 +241,53 @@ pub fn parse(step_id: EntityId, raw_ref: ObjectRef, content: &str, outcome: &she
     let mut seen = HashSet::new();
     let mut controls = Vec::new();
     let mut conversations = HashSet::new();
-    // 一轮结果只承载一项语义等待决定、一个取消目标；重复的调用在构建 S1 前拒绝。
+    // 一轮结果只承载一项身份修订、一项语义等待决定；义务终止和取消按目标去重。
+    let mut identity_decided = false;
     let mut wait_decided = false;
     let mut cancelled = HashSet::new();
+    let mut obligation_terminals = HashSet::new();
     for call in &outcome.tool_calls {
         if call.id.trim().is_empty() || !seen.insert(&call.id) {
             return Err(ProtocolError::new("CONTROL_PROTOCOL_INVALID", ErrorScope::Request, RetryStrategy::NewRevision)
                 .with_details(json!({"reason":"工具调用缺少唯一的原始 ID，本轮没有执行任何动作。", "tool_call_id":call.id})).into());
         }
-        let action = tools.iter().find(|tool| tool.name == call.name).ok_or_else(|| "该工具未在本请求中提供".to_owned())
-            .and_then(|tool| decode(call, tool, ctx)).and_then(|action| {
-                if let OutputAction::Participation { target: Some(target), .. } = &action
-                    && !conversations.insert((target.channel.clone(), target.account.clone(), target.tenant.clone(), target.kind.clone(), target.id.clone())) {
-                    return Err("本轮已为同一会话提交了参与决定".to_owned());
+        let decoded = tools.iter().find(|tool| tool.name == call.name).ok_or_else(|| "该工具未在本请求中提供".to_owned())
+            .and_then(|tool| decode(call, tool, ctx));
+        let action = match decoded {
+            Ok(action) => {
+                // 这些重复会使两个 action ID 指向同一不可同时成立的目标。必须作为可恢复的
+                // 协议错误拒绝整个结果，不能降级为单项 ToolError 后再让 Store 以 Conflict 卡住。
+                if let OutputAction::Identity { .. } = &action {
+                    if identity_decided {
+                        return Err(ProtocolError::new("CONTROL_PROTOCOL_INVALID", ErrorScope::Request, RetryStrategy::NewRevision)
+                            .with_details(json!({"reason":"本轮已经提交了一项身份修订。", "tool_call_id":call.id})).into());
+                    }
+                    identity_decided = true;
                 }
-                if let OutputAction::SemanticWait { .. } = &action {
-                    if wait_decided { return Err("本轮已经提交了一项语义等待决定".to_owned()); }
-                    wait_decided = true;
+                if let OutputAction::ObligationTerminal { change } = &action
+                    && !obligation_terminals.insert(change.obligation_id) {
+                    return Err(ProtocolError::new("CONTROL_PROTOCOL_INVALID", ErrorScope::Request, RetryStrategy::NewRevision)
+                        .with_details(json!({"reason":"本轮已经对同一义务提交了终止决定。", "tool_call_id":call.id,
+                            "obligation_id":change.obligation_id})).into());
                 }
-                if let OutputAction::TaskCancel { spec } = &action
-                    && !cancelled.insert(spec.task_id) {
-                    return Err("本轮已经对同一任务提交了取消".to_owned());
+                match action {
+                    OutputAction::Participation { target: Some(target), .. }
+                        if !conversations.insert((target.channel.clone(), target.account.clone(), target.tenant.clone(), target.kind.clone(), target.id.clone())) =>
+                        OutputAction::ToolError { reason: "本轮已为同一会话提交了参与决定".to_owned() },
+                    OutputAction::SemanticWait { .. } if wait_decided =>
+                        OutputAction::ToolError { reason: "本轮已经提交了一项语义等待决定".to_owned() },
+                    OutputAction::TaskCancel { spec } if !cancelled.insert(spec.task_id) =>
+                        OutputAction::ToolError { reason: "本轮已经对同一任务提交了取消".to_owned() },
+                    action => {
+                        if let OutputAction::SemanticWait { .. } = &action {
+                            wait_decided = true;
+                        }
+                        action
+                    }
                 }
-                Ok(action)
-            }).unwrap_or_else(|reason| OutputAction::ToolError { reason });
+            }
+            Err(reason) => OutputAction::ToolError { reason },
+        };
         controls.push(OutputControl { action_id: call.action_id(outcome.request_id), spans: Vec::new(), tool_call: Some(call.clone()), action });
     }
     Ok(ParsedOutput { direct_input_ids: Vec::new(), schema_version: 6, step_id, raw_ref, text: visible, controls })

@@ -153,6 +153,7 @@ impl Store {
             return Err(ShenkoError::conflict("registered step changed before S1 capture"));
         }
         drop(tx);
+        drop(conn);
         self.cas.seal_object(&serde_json::to_vec(&serde_json::json!({
             "schema_version": 1,
             "kind": "store.control_step_commit_predecessor",

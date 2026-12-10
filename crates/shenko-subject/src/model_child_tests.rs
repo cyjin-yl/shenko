@@ -3,11 +3,22 @@
 use super::{commit_output, execute_step, fixture, record_result, state};
 use crate::{ModelChildHandler, NativeChildService};
 use anyhow::Context as _;
-use shenko_broker::{broker::{Broker, BrokerHandle}, local_provider::LocalModelProvider};
+use shenko_broker::{
+    broker::{Broker, BrokerHandle},
+    local_provider::LocalModelProvider,
+};
 use shenko_store::{Store, external::MODEL_CHILD_STEP_OPERATION};
-use shenko_types::{ids::*, inbox::{InboxEvent, InboxEventKind}, operation::{OperationOutcome, OperationState}, task::*};
+use shenko_types::{
+    ids::*,
+    inbox::{InboxEvent, InboxEventKind},
+    operation::{OperationOutcome, OperationState},
+    task::*,
+};
 use std::{future::Future, sync::Arc, time::Duration};
-use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
 
 /// Answer native metadata probes without consuming a scripted generation.
 async fn read_wire(listener: &TcpListener) -> (TcpStream, serde_json::Value) {
@@ -97,7 +108,8 @@ async fn reply_text(socket: &mut TcpStream, text: &str) {
         "id":"scripted-loopback-result", "choices":[{"message":{"role":"assistant",
             "content":text},"finish_reason":"stop"}],
         "usage":{"prompt_tokens":12,"completion_tokens":7},
-    }).to_string();
+    })
+    .to_string();
     socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{raw}", raw.len()).as_bytes()).await.unwrap();
     socket.shutdown().await.unwrap();
 }
@@ -107,7 +119,8 @@ async fn reply_text(socket: &mut TcpStream, text: &str) {
 /// synthesize a final text with zero tool credits left. Reopening retains
 /// both the allocation and the refused call's original feedback.
 #[tokio::test]
-async fn nested_siblings_share_durable_budget_and_leave_room_for_final_text() -> anyhow::Result<()> {
+async fn nested_siblings_share_durable_budget_and_leave_room_for_final_text() -> anyhow::Result<()>
+{
     let (dir, store, agent) = fixture();
     store.start_subject_dispatcher()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -129,12 +142,21 @@ async fn nested_siblings_share_durable_budget_and_leave_room_for_final_text() ->
         reply_text(&mut child, "The supplied fact was read.").await;
         let (mut final_step, wire) = read_wire(&listener).await;
         wires_tx.send(wire)?;
-        reply_text(&mut final_step, "One child completed; its sibling could not be allocated.").await;
+        reply_text(
+            &mut final_step,
+            "One child completed; its sibling could not be allocated.",
+        )
+        .await;
         Ok::<(), anyhow::Error>(())
     });
-    let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
+    let (broker, handle) =
+        Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
     let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
-    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let native = service(
+        &store,
+        handle.clone(),
+        subject.head.software_generation.clone(),
+    );
     let _publication = publish_service(&mut subject, &native);
     commit_output(&store, &mut subject, 1, &[], &format!("[delegate] {}", serde_json::json!({
         "goal":"Review the supplied fact.","system_prompt":"Use the granted finite child and report.",
@@ -142,33 +164,68 @@ async fn nested_siblings_share_durable_budget_and_leave_room_for_final_text() ->
         "budget":{"max_total_tokens":768,"max_steps":2,"max_tool_calls":1},
         "tools":[{"kind":"model.child","definition_version":1}],
     }))).await;
-    let task = store.native_task_candidates_after(None, 8)?.pop().context("parent task")?.1;
+    let task = store
+        .native_task_candidates_after(None, 8)?
+        .pop()
+        .context("parent task")?
+        .1;
     let run = tokio::spawn(broker.run());
-    drive_until(&native, || store.native_task_result(task.task_id).unwrap().is_some(),
-        || format!("usage={:?}", store.model_child_budget_usage(task.task_id))).await;
+    drive_until(
+        &native,
+        || store.native_task_result(task.task_id).unwrap().is_some(),
+        || format!("usage={:?}", store.model_child_budget_usage(task.task_id)),
+    )
+    .await;
     server.await??;
-    assert_eq!(wires_rx.recv().await.context("parent request")?["model"], "parent-child");
-    assert_eq!(wires_rx.recv().await.context("nested request")?["model"], "nested-child");
+    assert_eq!(
+        wires_rx.recv().await.context("parent request")?["model"],
+        "parent-child"
+    );
+    assert_eq!(
+        wires_rx.recv().await.context("nested request")?["model"],
+        "nested-child"
+    );
     let summary = wires_rx.recv().await.context("parent summary")?;
     assert_eq!(summary["model"], "parent-child");
-    assert!(summary["messages"].to_string().contains("model child budget exhausted"));
-    let result = store.native_task_result(task.task_id)?.context("parent result")?.result.context("payload")?;
+    assert!(
+        summary["messages"]
+            .to_string()
+            .contains("model child budget exhausted")
+    );
+    let result = store
+        .native_task_result(task.task_id)?
+        .context("parent result")?
+        .result
+        .context("payload")?;
     assert_eq!(result["termination"], "completed");
     assert_eq!(result["reserved_tokens"], 768);
     assert_eq!(result["reserved_tool_calls"], 1);
-    let call_id = result["transcript"][0]["tool_calls"][1]["call_id"].as_str().context("refused call id")?;
+    let call_id = result["transcript"][0]["tool_calls"][1]["call_id"]
+        .as_str()
+        .context("refused call id")?;
     let refused_id = crate::model_child::tool_task_id(call_id);
     assert!(store.get_task(refused_id)?.is_none());
-    assert!(store.model_child_tool_refusal(task.task_id, refused_id)?.is_some());
+    assert!(
+        store
+            .model_child_tool_refusal(task.task_id, refused_id)?
+            .is_some()
+    );
     native.close_and_join(0).await;
-    drop(native); drop(subject); drop(handle);
-    run.abort(); let _ = run.await;
+    drop(native);
+    drop(subject);
+    drop(handle);
+    run.abort();
+    let _ = run.await;
     drop(store);
     let reopened = Store::open(dir.join("store.db"), dir.join("cas"))?;
     let usage = reopened.model_child_budget_usage(task.task_id)?;
     assert_eq!(usage.reserved_tokens, 768);
     assert_eq!(usage.reserved_tool_calls, 1);
-    assert!(reopened.model_child_tool_refusal(task.task_id, refused_id)?.is_some());
+    assert!(
+        reopened
+            .model_child_tool_refusal(task.task_id, refused_id)?
+            .is_some()
+    );
     Ok(())
 }
 
@@ -187,44 +244,89 @@ async fn invalid_child_controls_exhaust_the_same_finite_repair_budget() -> anyho
         assert!(wire["messages"].to_string().contains("control_rejected"));
         reply_text(&mut repair, "[tool:host.printf:0] {").await;
     });
-    let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
+    let (broker, handle) =
+        Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
     let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
     let native = service(&store, handle, subject.head.software_generation.clone());
     let _publication = publish_service(&mut subject, &native);
-    commit_output(&store, &mut subject, 1, &[], &format!("[delegate] {}", serde_json::json!({
-        "goal":"Return a finite observation.","system_prompt":"Report the supplied fact.",
-        "model":"invalid-child","max_tokens":64,
-        "budget":{"max_total_tokens":128,"max_steps":2,"max_tool_calls":0},
-    }))).await;
-    let task = store.native_task_candidates_after(None, 8)?.pop().context("child task")?.1;
+    commit_output(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        &format!(
+            "[delegate] {}",
+            serde_json::json!({
+                "goal":"Return a finite observation.","system_prompt":"Report the supplied fact.",
+                "model":"invalid-child","max_tokens":64,
+                "budget":{"max_total_tokens":128,"max_steps":2,"max_tool_calls":0},
+            })
+        ),
+    )
+    .await;
+    let task = store
+        .native_task_candidates_after(None, 8)?
+        .pop()
+        .context("child task")?
+        .1;
     let run = tokio::spawn(broker.run());
-    drive_until(&native, || store.native_task_result(task.task_id).unwrap().is_some(),
-        || "invalid control repair remains pending".into()).await;
+    drive_until(
+        &native,
+        || store.native_task_result(task.task_id).unwrap().is_some(),
+        || "invalid control repair remains pending".into(),
+    )
+    .await;
     server.await?;
-    let settled = store.native_task_result(task.task_id)?.context("failed child result")?;
+    let settled = store
+        .native_task_result(task.task_id)?
+        .context("failed child result")?;
     assert!(matches!(settled.outcome, TaskOutcome::Failed { .. }));
     let result = settled.result.context("result payload")?;
     assert_eq!(result["termination"], "protocol_invalid");
     assert_eq!(result["reserved_tokens"], 128);
-    assert_eq!(result["transcript"].as_array().context("transcript")?.len(), 2);
+    assert_eq!(
+        result["transcript"].as_array().context("transcript")?.len(),
+        2
+    );
     for record in result["transcript"].as_array().unwrap() {
         assert!(record["complete"].as_bool().unwrap());
-        assert!(!record["protocol_errors"].as_array().context("structural diagnostics")?.is_empty());
-        let output: shenko_types::object::ObjectRef = serde_json::from_value(record["output_ref"].clone())?;
-        assert_eq!(store.cas.read_object(&output.digest)?, b"[tool:host.printf:0] {");
+        assert!(
+            !record["protocol_errors"]
+                .as_array()
+                .context("structural diagnostics")?
+                .is_empty()
+        );
+        let output: shenko_types::object::ObjectRef =
+            serde_json::from_value(record["output_ref"].clone())?;
+        assert_eq!(
+            store.cas.read_object(&output.digest)?,
+            b"[tool:host.printf:0] {"
+        );
     }
     native.close_and_join(0).await;
-    run.abort(); let _ = run.await;
+    run.abort();
+    let _ = run.await;
     Ok(())
 }
 
 fn delegation(model: &str, prompt: &str, goal: &str, max_tokens: u64) -> String {
-    format!("[delegate] {}", serde_json::json!({"goal":goal,"system_prompt":prompt,"model":model,"max_tokens":max_tokens}))
+    format!(
+        "[delegate] {}",
+        serde_json::json!({"goal":goal,"system_prompt":prompt,"model":model,"max_tokens":max_tokens})
+    )
 }
 
-fn service(store: &Arc<Store>, handle: BrokerHandle, generation: RuntimeGeneration) -> Arc<NativeChildService> {
+fn service(
+    store: &Arc<Store>,
+    handle: BrokerHandle,
+    generation: RuntimeGeneration,
+) -> Arc<NativeChildService> {
     let service = Arc::new(NativeChildService::new(Arc::clone(store), generation));
-    service.install(Arc::new(ModelChildHandler::new(Arc::clone(store), handle, cordis_core::Context::new()).unwrap())).unwrap();
+    service
+        .install(Arc::new(
+            ModelChildHandler::new(Arc::clone(store), handle, cordis_core::Context::new()).unwrap(),
+        ))
+        .unwrap();
     service.recover().unwrap();
     service
 }
@@ -251,7 +353,11 @@ fn offered_implementation(
         .offered_tools(None)
         .into_iter()
         .find_map(|tool| match tool.executor {
-            ToolExecutor::Native { kind: offered, implementation, .. } if offered == kind => Some(implementation),
+            ToolExecutor::Native {
+                kind: offered,
+                implementation,
+                ..
+            } if offered == kind => Some(implementation),
             _ => None,
         })
         .expect("the subject offers this native kind")
@@ -308,7 +414,7 @@ fn child_step_decodes_late_references_before_bounding_display_text() -> anyhow::
             drive_until(&native, || store.native_task_result(task.task_id).is_ok_and(|result| result.is_some()),
                 || format!("operations={:?}", store.external_task_operations(task.task_id, MODEL_CHILD_STEP_OPERATION).map(|rows| rows.len()))).await;
             assert_eq!(server.await??["model"], "literal-review");
-        
+
             let step = child_step(&store, task.task_id);
             let attempt = store.external_operation_attempt(step.operation_id)?;
             let receipt = store.external_evidence(attempt.final_receipt_id.context("the completed model step has a final receipt")?)?;
@@ -371,50 +477,122 @@ async fn assert_failed_generation(truncated: bool) -> anyhow::Result<()> {
                 ("200 OK", serde_json::json!({"choices":[{"message":{"role":"assistant",
                     "content":"[reply] incomplete answer must not publish"},"finish_reason":"length"}]}).to_string())
             } else {
-                ("404 Not Found", serde_json::json!({"error":"no such model"}).to_string())
+                (
+                    "404 Not Found",
+                    serde_json::json!({"error":"no such model"}).to_string(),
+                )
             };
             socket.write_all(format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
             socket.shutdown().await.unwrap();
         }
     });
-    let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint.clone(), "subject-model".into()), 1).unwrap();
-    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
+    let (broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint.clone(), "subject-model".into()),
+        1,
+    )
+    .unwrap();
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone());
     let spec = serde_json::json!({"model":"rejected-child", "system_prompt":"Report only observed facts.",
         "goal":"Return this finite review.", "max_tokens":64,
         "reply_grant":{"target":{"schema_version":2,"channel":"qq","kind":"group","id":"12345","account":"qq:9"},
             "allowed_message_types":["text"],"expires_at":chrono::Utc::now()+chrono::Duration::hours(1)}});
-    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let native = service(
+        &store,
+        handle.clone(),
+        subject.head.software_generation.clone(),
+    );
     let _publication = publish_service(&mut subject, &native);
     commit_output(&store, &mut subject, 1, &[], &format!("[delegate] {spec}")).await;
-    let task = store.native_task_candidates_after(None, 8).unwrap().pop().unwrap().1;
+    let task = store
+        .native_task_candidates_after(None, 8)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .1;
     let run = tokio::spawn(broker.run());
-    drive_until(&native, || store.native_task_result(task.task_id).is_ok_and(|result| result.is_some()),
-        || format!("operations={:?}", store.external_task_operations(task.task_id, MODEL_CHILD_STEP_OPERATION).map(|rows| rows.len()))).await;
+    drive_until(
+        &native,
+        || {
+            store
+                .native_task_result(task.task_id)
+                .is_ok_and(|result| result.is_some())
+        },
+        || {
+            format!(
+                "operations={:?}",
+                store
+                    .external_task_operations(task.task_id, MODEL_CHILD_STEP_OPERATION)
+                    .map(|rows| rows.len())
+            )
+        },
+    )
+    .await;
     let step = child_step(&store, task.task_id);
-    assert!(matches!(step.outcome, Some(shenko_types::operation::OperationOutcome::Failed)),
-        "a rejected generation is a failed step, not a successful one: {:?}", step.outcome);
+    assert!(
+        matches!(
+            step.outcome,
+            Some(shenko_types::operation::OperationOutcome::Failed)
+        ),
+        "a rejected generation is a failed step, not a successful one: {:?}",
+        step.outcome
+    );
     let attempt = store.external_operation_attempt(step.operation_id).unwrap();
-    let receipt = store.external_evidence(attempt.final_receipt_id.expect("the refusal is durable evidence")).unwrap();
-    let raw: serde_json::Value = serde_json::from_slice(
-        &store.cas.read_object(&receipt.raw_ref.digest)?)?;
+    let receipt = store
+        .external_evidence(
+            attempt
+                .final_receipt_id
+                .expect("the refusal is durable evidence"),
+        )
+        .unwrap();
+    let raw: serde_json::Value =
+        serde_json::from_slice(&store.cas.read_object(&receipt.raw_ref.digest)?)?;
     if truncated {
-        assert_eq!(raw["response"]["content"], "[reply] incomplete answer must not publish");
+        assert_eq!(
+            raw["response"]["content"],
+            "[reply] incomplete answer must not publish"
+        );
         assert_eq!(raw["response"]["stop_reason"], "length");
     } else {
         assert_eq!(raw["status"]["rejected"]["http_status"], 404);
         assert_eq!(raw["termination"]["kind"], "transport_rejected");
-        assert!(raw["response"].is_null(), "a refused request has no provider text to adopt");
+        assert!(
+            raw["response"].is_null(),
+            "a refused request has no provider text to adopt"
+        );
     }
     let result = store.native_task_result(task.task_id).unwrap().unwrap();
-    assert!(matches!(result.outcome, TaskOutcome::Failed { .. }), "a failed generation cannot settle a successful run: {:?}", result.outcome);
-    assert_eq!(result.result.as_ref().unwrap()["termination"], "generation_failed");
-    assert_eq!(result.result.as_ref().unwrap()["publications"], serde_json::json!([]));
-    assert!(store.committed_intents(Some("publication"), None, 1).unwrap().is_empty(),
-        "a partial reply must not enter the publication ledger");
-    assert_eq!(wires_rx.len(), 1, "a refused generation is terminal: no second request");
+    assert!(
+        matches!(result.outcome, TaskOutcome::Failed { .. }),
+        "a failed generation cannot settle a successful run: {:?}",
+        result.outcome
+    );
+    assert_eq!(
+        result.result.as_ref().unwrap()["termination"],
+        "generation_failed"
+    );
+    assert_eq!(
+        result.result.as_ref().unwrap()["publications"],
+        serde_json::json!([])
+    );
+    assert!(
+        store
+            .committed_intents(Some("publication"), None, 1)
+            .unwrap()
+            .is_empty(),
+        "a partial reply must not enter the publication ledger"
+    );
+    assert_eq!(
+        wires_rx.len(),
+        1,
+        "a refused generation is terminal: no second request"
+    );
     native.close_and_join(0).await;
-    drop(native); drop(subject);
-    run.abort(); let _ = run.await;
+    drop(native);
+    drop(subject);
+    run.abort();
+    let _ = run.await;
     drop(handle);
     server.abort();
     let _ = server.await;
@@ -422,14 +600,26 @@ async fn assert_failed_generation(truncated: bool) -> anyhow::Result<()> {
     // This is a reload of an already settled result, not run reconciliation.
     let reopened = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
     reopened.start_subject_dispatcher().unwrap();
-    let (_, next) = Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1).unwrap();
+    let (_, next) =
+        Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)
+            .unwrap();
     let (head, _) = reopened.load_subject(agent).unwrap();
     let restored = service(&reopened, next.clone(), head.software_generation);
     restored.recover().unwrap();
-    assert!(matches!(reopened.native_task_result(task.task_id).unwrap().unwrap().outcome, TaskOutcome::Failed { .. }),
-        "a durable failed run must not become successful after a reopen");
+    assert!(
+        matches!(
+            reopened
+                .native_task_result(task.task_id)
+                .unwrap()
+                .unwrap()
+                .outcome,
+            TaskOutcome::Failed { .. }
+        ),
+        "a durable failed run must not become successful after a reopen"
+    );
     restored.close_and_join(0).await;
-    drop(restored); drop(next);
+    drop(restored);
+    drop(next);
     Ok(())
 }
 
@@ -447,38 +637,103 @@ async fn failed_generation_reopens_after_e1_without_a_second_send() -> anyhow::R
         loop {
             let (mut socket, wire) = read_wire(&listener).await;
             sent.send(wire).unwrap();
-            if let Some(wait) = wait.take() { wait.await.unwrap(); }
+            if let Some(wait) = wait.take() {
+                wait.await.unwrap();
+            }
             let body = b"{\"error\":\"no such model\"}";
-            socket.write_all(format!("HTTP/1.1 404 Not Found\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 404 Not Found\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
             socket.write_all(body).await.unwrap();
             socket.shutdown().await.unwrap();
         }
     });
-    let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint.clone(), "subject-model".into()), 1).unwrap();
-    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
-    let handler = Arc::new(ModelChildHandler::new(store.clone(), handle.clone(), cordis_core::Context::new()).unwrap());
+    let (broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint.clone(), "subject-model".into()),
+        1,
+    )
+    .unwrap();
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone());
+    let handler = Arc::new(
+        ModelChildHandler::new(store.clone(), handle.clone(), cordis_core::Context::new()).unwrap(),
+    );
     let descriptor = handler.descriptor()?;
-    let native = Arc::new(NativeChildService::new(store.clone(), subject.head.software_generation.clone()));
+    let native = Arc::new(NativeChildService::new(
+        store.clone(),
+        subject.head.software_generation.clone(),
+    ));
     native.install(handler.clone()).unwrap();
     let _publication = publish_service(&mut subject, &native);
-    commit_output(&store, &mut subject, 1, &[], &delegation("failed-child", "Keep the original evidence.", "Report the provider outcome.", 64)).await;
-    let task = store.native_task_candidates_after(None, 8).unwrap().pop().unwrap().1;
-    let claim = store.claim_native_task(task.task_id, offered_implementation(&native, crate::model_child::MODEL_CHILD_KIND), false).unwrap().unwrap();
-    let decision: shenko_types::subject::StepDecision = serde_json::from_slice(&store.cas.read_object(&task.input_ref.digest).unwrap()).unwrap();
-    let input = decision.delegated_task_intents.iter().find(|intent| intent.intent_id == task.task_id).unwrap().definition.as_ref().unwrap().input.clone();
+    commit_output(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        &delegation(
+            "failed-child",
+            "Keep the original evidence.",
+            "Report the provider outcome.",
+            64,
+        ),
+    )
+    .await;
+    let task = store
+        .native_task_candidates_after(None, 8)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .1;
+    let claim = store
+        .claim_native_task(
+            task.task_id,
+            offered_implementation(&native, crate::model_child::MODEL_CHILD_KIND),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    let decision: shenko_types::subject::StepDecision =
+        serde_json::from_slice(&store.cas.read_object(&task.input_ref.digest).unwrap()).unwrap();
+    let input = decision
+        .delegated_task_intents
+        .iter()
+        .find(|intent| intent.intent_id == task.task_id)
+        .unwrap()
+        .definition
+        .as_ref()
+        .unwrap()
+        .input
+        .clone();
     let invocation = NativeTaskInvocation {
         context: shenko_types::agent::CallContext {
-            caller_instance_id: store.capabilities.incarnation, role_revision: descriptor.role_revision,
-            task_id: Some(task.task_id), expected_task_revision: Some(claim.invocation.task_revision.0),
-            invocation_id: Some(claim.invocation.invocation_id), controller_epoch: claim.invocation.epoch,
-            software_generation: claim.software_generation.clone(), authority_refs: descriptor.authority_refs, trace_id: EntityId::new(),
+            caller_instance_id: store.capabilities.incarnation,
+            role_revision: descriptor.role_revision,
+            task_id: Some(task.task_id),
+            expected_task_revision: Some(claim.invocation.task_revision.0),
+            invocation_id: Some(claim.invocation.invocation_id),
+            controller_epoch: claim.invocation.epoch,
+            software_generation: claim.software_generation.clone(),
+            authority_refs: descriptor.authority_refs,
+            trace_id: EntityId::new(),
         },
-        task_invocation: claim.invocation.clone(), task: claim.task.clone(), operation_id: claim.operation_id,
+        task_invocation: claim.invocation.clone(),
+        task: claim.task.clone(),
+        operation_id: claim.operation_id,
         authority: shenko_types::operation::AuthorityRef {
-            delegation_id: task.task_id, delegation_revision: RecordRevision(claim.invocation.task_revision.0),
+            delegation_id: task.task_id,
+            delegation_revision: RecordRevision(claim.invocation.task_revision.0),
             decision_ref: task.created_by_step_id.unwrap(),
         },
-        input, child_tools: Some(native.tool_runtime()),
+        input,
+        child_tools: Some(native.tool_runtime()),
         cancellation: Default::default(),
     };
     let broker_run = tokio::spawn(broker.run());
@@ -488,46 +743,92 @@ async fn failed_generation_reopens_after_e1_without_a_second_send() -> anyhow::R
             result = &mut execution => panic!("child ended before provider release: {result:?}"),
             wire = received.recv() => assert_eq!(wire.unwrap()["model"], "failed-child"),
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     release.send(()).unwrap();
     // Do not poll the worker again: the real broker records E1 independently.
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            if child_step(&store, task.task_id).state == OperationState::Resolved { break; }
+            if child_step(&store, task.task_id).state == OperationState::Resolved {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let step = child_step(&store, task.task_id);
     let attempt = store.external_operation_attempt(step.operation_id)?;
-    let evidence = store.external_evidence(attempt.final_receipt_id.unwrap()).unwrap();
+    let evidence = store
+        .external_evidence(attempt.final_receipt_id.unwrap())
+        .unwrap();
     let raw = store.cas.read_object(&evidence.raw_ref.digest).unwrap();
-    assert_eq!(step.outcome, Some(shenko_types::operation::OperationOutcome::Failed));
+    assert_eq!(
+        step.outcome,
+        Some(shenko_types::operation::OperationOutcome::Failed)
+    );
     assert!(store.get_operation(claim.operation_id).unwrap().is_none());
     assert!(store.native_task_result(task.task_id).unwrap().is_none());
     drop(execution);
     native.close_and_join(0).await;
-    drop(native); drop(handler); drop(subject);
-    broker_run.abort(); let _ = broker_run.await;
-    drop(handle); drop(store);
+    drop(native);
+    drop(handler);
+    drop(subject);
+    broker_run.abort();
+    let _ = broker_run.await;
+    drop(handle);
+    drop(store);
 
     let reopened = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
     reopened.start_subject_dispatcher().unwrap();
-    let (broker, next) = Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1).unwrap();
+    let (broker, next) =
+        Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)
+            .unwrap();
     let (head, _) = reopened.load_subject(agent).unwrap();
     let restored = service(&reopened, next.clone(), head.software_generation);
     let broker_run = tokio::spawn(broker.run());
-    drive_until(&restored, || reopened.native_task_result(task.task_id).unwrap().is_some(),
-        || format!("task={:?}", reopened.external_task(task.task_id).map(|task| task.state))).await;
+    drive_until(
+        &restored,
+        || reopened.native_task_result(task.task_id).unwrap().is_some(),
+        || {
+            format!(
+                "task={:?}",
+                reopened.external_task(task.task_id).map(|task| task.state)
+            )
+        },
+    )
+    .await;
     let result = reopened.native_task_result(task.task_id).unwrap().unwrap();
     assert!(matches!(result.outcome, TaskOutcome::Failed { .. }));
     assert_eq!(result.result.unwrap()["termination"], "generation_failed");
-    assert_eq!(reopened.external_task_operations(task.task_id, MODEL_CHILD_STEP_OPERATION).unwrap().len(), 1);
-    assert_eq!(reopened.external_operation_attempt(step.operation_id).unwrap().final_receipt_id, attempt.final_receipt_id);
-    assert_eq!(reopened.cas.read_object(&evidence.raw_ref.digest).unwrap(), raw);
-    assert!(received.try_recv().is_err(), "recovery sent a second generation");
+    assert_eq!(
+        reopened
+            .external_task_operations(task.task_id, MODEL_CHILD_STEP_OPERATION)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        reopened
+            .external_operation_attempt(step.operation_id)
+            .unwrap()
+            .final_receipt_id,
+        attempt.final_receipt_id
+    );
+    assert_eq!(
+        reopened.cas.read_object(&evidence.raw_ref.digest).unwrap(),
+        raw
+    );
+    assert!(
+        received.try_recv().is_err(),
+        "recovery sent a second generation"
+    );
     restored.close_and_join(0).await;
-    broker_run.abort(); let _ = broker_run.await;
-    server.abort(); let _ = server.await;
+    broker_run.abort();
+    let _ = broker_run.await;
+    server.abort();
+    let _ = server.await;
     Ok(())
 }
 
@@ -563,7 +864,9 @@ where
             }
         }
         passes += 1;
-        if done() { return Ok(()); }
+        if done() {
+            return Ok(());
+        }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
@@ -587,7 +890,10 @@ async fn convergence_bound_interrupts_a_stuck_pass_and_a_diverging_dispatch() {
     )
     .await
     .expect_err("a dispatch pass that never finishes must be interrupted");
-    assert!(stuck.contains("did not finish"), "unexpected refusal: {stuck}");
+    assert!(
+        stuck.contains("did not finish"),
+        "unexpected refusal: {stuck}"
+    );
 
     let diverging = converge_with_bounds(
         || async {},
@@ -598,7 +904,10 @@ async fn convergence_bound_interrupts_a_stuck_pass_and_a_diverging_dispatch() {
     )
     .await
     .expect_err("a dispatch that never converges must be bounded");
-    assert!(diverging.contains("no convergence"), "unexpected refusal: {diverging}");
+    assert!(
+        diverging.contains("no convergence"),
+        "unexpected refusal: {diverging}"
+    );
 }
 
 async fn drive_until(
@@ -607,7 +916,9 @@ async fn drive_until(
     state: impl Fn() -> String,
 ) {
     converge_with_bounds(
-        || async { service.run_once().await.unwrap(); },
+        || async {
+            service.run_once().await.unwrap();
+        },
         done,
         state,
         PASS_BOUND,
@@ -618,7 +929,8 @@ async fn drive_until(
 }
 
 #[tokio::test]
-async fn distinct_authored_children_use_selected_wire_and_reopen_owned_results() -> anyhow::Result<()> {
+async fn distinct_authored_children_use_selected_wire_and_reopen_owned_results()
+-> anyhow::Result<()> {
     use shenko_broker::{
         admission::CapacityProvenance,
         provider::AnthropicProvider,
@@ -636,57 +948,142 @@ async fn distinct_authored_children_use_selected_wire_and_reopen_owned_results()
     let other_wires = wires_tx.clone();
     let server = tokio::spawn(async move {
         let (mut socket, wire) = read_wire(&listener).await;
-        assert_eq!(wire["model"], "child-a", "omitting profile_id keeps the original transport");
+        assert_eq!(
+            wire["model"], "child-a",
+            "omitting profile_id keeps the original transport"
+        );
         reply(&mut socket, wire["model"].as_str().unwrap()).await;
         wires_tx.send(wire).unwrap();
     });
     let other_server = tokio::spawn(async move {
         let (mut socket, wire) = read_wire(&other_listener).await;
-        assert_eq!(wire["model"], "child-b", "explicit profile reaches its own endpoint and protocol");
+        assert_eq!(
+            wire["model"], "child-b",
+            "explicit profile reaches its own endpoint and protocol"
+        );
         let raw = serde_json::json!({
             "id":"scripted-other-provider", "type":"message", "role":"assistant",
             "content":[{"type":"text","text":"scripted answer for child-b"}],
             "stop_reason":"end_turn", "usage":{"input_tokens":12,"output_tokens":7},
-        }).to_string();
+        })
+        .to_string();
         socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{raw}", raw.len()).as_bytes()).await.unwrap();
         socket.shutdown().await.unwrap();
         other_wires.send(wire).unwrap();
     });
-    let make_domain = |id: &str| ResourceDomain::new(ResourceDomainIdentity {
-        domain_id: id.into(), engine_identity: id.into(), engine_incarnation: None, epoch: 1,
-    }, 1, CapacityProvenance::Configured, None, CapacityProvenance::Unknown);
+    let make_domain = |id: &str| {
+        ResourceDomain::new(
+            ResourceDomainIdentity {
+                domain_id: id.into(),
+                engine_identity: id.into(),
+                engine_incarnation: None,
+                epoch: 1,
+            },
+            1,
+            CapacityProvenance::Configured,
+            None,
+            CapacityProvenance::Unknown,
+        )
+    };
     let local_domain = make_domain("fixture.local");
     let other_domain = make_domain("fixture.other");
     let registry = Arc::new(ProviderRegistry::new());
-    registry.install(Arc::new(LocalModelProvider::new(endpoint.clone(), "subject-model".into())));
-    let mut profile = AnthropicProvider::with_endpoint("fixture-key".into(), other_endpoint, "configured-other-model").profile().clone();
+    registry.install(Arc::new(LocalModelProvider::new(
+        endpoint.clone(),
+        "subject-model".into(),
+    )));
+    let mut profile = AnthropicProvider::with_endpoint(
+        "fixture-key".into(),
+        other_endpoint,
+        "configured-other-model",
+    )
+    .profile()
+    .clone();
     profile.profile_id = "fixture.anthropic.child".into();
     profile.resource_domain_id = "fixture.other".into();
     let other_binding = profile.binding();
-    registry.install(Arc::new(AnthropicProvider::with_profile(profile, "fixture-key".into()).unwrap()));
+    registry.install(Arc::new(
+        AnthropicProvider::with_profile(profile, "fixture-key".into()).unwrap(),
+    ));
     let (broker, handle) = Broker::with_registry(registry, Arc::clone(&local_domain))?;
-    handle.domains().register(Arc::clone(&other_domain)).unwrap();
+    handle
+        .domains()
+        .register(Arc::clone(&other_domain))
+        .unwrap();
     let other_handle = handle.for_binding(&other_binding).unwrap();
     assert_eq!(other_handle.domain().identity().domain_id, "fixture.other");
-    assert_eq!(other_handle.for_binding(handle.binding()).unwrap().domain().identity().domain_id, "fixture.local");
-    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
-    let first = delegation("child-a", "Independent analyst. Keep literal evidence.", "Explain the supplied alpha evidence.", 96);
-    let second = delegation("child-b", "Independent critic. Question assumptions.", "Review the supplied beta assumptions.", 128);
-    let mut second: serde_json::Value = serde_json::from_str(second.strip_prefix("[delegate] ").unwrap()).unwrap();
+    assert_eq!(
+        other_handle
+            .for_binding(handle.binding())
+            .unwrap()
+            .domain()
+            .identity()
+            .domain_id,
+        "fixture.local"
+    );
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone());
+    let first = delegation(
+        "child-a",
+        "Independent analyst. Keep literal evidence.",
+        "Explain the supplied alpha evidence.",
+        96,
+    );
+    let second = delegation(
+        "child-b",
+        "Independent critic. Question assumptions.",
+        "Review the supplied beta assumptions.",
+        128,
+    );
+    let mut second: serde_json::Value =
+        serde_json::from_str(second.strip_prefix("[delegate] ").unwrap()).unwrap();
     second["profile_id"] = serde_json::json!("fixture.anthropic.child");
     let second = format!("[delegate] {second}");
-    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let native = service(
+        &store,
+        handle.clone(),
+        subject.head.software_generation.clone(),
+    );
     let _publication = publish_service(&mut subject, &native);
-    commit_output(&store, &mut subject, 1, &[], &format!("{first}\n{second}\n两项有限研究已委派。")).await;
+    commit_output(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        &format!("{first}\n{second}\n两项有限研究已委派。"),
+    )
+    .await;
     local_domain.register_external_client(ExternalClientUsage {
-        client_ref: "busy-local-engine".into(), units: 1, enforceable: true, evidence: Some("fixture reservation".into()),
+        client_ref: "busy-local-engine".into(),
+        units: 1,
+        enforceable: true,
+        evidence: Some("fixture reservation".into()),
     });
     let run = tokio::spawn(broker.run());
-    drive_until(&native, || store.ready_native_results(agent, 8).unwrap().len() == 1,
-        || "other provider must progress while the original physical domain is full".into()).await;
-    assert_eq!(store.ready_native_results(agent, 8).unwrap()[0].result.as_ref().unwrap()["provider_binding"]["profile"]["profile_id"], "fixture.anthropic.child");
-    assert_eq!(handle.active_count(), 0, "another physical domain does not charge the original engine");
-    assert_eq!(other_handle.active_count(), 0, "the other provider settled its own charge");
+    drive_until(
+        &native,
+        || store.ready_native_results(agent, 8).unwrap().len() == 1,
+        || "other provider must progress while the original physical domain is full".into(),
+    )
+    .await;
+    assert_eq!(
+        store.ready_native_results(agent, 8).unwrap()[0]
+            .result
+            .as_ref()
+            .unwrap()["provider_binding"]["profile"]["profile_id"],
+        "fixture.anthropic.child"
+    );
+    assert_eq!(
+        handle.active_count(),
+        0,
+        "another physical domain does not charge the original engine"
+    );
+    assert_eq!(
+        other_handle.active_count(),
+        0,
+        "the other provider settled its own charge"
+    );
     assert!(local_domain.release_external_client("busy-local-engine"));
     drive_until(
         &native,
@@ -703,85 +1100,171 @@ async fn distinct_authored_children_use_selected_wire_and_reopen_owned_results()
                 .unwrap_or_else(|error| format!("unreadable:{error}"));
             format!(
                 "candidates=[{candidates}] ready={} broker_active={}",
-                store.ready_native_results(agent, 8).map(|rows| rows.len()).unwrap_or(0),
+                store
+                    .ready_native_results(agent, 8)
+                    .map(|rows| rows.len())
+                    .unwrap_or(0),
                 handle.active_count(),
             )
         },
-    ).await;
-    let wires = [wires_rx.recv().await.unwrap(), wires_rx.recv().await.unwrap()];
+    )
+    .await;
+    let wires = [
+        wires_rx.recv().await.unwrap(),
+        wires_rx.recv().await.unwrap(),
+    ];
     server.await.unwrap();
     other_server.await.unwrap();
     let results = store.ready_native_results(agent, 8).unwrap();
     for wire in &wires {
         let (semantic, goal, cap) = match wire["model"].as_str().unwrap() {
-            "child-a" => ("Independent analyst. Keep literal evidence.", "Explain the supplied alpha evidence.", 96),
-            "child-b" => ("Independent critic. Question assumptions.", "Review the supplied beta assumptions.", 128),
+            "child-a" => (
+                "Independent analyst. Keep literal evidence.",
+                "Explain the supplied alpha evidence.",
+                96,
+            ),
+            "child-b" => (
+                "Independent critic. Question assumptions.",
+                "Review the supplied beta assumptions.",
+                128,
+            ),
             other => panic!("unexpected provider model: {other}"),
         };
         // The child's own system prompt is the role contract, the authored
         // semantic prompt and the installed tool catalog.
-        let sent_prompt = wire.get("system").unwrap_or(&wire["messages"][0]["content"]);
+        let sent_prompt = wire
+            .get("system")
+            .unwrap_or(&wire["messages"][0]["content"]);
         let goal_index = if wire.get("system").is_some() { 0 } else { 1 };
         assert!(sent_prompt.as_str().unwrap().contains(semantic));
         assert_eq!(wire["messages"][goal_index]["content"], goal);
         assert_eq!(wire["max_tokens"], cap);
-        let result = results.iter().find(|result| {
-            let binding: ProviderBinding = serde_json::from_value(result.result.as_ref().unwrap()["provider_binding"].clone()).unwrap();
-            binding.model() == wire["model"].as_str().unwrap()
-        }).unwrap();
+        let result = results
+            .iter()
+            .find(|result| {
+                let binding: ProviderBinding = serde_json::from_value(
+                    result.result.as_ref().unwrap()["provider_binding"].clone(),
+                )
+                .unwrap();
+                binding.model() == wire["model"].as_str().unwrap()
+            })
+            .unwrap();
         assert!(matches!(result.outcome, TaskOutcome::Succeeded));
         assert_eq!(result.result.as_ref().unwrap()["termination"], "completed");
-        assert!(result.result.as_ref().unwrap()["answer"].as_str().unwrap().contains(&format!(
-            "scripted answer for {}", wire["model"].as_str().unwrap())));
+        assert!(
+            result.result.as_ref().unwrap()["answer"]
+                .as_str()
+                .unwrap()
+                .contains(&format!(
+                    "scripted answer for {}",
+                    wire["model"].as_str().unwrap()
+                ))
+        );
         let task = store.external_task(result.task_id).unwrap();
-        assert_eq!(task.owner, TaskOwner::Task { id: subject.head.subject_root_task_id });
+        assert_eq!(
+            task.owner,
+            TaskOwner::Task {
+                id: subject.head.subject_root_task_id
+            }
+        );
         let artifact: shenko_types::object::ObjectRef = serde_json::from_value(
-            task.memos[shenko_store::child::NATIVE_IMPLEMENTATION_ARTIFACT].clone()).unwrap();
+            task.memos[shenko_store::child::NATIVE_IMPLEMENTATION_ARTIFACT].clone(),
+        )
+        .unwrap();
         assert_eq!(artifact.digest, task.implementation_ref.artifact_digest);
-        assert_eq!(artifact.digest, shenko_kernel::native_artifact::native_artifact_digest()?);
+        assert_eq!(
+            artifact.digest,
+            shenko_kernel::native_artifact::native_artifact_digest()?
+        );
         store.cas.verified_object_path(&artifact).unwrap();
         // The sealed delegation contract binds the authored choice.
         let operation = store.external_operation(result.operation_id).unwrap();
         assert_eq!(operation.contract_ref.artifact_digest, artifact.digest);
         assert_ne!(operation.contract_ref.contract_digest, artifact.digest);
-        assert_ne!(operation.contract_ref.receipt_reader_ref.schema.digest, artifact.digest);
-        let frozen: serde_json::Value = serde_json::from_slice(&store.cas.read_object(&operation.input_digest).unwrap()).unwrap();
+        assert_ne!(
+            operation.contract_ref.receipt_reader_ref.schema.digest,
+            artifact.digest
+        );
+        let frozen: serde_json::Value =
+            serde_json::from_slice(&store.cas.read_object(&operation.input_digest).unwrap())
+                .unwrap();
         assert_eq!(frozen["spec"]["system_prompt"], semantic);
-        let frozen_binding: ProviderBinding = serde_json::from_value(frozen["provider_binding"].clone()).unwrap();
+        let frozen_binding: ProviderBinding =
+            serde_json::from_value(frozen["provider_binding"].clone()).unwrap();
         assert_eq!(frozen_binding.model(), wire["model"].as_str().unwrap());
         assert_eq!(frozen["schema_version"], 4);
-        assert_eq!(frozen["child_provider_bindings"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            frozen["child_provider_bindings"].as_array().unwrap().len(),
+            2
+        );
         if wire["model"] == "child-b" {
             assert_eq!(frozen_binding, other_binding.with_model("child-b").unwrap());
         }
         // The model step is its own durable operation with its own frozen payload.
         let step = child_step(&store, result.task_id);
-        let step_input: serde_json::Value = serde_json::from_slice(&store.cas.read_object(&step.final_input_ref.digest).unwrap()).unwrap();
+        let step_input: serde_json::Value =
+            serde_json::from_slice(&store.cas.read_object(&step.final_input_ref.digest).unwrap())
+                .unwrap();
         assert_eq!(&step_input["payload"]["system_prompt"], sent_prompt);
         assert_eq!(step_input["max_tokens"], cap);
         assert_eq!(step_input["step_index"], 0);
-        assert_eq!(store.external_operation_attempts(result.operation_id).unwrap().len(), 1);
-        assert_eq!(store.external_operation_attempts(step.operation_id).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .external_operation_attempts(result.operation_id)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .external_operation_attempts(step.operation_id)
+                .unwrap()
+                .len(),
+            1
+        );
     }
-    assert_eq!(handle.binding().model(), "subject-model", "child choices cannot mutate the subject binding");
+    assert_eq!(
+        handle.binding().model(),
+        "subject-model",
+        "child choices cannot mutate the subject binding"
+    );
     assert_eq!(handle.active_count(), 0);
     native.close_and_join(0).await;
     drop(native);
-    run.abort(); let _ = run.await;
-    drop(subject); drop(store);
+    run.abort();
+    let _ = run.await;
+    drop(subject);
+    drop(store);
     let reopened = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
     reopened.start_subject_dispatcher().unwrap();
-    let (_, next) = Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1).unwrap();
+    let (_, next) =
+        Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)
+            .unwrap();
     let (head, _) = reopened.load_subject(agent).unwrap();
     let native = service(&reopened, next.clone(), head.software_generation);
     native.run_once().await.unwrap();
     assert_eq!(handle.active_count(), 0);
     let ready = reopened.ready_native_results(agent, 8).unwrap();
-    assert_eq!(ready.iter().map(|r| r.result_id).collect::<Vec<_>>(), results.iter().map(|r| r.result_id).collect::<Vec<_>>());
+    assert_eq!(
+        ready.iter().map(|r| r.result_id).collect::<Vec<_>>(),
+        results.iter().map(|r| r.result_id).collect::<Vec<_>>()
+    );
     for result in ready {
-        assert_eq!(reopened.external_operation_attempts(result.operation_id).unwrap().len(), 1);
+        assert_eq!(
+            reopened
+                .external_operation_attempts(result.operation_id)
+                .unwrap()
+                .len(),
+            1
+        );
         // The reopened child did not send a second generation.
-        assert_eq!(reopened.external_operation_attempts(child_step(&reopened, result.task_id).operation_id).unwrap().len(), 1);
+        assert_eq!(
+            reopened
+                .external_operation_attempts(child_step(&reopened, result.task_id).operation_id)
+                .unwrap()
+                .len(),
+            1
+        );
     }
     Ok(())
 }
@@ -800,40 +1283,95 @@ async fn cancelled_stopped_waiter_retains_late_provider_e1_without_t2() -> anyho
         release_rx.await.unwrap();
         reply(&mut socket, "cancel-child").await;
     });
-    let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
-    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
-    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let (broker, handle) =
+        Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone());
+    let native = service(
+        &store,
+        handle.clone(),
+        subject.head.software_generation.clone(),
+    );
     let _publication = publish_service(&mut subject, &native);
-    commit_output(&store, &mut subject, 1, &[], &delegation("cancel-child", "Report only the supplied facts.", "Return this finite review.", 64)).await;
+    commit_output(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        &delegation(
+            "cancel-child",
+            "Report only the supplied facts.",
+            "Return this finite review.",
+            64,
+        ),
+    )
+    .await;
     let run = tokio::spawn(broker.run());
     native.run_once().await.unwrap();
-    let wire = tokio::time::timeout(Duration::from_secs(5), wire_rx).await.unwrap().unwrap();
+    let wire = tokio::time::timeout(Duration::from_secs(5), wire_rx)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(wire["model"], "cancel-child");
-    let task = store.native_task_candidates_after(None, 8).unwrap().pop().unwrap().1;
+    let task = store
+        .native_task_candidates_after(None, 8)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .1;
     let operation_id = child_step(&store, task.task_id).operation_id;
     assert_eq!(handle.active_count(), 1);
-    native.cancel(task.task_id, "owner cancelled", AbortScope::Task).unwrap();
+    native
+        .cancel(task.task_id, "owner cancelled", AbortScope::Task)
+        .unwrap();
     native.close_and_join(0).await;
-    assert_eq!(handle.active_count(), 1, "stopping a managed waiter is not provider termination");
+    assert_eq!(
+        handle.active_count(),
+        1,
+        "stopping a managed waiter is not provider termination"
+    );
     release_tx.send(()).unwrap();
     server.await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while store.external_operation(operation_id).unwrap().state != OperationState::Resolved {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(handle.active_count(), 0);
-    assert!(store.external_task(task.task_id).unwrap().abort_request.is_some());
+    assert!(
+        store
+            .external_task(task.task_id)
+            .unwrap()
+            .abort_request
+            .is_some()
+    );
     assert!(store.native_task_result(task.task_id).unwrap().is_none());
     assert!(store.ready_native_results(agent, 8).unwrap().is_empty());
-    assert_eq!(store.external_operation_evidence(operation_id).unwrap().len(), 1);
-    assert_eq!(store.external_operation_attempts(operation_id).unwrap().len(), 1);
-    run.abort(); let _ = run.await;
+    assert_eq!(
+        store
+            .external_operation_evidence(operation_id)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .external_operation_attempts(operation_id)
+            .unwrap()
+            .len(),
+        1
+    );
+    run.abort();
+    let _ = run.await;
     Ok(())
 }
 
 #[tokio::test]
-async fn interactive_input_yields_child_after_original_generation_and_settles_cancelled() -> anyhow::Result<()> {
+async fn interactive_input_yields_child_after_original_generation_and_settles_cancelled()
+-> anyhow::Result<()> {
     let (dir, store, agent) = fixture();
     store.start_subject_dispatcher()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -842,23 +1380,52 @@ async fn interactive_input_yields_child_after_original_generation_and_settles_ca
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let (mut socket, wire) = read_wire(&listener).await;
-        wire_tx.send(wire).map_err(|error| anyhow::anyhow!("send the observed child wire: {error:?}"))?;
-        release_rx.await.context("wait for the test to release the provider")?;
+        wire_tx
+            .send(wire)
+            .map_err(|error| anyhow::anyhow!("send the observed child wire: {error:?}"))?;
+        release_rx
+            .await
+            .context("wait for the test to release the provider")?;
         reply(&mut socket, "yield-child").await;
-        Ok::<_, anyhow::Error>(tokio::time::timeout(Duration::from_millis(150), listener.accept()).await.is_err())
+        Ok::<_, anyhow::Error>(
+            tokio::time::timeout(Duration::from_millis(150), listener.accept())
+                .await
+                .is_err(),
+        )
     });
-    let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
+    let (broker, handle) =
+        Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
     let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
-    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let native = service(
+        &store,
+        handle.clone(),
+        subject.head.software_generation.clone(),
+    );
     let _publication = publish_service(&mut subject, &native);
-    commit_output(&store, &mut subject, 1, &[], &delegation("yield-child", "Report only the supplied facts.", "Return this finite review.", 64)).await;
+    commit_output(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        &delegation(
+            "yield-child",
+            "Report only the supplied facts.",
+            "Return this finite review.",
+            64,
+        ),
+    )
+    .await;
     let run = tokio::spawn(broker.run());
     native.run_once().await?;
-    let wire = tokio::time::timeout(Duration::from_secs(5), wire_rx).await?
+    let wire = tokio::time::timeout(Duration::from_secs(5), wire_rx)
+        .await?
         .context("receive the child wire")?;
     assert_eq!(wire["model"], "yield-child");
-    let task = store.native_task_candidates_after(None, 8)?
-        .pop().context("the subject admitted a model child")?.1;
+    let task = store
+        .native_task_candidates_after(None, 8)?
+        .pop()
+        .context("the subject admitted a model child")?
+        .1;
     let event = InboxEvent {
         event_id: EntityId::new(),
         kind: InboxEventKind::Message,
@@ -873,54 +1440,150 @@ async fn interactive_input_yields_child_after_original_generation_and_settles_ca
         created_at: chrono::Utc::now(),
         source: "native-child".into(),
     };
-    assert_eq!(crate::loop_runner::yield_model_children_for_interactive_events(Some(&native), std::slice::from_ref(&background))?, 0);
-    assert_eq!(crate::loop_runner::yield_model_children_for_interactive_events(Some(&native), std::slice::from_ref(&event))?, 1);
-    assert_eq!(crate::loop_runner::yield_model_children_for_interactive_events(Some(&native), std::slice::from_ref(&event))?, 0);
-    let request_id = store.native_generation_yield_request(task.task_id)?
+    assert_eq!(
+        crate::loop_runner::yield_model_children_for_interactive_events(
+            Some(&native),
+            std::slice::from_ref(&background)
+        )?,
+        0
+    );
+    assert_eq!(
+        crate::loop_runner::yield_model_children_for_interactive_events(
+            Some(&native),
+            std::slice::from_ref(&event)
+        )?,
+        1
+    );
+    assert_eq!(
+        crate::loop_runner::yield_model_children_for_interactive_events(
+            Some(&native),
+            std::slice::from_ref(&event)
+        )?,
+        0
+    );
+    let request_id = store
+        .native_generation_yield_request(task.task_id)?
         .context("the interactive input created a yield request")?;
     assert!(store.external_task(task.task_id)?.abort_request.is_none());
-    assert_eq!(handle.active_count(), 1, "yield does not abandon the original provider waiter");
+    assert_eq!(
+        handle.active_count(),
+        1,
+        "yield does not abandon the original provider waiter"
+    );
     assert!(store.native_task_result(task.task_id)?.is_none());
-    release_tx.send(()).map_err(|error| anyhow::anyhow!("release the original provider request: {error:?}"))?;
-    assert!(server.await??, "the yielded child started another generation");
+    release_tx
+        .send(())
+        .map_err(|error| anyhow::anyhow!("release the original provider request: {error:?}"))?;
+    assert!(
+        server.await??,
+        "the yielded child started another generation"
+    );
     drive_until(
         &native,
-        || store.external_task(task.task_id).is_ok_and(|task| task.is_terminal()),
-        || format!("task={:?}", store.external_task(task.task_id).map(|task| task.state)),
-    ).await;
-    let result = store.native_task_result(task.task_id)?
+        || {
+            store
+                .external_task(task.task_id)
+                .is_ok_and(|task| task.is_terminal())
+        },
+        || {
+            format!(
+                "task={:?}",
+                store.external_task(task.task_id).map(|task| task.state)
+            )
+        },
+    )
+    .await;
+    let result = store
+        .native_task_result(task.task_id)?
         .context("the yielded child settled a terminal result")?;
     assert_eq!(result.outcome, TaskOutcome::Cancelled);
-    let value = result.result.context("the cancelled child retained its result payload")?;
+    let value = result
+        .result
+        .context("the cancelled child retained its result payload")?;
     assert_eq!(value["termination"], "cancelled");
     assert_eq!(value["steps"], 1);
-    assert_eq!(value["step_records"].as_array().context("step records are an array")?.len(), 1);
-    assert!(value["reserved_tokens"].as_u64().context("reserved tokens are numeric")? > 0);
-    assert_eq!(value["continuation"]["continue_task_id"], task.task_id.to_string());
+    assert_eq!(
+        value["step_records"]
+            .as_array()
+            .context("step records are an array")?
+            .len(),
+        1
+    );
+    assert!(
+        value["reserved_tokens"]
+            .as_u64()
+            .context("reserved tokens are numeric")?
+            > 0
+    );
+    assert_eq!(
+        value["continuation"]["continue_task_id"],
+        task.task_id.to_string()
+    );
     assert_eq!(value["continuation"]["owner_answer_required"], false);
-    assert_eq!(store.external_operation(result.operation_id)?.outcome, Some(OperationOutcome::Cancelled));
-    assert_eq!(store.external_operation_attempts(child_step(&store, task.task_id).operation_id)?.len(), 1);
-    assert_eq!(store.native_generation_yield_request(task.task_id)?, Some(request_id));
-    let policy = crate::interrupt_policy::InterruptPolicyConfig { stall_threshold: 1, policy_revision: 1 };
-    assert_eq!(crate::interrupt_policy::observe_and_propose(&store, Some(&handle), agent, policy)?, 1);
-    assert_eq!(crate::interrupt_policy::observe_and_propose(&store, Some(&handle), agent, policy)?, 0);
-    let events = store.pending_inbox_events(agent, 32)?.into_iter()
+    assert_eq!(
+        store.external_operation(result.operation_id)?.outcome,
+        Some(OperationOutcome::Cancelled)
+    );
+    assert_eq!(
+        store
+            .external_operation_attempts(child_step(&store, task.task_id).operation_id)?
+            .len(),
+        1
+    );
+    assert_eq!(
+        store.native_generation_yield_request(task.task_id)?,
+        Some(request_id)
+    );
+    let policy = crate::interrupt_policy::InterruptPolicyConfig {
+        stall_threshold: 1,
+        policy_revision: 1,
+    };
+    assert_eq!(
+        crate::interrupt_policy::observe_and_propose(&store, Some(&handle), agent, policy)?,
+        1
+    );
+    assert_eq!(
+        crate::interrupt_policy::observe_and_propose(&store, Some(&handle), agent, policy)?,
+        0
+    );
+    let events = store
+        .pending_inbox_events(agent, 32)?
+        .into_iter()
         .map(|(_, data)| serde_json::from_str::<InboxEvent>(&data))
         .collect::<Result<Vec<_>, _>>()?;
-    let stall = events.into_iter()
-        .find(|event| event.payload.get("kind").and_then(|value| value.as_str())
-            == Some(shenko_types::inbox::INTERRUPT_STALL_KIND))
+    let stall = events
+        .into_iter()
+        .find(|event| {
+            event.payload.get("kind").and_then(|value| value.as_str())
+                == Some(shenko_types::inbox::INTERRUPT_STALL_KIND)
+        })
         .context("the stalled child produces one merged policy suggestion")?;
     assert_eq!(stall.payload["task_id"], task.task_id.to_string());
     assert_eq!(stall.payload["interruptions"], 1);
-    assert!(stall.payload["replay_input_bytes"].as_u64().context("replay cost is numeric")? > 0);
+    assert!(
+        stall.payload["replay_input_bytes"]
+            .as_u64()
+            .context("replay cost is numeric")?
+            > 0
+    );
     native.close_and_join(0).await;
-    run.abort(); let _ = run.await;
-    drop(native); drop(subject); drop(store);
+    run.abort();
+    let _ = run.await;
+    drop(native);
+    drop(subject);
+    drop(store);
     let reopened = Store::open(dir.join("store.db"), dir.join("cas"))?;
-    assert_eq!(reopened.native_task_result(task.task_id)?
-        .context("the reopened store retains the cancelled result")?.outcome, TaskOutcome::Cancelled);
-    assert_eq!(reopened.native_generation_yield_request(task.task_id)?, Some(request_id));
+    assert_eq!(
+        reopened
+            .native_task_result(task.task_id)?
+            .context("the reopened store retains the cancelled result")?
+            .outcome,
+        TaskOutcome::Cancelled
+    );
+    assert_eq!(
+        reopened.native_generation_yield_request(task.task_id)?,
+        Some(request_id)
+    );
     Ok(())
 }
 
@@ -935,57 +1598,134 @@ async fn uncertain_child_restores_original_debt_and_never_redispatches() {
         drop(socket); // No provider-terminal evidence, not a rejection.
         (wire, listener)
     });
-    let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint.clone(), "subject-model".into()), 1).unwrap();
-    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
-    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let (broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint.clone(), "subject-model".into()),
+        1,
+    )
+    .unwrap();
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone());
+    let native = service(
+        &store,
+        handle.clone(),
+        subject.head.software_generation.clone(),
+    );
     let _publication = publish_service(&mut subject, &native);
-    commit_output(&store, &mut subject, 1, &[], &delegation("uncertain-child", "Keep uncertainty explicit.", "Review the supplied finite evidence.", 64)).await;
+    commit_output(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        &delegation(
+            "uncertain-child",
+            "Keep uncertainty explicit.",
+            "Review the supplied finite evidence.",
+            64,
+        ),
+    )
+    .await;
     let run = tokio::spawn(broker.run());
     native.run_once().await.unwrap();
-    let (wire, listener) = tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+    let (wire, listener) = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(wire["model"], "uncertain-child");
-    let task = store.native_task_candidates_after(None, 8).unwrap().pop().unwrap().1;
+    let task = store
+        .native_task_candidates_after(None, 8)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .1;
     let operation_id = child_step(&store, task.task_id).operation_id;
     drive_until(
         &native,
         || store.external_operation(operation_id).unwrap().state == OperationState::Reconciling,
-        || format!(
-            "operation={:?} attempts={:?}",
-            store.external_operation(operation_id).map(|row| row.state),
-            store.external_operation_attempts(operation_id).map(|rows| rows.len()),
-        ),
-    ).await;
+        || {
+            format!(
+                "operation={:?} attempts={:?}",
+                store.external_operation(operation_id).map(|row| row.state),
+                store
+                    .external_operation_attempts(operation_id)
+                    .map(|rows| rows.len()),
+            )
+        },
+    )
+    .await;
     let original = store.external_operation(operation_id).unwrap();
     let attempt = store.external_operation_attempt(operation_id).unwrap();
     assert_eq!(handle.active_count(), 1);
     native.close_and_join(0).await;
-    run.abort(); let _ = run.await;
-    drop(native); drop(subject); drop(store);
+    run.abort();
+    let _ = run.await;
+    drop(native);
+    drop(subject);
+    drop(store);
     let reopened = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
     reopened.start_subject_dispatcher().unwrap();
-    let (broker, recovered) = Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1).unwrap();
+    let (broker, recovered) =
+        Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)
+            .unwrap();
     let (head, _) = reopened.load_subject(agent).unwrap();
     let native = service(&reopened, recovered.clone(), head.software_generation);
-    assert_eq!(recovered.active_count(), 1, "debt is rebuilt before the broker starts");
+    assert_eq!(
+        recovered.active_count(),
+        1,
+        "debt is rebuilt before the broker starts"
+    );
     // Repeated reader construction/reconciliation must not double-charge it.
-    let _reader = ModelChildHandler::new(reopened.clone(), recovered.clone(), cordis_core::Context::new()).unwrap();
+    let _reader = ModelChildHandler::new(
+        reopened.clone(),
+        recovered.clone(),
+        cordis_core::Context::new(),
+    )
+    .unwrap();
     assert_eq!(recovered.active_count(), 1);
     let run = tokio::spawn(broker.run());
-    for _ in 0..4 { native.run_once().await.unwrap(); tokio::time::sleep(Duration::from_millis(5)).await; }
-    assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err(), "uncertain model send was replayed");
-    assert_eq!(reopened.external_operation(operation_id).unwrap().input_digest, original.input_digest);
-    assert_eq!(reopened.external_operation_attempt(operation_id).unwrap().attempt_id, attempt.attempt_id);
-    assert_eq!(reopened.external_operation_attempts(operation_id).unwrap().len(), 1);
+    for _ in 0..4 {
+        native.run_once().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err(),
+        "uncertain model send was replayed"
+    );
+    assert_eq!(
+        reopened
+            .external_operation(operation_id)
+            .unwrap()
+            .input_digest,
+        original.input_digest
+    );
+    assert_eq!(
+        reopened
+            .external_operation_attempt(operation_id)
+            .unwrap()
+            .attempt_id,
+        attempt.attempt_id
+    );
+    assert_eq!(
+        reopened
+            .external_operation_attempts(operation_id)
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(reopened.native_task_result(task.task_id).unwrap().is_none());
     assert_eq!(recovered.active_count(), 1);
-    run.abort(); let _ = run.await;
+    run.abort();
+    let _ = run.await;
 }
 
 /// Accepted child requests consume their own transient material before the
 /// provider answers. A replacement registry and a reopened Store must not
 /// revive an older step's material, nor hide newly prepared material.
 #[tokio::test]
-async fn child_contributions_survive_registry_replacement_and_reopen_without_reuse() -> anyhow::Result<()> {
+async fn child_contributions_survive_registry_replacement_and_reopen_without_reuse()
+-> anyhow::Result<()> {
     use shenko_context_policy::contribution::*;
     let (dir, store, agent) = fixture();
     store.start_subject_dispatcher().unwrap();
@@ -995,23 +1735,45 @@ async fn child_contributions_survive_registry_replacement_and_reopen_without_reu
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let mut release = Some(release_rx);
-        for text in ["[tool:fixture.missing:1] {}", "finished the finite observation"] {
+        for text in [
+            "[tool:fixture.missing:1] {}",
+            "finished the finite observation",
+        ] {
             let (mut socket, wire) = read_wire(&listener).await;
             wires_tx.send(wire).unwrap();
-            if let Some(release) = release.take() { release.await.unwrap(); }
+            if let Some(release) = release.take() {
+                release.await.unwrap();
+            }
             let raw = serde_json::json!({"choices":[{"message":{"role":"assistant","content":text},"finish_reason":"stop"}],
                 "usage":{"prompt_tokens":12,"completion_tokens":7}}).to_string();
             socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{raw}", raw.len()).as_bytes()).await.unwrap();
             socket.shutdown().await.unwrap();
         }
     });
-    let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint.clone(), "subject-model".into()), 1).unwrap();
-    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
+    let (broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint.clone(), "subject-model".into()),
+        1,
+    )
+    .unwrap();
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone());
     let supervisor = shenko_kernel::Supervisor::new(subject.head.software_generation.clone());
     let registry = Arc::new(ContributionRegistry::new());
-    let host = supervisor.spawn(ContributionHost, registry.clone()).await.unwrap();
-    let native = Arc::new(NativeChildService::new(store.clone(), subject.head.software_generation.clone()));
-    native.install(Arc::new(ModelChildHandler::new(store.clone(), handle.clone(), supervisor.context().clone()).unwrap())).unwrap();
+    let host = supervisor
+        .spawn(ContributionHost, registry.clone())
+        .await
+        .unwrap();
+    let native = Arc::new(NativeChildService::new(
+        store.clone(),
+        subject.head.software_generation.clone(),
+    ));
+    native
+        .install(Arc::new(
+            ModelChildHandler::new(store.clone(), handle.clone(), supervisor.context().clone())
+                .unwrap(),
+        ))
+        .unwrap();
     native.recover().unwrap();
     let _publication = publish_service(&mut subject, &native);
     commit_output(&store, &mut subject, 1, &[], &format!("[delegate] {}", serde_json::json!({
@@ -1019,56 +1781,148 @@ async fn child_contributions_survive_registry_replacement_and_reopen_without_reu
         "budget":{"max_steps":3,"max_total_tokens":192,"max_tool_calls":3},
         "tools":[{"kind":"fixture.missing","definition_version":1}]
     }))).await;
-    let task = store.native_task_candidates_after(None, 8).unwrap().pop().unwrap().1;
-    let scope = ContributionScope { scope_id: task.task_id, task_id: Some(task.task_id) };
+    let task = store
+        .native_task_candidates_after(None, 8)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .1;
+    let scope = ContributionScope {
+        scope_id: task.task_id,
+        task_id: Some(task.task_id),
+    };
     let text = "PRIVATE_CHILD_MATERIAL_ONCE";
     let item = ContextContribution {
-        key: "once".into(), slot: ContributionSlot::TransientReminder,
-        source: ContributionSource { plugin_id: EntityId::new(), plugin_version: "fixture/1".into(), artifact_digest: None, kind: ContributionKind::Reminder },
-        scope: scope.clone(), input_revision: "original".into(), lifetime: ContributionLifetime::ThisRequest,
-        required: true, budget_tokens: 32, tokens: 8,
-        data: store.cas.seal_object(&ContributionPayload::seal(text).unwrap(), "application/json", "fixture", "ContributionPayload", 1).unwrap().object,
+        key: "once".into(),
+        slot: ContributionSlot::TransientReminder,
+        source: ContributionSource {
+            plugin_id: EntityId::new(),
+            plugin_version: "fixture/1".into(),
+            artifact_digest: None,
+            kind: ContributionKind::Reminder,
+        },
+        scope: scope.clone(),
+        input_revision: "original".into(),
+        lifetime: ContributionLifetime::ThisRequest,
+        required: true,
+        budget_tokens: 32,
+        tokens: 8,
+        data: store
+            .cas
+            .seal_object(
+                &ContributionPayload::seal(text).unwrap(),
+                "application/json",
+                "fixture",
+                "ContributionPayload",
+                1,
+            )
+            .unwrap()
+            .object,
         prepared_at_ms: 1,
     };
     let publish = |registry: &ContributionRegistry, material: Vec<ContextContribution>| {
         let registration = registry.register_publisher(item.source.clone());
-        registry.publish(registry.begin_publication(registration, &scope).unwrap(), material).unwrap();
+        registry
+            .publish(
+                registry.begin_publication(registration, &scope).unwrap(),
+                material,
+            )
+            .unwrap();
     };
     publish(&registry, vec![item.clone()]);
     let run = tokio::spawn(broker.run());
     native.run_once().await.unwrap();
-    let first = tokio::time::timeout(Duration::from_secs(5), wires_rx.recv()).await.unwrap().unwrap();
-    assert_eq!(first["messages"].as_array().unwrap().iter().filter(|message| message["content"].as_str()
-        == Some("[prepared contributions]\nPRIVATE_CHILD_MATERIAL_ONCE")).count(), 1);
+    let first = tokio::time::timeout(Duration::from_secs(5), wires_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        first["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["content"].as_str()
+                == Some("[prepared contributions]\nPRIVATE_CHILD_MATERIAL_ONCE"))
+            .count(),
+        1
+    );
     let operation = child_step(&store, task.task_id);
-    let input: serde_json::Value = serde_json::from_slice(&store.cas.read_object(&operation.final_input_ref.digest).unwrap()).unwrap();
+    let input: serde_json::Value = serde_json::from_slice(
+        &store
+            .cas
+            .read_object(&operation.final_input_ref.digest)
+            .unwrap(),
+    )
+    .unwrap();
     let request_id: EntityId = serde_json::from_value(input["request_id"].clone()).unwrap();
-    let used = registry.usage(&request_id).expect("T1, not the provider answer, consumes material");
+    let used = registry
+        .usage(&request_id)
+        .expect("T1, not the provider answer, consumes material");
     assert_eq!(used.sent, vec![item.clone()]);
     assert_eq!(used.seal_digest, operation.final_input_ref.digest);
     assert!(store.native_task_result(task.task_id).unwrap().is_none());
 
     supervisor.uninstall(&host).await.unwrap();
     let replacement = Arc::new(ContributionRegistry::new());
-    supervisor.spawn(ContributionHost, replacement.clone()).await.unwrap();
+    supervisor
+        .spawn(ContributionHost, replacement.clone())
+        .await
+        .unwrap();
     let mut fresh = item.clone();
     fresh.key = "fresh".into();
     fresh.input_revision = "new observation".into();
-    fresh.data = store.cas.seal_object(&ContributionPayload::seal("FRESH_AFTER_REPLACEMENT").unwrap(), "application/json", "fixture", "ContributionPayload", 1).unwrap().object;
+    fresh.data = store
+        .cas
+        .seal_object(
+            &ContributionPayload::seal("FRESH_AFTER_REPLACEMENT").unwrap(),
+            "application/json",
+            "fixture",
+            "ContributionPayload",
+            1,
+        )
+        .unwrap()
+        .object;
     publish(&replacement, vec![item.clone(), fresh.clone()]);
     release_tx.send(()).unwrap();
-    drive_until(&native, || store.native_task_result(task.task_id).unwrap().is_some(),
-        || format!("attempts={:?}", store.external_task_operations(task.task_id, MODEL_CHILD_STEP_OPERATION).map(|rows| rows.len()))).await;
+    drive_until(
+        &native,
+        || store.native_task_result(task.task_id).unwrap().is_some(),
+        || {
+            format!(
+                "attempts={:?}",
+                store
+                    .external_task_operations(task.task_id, MODEL_CHILD_STEP_OPERATION)
+                    .map(|rows| rows.len())
+            )
+        },
+    )
+    .await;
     let second = wires_rx.recv().await.unwrap();
-    assert!(!second.to_string().contains(text), "an earlier request's material resurfaced");
-    assert!(second["messages"].as_array().unwrap().iter().any(|message| message["content"] == "[prepared contributions]\nFRESH_AFTER_REPLACEMENT"));
+    assert!(
+        !second.to_string().contains(text),
+        "an earlier request's material resurfaced"
+    );
+    assert!(
+        second["messages"].as_array().unwrap().iter().any(
+            |message| message["content"] == "[prepared contributions]\nFRESH_AFTER_REPLACEMENT"
+        )
+    );
     assert_eq!(replacement.usage(&request_id), Some(used));
     assert!(replacement.collect(&scope, 2).contributions.is_empty());
-    assert!(matches!(store.native_task_result(task.task_id).unwrap().unwrap().outcome, TaskOutcome::Succeeded));
+    assert!(matches!(
+        store
+            .native_task_result(task.task_id)
+            .unwrap()
+            .unwrap()
+            .outcome,
+        TaskOutcome::Succeeded
+    ));
     // The inspection trajectory reads the same run back from ledger facts:
     // both model steps in order with their sealed records, the tool call the
     // first step made, and the final answer.
-    let trajectory = store.task_trajectory(task.agent_id, task.task_id)?.context("the run has a trajectory")?;
+    let trajectory = store
+        .task_trajectory(task.agent_id, task.task_id)?
+        .context("the run has a trajectory")?;
     assert_eq!(trajectory.task.kind, crate::model_child::MODEL_CHILD_KIND);
     assert!(
         trajectory
@@ -1084,27 +1938,57 @@ async fn child_contributions_survive_registry_replacement_and_reopen_without_reu
         .filter(|operation| operation.operation_name == MODEL_CHILD_STEP_OPERATION)
         .collect();
     assert_eq!(steps.len(), 2, "{:?}", trajectory.operations);
-    let first = steps[0].record.as_ref().context("first step record is sealed")?;
-    assert_eq!(first["tool_calls"].as_array().map(Vec::len), Some(1), "{first}");
-    assert_eq!(steps[1].record.as_ref().context("second step record is sealed")?["text"], "finished the finite observation");
+    let first = steps[0]
+        .record
+        .as_ref()
+        .context("first step record is sealed")?;
+    assert_eq!(
+        first["tool_calls"].as_array().map(Vec::len),
+        Some(1),
+        "{first}"
+    );
+    assert_eq!(
+        steps[1]
+            .record
+            .as_ref()
+            .context("second step record is sealed")?["text"],
+        "finished the finite observation"
+    );
     server.await.unwrap();
     native.close_and_join(0).await;
-    drop(native); drop(subject);
-    run.abort(); let _ = run.await;
+    drop(native);
+    drop(subject);
+    run.abort();
+    let _ = run.await;
     drop(handle);
     supervisor.stop().await.unwrap();
     drop(store);
     let reopened = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
-    let (offline, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1).unwrap();
+    let (offline, handle) =
+        Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)
+            .unwrap();
     let context = cordis_core::Context::new();
     let restored = Arc::new(ContributionRegistry::new());
     context.provide(restored.clone()).unwrap();
     publish(&restored, vec![item.clone(), fresh]);
     let _reader = ModelChildHandler::new(reopened, handle, context).unwrap();
     assert!(restored.collect(&scope, 3).contributions.is_empty());
-    assert_eq!(restored.usages().iter().map(|usage| usage.sent.len()).sum::<usize>(), 2);
-    assert_eq!(restored.usage(&request_id).unwrap().sent, vec![item.clone()]);
-    assert_eq!(restored.usage(&request_id).unwrap().seal_digest, operation.final_input_ref.digest);
+    assert_eq!(
+        restored
+            .usages()
+            .iter()
+            .map(|usage| usage.sent.len())
+            .sum::<usize>(),
+        2
+    );
+    assert_eq!(
+        restored.usage(&request_id).unwrap().sent,
+        vec![item.clone()]
+    );
+    assert_eq!(
+        restored.usage(&request_id).unwrap().seal_digest,
+        operation.final_input_ref.digest
+    );
     drop(offline);
     Ok(())
 }
@@ -1114,28 +1998,60 @@ async fn child_contributions_survive_registry_replacement_and_reopen_without_reu
 #[tokio::test]
 async fn child_authored_budget_is_not_capped_by_defaults() {
     let (_dir, store, agent) = fixture();
-    let (_, handle) = Broker::with_local_provider(LocalModelProvider::new("http://127.0.0.1:1".into(), "subject-model".into()), 1).unwrap();
-    let output_budget = handle.binding().default_max_tokens().checked_add(1).unwrap();
-    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
-    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let (_, handle) = Broker::with_local_provider(
+        LocalModelProvider::new("http://127.0.0.1:1".into(), "subject-model".into()),
+        1,
+    )
+    .unwrap();
+    let output_budget = handle
+        .binding()
+        .default_max_tokens()
+        .checked_add(1)
+        .unwrap();
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone());
+    let native = service(
+        &store,
+        handle.clone(),
+        subject.head.software_generation.clone(),
+    );
     let _publication = publish_service(&mut subject, &native);
     subject.max_tokens = Some(32);
-    let stop = tokio_util::sync::CancellationToken::new(); stop.cancel();
+    let stop = tokio_util::sync::CancellationToken::new();
+    stop.cancel();
     execute_step(1, &[], &mut subject, &stop).await.unwrap();
-    let authored = format!("[delegate] {}", serde_json::json!({
-        "goal":"Finite task.", "system_prompt":"Independent semantic prompt.",
-        "model":"child", "max_tokens":output_budget,
-        "budget":{"max_steps":64,"max_tool_calls":64,"max_total_tokens":output_budget.checked_mul(64).unwrap()}
-    }));
+    let authored = format!(
+        "[delegate] {}",
+        serde_json::json!({
+            "goal":"Finite task.", "system_prompt":"Independent semantic prompt.",
+            "model":"child", "max_tokens":output_budget,
+            "budget":{"max_steps":64,"max_tool_calls":64,"max_total_tokens":output_budget.checked_mul(64).unwrap()}
+        })
+    );
     record_result(&store, &mut subject, &authored);
-    let committed = execute_step(1, &[], &mut subject, &tokio_util::sync::CancellationToken::new()).await.unwrap();
-    assert!(committed.is_some(), "the child's budget is not the delegating step's cap");
+    let committed = execute_step(
+        1,
+        &[],
+        &mut subject,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        committed.is_some(),
+        "the child's budget is not the delegating step's cap"
+    );
     assert_eq!(subject.head.committed_step_no, 1);
-    assert_eq!(store.native_task_candidates_after(None, 8).unwrap().len(), 1);
+    assert_eq!(
+        store.native_task_candidates_after(None, 8).unwrap().len(),
+        1
+    );
 }
 
 #[tokio::test]
-async fn cloud_child_t1_and_result_keep_the_selected_send_not_a_later_budget() -> anyhow::Result<()> {
+async fn cloud_child_t1_and_result_keep_the_selected_send_not_a_later_budget() -> anyhow::Result<()>
+{
     use shenko_broker::provider::AnthropicProvider;
     use shenko_quota::*;
     use shenko_store::external::InferenceSendBinding;
@@ -1165,106 +2081,253 @@ async fn cloud_child_t1_and_result_keep_the_selected_send_not_a_later_budget() -
         1,
     )
     .unwrap();
-    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
-    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone());
+    let native = service(
+        &store,
+        handle.clone(),
+        subject.head.software_generation.clone(),
+    );
     let _publication = publish_service(&mut subject, &native);
-    commit_output(&store, &mut subject, 1, &[], &delegation("cloud-child", "Independent finite reviewer.", "Review the supplied evidence.", 64)).await;
-    let task = store.native_task_candidates_after(None, 8).unwrap().pop().unwrap().1;
+    commit_output(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        &delegation(
+            "cloud-child",
+            "Independent finite reviewer.",
+            "Review the supplied evidence.",
+            64,
+        ),
+    )
+    .await;
+    let task = store
+        .native_task_candidates_after(None, 8)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .1;
     // Install the synthetic policy after the scripted parent result; that
     // fixture does not claim to perform a cloud subject inference under quota.
-    let window = |key: &str| WindowRef { provider_id: "anthropic".into(), account_scope_ref: "synthetic-child-quota".into(), window_key: key.into() };
+    let window = |key: &str| WindowRef {
+        provider_id: "anthropic".into(),
+        account_scope_ref: "synthetic-child-quota".into(),
+        window_key: key.into(),
+    };
     let costs = vec![
-        WindowCost { window: window("api:requests"), unit: "requests".into(), amount: Range::point(1.0).unwrap() },
-        WindowCost { window: window("api:tokens"), unit: "tokens".into(), amount: Range::point(64.0).unwrap() },
+        WindowCost {
+            window: window("api:requests"),
+            unit: "requests".into(),
+            amount: Range::point(1.0).unwrap(),
+        },
+        WindowCost {
+            window: window("api:tokens"),
+            unit: "tokens".into(),
+            amount: Range::point(64.0).unwrap(),
+        },
     ];
     let policy = QuotaPolicy {
-        policy_id: EntityId::new(), revision: 1,
-        profiles: vec![ModelProfile { profile_id: "cloud-child-profile".into(), model_ref: "cloud-child".into(), local: false,
-            effort_levels: vec![EffortLevel { effort: "high".into(), cost_per_request: costs.clone() }],
+        policy_id: EntityId::new(),
+        revision: 1,
+        profiles: vec![ModelProfile {
+            profile_id: "cloud-child-profile".into(),
+            model_ref: "cloud-child".into(),
+            local: false,
+            effort_levels: vec![EffortLevel {
+                effort: "high".into(),
+                cost_per_request: costs.clone(),
+            }],
             cost_per_request: costs,
             max_output_tokens: std::num::NonZeroU32::new(32),
-        }], assumptions: vec![], min_progress_per_hour: 0.0, switching_hysteresis: 0.0,
-        on_unknown: UnknownQuota::Block, allow_overage: false, spending_authority_ref: None,
-        decision_ttl: chrono::Duration::minutes(5), observation_sources: vec![SourceObservationPolicy {
-            source_kind: SourceKind::ApiHeaders, contract: None,
-            ttl: chrono::Duration::minutes(5), stale: StaleUse::Refuse,
         }],
-        objective: PolicyObjective::Balanced, target_utilization_range: None, planning_horizon: None,
-        emergency_reserve_by_window: Vec::new(), uncertainty_margin: None, admission_pacing: AdmissionPacing::default(),
+        assumptions: vec![],
+        min_progress_per_hour: 0.0,
+        switching_hysteresis: 0.0,
+        on_unknown: UnknownQuota::Block,
+        allow_overage: false,
+        spending_authority_ref: None,
+        decision_ttl: chrono::Duration::minutes(5),
+        observation_sources: vec![SourceObservationPolicy {
+            source_kind: SourceKind::ApiHeaders,
+            contract: None,
+            ttl: chrono::Duration::minutes(5),
+            stale: StaleUse::Refuse,
+        }],
+        objective: PolicyObjective::Balanced,
+        target_utilization_range: None,
+        planning_horizon: None,
+        emergency_reserve_by_window: Vec::new(),
+        uncertainty_margin: None,
+        admission_pacing: AdmissionPacing::default(),
     };
-    store.record_quota_policy(&policy, chrono::Utc::now()).unwrap();
-    let snapshot = from_api_headers(&ObservationContext {
-        provider_id: "anthropic".into(), account_scope_ref: "synthetic-child-quota".into(), source_version: None,
-        attribution: Attribution::Exclusive, observed_at: chrono::Utc::now(),
-    }, [
-        ("anthropic-ratelimit-requests-limit", "100"), ("anthropic-ratelimit-requests-remaining", "100"),
-        ("anthropic-ratelimit-requests-reset", "2099-01-01T00:00:00Z"),
-        ("anthropic-ratelimit-tokens-limit", "1000"), ("anthropic-ratelimit-tokens-remaining", "1000"),
-        ("anthropic-ratelimit-tokens-reset", "2099-01-01T00:00:00Z"),
-    ]);
+    store
+        .record_quota_policy(&policy, chrono::Utc::now())
+        .unwrap();
+    let snapshot = from_api_headers(
+        &ObservationContext {
+            provider_id: "anthropic".into(),
+            account_scope_ref: "synthetic-child-quota".into(),
+            source_version: None,
+            attribution: Attribution::Exclusive,
+            observed_at: chrono::Utc::now(),
+        },
+        [
+            ("anthropic-ratelimit-requests-limit", "100"),
+            ("anthropic-ratelimit-requests-remaining", "100"),
+            ("anthropic-ratelimit-requests-reset", "2099-01-01T00:00:00Z"),
+            ("anthropic-ratelimit-tokens-limit", "1000"),
+            ("anthropic-ratelimit-tokens-remaining", "1000"),
+            ("anthropic-ratelimit-tokens-reset", "2099-01-01T00:00:00Z"),
+        ],
+    );
     store.record_quota_snapshot(&snapshot).unwrap();
     let run = tokio::spawn(broker.run());
     native.run_once().await.unwrap();
-    let wire = tokio::time::timeout(Duration::from_secs(5), wire_rx).await.unwrap().unwrap();
+    let wire = tokio::time::timeout(Duration::from_secs(5), wire_rx)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(wire["model"], "cloud-child");
     assert_eq!(wire["max_tokens"], 32);
     assert_eq!(wire["output_config"]["effort"], "high");
-    assert!(wire["system"].as_str().unwrap().contains("Independent finite reviewer."));
+    assert!(
+        wire["system"]
+            .as_str()
+            .unwrap()
+            .contains("Independent finite reviewer.")
+    );
     let step = child_step(&store, task.task_id);
     let operation_id = step.operation_id;
     let operation = store.external_operation(operation_id).unwrap();
-    let frozen: serde_json::Value = serde_json::from_slice(&store.cas.read_object(&operation.final_input_ref.digest)?)?;
+    let frozen: serde_json::Value =
+        serde_json::from_slice(&store.cas.read_object(&operation.final_input_ref.digest)?)?;
     assert_eq!(operation.input_schema_version, 4);
     assert_eq!(frozen["max_tokens"], 32);
     assert_eq!(frozen["quota_selection"]["max_output_tokens"], 32);
-    assert_eq!(store.model_child_budget_usage(task.task_id)?.reserved_tokens, 32);
-    assert_eq!(frozen["quota_selection"]["profile_id"], "cloud-child-profile");
+    assert_eq!(
+        store
+            .model_child_budget_usage(task.task_id)?
+            .reserved_tokens,
+        32
+    );
+    assert_eq!(
+        frozen["quota_selection"]["profile_id"],
+        "cloud-child-profile"
+    );
     assert_eq!(frozen["quota_selection"]["effort"]["requested"], "high");
-    assert_eq!(frozen["payload"]["native_options"]["output_config"], wire["output_config"]);
+    assert_eq!(
+        frozen["payload"]["native_options"]["output_config"],
+        wire["output_config"]
+    );
     let attempt = store.external_operation_attempt(operation_id).unwrap();
-    let selected: InferenceSendBinding = serde_json::from_slice(&store.cas.read_object(&attempt.transport_ref.unwrap().digest).unwrap()).unwrap();
-    let send = selected.send_id.context("configured cloud quota must bind its exact send")?;
-    assert_eq!(store.quota_send_ids(selected.request_id).unwrap(), vec![(send, operation.prepared_commit.seq.0)]);
+    let selected: InferenceSendBinding = serde_json::from_slice(
+        &store
+            .cas
+            .read_object(&attempt.transport_ref.unwrap().digest)
+            .unwrap(),
+    )
+    .unwrap();
+    let send = selected
+        .send_id
+        .context("configured cloud quota must bind its exact send")?;
+    assert_eq!(
+        store.quota_send_ids(selected.request_id).unwrap(),
+        vec![(send, operation.prepared_commit.seq.0)]
+    );
 
     // A second budget is real durable state, but is not this wire's send.
     // Its later creation must not redirect E1 or settle somebody else's rows.
     let (_, decision) = store.latest_quota_decision().unwrap().unwrap();
     let later = EntityId::new();
     let availability = HashMap::from([("cloud-child-profile".into(), BackendState::Available)]);
-    let admission = match store.admit_quota_send(selected.request_id, &policy, &decision, later, &availability, chrono::Utc::now()).unwrap().outcome {
-        AdmissionOutcome::Quota(admission) | AdmissionOutcome::Existing { admission } if admission.state == AdmissionState::Admitted => admission,
+    let admission = match store
+        .admit_quota_send(
+            selected.request_id,
+            &policy,
+            &decision,
+            later,
+            &availability,
+            chrono::Utc::now(),
+        )
+        .unwrap()
+        .outcome
+    {
+        AdmissionOutcome::Quota(admission) | AdmissionOutcome::Existing { admission }
+            if admission.state == AdmissionState::Admitted =>
+        {
+            admission
+        }
         other => panic!("later synthetic budget was not admitted: {other:?}"),
     };
-    store.arm_quota_send(selected.request_id, &admission).unwrap();
-    release_tx.send(()).unwrap(); server.await??;
+    store
+        .arm_quota_send(selected.request_id, &admission)
+        .unwrap();
+    release_tx.send(()).unwrap();
+    server.await??;
     drive_until(
         &native,
         || store.native_task_result(task.task_id).unwrap().is_some(),
-        || format!(
-            "result_present={:?} attempts={:?}",
-            store.native_task_result(task.task_id).map(|row| row.is_some()),
-            store.external_operation_attempts(child_step(&store, task.task_id).operation_id).map(|rows| rows.len()),
-        ),
-    ).await;
+        || {
+            format!(
+                "result_present={:?} attempts={:?}",
+                store
+                    .native_task_result(task.task_id)
+                    .map(|row| row.is_some()),
+                store
+                    .external_operation_attempts(child_step(&store, task.task_id).operation_id)
+                    .map(|rows| rows.len()),
+            )
+        },
+    )
+    .await;
     let result = store.native_task_result(task.task_id).unwrap().unwrap();
     assert_eq!(result.result.as_ref().unwrap()["termination"], "completed");
-    assert!(result.result.as_ref().unwrap()["answer"].as_str().unwrap().contains("scripted quota-bound cloud result"));
-    let rows = store.quota_attempts("anthropic", "synthetic-child-quota").unwrap();
+    assert!(
+        result.result.as_ref().unwrap()["answer"]
+            .as_str()
+            .unwrap()
+            .contains("scripted quota-bound cloud result")
+    );
+    let rows = store
+        .quota_attempts("anthropic", "synthetic-child-quota")
+        .unwrap();
     assert_eq!(rows.len(), 4);
     for row in rows {
         if row.request_id == send {
             assert_eq!(row.billing, AttemptBilling::Settled);
-            assert_eq!(row.cost, Range::point(if row.window_key == "api:tokens" { 19.0 } else { 1.0 }).unwrap());
+            assert_eq!(
+                row.cost,
+                Range::point(if row.window_key == "api:tokens" {
+                    19.0
+                } else {
+                    1.0
+                })
+                .unwrap()
+            );
         } else {
             assert_eq!(row.request_id, later);
             assert_eq!(row.billing, AttemptBilling::Unknown);
         }
     }
-    assert!(store.quota_send_ids(selected.request_id).unwrap().contains(&(later, 0)));
-    assert_eq!(store.external_operation_attempts(operation_id).unwrap().len(), 1);
+    assert!(
+        store
+            .quota_send_ids(selected.request_id)
+            .unwrap()
+            .contains(&(later, 0))
+    );
+    assert_eq!(
+        store
+            .external_operation_attempts(operation_id)
+            .unwrap()
+            .len(),
+        1
+    );
     assert_eq!(handle.active_count(), 0);
     native.close_and_join(0).await;
-    run.abort(); let _ = run.await;
+    run.abort();
+    let _ = run.await;
     Ok(())
 }
 
@@ -1290,7 +2353,8 @@ async fn owner_message_reaches_a_running_child_and_is_settled_once() {
             let raw = serde_json::json!({
                 "choices":[{"message":{"role":"assistant","content":text},"finish_reason":"stop"}],
                 "usage":{"prompt_tokens":12,"completion_tokens":7},
-            }).to_string();
+            })
+            .to_string();
             socket
                 .write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{raw}", raw.len()).as_bytes())
                 .await
@@ -1298,11 +2362,19 @@ async fn owner_message_reaches_a_running_child_and_is_settled_once() {
             socket.shutdown().await.unwrap();
         }
     });
-    let (broker, handle) =
-        Broker::with_local_provider(LocalModelProvider::new(endpoint.clone(), "subject-model".into()), 1)
-            .unwrap();
-    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
-    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let (broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint.clone(), "subject-model".into()),
+        1,
+    )
+    .unwrap();
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone());
+    let native = service(
+        &store,
+        handle.clone(),
+        subject.head.software_generation.clone(),
+    );
     let _publication = publish_service(&mut subject, &native);
     commit_output(
         &store,
@@ -1317,7 +2389,12 @@ async fn owner_message_reaches_a_running_child_and_is_settled_once() {
         ),
     )
     .await;
-    let task = store.native_task_candidates_after(None, 8).unwrap().pop().unwrap().1;
+    let task = store
+        .native_task_candidates_after(None, 8)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .1;
     let run = tokio::spawn(broker.run());
     native.run_once().await.unwrap();
     let first = tokio::time::timeout(Duration::from_secs(5), wires_rx.recv())
@@ -1348,7 +2425,10 @@ async fn owner_message_reaches_a_running_child_and_is_settled_once() {
     assert_eq!(delivered.len(), 1, "one authored dialogue intent");
     let intent_id = delivered[0].intent_id;
     assert_eq!(delivered[0].step_id, step_id);
-    assert_eq!(delivered[0].state, "claimed", "delivered to a live endpoint");
+    assert_eq!(
+        delivered[0].state, "claimed",
+        "delivered to a live endpoint"
+    );
     assert_eq!(store.pending_child_dialogue(task.task_id).unwrap().len(), 1);
     assert!(
         store.native_task_result(task.task_id).unwrap().is_none(),
@@ -1365,7 +2445,9 @@ async fn owner_message_reaches_a_running_child_and_is_settled_once() {
                 store
                     .external_task_operations(task.task_id, MODEL_CHILD_STEP_OPERATION)
                     .map(|rows| rows.len()),
-                store.pending_child_dialogue(task.task_id).map(|rows| rows.len()),
+                store
+                    .pending_child_dialogue(task.task_id)
+                    .map(|rows| rows.len()),
             )
         },
     )
@@ -1400,21 +2482,47 @@ async fn owner_message_reaches_a_running_child_and_is_settled_once() {
         "settled",
         "the step that read the message settles the authored intent"
     );
-    assert!(store.pending_child_dialogue(task.task_id).unwrap().is_empty());
+    assert!(
+        store
+            .pending_child_dialogue(task.task_id)
+            .unwrap()
+            .is_empty()
+    );
     // The step that read the message sealed it together with its payload.
     let steps = store
         .external_task_operations(task.task_id, MODEL_CHILD_STEP_OPERATION)
         .unwrap();
     assert_eq!(steps.len(), 2);
-    let sealed: serde_json::Value =
-        serde_json::from_slice(&store.cas.read_object(&steps[1].final_input_ref.digest).unwrap()).unwrap();
+    let sealed: serde_json::Value = serde_json::from_slice(
+        &store
+            .cas
+            .read_object(&steps[1].final_input_ref.digest)
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(sealed["dialogue"][0]["message"], message);
-    assert_eq!(sealed["dialogue"][0]["intent_id"], serde_json::json!(intent_id));
-    assert_eq!(sealed["dialogue"][0]["target_task_id"], serde_json::json!(task.task_id));
-    let sealed_turn = &sealed["payload"]["messages"].as_array().unwrap().last().unwrap()["parts"][0];
+    assert_eq!(
+        sealed["dialogue"][0]["intent_id"],
+        serde_json::json!(intent_id)
+    );
+    assert_eq!(
+        sealed["dialogue"][0]["target_task_id"],
+        serde_json::json!(task.task_id)
+    );
+    let sealed_turn = &sealed["payload"]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["parts"][0];
     assert_eq!(sealed_turn["type"], "text");
     assert_eq!(sealed_turn["text"], serde_json::json!(turn));
-    assert_eq!(store.external_operation_attempts(steps[1].operation_id).unwrap().len(), 1);
+    assert_eq!(
+        store
+            .external_operation_attempts(steps[1].operation_id)
+            .unwrap()
+            .len(),
+        1
+    );
 
     native.close_and_join(0).await;
     drop(native);
@@ -1427,12 +2535,16 @@ async fn owner_message_reaches_a_running_child_and_is_settled_once() {
     let reopened = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
     reopened.start_subject_dispatcher().unwrap();
     assert_eq!(
-        reopened.committed_intents(Some("dialogue"), None, 8).unwrap()[0].state,
+        reopened
+            .committed_intents(Some("dialogue"), None, 8)
+            .unwrap()[0]
+            .state,
         "settled",
         "a restart must not re-admit an already settled delivery"
     );
     let (next, handle) =
-        Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1).unwrap();
+        Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)
+            .unwrap();
     let (head, _) = reopened.load_subject(agent).unwrap();
     let restored = service(&reopened, handle.clone(), head.software_generation);
     let broker_run = tokio::spawn(next.run());
@@ -1471,10 +2583,12 @@ async fn a_child_question_is_answered_by_the_same_discussion_after_reopen() -> a
         std::time::Duration::from_secs(180),
         a_child_question_is_answered_by_the_same_discussion_after_reopen_body(),
     )
-    .await.context("the child's question must be answered by the owner after reopen (issue #266)")?
+    .await
+    .context("the child's question must be answered by the owner after reopen (issue #266)")?
 }
 
-async fn a_child_question_is_answered_by_the_same_discussion_after_reopen_body() -> anyhow::Result<()> {
+async fn a_child_question_is_answered_by_the_same_discussion_after_reopen_body()
+-> anyhow::Result<()> {
     let (dir, store, agent) = fixture();
     store.start_subject_dispatcher().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1487,7 +2601,8 @@ async fn a_child_question_is_answered_by_the_same_discussion_after_reopen_body()
             let raw = serde_json::json!({
                 "choices":[{"message":{"role":"assistant","content":text},"finish_reason":"stop"}],
                 "usage":{"prompt_tokens":12,"completion_tokens":7},
-            }).to_string();
+            })
+            .to_string();
             socket
                 .write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{raw}", raw.len()).as_bytes())
                 .await
@@ -1495,11 +2610,19 @@ async fn a_child_question_is_answered_by_the_same_discussion_after_reopen_body()
             socket.shutdown().await.unwrap();
         }
     });
-    let (broker, handle) =
-        Broker::with_local_provider(LocalModelProvider::new(endpoint.clone(), "subject-model".into()), 1)
-            .unwrap();
-    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
-    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let (broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint.clone(), "subject-model".into()),
+        1,
+    )
+    .unwrap();
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone());
+    let native = service(
+        &store,
+        handle.clone(),
+        subject.head.software_generation.clone(),
+    );
     let _publication = publish_service(&mut subject, &native);
     let task = {
         commit_output(
@@ -1515,13 +2638,25 @@ async fn a_child_question_is_answered_by_the_same_discussion_after_reopen_body()
             ),
         )
         .await;
-        store.native_task_candidates_after(None, 8).unwrap().pop().unwrap().1
+        store
+            .native_task_candidates_after(None, 8)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1
     };
     let run = tokio::spawn(broker.run());
     drive_until(
         &native,
         || store.native_task_result(task.task_id).unwrap().is_some(),
-        || format!("candidates={:?}", store.native_task_candidates_after(None, 8).map(|rows| rows.len())),
+        || {
+            format!(
+                "candidates={:?}",
+                store
+                    .native_task_candidates_after(None, 8)
+                    .map(|rows| rows.len())
+            )
+        },
     )
     .await;
     let first = wires_rx.recv().await.unwrap();
@@ -1542,15 +2677,22 @@ async fn a_child_question_is_answered_by_the_same_discussion_after_reopen_body()
         "the answer may only spend what the question left"
     );
     assert_eq!(payload["steps"], 1, "the question ended the run");
-    assert!(wires_rx.try_recv().is_err(), "asking does not send a second generation");
+    assert!(
+        wires_rx.try_recv().is_err(),
+        "asking does not send a second generation"
+    );
     let question_step = child_step(&store, task.task_id);
     let question_attempt = store.external_operation_attempt(question_step.operation_id)?;
     let question_evidence = store.external_evidence(
-        question_attempt.final_receipt_id.context("question has its original E1")?,
+        question_attempt
+            .final_receipt_id
+            .context("question has its original E1")?,
     )?;
     let question_raw = store.cas.read_object(&question_evidence.raw_ref.digest)?;
     let question_input: serde_json::Value = serde_json::from_slice(
-        &store.cas.read_object(&question_step.final_input_ref.digest)?,
+        &store
+            .cas
+            .read_object(&question_step.final_input_ref.digest)?,
     )?;
 
     native.close_and_join(0).await;
@@ -1574,41 +2716,92 @@ async fn a_child_question_is_answered_by_the_same_discussion_after_reopen_body()
 
     // The owner answers the question it read: the continuation is the same
     // discussion, on the bounded remainder of the original run.
-    let (broker, handle) =
-        Broker::with_local_provider(LocalModelProvider::new(endpoint.clone(), "subject-model".into()), 1)
-            .unwrap();
-    let mut subject = state(reopened.clone(), agent).unwrap().with_broker(handle.clone());
-    let native = service(&reopened, handle.clone(), subject.head.software_generation.clone());
+    let (broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint.clone(), "subject-model".into()),
+        1,
+    )
+    .unwrap();
+    let mut subject = state(reopened.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone());
+    let native = service(
+        &reopened,
+        handle.clone(),
+        subject.head.software_generation.clone(),
+    );
     let _publication = publish_service(&mut subject, &native);
-    let continuation = format!("[delegate] {}", serde_json::json!({
-        "goal": "观察一次实验并交回结论。", "system_prompt": "只报告观察事实。",
-        "model": "question-child", "max_tokens": 64,
-        "budget": {"max_total_tokens": 448, "max_steps": 4, "max_tool_calls": 4},
-        "continue_task_id": task.task_id, "owner_answer": "数据集是 alpha。",
-    }));
+    let continuation = format!(
+        "[delegate] {}",
+        serde_json::json!({
+            "goal": "观察一次实验并交回结论。", "system_prompt": "只报告观察事实。",
+            "model": "question-child", "max_tokens": 64,
+            "budget": {"max_total_tokens": 448, "max_steps": 4, "max_tool_calls": 4},
+            "continue_task_id": task.task_id, "owner_answer": "数据集是 alpha。",
+        })
+    );
     let stop_before_generation = tokio_util::sync::CancellationToken::new();
     stop_before_generation.cancel();
     let question_id = shenko_types::ids::EntityId::derived(
         "shenko.model-child.subject-question",
         format!("{}:0", task.task_id).as_bytes(),
     );
-    let question = reopened.inbox_event_original(agent, question_id)?
+    let question = reopened
+        .inbox_event_original(agent, question_id)?
         .expect("the child's question is durable before the owner answers it");
     execute_step(2, &[question], &mut subject, &stop_before_generation).await?;
-    record_result(&reopened, &mut subject, &format!("{continuation}\n{continuation}"));
-    assert!(execute_step(2, &[], &mut subject, &tokio_util::sync::CancellationToken::new()).await?.is_none(),
-        "two continuations cannot both receive the same remainder");
-    assert_eq!(reopened.model_child_budget_usage(task.task_id)?.reserved_tokens, 64,
-        "rejected batch creates no partial transfer");
+    record_result(
+        &reopened,
+        &mut subject,
+        &format!("{continuation}\n{continuation}"),
+    );
+    assert!(
+        execute_step(
+            2,
+            &[],
+            &mut subject,
+            &tokio_util::sync::CancellationToken::new()
+        )
+        .await?
+        .is_none(),
+        "two continuations cannot both receive the same remainder"
+    );
+    assert_eq!(
+        reopened
+            .model_child_budget_usage(task.task_id)?
+            .reserved_tokens,
+        64,
+        "rejected batch creates no partial transfer"
+    );
     assert!(reopened.native_task_candidates_after(None, 8)?.is_empty());
     record_result(&reopened, &mut subject, &continuation);
-    execute_step(2, &[], &mut subject, &tokio_util::sync::CancellationToken::new()).await?
-        .context("one corrected continuation is atomically admitted")?;
-    assert_eq!(reopened.model_child_budget_usage(task.task_id)?.reserved_tokens, 512);
-    assert_eq!(reopened.model_child_budget_usage(task.task_id)?.reserved_tool_calls, 4);
+    execute_step(
+        2,
+        &[],
+        &mut subject,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await?
+    .context("one corrected continuation is atomically admitted")?;
+    assert_eq!(
+        reopened
+            .model_child_budget_usage(task.task_id)?
+            .reserved_tokens,
+        512
+    );
+    assert_eq!(
+        reopened
+            .model_child_budget_usage(task.task_id)?
+            .reserved_tool_calls,
+        4
+    );
     let reservation_reader = Store::open(dir.join("store.db"), dir.join("cas"))?;
-    assert_eq!(reservation_reader.model_child_continuation_remaining_budget(task.task_id)?.max_total_tokens, 0,
-        "restart retains the entire transfer before any new generation executes");
+    assert_eq!(
+        reservation_reader
+            .model_child_continuation_remaining_budget(task.task_id)?
+            .max_total_tokens,
+        0,
+        "restart retains the entire transfer before any new generation executes"
+    );
     drop(reservation_reader);
     let continued = reopened
         .native_task_candidates_after(None, 8)
@@ -1616,12 +2809,27 @@ async fn a_child_question_is_answered_by_the_same_discussion_after_reopen_body()
         .pop()
         .unwrap()
         .1;
-    assert_ne!(continued.task_id, task.task_id, "a continuation is its own finite run");
+    assert_ne!(
+        continued.task_id, task.task_id,
+        "a continuation is its own finite run"
+    );
     let run = tokio::spawn(broker.run());
     drive_until(
         &native,
-        || reopened.native_task_result(continued.task_id).unwrap().is_some(),
-        || format!("candidates={:?}", reopened.native_task_candidates_after(None, 8).map(|rows| rows.len())),
+        || {
+            reopened
+                .native_task_result(continued.task_id)
+                .unwrap()
+                .is_some()
+        },
+        || {
+            format!(
+                "candidates={:?}",
+                reopened
+                    .native_task_candidates_after(None, 8)
+                    .map(|rows| rows.len())
+            )
+        },
     )
     .await;
     let second = wires_rx.recv().await.unwrap();
@@ -1638,7 +2846,9 @@ async fn a_child_question_is_answered_by_the_same_discussion_after_reopen_body()
         "the continued discussion reads the question it asked: {rendered:?}"
     );
     assert!(
-        rendered.iter().any(|content| content == "[owner 回答]\n数据集是 alpha。"),
+        rendered
+            .iter()
+            .any(|content| content == "[owner 回答]\n数据集是 alpha。"),
         "the owner's own words are the next turn: {rendered:?}"
     );
     let answer_turn = rendered
@@ -1649,18 +2859,32 @@ async fn a_child_question_is_answered_by_the_same_discussion_after_reopen_body()
         .iter()
         .position(|content| content.contains("[ask] 要观察哪个数据集？"))
         .unwrap();
-    assert!(question_turn < answer_turn, "the answer follows the question it answers");
+    assert!(
+        question_turn < answer_turn,
+        "the answer follows the question it answers"
+    );
 
-    let settled = reopened.native_task_result(continued.task_id).unwrap().unwrap();
+    let settled = reopened
+        .native_task_result(continued.task_id)
+        .unwrap()
+        .unwrap();
     assert!(matches!(settled.outcome, TaskOutcome::Succeeded));
     let payload = settled.result.as_ref().unwrap();
     assert_eq!(payload["termination"], "completed");
     assert_eq!(payload["continued_from"], serde_json::json!(task.task_id));
     assert_eq!(payload["question"], serde_json::Value::Null);
     let step = child_step(&reopened, continued.task_id);
-    let sealed: serde_json::Value =
-        serde_json::from_slice(&reopened.cas.read_object(&step.final_input_ref.digest).unwrap()).unwrap();
-    assert_eq!(sealed["step_index"], 1, "the continuation continues the transcript");
+    let sealed: serde_json::Value = serde_json::from_slice(
+        &reopened
+            .cas
+            .read_object(&step.final_input_ref.digest)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        sealed["step_index"], 1,
+        "the continuation continues the transcript"
+    );
     assert_ne!(step.operation_id, question_step.operation_id);
     assert_ne!(sealed["request_id"], question_input["request_id"]);
     let continued_attempt = reopened.external_operation_attempt(step.operation_id)?;
@@ -1680,7 +2904,12 @@ async fn a_child_question_is_answered_by_the_same_discussion_after_reopen_body()
         serde_json::to_value(&question_evidence)?,
         "continuation preserves the original question E1"
     );
-    assert_eq!(reopened.cas.read_object(&question_evidence.raw_ref.digest)?, question_raw);
+    assert_eq!(
+        reopened
+            .cas
+            .read_object(&question_evidence.raw_ref.digest)?,
+        question_raw
+    );
     // The first run's step is never re-sent by the continuation.
     assert_eq!(
         reopened
@@ -1703,7 +2932,11 @@ async fn a_child_question_is_answered_by_the_same_discussion_after_reopen_body()
             .len(),
         1
     );
-    assert_eq!(handle.binding().model(), "subject-model", "child choices cannot mutate the subject binding");
+    assert_eq!(
+        handle.binding().model(),
+        "subject-model",
+        "child choices cannot mutate the subject binding"
+    );
 
     native.close_and_join(0).await;
     run.abort();
@@ -1730,11 +2963,14 @@ async fn a_child_question_is_delivered_to_the_subject_inbox() -> anyhow::Result<
         socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{raw}", raw.len()).as_bytes()).await.unwrap();
         socket.shutdown().await.unwrap();
     });
-    let (broker, handle) = Broker::with_local_provider(
-        LocalModelProvider::new(endpoint, "subject-model".into()), 1,
-    )?;
+    let (broker, handle) =
+        Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
     let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
-    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let native = service(
+        &store,
+        handle.clone(),
+        subject.head.software_generation.clone(),
+    );
     let _publication = publish_service(&mut subject, &native);
     let task = {
         commit_output(
@@ -1742,31 +2978,56 @@ async fn a_child_question_is_delivered_to_the_subject_inbox() -> anyhow::Result<
             &mut subject,
             1,
             &[],
-            &delegation("question-inbox-child", "只报告观察事实。", "观察一次实验并交回结论。", 64),
-        ).await;
-        store.native_task_candidates_after(None, 8)?.pop().unwrap().1
+            &delegation(
+                "question-inbox-child",
+                "只报告观察事实。",
+                "观察一次实验并交回结论。",
+                64,
+            ),
+        )
+        .await;
+        store
+            .native_task_candidates_after(None, 8)?
+            .pop()
+            .unwrap()
+            .1
     };
     let run = tokio::spawn(broker.run());
     drive_until(
         &native,
         || store.native_task_result(task.task_id).unwrap().is_some(),
-        || format!("candidates={:?}", store.native_task_candidates_after(None, 8).map(|rows| rows.len())),
-    ).await;
+        || {
+            format!(
+                "candidates={:?}",
+                store
+                    .native_task_candidates_after(None, 8)
+                    .map(|rows| rows.len())
+            )
+        },
+    )
+    .await;
     let wire = wire_rx.recv().await.unwrap();
     assert_eq!(wire["model"], "question-inbox-child");
     let result = store.native_task_result(task.task_id)?.unwrap();
-    assert_eq!(result.result.as_ref().unwrap()["termination"], "needs_decision");
+    assert_eq!(
+        result.result.as_ref().unwrap()["termination"],
+        "needs_decision"
+    );
     let question_id = shenko_types::ids::EntityId::derived(
         "shenko.model-child.subject-question",
         format!("{}:0", task.task_id).as_bytes(),
     );
-    let dialogue = store.inbox_event_original(agent, question_id)?
+    let dialogue = store
+        .inbox_event_original(agent, question_id)?
         .expect("the child's question is a durable subject inbox message");
     assert_eq!(dialogue.source, shenko_types::inbox::CHILD_DIALOGUE_SOURCE);
     assert_eq!(dialogue.payload["message"], "要观察哪个数据集？");
     assert_eq!(dialogue.payload["sender_task_id"], task.task_id.to_string());
     assert_eq!(dialogue.payload["state"], "delivered");
-    assert_eq!(dialogue.payload["state_history"], serde_json::json!(["received", "delivered"]));
+    assert_eq!(
+        dialogue.payload["state_history"],
+        serde_json::json!(["received", "delivered"])
+    );
     native.close_and_join(0).await;
     drop(native);
     drop(subject);
@@ -1804,7 +3065,11 @@ async fn decided_run_reopens_with_its_sealed_tell(needs_decision: bool) -> anyho
         let (mut socket, wire) = read_wire(&listener).await;
         sent.send(wire)?;
         release_rx.await?;
-        let question = if needs_decision { "[ask] Which source?\n" } else { "" };
+        let question = if needs_decision {
+            "[ask] Which source?\n"
+        } else {
+            ""
+        };
         let raw = serde_json::json!({
             "choices":[{"message":{"role":"assistant",
                 "content":format!("scripted answer for decided-child\n[tell:乙] sealed final observation\n{question}")},"finish_reason":"stop"}],
@@ -1817,13 +3082,21 @@ async fn decided_run_reopens_with_its_sealed_tell(needs_decision: bool) -> anyho
         sent.send(serde_json::json!({"unexpected":"second send"}))?;
         Ok::<(), anyhow::Error>(())
     });
-    let (broker, handle) =
-        Broker::with_local_provider(LocalModelProvider::new(endpoint.clone(), "subject-model".into()), 1)
-            .unwrap();
-    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle.clone());
-    let member = |model: &str, name: &str, goal: &str| format!("[delegate] {}",
-        serde_json::json!({"goal":goal,"system_prompt":"只报告观察事实。","model":model,
-            "max_tokens":64,"name":name,"team":"recovered observations"}));
+    let (broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint.clone(), "subject-model".into()),
+        1,
+    )
+    .unwrap();
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle.clone());
+    let member = |model: &str, name: &str, goal: &str| {
+        format!(
+            "[delegate] {}",
+            serde_json::json!({"goal":goal,"system_prompt":"只报告观察事实。","model":model,
+            "max_tokens":64,"name":name,"team":"recovered observations"})
+        )
+    };
     let handler = Arc::new(
         ModelChildHandler::new(store.clone(), handle.clone(), cordis_core::Context::new()).unwrap(),
     );
@@ -1839,18 +3112,29 @@ async fn decided_run_reopens_with_its_sealed_tell(needs_decision: bool) -> anyho
         &mut subject,
         1,
         &[],
-        &format!("{}\n{}", member("decided-child", "甲", "观察一次实验并交回结论。"),
-            member("receiving-peer", "乙", "接收甲的观察事实。")),
+        &format!(
+            "{}\n{}",
+            member("decided-child", "甲", "观察一次实验并交回结论。"),
+            member("receiving-peer", "乙", "接收甲的观察事实。")
+        ),
     )
     .await;
-    let tasks: Vec<_> = store.native_task_candidates_after(None, 8)?
-        .into_iter().map(|(_, task)| task).collect();
+    let tasks: Vec<_> = store
+        .native_task_candidates_after(None, 8)?
+        .into_iter()
+        .map(|(_, task)| task)
+        .collect();
     assert_eq!(tasks.len(), 2);
-    let task = tasks.iter().find(|task|
-        store.native_task_input(task).unwrap()["spec"]["name"] == "甲")
-        .context("the decision admitted the sending child")?.clone();
-    let peer = tasks.iter().find(|peer| peer.task_id != task.task_id)
-        .context("the same decision admitted its peer")?.clone();
+    let task = tasks
+        .iter()
+        .find(|task| store.native_task_input(task).unwrap()["spec"]["name"] == "甲")
+        .context("the decision admitted the sending child")?
+        .clone();
+    let peer = tasks
+        .iter()
+        .find(|peer| peer.task_id != task.task_id)
+        .context("the same decision admitted its peer")?
+        .clone();
     let implementation = offered_implementation(&native, crate::model_child::MODEL_CHILD_KIND);
     let claim = store
         .claim_native_task(task.task_id, implementation.clone(), false)
@@ -1899,8 +3183,13 @@ async fn decided_run_reopens_with_its_sealed_tell(needs_decision: bool) -> anyho
         let next_request = received.recv();
         futures::pin_mut!(next_request);
         match select(&mut execution, next_request).await {
-            Either::Left((result, _)) => panic!("the child ended before the provider answered: {result:?}"),
-            Either::Right((wire, _)) => assert_eq!(wire.expect("provider request channel closed")["model"], "decided-child"),
+            Either::Left((result, _)) => {
+                panic!("the child ended before the provider answered: {result:?}")
+            }
+            Either::Right((wire, _)) => assert_eq!(
+                wire.expect("provider request channel closed")["model"],
+                "decided-child"
+            ),
         }
     })
     .await
@@ -1923,8 +3212,10 @@ async fn decided_run_reopens_with_its_sealed_tell(needs_decision: bool) -> anyho
         "the run result must not exist yet"
     );
     let original_step = child_step(&store, task.task_id);
-    let original_receipt = store.external_operation_attempt(original_step.operation_id)?
-        .final_receipt_id.context("the broker durably retained the sealed final step")?;
+    let original_receipt = store
+        .external_operation_attempt(original_step.operation_id)?
+        .final_receipt_id
+        .context("the broker durably retained the sealed final step")?;
     assert!(store.peer_outbox(task.task_id)?.is_empty());
     assert!(store.pending_child_dialogue(peer.task_id)?.is_empty());
     drop(execution);
@@ -1940,12 +3231,14 @@ async fn decided_run_reopens_with_its_sealed_tell(needs_decision: bool) -> anyho
     let reopened = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
     reopened.start_subject_dispatcher().unwrap();
     let (broker, next) =
-        Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1).unwrap();
+        Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)
+            .unwrap();
     let (head, _) = reopened.load_subject(agent).unwrap();
     let restored = service(&reopened, next.clone(), head.software_generation);
     // Hold a real endpoint invocation while the sender recovers. The peer's
     // worker is not polled, so its inbox can be inspected before consumption.
-    let receiving = reopened.claim_native_task(peer.task_id, implementation, false)?
+    let receiving = reopened
+        .claim_native_task(peer.task_id, implementation, false)?
         .context("the peer owns a live invocation at recovery delivery")?;
     let broker_run = tokio::spawn(broker.run());
     drive_until(
@@ -1957,15 +3250,23 @@ async fn decided_run_reopens_with_its_sealed_tell(needs_decision: bool) -> anyho
                 reopened
                     .external_task_operations(task.task_id, MODEL_CHILD_STEP_OPERATION)
                     .map(|rows| rows.len()),
-                reopened.external_task(task.task_id).map(|task| format!("{:?}", task.state)),
+                reopened
+                    .external_task(task.task_id)
+                    .map(|task| format!("{:?}", task.state)),
             )
         },
     )
     .await;
     let result = reopened.native_task_result(task.task_id).unwrap().unwrap();
     assert!(matches!(result.outcome, TaskOutcome::Succeeded));
-    assert_eq!(result.result.as_ref().unwrap()["termination"],
-        if needs_decision { "needs_decision" } else { "completed" });
+    assert_eq!(
+        result.result.as_ref().unwrap()["termination"],
+        if needs_decision {
+            "needs_decision"
+        } else {
+            "completed"
+        }
+    );
     assert_eq!(
         result.result.as_ref().unwrap()["answer"],
         "scripted answer for decided-child\n"
@@ -1974,7 +3275,11 @@ async fn decided_run_reopens_with_its_sealed_tell(needs_decision: bool) -> anyho
         assert_eq!(result.result.as_ref().unwrap()["question"], "Which source?");
     }
     let outbox = reopened.peer_outbox(task.task_id)?;
-    assert_eq!(outbox.len(), 1, "the final step's tell is settled before returning");
+    assert_eq!(
+        outbox.len(),
+        1,
+        "the final step's tell is settled before returning"
+    );
     assert_eq!(outbox[0].state, "delivered");
     assert_eq!(outbox[0].recipient_task_id, Some(peer.task_id));
     let inbox = reopened.pending_child_dialogue(peer.task_id)?;
@@ -1983,20 +3288,38 @@ async fn decided_run_reopens_with_its_sealed_tell(needs_decision: bool) -> anyho
     assert_eq!(inbox[0].message, "sealed final observation");
     assert_eq!(inbox[0].sender_step_id, original_step.operation_id);
     assert_eq!(inbox[0].sender_task_id, Some(task.task_id));
-    assert_eq!(inbox[0].target_invocation_id, Some(receiving.invocation.invocation_id));
-    assert_eq!(reopened.consume_child_dialogue(peer.task_id, &[outbox[0].message_id])?, 1);
+    assert_eq!(
+        inbox[0].target_invocation_id,
+        Some(receiving.invocation.invocation_id)
+    );
+    assert_eq!(
+        reopened.consume_child_dialogue(peer.task_id, &[outbox[0].message_id])?,
+        1
+    );
     let replay = shenko_store::child::PeerMessage {
-        message_id: outbox[0].message_id, sender_task_id: task.task_id, sender_name: "甲".into(),
-        sender_operation_id: original_step.operation_id, step_index: 0, to: "乙".into(),
-        recipient_task_id: Some(peer.task_id), unresolved_reason: None,
+        message_id: outbox[0].message_id,
+        sender_task_id: task.task_id,
+        sender_name: "甲".into(),
+        sender_operation_id: original_step.operation_id,
+        step_index: 0,
+        to: "乙".into(),
+        recipient_task_id: Some(peer.task_id),
+        unresolved_reason: None,
         message: "sealed final observation".into(),
     };
     let before_replay = reopened.current_commit_seq()?;
-    assert_eq!(reopened.deliver_peer_dialogue(&claim.invocation, &replay)?, outbox[0]);
+    assert_eq!(
+        reopened.deliver_peer_dialogue(&claim.invocation, &replay)?,
+        outbox[0]
+    );
     assert_eq!(reopened.current_commit_seq()?, before_replay);
     assert!(reopened.pending_child_dialogue(peer.task_id)?.is_empty());
-    assert_eq!(reopened.external_operation_attempt(original_step.operation_id)?.final_receipt_id,
-        Some(original_receipt));
+    assert_eq!(
+        reopened
+            .external_operation_attempt(original_step.operation_id)?
+            .final_receipt_id,
+        Some(original_receipt)
+    );
     assert_eq!(
         reopened
             .external_task_operations(task.task_id, MODEL_CHILD_STEP_OPERATION)
@@ -2056,7 +3379,8 @@ async fn a_nested_child_cannot_widen_its_parents_granted_tools() -> anyhow::Resu
             let raw = serde_json::json!({
                 "choices":[{"message":{"role":"assistant","content":text},"finish_reason":"stop"}],
                 "usage":{"prompt_tokens":12,"completion_tokens":7},
-            }).to_string();
+            })
+            .to_string();
             socket
                 .write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{raw}", raw.len()).as_bytes())
                 .await?;
@@ -2064,11 +3388,16 @@ async fn a_nested_child_cannot_widen_its_parents_granted_tools() -> anyhow::Resu
         }
         Ok::<(), anyhow::Error>(())
     });
-    let (broker, handle) =
-        Broker::with_local_provider(LocalModelProvider::new(endpoint.clone(), "subject-model".into()), 1)
-            ?;
+    let (broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint.clone(), "subject-model".into()),
+        1,
+    )?;
     let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
-    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let native = service(
+        &store,
+        handle.clone(),
+        subject.head.software_generation.clone(),
+    );
     let _publication = publish_service(&mut subject, &native);
     commit_output(
         &store,
@@ -2090,18 +3419,34 @@ async fn a_nested_child_cannot_widen_its_parents_granted_tools() -> anyhow::Resu
         ),
     )
     .await;
-    let task = store.native_task_candidates_after(None, 8)?.pop()
-        .context("the delegation creates the parent child task")?.1;
+    let task = store
+        .native_task_candidates_after(None, 8)?
+        .pop()
+        .context("the delegation creates the parent child task")?
+        .1;
     let run = tokio::spawn(broker.run());
     drive_until(
         &native,
         || store.native_task_result(task.task_id).unwrap().is_some(),
-        || format!("steps={:?}", store.external_task_operations(task.task_id, MODEL_CHILD_STEP_OPERATION).map(|rows| rows.len())),
+        || {
+            format!(
+                "steps={:?}",
+                store
+                    .external_task_operations(task.task_id, MODEL_CHILD_STEP_OPERATION)
+                    .map(|rows| rows.len())
+            )
+        },
     )
     .await;
-    let first = wires_rx.recv().await.context("the parent child sends its first model step")?;
+    let first = wires_rx
+        .recv()
+        .await
+        .context("the parent child sends its first model step")?;
     assert_eq!(first["model"], "narrowing-child");
-    let second = wires_rx.recv().await.context("the parent child reads the nested delegation refusal")?;
+    let second = wires_rx
+        .recv()
+        .await
+        .context("the parent child reads the nested delegation refusal")?;
     let rendered: Vec<String> = second["messages"]
         .as_array()
         .context("the second model request has a message array")?
@@ -2118,10 +3463,20 @@ async fn a_nested_child_cannot_widen_its_parents_granted_tools() -> anyhow::Resu
     );
     assert!(refusal.contains("fixture.not_granted:1"));
     // No nested run exists at all: the widening was refused before execution.
-    let result = store.native_task_result(task.task_id)?.context("the parent child has a settled result")?;
-    assert_eq!(result.result.as_ref().context("the settled parent child retains its result payload")?["termination"], "completed");
+    let result = store
+        .native_task_result(task.task_id)?
+        .context("the parent child has a settled result")?;
     assert_eq!(
-        store.external_task_operations(task.task_id, MODEL_CHILD_STEP_OPERATION)?.len(),
+        result
+            .result
+            .as_ref()
+            .context("the settled parent child retains its result payload")?["termination"],
+        "completed"
+    );
+    assert_eq!(
+        store
+            .external_task_operations(task.task_id, MODEL_CHILD_STEP_OPERATION)?
+            .len(),
         2
     );
     // The parent subject-root task and this child exist; a refused widening
@@ -2132,7 +3487,10 @@ async fn a_nested_child_cannot_widen_its_parents_granted_tools() -> anyhow::Resu
         .into_iter()
         .filter(|recent| recent.task_id != task.task_id.to_string() && recent.task_id != parent)
         .count();
-    assert_eq!(children, 0, "a refused nested delegation creates no child task at all");
+    assert_eq!(
+        children, 0,
+        "a refused nested delegation creates no child task at all"
+    );
     native.close_and_join(0).await;
     run.abort();
     let _ = run.await;
@@ -2237,7 +3595,11 @@ async fn team_members_talk_directly_and_share_one_prompt_prefix() {
         labels,
         [
             ("乙".into(), "核对组".into(), "复核甲的检查结果。".into()),
-            ("甲".into(), "核对组".into(), "检查 alpha 数据集的缺失值。".into()),
+            (
+                "甲".into(),
+                "核对组".into(),
+                "检查 alpha 数据集的缺失值。".into()
+            ),
         ],
         "the task list names each member from its frozen input"
     );
@@ -2361,7 +3723,8 @@ async fn team_members_talk_directly_and_share_one_prompt_prefix() {
 /// must read. The scripted provider exercises the real parser, native T1/E1
 /// and next HTTP payload without claiming a real-model behavior result.
 #[tokio::test]
-async fn unresolved_tool_e1_reaches_the_next_child_wire_without_t2_or_replay() -> anyhow::Result<()> {
+async fn unresolved_tool_e1_reaches_the_next_child_wire_without_t2_or_replay() -> anyhow::Result<()>
+{
     use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
     use shenko_store::child::{NATIVE_OPERATION_ID, memo_uuid};
     use shenko_types::{
@@ -2395,7 +3758,10 @@ async fn unresolved_tool_e1_reaches_the_next_child_wire_without_t2_or_replay() -
             })
         }
 
-        async fn execute(&self, invocation: NativeTaskInvocation) -> anyhow::Result<OperationRecord> {
+        async fn execute(
+            &self,
+            invocation: NativeTaskInvocation,
+        ) -> anyhow::Result<OperationRecord> {
             let descriptor = self.descriptor()?;
             let version = descriptor.implementation();
             let input = invocation.task.input_ref.clone();
@@ -2452,42 +3818,63 @@ async fn unresolved_tool_e1_reaches_the_next_child_wire_without_t2_or_replay() -
                 final_receipt_id: None,
             };
             if let Some(original) = self.store.arm_native_operation_for_dispatch(
-                &invocation.task_invocation, &mut operation, &mut attempt,
+                &invocation.task_invocation,
+                &mut operation,
+                &mut attempt,
             )? {
                 return Ok(original);
             }
             self.executions.fetch_add(1, Ordering::SeqCst);
-            let raw = self.store.cas.seal_object(
-                &serde_json::to_vec(&serde_json::json!({"acknowledgement":"lost","request":invocation.input}))?,
-                "application/json", "fixture", "unsettled-raw", 1,
-            )?.object;
+            let raw = self
+                .store
+                .cas
+                .seal_object(
+                    &serde_json::to_vec(
+                        &serde_json::json!({"acknowledgement":"lost","request":invocation.input}),
+                    )?,
+                    "application/json",
+                    "fixture",
+                    "unsettled-raw",
+                    1,
+                )?
+                .object;
             // The normalized payload deliberately has no raw reference: the
             // runtime must project the receipt's own reference alongside it.
             let normalized = self.store.cas.seal_object(
                 &serde_json::to_vec(&serde_json::json!({"status":"unknown","code":"effect_unresolved","message":MESSAGE}))?,
                 "application/json", "fixture", "unsettled-normalized", 1,
             )?.object;
-            self.store.record_external_evidence(operation.operation_id, attempt.attempt_id, EvidenceReceipt {
-                record_schema_version: 1,
-                receipt_id: EntityId::new(),
-                operation_id: Some(operation.operation_id),
-                attempt_id: Some(attempt.attempt_id),
-                source_id: "fixture.unsettled".into(),
-                source_instance_id: attempt.node_id.to_string(),
-                source_event_key: None,
-                producer_epoch: Some(attempt.epoch.0),
-                producer_schema_version: Some("1".into()),
-                raw_ref: raw,
-                decoder_ref: Some(version),
-                decode_status: DecodeStatus::Decoded,
-                observation_level: None,
-                normalized_ref: Some(normalized),
-                observed_at: Some(chrono::Utc::now()),
-                received_commit: operation.prepared_commit,
-            }, None, EffectStatus::Unknown)
+            self.store.record_external_evidence(
+                operation.operation_id,
+                attempt.attempt_id,
+                EvidenceReceipt {
+                    record_schema_version: 1,
+                    receipt_id: EntityId::new(),
+                    operation_id: Some(operation.operation_id),
+                    attempt_id: Some(attempt.attempt_id),
+                    source_id: "fixture.unsettled".into(),
+                    source_instance_id: attempt.node_id.to_string(),
+                    source_event_key: None,
+                    producer_epoch: Some(attempt.epoch.0),
+                    producer_schema_version: Some("1".into()),
+                    raw_ref: raw,
+                    decoder_ref: Some(version),
+                    decode_status: DecodeStatus::Decoded,
+                    observation_level: None,
+                    normalized_ref: Some(normalized),
+                    observed_at: Some(chrono::Utc::now()),
+                    received_commit: operation.prepared_commit,
+                },
+                None,
+                EffectStatus::Unknown,
+            )
         }
 
-        async fn reconcile(&self, task: &TaskRecord, operation_id: EntityId) -> anyhow::Result<OperationRecord> {
+        async fn reconcile(
+            &self,
+            task: &TaskRecord,
+            operation_id: EntityId,
+        ) -> anyhow::Result<OperationRecord> {
             let original = self.store.external_operation(operation_id)?;
             anyhow::ensure!(original.task_id == task.task_id, "wrong fixture operation");
             Ok(original)
@@ -2500,19 +3887,24 @@ async fn unresolved_tool_e1_reaches_the_next_child_wire_without_t2_or_replay() -
     let endpoint = format!("http://{}", listener.local_addr()?);
     let (wires_tx, mut wires_rx) = tokio::sync::mpsc::unbounded_channel();
     let server = tokio::spawn(async move {
-        for text in ["[tool:fixture.unsettled:1] {\"payload\":\"one attempt\"}", "The original effect remains unknown."] {
+        for text in [
+            "[tool:fixture.unsettled:1] {\"payload\":\"one attempt\"}",
+            "The original effect remains unknown.",
+        ] {
             let (mut socket, wire) = read_wire(&listener).await;
             wires_tx.send(wire)?;
             let raw = serde_json::json!({
                 "choices":[{"message":{"role":"assistant","content":text},"finish_reason":"stop"}],
                 "usage":{"prompt_tokens":12,"completion_tokens":7},
-            }).to_string();
+            })
+            .to_string();
             socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{raw}", raw.len()).as_bytes()).await?;
             socket.shutdown().await?;
         }
         Ok::<(), anyhow::Error>(())
     });
-    let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
+    let (broker, handle) =
+        Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
     let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
     let native = service(&store, handle, subject.head.software_generation.clone());
     let _publication = publish_service(&mut subject, &native);
@@ -2522,52 +3914,108 @@ async fn unresolved_tool_e1_reaches_the_next_child_wire_without_t2_or_replay() -
         "budget":{"max_steps":3,"max_total_tokens":192,"max_tool_calls":3},
         "tools":[{"kind":"fixture.unsettled","definition_version":1}]
     }))).await;
-    let task = store.native_task_candidates_after(None, 8)?.pop()
-        .context("the subject admitted the finite child")?.1;
-    let tool = Arc::new(UnsettledTool { store: store.clone(), plugin_id: EntityId::new(), executions: AtomicUsize::new(0) });
+    let task = store
+        .native_task_candidates_after(None, 8)?
+        .pop()
+        .context("the subject admitted the finite child")?
+        .1;
+    let tool = Arc::new(UnsettledTool {
+        store: store.clone(),
+        plugin_id: EntityId::new(),
+        executions: AtomicUsize::new(0),
+    });
     native.install(tool.clone())?;
     let run = tokio::spawn(broker.run());
-    drive_until(&native,
-        || matches!(store.external_task(task.task_id).unwrap().state, TaskState::Completing { .. }),
-        || format!("child={:?}", store.external_task(task.task_id).map(|task| task.state)),
-    ).await;
+    drive_until(
+        &native,
+        || {
+            matches!(
+                store.external_task(task.task_id).unwrap().state,
+                TaskState::Completing { .. }
+            )
+        },
+        || {
+            format!(
+                "child={:?}",
+                store.external_task(task.task_id).map(|task| task.state)
+            )
+        },
+    )
+    .await;
     server.await??;
-    let first = wires_rx.recv().await.context("the first child request reached the provider")?;
-    assert!(first["messages"][0]["content"].as_str().unwrap()
-        .contains("- fixture.unsettled v1：Return one original unresolved observation."));
-    let second = wires_rx.recv().await.context("the next child request reached the provider")?;
-    let feedback = second["messages"].as_array().context("the second wire has messages")?
-        .iter().filter_map(|message| message["content"].as_str())
+    let first = wires_rx
+        .recv()
+        .await
+        .context("the first child request reached the provider")?;
+    assert!(
+        first["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("- fixture.unsettled v1：Return one original unresolved observation.")
+    );
+    let second = wires_rx
+        .recv()
+        .await
+        .context("the next child request reached the provider")?;
+    let feedback = second["messages"]
+        .as_array()
+        .context("the second wire has messages")?
+        .iter()
+        .filter_map(|message| message["content"].as_str())
         .find(|text| text.starts_with("[tool_result:fixture.unsettled:1]"))
         .context("the next model input contains the tool observation")?;
-    assert!(feedback.contains(MESSAGE), "the next model step lost the original E1 diagnostic: {feedback}");
-    let projected: serde_json::Value = serde_json::from_str(feedback
-        .strip_prefix("[tool_result:fixture.unsettled:1] unknown ")
-        .context("an observation without T2 must remain unknown")?)?;
-    let tool_task = store.native_task_candidates_after(None, 8)?.into_iter()
+    assert!(
+        feedback.contains(MESSAGE),
+        "the next model step lost the original E1 diagnostic: {feedback}"
+    );
+    let projected: serde_json::Value = serde_json::from_str(
+        feedback
+            .strip_prefix("[tool_result:fixture.unsettled:1] unknown ")
+            .context("an observation without T2 must remain unknown")?,
+    )?;
+    let tool_task = store
+        .native_task_candidates_after(None, 8)?
+        .into_iter()
         .find(|(_, task)| task.kind == "fixture.unsettled")
-        .context("the original unresolved tool subtask remains durable")?.1;
-    let operation_id = memo_uuid(&tool_task, NATIVE_OPERATION_ID).context("the subtask binds its original operation")?;
+        .context("the original unresolved tool subtask remains durable")?
+        .1;
+    let operation_id = memo_uuid(&tool_task, NATIVE_OPERATION_ID)
+        .context("the subtask binds its original operation")?;
     let operation = store.external_operation(operation_id)?;
     let attempt = store.external_operation_attempt(operation_id)?;
-    let receipt = store.external_evidence(attempt.final_receipt_id.context("the attempt retained its E1")?)?;
+    let receipt = store.external_evidence(
+        attempt
+            .final_receipt_id
+            .context("the attempt retained its E1")?,
+    )?;
     assert_eq!(projected["operation_id"], serde_json::json!(operation_id));
-    assert_eq!(projected["evidence_ref"], serde_json::to_value(&receipt.raw_ref)?);
+    assert_eq!(
+        projected["evidence_ref"],
+        serde_json::to_value(&receipt.raw_ref)?
+    );
     assert_eq!(projected["result"]["code"], "effect_unresolved");
     assert_eq!(projected["result"]["message"], MESSAGE);
     assert_eq!(operation.state, OperationState::Reconciling);
     assert_eq!(operation.outcome, None);
     assert_eq!(operation.effect_status, EffectStatus::Unknown);
     assert!(store.native_task_result(tool_task.task_id)?.is_none());
-    assert!(store.native_task_result(task.task_id)?.is_none(), "the unresolved owned tool still prevents parent T2");
+    assert!(
+        store.native_task_result(task.task_id)?.is_none(),
+        "the unresolved owned tool still prevents parent T2"
+    );
     assert_eq!(tool.executions.load(Ordering::SeqCst), 1);
     assert_eq!(store.external_operation_attempts(operation_id)?.len(), 1);
     assert_eq!(store.external_operation_evidence(operation_id)?.len(), 1);
     let next_step = child_step(&store, task.task_id);
-    let frozen: serde_json::Value = serde_json::from_slice(&store.cas.read_object(&next_step.final_input_ref.digest)?)?;
+    let frozen: serde_json::Value =
+        serde_json::from_slice(&store.cas.read_object(&next_step.final_input_ref.digest)?)?;
     assert_eq!(frozen["step_index"], 1);
-    assert!(frozen["payload"]["messages"].to_string().contains(MESSAGE), "the sent E1 projection is sealed with the next step");
+    assert!(
+        frozen["payload"]["messages"].to_string().contains(MESSAGE),
+        "the sent E1 projection is sealed with the next step"
+    );
     native.close_and_join(0).await;
-    run.abort(); let _ = run.await;
+    run.abort();
+    let _ = run.await;
     Ok(())
 }
