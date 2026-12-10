@@ -43,6 +43,7 @@ fn fixture_selected_input(root: &Path, request: &serde_json::Value)
     struct Input {
         step_id: EntityId,
         events: Vec<InboxEvent>,
+        provider_binding: Option<shenko_broker::request::ProviderBinding>,
         payload: InferencePayload,
     }
     let mut directories = vec![(root.to_owned(), 0)];
@@ -77,23 +78,21 @@ fn fixture_selected_input(root: &Path, request: &serde_json::Value)
                 && Digest::blake3(&bytes) == reference.digest, "fixture S0 identity mismatch");
             let input: Input = serde_json::from_slice(&bytes)?;
             ensure!(input.step_id == step.step_id, "fixture S0 belongs to a different step");
-            let mut messages = Vec::new();
-            if !input.payload.system_prompt.is_empty() {
-                messages.push(serde_json::json!({
-                    "role": "system", "content": input.payload.system_prompt,
-                }));
-            }
-            for message in input.payload.messages {
-                let mut content = String::new();
-                for part in message.parts {
-                    let shenko_broker::request::InferencePart::Text { text } = part else {
-                        bail!("the cognition fixture expects a text-only sealed request");
-                    };
-                    content.push_str(&text);
+            let profile = match input.provider_binding {
+                Some(shenko_broker::request::ProviderBinding::Local { base_url, model, .. }) => {
+                    LocalModelProvider::new(base_url, model).profile().clone()
                 }
-                messages.push(serde_json::json!({"role": message.role, "content": content}));
-            }
-            if request["messages"] == serde_json::json!(messages) {
+                Some(shenko_broker::request::ProviderBinding::Profile { profile, .. }) => profile,
+                Some(binding) => bail!("unsupported fixture provider binding: {binding:?}"),
+                None => bail!("fixture S0 has no provider binding"),
+            };
+            let projected = shenko_broker::compat::wire::project_request(
+                &profile,
+                &input.payload,
+                request["model"].as_str().context("fixture request model missing")?,
+                request["stream"] == true,
+            )?;
+            if projected.body["messages"] == request["messages"] {
                 ensure!(selected.is_none(), "fixture wire request matches more than one S0");
                 selected = Some((directory.clone(), input.events));
             }

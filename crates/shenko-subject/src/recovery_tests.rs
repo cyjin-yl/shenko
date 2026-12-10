@@ -8507,7 +8507,7 @@ async fn the_shipped_frame_seed_is_the_prompt_prefix_of_a_fresh_subject() {
         decision,
         CapabilityDecision::Installed {
             unit_id: "subject.frame".into(),
-            revision: "0.2.0".into(),
+            revision: seed.revision.clone(),
             body: seed.body.clone(),
         },
         "the hook decision identifies the installed seed, not the compiled fallback"

@@ -267,6 +267,18 @@ impl Observer {
                         let original = logs.join("inference-cancelled.txt");
                         if !original.exists() { fs::write(original, ending)?; }
                         inference_closed.send(ending)?;
+                    } else if headers.starts_with("GET /metrics ") {
+                        // This journey isolates request recovery, not the
+                        // broker's unknown-capacity cautious startup. Publish
+                        // real KV geometry so the recovered Unknown charge does
+                        // not turn the fixture into a permanent one-slot domain.
+                        let body = concat!(
+                            "# HELP vllm:cache_config_info Information of the LLMEngine CacheConfig\n",
+                            "# TYPE vllm:cache_config_info gauge\n",
+                            "vllm:cache_config_info{block_size=\"16\",enable_prefix_caching=\"True\",num_gpu_blocks=\"1024\"} 1.0\n",
+                        );
+                        let response = format!("HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                        stream.write_all(response.as_bytes())?;
                     } else {
                         stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")?;
                     }

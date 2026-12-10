@@ -2152,18 +2152,16 @@ mod file_boundary_tests {
             let agent = init_test_subject(&store)?;
             let (_head, mut step) = store.load_subject(agent)?;
             let frozen_s0 = json!({
-                "schema_version": 15,
+                "schema_version": 18,
                 "step_id": step.step_id,
                 "step_no": 1,
                 "events": [],
                 "identity_provider_revision": "shenko.identity/default@1",
-                "identity": {
-                    "revision": 2,
-                    "source": { "subject": { "step_no": 1 } }
-                },
+                "identity": null,
                 "payload": {
                     "system_prompt": "Core 主体自修改认知单元",
-                    "messages": [{ "role": "user", "parts": [{ "text": "没有新的外部输入，继续观察" }] }]
+                    "messages": [{ "role": "user", "parts": [{ "type": "text", "text": "没有新的外部输入，继续观察" }] }],
+                    "tools": []
                 },
                 "context": {"payload_layout": {"history_message_count": 0, "idle_message_count": 1,
                     "system_sections": [

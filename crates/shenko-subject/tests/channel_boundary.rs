@@ -283,6 +283,7 @@ fn stub_registry() -> ChannelRegistry {
 fn qq_group_target(id: &str) -> PublicationTarget {
     PublicationTarget::new(QQ_CHANNEL_ID, "group", id, "qq:10000")
         .with_scope(None, Some(id.to_string()))
+        .with_message_reference(None)
 }
 
 /// Registry-driven decode: the send tool of a registered channel offers only
@@ -331,6 +332,7 @@ fn registered_and_unknown_reply_kinds() {
         target,
         &PublicationTarget::new(QQ_CHANNEL_ID, "private", "9", "qq:10000")
             .with_scope(None, Some("9".to_string()))
+            .with_message_reference(None)
     );
 
     for audience in ["bogus", "matrix"] {

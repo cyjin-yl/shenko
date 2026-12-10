@@ -602,7 +602,7 @@ fn staged_events(body: &[u8]) -> BTreeSet<EntityId> {
     if let Some(messages) = request["messages"].as_array() {
         for message in messages.iter().rev().take_while(|message| message["role"] != "assistant") {
             if message["role"] == "user" {
-                walk_strings(&message["parts"], &mut texts);
+                walk_strings(&message["content"], &mut texts);
             }
         }
     }
