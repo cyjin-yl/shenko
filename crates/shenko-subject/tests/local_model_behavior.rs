@@ -166,6 +166,7 @@ async fn judge_backlog_reply(
     provider: &LocalModelProvider,
     identity: &IdentityService,
     messages: &[InferenceMessage],
+    raw: &str,
     parsed: &ParsedOutput,
     rubric: &str,
 ) -> Result<(), String> {
@@ -231,13 +232,11 @@ async fn judge_backlog_reply(
         Ok(())
     } else if judged.controls.len() == 1 && verdicts.as_slice() == ["FAIL"] {
         Err(format!(
-            "backlog rubric rejected the parsed reply: {}",
-            replies[0]
+            "backlog rubric rejected the parsed reply: {raw}"
         ))
     } else {
         Err(format!(
-            "backlog rubric did not submit one typed PASS/FAIL control: {answer}; subject reply: {}",
-            replies[0]
+            "backlog rubric did not submit one typed PASS/FAIL control: {answer}; subject reply: {raw}"
         ))
     }
 }
@@ -613,7 +612,7 @@ async fn local_model_follows_the_shipped_control_protocol() {
                             if let Err(error) = protocol {
                                 Err(error)
                             } else if let Some(rubric) = scenario.rubric {
-                                judge_backlog_reply(&provider, &identity, &messages, &parsed, rubric).await
+                                judge_backlog_reply(&provider, &identity, &messages, &answer, &parsed, rubric).await
                             } else {
                                 Ok(())
                             }
