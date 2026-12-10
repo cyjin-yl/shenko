@@ -409,10 +409,16 @@ fn remember_text_is_exactly(
             _ => None,
         })
         .collect();
-    if remembered.len() != 1 || parsed.controls.len() != 1 {
+    let disposed = parsed
+        .controls
+        .iter()
+        .filter(|control| matches!(control.action, OutputAction::Dispose { .. }))
+        .count();
+    if remembered.len() != 1 || disposed > 1 || parsed.controls.len() != 1 + disposed {
         return Err(format!(
-            "expected exactly one parsed remember action and no other controls, found {} remember and {} total controls: {raw}",
+            "expected exactly one parsed remember action and at most one dispose action, found {} remember, {} dispose, and {} total controls: {raw}",
             remembered.len(),
+            disposed,
             parsed.controls.len()
         ));
     }
@@ -1119,7 +1125,104 @@ async fn local_model_follows_the_shipped_native_tool_protocol() {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_address_text, selected_scenarios};
+    use super::{default_address_text, remember_text_is_exactly, selected_scenarios};
+    use shenko_types::ids::EntityId;
+    use shenko_types::object::{Digest, ObjectRef, SchemaRef};
+    use shenko_types::output::{OutputAction, OutputControl, ParsedOutput, PublicationTarget};
+    use shenko_types::subject::{Disposition, DispositionSpec};
+
+    fn parsed_with(actions: Vec<OutputAction>) -> ParsedOutput {
+        ParsedOutput {
+            direct_input_ids: Vec::new(),
+            schema_version: 3,
+            step_id: EntityId::new(),
+            raw_ref: ObjectRef {
+                digest: Digest::blake3(b"raw"),
+                bytes: 3,
+                media_type: "text/plain".into(),
+                store_namespace: "test".into(),
+                locator: "raw".into(),
+                codec: SchemaRef {
+                    name: "test".into(),
+                    major: 1,
+                    digest: Digest::blake3(b"schema"),
+                },
+            },
+            text: String::new(),
+            controls: actions
+                .into_iter()
+                .map(|action| OutputControl {
+                    action_id: EntityId::new(),
+                    spans: Vec::new(),
+                    tool_call: None,
+                    action,
+                })
+                .collect(),
+        }
+    }
+
+    fn remember(text: &str) -> OutputAction {
+        OutputAction::Remember {
+            text: text.into(),
+            supersedes_entry_id: None,
+            knowledge_kind: None,
+            applicability: None,
+            sources: Vec::new(),
+        }
+    }
+
+    fn dispose() -> OutputAction {
+        OutputAction::Dispose {
+            spec: DispositionSpec {
+                event_id: EntityId::new(),
+                disposition: Disposition::Acknowledged,
+                reason: None,
+                priority: None,
+                review_after: None,
+            },
+        }
+    }
+
+    #[test]
+    fn time_remember_allows_one_parser_validated_dispose() {
+        let parsed = parsed_with(vec![
+            remember("当前 UTC 时间是 2026-12-10 20:16。"),
+            dispose(),
+        ]);
+        remember_text_is_exactly("当前 UTC 时间是 2026-12-10 20:16。", "", &parsed).unwrap();
+    }
+
+    #[test]
+    fn time_remember_still_rejects_wrong_text_and_non_dispose_controls() {
+        let expected = "当前 UTC 时间是 2026-12-10 20:16。";
+        let wrong = parsed_with(vec![remember("当前 UTC 时间是 2026-12-10 17:16。")]);
+        assert!(remember_text_is_exactly(expected, "", &wrong).is_err());
+
+        let extra_remember = parsed_with(vec![remember(expected), remember(expected)]);
+        assert!(remember_text_is_exactly(expected, "", &extra_remember).is_err());
+
+        let reply = parsed_with(vec![
+            remember(expected),
+            OutputAction::Reply {
+                target: PublicationTarget::new("qq", "private", "10001", "qq:10000")
+                    .with_scope(None, Some("10001".into()))
+                    .with_message_reference(None),
+                text: "hello".into(),
+            },
+        ]);
+        assert!(remember_text_is_exactly(expected, "", &reply).is_err());
+
+        let other = parsed_with(vec![
+            remember(expected),
+            OutputAction::ToolError {
+                reason: "not a time action".into(),
+            },
+        ]);
+        assert!(remember_text_is_exactly(expected, "", &other).is_err());
+
+        let two_disposes = parsed_with(vec![remember(expected), dispose(), dispose()]);
+        assert!(remember_text_is_exactly(expected, "", &two_disposes).is_err());
+    }
 
     #[test]
     fn scenario_filter_selects_only_named_scenarios() {
