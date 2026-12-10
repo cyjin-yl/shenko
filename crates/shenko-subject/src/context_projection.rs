@@ -1169,7 +1169,7 @@ fn project_payload(
                         "[runtime tool_call call_id={call_id} tool={tool} args_ref={args_ref} ledger_status={status:?}]\n{}", item.text)),
                     ItemKind::ToolResult { call_id, status } => (
                         "user",
-                        runtime_tool_result_message(call_id, status, &item.text),
+                        runtime_tool_result_message(call_id, &status, &item.text),
                     ),
                     ItemKind::Other { event_type, role } => {
                         let native_role = if role == "assistant" { "assistant" } else { "user" };
