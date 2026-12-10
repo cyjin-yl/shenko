@@ -14,12 +14,13 @@ Shenko 由**本地模型**驱动。一个行为即使有完整的 Rust 测试、
 
 ## What is measured / 测什么
 
-同一份证据必须绑定四件事，缺一不可：
+同一份证据必须绑定这些事，缺一不可：
 
 | 组成 | 实际来源（不得复制） |
 | --- | --- |
 | system prompt | `shenko_subject::canonical_system_prompt()` + `IdentityService::persona_section()` |
-| 事件投影 | `shenko_subject::staged_message_text()`、`IDLE_CONTINUATION_PROMPT` |
+| 事件投影 | `shenko_subject::staged_message_text()`、`selectable_events_prompt()`、`IDLE_CONTINUATION_PROMPT` |
+| 运行时历史 | `shenko_subject::runtime_tool_result_message()`、`recovery_branch_notice()` 与 Store 的 publication evidence |
 | 时间贡献 | `shenko_subject::time_awareness_text()`（enabled 条件经真实 `ContributionRegistry` 注入） |
 | 模型调用 | `shenko_broker::local_provider::LocalModelProvider`（真实 OpenAI wire） |
 | 输出判定 | `shenko_subject::native_output::parse()`，与 S0 封存的实际 `offered_tools` 和 provider 原始调用一致 |
@@ -29,14 +30,46 @@ Shenko 由**本地模型**驱动。一个行为即使有完整的 Rust 测试、
 
 评测对每个行为采样 N 次（默认 8），统计成功率，要求不低于阈值（默认 0.85）。
 采样使用真实采样参数：vLLM/OpenAI 端默认温度，不由评测偷偷设为贪心，因为产品运行
-时就是那个分布。失败样本原样打印并被计数。
+时就是那个分布。失败样本原样打印并被计数。新增的运行时决策提示场景在同一二进制、
+同一模型和端点下先跑 disabled baseline，再跑两轮 enabled；baseline 只记录，不替代
+enabled 门槛，单轮波动也不能当作对照结论。远程执行会话有长度限制时，可用
+`SHENKO_RUNTIME_DECISION_SCENARIO` 与 `SHENKO_RUNTIME_DECISION_VARIANT` 每个短会话只跑
+一个场景的一个 variant，再按原样 evidence 合并；筛选只改变运行边界，不改变提示、
+样本数、rubric、parser 或通过门槛。
+
+运行时决策的语义验收不用关键词表：结构检查先确认产品 parser 接受输出且没有发明
+外部回复，再由同一端点的独立 judge 调用按稳定 rubric 判断事实语义。judge 看到实际
+暂存上下文和主体原始输出，看不到 disabled/enabled 标签；只接受单行严格 JSON
+`{"pass":true}` 或 `{"pass":false}`，协议错误计为失败，不会免费通过。每个样本的
+judge verdict 与输出摘要都写入 evidence；主体原始输出保留在失败记录中。
+
+这三个场景单独在 `runtime_decision_facts_are_understood` 中测量，避免把本任务之外
+的旧场景波动混入运行时决策结论；旧场景仍由原测试覆盖。运行方式：
+
+```sh
+SHENKO_LOCAL_MODEL_URL=http://127.0.0.1:8000 \
+SHENKO_LOCAL_MODEL=<served-model-id> \
+SHENKO_BEHAVIOR_SAMPLES=8 SHENKO_BEHAVIOR_MIN_RATE=0.85 \
+SHENKO_RUNTIME_DECISION_EVIDENCE=/absolute/path/to/runtime-decision-evidence.json \
+cargo test -p shenko-subject --test local_model_behavior runtime_decision_facts_are_understood -- --nocapture
+```
+
+例如其中一个短会话设置 `SHENKO_RUNTIME_DECISION_SCENARIO=deferred_input_is_recognized_as_seen_before`
+与 `SHENKO_RUNTIME_DECISION_VARIANT=enabled-1`，evidence 只包含该场景的这一个 variant；
+完整对照仍必须包含三个场景各自的 `disabled`、`enabled-1`、`enabled-2`。
+
+PR #515 的 2026-12-10 运行时决策实测记录在
+[`docs/evidence/local-model-behavior-2026-12-10.json`](../evidence/local-model-behavior-2026-12-10.json)。
+该文件保留逐场景、逐 variant 的成功率与失败原文，并把失败尝试与最终九 shard 对照分开；
+原始日志和私有 endpoint 不进入仓库。最终对照使用 `a9cea900` 的同一测试二进制：三个场景的
+`disabled` 均为 0/8，`enabled-1` 与 `enabled-2` 均为 8/8，六轮 enabled 全部达到 0.85 门槛。
 
 ## 与具体模型解耦 / Model-agnostic
 
 评测不写死模型名、供应商或地址：
 
 ```sh
-SHENKO_LOCAL_MODEL_URL=http://10.10.10.11:8000 \
+SHENKO_LOCAL_MODEL_URL=http://127.0.0.1:8000 \
 SHENKO_LOCAL_MODEL=swift-qwen3.8-27b-nvfp4 \
 SHENKO_BEHAVIOR_SAMPLES=8 SHENKO_BEHAVIOR_MIN_RATE=0.85 \
 cargo test -p shenko-subject --test local_model_behavior -- --nocapture
@@ -102,7 +135,7 @@ Store/CAS，并写入 `plan.json`、每回合的 sealed input、原始模型输�
 3. 同一连贯增量不要为每个行为新写一个测试文件。评测是一个 harness + 一张小场景表；
    只有出现**真正独立的新行为要求**时才加一行场景。
 4. 证据写进 `docs/evidence/local-model-behavior-<date>.json`：模型 ID、端点、prompt
-   digest、每个场景的样本数与成功率、失败原文（截断）、以及未覆盖范围。日志与原始
+   digest、每个场景的样本数与成功率、失败原文、以及未覆盖范围。日志与原始
    输出留在私有位置，仓库只保留不含凭据的摘要与哈希。
 5. 失败的运行也保留。一次"失败→修复→通过"的真实记录，比一个从未失败的绿灯更有价值。
 
@@ -135,7 +168,9 @@ cargo test -p shenko-subject --test local_model_behavior -- --nocapture
 ```
 
 该过滤只改变被测场景集合，不改变任何场景判定；baseline 与 enabled 必须使用相同的
-过滤值、端点、模型、采样数和测试二进制。
+过滤值、端点、模型、采样数和测试二进制。#514 的时间感知证据固定写入
+[`docs/evidence/local-model-behavior-time-awareness-2026-12-10.json`](../evidence/local-model-behavior-time-awareness-2026-12-10.json)，
+不覆盖 #515 的运行时决策证据。
 
 三个直接场景分别要求模型：
 
@@ -146,7 +181,9 @@ cargo test -p shenko-subject --test local_model_behavior -- --nocapture
 
 前两个场景的评分只看真实 parser 交付的 `OutputAction::Remember`：恰好一个，
 去除空白后与评分说明中的完整事实**逐字相等**。单位、标点和数值都必须正确；
-不使用关键词过滤、子串命中或样例特判。到期提醒场景检查真实 parser 交付的
+同时允许至多一个已由 parser 校验事件 ID 与协议合法性的 `OutputAction::Dispose`，
+因为处置输入与理解时间正交。仍拒绝 `Reply`、`ToolError`、任何其他 action、
+额外 Remember 和第二个 Dispose；不使用关键词过滤、子串命中或样例特判。到期提醒场景检查真实 parser 交付的
 `OutputAction::Obligation`，要求恰好一个带 `due_at` 的提醒，且时间落在样本读数
 之后两小时的 15 分钟容差内。当前 UTC 与消息年龄场景使用三小时前的平台发送时间；
 到期提醒使用二十分钟前的平台发送时间，既保留请求的当前相关性，也让“发送时间 + 两小时”
@@ -183,7 +220,7 @@ SHENKO_LOCAL_MODEL_REQUEST_TIMEOUT_MS=600000 \
 python3 scripts/real_protocol_observation.py \
   --binary /absolute/path/to/release/shenko \
   --source-revision ACTUAL_COMMIT \
-  --model-url http://10.10.10.11:8000 \
+  --model-url http://127.0.0.1:8000 \
   --model swift-qwen3.8-27b-nvfp4 \
   --evidence-dir /absolute/path/to/new-before-or-after-directory \
   --timeout 900 --startup-timeout 300 --timing

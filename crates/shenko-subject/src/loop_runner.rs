@@ -583,6 +583,11 @@ pub fn restore_inference_accounting(store: &Arc<shenko_store::Store>, agent_id: 
 /// explicit system no-decision reason: the harness never presumes the subject
 /// acknowledged or ignored an input it never spoke about, and the input stays
 /// pending for review. An authored disposition always wins.
+/// The reason the runtime writes when a selected event was left without a
+/// disposition. The projection recognises it to tell the subject that a
+/// returning event was deferred by the system, not by the subject.
+pub(crate) const AUTO_DEFER_REASON: &str = "本轮未明确处置；系统保留待复查，未推定主体决定忽略";
+
 fn dispositions_for_events(
     events: &[InboxEvent],
     authored: &mut std::collections::HashMap<EntityId, EventDisposition>,
@@ -596,7 +601,7 @@ fn dispositions_for_events(
                 .unwrap_or(EventDisposition {
                     event_id: event.event_id.clone(),
                     disposition: Disposition::Deferred,
-                    reason: Some("本轮未明确处置；系统保留待复查，未推定主体决定忽略".to_string()),
+                    reason: Some(AUTO_DEFER_REASON.to_string()),
                     priority: None,
                     review_after: auto_defer_review_after,
                 })
@@ -1210,6 +1215,10 @@ async fn run_subject_loop_owned(
     // durable journal fact. A retry streak is a degradation the subject can
     // read; each individual pacing interval is not a new fact.
     let mut retry_journaled = false;
+    // The open retry streak: when it began, the last cause and the attempt
+    // count. Only its first retry is journaled while it lasts; when the step
+    // finally commits, the subject is told it was late and why.
+    let mut retry_streak: Option<(chrono::DateTime<chrono::Utc>, String, usize)> = None;
     let mut retry_state_error = None;
     let result = loop {
         if cancel.is_cancelled() {
@@ -1399,6 +1408,7 @@ async fn run_subject_loop_owned(
         }
         // Execute one subject step (S0 → AwaitingModel → Committed)
         let retry_seal_at_entry = state.step.retry_reason_ref.clone();
+        let executed_step_id = state.step.step_id;
         let outcome = execute_step_with_hooks(seq, &events, &mut state, &cancel, hooks_ref.as_ref()).await;
         // The DURABLE step state decides continuation, not the error text. A
         // retry-pending step whose sealed evidence permits another attempt is
@@ -1410,6 +1420,9 @@ async fn run_subject_loop_owned(
         let retry = match retry_continuation(&mut state, retry_seal_at_entry.as_ref()) {
             Ok(retry) => retry,
             Err(unreadable) => {
+                journal_retry_settlement(
+                    &state, seq, executed_step_id, &outcome, retry_streak.take(),
+                );
                 break Err(match outcome {
                     Err(primary) => {
                         // A failed recovery read supplements the original
@@ -1427,6 +1440,9 @@ async fn run_subject_loop_owned(
             // keeps the original request and its unknown debt; falling
             // through would arm a second request for the same sealed step.
             RetryDecision::Stopped(fault) => {
+                journal_retry_settlement(
+                    &state, seq, executed_step_id, &outcome, retry_streak.take(),
+                );
                 break Err(match outcome {
                     Err(primary) => {
                         retry_state_error = Some(("retry stopped by sealed evidence", fault));
@@ -1441,6 +1457,8 @@ async fn run_subject_loop_owned(
                 Err(error) => error.to_string(),
                 Ok(_) => "recorded retry evidence scheduled another attempt".to_string(),
             };
+            let started = retry_streak.as_ref().map_or_else(chrono::Utc::now, |streak| streak.0);
+            retry_streak = Some((started, reason.clone(), attempts));
             if !retry_journaled {
                 retry_journaled = true;
                 state.store.journal_runtime_error(
@@ -1467,12 +1485,18 @@ async fn run_subject_loop_owned(
                 "durable retry pending; continuing the same sealed subject step"
             );
             tokio::select! {
-                _ = cancel.cancelled() => break Ok(()),
+                _ = cancel.cancelled() => {
+                    journal_retry_settlement(
+                        &state, seq, executed_step_id, &outcome, retry_streak.take(),
+                    );
+                    break Ok(());
+                }
                 _ = tokio::time::sleep(pacing) => {}
             }
             continue;
         }
         retry_journaled = false;
+        journal_retry_settlement(&state, seq, executed_step_id, &outcome, retry_streak.take());
         if let Err(error) = outcome {
             // 失败或结果未知后关闭本运行器；不能在旧内存状态中造一个新步骤。
             break Err(error);
@@ -1506,6 +1530,102 @@ async fn run_subject_loop_owned(
     if !retain_inbox { state.inbox.close().await; }
     info!("subject loop terminated");
     result
+}
+
+/// 记录重试的封存步骤如何结束。只有 execute 返回的真实 CommitRef，或持久
+/// head 精确推进到该 step，才能证明已提交；`Ok(None)` 和未提交的错误即使在
+/// 下一次尝试前取消，也仍保持未提交。head 无法读取时只记录 unconfirmed。
+fn journal_retry_settlement(
+    state: &SubjectLoopState,
+    step_no: u64,
+    executed_step_id: EntityId,
+    outcome: &Result<Option<CommitRef>, ShenkoError>,
+    retry: Option<(chrono::DateTime<chrono::Utc>, String, usize)>,
+) {
+    enum Settlement {
+        Committed(CommitRef),
+        Uncommitted,
+    }
+    let Some((started, last_reason, attempts)) = retry else {
+        return;
+    };
+    let waited_secs = (chrono::Utc::now() - started).num_seconds().max(0);
+    // PostEffect 钩子或后续调度可能在 S1 已提交后返回 Err。此时仍以持久
+    // head 的精确 step id 为准，不能把真实提交误报成未提交。
+    let settlement = match outcome {
+        Ok(Some(commit_ref)) => Settlement::Committed(*commit_ref),
+        _ => match state.store.load_subject(state.agent_id) {
+            Ok((head, _))
+                if head.committed_step_no >= step_no
+                    && head.committed_step_id == Some(executed_step_id) =>
+            {
+                Settlement::Committed(head.committed_at)
+            }
+            Ok(_) => Settlement::Uncommitted,
+            Err(error) => {
+                state.store.journal_runtime_error(
+                    state.agent_id,
+                    shenko_store::RuntimeErrorContext {
+                        kind: "subject_retry_unconfirmed".into(),
+                        source_module: module_path!().into(),
+                        message: format!(
+                            "subject step {step_no} ended after {attempts} retried attempt(s) over {waited_secs}s, but the persisted head could not be read; whether a successor was produced is unconfirmed. The last cause was: {last_reason}."
+                        ),
+                        step_no: Some(step_no),
+                        task_id: None,
+                        extra: serde_json::json!({
+                            "step_id": executed_step_id,
+                            "attempts": attempts,
+                            "waited_secs": waited_secs,
+                            "outcome": "unconfirmed",
+                            "commit_ref": null,
+                            "successor_produced": null,
+                            "head_error": error.to_string(),
+                        }),
+                    },
+                );
+                return;
+            }
+        },
+    };
+    let (kind, message, outcome_kind, commit_ref, successor_produced) = match settlement {
+        Settlement::Committed(commit_ref) => (
+            "subject_retry_settled",
+            format!(
+                "subject step {step_no} committed after {attempts} retried attempt(s) over {waited_secs}s; the last cause was: {last_reason}. Its inputs were selected before the first attempt, so newer input may have arrived meanwhile."
+            ),
+            "committed",
+            Some(commit_ref.to_string()),
+            Some(true),
+        ),
+        Settlement::Uncommitted => (
+            "subject_retry_uncommitted",
+            format!(
+                "subject step {step_no} ended without a commit after {attempts} retried attempt(s) over {waited_secs}s; the last cause was: {last_reason}. No successor was produced."
+            ),
+            "uncommitted",
+            None,
+            Some(false),
+        ),
+    };
+    state.store.journal_runtime_error(
+        state.agent_id,
+        shenko_store::RuntimeErrorContext {
+            kind: kind.into(),
+            source_module: module_path!().into(),
+            message,
+            step_no: Some(step_no),
+            task_id: None,
+            extra: serde_json::json!({
+                "step_id": executed_step_id,
+                "attempts": attempts,
+                "waited_secs": waited_secs,
+                "outcome": outcome_kind,
+                "commit_ref": commit_ref,
+                "successor_produced": successor_produced,
+            }),
+        },
+    );
 }
 
 /// Project the original error without changing its type or recovery policy.
@@ -1653,6 +1773,17 @@ pub(super) fn stable_system_prompt_with_frame(
     prompt
 }
 
+/// 恢复分支第一步的提示。父步骤的选择被继承，但模型结果没有提交；
+/// 回复只在提交后发出。行为验收调用同一个 formatter。
+pub fn recovery_branch_notice(reason: &str, parent_step_no: u64, inherited_inputs: usize) -> String {
+    format!(
+        "\n\n[恢复分支] 运行时把你从父分支移到了这个新分支，原因：{}。父分支 step {} 没有提交，那一步的模型结果没有被采用，回复只在提交后发出，所以它的回复没有发出。那一步选入的 {} 条输入原样带到了这里，你可能在那次尝试里见过它们。父分支在此之前已提交的历史和处置仍然有效，可以用 history.query 查。\n",
+        reason,
+        parent_step_no,
+        inherited_inputs,
+    )
+}
+
 /// Per-step material: retrieved awareness, rolling goals, identity receipt and
 /// the semantic-wait notice. It follows the stable prefix and does not by
 /// itself invalidate the context window.
@@ -1675,6 +1806,22 @@ pub(super) fn append_step_context(
         }
     }
 
+    // A recovery fork moves the subject onto a new branch and hands it the
+    // parent's uncommitted selection. Without this the same inputs simply
+    // appear again, as if nothing had happened.
+    if state.step.step_no == 1 && state.head.branch_origin.is_some() {
+        match state.store.subject_branch_fork(state.head.branch_id.clone()) {
+            Ok(Some(fork)) => prompt.text.push_str(&recovery_branch_notice(
+                &fork.reason,
+                fork.parent_head.committed_step_no + 1,
+                fork.inherited_inputs.len(),
+            )),
+            Ok(None) => {}
+            Err(error) => prompt.text.push_str(&format!(
+                "\n\n[恢复分支] 你在一个恢复分支的第一步，但运行时读不到分叉回执（{error}），原因和带过来的输入未知。\n"
+            )),
+        }
+    }
     prompt.finish_section("认知目录", "CognitionCatalog · disclosure_at");
 
     if !obligations.is_empty() {
@@ -2619,6 +2766,11 @@ async fn execute_step_with_hooks(
     // Bind authored model selections to THIS S0, before any S1 action can be
     // accepted. Invalid budget/transport selections use the same sourced R0
     // correction path as invalid controls, never an endless recorded-result loop.
+    // Dispositions the subject wrote that the runtime did not record because
+    // the event was already settled earlier in the lineage. They are told to
+    // the subject after commit: dropping its decision silently makes a
+    // re-presented event look handled by this step when it was not.
+    let mut unrecorded_dispositions: Vec<EntityId> = Vec::new();
     let parsed = output.and_then(|output| {
         // An identity edit that does not fit the profile bounds is REFUSED,
         // never truncated: the subject is told and can correct it. The
@@ -2645,7 +2797,6 @@ async fn execute_step_with_hooks(
         // actually selected, except that a redundant `[dispose]` targeting a
         // real historical inbox event that is ALREADY settled on this agent is
         // tolerated as a no-op instead of rejecting the entire step.
-        let mut pending_ids_cache: Option<std::collections::HashSet<EntityId>> = None;
         let selected_event_ids: Vec<String> = input
             .events
             .iter()
@@ -2660,28 +2811,24 @@ async fn execute_step_with_hooks(
                 {
                     let is_real_event = state
                         .store
-                        .inbox_event_original(state.agent_id, spec.event_id)
-                        .ok()
-                        .flatten()
+                        .inbox_event_original(state.agent_id, spec.event_id)?
                         .is_some();
-                    if is_real_event {
-                        let pending_ids = pending_ids_cache.get_or_insert_with(|| {
-                            state
-                                .store
-                                .pending_inbox_events(state.agent_id, MAX_STEP_EVENTS * 16)
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(|(id, _)| id)
-                                .collect()
-                        });
-                        if !pending_ids.contains(&spec.event_id) {
-                            info!(
-                                seq,
-                                event_id = %spec.event_id,
-                                "ignoring redundant [dispose] for already-settled historical event"
-                            );
-                            continue;
-                        }
+                    // 不在受注意力过滤、数量受限的 pending 页面中，不等于已结算。
+                    // 必须查询事件精确的 disposition commit；DND 和分页都可能
+                    // 把真正 pending 的事件藏在该页面之外。
+                    if is_real_event
+                        && state
+                            .store
+                            .event_disposition_commit(state.agent_id, spec.event_id)?
+                            .is_some()
+                    {
+                        unrecorded_dispositions.push(spec.event_id);
+                        info!(
+                            seq,
+                            event_id = %spec.event_id,
+                            "ignoring redundant [dispose] for already-settled historical event"
+                        );
+                        continue;
                     }
                     (
                         "disposition names an event that was not selected into this step",
@@ -3068,12 +3215,16 @@ async fn execute_step_with_hooks(
         .then(|| chrono::Utc::now() + chrono::Duration::seconds(20));
     let mut event_dispositions = Vec::with_capacity(events.len());
     let mut skipped_prior_dispositions = 0usize;
+    let subject_authored: std::collections::HashSet<EntityId> = authored.keys().copied().collect();
     for disposition in dispositions_for_events(events, &mut authored, auto_defer_review_after) {
         if store
             .event_disposition_commit(state.agent_id, disposition.event_id)?
             .is_some()
         {
             skipped_prior_dispositions += 1;
+            if subject_authored.contains(&disposition.event_id) {
+                unrecorded_dispositions.push(disposition.event_id);
+            }
             continue;
         }
         event_dispositions.push(disposition);
@@ -3183,6 +3334,24 @@ async fn execute_step_with_hooks(
             // durable answer keeps a successful retry inside the same window
             // from repeating it. The commit is already durable, so a journal
             // that cannot record the answer is reported, not rolled back.
+            if !unrecorded_dispositions.is_empty() {
+                unrecorded_dispositions.sort();
+                unrecorded_dispositions.dedup();
+                store.journal_runtime_error(
+                    state.agent_id,
+                    shenko_store::RuntimeErrorContext {
+                        kind: "disposition_not_recorded".into(),
+                        source_module: module_path!().into(),
+                        message: format!(
+                            "step {seq}: your disposition of {} event(s) was not recorded, because each was already disposed earlier in this lineage (for example before a recovery fork). The earlier disposition stands; the rest of the step was committed.",
+                            unrecorded_dispositions.len()
+                        ),
+                        step_no: Some(seq),
+                        task_id: None,
+                        extra: serde_json::json!({ "event_ids": unrecorded_dispositions }),
+                    },
+                );
+            }
             if let Some(reminder) = state.pending_reminder.take() {
                 if let Err(error) = state.context_registry.acknowledge_rollover_reminder(&reminder) {
                     warn!(%error, window=%reminder.window, "committed request could not record its notebook reminder");
@@ -3547,11 +3716,14 @@ fn admit_model_result(
             return Err(ShenkoError::conflict("successful model result lacks provider terminal evidence"));
         }
         InferenceStatus::Failed if result.termination.kind == TerminationKind::Unknown => {
-            // 保留本地观察终止的原始事实，恢复时重新核对该请求的回执。
+            // 本地观察已结束，远端结果仍未知；保留原始观察证据，恢复时重新核对该请求的回执。
+            let evidence = result.unknown_outcome_evidence();
             record_retry(state, InferenceRetryFact::DispatchLost {
-                reason: "local observation ended without a conclusive provider outcome".into(),
+                reason: format!("local observation ended without a conclusive provider outcome: {evidence}"),
             })?;
-            return Err(ShenkoError::other("model outcome unknown; original dispatch requires reconciliation"));
+            return Err(ShenkoError::other(format!(
+                "model outcome unknown ({evidence}); this step's output is not applied and its inputs stay pending until the original dispatch is reconciled"
+            )));
         }
         _ => {
             return Err(ShenkoError::other("model outcome not conclusive; preserve original awaiting_model for reconciliation"));

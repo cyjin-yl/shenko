@@ -1232,7 +1232,8 @@ impl Broker {
         if result.termination.kind == TerminationKind::Unknown && !cause_report_attempted {
             crate::error_sink::journal_runtime_error(
                 error_sink,
-                &report_for(&request, result.purpose, "INFERENCE_OUTCOME_UNKNOWN", "provider outcome unknown"),
+                &report_for(&request, result.purpose, "INFERENCE_OUTCOME_UNKNOWN",
+                    &format!("provider outcome unknown: {}", result.unknown_outcome_evidence())),
             );
         }
         crate::health::notify(health_observer, &request.provider_binding, &result);
@@ -2750,6 +2751,112 @@ mod tests {
         let _ = run.await;
         assert_eq!(observer.active_count(), 1);
     }
+    /// transport 可能在公开文本已经到达 reader surface 后丢失终态响应。
+    /// 证据必须写明已观察到的输出，不能声称没有看到 provider 回答。
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stream_disconnect_after_public_text_reports_partial_output() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let mut body_start = None;
+            let mut body_length = 0_usize;
+            loop {
+                let mut chunk = [0_u8; 1024];
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0, "request ended before complete headers/body");
+                bytes.extend_from_slice(&chunk[..read]);
+                if body_start.is_none()
+                    && let Some(header_end) = bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let start = header_end + 4;
+                    let headers = String::from_utf8(bytes[..header_end].to_vec()).unwrap();
+                    body_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap();
+                    body_start = Some(start);
+                }
+                if body_start.is_some_and(|start| bytes.len() >= start + body_length) {
+                    break;
+                }
+            }
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"partial public answer\"}}]}\n\n",
+            );
+            // 声明还有更多字节，然后不带 [DONE] 或 finish reason 关闭连接。
+            // 这是终态响应丢失，不是 provider 的取消确认。
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len() + 1024,
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+
+        let provider = crate::local_provider::LocalModelProvider::new(
+            format!("http://{address}"),
+            "fixture-local".into(),
+        );
+        let (broker, handle) = Broker::with_local_provider(provider, 1).unwrap();
+        let binding = handle.binding().clone();
+        let journal = RecordingJournal::new();
+        let request_id = EntityId::new();
+        let (result_tx, result_rx) = oneshot::channel();
+        handle
+            .submit_stream(
+                BrokeredCall {
+                    purpose: RequestPurpose::Subject,
+                    request: InferenceRequest {
+                        request_id,
+                        agent_id: EntityId::new(),
+                        conversation_id: EntityId::new(),
+                        provider_binding: binding,
+                        priority: InferencePriority::Subject,
+                        epoch: ControllerEpoch(1),
+                        payload: InferencePayload {
+                            system_prompt: "fixture system".into(),
+                            messages: vec![InferenceMessage::text("user", "fixture input")],
+                            max_tokens: Some(16),
+                            tools: vec![],
+                            native_options: BTreeMap::new(),
+                        },
+                        result_tx,
+                    },
+                },
+                StreamIdentity::default(),
+                Some(journal),
+                Some(Arc::new(RecordingPublic::default())),
+            )
+            .unwrap();
+        let run = tokio::spawn(broker.run());
+        let result = tokio::time::timeout(Duration::from_secs(10), result_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(result.response.is_none());
+        assert_eq!(result.status, InferenceStatus::Failed);
+        let text = result.unknown_outcome_evidence();
+        let evidence = result.stream.unwrap();
+        assert!(evidence.public_chunks > 0, "the delta reached the reader surface");
+        assert!(text.contains("partial streamed output was observed, with no terminal response"), "{text}");
+        assert!(text.contains(&format!("{} public text chunks", evidence.public_chunks)), "{text}");
+        assert!(!text.contains("no provider answer was observed"), "{text}");
+
+        server.await.unwrap();
+        run.abort();
+        let _ = run.await;
+    }
+
     /// The reader surface a test watches.
     #[derive(Default)]
     struct RecordingPublic {

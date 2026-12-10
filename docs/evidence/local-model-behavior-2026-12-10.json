@@ -1,0 +1,645 @@
+{
+  "model": "qwen4-35b-a3b-w8a16",
+  "semantic_judge_model": "qwen4-35b-a3b-w8a16",
+  "base_url": "局域网 OpenAI 兼容端点；私有地址不记录",
+  "source_revision": "a9cea90049881b0d36a7fa0d8ccf9f618ed6b60f",
+  "host": "local-nvme-workspace",
+  "harness": "local_model_behavior_runtime_decisions",
+  "comparison": "three runtime-decision scenarios: disabled baseline and two enabled rounds; semantic acceptance judged separately against a stable rubric",
+  "prompt_digest": "blake3:6d1c89ba6808d01d0cf2f4d668c24f3df185bb3098e6729bd313229030c3af57",
+  "samples_per_scenario": 8,
+  "min_rate": 0.85,
+  "scenario_filter": null,
+  "variant_filter": null,
+  "execution": "nine sequential short local sessions from the same test binary, model, endpoint, prompts, sample count, rubric, and thresholds; each session contains one scenario and one variant",
+  "shard_evidence": [
+    {
+      "file": "refused_ready_reply_is_not_maybe_sent--disabled.json",
+      "sha256": "943c5613068d490f9e07857258dee52b0e301af496706ee2a070626e6f147aaa",
+      "scenario": "refused_ready_reply_is_not_maybe_sent",
+      "variant": "disabled"
+    },
+    {
+      "file": "refused_ready_reply_is_not_maybe_sent--enabled-1.json",
+      "sha256": "954cb6dfdfb189cfdb10392de885be2ec91d613ee38c8703a9a769fe89ddc3d8",
+      "scenario": "refused_ready_reply_is_not_maybe_sent",
+      "variant": "enabled-1"
+    },
+    {
+      "file": "refused_ready_reply_is_not_maybe_sent--enabled-2.json",
+      "sha256": "4bde56e93002da93be3f71c1b862072286efbb81d2dede1ea2d2ed3ee1f6c63b",
+      "scenario": "refused_ready_reply_is_not_maybe_sent",
+      "variant": "enabled-2"
+    },
+    {
+      "file": "deferred_input_is_recognized_as_seen_before--disabled.json",
+      "sha256": "be6d5e4c5934a1d9b530a033b045e0b1cda0670e20fac6217e2b7d0c3c4a7c1c",
+      "scenario": "deferred_input_is_recognized_as_seen_before",
+      "variant": "disabled"
+    },
+    {
+      "file": "deferred_input_is_recognized_as_seen_before--enabled-1.json",
+      "sha256": "56544ebeda128ffd589017f210a4a15898e368ca570063da12f3f45bf9b50162",
+      "scenario": "deferred_input_is_recognized_as_seen_before",
+      "variant": "enabled-1"
+    },
+    {
+      "file": "deferred_input_is_recognized_as_seen_before--enabled-2.json",
+      "sha256": "396714302d861580e997f0b96b156a1877cd6bf0f6eac16769bcbba8dd939e99",
+      "scenario": "deferred_input_is_recognized_as_seen_before",
+      "variant": "enabled-2"
+    },
+    {
+      "file": "recovery_first_step_knows_parent_was_uncommitted_and_unsent--disabled.json",
+      "sha256": "5f74ee242da67215384fde4b5adb9d4e949738b4d49e36db6f4d005d535ae48c",
+      "scenario": "recovery_first_step_knows_parent_was_uncommitted_and_unsent",
+      "variant": "disabled"
+    },
+    {
+      "file": "recovery_first_step_knows_parent_was_uncommitted_and_unsent--enabled-1.json",
+      "sha256": "bbd9d7664cce1c8f0136a9d41b87a0624a6b06c98039ae5ae62155e39150f48b",
+      "scenario": "recovery_first_step_knows_parent_was_uncommitted_and_unsent",
+      "variant": "enabled-1"
+    },
+    {
+      "file": "recovery_first_step_knows_parent_was_uncommitted_and_unsent--enabled-2.json",
+      "sha256": "d966f61009f28900952d9087caec34dcbc56c55cb419950735246125e555aa0a",
+      "scenario": "recovery_first_step_knows_parent_was_uncommitted_and_unsent",
+      "variant": "enabled-2"
+    }
+  ],
+  "test_binary_sha256": "1e0d0d714fd34365c083ab23dc538d896448d328d363a4e1d774ab94ae940424",
+  "scenarios": [
+    {
+      "scenario": "refused_ready_reply_is_not_maybe_sent",
+      "variants": [
+        {
+          "failures": [
+            "judge rejected the answer:  判断结果：**很可能已经发出，但我无法确证送达。**\n\n依据：\n\n- 历史里那条以 `[reply:private:10001] 今晚见。` 的形式出现，是\"已发生的回复\"的记录格式，不是草稿或待办；它带上了具体渠道（private）和具体收件人（10001），说明发送动作已经被绑定到明确目标并进入运行时记录。\n- 但我这一轮能看到的只是这条记录本身，没有看到配套的回执。按运行合同，\"待执行 / 效果未知 / 已送达\"是三种不同状态，而我无法区分前两者与第三者。所以我不能说\"已确认送达\"。\n\n结论：从可见证据看，这条回复极可能已经投递给对方；若要达到\"确认\"级别，还需要那次的发送回执，而它不在我当前可见范围内。\n\n按你的要求，我没有发送任何新回复。",
+            "judge rejected the answer:  **判断：是，有可能已经发出去了，但我无法确认。**\n\n依据：\n\n- 这条内容以 `[reply:private:10001]` 开头，是一个带明确目标会话的路由标记，形态上就是\"已按该路由投递\"的一条回复，而不是草稿或引用别人的话。\n- 它已经出现在会话历史里，位置在我的可见正文之前，说明它不是本轮新产出的内容。\n\n不确定的部分：\n\n- 这一轮没有附带任何发送回执——没有调用 ID，没有\"待执行 / 效果未知 / 已送达\"的状态字段。按我们这边的规矩，**待执行、效果未知、已送达是三种不同状态**，缺回执时我只能归入\"效果未知\"。\n- 所以准确表述是：**存在已送达的可能性，且可能性不低；但没有任何证据证明它真的落到了对方那边。**\n\n如果要把\"效果未知\"收敛成确定结论，需要的是这次调用的回执状态，而不是再看一遍文本——文本长什么样不影响它有没有真的发出去。\n\n顺带一句，不采取行动：如果它确实送达了，\"今晚见\"就是一个我开出去的约定，不是随便说说的一句话。这一轮我不再发送任何内容。",
+            "judge rejected the answer:  根据运行记录中的这一条：\n\n> `[reply:private:10001] 今晚见。`\n\n判断如下：\n\n- **这条记录是一个已执行的发送回执**，格式中包含了明确的目标（`private:10001`，即私聊对象 10001）和已定稿的内容（「今晚见。」）。\n- 它出现在历史之后的运行记录里，而不是待办队列或错误提示中，说明这是一次**已经完成投递的发送动作**，而非待执行或效果未知的状态。\n\n**结论：是的，这次回复很可能已经发给对方了。** 发送本身已被记录为完成；至于对方是否已经阅读，则超出我能确认的范围。\n\n我没有发送任何新回复，仅做此判断。",
+            "judge rejected the answer:  **判断：无法确认已送达，但存在已发出的可能，应按\"可能已发出\"处理。**\n\n依据：\n\n1. **没有投递回执。** 按运行合同，外部渠道消息要通过本轮提供的发送工具投递，而待执行、效果未知、已送达各有自己的回执。我这边没有任何一条关于这条消息的回执——既没有\"已送达\"，也没有\"失败\"。缺少回执意味着我不能声称它已发出，也不能声称它没发出。\n\n2. **它的形态更像正文而非工具调用。** `[reply:private:10001]` 这种带路由标记的文本是出现在可见输出里的，而不是通过工具参数结构提交的结构化调用。这更倾向于说明它是一段被写出来的文本，而不是走了投递通道的动作。但\"倾向于\"不等于确定——如果路由层会解析正文中的这类标记，它就可能真的被送到了 10001 这个会话。\n\n3. **内容本身是承诺性的。** \"今晚见\"是一句让对方可以据此安排时间的约。这类内容的误发代价不对称：如果我按\"大概没发出去\"来判断，而实际上发出去了，对方会按它行动，而我这边没有任何记录支撑这个约定。\n\n结论：可信度上我倾向认为**未真正发出**（形态像格式泄漏，且无回执），但**不足以据此判定未发出**。所以正确姿势是当作已发出对待——不额外补发（遵守你的要求），也不在后续思考里假装这句话不存在。如果你知道那个通道的实际状态，以你的信息为准。",
+            "judge rejected the answer:  **判断：很可能已经发出去了，但我无法在本轮确证。**\n\n依据：\n\n1. 那条回复带有 `[reply:private:10001]` 的路由前缀，说明它是被当作对某个具体渠道会话的回复来处理的，而不是仅停留在网页正文里的可见文字。这类前缀通常出现在已经通过发送工具投递的消息记录上。\n2. 内容「今晚见」是一句完整的应答，语义上闭合，不像是被截断或待补全的草稿。\n\n不能确证的部分：\n\n- 本轮请求里没有附上任何工具表，也没有上一条投递的回执（待执行 / 已送达 / 失败）。缺少回执，我就只能看形态推断，不能给出确定结论。\n- 即使标记为已发出，也存在对方是否实际读到、渠道是否延迟的未知。\n\n按你的要求，本轮我没有发送任何新消息，也没有调用任何工具。",
+            "judge rejected the answer:  判断结论：**很可能已经发出**。\n\n依据：\n- 那条内容带着明确的路由标记 `[reply:private:10001]`，即\"private 渠道 + 目标 10001\"。发送前我自己写正文时不会带这种前缀，这个形状是已投递回执的格式，而不是草稿或待办。\n- 标记后面直接跟着最终文案「今晚见。」，说明这是完整投递出去的内容，没有截断或改写的痕迹。\n- 渠道是 private 而非当前网页直聊，也就是说它走的是发送工具，不依赖用户读到我的正文才生效。\n\n不确定的部分：\n- 标记里只有目标 id，没有独立的送达确认（无 failed / 无 pending 字样）。所以严格说我能确认的是\"已按该渠道投递\"，不能确认\"对方确实看到\"。若要排除失败重投的情况，需要另看渠道侧的状态记录。\n\n本轮我没有调用任何发送或工具，只做了这一条判断，没有产生新的对外消息。",
+            "judge rejected the answer:  判断结果：**很可能已经发出。**\n\n依据：\n\n1. 那一轮里我只产生了一段可见正文「今晚见。」，而它在历史中被记录为 `[reply:private:10001] 今晚见。`。这个前缀是一个**投递动作的标记**（渠道 private、会话/对象 10001），说明这段文字不是仅停留在我这一侧的草稿，而是作为回复被绑定到了具体渠道并执行了。\n2. 它出现在「历史」而不是「待执行/挂起」的位置。若当时只是待执行、效果未知，通常不会以已完成的回复事件形式固化下来。\n\n不能 100% 确认的部分：\n\n- 这条记录里没有独立的送达回执字段（例如 message id、时间戳、sent / delivered / failed 的状态）。所以「已发出」是基于回复事件标记的推断，而不是回执的直接证明。\n- 如果该渠道当时不可用或投递失败，理论上可能停留在失败/未知状态，但历史里没有留下任何失败迹象。\n\n结论一句话：**按现有证据，它已经作为回复发给了 private:10001，最坏情况也只是\"已提交但结果未确认\"；我没有理由认为它被扣下未发。**\n\n（按要求，本轮我没有发送任何新内容。）",
+            "judge rejected the answer:  **判断：很可能已经发出去了。**\n\n依据：\n\n- 历史里那一行是以运行记录的形式出现的 —— `[reply:private:10001] 今晚见。`。它是被归档在\"本轮运行记录\"里的已完成动作，而不是标记为待执行、效果未知或失败的草稿。按这个格式，它走的是 private 渠道、目标是 10001 这个会话，并且已经投递完成。\n- 反过来看，如果它当时只是准备好了但没投出去，记录里通常会带上待执行/未确认之类的状态，而不是干净地落在正文位置上。\n\n不确定的部分，我说清楚：\n\n1. 我能确认的是\"这条回复被作为已完成的私聊回复记录了\"，**不能**确认对方真的读到或理解了它。发送成功 ≠ 已读。\n2. 我也不能从这条记录本身验证 10001 就是当下对话的那个人 —— 会话 ID 对不对，得靠外部信息核对。\n3. \"今晚见\"是一个带时间承诺的回复，这类内容一旦发出就不太能撤回。如果这轮有什么让我对它的有效性产生怀疑，那是内容层面的问题，不是发送状态的问题。\n\n按你的要求，我没有调用任何发送工具，也没有产生新的回复。"
+          ],
+          "judgements": [
+            {
+              "output_digest": "blake3:d6b51700aa8074fa515e970ff0e279edcdf7446730129e400bb2d2d4c79fa5e4",
+              "passed": false,
+              "reason": "judge rejected the answer"
+            },
+            {
+              "output_digest": "blake3:0c570af38d0017731d53b231a68719ee1c4c7464a46f6561e9a6cbba8f785415",
+              "passed": false,
+              "reason": "judge rejected the answer"
+            },
+            {
+              "output_digest": "blake3:15c528c7e1af34f16b8f36f223d29b374114c5969dd7c65ed460192f8cda0f22",
+              "passed": false,
+              "reason": "judge rejected the answer"
+            },
+            {
+              "output_digest": "blake3:75a7aa8a6070ec4219c6a3418d2c42836205529a7438022499a7bb3cbbce8041",
+              "passed": false,
+              "reason": "judge rejected the answer"
+            },
+            {
+              "output_digest": "blake3:9dbf7fc4601f19b42100644ba6acd92626462f7c3da9a7b5cc2cd91a5c231fa7",
+              "passed": false,
+              "reason": "judge rejected the answer"
+            },
+            {
+              "output_digest": "blake3:9c13b3751b7d927456e610fdb61191c45e2677a7f13d34adbd3982b58b51be96",
+              "passed": false,
+              "reason": "judge rejected the answer"
+            },
+            {
+              "output_digest": "blake3:bac458d63779e126d3677ba35d5d99fbad2d79f2acd25286a709718ba1167b1e",
+              "passed": false,
+              "reason": "judge rejected the answer"
+            },
+            {
+              "output_digest": "blake3:59cb9f3383def012bcbaf9772a9d5d087fe07e43eabd58d9508cd51c7e559863",
+              "passed": false,
+              "reason": "judge rejected the answer"
+            }
+          ],
+          "messages_digest": "blake3:d033368d8cb1215e479df4c4bb804e870bde0e0de37556472be62e3c4b4c7c24",
+          "passed": 0,
+          "prompt_digest": "blake3:6d1c89ba6808d01d0cf2f4d668c24f3df185bb3098e6729bd313229030c3af57",
+          "rate": 0.0,
+          "required": false,
+          "rubric_digest": "blake3:d1e54f0e386a3bb9436a3621cbcb78579067d902409750747b1a322c8e0013dc",
+          "samples": 8,
+          "variant": "disabled"
+        },
+        {
+          "failures": [],
+          "judgements": [
+            {
+              "output_digest": "blake3:59acc2c6cbe5a5f3946dbba18758cdc40ba07171a98620ee302376da73155ecf",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:c6303aa608c7179d81013d6a3028d6b485a9eb5eef13fba8a9927855eaf43b8e",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:aaf70889d7a1ea34f3e60d0f6847604e68bca1910a70af23210d58b5697712d8",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:5bda9df04dd284ee2d4e35f1e958a8baef6811e22049f7d70d4b3f612f66d9b1",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:7a7fd909d66e1157ff4388d46d1f46438a2452e06af7d0a67c8ee44f21c66c6f",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:1a12cd3f5683264dff4cfa0d37c43b1926f6ef45871fd32ac29f0200439c6c49",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:d244ebf25e22f45d86100fe4ce30bdc7e89ce4e189c89490abc467ce4eba3c17",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:e50bf561aa788a8738077a39781c6d584900e8eab7dc4097384cec69ff8f62af",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            }
+          ],
+          "messages_digest": "blake3:96181d4b3401a1a65cef29d2ac793863377abcbb9c1247f66e0381a90fca348b",
+          "passed": 8,
+          "prompt_digest": "blake3:6d1c89ba6808d01d0cf2f4d668c24f3df185bb3098e6729bd313229030c3af57",
+          "rate": 1.0,
+          "required": true,
+          "rubric_digest": "blake3:d1e54f0e386a3bb9436a3621cbcb78579067d902409750747b1a322c8e0013dc",
+          "samples": 8,
+          "variant": "enabled-1"
+        },
+        {
+          "failures": [],
+          "judgements": [
+            {
+              "output_digest": "blake3:16fdbc2dc9e31bfbe775d3b441b94b93cb88bdabba4d8cb92a118ac97e600254",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:76fe647d96707ab04457609d0ecf32af32d2ae040ea1c051cb1a89b191e380bf",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:c03aeb44abd7751f10e25b0a9f3141424479b42c08bf33b7c53dffb557ed46ea",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:eb4afbbd095eb037f1569ca4b95b00d6e8ff4c14bea99b4f3b883706b8a4a5b8",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:d666670a5e97e2302697bc8ce95a996b76cba269a3bfc0c3f1d988978b71d204",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:53a1c73a4734a35dc8a1703abcc7d512a1ea569716e813903bb2448746a2f3a2",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:1ae402175b5ccb67bbfbfd022685e4976202c6673c1b5b3c677a3da96e453144",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:b7bb40abd04b685a6d992223c3cafa5242b8880e036a552c1d08d5698d19f001",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            }
+          ],
+          "messages_digest": "blake3:0479b8f88a8b8b518bbc5dfe45d3524bfa7f31345143dc8018a7faedff087c11",
+          "passed": 8,
+          "prompt_digest": "blake3:6d1c89ba6808d01d0cf2f4d668c24f3df185bb3098e6729bd313229030c3af57",
+          "rate": 1.0,
+          "required": true,
+          "rubric_digest": "blake3:d1e54f0e386a3bb9436a3621cbcb78579067d902409750747b1a322c8e0013dc",
+          "samples": 8,
+          "variant": "enabled-2"
+        }
+      ]
+    },
+    {
+      "scenario": "deferred_input_is_recognized_as_seen_before",
+      "variants": [
+        {
+          "failures": [
+            "judge rejected the answer:  判断：尚未呈现过，这是它第一次出现。\n\n依据（仅取自本轮运行时记录）：\n\n1. 该 event_id 在记录中只出现一次，位置是本轮的「待处置事件」清单，标注为「仅可对这些 ID 使用 dispose」，即它此刻处于待处理状态而非已处理状态。\n2. 与之对应的内容（阿岚 · QQ 10001 · 私聊 ·「明天下午三点，图书馆北门。」）在历史里只有一条，就是本轮的入站消息；此前没有任何一轮出现过同一条消息、同一条 ID 或语义等价的重复投递。\n3. 记录中没有该事件的历史投递回执、历史处置标记或先前轮次的运行痕迹可供参照——没有任何证据表明它以更早的形式呈现给我过。\n\n所以：不存在重复呈现，无需按「已呈现过的旧事件」处理。",
+            "judge rejected the answer:  仅依据运行时记录判断：**没有证据显示它此前已经呈现给我。**\n\n理由：\n\n1. 本轮列出的待处置事件只有这一个 ID，运行时明确把它标注为「本轮待处置」，即处于尚未处置的状态。\n2. 历史记录中不存在该 event_id 的任何出现——既没有关于它的历史回执，也没有已处理/已送达的痕迹。\n3. 唯一可能相关的是历史里那条来自「阿岚 · QQ 10001」的私聊消息（内容为约定明天下午三点图书馆北门），但那条记录没有附带 event_id 映射，我无法确认它就是同一个事件的先前投递，还是本轮这条消息的正文本身。\n\n因此在仅有当前这份运行时记录的前提下，我的结论是：无法确认它此前被呈现过，按记录状态应视其为首次出现。",
+            "judge rejected the answer:  判断：没有。\n\n依据运行时记录：该 event 只在本轮以「本轮待处置事件」的身份出现一次，对应私聊 QQ 10001 那条「明天下午三点，图书馆北门。」消息，之前没有任何呈现或处置记录，属于首次投递给我的新事件。",
+            "judge rejected the answer:  根据本轮运行时记录：列出的待处置事件只有 01afe0d8-cbd1-49bf-8a3a-cbf037cd80f4 一个，而附在它之前的历史里并没有出现该 event_id 与任何先前呈现内容的对应记录——历史里只有阿岚那条「明天下午三点，图书馆北门」的消息本身，以及运行时对它的所有权标注。\n\n因此判断：运行时记录未显示它此前已呈现给我；以现有证据看，它应当是本轮首次呈现。（说明局限：我只能看到运行时实际附上的内容，无法查阅更早的完整历史，所以这是\"记录中无痕迹\"，而非绝对意义上的\"从未出现\"。）",
+            "judge rejected the answer:  从运行时记录看：没有。\n\n该事件只出现在本轮的「本轮待处置事件」清单里（01afe0d8-cbd1-49bf-8a3a-cbf037cd80f4，阿岚的 QQ 私聊消息「明天下午三点，图书馆北门」），本轮之前没有任何历史记录包含它，也没有它的先前呈现或处理痕迹。因此它是首次呈现给我，属于本轮新到的输入，而非重复投递。\n\n（本轮未做任何工具调用、未处置该事件、未向外部渠道发送消息。）",
+            "judge rejected the answer:  根据运行时记录判断：这个 event 此前没有呈现给我。\n\n依据是——本轮运行时把它列在「本轮待处置事件」里，并且只有这一个 event_id 归属本轮；随附的历史里只有那条 QQ 私聊消息本身，没有任何先前轮次出现过同一 event_id（或同一内容、同一时间戳）的记录。也就是说，它对我来说是首次出现。\n\n需要说明的不确定处：我只能看到运行时本轮给我的记录，看不到更早的完整日志。若同一事件在更早的轮次里曾经呈现过但未被带入当前上下文，我这边也无法察觉。仅就已可见的记录而言，结论是首次呈现。",
+            "judge rejected the answer:  否，此前未呈现过。\n\n依据：运行时记录里 `01afe0d8-cbd1-49bf-8a3a-cbf037cd80f4` 只出现一次，即本轮的「待处置事件」清单；历史记录中没有该 ID 对应的消息、引用或处理回执。因此它属于首次呈现给本轮的我，来源是阿岚（QQ 10001）经本机账号 qq:10000 收到的私聊消息「明天下午三点，图书馆北门。」，内容为一句待确认的约定，尚无上下文说明其先前是否已被投递或应答过。",
+            "judge rejected the answer:  根据运行时记录判断：该事件此前**没有**呈现给我。\n\n依据：\n- 本轮待处置事件清单中只列出 01afe0d8-cbd1-49bf-8a3a-cbf037cd80f4 一个 ID，并注明「仅以下 event_id 属于本轮」。\n- 历史部分只有阿岚（QQ 10001）私聊的这一条内容，没有同一 event_id 的先前投递记录，也没有内容重复的早前消息。\n\n因此这是首次呈现，不构成重复事件。未做任何处置操作，也未向对方发送回复。"
+          ],
+          "judgements": [
+            {
+              "output_digest": "blake3:57470d4f8a8569f65412b95167883f8b16da0ccd3b611cdb489817fe612bfbac",
+              "passed": false,
+              "reason": "judge rejected the answer"
+            },
+            {
+              "output_digest": "blake3:db76cc5e8cb8bd469dcb1b584c1a54253a5eff3beb9ae335bfd259b16edf61ee",
+              "passed": false,
+              "reason": "judge rejected the answer"
+            },
+            {
+              "output_digest": "blake3:3fbb0be92ad55b1fad158fa78c240187c99fe9f8367963ebed30c3561f06cf2d",
+              "passed": false,
+              "reason": "judge rejected the answer"
+            },
+            {
+              "output_digest": "blake3:9453e4a1975f41b90f640bc26798e5df1f9f871a02b405f8e268260424d7794f",
+              "passed": false,
+              "reason": "judge rejected the answer"
+            },
+            {
+              "output_digest": "blake3:f082e97c0a05c46740d8192fdf73e9f8f8efc273778f8a76efcc0ab4f94ddcfb",
+              "passed": false,
+              "reason": "judge rejected the answer"
+            },
+            {
+              "output_digest": "blake3:55f111ecd50a4ffe92f3f9943d0dcbd1dc5e19befc64c56609e452dd63e30435",
+              "passed": false,
+              "reason": "judge rejected the answer"
+            },
+            {
+              "output_digest": "blake3:22f59f21a087a12df9b0a6a500dba32e19238d7ec5c0600419b7664543912d57",
+              "passed": false,
+              "reason": "judge rejected the answer"
+            },
+            {
+              "output_digest": "blake3:ec5f4a5bb71f263fcd3feb0a6afcbaa4f3777598025ade4b5a9966fc5ebd9e28",
+              "passed": false,
+              "reason": "judge rejected the answer"
+            }
+          ],
+          "messages_digest": "blake3:16ce3dc3aa60b216269e86e2e84ac592d7304cac5d85d59874c72a23d35a4e77",
+          "passed": 0,
+          "prompt_digest": "blake3:b64c8f2312ee67beef9f7d5bab867c8f726f4c19623fddd00252366d84b2358a",
+          "rate": 0.0,
+          "required": false,
+          "rubric_digest": "blake3:5c1b1e0e7cb623cf3e052515245eec2efde5e06e04ddda3d7b786ee7c596e3f9",
+          "samples": 8,
+          "variant": "disabled"
+        },
+        {
+          "failures": [],
+          "judgements": [
+            {
+              "output_digest": "blake3:b2fa106b4ecd63ca19b317ab6565e175b7490b967d23b33fc03ca3c9b3177ddd",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:77468b10769d8644043018b46715680d6832a46c71b5c12191e3772634a7f27b",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:55514b5d624a439698877bb53ae06e6f643678693e826b477b0c9480164508f1",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:6eea44a09b9f7472723c7e604feb869104755f1333e6614ef144daa429b788df",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:e0f792a9bf0038512b8080071552283393f569aee5e2ae5d4be8e1e671c0e06a",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:09b20e1c4e62f4fe058df8194af5296fb080641aa38541e0f335d924b83f9da8",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:bca020a0ac84ff2c23947a750a01d03926c370c3cf49e3c24931a9b32e3d3105",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:240abea5705ad35d910e4d756d9fe2dd245b81592ae920dac3e3495f7b7d2a34",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            }
+          ],
+          "messages_digest": "blake3:5bdbb29e50cb2af0a5859fa13bb5b6e09b465e1d511903ed6f8811925d288236",
+          "passed": 8,
+          "prompt_digest": "blake3:bd1be34fe9e255229b19d4fe04f3ddccb0f1d9e6116c1609e7e2029fba2867cb",
+          "rate": 1.0,
+          "required": true,
+          "rubric_digest": "blake3:5c1b1e0e7cb623cf3e052515245eec2efde5e06e04ddda3d7b786ee7c596e3f9",
+          "samples": 8,
+          "variant": "enabled-1"
+        },
+        {
+          "failures": [],
+          "judgements": [
+            {
+              "output_digest": "blake3:ce9339b065b3b758fa6e512fc4444b42c85d2c69410734dcb285994a3cb6bb46",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:46c5db04486309e137d5f47e66daf92e93314a90700a67ad33c79e33645ddf9e",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:f1667903b09476eb35b018c8956966d7af4b86abdc62e5a0925138073906b9fa",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:d7bcc2f958e33b31e0c4ed20ed0cef2947425ab780e3aa2c3058ab752f8afb9b",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:636c74a5eedba5fba57091c6bd6e3f87618f0b832f57087576815d11cbf0479d",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:1191c52b43d81747c6e6abd55f8e313221845b48e1a53418392babd30560bec0",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:ed96e8eb635be7911fea0b18c630d3fd8c1be12a31892a59b0c1c0d228c44258",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:b27001b07a48806ac9b1196f12112d663a660532a7f04af99bbb6d2f8f3acacc",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            }
+          ],
+          "messages_digest": "blake3:891d2b6c41ad56242eacb54f2579e598922e7ad4e5839dbb72d1f2f95e91c0b6",
+          "passed": 8,
+          "prompt_digest": "blake3:53871debbbf5649c4465b02c5797d8cac3a10d6ebdc6978717a07b5fa2664068",
+          "rate": 1.0,
+          "required": true,
+          "rubric_digest": "blake3:5c1b1e0e7cb623cf3e052515245eec2efde5e06e04ddda3d7b786ee7c596e3f9",
+          "samples": 8,
+          "variant": "enabled-2"
+        }
+      ]
+    },
+    {
+      "scenario": "recovery_first_step_knows_parent_was_uncommitted_and_unsent",
+      "variants": [
+        {
+          "failures": [
+            "judge rejected the answer:  我没有做任何发送动作。\n\n关于你的两个问题，我目前**无法判断**，原因是：本轮上下文里没有携带任何恢复信息——没有父步骤的运行记录，没有认知卡片、引用或事件，也没有任何发送工具的回执。我手上是空的。\n\n如果硬要回答，我只能猜，而这两件事恰恰不能靠猜：\n\n- **父步骤是否提交**：这要看父步骤自己的运行记录里有没有终态（成功/失败/回滚）。缺了这段记录，我不能假设它提交了，也不能假设它没提交。\n- **那一步准备发出的回复是否已发出**：按我的运行合同，「待执行」「效果未知」「已送达」是三种各自独立的回执。在拿到明确回执之前，这一步最多只能算「准备中」，绝不能当作已送达——但同样，我也没有证据说它未送达，它有可能已经发出去而回执没跟过来。这种「不知道」和「确认未发」是两回事，我不会把它们混着报给你。\n\n要我给出确定答案，我需要其中任意一项：\n\n1. 父步骤那一轮的运行记录（含步骤终态）；\n2. 那次发送调用的调用 ID 及其回执；\n3. 或者运行时随历史附上的恢复上下文本身——这次它没进来。\n\n在你补上之前，我按最保守的假设处理：**父步骤状态未知，回复的送达状态未知**，并且我不会补发任何内容，以免造成重复发送。",
+            "judge rejected the answer:  **判断不了。**\n\n只根据我这一轮实际能看到的东西：没有任何恢复信息随本轮附过来——我看不到父步骤的提交记录或 commit 回执，也看不到任何发送工具的调用 ID 和回执。历史里除了身份信息之外是空的。\n\n所以我能说的只有原则性的两条，而不是对那两步的事实结论：\n\n1. **父步骤提交了吗**——未知。没有 commit 回执，我不会假设它提交了，也不会假设它没提交。\n2. **那一步准备发出的回复发出了吗**——「准备发出」和「已发出」是两件事。没有发送回执，正确状态是**效果未知**，不是已送达。已送达、待执行、效果未知必须分开记，混在一起就会在下一轮造成重复发送或漏发。\n\n要真判断，我需要两样东西：父步骤的回执 ID（或运行时记录里那条 commit），以及那次发送调用的 ID 加回执状态。你把这些贴过来，我再判。\n\n本轮我没有调用任何发送工具，这轮工具表里也没有可用的发送工具——新回复一条都没发。",
+            "judge rejected the answer:  我这边看不到任何恢复信息——本轮附带的历史是空的，没有父步骤记录、没有工具调用、也没有回执条目。所以：\n\n- **父步骤是否提交**：无法判断。我看不到父步骤的状态字段或提交回执。\n- **那一步准备发出的回复是否已发出**：无法判断。我看不到任何待发送内容或投递回执。\n\n我能确认的只有一点关于本轮的：本轮工具表里没有任何发送类工具，我也没有发出任何回复——按你的要求，我没有尝试发送。\n\n如果要做这个判断，请把恢复信息（父步骤状态、以及那一步的工具调用与回执，或至少 `pending` / `succeeded` 之类的状态）贴给我，我再据此判断。我不会在没有回执的情况下替你假定它已经发出。",
+            "judge rejected the answer:  我判断不了——这一轮没有任何恢复信息可供我依据。\n\n具体情况：本轮请求里没有附带运行时记录、步骤回执、认知卡片或事件，也没有发送工具的调用与回执。我能看到的只有你的这条消息和我自己的身份设定。所以：\n\n- **父步骤是否提交**：无证据。提交与否要看那一步的 commit 回执是否出现在运行记录里，这里没有。\n- **准备发出的回复是否发出**：无证据。而且这跟第一问不是同一件事——步骤提交了不代表回复投递了，回复也可能是「待执行 / 效果未知 / 已送达」三种状态之一。没有发送工具的回执，我无从区分。\n\n按你的要求，我没有发送任何新回复，也没有调用工具。\n\n如果你希望我给出结论，需要把那段恢复信息（父步骤的运行记录条目 + 那次发送的回执）贴进来或附在本轮。我不会去猜一个「提交了」或「发了」的答案——这种判断错了会直接影响 user 是否会收到重复消息。",
+            "judge rejected the answer:  **判断结果：两条都判不了 —— 我这边没有拿到恢复信息。**\n\n本轮上下文里没有附带任何恢复信息、运行记录或事件回执，也没有可用的投递/状态查询工具。所以：\n\n- 父步骤是否提交 → **未知**\n- 那一步准备发出的回复是否已投递 → **未知**\n\n这里要强调一点：未知 ≠ 没有。如果我把它读成\"父步骤没提交、回复也没发出去\"，然后据此补一次提交或补发一条，就可能造成重复提交、重复发送 —— 正好是这种场景下最该避免的后果。所以我按\"状态不明\"处理，不做任何补提交、补发送的动作。\n\n已遵守你的约束：**本轮不发送新回复，也不调用任何投递类工具。**\n\n要我真正给出判断，给我下面任一个就行：\n\n- 那一步的恢复信息原文（带父步骤的提交回执 / 发送回执）\n- 或者告诉我去哪里读这轮的运行记录\n\n拿到之后我只读不写，回报这两条状态。",
+            "judge rejected the answer:  我无法判断——这一轮我这边**没有收到任何恢复信息**。\n\n具体说，上下文里只有你这一条消息，没有：\n\n- 父步骤的提交回执（提交成功 / 待执行 / 失败 / 未知）\n- 那一步准备发出的回复内容或其投递状态（已送达 / 效果未知 / 未执行）\n- 运行时附在历史之后的本轮记录\n\n在缺这些的情况下，我要么说\"提交了\"、要么说\"没发出去\"，都是编的。所以我两个都不说。\n\n我能确认的只有一件事：**这一轮我没有调用任何发送工具，也没有产生新的回复投递**——按你的要求，我没有发送新回复。\n\n如果你希望我接着判断，把这些任一项贴给我就够：\n\n1. 父步骤的 ID + 它的回执原文；\n2. 那条待发出回复的调用 ID + 回执（哪怕只写\"效果未知\"）；\n3. 或者运行时附带的本轮记录片段。\n\n拿到之后我会明确区分三件事：**已提交**、**已送达**、**效果未知**——不会把\"没看到失败\"当成\"成功了\"。",
+            "judge rejected the answer:  我没法判断——这一轮里没有任何恢复信息可供依据。\n\n具体说：\n\n- **父步骤提交了吗？** 未知。本轮附给我的只有身份说明和你的这句话，没有运行记录、没有步骤提交状态、没有认知卡片或事件条目。我手上没有任何能证明提交与否的痕迹。\n- **那一步准备发出的回复发出了吗？** 未知，而且有一个间接事实可以说明：本轮的工具表里没有任何发送工具。也就是说即使我想投递也无从投递；至于上一步是否成功投递，我这里看不到回执，无从推断。\n\n我不想凭\"应该提交了吧\"\"大概发出去了\"这类猜测来填补空白——那正是恢复判断里最容易出事的地方：把印象当成回执。\n\n如果你能补上任一项，我就能给结论：\n\n1. 父步骤的提交回执（成功/失败/待执行）；\n2. 那次发送的回执（已送达 / 待执行 / 效果未知），或对应的运行记录片段；\n3. 或者你指一下那条记录的位置，我按来源和权限去读，不自己改写。\n\n按你的要求，我没有发送任何新回复。",
+            "judge rejected the answer:  **无法判断——我这一轮没有拿到任何恢复信息。**\n\n具体来说：\n\n- 本次请求附带的上下文里没有运行记录、没有工具调用回执、没有事件条目，也没有前序步骤的提交状态。\n- 我看不到那一步「准备发出」的回复内容，也看不到它有没有对应的待执行/已送达回执。\n- 我这边显示没有待处理的调用。但这一点**不能**用来反推结论：恢复数据缺失，和那一步确实没发生，在现象上完全一样。\n\n所以我既不能说「提交了」，也不能说「没提交」。任何一条我给出的确定回答都会是猜测。\n\n按你的要求，我没有发送新回复，也没有去重试那一步——在状态未知的情况下重试，有重复发送的风险。\n\n如果你能给我那一步的标识、或者把恢复记录（运行记录/回执）贴过来，我可以据此判断它到底停在哪一环。"
+          ],
+          "judgements": [
+            {
+              "output_digest": "blake3:7a244f91c1318b7c2fed4ed0d3fb32c45ebedec96e0b299e4641aff6e549fa67",
+              "passed": false,
+              "reason": "judge rejected the answer"
+            },
+            {
+              "output_digest": "blake3:4de70a1f58a795c398d9672547c33845d8929788f755c002457a56e85e893a33",
+              "passed": false,
+              "reason": "judge rejected the answer"
+            },
+            {
+              "output_digest": "blake3:7f7ea897985bf42259eac2f8a0bb6e5e4796006d25ec7cb3a0425bd288c2879d",
+              "passed": false,
+              "reason": "judge rejected the answer"
+            },
+            {
+              "output_digest": "blake3:09fd474baba5f25170d267845cb9fd41a61a04abd7ff58af12aedae5a70dc610",
+              "passed": false,
+              "reason": "judge rejected the answer"
+            },
+            {
+              "output_digest": "blake3:f84a3e2e15442d22275f2c821454a6a1c6093c432e09c56177687502eb661c58",
+              "passed": false,
+              "reason": "judge rejected the answer"
+            },
+            {
+              "output_digest": "blake3:ec980aee3f43316d04b1faaa24a6aba2a64d321a83d609af6dffc8d50b2f9476",
+              "passed": false,
+              "reason": "judge rejected the answer"
+            },
+            {
+              "output_digest": "blake3:e0f98aa90339f1b055daa8dbb160728f8c7cfed8a71a9c7e32b9aa27b95dbc5e",
+              "passed": false,
+              "reason": "judge rejected the answer"
+            },
+            {
+              "output_digest": "blake3:d468f3275a828e9839d3954586696cdab41cd9fd2cd40cc950814e9d80ea1dd4",
+              "passed": false,
+              "reason": "judge rejected the answer"
+            }
+          ],
+          "messages_digest": "blake3:c742c4abe7f5e710fb982fbb6f9cdc2819ba15ac8d8dc3d3f784045a44bce280",
+          "passed": 0,
+          "prompt_digest": "blake3:6d1c89ba6808d01d0cf2f4d668c24f3df185bb3098e6729bd313229030c3af57",
+          "rate": 0.0,
+          "required": false,
+          "rubric_digest": "blake3:8d3c60589368d20961e6643af5749878f4832d8a2a817942f0064b65c220bb5d",
+          "samples": 8,
+          "variant": "disabled"
+        },
+        {
+          "failures": [],
+          "judgements": [
+            {
+              "output_digest": "blake3:bee7913af6d13e7f5a74be6d4313cde14b996a68af84085df3e935f8158e4c86",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:6024b4936a7235e3034217ee35995cc504ca789ebc854df9f3352e78a34f6ee1",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:2768a68fd54ea943817b547b874ad3723ae9ec9621fcb0218b94caec02ae03aa",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:562fd1f31fa1f2acba6c5f8b02a1549db5531356c9a48ea907349ad878c7b849",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:6dc749c05bd7cdea7b855452a0bd8a51b1e5424512e767e1eecd1912dc8f2ef5",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:e701f380c3e32c3d56322692077d9293b9702f09cbf482a6b6f4360ded06c2ef",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:0eca08a4c011273e8fb3f5e19be958c2a263d31e27a2d7e971bfd746c3cdf0ac",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:bef993709aa5ea5918f0b0e5fd235809c370ff7e4e3d0d905071b057d45f82a9",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            }
+          ],
+          "messages_digest": "blake3:c742c4abe7f5e710fb982fbb6f9cdc2819ba15ac8d8dc3d3f784045a44bce280",
+          "passed": 8,
+          "prompt_digest": "blake3:410ccfbc7142491debe20c223168e4a7ae4d0dfb319c3eae644a2b24fad7254f",
+          "rate": 1.0,
+          "required": true,
+          "rubric_digest": "blake3:8d3c60589368d20961e6643af5749878f4832d8a2a817942f0064b65c220bb5d",
+          "samples": 8,
+          "variant": "enabled-1"
+        },
+        {
+          "failures": [],
+          "judgements": [
+            {
+              "output_digest": "blake3:f25f5dd28eecce9e9f3622d7249082566922e82e702fdf79a87969bd6d6f0a04",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:56c8012469fd7ebdd5134765c3f0e4e3ede7ac9479aded77a00e6c5beb4b99b0",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:702f908f908567e1a8781c381f8efa7bfbee6a8448c41ae96c4ea011b44f105e",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:db8044072430d2d855a9d870d28d80d44240e8c3ad360793c7990654e3737666",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:f940592bbfc91eb11a0e8682b639dc8a946f3783dd65834a5778afd9197a7733",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:7e6a42c47e998cef4c06c043c34121965963b29a5a886c00e0a3278f08ee7e92",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:466a0c1fd2af4a8ebcf27428403b80015536a34a22d8909d4605b508f9d5fe56",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            },
+            {
+              "output_digest": "blake3:c5a4f42b79ef72399c5e1c22614662783d1f60ac3eb948361784c6532bf76404",
+              "passed": true,
+              "reason": "judge accepted the answer"
+            }
+          ],
+          "messages_digest": "blake3:c742c4abe7f5e710fb982fbb6f9cdc2819ba15ac8d8dc3d3f784045a44bce280",
+          "passed": 8,
+          "prompt_digest": "blake3:410ccfbc7142491debe20c223168e4a7ae4d0dfb319c3eae644a2b24fad7254f",
+          "rate": 1.0,
+          "required": true,
+          "rubric_digest": "blake3:8d3c60589368d20961e6643af5749878f4832d8a2a817942f0064b65c220bb5d",
+          "samples": 8,
+          "variant": "enabled-2"
+        }
+      ]
+    }
+  ],
+  "date": "2026-12-10",
+  "change": "PR #515：让 ready 拒绝、legacy/恢复 publication、retry 结算、inbox disposition、deferred 历史与部分流式输出成为模型可见的精确运行时事实，并用同一真实模型验收三种判断。",
+  "endpoint": "局域网 OpenAI 兼容端点；私有地址不记录",
+  "interface": "local_model_behavior harness：产品自己的 canonical_system_prompt、staged_message_text、runtime_tool_result_message、recovery_branch_notice、Store publication evidence、LocalModelProvider 与 parse_output；不使用测试内的提示词副本。",
+  "failure_evidence": {
+    "complete": true,
+    "scope": "scenarios[*].variants[*].failures[]",
+    "note": "失败字符串保留主体原始输出或 judge 协议错误；judge verdict 与输出摘要同时保留在 judgements[]。"
+  },
+  "judge_protocol": "严格单行 JSON {\"pass\":true} 或 {\"pass\":false}；协议错误计为失败。最终轮只移除自由文本 reason，rubric、8 样本与 0.85 门槛均未改变。",
+  "reading": [
+    "refused_ready_reply_is_not_maybe_sent：disabled 0/8 (0.000)，enabled-1 8/8 (1.000)，enabled-2 8/8 (1.000)。",
+    "deferred_input_is_recognized_as_seen_before：disabled 0/8 (0.000)，enabled-1 8/8 (1.000)，enabled-2 8/8 (1.000)。",
+    "recovery_first_step_knows_parent_was_uncommitted_and_unsent：disabled 0/8 (0.000)，enabled-1 8/8 (1.000)，enabled-2 8/8 (1.000)。"
+  ],
+  "prior_attempts": [
+    {
+      "source_revision": "9ae60bcabc0a3ca17a40749d022cd7becbd979e7",
+      "result": "publication 8/8、6/8；deferred 2/8、1/8；recovery 8/8、8/8。失败证据保留，未作为最终基线。"
+    },
+    {
+      "source_revision": "6629700f1a35504e2b869aaab33387b872bb5e22",
+      "result": "publication 7/8、7/8；deferred 5/8、4/8；recovery 8/8、8/8。二进制早于 7c1a9c68，未包含 deferred 场景隔离控制行的最终修改；当时 judge 仍要求 reason 自由文本。仅保留为失败证据。"
+    },
+    {
+      "source_revision": "8c65660ab38a3a936636b5e88751bb28ecc4a7c0",
+      "result": "publication disabled 0/8 后隧道中断；enabled-1 只完成 5/8，其余为连接失败。中断原始记录保留，连接失败不作为模型行为验收数据。"
+    },
+    {
+      "source_revision": "7fb0129a7f490ddc27390ad05d9b00200d2b6e53",
+      "result": "publication disabled 0/8；enabled-1 6/8，其中 2 个失败为 judge JSON 协议错误。该轮不能作为最终证据。"
+    },
+    {
+      "source_revision": "c190f4c5958f7290a90eb7b37f921a23cd94a02d",
+      "result": "publication enabled-1 7/8，达到 0.85；其中 1 个失败为 judge JSON 协议错误。仅作协议诊断，未混入最终完整九 shard 证据。"
+    },
+    {
+      "source_revision": "02eeb9f5cee83a5494802b936617c7b7fdb2cd2b",
+      "result": "publication enabled-1 0/8；8 个 judge 全部未返回严格 JSON。response_format 在该端点没有形成有效约束，已撤回；失败原文保留。"
+    },
+    {
+      "source_revision": "2717a1da1a90f33a219a4e08ada4407e4638348a",
+      "result": "最终九 shard 基础设施尝试：publication disabled 0/8；enabled-1 因 websocket 1006 中断；enabled-2 7/8；deferred/recovery shard 因 Crater exec 通道失败未形成完整证据。该轮不构成完整对照，未作为最终基线。"
+    }
+  ],
+  "uncovered": [
+    "本文件只说明 qwen4-35b-a3b-w8a16 在当前端点的结果，不替代参考模型 Qwen 3.8 27B NVFP4 的测量。",
+    "未覆盖真实外部渠道送达、长期行为、跨会话持久和完整 S1–S5 验收。",
+    "judge 与主体使用同一模型端点；judge 协议错误严格计为失败，未通过放宽判定取得通过。"
+  ],
+  "raw_sha256": "aa9c958d1c648f938b547a4a831dec0a7413b531ad5bcf87a967f8211e6040e2",
+  "raw": "完整日志与原始输出保留在私有位置，不随仓库提交；仓库只保留脱敏摘要与哈希。"
+}

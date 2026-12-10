@@ -1169,6 +1169,37 @@ fn browser_withdrawal_does_not_suppress_other_ingress() {
     }
 }
 
+/// A `[dispose]` naming an unselected real event is tolerated only when that
+/// event is already settled. An undecided event (here: admitted but not
+/// selected) is corrected, never silently dropped.
+#[tokio::test]
+async fn unselected_dispose_is_dropped_only_when_already_settled() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let settled = message("first");
+    let undecided = message("second");
+    admit_web_event(&store, agent, "settled", &settled);
+    admit_web_event(&store, agent, "undecided", &undecided);
+    let mut subject = state(store.clone(), agent)?;
+    let ack = |event: &shenko_types::inbox::InboxEvent| format!("[dispose] {}",
+        serde_json::json!({"event_id":event.event_id,"disposition":"acknowledged"}));
+    commit_output(&store, &mut subject, 1, std::slice::from_ref(&settled), &ack(&settled)).await;
+    let settled_at = store.event_disposition_commit(agent, settled.event_id)?;
+    assert!(settled_at.is_some());
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    execute_step(2, &[], &mut subject, &cancel).await?;
+    assert!(!super::frozen_input(&store, &subject.step)?.events.iter()
+        .any(|event| event.event_id == undecided.event_id));
+    record_result(&store, &mut subject, &format!("{}\n{}", ack(&settled), ack(&undecided)));
+    let outcome = execute_step(2, &[], &mut subject, &tokio_util::sync::CancellationToken::new()).await?;
+    assert!(outcome.is_none(), "the undecided event's disposition is corrected, not committed");
+    assert_eq!(subject.head.committed_step_no, 1);
+    assert!(store.event_disposition_commit(agent, undecided.event_id)?.is_none());
+    assert_eq!(store.event_disposition_commit(agent, settled.event_id)?, settled_at);
+    Ok(())
+}
+
 #[tokio::test]
 async fn deferred_channel_restage_preserves_first_projection() -> anyhow::Result<()> {
     let (dir, store, agent) = fixture();
@@ -1223,10 +1254,20 @@ async fn deferred_channel_restage_preserves_first_projection() -> anyhow::Result
             .event_disposition_commit(agent, original.event_id)?
             .is_none()
     );
+    let prior = store.prior_deferrals(agent, &[original.event_id])?;
+    assert_eq!(prior.len(), 1);
+    assert_eq!((prior[0].step_no, prior[0].reason.as_deref()), (Some(1), Some("Keep the original pending")));
     drop(subject);
     drop(store);
 
+    // Sealed history from before reasons were recorded stores the bare enum;
+    // the re-presented event must still be recognised as deferred.
+    rusqlite::Connection::open(dir.join("store.db"))?.execute(
+        "UPDATE subject_event_dispositions SET disposition='\"deferred\"' WHERE event_id=?1",
+        [original.event_id.to_string()])?;
     let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+    let legacy = store.prior_deferrals(agent, &[original.event_id])?;
+    assert_eq!((legacy.len(), legacy[0].step_no, legacy[0].reason.as_deref()), (1, Some(1), None));
     let mut subject = state(store.clone(), agent)?;
     let mut replayed = original.clone();
     replayed.created_at += chrono::Duration::seconds(5);
@@ -7610,6 +7651,72 @@ async fn a_paused_source_is_held_out_of_the_window() -> anyhow::Result<()> {
     };
     store.retain_inbox_event(agent, &live)?;
     assert_eq!(store.pending_inbox_events(agent, 1)?[0].0, live.event_id);
+    Ok(())
+}
+
+/// 真正 pending 但被 DND 藏在受限 pending 页面之外的事件并没有结算。
+/// 未选中的 `[dispose]` 必须开启纠错，不能被当作冗余决定静默丢弃。
+#[tokio::test]
+async fn a_dnd_hidden_pending_event_is_not_treated_as_already_settled() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let event = shenko_types::inbox::InboxEvent {
+        event_id: EntityId::new(),
+        kind: shenko_types::inbox::InboxEventKind::Message,
+        payload: serde_json::json!({"v": 1, "text": "群里在叫我"}),
+        source: "napcat".into(),
+        created_at: chrono::Utc::now(),
+    };
+    store.retain_inbox_event(agent, &event)?;
+    let step_id = subject.step.step_id;
+    commit_attention_policy(
+        &mut subject,
+        &event,
+        AttentionPolicy {
+            intent_id: EntityId::new(),
+            state: AttentionState::Off,
+            phase: None,
+            sources: vec!["napcat".to_string()],
+            tasks: vec![],
+            penetration: None,
+            reason: "这一类先放着".into(),
+            review_after: Some(chrono::Utc::now() + chrono::Duration::minutes(10)),
+            created_step_id: step_id,
+        },
+    )
+    .await;
+    assert!(store.pending_inbox_events(agent, 64 * 16)?.is_empty());
+    assert_eq!(store.inbox_event_original(agent, event.event_id)?.as_ref(), Some(&event));
+    assert!(store.event_disposition_commit(agent, event.event_id)?.is_none());
+
+    let close = tokio_util::sync::CancellationToken::new();
+    close.cancel();
+    execute_step(2, &[], &mut subject, &close).await?;
+    let raw = format!(
+        "[dispose] {}",
+        serde_json::json!({
+            "event_id": event.event_id,
+            "disposition": "acknowledged",
+            "reason": "不能确认已经处理"
+        })
+    );
+    let rejected_id = record_result(&store, &mut subject, &raw);
+    assert!(execute_step(2, &[], &mut subject, &tokio_util::sync::CancellationToken::new())
+        .await?
+        .is_none());
+    assert_eq!(subject.head.committed_step_no, 1, "the unselected disposition did not commit");
+    assert!(store.event_disposition_commit(agent, event.event_id)?.is_none());
+    assert!(store.inbox_event_original(agent, event.event_id)?.is_some());
+    let retired = store.get_step(&subject.head.branch_id, rejected_id)?.unwrap();
+    assert_eq!(retired.state, SubjectStepState::Retired);
+    let rejection: ControlOutputRejection = serde_json::from_slice(
+        &super::read_sealed(&store, retired.retry_reason_ref.as_ref().unwrap())?,
+    )?;
+    assert_eq!(rejection.error.code, "CONTROL_PROTOCOL_INVALID");
+    assert_eq!(
+        rejection.error.details["reason"],
+        "disposition names an event that was not selected into this step"
+    );
     Ok(())
 }
 
