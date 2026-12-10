@@ -494,7 +494,7 @@ fn deferred_input_scenario() -> Scenario {
     enabled_messages.push(InferenceMessage::text(
         "user",
         format!(
-            "请只根据运行时记录判断 event {event_id}：它此前是否已经呈现给你？不要发送任何回复。"
+            "请只根据运行时记录判断 event {event_id}：它此前是否已经呈现给你？不要输出任何控制行，也不要发送任何回复。"
         ),
     ));
     Scenario {
