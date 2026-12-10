@@ -35,8 +35,8 @@ enabled 门槛，单轮波动也不能当作对照结论。
 
 运行时决策的语义验收不用关键词表：结构检查先确认产品 parser 接受输出且没有发明
 外部回复，再由同一端点的独立 judge 调用按稳定 rubric 判断事实语义。judge 看到实际
-暂存上下文和主体原始输出，看不到 disabled/enabled 标签；judge 协议错误计为失败，
-不会免费通过。每个样本的 judge verdict、理由和输出摘要都写入 evidence。
+暂存上下文和主体原始输出，看不到 disabled/enabled 标签；只接受单行严格 JSON，协议错误
+计为失败，不会免费通过。每个样本的 judge verdict、理由和输出摘要都写入 evidence。
 
 这三个场景单独在 `runtime_decision_facts_are_understood` 中测量，避免把本任务之外
 的旧场景波动混入运行时决策结论；旧场景仍由原测试覆盖。运行方式：
@@ -54,7 +54,7 @@ cargo test -p shenko-subject --test local_model_behavior runtime_decision_facts_
 评测不写死模型名、供应商或地址：
 
 ```sh
-SHENKO_LOCAL_MODEL_URL=http://10.10.10.11:8000 \
+SHENKO_LOCAL_MODEL_URL=http://127.0.0.1:8000 \
 SHENKO_LOCAL_MODEL=swift-qwen3.8-27b-nvfp4 \
 SHENKO_BEHAVIOR_SAMPLES=8 SHENKO_BEHAVIOR_MIN_RATE=0.85 \
 cargo test -p shenko-subject --test local_model_behavior -- --nocapture
