@@ -723,9 +723,7 @@ async fn measure_variant(
                                             if verdict.pass {
                                                 Ok(())
                                             } else {
-                                                Err(format!(
-                                                    "judge rejected the answer: {answer}"
-                                                ))
+                                                Err(format!("judge rejected the answer: {answer}"))
                                             }
                                         }
                                         Err(error) => {
@@ -789,6 +787,8 @@ async fn run_scenarios(
     base_url: &str,
     harness: &str,
     comparison: &str,
+    scenario_filter: Option<&str>,
+    variant_filter: Option<&str>,
 ) -> (serde_json::Value, Vec<String>) {
     let prompt_digest = Digest::blake3(system_prompt.as_bytes());
     let mut failures: Vec<String> = Vec::new();
@@ -803,25 +803,30 @@ async fn run_scenarios(
         };
         let mut variants = Vec::new();
         if let Some(baseline) = &scenario.baseline {
-            variants.push((
-                "disabled",
-                baseline,
-                false,
-                measure_variant(
-                    provider,
-                    identity,
-                    system_prompt,
-                    &scenario,
-                    baseline,
+            if variant_filter.is_none_or(|name| name == "disabled") {
+                variants.push((
                     "disabled",
-                    samples,
-                )
-                .await,
-            ));
+                    baseline,
+                    false,
+                    measure_variant(
+                        provider,
+                        identity,
+                        system_prompt,
+                        &scenario,
+                        baseline,
+                        "disabled",
+                        samples,
+                    )
+                    .await,
+                ));
+            }
             // 已观察到运行间波动可达 3/8。单轮 enabled 不构成对照：
             // 每个提示场景都重新跑两轮 enabled。
             for round in 1..=2 {
                 let name = if round == 1 { "enabled-1" } else { "enabled-2" };
+                if variant_filter.is_some_and(|filter| filter != name) {
+                    continue;
+                }
                 variants.push((
                     name,
                     &enabled,
@@ -838,7 +843,7 @@ async fn run_scenarios(
                     .await,
                 ));
             }
-        } else {
+        } else if variant_filter.is_none_or(|name| name == "enabled-1") {
             variants.push((
                 "enabled-1",
                 &enabled,
@@ -883,6 +888,8 @@ async fn run_scenarios(
         "prompt_digest": prompt_digest.0,
         "samples_per_scenario": samples,
         "min_rate": min_rate,
+        "scenario_filter": scenario_filter,
+        "variant_filter": variant_filter,
         "scenarios": results,
     });
     (evidence, failures)
@@ -952,6 +959,8 @@ async fn local_model_follows_the_shipped_control_protocol() {
         &base_url,
         "local_model_behavior",
         "five legacy scenarios: one enabled round",
+        None,
+        None,
     )
     .await;
     write_evidence(&evidence, "SHENKO_BEHAVIOR_EVIDENCE");
@@ -970,10 +979,30 @@ async fn runtime_decision_facts_are_understood() {
     let provider = LocalModelProvider::new(base_url.clone(), model.clone());
     let identity = IdentityService::new(Arc::new(DefaultIdentityPolicy));
     let system_prompt = behavior_system_prompt(&identity);
+    let scenario_filter = std::env::var("SHENKO_RUNTIME_DECISION_SCENARIO").ok();
+    let variant_filter = std::env::var("SHENKO_RUNTIME_DECISION_VARIANT").ok();
+    if let Some(name) = &variant_filter {
+        assert!(
+            matches!(name.as_str(), "disabled" | "enabled-1" | "enabled-2"),
+            "unknown SHENKO_RUNTIME_DECISION_VARIANT: {name}"
+        );
+    }
+    let mut scenarios = runtime_decision_scenarios();
+    if let Some(name) = &scenario_filter {
+        assert!(
+            scenarios
+                .iter()
+                .any(|scenario| scenario.name == name.as_str()),
+            "unknown SHENKO_RUNTIME_DECISION_SCENARIO: {name}"
+        );
+        scenarios.retain(|scenario| scenario.name == name.as_str());
+    }
     let (evidence, failures) = run_scenarios(
-        &provider, &identity, &system_prompt, runtime_decision_scenarios(), samples, min_rate,
+        &provider, &identity, &system_prompt, scenarios, samples, min_rate,
         &model, &base_url, "local_model_behavior_runtime_decisions",
-        "three runtime-decision scenarios: disabled baseline and two enabled rounds in one test process; semantic acceptance judged separately against a stable rubric",
+        "three runtime-decision scenarios: disabled baseline and two enabled rounds; semantic acceptance judged separately against a stable rubric",
+        scenario_filter.as_deref(),
+        variant_filter.as_deref(),
     ).await;
     write_evidence(&evidence, "SHENKO_RUNTIME_DECISION_EVIDENCE");
     assert!(

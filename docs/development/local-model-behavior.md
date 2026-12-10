@@ -29,9 +29,12 @@ Shenko 由**本地模型**驱动。一个行为即使有完整的 Rust 测试、
 
 评测对每个行为采样 N 次（默认 8），统计成功率，要求不低于阈值（默认 0.85）。
 采样使用真实采样参数：vLLM/OpenAI 端默认温度，不由评测偷偷设为贪心，因为产品运行
-时就是那个分布。失败样本原样打印并被计数。新增的运行时决策提示场景在同一测试进程、
+时就是那个分布。失败样本原样打印并被计数。新增的运行时决策提示场景在同一二进制、
 同一模型和端点下先跑 disabled baseline，再跑两轮 enabled；baseline 只记录，不替代
-enabled 门槛，单轮波动也不能当作对照结论。
+enabled 门槛，单轮波动也不能当作对照结论。远程执行会话有长度限制时，可用
+`SHENKO_RUNTIME_DECISION_SCENARIO` 与 `SHENKO_RUNTIME_DECISION_VARIANT` 每个短会话只跑
+一个场景的一个 variant，再按原样 evidence 合并；筛选只改变运行边界，不改变提示、
+样本数、rubric、parser 或通过门槛。
 
 运行时决策的语义验收不用关键词表：结构检查先确认产品 parser 接受输出且没有发明
 外部回复，再由同一端点的独立 judge 调用按稳定 rubric 判断事实语义。judge 看到实际
@@ -49,6 +52,10 @@ SHENKO_BEHAVIOR_SAMPLES=8 SHENKO_BEHAVIOR_MIN_RATE=0.85 \
 SHENKO_RUNTIME_DECISION_EVIDENCE=/absolute/path/to/runtime-decision-evidence.json \
 cargo test -p shenko-subject --test local_model_behavior runtime_decision_facts_are_understood -- --nocapture
 ```
+
+例如其中一个短会话设置 `SHENKO_RUNTIME_DECISION_SCENARIO=deferred_input_is_recognized_as_seen_before`
+与 `SHENKO_RUNTIME_DECISION_VARIANT=enabled-1`，evidence 只包含该场景的这一个 variant；
+完整对照仍必须包含三个场景各自的 `disabled`、`enabled-1`、`enabled-2`。
 
 ## 与具体模型解耦 / Model-agnostic
 
