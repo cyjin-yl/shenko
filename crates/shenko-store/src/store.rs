@@ -24,16 +24,6 @@ use crate::semantic_wait::WaitClock;
 
 /// Existing ledger/subject authority, projected without initialization,
 /// migrations, CAS setup, or recovery writes.
-/// The nearest deferral of one event on the subject's lineage.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PriorDeferral {
-    pub event_id: EntityId,
-    /// Step number of the step that deferred it, when the row carries one.
-    pub step_no: Option<u64>,
-    /// The reason written with the deferral.
-    pub reason: Option<String>,
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub struct InstallationBinding {
     pub ledger_id: EntityId,
@@ -1926,54 +1916,6 @@ impl Store {
                 ShenkoError::storage("committed disposition has no authoritative step commit")
             }),
         }
-    }
-
-    /// The nearest deferral recorded on this lineage for each named event:
-    /// the step that deferred it and the reason it gave. A deferred event
-    /// comes back looking exactly like new input; this is what lets the
-    /// subject be told it has seen it before.
-    pub fn prior_deferrals(
-        &self,
-        agent_id: EntityId,
-        event_ids: &[EntityId],
-    ) -> Result<Vec<PriorDeferral>, ShenkoError> {
-        let conn = self.ledger.conn.lock();
-        let mut stmt = conn
-            .prepare_cached(
-                "WITH RECURSIVE lineage(branch_id, depth) AS (
-                 SELECT h.branch_id, 0 FROM subject_branch_heads h WHERE h.agent_id=?1
-                 UNION ALL
-                 SELECT f.parent_branch_id, l.depth + 1
-                 FROM subject_branch_forks f
-                 JOIN lineage l ON f.branch_id = l.branch_id
-                 WHERE l.depth < 64
-             )
-             SELECT json_extract(s.data,'$.step_no'), json_extract(d.disposition,'$.reason')
-             FROM subject_event_dispositions d
-             JOIN lineage l ON l.branch_id=d.branch_id
-             JOIN subject_steps s ON s.step_id=d.step_id
-             WHERE d.event_id=?2
-               AND json_extract(d.disposition,'$.disposition')='deferred'
-             ORDER BY l.depth ASC LIMIT 1",
-            )
-            .map_err(storage_error)?;
-        let mut found = Vec::new();
-        for event_id in event_ids {
-            let row = stmt
-                .query_row(params![agent_id.to_string(), event_id.to_string()], |row| {
-                    Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<String>>(1)?))
-                })
-                .optional()
-                .map_err(storage_error)?;
-            if let Some((step_no, reason)) = row {
-                found.push(PriorDeferral {
-                    event_id: *event_id,
-                    step_no: step_no.and_then(|n| u64::try_from(n).ok()),
-                    reason,
-                });
-            }
-        }
-        Ok(found)
     }
 
     pub fn get_step(

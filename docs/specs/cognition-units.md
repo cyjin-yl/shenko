@@ -145,26 +145,6 @@ grow that history quadratically under a once-a-minute source. Its card states th
 hours. Before this, the installed unit had no production source and its card
 read Unknown on every step.
 
-The perception card is shown only when the rotating card page reaches it, so
-the clock card alone does not put the current time in front of every request.
-A separate expiring contribution (`perception.time-awareness`, plugin
-`shenko-time-awareness`) does: every 30 s it republishes the host time in UTC
-and the host time zone for the subject's current branch, with a 90 s expiry,
-plus one short rule — an input's send time is not now, and a `review_after` or
-`due_at` earlier than now is due. Like every contribution it is appended after
-history, so it does not move the cached prefix, and it is frozen into the
-sealed input plan, so replay never re-reads the clock. A stalled producer lets
-the reading expire: the request then has no time rather than a stale one.
-
-The same plugin publishes `perception.inbox-backlog` alongside it, so the subject
-knows what is waiting for it. It is computed with the selector's own eligibility
-query, so it cannot disagree with what the next page may select. For each source
-it gives the count of fresh interactive input, the count of returning deferrals
-or non-dialogue events, and how long the oldest one has waited. It also states
-that input left out of a page is neither dropped nor handled. Without this the
-subject saw one page and could not tell whether it was everything; the runtime
-knew there was a backlog and the subject did not.
-
 This production slice observes the installation catalogue and the host clock.
 Other passive providers can use `PerceptionObserver`, exact named registry registrations and
 `ArchivedPerceptionSource` under the same preparation lifecycle. Adding recurring

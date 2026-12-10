@@ -368,19 +368,6 @@ pub(super) const PENDING_INBOX_PAGE: &str = "WITH RECURSIVE
                  SELECT * FROM ranked ORDER BY priority,source_round,COALESCE(commit_seq,0),queued LIMIT ?2
              )";
 
-/// Waiting input of one source, as [`Store::pending_inbox_summary`] counts it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct PendingSourceSummary {
-    pub source: String,
-    /// Interactive input with no disposition yet.
-    pub fresh: u64,
-    /// Everything else still eligible: deferred input whose review time has
-    /// come, and non-interactive events.
-    pub returning: u64,
-    /// The store's `created_at` of the oldest waiting row.
-    pub oldest_created_at: String,
-}
-
 /// Durable source coordinates of an S0 projection, checked again by its CAS.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SubjectContextRef {
@@ -1169,42 +1156,6 @@ impl Store {
                 Ok((event_id, data))
             })
             .collect()
-    }
-
-    /// How much input is waiting for the subject, per source, under exactly
-    /// the eligibility the step selector uses (dispositions on this lineage,
-    /// filters, withdrawals, review times and attention pauses). A step only
-    /// sees a bounded page of it; the subject has a right to know how much is
-    /// left and how long the oldest has waited.
-    pub fn pending_inbox_summary(
-        &self,
-        agent_id: EntityId,
-    ) -> Result<Vec<PendingSourceSummary>, ShenkoError> {
-        let conn = self.ledger.conn.lock();
-        let mut stmt = conn
-            .prepare_cached(&format!(
-                "{PENDING_INBOX_PAGE}
-            SELECT e.source, SUM(e.priority=0), SUM(e.priority<>0), MIN(i.created_at)
-            FROM eligible e JOIN inbox_events i ON i.rowid=e.queued
-            GROUP BY e.source ORDER BY e.source"
-            ))
-            .map_err(storage_error)?;
-        let rows = stmt
-            .query_map(
-                params![agent_id.to_string(), 0_i64, chrono::Utc::now().to_rfc3339(), "[]"],
-                |row| {
-                    Ok(PendingSourceSummary {
-                        source: row.get(0)?,
-                        fresh: row.get::<_, i64>(1)?.max(0) as u64,
-                        returning: row.get::<_, i64>(2)?.max(0) as u64,
-                        oldest_created_at: row.get(3)?,
-                    })
-                },
-            )
-            .map_err(storage_error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(storage_error)?;
-        Ok(rows)
     }
 
     /// Stage the real input facts of one planned subject step.

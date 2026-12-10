@@ -171,12 +171,6 @@ impl StoreHistory {
 }
 
 fn subject_status(id: EntityId, facts: &shenko_store::intents::SubjectCallEvidence) -> CallStatus {
-    // A refused publication was blocked while still `ready`: it never armed,
-    // so nothing was sent. Calling that Unknown told the subject "maybe sent"
-    // about a reply that certainly was not.
-    if facts.kind == "publication" && facts.dispatch_state == "blocked" {
-        return CallStatus::Executed { ok: false };
-    }
     if matches!(facts.dispatch_state.as_str(), "unknown" | "blocked") {
         return CallStatus::Unknown;
     }

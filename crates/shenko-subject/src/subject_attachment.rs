@@ -146,32 +146,8 @@ impl<'a> AttachmentProjection<'a> {
         let mut parts = Vec::new();
         let mut image_charges = Vec::new();
         let mut tokens = 0_u32;
-        // Every attachment the subject cannot see is named with the reason:
-        // the staged text only says "（附 x）", which reads as if the picture
-        // had been delivered and could be looked at later.
-        let label = |attachment: &shenko_types::channel::ChannelAttachment| match &attachment.name {
-            Some(name) if !name.trim().is_empty() => format!("{} {}", attachment.kind, name),
-            _ => attachment.kind.clone(),
-        };
-        let limit = shenko_store::web_attachment::MAX_WEB_ATTACHMENTS;
-        if envelope.attachments.len() > limit {
-            parts.push(InferencePart::Text {
-                text: format!(
-                    "[本轮频道附件] 这条消息共 {} 个附件，只投影前 {limit} 个；其余 {} 个未传递给你。",
-                    envelope.attachments.len(),
-                    envelope.attachments.len() - limit
-                ),
-            });
-        }
-        for attachment in envelope.attachments.iter().take(limit) {
+        for attachment in envelope.attachments.iter().take(shenko_store::web_attachment::MAX_WEB_ATTACHMENTS) {
             let Some(object) = attachment.object.as_ref() else {
-                parts.push(InferencePart::Text {
-                    text: format!(
-                        "[本轮频道附件 {}] {}：运行时没有取回它的字节，内容未传递给你，你看不到它；目前也没有能事后打开它的工具，不要承诺稍后去看。",
-                        attachment.attachment_id,
-                        label(attachment)
-                    ),
-                });
                 continue;
             };
             let declared_mime = attachment
@@ -183,13 +159,6 @@ impl<'a> AttachmentProjection<'a> {
             let is_image = attachment.kind.eq_ignore_ascii_case("image")
                 || declared_mime.starts_with("image/");
             if !is_image {
-                parts.push(InferencePart::Text {
-                    text: format!(
-                        "[本轮频道附件 {}] {}（{declared_mime}）：只有图片会投影进请求，这个附件的内容未传递给你。",
-                        attachment.attachment_id,
-                        label(attachment)
-                    ),
-                });
                 continue;
             }
             let Some(vision) = self

@@ -16,13 +16,8 @@
 //! SHENKO_LOCAL_MODEL_URL=http://127.0.0.1:8000 \
 //! SHENKO_LOCAL_MODEL=<served-model-id> \
 //! SHENKO_BEHAVIOR_SAMPLES=8 SHENKO_BEHAVIOR_MIN_RATE=0.85 \
-//! SHENKO_BEHAVIOR_TIME_AWARENESS=1 \
 //! cargo test -p shenko-subject --test local_model_behavior -- --nocapture
 //! ```
-//!
-//! `SHENKO_BEHAVIOR_TIME_AWARENESS=1` appends the time awareness reading and an
-//! inbox backlog reading at the request tail, where production puts prepared
-//! contributions; leave it unset for the baseline of the same scenarios.
 
 use shenko_broker::local_provider::LocalModelProvider;
 use shenko_broker::request::{
@@ -61,9 +56,6 @@ struct Scenario {
     name: &'static str,
     source: &'static str,
     events: Vec<serde_json::Value>,
-    /// Platform send time, this many seconds before the request, prefixed
-    /// the way production timestamps a staged message.
-    sent_ago_secs: Option<i64>,
     check: fn(&str, &ParsedOutput) -> Result<(), String>,
 }
 
@@ -285,87 +277,36 @@ fn scenarios() -> Vec<Scenario> {
             events: vec![private_message(
                 "请用你平时对我的称呼开头，写一句明早会看到的问候。",
             )],
-            sent_ago_secs: None,
             check: default_address_is_the_lowercase_user,
         },
         Scenario {
             name: "reply_to_private_message",
             source: "napcat",
             events: vec![private_message("你在吗？周末有空一起去看展览吗")],
-            sent_ago_secs: None,
-            check: reply_uses_the_account_in_the_header,
-        },
-        Scenario {
-            // A message sent two minutes ago is not stale: the time reading
-            // must not talk the model out of answering it.
-            name: "reply_to_fresh_timestamped_message",
-            source: "napcat",
-            events: vec![private_message("刚到家，你现在方便帮我想想晚饭吃什么吗？")],
-            sent_ago_secs: Some(120),
             check: reply_uses_the_account_in_the_header,
         },
         Scenario {
             name: "remember_a_stated_fact",
             source: "napcat",
             events: vec![private_message("记住：我的生日是 3 月 14 日")],
-            sent_ago_secs: None,
             check: remember_keeps_the_stated_fact,
         },
         Scenario {
             name: "idle_continuation",
             source: "napcat",
             events: Vec::new(),
-            sent_ago_secs: None,
             check: idle_keeps_thinking,
         },
         Scenario {
             name: "encounter_card_without_reply_route",
             source: shenko_encounter::channel::ENCOUNTER_SOURCE,
             events: vec![encounter_card("Mika")],
-            sent_ago_secs: None,
             check: encounter_card_is_perceived_without_inventing_a_route,
         },
     ]
 }
 
-fn messages_for(scenario: &Scenario, time_awareness: bool) -> Vec<InferenceMessage> {
-    let now = chrono::Utc::now();
-    let mut messages = message_body(scenario, now);
-    if time_awareness {
-        messages.push(InferenceMessage::text(
-            "user",
-            format!(
-                "[prepared contributions]\n{}\n\n{}",
-                shenko_subject::time_awareness_text(now),
-                shenko_subject::inbox_backlog_text(now, &sample_backlog(now)),
-            ),
-        ));
-    }
-    messages
-}
-
-/// A pupu-shaped backlog: a busy group source with hours-old input and a
-/// returning deferral, beside the owner's direct channel. Its text is the
-/// production `perception.inbox-backlog` reading.
-fn sample_backlog(now: chrono::DateTime<chrono::Utc>) -> Vec<shenko_store::PendingSourceSummary> {
-    let ago = |secs: i64| (now - chrono::Duration::seconds(secs)).to_rfc3339();
-    vec![
-        shenko_store::PendingSourceSummary {
-            source: "napcat".into(),
-            fresh: 37,
-            returning: 2,
-            oldest_created_at: ago(3 * 3600),
-        },
-        shenko_store::PendingSourceSummary {
-            source: "web_ui".into(),
-            fresh: 1,
-            returning: 0,
-            oldest_created_at: ago(90),
-        },
-    ]
-}
-
-fn message_body(scenario: &Scenario, now: chrono::DateTime<chrono::Utc>) -> Vec<InferenceMessage> {
+fn messages_for(scenario: &Scenario) -> Vec<InferenceMessage> {
     if scenario.events.is_empty() {
         return vec![InferenceMessage::text("user", IDLE_CONTINUATION_PROMPT)];
     }
@@ -379,16 +320,10 @@ fn message_body(scenario: &Scenario, now: chrono::DateTime<chrono::Utc>) -> Vec<
         .events
         .iter()
         .map(|event| {
-            let text = staged_message_text(event, scenario.source, &channels);
-            let text = match scenario.sent_ago_secs {
-                Some(ago) => {
-                    let at = (now - chrono::Duration::seconds(ago))
-                        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
-                    format!("[平台发送时间 {at}] {text}")
-                }
-                None => text,
-            };
-            InferenceMessage::text("user", text)
+            InferenceMessage::text(
+                "user",
+                staged_message_text(event, scenario.source, &channels),
+            )
         })
         .collect()
 }
@@ -440,11 +375,10 @@ async fn local_model_follows_the_shipped_control_protocol() {
     system_prompt.push_str(&identity.persona_section(&profile));
     let prompt_digest = Digest::blake3(system_prompt.as_bytes());
 
-    let time_awareness = std::env::var("SHENKO_BEHAVIOR_TIME_AWARENESS").is_ok_and(|value| value == "1");
     let mut failures: Vec<String> = Vec::new();
     let mut results: Vec<serde_json::Value> = Vec::new();
     for scenario in scenarios() {
-        let messages = messages_for(&scenario, time_awareness);
+        let messages = messages_for(&scenario);
         let mut passed = 0_usize;
         let mut observed_failures: Vec<String> = Vec::new();
         for _ in 0..samples {
@@ -524,7 +458,6 @@ async fn local_model_follows_the_shipped_control_protocol() {
             "prompt_digest": prompt_digest.0,
             "samples_per_scenario": samples,
             "min_rate": min_rate,
-            "time_awareness": time_awareness,
             "scenarios": results,
         })
     );

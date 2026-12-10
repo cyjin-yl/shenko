@@ -570,30 +570,6 @@ pub struct InferenceResult {
     pub quota_headers: Vec<(String, String)>,
 }
 
-impl InferenceResult {
-    /// What is actually known about an outcome the runtime could not settle.
-    /// "Unknown" alone hides the cause the runtime holds; this keeps what was
-    /// observed without claiming what the provider did.
-    pub fn unknown_outcome_evidence(&self) -> String {
-        let field = |value: Option<u64>| value.map_or_else(|| "none".to_owned(), |v| v.to_string());
-        let stream = self.stream.as_ref().map_or_else(
-            || "not streamed".to_owned(),
-            |stream| format!("{} provider events, {} journal batches", stream.events, stream.batches),
-        );
-        let observed = if self.response.is_some() {
-            "the provider answered without a terminal stop reason"
-        } else {
-            "no provider answer was observed"
-        };
-        format!(
-            "{observed} (stop_reason={}, output_tokens={}, max_tokens={}, stream: {stream}); whether the provider completed the request is unconfirmed",
-            self.termination.stop_reason.as_deref().unwrap_or("none"),
-            field(self.termination.output_tokens),
-            field(self.termination.max_tokens),
-        )
-    }
-}
-
 /// What a streamed call actually produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamEvidence {

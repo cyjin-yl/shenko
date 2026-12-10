@@ -1206,8 +1206,7 @@ impl Broker {
         if result.termination.kind == TerminationKind::Unknown && !cause_report_attempted {
             crate::error_sink::journal_runtime_error(
                 error_sink,
-                &report_for(&request, result.purpose, "INFERENCE_OUTCOME_UNKNOWN",
-                    &format!("provider outcome unknown: {}", result.unknown_outcome_evidence())),
+                &report_for(&request, result.purpose, "INFERENCE_OUTCOME_UNKNOWN", "provider outcome unknown"),
             );
         }
         crate::health::notify(health_observer, &request.provider_binding, &result);

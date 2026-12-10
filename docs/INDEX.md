@@ -24,7 +24,6 @@
 - [工作区工具组合](specs/workspace-tools.md)：读取、搜索、创建及可配置的 replace / hashline 编辑插件；[暂定默认、可运行诊断与证据](development/workspace-tool-defaults.md)。
 - [完整交付合同](governance/COMPLETION.md)：正式范围及证据等级。
 - [后台自我修改与即时消息优先](specs/subject-runtime.md#background-self-modification-and-interactive-ingress--2026-11-17)：2026-11-17 作者明确要求，消息持久接入、有限后台任务、真实打断边界与主体故障隔离。
-- [主体知情：运行时替它做的决定要告诉它](specs/subject-runtime.md#the-subject-is-told-what-the-runtime-decided-for-it--2026-12-09)：2026-12-09 owner 要求“模型应该有知情权”；待处理积压、再次呈现、恢复分支、被拒回复、未知推理结果、未送达附件与提醒所指工具都在主体自己的上下文里如实说明。
 - [需求索引](requirements/README.md)汇集现行需求、行为、来源与具名验收，包括 Android 端侧扩展。
 - [用户原话](requirements/user-sources.md)、[裁决记录](decisions/product-rulings.md)、[追踪矩阵](requirements/traceability.md)、[设计来源](requirements/design-provenance.md)。
 - [覆盖账本](state/coverage.json)与[运行证据](evidence/)：候选及验证状态。

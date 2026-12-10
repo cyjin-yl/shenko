@@ -95,16 +95,6 @@ pub(crate) async fn install(input: InferenceInstall<'_>) -> Result<Option<Infere
             failure_cancel: cancel.clone(),
         },
     ).await?;
-    // Time awareness: what time it is now, so the subject can weigh how
-    // old each timestamped input is instead of answering stale messages
-    // as new.
-    supervisor.spawn(
-        shenko_exec_host::clock_contribution::ClockContributionPlugin,
-        shenko_exec_host::clock_contribution::ClockContributionConfig {
-            store: Arc::clone(store),
-            agent_id,
-        },
-    ).await?;
     // The Node installation records are the installation authority for
     // the context strategies: a strategy runs only while its unit is
     // enabled, with the configuration that unit carries. The

@@ -239,23 +239,6 @@ pub(super) fn collect_contributions(
             None => { material = Some(format!("[prepared contributions]\n{text}")); }
         }
     }
-    // An omitted reading is a fact about this request: an expired time
-    // reading means there is no current time here, not that nothing was
-    // ever prepared. The sealed plan records it; the subject reads it too.
-    const MAX_LISTED_OMISSIONS: usize = 6;
-    if !plan.omitted.is_empty() {
-        let mut lines = String::from("[未注入的上下文材料] 以下准备好的材料本轮没有送到你这里：");
-        for omission in plan.omitted.iter().take(MAX_LISTED_OMISSIONS) {
-            lines.push_str(&format!("\n- {}：{}", omission.key, omission.reason));
-        }
-        if plan.omitted.len() > MAX_LISTED_OMISSIONS {
-            lines.push_str(&format!("\n- 另有 {} 条未列出。", plan.omitted.len() - MAX_LISTED_OMISSIONS));
-        }
-        match &mut material {
-            Some(material) => { material.push('\n'); material.push_str(&lines); }
-            None => { material = Some(format!("[prepared contributions]\n{lines}")); }
-        }
-    }
     Ok(Some(CollectedContributions { plan, material }))
 }
 
@@ -1229,7 +1212,7 @@ fn project_payload(
 
 fn omitted_image_notice(max_images: u32, omitted: usize) -> String {
     format!(
-        "[历史图片未内联] 目标推理引擎单次请求最多允许 {max_images} 张图片，本轮已保留最新 {max_images} 张，共省略较早的 {omitted} 张图片以防超限报错；原始附件摘要见相邻文字标注；这些较早的图片本轮看不到。"
+        "[历史图片未内联] 目标推理引擎单次请求最多允许 {max_images} 张图片，本轮已保留最新 {max_images} 张，共省略较早的 {omitted} 张图片以防超限报错；原始附件摘要见相邻文字标注，如需查看旧图请带具体问题调用视觉工具/子代理读图。"
     )
 }
 
@@ -2225,33 +2208,7 @@ fn prepare_context_inner(
     if recovered.is_empty() {
         system_prompt.push_str("\n[本轮待处置事件] 无（切勿输出 [dispose]）。\n");
     } else {
-        // A deferred event comes back looking exactly like new input. Say
-        // which ones were seen before, and whether the subject or the
-        // runtime deferred them; a failed read only loses the marks.
-        let event_ids: Vec<EntityId> = recovered.iter().map(|e| e.event_id).collect();
-        let prior = state.store.prior_deferrals(state.agent_id, &event_ids).unwrap_or_else(|error| {
-            tracing::warn!(%error, "prior deferrals unavailable for the selectable-event line");
-            Vec::new()
-        });
-        let ids: Vec<String> = recovered
-            .iter()
-            .map(|event| {
-                let Some(prior) = prior.iter().find(|p| p.event_id == event.event_id) else {
-                    return event.event_id.to_string();
-                };
-                let at = prior.step_no.map_or_else(String::new, |n| format!(" step {n}"));
-                match prior.reason.as_deref() {
-                    Some(crate::loop_runner::AUTO_DEFER_REASON) | None => format!(
-                        "{}（再次呈现：上次在{at}选入，你没有处置，系统自动延后）",
-                        event.event_id
-                    ),
-                    Some(reason) => format!(
-                        "{}（再次呈现：你在{at}延后了它，理由：{reason}）",
-                        event.event_id
-                    ),
-                }
-            })
-            .collect();
+        let ids: Vec<String> = recovered.iter().map(|e| e.event_id.to_string()).collect();
         system_prompt.push_str(&format!(
             "\n[本轮待处置事件] 仅以下 event_id 属于本轮（仅可对这些 ID 使用 [dispose]）：{}\n",
             ids.join(", ")

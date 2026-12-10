@@ -18,8 +18,6 @@ mod subject_receipt;
 pub mod quota_runtime;
 pub mod quota_strategies;
 pub mod stream_journal;
-mod time_awareness;
-pub use time_awareness::{inbox_backlog_text, time_awareness_text};
 
 pub use child::*;
 pub use dispatch::*;
