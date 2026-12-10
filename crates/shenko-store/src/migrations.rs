@@ -30,6 +30,11 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         -- event alone; the primary key leads with branch_id.
         CREATE INDEX IF NOT EXISTS idx_subject_event_dispositions_event
             ON subject_event_dispositions(event_id);
+        -- The pending-input page seeks live deferrals per lineage branch.
+        CREATE INDEX IF NOT EXISTS idx_subject_event_dispositions_deferred
+            ON subject_event_dispositions(branch_id, event_id)
+            WHERE (disposition='\"deferred\"' OR CASE WHEN json_valid(disposition)
+                THEN json_extract(disposition,'$.disposition') END='deferred');
     ",
     )?;
 

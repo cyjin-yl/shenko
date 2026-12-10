@@ -295,16 +295,31 @@ pub(super) const PENDING_INBOX_PAGE: &str = "WITH RECURSIVE
                  JOIN lineage l ON f.branch_id = l.branch_id
                  WHERE l.depth < 64
              ),
+             -- Only three kinds of original can be on the page: unconsumed
+             -- ones, a retiring batch handed back in ?4, and ones whose
+             -- nearest lineage disposition is a deferral. Seek exactly those,
+             -- then resolve each one's nearest disposition, instead of
+             -- joining the whole inbox to every disposition on every pass.
+             candidates(event_id) AS (
+                 SELECT i.event_id FROM inbox_events i INDEXED BY idx_inbox_agent
+                 WHERE i.agent_id=?1 AND i.consumed=0
+                 UNION
+                 SELECT value FROM json_each(?4)
+                 UNION
+                 SELECT d.event_id FROM lineage l
+                 JOIN subject_event_dispositions d ON d.branch_id=l.branch_id
+                 WHERE (d.disposition='\"deferred\"' OR CASE WHEN json_valid(d.disposition)
+                     THEN json_extract(d.disposition,'$.disposition') END='deferred')
+             ),
              effective_disp AS (
-                 SELECT d.event_id, d.disposition, d.commit_seq
-                 FROM subject_event_dispositions d
-                 JOIN lineage l ON l.branch_id = d.branch_id
-                 WHERE l.depth = (
-                     SELECT MIN(l2.depth)
-                     FROM subject_event_dispositions d2
-                     JOIN lineage l2 ON l2.branch_id = d2.branch_id
-                     WHERE d2.event_id = d.event_id
-                 )
+                 SELECT c.event_id,
+                     (SELECT d.disposition FROM lineage l
+                      JOIN subject_event_dispositions d ON d.branch_id=l.branch_id AND d.event_id=c.event_id
+                      ORDER BY l.depth LIMIT 1) AS disposition,
+                     (SELECT d.commit_seq FROM lineage l
+                      JOIN subject_event_dispositions d ON d.branch_id=l.branch_id AND d.event_id=c.event_id
+                      ORDER BY l.depth LIMIT 1) AS commit_seq
+                 FROM candidates c
              ),
              attention AS (
                  SELECT state,sources,review_after,phase,tasks,penetration FROM subject_attention_policies
@@ -315,7 +330,7 @@ pub(super) const PENDING_INBOX_PAGE: &str = "WITH RECURSIVE
                                    OR (i.kind='system_event' AND i.source IN ('subject-attention','model-child')))
                              AND d.disposition IS NULL
                              THEN 0 ELSE 1 END AS priority
-                 FROM inbox_events i LEFT JOIN effective_disp d ON d.event_id=i.event_id
+                 FROM effective_disp d CROSS JOIN inbox_events i ON i.event_id=d.event_id
              WHERE i.agent_id=?1
                AND (i.kind<>'system_event' OR i.source<>'commit-authority')
                AND NOT (i.kind='system_event' AND i.source='model-child' AND EXISTS (
@@ -1774,5 +1789,36 @@ impl Store {
         // original control is already in the recorded assistant result; S1
         // stores the outcome in the typed wait receipt and intent rows.
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pending_page_plan {
+    /// The pending page seeks its candidates: consumed history and settled
+    /// dispositions are never scanned to find the few live inputs.
+    #[test]
+    fn pending_page_seeks_only_live_candidates() {
+        let dir = std::env::temp_dir().join(format!("shenko-pending-plan-{}", shenko_types::ids::EntityId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        drop(crate::Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap());
+        let conn = rusqlite::Connection::open(dir.join("shenko.db")).unwrap();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {} SELECT * FROM page", super::PENDING_INBOX_PAGE))
+            .unwrap();
+        let plan = stmt
+            .query_map(rusqlite::params!["a", 8, "2026-01-01T00:00:00Z", "[]"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let scans: Vec<_> = plan.iter()
+            .filter(|line| line.starts_with("SCAN") && (line.contains(" i") || line.contains(" d"))
+                && !line.contains("idx_subject_event_dispositions_deferred"))
+            .collect();
+        assert!(scans.is_empty(), "pending page scans history: {plan:#?}");
+        // The inbox is only ever reached by its unconsumed prefix or by an
+        // individual candidate's identity.
+        assert!(plan.iter().filter(|line| line.contains("SEARCH i ")).all(|line|
+            line.contains("idx_inbox_agent (agent_id=? AND consumed=?)") || line.contains("(event_id=?)")), "{plan:#?}");
+        assert!(plan.iter().any(|line| line.contains("idx_subject_event_dispositions_deferred")), "{plan:#?}");
     }
 }
