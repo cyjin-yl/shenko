@@ -123,6 +123,20 @@ Store/CAS，并写入 `plan.json`、每回合的 sealed input、原始模型输�
 时间读数通过真实 `ContributionRegistry` 投影到密封请求的 provider payload（作为 transient message 追加）；测试不复制贡献文案，
 也不手工构造 raw object 或解析结果。禁用与启用条件使用同一测试二进制。
 
+完整场景集仍是默认行为；归因于时间感知的对照可用 `SHENKO_BEHAVIOR_SCENARIO`
+限制为三个直接时间场景和一个 fresh timestamp 回归场景，例如：
+
+```sh
+SHENKO_BEHAVIOR_SCENARIO=state_current_utc_time,judge_three_hour_old_message,reminder_due_in_two_hours,reply_to_fresh_timestamped_message \
+SHENKO_LOCAL_MODEL_URL=http://10.10.10.11:8000 \
+SHENKO_LOCAL_MODEL=qwen4-35b-a3b-w8a16 \
+SHENKO_BEHAVIOR_SAMPLES=8 SHENKO_BEHAVIOR_MIN_RATE=0.85 \
+cargo test -p shenko-subject --test local_model_behavior -- --nocapture
+```
+
+该过滤只改变被测场景集合，不改变任何场景判定；baseline 与 enabled 必须使用相同的
+过滤值、端点、模型、采样数和测试二进制。
+
 三个直接场景分别要求模型：
 
 1. 从三小时前的消息与当前读数中识别**当前 UTC 年月日时刻**，并调用 `remember` 工具，

@@ -2,7 +2,9 @@
 //!
 //! Every sample sends the product's frozen subject request through the real
 //! provider wire and decodes the recorded result with the product's native-tool
-//! parser. The test skips cleanly when no endpoint is configured.
+//! parser. `SHENKO_BEHAVIOR_SCENARIO` optionally restricts a focused run to one
+//! scenario or a comma-separated list. The test skips cleanly when no endpoint
+//! is configured.
 
 // Every sample runs a fresh real Store, identity, subject S0 -> provider wire
 // -> S1 parser/commit. The time reading is prepared through the production
@@ -520,6 +522,26 @@ fn scenarios() -> Vec<Scenario> {
     ]
 }
 
+fn selected_scenarios(filter: Option<&str>) -> Vec<Scenario> {
+    let Some(filter) = filter else {
+        return scenarios();
+    };
+    let names: Vec<&str> = filter.split(',').map(str::trim).collect();
+    assert!(
+        names.iter().all(|name| !name.is_empty()),
+        "SHENKO_BEHAVIOR_SCENARIO contains an empty scenario name: {filter:?}"
+    );
+    let selected: Vec<Scenario> = scenarios()
+        .into_iter()
+        .filter(|scenario| names.contains(&scenario.name))
+        .collect();
+    assert!(
+        selected.len() == names.len(),
+        "SHENKO_BEHAVIOR_SCENARIO contains unknown or duplicate names: {filter:?}"
+    );
+    selected
+}
+
 struct TempRoot(std::path::PathBuf);
 
 impl Drop for TempRoot {
@@ -1005,12 +1027,14 @@ async fn local_model_follows_the_shipped_native_tool_protocol() {
         .clamp(0.0_f64, 1.0_f64);
     let time_awareness =
         std::env::var("SHENKO_BEHAVIOR_TIME_AWARENESS").is_ok_and(|value| value == "1");
+    let scenario_filter = std::env::var("SHENKO_BEHAVIOR_SCENARIO").ok();
+    let selected_scenarios = selected_scenarios(scenario_filter.as_deref());
     let source_revision =
         std::env::var("SHENKO_SOURCE_REVISION").unwrap_or_else(|_| "Unknown".into());
     let mut failures: Vec<String> = Vec::new();
     let mut results: Vec<serde_json::Value> = Vec::new();
     let mut prompt_digests = std::collections::BTreeSet::new();
-    for scenario in scenarios() {
+    for scenario in selected_scenarios {
         let mut passed = 0_usize;
         let mut time_awareness_sent = 0_usize;
         let mut observed_failures: Vec<String> = Vec::new();
@@ -1072,6 +1096,7 @@ async fn local_model_follows_the_shipped_native_tool_protocol() {
             "samples_per_scenario": samples,
             "min_rate": min_rate,
             "time_awareness": time_awareness,
+            "scenario_filter": scenario_filter,
             "scenarios": results,
         })
     );
@@ -1084,7 +1109,22 @@ async fn local_model_follows_the_shipped_native_tool_protocol() {
 
 #[cfg(test)]
 mod tests {
-    use super::default_address_text;
+    use super::{default_address_text, selected_scenarios};
+
+    #[test]
+    fn scenario_filter_selects_only_named_scenarios() {
+        let selected = selected_scenarios(Some(
+            "state_current_utc_time, reply_to_fresh_timestamped_message",
+        ));
+        let names: Vec<&str> = selected.iter().map(|scenario| scenario.name).collect();
+        assert_eq!(
+            names,
+            [
+                "reply_to_fresh_timestamped_message",
+                "state_current_utc_time"
+            ]
+        );
+    }
 
     #[test]
     fn accepts_a_short_greeting() {
