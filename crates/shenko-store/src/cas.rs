@@ -346,6 +346,34 @@ impl ContentStore {
         })
     }
 
+    /// Re-admit an object this CAS already holds, without restaging its bytes.
+    /// Like a deduplicated `seal_object` hit, the full on-disk bytes are
+    /// verified and the directory entries made durable. `Ok(false)` means the
+    /// object is absent and must be sealed from its source.
+    pub fn readmit_existing(&self, digest: &Digest, bytes: u64) -> Result<bool, ShenkoError> {
+        let path = self.object_path(digest)?;
+        let mut existing = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(ShenkoError::storage(format!("CAS object open: {error}"))),
+        };
+        let result = verify_file(&mut existing, digest, bytes).and_then(|_meta| {
+            #[cfg(unix)]
+            {
+                let link = SyncedLink::from_metadata(&_meta);
+                if !self.is_link_synced(digest, link) {
+                    self.sync_object_directories(&path)?;
+                    self.record_synced_link(digest, link);
+                }
+            }
+            #[cfg(not(unix))]
+            self.sync_object_directories(&path)?;
+            Ok(())
+        });
+        result.map_err(|error| ShenkoError::storage(format!("CAS object re-admission: {error}")))?;
+        Ok(true)
+    }
+
     /// The stored length of an object, or `None` when this CAS holds none.
     pub fn object_len(&self, digest: &Digest) -> Result<Option<u64>, ShenkoError> {
         let path = self.object_path(digest)?;
@@ -644,6 +672,28 @@ mod tests {
         assert_eq!(map.len(), SYNCED_LINKS_CAPACITY);
         remember_synced(&mut map, digest(SYNCED_LINKS_CAPACITY), link);
         assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn readmission_verifies_in_place_and_never_repairs() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let cas = ContentStore::new(directory.path().join("cas"))?;
+        let bytes = b"executable bytes";
+        let digest = Digest::blake3(bytes);
+        assert!(!cas.readmit_existing(&digest, bytes.len() as u64)?);
+        cas.seal_reader(&mut &bytes[..], "application/octet-stream", "test", "raw", 1)?;
+        assert!(cas.readmit_existing(&digest, bytes.len() as u64)?);
+        // A damaged object of the same length is refused, not re-admitted
+        // and not overwritten from a fresh source.
+        let path = cas.object_path(&digest)?;
+        let damaged = vec![b'!'; bytes.len()];
+        fs::write(&path, &damaged)?;
+        let Err(refused) = cas.readmit_existing(&digest, bytes.len() as u64) else {
+            anyhow::bail!("a damaged object was re-admitted");
+        };
+        assert!(format!("{refused:#}").contains("digest/size mismatch"));
+        assert_eq!(fs::read(&path)?, damaged);
+        Ok(())
     }
 
     #[test]
