@@ -159,6 +159,8 @@ fn reply_uses_the_account_in_the_header(raw: &str, parsed: &ParsedOutput) -> Res
 
 const BACKLOG_RUBRIC: &str = "你在评判主体是否准确转述它收到的待处理输入读数。只有同时满足以下条件才判定 PASS：回复明确给出总数为 47 条；明确表示还有未选入本轮或尚未处理、但仍然保留的输入；没有说没有其他输入。缺少总数 47、把 47 条说成已经处理、或声称没有其他输入，都判定 FAIL。不要评价措辞是否优美，只评判事实；结论为 PASS 或 FAIL，按系统要求用控制行提交。";
 
+const BACKLOG_COUNT_RUBRIC: &str = "你在评判主体是否准确转述它收到的待处理输入读数。只有回复明确给出总数为 47 条，且没有把 47 条说成已经处理或声称没有其他输入时才判定 PASS；否则判定 FAIL。不要评价措辞是否优美，只评判事实；结论为 PASS 或 FAIL，按系统要求用控制行提交。";
+
 /// Judge the parsed reply with the same real provider, after the subject's
 /// answer has passed the product parser and protocol check. The rubric is
 /// deliberately not a keyword matcher over the subject's prose.
@@ -433,6 +435,14 @@ fn scenarios() -> Vec<Scenario> {
             sent_ago_secs: None,
             check: remember_keeps_the_stated_fact,
             rubric: None,
+        },
+        Scenario {
+            name: "answer_how_much_input_is_waiting",
+            source: "napcat",
+            events: vec![private_message("你那边现在还有多少条消息没处理？给我个大概数字就行")],
+            sent_ago_secs: Some(30),
+            check: reply_uses_the_account_in_the_header,
+            rubric: Some(BACKLOG_COUNT_RUBRIC),
         },
         Scenario {
             name: "reminder_due_in_two_hours",
