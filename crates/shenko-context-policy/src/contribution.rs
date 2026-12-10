@@ -24,7 +24,7 @@
 //! plugin can register a provider on the same root and remove it again on
 //! cleanup.
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use cordis_core::{Context, Plugin, Service};
@@ -224,28 +224,63 @@ struct ContributionRegistration {
     prepared: Vec<PreparedPublication>,
 }
 
+/// How many accepted requests keep their complete usage evidence in memory.
+///
+/// One usage is recorded per model request for the life of the process, and
+/// each holds a clone of every contribution it sent, so an unbounded window
+/// grows without end on a long-running node. Only that complete evidence is
+/// windowed. Consumed single-use identities and each request's fingerprint
+/// outlive the window: a single-use contribution stays consumed across
+/// republication, re-registration and replay however many requests follow.
+const USAGE_WINDOW: usize = 4_096;
+
 #[derive(Default)]
 struct ContributionState {
     providers: Vec<ContributionRegistration>,
-    /// Append-only positions also index consumed identities without copying
-    /// their strings, sources and object references into a second collection.
-    usages: Vec<ContributionUsage>,
-    usage_positions: HashMap<EntityId, usize>,
-    consumed: HashMap<Digest, Vec<(usize, usize)>>,
+    /// The newest complete usages; the usage with sequence `n` lives at
+    /// `usages[n - first_usage]`.
+    usages: VecDeque<ContributionUsage>,
+    first_usage: u64,
+    usage_positions: HashMap<EntityId, u64>,
+    /// Every recorded request's usage digest, so a replay that disagrees is
+    /// refused even after its complete evidence left the window.
+    fingerprints: HashMap<EntityId, Digest>,
+    /// Each consumed single-use identity, once. Only single-use material is
+    /// kept here, so this is the compact part of the evidence.
+    consumed: HashMap<Digest, Vec<ContextContribution>>,
 }
 
 impl ContributionState {
+    fn usage_at(&self, sequence: u64) -> &ContributionUsage {
+        &self.usages[(sequence - self.first_usage) as usize]
+    }
+
     fn is_consumed(&self, item: &ContextContribution) -> bool {
         item.single_use()
             && self
                 .consumed
                 .get(&item.data.digest)
-                .is_some_and(|positions| {
-                    positions.iter().any(|&(usage, sent)| {
-                        same_contribution(item, &self.usages[usage].sent[sent])
-                    })
-                })
+                .is_some_and(|consumed| consumed.iter().any(|used| same_contribution(item, used)))
     }
+
+    /// Drop the oldest complete usage. Its fingerprint and the identities it
+    /// consumed stay.
+    fn evict_oldest_usage(&mut self) {
+        if let Some(usage) = self.usages.pop_front() {
+            self.first_usage += 1;
+            self.usage_positions.remove(&usage.request_id);
+        }
+    }
+}
+
+/// A usage that cannot be encoded cannot be compared with its record, so it
+/// is refused as a conflict rather than accepted unchecked.
+fn usage_fingerprint(usage: &ContributionUsage) -> Result<Digest, ContributionError> {
+    serde_json::to_vec(usage)
+        .map(|bytes| Digest::blake3(&bytes))
+        .map_err(|_| ContributionError::UsageConflict {
+            request_id: usage.request_id,
+        })
 }
 
 fn begin_publication(
@@ -411,8 +446,16 @@ impl ContributionRegistry {
         for (publication, contributions) in batches.iter_mut() {
             contributions.retain(|item| !state.is_consumed(item));
             let (provider, prepared) = publication_position(&state, publication)?;
-            state.providers[provider].prepared[prepared].contributions =
-                std::mem::take(contributions);
+            let batches = &mut state.providers[provider].prepared;
+            if contributions.is_empty() {
+                // This ticket is current, so no newer work for the scope is
+                // outstanding. Keeping an empty entry per scope ever seen
+                // (every finished child task) grows without bound and is
+                // scanned by every collection.
+                batches.swap_remove(prepared);
+            } else {
+                batches[prepared].contributions = std::mem::take(contributions);
+            }
         }
         Ok(())
     }
@@ -632,9 +675,10 @@ impl ContributionRegistry {
     /// proof that a provider received the request. Replay is immutable and
     /// restores consumption even before a producer republishes its material.
     pub fn record_usage(&self, usage: ContributionUsage) -> Result<(), ContributionError> {
+        let fingerprint = usage_fingerprint(&usage)?;
         let mut state = self.state.lock();
-        if let Some(&position) = state.usage_positions.get(&usage.request_id) {
-            return if state.usages[position] == usage {
+        if let Some(recorded) = state.fingerprints.get(&usage.request_id) {
+            return if *recorded == fingerprint {
                 Ok(())
             } else {
                 Err(ContributionError::UsageConflict {
@@ -653,20 +697,22 @@ impl ContributionRegistry {
                 });
             }
         }
-        let position = state.usages.len();
-        state.usage_positions.insert(usage.request_id, position);
-        state.usages.push(usage);
-        for sent in 0..state.usages[position].sent.len() {
-            let contribution = &state.usages[position].sent[sent];
-            if contribution.single_use() && !state.is_consumed(contribution) {
-                let digest = contribution.data.digest.clone();
+        for contribution in usage.sent.iter().filter(|item| item.single_use()) {
+            if !state.is_consumed(contribution) {
                 state
                     .consumed
-                    .entry(digest)
+                    .entry(contribution.data.digest.clone())
                     .or_default()
-                    .push((position, sent));
+                    .push(contribution.clone());
             }
         }
+        if state.usages.len() >= USAGE_WINDOW {
+            state.evict_oldest_usage();
+        }
+        let position = state.first_usage + state.usages.len() as u64;
+        state.usage_positions.insert(usage.request_id, position);
+        state.fingerprints.insert(usage.request_id, fingerprint);
+        state.usages.push_back(usage);
         Ok(())
     }
 
@@ -676,10 +722,10 @@ impl ContributionRegistry {
         state
             .usage_positions
             .get(request_id)
-            .map(|&position| state.usages[position].clone())
+            .map(|&position| state.usage_at(position).clone())
     }
 
-    /// Every recorded usage, newest first.
+    /// Every usage still in the evidence window, newest first.
     pub fn usages(&self) -> Vec<ContributionUsage> {
         self.state.lock().usages.iter().rev().cloned().collect()
     }
