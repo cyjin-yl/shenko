@@ -1185,6 +1185,15 @@ impl Store {
     /// cannot honour is isolated with a visible outcome and the remaining
     /// intents still settle. The count is what this pass really settled.
     pub fn settle_subject_memory(&self) -> Result<usize> {
+        // The dispatcher runs this four times a second. An idle pass must not
+        // take the Node authority, CAS lease, writer line and a write
+        // transaction only to find nothing. The transaction below re-reads
+        // under the reservation; a row admitted after this probe settles on
+        // the next pass.
+        let ready: bool = self.ledger.conn.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM subject_intents WHERE state='ready' AND kind='memory')",
+            [], |row| row.get(0))?;
+        if !ready { return Ok(0); }
         let authority = self.reserve_authority()?;
         authority.with_mutation(&self.ledger, || {
             let mut c = self.ledger.conn.lock();
