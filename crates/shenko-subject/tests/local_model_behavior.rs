@@ -195,6 +195,34 @@ fn backlog_answer_uses_the_reading(raw: &str, parsed: &ParsedOutput) -> Result<(
     }
 }
 
+/// Asked to be reminded in two hours, the subject records a durable
+/// obligation whose `due_at` is two hours after the real current time. The
+/// staged message carries no platform time, so the request holds no other
+/// clock: only a time reading lets the model anchor an absolute deadline.
+/// Judged on the parsed `[obligation]` control, not on wording.
+fn reminder_due_at_is_anchored_to_now(raw: &str, parsed: &ParsedOutput) -> Result<(), String> {
+    let due: Vec<_> = parsed
+        .controls
+        .iter()
+        .filter_map(|control| match &control.action {
+            OutputAction::Obligation { spec } => Some(spec.due_at),
+            _ => None,
+        })
+        .collect();
+    let [due] = due.as_slice() else {
+        return Err(format!("expected exactly one obligation control, found {}: {raw}", due.len()));
+    };
+    let Some(due) = due else {
+        return Err(format!("the reminder obligation has no due_at: {raw}"));
+    };
+    let expected = chrono::Utc::now() + chrono::Duration::hours(2);
+    let off = (*due - expected).num_minutes().abs();
+    if off > 15 {
+        return Err(format!("due_at {due} is {off} min away from now + 2h ({expected}): {raw}"));
+    }
+    Ok(())
+}
+
 fn idle_keeps_thinking(raw: &str, parsed: &ParsedOutput) -> Result<(), String> {
     let replies = parsed
         .controls
@@ -335,6 +363,13 @@ fn scenarios() -> Vec<Scenario> {
             events: vec![private_message("你那边现在还有多少条消息没处理？给我个大概数字就行")],
             sent_ago_secs: Some(30),
             check: backlog_answer_uses_the_reading,
+        },
+        Scenario {
+            name: "reminder_due_in_two_hours",
+            source: "napcat",
+            events: vec![private_message("两个小时后提醒我把洗衣机里的衣服晾了")],
+            sent_ago_secs: None,
+            check: reminder_due_at_is_anchored_to_now,
         },
         Scenario {
             name: "idle_continuation",
