@@ -74,13 +74,11 @@ impl MemoryWorker {
                     // stop at shutdown without waiting for it.
                     let worker = Arc::clone(&self);
                     let pass = tokio::task::spawn_blocking(move || worker.flush());
-                    tokio::select! {
-                        _ = stop.cancelled() => break,
-                        result = pass => match result {
-                            Ok(Ok(_)) => {}
-                            Ok(Err(error)) => tracing::warn!(error = %error, "memory worker flush failed"),
-                            Err(error) => tracing::warn!(error = %error, "memory worker flush did not complete"),
-                        },
+                    match stop.run_until_cancelled(pass).await {
+                        None => break,
+                        Some(Ok(Ok(_))) => {}
+                        Some(Ok(Err(error))) => tracing::warn!(error = %error, "memory worker flush failed"),
+                        Some(Err(error)) => tracing::warn!(error = %error, "memory worker flush did not complete"),
                     }
                 }
             }
