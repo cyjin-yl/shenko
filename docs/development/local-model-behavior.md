@@ -20,6 +20,7 @@ Shenko 由**本地模型**驱动。一个行为即使有完整的 Rust 测试、
 | --- | --- |
 | system prompt | `shenko_subject::canonical_system_prompt()` + `IdentityService::persona_section()` |
 | 事件投影 | `shenko_subject::staged_message_text()`、`IDLE_CONTINUATION_PROMPT` |
+| 时间贡献 | `shenko_subject::time_awareness_text()`（enabled 条件经真实 `ContributionRegistry` 注入） |
 | 模型调用 | `shenko_broker::local_provider::LocalModelProvider`（真实 OpenAI wire） |
 | 输出判定 | `shenko_subject::output::parse_output()` |
 
@@ -113,6 +114,31 @@ Store/CAS，并写入 `plan.json`、每回合的 sealed input、原始模型输�
 解析。修复是把平台真实上报的回复目标放进消息头（`[昵称 · 私聊 QQ 号]` /
 `[昵称 · 群 群号]`），并在输出合同里说明号码取自消息头。实测数据见对应 evidence
 文件；它不是完整 C09/C16 或真实渠道送达的验收。
+
+## 时间理解的直接验收 / Direct time-understanding scenarios
+
+`local_model_behavior` 的时间感知对照在**每个样本的全新真实 Store** 上运行：
+`initialize_genesis` → 真实通道分类与 `InboxEvent` → subject S0 密封请求 →
+`LocalModelProvider` 的 OpenAI wire → S1 提交 → 产品 `parse_output`。
+时间读数通过真实 `ContributionRegistry` 投影到密封请求的 provider payload（作为 transient message 追加）；测试不复制贡献文案，
+也不手工构造 raw object 或解析结果。禁用与启用条件使用同一测试二进制。
+
+三个直接场景分别要求模型：
+
+1. 从三小时前的消息与当前读数中识别**当前 UTC 年月日时刻**，并把严格格式的
+   结论写入真实 `[remember]` 控制；
+2. 用“现在减平台发送时间”判断一条消息的**整小时年龄**；
+3. 把“以现在处理消息的时刻为起点，两小时后”转换成真实 `[obligation]` 的绝对 `due_at`。
+
+前两个场景的评分只看真实 parser 交付的 `OutputAction::Remember`：恰好一个，
+去除空白后与评分说明中的完整事实**逐字相等**。单位、标点和数值都必须正确；
+不使用关键词过滤、子串命中或样例特判。到期提醒场景检查真实 parser 交付的
+`OutputAction::Obligation`，要求恰好一个带 `due_at` 的提醒，且时间落在样本读数
+之后两小时的 15 分钟容差内。当前 UTC 与消息年龄场景使用三小时前的平台发送时间；
+到期提醒使用二十分钟前的平台发送时间，既保留请求的当前相关性，也让“发送时间 + 两小时”
+超出容差。三个场景在 disabled 条件下都没有当前读数，因此也能直接观察贡献是否提供了
+模型原本不知道的事实。enabled 条件只增加 `time_awareness_text(now)` 贡献，不改变其他
+模型可见规则或观察路径。
 
 ## 首请求控制协议对照 / First-request protocol observation
 

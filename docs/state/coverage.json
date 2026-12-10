@@ -14959,7 +14959,7 @@
         "docs/specs/nodes.md#spec-22-1",
         "docs/specs/subject-runtime.md#spec-5-1"
       ],
-      "crates/shenko-subject/tests/local_model_behavior.rs#messages_for": [
+      "crates/shenko-subject/tests/local_model_behavior.rs#stage_event": [
         "docs/specs/nodes.md#spec-22-1",
         "docs/specs/subject-runtime.md#spec-5-1"
       ],
@@ -14967,7 +14967,7 @@
         "docs/specs/nodes.md#spec-22-1",
         "docs/specs/subject-runtime.md#spec-5-1"
       ],
-      "crates/shenko-subject/tests/local_model_behavior.rs#raw_object": [
+      "crates/shenko-subject/tests/local_model_behavior.rs#run_sample": [
         "docs/specs/nodes.md#spec-22-1",
         "docs/specs/subject-runtime.md#spec-5-1"
       ],
@@ -43265,9 +43265,9 @@
           "crates/shenko-subject/tests/local_model_behavior.rs#Scenario",
           "crates/shenko-subject/tests/local_model_behavior.rs#idle_keeps_thinking",
           "crates/shenko-subject/tests/local_model_behavior.rs#local_model_follows_the_shipped_control_protocol",
-          "crates/shenko-subject/tests/local_model_behavior.rs#messages_for",
+          "crates/shenko-subject/tests/local_model_behavior.rs#stage_event",
           "crates/shenko-subject/tests/local_model_behavior.rs#private_message",
-          "crates/shenko-subject/tests/local_model_behavior.rs#raw_object",
+          "crates/shenko-subject/tests/local_model_behavior.rs#run_sample",
           "crates/shenko-subject/tests/local_model_behavior.rs#remember_keeps_the_stated_fact",
           "crates/shenko-subject/tests/local_model_behavior.rs#reply_uses_the_account_in_the_header",
           "crates/shenko-subject/tests/local_model_behavior.rs#scenarios"

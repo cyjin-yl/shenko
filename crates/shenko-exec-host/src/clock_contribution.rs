@@ -14,11 +14,14 @@ use std::{borrow::Cow, convert::Infallible, sync::Arc, time::Duration};
 use cordis_core::{Context, InjectSpec, Plugin, Service};
 use parking_lot::Mutex;
 use shenko_context_policy::contribution::{ContributionPayload, scope_wide};
-use shenko_context_policy::{ContributionError, ContributionProvider, ContributionRegistry, ContributionScope};
+use shenko_context_policy::{
+    ContributionError, ContributionProvider, ContributionRegistry, ContributionScope,
+};
 use shenko_store::Store;
 use shenko_types::ids::EntityId;
 use shenko_types::plugin_runtime::{
-    ContextContribution, ContributionKind, ContributionLifetime, ContributionSlot, ContributionSource,
+    ContextContribution, ContributionKind, ContributionLifetime, ContributionSlot,
+    ContributionSource,
 };
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -30,7 +33,9 @@ const REFRESH: Duration = Duration::from_secs(30);
 const VALID_FOR_MS: i64 = 90_000;
 
 fn clock_plugin_id() -> EntityId {
-    EntityId(uuid::Uuid::from_u128(0x6d1f0c3e_2b7a_4f58_9c41_8e5a7d2b3c10))
+    EntityId(uuid::Uuid::from_u128(
+        0x6d1f0c3e_2b7a_4f58_9c41_8e5a7d2b3c10,
+    ))
 }
 
 pub struct ClockContributionProvider {
@@ -47,18 +52,28 @@ impl ContributionProvider for ClockContributionProvider {
         }
     }
 
-    fn prepare(&self, scope: &ContributionScope) -> Result<Vec<ContextContribution>, ContributionError> {
+    fn prepare(
+        &self,
+        scope: &ContributionScope,
+    ) -> Result<Vec<ContextContribution>, ContributionError> {
         let now = chrono::Utc::now();
         let text = shenko_subject::time_awareness_text(now);
         let provider_error = |reason: String| ContributionError::Provider {
             provider: "perception.time-awareness".into(),
             reason,
         };
-        let bytes = ContributionPayload::seal(text.as_str()).map_err(|error| provider_error(error.to_string()))?;
+        let bytes = ContributionPayload::seal(text.as_str())
+            .map_err(|error| provider_error(error.to_string()))?;
         let sealed = self
             .store
             .cas
-            .seal_object(&bytes, "application/json", "context-contribution", "time-awareness", 1)
+            .seal_object(
+                &bytes,
+                "application/json",
+                "context-contribution",
+                "time-awareness",
+                1,
+            )
             .map_err(|error| provider_error(error.to_string()))?;
         let tokens = u64::from(shenko_context_policy::policy::estimate_tokens(&text));
         let now_ms = now.timestamp_millis();
@@ -68,7 +83,9 @@ impl ContributionProvider for ClockContributionProvider {
             source: self.manifest(),
             scope: scope.clone(),
             input_revision: format!("clock:{}", now.format("%Y-%m-%dT%H:%M")),
-            lifetime: ContributionLifetime::ExpiresAtMillis { expires_at_ms: now_ms + VALID_FOR_MS },
+            lifetime: ContributionLifetime::ExpiresAtMillis {
+                expires_at_ms: now_ms + VALID_FOR_MS,
+            },
             required: false,
             budget_tokens: tokens,
             tokens,
@@ -110,15 +127,31 @@ impl ClockContributionRuntime {
         if state.closed {
             return Ok(());
         }
-        let (head, _) = self.store.load_subject(self.agent_id)?;
-        self.publish_for(&mut state, scope_wide(EntityId(head.branch_id.0)))
+        let result = (|| {
+            let (head, _) = self.store.load_subject(self.agent_id)?;
+            self.publish_for(&mut state, scope_wide(EntityId(head.branch_id.0)))
+        })();
+        if let Err(error) = &result {
+            tracing::warn!(
+                agent_id = %self.agent_id,
+                error = %format!("{error:#}"),
+                "time awareness contribution was not published for subject"
+            );
+        }
+        result
     }
 
-    fn publish_for(&self, state: &mut RuntimeState, scope: ContributionScope) -> anyhow::Result<()> {
+    fn publish_for(
+        &self,
+        state: &mut RuntimeState,
+        scope: ContributionScope,
+    ) -> anyhow::Result<()> {
         // A recovery fork moves the subject to a new branch: withdraw the
         // reading from the branch it left so nothing collects it there.
         if let Some(previous) = state.scope.as_ref().filter(|previous| **previous != scope) {
-            let ticket = self.registry.begin_publication(self.registration, previous)?;
+            let ticket = self
+                .registry
+                .begin_publication(self.registration, previous)?;
             self.registry.publish(ticket, Vec::new())?;
         }
         let ticket = self.registry.begin_publication(self.registration, &scope)?;
@@ -135,11 +168,9 @@ impl ClockContributionRuntime {
             tokio::select! { biased;
                 _ = self.stop.cancelled() => return,
                 _ = tick.tick() => {
-                    // A failed refresh only lets the last reading expire;
-                    // the subject then sees no time rather than a wrong one.
-                    if let Err(error) = self.publish_current() {
-                        tracing::warn!(error = %format!("{error:#}"), "time awareness contribution was not refreshed");
-                    }
+                    // publish_current records the failure and lets the last
+                    // reading expire; no stale time is presented as current.
+                    let _ = self.publish_current();
                 }
             }
         }
@@ -180,8 +211,12 @@ impl Plugin for ClockContributionPlugin {
     }
 
     async fn apply(&self, ctx: Context, config: &Self::Input) -> Result<(), Self::ApplyError> {
-        let registry = ctx.try_service::<ContributionRegistry>().map_err(std::io::Error::other)?;
-        let provider = Arc::new(ClockContributionProvider { store: config.store.clone() });
+        let registry = ctx
+            .try_service::<ContributionRegistry>()
+            .map_err(std::io::Error::other)?;
+        let provider = Arc::new(ClockContributionProvider {
+            store: config.store.clone(),
+        });
         let registration = registry.register(provider.clone());
         let runtime = Arc::new(ClockContributionRuntime {
             store: config.store.clone(),
@@ -197,11 +232,19 @@ impl Plugin for ClockContributionPlugin {
             registry.unregister(registration);
             return Err(std::io::Error::other(error));
         }
-        runtime.publish_current().map_err(std::io::Error::other)?;
+        // This is an optional perception producer. A missing/corrupt subject
+        // or a failed CAS write must not abort inference installation: leave
+        // this round without a time contribution and keep the refresh worker
+        // alive so a later successful read can recover it.
+        if let Err(error) = runtime.publish_current() {
+            tracing::debug!(error = %format!("{error:#}"), "time awareness contribution starts without a reading");
+        }
         let runner = runtime.clone();
         let mut state = runtime.state.lock();
         if state.closed {
-            return Err(std::io::Error::other("time awareness contribution closed during setup"));
+            return Err(std::io::Error::other(
+                "time awareness contribution closed during setup",
+            ));
         }
         state.worker = Some(tokio::spawn(async move { runner.run().await }));
         Ok(())
@@ -226,39 +269,139 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let guard = TempRoot(root.clone());
         let store = Arc::new(Store::open(root.join("store.db"), root.join("cas")).unwrap());
-        let provider = Arc::new(ClockContributionProvider { store: store.clone() });
+        let provider = Arc::new(ClockContributionProvider {
+            store: store.clone(),
+        });
         let registry = Arc::new(ContributionRegistry::new());
         let registration = registry.register(provider.clone());
-        (guard, ClockContributionRuntime {
-            store, agent_id: EntityId::new(), provider, registry, registration,
-            stop: CancellationToken::new(), state: Mutex::new(RuntimeState::default()),
-        })
+        (
+            guard,
+            ClockContributionRuntime {
+                store,
+                agent_id: EntityId::new(),
+                provider,
+                registry,
+                registration,
+                stop: CancellationToken::new(),
+                state: Mutex::new(RuntimeState::default()),
+            },
+        )
     }
 
     #[test]
     fn published_reading_reaches_the_request_scope_and_expires_without_failing_collection() {
         let (_root, runtime) = runtime();
         let scope = scope_wide(EntityId::new());
-        runtime.publish_for(&mut runtime.state.lock(), scope.clone()).unwrap();
+        runtime
+            .publish_for(&mut runtime.state.lock(), scope.clone())
+            .unwrap();
         let now_ms = chrono::Utc::now().timestamp_millis();
         let plan = runtime.registry.collect(&scope, now_ms);
         assert_eq!(plan.contributions.len(), 1);
-        let bytes = runtime.store.cas.read_object(&plan.contributions[0].data.digest).unwrap();
-        assert!(ContributionPayload::read(&bytes).unwrap().starts_with("[时间感知] 现在是 "));
+        let bytes = runtime
+            .store
+            .cas
+            .read_object(&plan.contributions[0].data.digest)
+            .unwrap();
+        assert!(
+            ContributionPayload::read(&bytes)
+                .unwrap()
+                .starts_with("[时间感知] 现在是 ")
+        );
         // A producer that stopped refreshing leaves no time, never an old one.
-        let stale = runtime.registry.collect(&scope, now_ms + VALID_FOR_MS + 1_000);
+        let stale = runtime
+            .registry
+            .collect(&scope, now_ms + VALID_FOR_MS + 1_000);
         assert!(stale.contributions.is_empty() && stale.missing_required.is_empty());
-        assert!(stale.omitted[0].reason.starts_with("expired:"), "{:?}", stale.omitted);
+        assert!(
+            stale.omitted[0].reason.starts_with("expired:"),
+            "{:?}",
+            stale.omitted
+        );
     }
 
     #[test]
     fn a_branch_switch_withdraws_the_reading_from_the_branch_left_behind() {
         let (_root, runtime) = runtime();
         let (old, new) = (scope_wide(EntityId::new()), scope_wide(EntityId::new()));
-        runtime.publish_for(&mut runtime.state.lock(), old.clone()).unwrap();
-        runtime.publish_for(&mut runtime.state.lock(), new.clone()).unwrap();
+        runtime
+            .publish_for(&mut runtime.state.lock(), old.clone())
+            .unwrap();
+        runtime
+            .publish_for(&mut runtime.state.lock(), new.clone())
+            .unwrap();
         let now_ms = chrono::Utc::now().timestamp_millis();
-        assert!(runtime.registry.collect(&old, now_ms).contributions.is_empty());
-        assert_eq!(runtime.registry.collect(&new, now_ms).contributions.len(), 1);
+        assert!(
+            runtime
+                .registry
+                .collect(&old, now_ms)
+                .contributions
+                .is_empty()
+        );
+        assert_eq!(
+            runtime.registry.collect(&new, now_ms).contributions.len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn plugin_setup_survives_a_failed_subject_read_and_logs_the_degradation() {
+        use std::io::Write as _;
+
+        let root =
+            std::env::temp_dir().join(format!("shenko-time-awareness-setup-{}", EntityId::new()));
+        std::fs::create_dir_all(&root).unwrap();
+        let _root = TempRoot(root.clone());
+        let store = Arc::new(Store::open(root.join("store.db"), root.join("cas")).unwrap());
+        let agent_id = EntityId::new();
+        let ctx = Context::new();
+        let registry = Arc::new(ContributionRegistry::new());
+        let _service = ctx.provide(registry.clone()).unwrap();
+        let config = ClockContributionPlugin
+            .prepare(ClockContributionConfig { store, agent_id })
+            .unwrap();
+        let logs = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || TestLogWriter(writer.clone()))
+            .without_time()
+            .with_ansi(false)
+            .finish();
+        // No subject was initialized: load_subject fails inside apply. The
+        // optional producer must still install successfully and publish nothing.
+        {
+            let _default = tracing::subscriber::set_default(subscriber);
+            ClockContributionPlugin.apply(ctx, &config).await.unwrap();
+        }
+        let plan = registry.collect(
+            &scope_wide(EntityId::new()),
+            chrono::Utc::now().timestamp_millis(),
+        );
+        assert!(
+            plan.contributions.is_empty(),
+            "a failed reading must not be published"
+        );
+        let mut logs = logs.lock();
+        logs.flush().unwrap();
+        let logs = String::from_utf8_lossy(&logs);
+        assert!(
+            logs.contains("time awareness contribution was not published"),
+            "{logs}"
+        );
+        assert!(logs.contains("subject"), "{logs}");
+    }
+
+    #[derive(Clone)]
+    struct TestLogWriter(Arc<parking_lot::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for TestLogWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 }

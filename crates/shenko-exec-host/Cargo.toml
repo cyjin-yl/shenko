@@ -40,6 +40,7 @@ tokio-tungstenite = { workspace = true }
 futures = { workspace = true }
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
 rusqlite = { workspace = true }
 # The self-learning proof consumer reads a stopped installation the way the
 # launcher resolves it (durable slot pointer) and records its own binary's
