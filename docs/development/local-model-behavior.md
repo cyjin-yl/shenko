@@ -119,16 +119,16 @@ Store/CAS，并写入 `plan.json`、每回合的 sealed input、原始模型输�
 
 `local_model_behavior` 的时间感知对照在**每个样本的全新真实 Store** 上运行：
 `initialize_genesis` → 真实通道分类与 `InboxEvent` → subject S0 密封请求 →
-`LocalModelProvider` 的 OpenAI wire → S1 提交 → 产品 `parse_output`。
+`LocalModelProvider` 的 OpenAI wire → S1 提交 → 产品 `native_output::parse()`。
 时间读数通过真实 `ContributionRegistry` 投影到密封请求的 provider payload（作为 transient message 追加）；测试不复制贡献文案，
 也不手工构造 raw object 或解析结果。禁用与启用条件使用同一测试二进制。
 
 三个直接场景分别要求模型：
 
-1. 从三小时前的消息与当前读数中识别**当前 UTC 年月日时刻**，并把严格格式的
-   结论写入真实 `[remember]` 控制；
-2. 用“现在减平台发送时间”判断一条消息的**整小时年龄**；
-3. 把“以现在处理消息的时刻为起点，两小时后”转换成真实 `[obligation]` 的绝对 `due_at`。
+1. 从三小时前的消息与当前读数中识别**当前 UTC 年月日时刻**，并调用 `remember` 工具，
+   把严格格式的结论写入真实 `OutputAction::Remember`；
+2. 用“现在减平台发送时间”判断一条消息的**整小时年龄**，同样经 `remember` 工具交付；
+3. 把“以现在处理消息的时刻为起点，两小时后”转换成 `obligation` 工具的绝对 `due_at`。
 
 前两个场景的评分只看真实 parser 交付的 `OutputAction::Remember`：恰好一个，
 去除空白后与评分说明中的完整事实**逐字相等**。单位、标点和数值都必须正确；
@@ -143,8 +143,8 @@ Store/CAS，并写入 `plan.json`、每回合的 sealed input、原始模型输�
 ## 首请求控制协议对照 / First-request protocol observation
 
 `scripts/real_protocol_observation.py` 补充一个范围更窄、使用实际 CLI 的观察入口。
-上面的 Rust harness 保持原有基础行为覆盖；它直接调用 provider，不能替代工具委派的
-真实 Store、完整能力目录、subject step 和 S1 接纳证据。
+上面的 Rust harness 每个样本都使用真实 Store、subject step、S0 封存的工具目录和 S1
+接纳证据；CLI 观察仍不可替代这些检查。
 
 这次澄清来自候选 `cb1d0632` 的实际失败：首个响应以 `stop` 结束，但将 `[delegate]`
 与 JSON 分成两行，得到 `CONTROL_PROTOCOL_INVALID`（第 3 行，`empty action`）。
