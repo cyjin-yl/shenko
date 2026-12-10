@@ -149,8 +149,8 @@ impl McpRuntime {
         {
             let node = self.node.lock();
             self.connections.lock().retain(|(id, revision, digest), connection| {
-                let keep = match node.installed_unit_fact(id) {
-                    Ok(Some(fact)) => fact.enabled && fact.revision == *revision && fact.artifact_digest.0 == *digest,
+                let keep = match node.current_unit_selection(id) {
+                    Ok(Some(current)) => current.enabled && current.revision == *revision && current.artifact_digest.0 == *digest,
                     Ok(None) => false,
                     Err(failure) if shenko_node::node_contention(&failure) => {
                         tracing::warn!(unit_id = %id, error = %format!("{failure:#}"),
