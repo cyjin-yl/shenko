@@ -413,9 +413,17 @@ async fn judge_output(
         payload: InferencePayload {
             system_prompt: judge_system,
             messages: vec![InferenceMessage::text("user", judge_message)],
-            max_tokens: Some(512),
+            max_tokens: Some(64),
             tools: Vec::new(),
-            native_options: Default::default(),
+            native_options: [
+                (
+                    "response_format".to_owned(),
+                    serde_json::json!({"type": "json_object"}),
+                ),
+                ("temperature".to_owned(), serde_json::json!(0)),
+            ]
+            .into_iter()
+            .collect(),
         },
         result_tx,
     };
