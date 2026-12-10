@@ -55,6 +55,16 @@ pub struct SupersededVersion {
     pub reason: Option<String>,
 }
 
+/// The version a node currently offers for one unit, and whether it is
+/// enabled: the single `unit_current` row. Lifecycle watchers compare only
+/// this, so they do not rebuild the full [`InstalledUnitFact`] on every tick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CurrentUnitSelection {
+    pub revision: String,
+    pub artifact_digest: Digest,
+    pub enabled: bool,
+}
+
 /// The public, durable facts of one installed unit version.
 ///
 /// This is the single installation authority for perception, awareness,
@@ -419,6 +429,24 @@ impl Node {
     }
 
     // ------------------------------------------------- installation facts ---
+
+    /// Which version of one unit is current and whether it is enabled.
+    /// Reads one row; no descriptor is parsed.
+    pub fn current_unit_selection(&self, unit_id: &str) -> Result<Option<CurrentUnitSelection>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT revision,artifact_digest,enabled FROM unit_current WHERE unit_id=?1",
+                [unit_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+            )
+            .optional()?
+            .map(|(revision, digest, enabled)| CurrentUnitSelection {
+                revision,
+                artifact_digest: Digest(digest),
+                enabled: enabled != 0,
+            }))
+    }
 
     /// The current version of one unit, without enumerating unrelated units
     /// or loading every retained historical version.
@@ -822,19 +850,11 @@ impl Node {
 
 
     pub(super) fn installed_unit(&self, unit_id: &str) -> Result<Option<InstalledUnit>> {
-        let row: Option<(String, String, i64)> = self
-            .conn
-            .query_row(
-                "SELECT revision,artifact_digest,enabled FROM unit_current WHERE unit_id=?1",
-                [unit_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let Some((revision, digest, enabled)) = row else {
+        let Some(current) = self.current_unit_selection(unit_id)? else {
             return Ok(None);
         };
         let unit = self
-            .load_installed_unit(unit_id, &revision, &Digest(digest), enabled != 0)?
+            .load_installed_unit(unit_id, &current.revision, &current.artifact_digest, current.enabled)?
             .context("current unit version is not retained")?;
         Ok(Some(unit))
     }

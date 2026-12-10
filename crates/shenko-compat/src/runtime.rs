@@ -84,8 +84,10 @@ where
                     let node = host.node.lock();
                     let mut enabled = false;
                     for expected in &expected {
-                        let matching = node.installed_unit_fact(&expected.unit_id)?.is_some_and(|fact|
-                            fact.enabled && fact.revision == expected.revision && fact.artifact_digest == expected.artifact_digest);
+                        // One row per tick, not the full fact: this runs four
+                        // times a second per adapter under the Node lock.
+                        let matching = node.current_unit_selection(&expected.unit_id)?.is_some_and(|current|
+                            current.enabled && current.revision == expected.revision && current.artifact_digest == expected.artifact_digest);
                         enabled |= matching;
                     }
                     Ok(enabled)
