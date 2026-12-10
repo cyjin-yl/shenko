@@ -35,8 +35,16 @@ pub async fn run_committed_dispatcher(
                 // ordinary progress is re-read on a later tick; real failures
                 // remain durable runtime facts and propagate.
                 let pass: anyhow::Result<()> = async {
-                    store.settle_subject_memory()?;
-                    store.reconcile_subject_publications()?;
+                    // Both settle through commit admission, which can wait
+                    // on a replication peer: keep that off the async workers.
+                    let settling = Arc::clone(&store);
+                    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                        settling.settle_subject_memory()?;
+                        settling.reconcile_subject_publications()?;
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|error| anyhow::anyhow!("dispatcher settlement did not complete: {error}"))??;
                     native.run_once().await?;
 
                     // With no subject model, results stay durable for the later
