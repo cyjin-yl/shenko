@@ -5384,6 +5384,9 @@ async fn a_dnd_hidden_pending_event_is_not_treated_as_already_settled() -> anyho
     assert_eq!(store.inbox_event_original(agent, event.event_id)?.as_ref(), Some(&event));
     assert!(store.event_disposition_commit(agent, event.event_id)?.is_none());
 
+    let close = tokio_util::sync::CancellationToken::new();
+    close.cancel();
+    execute_step(2, &[], &mut subject, &close).await?;
     let raw = format!(
         "[dispose] {}",
         serde_json::json!({
