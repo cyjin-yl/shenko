@@ -251,33 +251,36 @@ fn usage_replay_cannot_rewrite_a_request_or_resurrect_its_material() {
 }
 
 #[test]
-fn usage_evidence_is_a_bounded_window_that_keeps_live_consumption() {
+fn usage_evidence_is_windowed_but_consumption_and_seals_are_not() {
     const WINDOW: usize = 4_096;
     let registry = ContributionRegistry::new();
     let scope = scope_wide(id("scope"));
     let empty = scope_wide(id("empty"));
     let item = material(&scope, "producer", "once");
-    publish(&registry, &scope, vec![item.clone()]);
-    let plan = registry.collect(&scope, 2);
-    let seal = Digest::blake3(b"seal");
-    registry.record_usage(plan.usage(id("first"), 1, "r", seal.clone())).unwrap();
-    // A later request sent the same single-use item (a replayed S0).
-    registry.record_usage(plan.usage(id("second"), 1, "r", seal.clone())).unwrap();
+    let registration = publish(&registry, &scope, vec![item.clone()])[0];
+    let first = registry
+        .collect(&scope, 2)
+        .usage(id("first"), 1, "r", Digest::blake3(b"seal"));
+    registry.record_usage(first.clone()).unwrap();
     let idle = registry.collect(&empty, 2);
-    for n in 0..WINDOW - 1 {
+    for n in 0..WINDOW {
         registry
-            .record_usage(idle.usage(id(&format!("idle-{n}")), 1, "r", seal.clone()))
+            .record_usage(idle.usage(id(&format!("idle-{n}")), 1, "r", Digest::blake3(b"seal")))
             .unwrap();
     }
 
     assert_eq!(registry.usages().len(), WINDOW);
     assert!(registry.usage(&id("first")).is_none());
-    // Evicting the first usage must not forget the second one's consumption.
-    publish(&registry, &scope, vec![item.clone()]);
+    // A generic single-use producer has no durable spend of its own: its
+    // material stays consumed after the evidence left the window, also
+    // across re-registration.
+    assert!(registry.unregister(registration));
+    publish(&registry, &scope, vec![item]);
     assert!(registry.collect(&scope, 2).contributions.is_empty());
-
-    registry.record_usage(idle.usage(id("last"), 1, "r", seal)).unwrap();
-    assert!(registry.usage(&id("second")).is_none());
-    publish(&registry, &scope, vec![item.clone()]);
-    assert_eq!(registry.collect(&scope, 2).contributions, vec![item]);
+    // The seal outlives the window: an identical replay is accepted, a
+    // rewritten one is refused.
+    registry.record_usage(first.clone()).unwrap();
+    let mut rewritten = first;
+    rewritten.sent.clear();
+    assert!(registry.record_usage(rewritten).is_err());
 }

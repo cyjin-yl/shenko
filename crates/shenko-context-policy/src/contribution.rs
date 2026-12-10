@@ -224,25 +224,30 @@ struct ContributionRegistration {
     prepared: Vec<PreparedPublication>,
 }
 
-/// How many accepted requests keep their usage evidence in memory.
+/// How many accepted requests keep their complete usage evidence in memory.
 ///
-/// One usage is recorded per model request for the life of the process, so
-/// an unbounded window grows without end on a long-running node. Spending is
-/// durable elsewhere (a transient reminder's `used_at_ms`), and a restart
-/// already begins with an empty window; the window only has to cover requests
-/// still between acceptance and that durable mark.
+/// One usage is recorded per model request for the life of the process, and
+/// each holds a clone of every contribution it sent, so an unbounded window
+/// grows without end on a long-running node. Only that complete evidence is
+/// windowed. Consumed single-use identities and each request's fingerprint
+/// outlive the window: a single-use contribution stays consumed across
+/// republication, re-registration and replay however many requests follow.
 const USAGE_WINDOW: usize = 4_096;
 
 #[derive(Default)]
 struct ContributionState {
     providers: Vec<ContributionRegistration>,
-    /// Sequence numbers also index consumed identities without copying their
-    /// strings, sources and object references into a second collection. The
-    /// usage with sequence `n` lives at `usages[n - first_usage]`.
+    /// The newest complete usages; the usage with sequence `n` lives at
+    /// `usages[n - first_usage]`.
     usages: VecDeque<ContributionUsage>,
     first_usage: u64,
     usage_positions: HashMap<EntityId, u64>,
-    consumed: HashMap<Digest, Vec<(u64, usize)>>,
+    /// Every recorded request's usage digest, so a replay that disagrees is
+    /// refused even after its complete evidence left the window.
+    fingerprints: HashMap<EntityId, Digest>,
+    /// Each consumed single-use identity, once. Only single-use material is
+    /// kept here, so this is the compact part of the evidence.
+    consumed: HashMap<Digest, Vec<ContextContribution>>,
 }
 
 impl ContributionState {
@@ -255,28 +260,27 @@ impl ContributionState {
             && self
                 .consumed
                 .get(&item.data.digest)
-                .is_some_and(|positions| {
-                    positions.iter().any(|&(usage, sent)| {
-                        same_contribution(item, &self.usage_at(usage).sent[sent])
-                    })
-                })
+                .is_some_and(|consumed| consumed.iter().any(|used| same_contribution(item, used)))
     }
 
-    /// Drop the oldest usage and exactly the consumption entries it indexed.
+    /// Drop the oldest complete usage. Its fingerprint and the identities it
+    /// consumed stay.
     fn evict_oldest_usage(&mut self) {
-        let Some(usage) = self.usages.pop_front() else { return };
-        let sequence = self.first_usage;
-        self.first_usage += 1;
-        self.usage_positions.remove(&usage.request_id);
-        for contribution in usage.sent.iter().filter(|item| item.single_use()) {
-            if let Some(positions) = self.consumed.get_mut(&contribution.data.digest) {
-                positions.retain(|&(usage, _)| usage != sequence);
-                if positions.is_empty() {
-                    self.consumed.remove(&contribution.data.digest);
-                }
-            }
+        if let Some(usage) = self.usages.pop_front() {
+            self.first_usage += 1;
+            self.usage_positions.remove(&usage.request_id);
         }
     }
+}
+
+/// A usage that cannot be encoded cannot be compared with its record, so it
+/// is refused as a conflict rather than accepted unchecked.
+fn usage_fingerprint(usage: &ContributionUsage) -> Result<Digest, ContributionError> {
+    serde_json::to_vec(usage)
+        .map(|bytes| Digest::blake3(&bytes))
+        .map_err(|_| ContributionError::UsageConflict {
+            request_id: usage.request_id,
+        })
 }
 
 fn begin_publication(
@@ -671,9 +675,10 @@ impl ContributionRegistry {
     /// proof that a provider received the request. Replay is immutable and
     /// restores consumption even before a producer republishes its material.
     pub fn record_usage(&self, usage: ContributionUsage) -> Result<(), ContributionError> {
+        let fingerprint = usage_fingerprint(&usage)?;
         let mut state = self.state.lock();
-        if let Some(&position) = state.usage_positions.get(&usage.request_id) {
-            return if *state.usage_at(position) == usage {
+        if let Some(recorded) = state.fingerprints.get(&usage.request_id) {
+            return if *recorded == fingerprint {
                 Ok(())
             } else {
                 Err(ContributionError::UsageConflict {
@@ -692,24 +697,22 @@ impl ContributionRegistry {
                 });
             }
         }
+        for contribution in usage.sent.iter().filter(|item| item.single_use()) {
+            if !state.is_consumed(contribution) {
+                state
+                    .consumed
+                    .entry(contribution.data.digest.clone())
+                    .or_default()
+                    .push(contribution.clone());
+            }
+        }
         if state.usages.len() >= USAGE_WINDOW {
             state.evict_oldest_usage();
         }
         let position = state.first_usage + state.usages.len() as u64;
         state.usage_positions.insert(usage.request_id, position);
-        // Every usage indexes its own single-use items, so evicting an older
-        // usage that sent the same item cannot forget this consumption.
-        let digests: Vec<(Digest, usize)> = usage
-            .sent
-            .iter()
-            .enumerate()
-            .filter(|(_, contribution)| contribution.single_use())
-            .map(|(sent, contribution)| (contribution.data.digest.clone(), sent))
-            .collect();
+        state.fingerprints.insert(usage.request_id, fingerprint);
         state.usages.push_back(usage);
-        for (digest, sent) in digests {
-            state.consumed.entry(digest).or_default().push((position, sent));
-        }
         Ok(())
     }
 
