@@ -178,7 +178,7 @@ pub struct NativeChildService {
     generation: RuntimeGeneration,
     instance_id: EntityId,
     registry: RwLock<RegistryState>,
-    run_lock: tokio::sync::Mutex<()>,
+    run_lock: Arc<tokio::sync::Mutex<()>>,
     /// Handles of spawned managed executions, keyed by task identity. A task
     /// with a live worker is already `Running` in the store; the handle only
     /// bounds local concurrency and drives settlement, it is never the source
@@ -209,7 +209,7 @@ impl NativeChildService {
             generation,
             instance_id: EntityId::new(),
             registry: RwLock::new(RegistryState::default()),
-            run_lock: tokio::sync::Mutex::new(()),
+            run_lock: Arc::new(tokio::sync::Mutex::new(())),
             executions: parking_lot::Mutex::new(Executions::default()),
             scan: std::sync::Mutex::new(ScanState::default()),
         }
@@ -584,7 +584,9 @@ impl NativeChildService {
     /// jobs that keep finishing unresolved cannot re-fill every slot before a
     /// ready sibling is even seen.
     pub async fn run_once(self: &Arc<Self>) -> Result<usize> {
-        let _guard = self.run_lock.lock().await;
+        // Owned, so it moves into the blocking pass below and lives exactly as
+        // long as that pass, even if this future is dropped mid-await.
+        let guard = Arc::clone(&self.run_lock).lock_owned().await;
         if self.executions.lock().closed {
             return Ok(0);
         }
@@ -595,8 +597,20 @@ impl NativeChildService {
                 .map_err(|_| anyhow::anyhow!("native dispatch scan state poisoned"))?;
             (state.cursor.clone(), state.upper.clone(), state.cursor.is_none())
         };
-        let upper = if fresh_round { self.store.native_task_scan_upper()? } else { upper };
-        self.scan_once(after, upper, fresh_round, PAGE)
+        // The pass is synchronous Store work: SQLite reads, CAS seals and
+        // commit admission, which can wait on a replication peer. Run it on
+        // the blocking pool so a slow peer holds one blocking thread, not an
+        // async worker every other task (inference streams, channels, the
+        // subject loop) is scheduled on. `run_lock` still serializes passes;
+        // spawned executions inherit the runtime context of the pool thread.
+        let this = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let upper = if fresh_round { this.store.native_task_scan_upper()? } else { upper };
+            this.scan_once(after, upper, fresh_round, PAGE)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("native dispatch pass did not complete: {error}"))?
     }
 
     /// Fetch one page after `after`, visit candidates under the worker
