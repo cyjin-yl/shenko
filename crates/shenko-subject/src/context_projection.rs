@@ -601,13 +601,13 @@ pub fn selectable_event_text(
     let at = prior.step_no.map_or_else(String::new, |n| format!(" step {n}"));
     match prior.reason.as_deref() {
         Some(crate::loop_runner::AUTO_DEFER_REASON) => format!(
-            "{event_id}（再次呈现：上次在{at}选入，你没有处置，系统自动延后）"
+            "{event_id}（同一事件此前已经呈现给你，本次是再次呈现，不是首次呈现：上次在{at}选入，你没有处置，系统自动延后）"
         ),
         None => format!(
-            "{event_id}（再次呈现：上次在{at}选入，旧记录只证明它被延后，没有保存理由）"
+            "{event_id}（同一事件此前已经呈现给你，本次是再次呈现，不是首次呈现：上次在{at}选入，旧记录只证明它被延后，没有保存理由）"
         ),
         Some(reason) => format!(
-            "{event_id}（再次呈现：你在{at}延后了它，理由：{reason}）"
+            "{event_id}（同一事件此前已经呈现给你，本次是再次呈现，不是首次呈现：你在{at}延后了它，理由：{reason}）"
         ),
     }
 }
