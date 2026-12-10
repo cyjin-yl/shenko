@@ -27,7 +27,7 @@ owner 的话（逐字，2026-12-06 04:20，T3 交接记录 `transcripts/shenko/c
 
 doesagent 上的实例已在 2026-12-06 导入 `subject.frame@0.1.1`，其正文是另一份：除规则句外还多一行网页直聊投递说明（来自 PR #464，尚未合入 main）。同一个 `(unit_id, revision)` 不应对应两份正文，所以 main 的种子取 `0.2.0`。
 
-种子只在全新安装且该 `unit_id` 尚未安装时导入（`bin/shenko/src/runtime_cognition.rs`），已安装的实例保留自己的版本。因此本次改动不会覆盖线上实例的 `0.1.1`，也不改变线上行为；线上是否需要升到与 main 一致的正文，由部署流程另行决定。
+启动安装时，只有该 `unit_id` 尚未安装才导入对应种子（`bin/shenko/src/runtime_cognition.rs`）；这不是仅限全新安装的条件，已有安装缺少某个 `unit_id` 时也会补入。已安装的实例保留自己的版本。因此本次改动不会覆盖线上实例的 `0.1.1`，也不改变该实例的行为；线上是否需要升到与 main 一致的正文，由部署流程另行决定。
 
 ## 边界
 
@@ -43,7 +43,7 @@ doesagent 上的实例已在 2026-12-06 导入 `subject.frame@0.1.1`，其正文
 ### 2026-12-06：集成树上的配对实测（T3）
 
 - 模型 `qwen4-35b-a3b-w8a16`，主机 doesworkstation；16 个样本 = 4 个提示 × 2 次重复 × 新旧两框架，顺序交错，每个样本一条独立提交、空白 Store。
-- 旧框架 `subject.frame@0.1.0`、新框架 `@0.1.1`。两者都带 PR #464 的网页直聊投递说明那一行，因此与本次合入的框架只差那一行。
+- 旧框架 `subject.frame@0.1.0`、新框架 `@0.1.1`。两者都带 PR #464 的网页直聊投递说明那一行；新框架与本次合入的 `@0.2.0` 只差那一行，旧框架还少本次新增的默认称呼规则句。
 - 结果：默认称呼（`opening`、`salutation`）旧 0/4、新 4/4；明确指定称呼（`alias_zh`、`alias_case`）新旧各 4/4。
 - 该文件自己声明的边界：单台主机、一个模型、每个条件每个问题两次；开发文档所列参考模型 Qwen 3.8 27B NVFP4 没有在所用端点列出；此样本用于观察方向，未构成每场景 8 次的验收。
 - 证据：`~/.local/state/shenko-address-validation/run-20261206-2D8EzG/address-behavior.json`（原始输出与归档件在同目录 `samples/`）。
@@ -66,4 +66,4 @@ doesagent 上的实例已在 2026-12-06 导入 `subject.frame@0.1.1`，其正文
 - `remember_a_stated_fact` 7/8 → 5/8，低于门槛。两次的失败是同一种模式：原始输出以一个空格开头再写 `[remember]`，解析器按约定把以空格开头的行当作正文，因此找不到 remember 控制行。8 个样本下 1 次与 3 次的差别在采样噪声范围内；这既不证明规则句有影响，也不证明没有影响。
 - 两次运行在该模型上都没有整体通过门槛（基线因新增场景 0/8 与 `idle_continuation` 6/8；改动后因 `remember_a_stated_fact` 5/8）。这不是 CI 检查，未配置端点时跳过。
 - 未覆盖：开发文档所列参考模型 Qwen 3.8 27B NVFP4 没有在所用端点列出；本 harness 不含真实 Store 与主体步骤；外部渠道送达、长期行为、对方明确指定称呼后的跨会话持久、主体自行修订角色框架后的行为均未测。
-- 证据：`docs/evidence/local-model-behavior-2026-12-09.json`（每场景计数、提示词摘要与截断的失败原文）；完整日志在 `~/.local/state/shenko-address-validation/run-20261209-main/behavior-baseline.log` 与 `behavior-after.log`，不随仓库提交。
+- 证据：`docs/evidence/local-model-behavior-2026-12-09.json`（每场景计数、提示词摘要与每条最多 600 字符的失败摘要，不是完整失败原文）；完整日志在 `~/.local/state/shenko-address-validation/run-20261209-main/behavior-baseline.log` 与 `behavior-after.log`，不随仓库提交。

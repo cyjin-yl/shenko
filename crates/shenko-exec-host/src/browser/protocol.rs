@@ -30,6 +30,10 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
+/// Longest wait for one protocol reply: above any bounded browser wait
+/// (30 s) and a slow page load, below holding a worker slot indefinitely.
+const REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Largest page payload the adapter returns as text (bytes).
 pub const MAX_TEXT_BYTES: usize = 256 * 1024;
 /// Largest script an action may carry.
@@ -261,9 +265,21 @@ impl WsClient {
             self.pending.lock().await.remove(&id);
             return Err(anyhow!("browser protocol send failed: {error}"));
         }
-        match rx.await {
-            Ok(result) => result,
-            Err(_) => Err(anyhow!("browser protocol connection closed before a reply")),
+        // A command can wait forever on a page that stays loaded (a model
+        // script awaiting a promise that never settles), holding one of the
+        // shared native worker slots. Bound every reply; the outcome of an
+        // expired command is unknown, not failed, so callers keep treating it
+        // as an observation they did not get.
+        match tokio::time::timeout(REPLY_TIMEOUT, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(anyhow!("browser protocol connection closed before a reply")),
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                Err(anyhow!(
+                    "browser protocol {method} got no reply within {}s; its effect is unknown",
+                    REPLY_TIMEOUT.as_secs()
+                ))
+            }
         }
     }
 

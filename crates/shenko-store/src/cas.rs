@@ -42,6 +42,21 @@ pub struct ContentStore {
     synced_links: RwLock<HashMap<Digest, SyncedLink>>,
 }
 
+/// Bound on remembered synced links. The map is only a skip-fsync cache: a
+/// forgotten entry costs one redundant directory sync, never correctness.
+/// Unbounded, it kept one entry for every object a long-running process ever
+/// sealed (pupu seals many objects per action, for days).
+#[cfg(unix)]
+const SYNCED_LINKS_CAPACITY: usize = 16_384;
+
+#[cfg(unix)]
+fn remember_synced(map: &mut HashMap<Digest, SyncedLink>, digest: Digest, link: SyncedLink) {
+    if map.len() >= SYNCED_LINKS_CAPACITY && !map.contains_key(&digest) {
+        map.clear();
+    }
+    map.insert(digest, link);
+}
+
 /// Provisional child references for one internal graph construction. There is
 /// no SealedObjectRef here: only seal_graph_root can finish the directory
 /// barrier and then publish the root through the ordinary durable path.
@@ -92,7 +107,7 @@ impl PendingObjectGraph<'_> {
         if !self.pending_synced.is_empty() {
             let mut synced = self.cas.synced_links.write();
             for (digest, link) in self.pending_synced {
-                synced.insert(digest, link);
+                remember_synced(&mut synced, digest, link);
             }
         }
         Ok(())
@@ -146,7 +161,7 @@ impl ContentStore {
 
     #[cfg(unix)]
     fn record_synced_link(&self, digest: &Digest, link: SyncedLink) {
-        self.synced_links.write().insert(digest.clone(), link);
+        remember_synced(&mut self.synced_links.write(), digest.clone(), link);
     }
 
     pub fn seal_object(
@@ -612,6 +627,24 @@ fn verify_file(file: &mut fs::File, digest: &Digest, expected_bytes: u64) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn synced_link_cache_stays_bounded() {
+        let link = SyncedLink { dev: 1, ino: 2, ctime: 3, ctime_nsec: 4 };
+        let digest = |n: usize| Digest::blake3(&n.to_le_bytes());
+        let mut map = HashMap::new();
+        for n in 0..SYNCED_LINKS_CAPACITY {
+            remember_synced(&mut map, digest(n), link);
+        }
+        assert_eq!(map.len(), SYNCED_LINKS_CAPACITY);
+        // Refreshing a remembered link keeps the cache; a new one past the
+        // bound starts it over instead of growing it.
+        remember_synced(&mut map, digest(0), link);
+        assert_eq!(map.len(), SYNCED_LINKS_CAPACITY);
+        remember_synced(&mut map, digest(SYNCED_LINKS_CAPACITY), link);
+        assert_eq!(map.len(), 1);
+    }
 
     #[test]
     fn graph_root_waits_for_children_and_reopens_without_overwrite() -> Result<()> {
