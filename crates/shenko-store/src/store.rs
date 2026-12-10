@@ -22,8 +22,6 @@ use crate::cas::ContentStore;
 use crate::ledger::Ledger;
 use crate::semantic_wait::WaitClock;
 
-/// Existing ledger/subject authority, projected without initialization,
-/// migrations, CAS setup, or recovery writes.
 /// The nearest deferral of one event on the subject's lineage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PriorDeferral {
@@ -34,6 +32,8 @@ pub struct PriorDeferral {
     pub reason: Option<String>,
 }
 
+/// Existing ledger/subject authority, projected without initialization,
+/// migrations, CAS setup, or recovery writes.
 #[derive(Debug, PartialEq, Eq)]
 pub struct InstallationBinding {
     pub ledger_id: EntityId,
