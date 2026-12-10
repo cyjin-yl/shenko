@@ -2124,8 +2124,9 @@ impl Store {
     /// A result is ready while its effective disposition on the head's lineage
     /// (the nearest branch that disposed it, as in the durable inbox drain) is
     /// absent or deferred. A terminal disposition is never reverted on that
-    /// lineage, so every row before the oldest still-ready one stays settled:
-    /// the returned cursor is that low-water mark, valid only for the same
+    /// lineage, so every row before the oldest one without such a disposition
+    /// stays settled: the returned cursor is that low-water mark (a deferral
+    /// that is not delivered still holds it down), valid only for the same
     /// head branch, and a consumer polling four times a second reads from it
     /// instead of re-deciding every result this subject ever received.
     pub fn ready_native_result_page(
@@ -2155,10 +2156,16 @@ impl Store {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        // With nothing ready, everything up to the newest result is settled.
-        // The same connection lock admits no result between these reads.
-        let floor = match rows.first() {
-            Some((rowid, _, _)) => *rowid,
+        // Only a terminal disposition is never reverted on this lineage, so
+        // the floor is the oldest result without one; past the newest result
+        // when there is none. The same connection lock admits no result
+        // between these reads.
+        let unsettled = conn
+            .prepare_cached(&native_unsettled_floor_sql())?
+            .query_row(params![agent_id.to_string(), branch_id, floor, 1], |row| row.get::<_, i64>(0))
+            .optional()?;
+        let floor = match unsettled {
+            Some(rowid) => rowid,
             None => conn.query_row(
                 "SELECT COALESCE(MAX(rowid),-1)+1 FROM inbox_events
                  WHERE agent_id=?1 AND kind='task_result' AND source='native-child'",
@@ -2644,10 +2651,10 @@ fn child_log(tx: &Transaction<'_>, store: &Store, commit: CommitRef, count: i64)
     Ok(())
 }
 
-/// Ready native results of one agent on one head lineage, from a rowid floor.
-/// Parameters: agent, head branch, floor rowid, limit.
-fn ready_native_page_sql() -> String {
-    let pending = crate::input_disposition::pending_disposition_sql("d.disposition");
+/// Native results of one agent on one head lineage, from a rowid floor, whose
+/// nearest disposition on that lineage satisfies `nearest` (or that have
+/// none). Parameters: agent, head branch, floor rowid, limit.
+fn native_results_from_floor_sql(columns: &str, nearest: &str) -> String {
     format!(
         "WITH RECURSIVE lineage(branch_id, depth) AS (
              SELECT ?2, 0
@@ -2657,17 +2664,31 @@ fn ready_native_page_sql() -> String {
              JOIN lineage l ON f.branch_id = l.branch_id
              WHERE l.depth < 64
          )
-         SELECT i.rowid,i.event_id,i.data FROM inbox_events i
+         SELECT {columns} FROM inbox_events i
          WHERE i.agent_id=?1 AND i.kind='task_result' AND i.source='native-child'
            AND i.rowid>=?3
            AND COALESCE((
-               SELECT {pending} FROM subject_event_dispositions d
+               SELECT {nearest} FROM subject_event_dispositions d
                JOIN lineage l ON l.branch_id=d.branch_id
                WHERE d.event_id=i.event_id
                ORDER BY l.depth LIMIT 1
            ), 1)
          ORDER BY i.rowid LIMIT ?4"
     )
+}
+
+/// Results still to deliver: no disposition yet, or a subject's deferral.
+fn ready_native_page_sql() -> String {
+    native_results_from_floor_sql("i.rowid,i.event_id,i.data",
+        &crate::input_disposition::pending_disposition_sql("d.disposition"))
+}
+
+/// The oldest result not terminally disposed. A deferral of any reason,
+/// including the legacy system one that is not delivered, can still be
+/// replaced by a later step, so it holds the floor down.
+fn native_unsettled_floor_sql() -> String {
+    native_results_from_floor_sql("i.rowid",
+        &crate::input_disposition::deferred_disposition_sql("d.disposition"))
 }
 
 fn storage_failure(error: &anyhow::Error) -> bool {
@@ -2735,8 +2756,10 @@ mod dispatch_index_tests {
         // The ready-result page seeks native results from its floor in rowid
         // order instead of walking every inbox row of the agent. (Its only
         // sort is the per-row nearest-lineage pick over at most 65 branches.)
-        let ready = plan(&conn, &super::ready_native_page_sql(), params!["", "", 0, 64]);
-        assert!(ready.first().is_some_and(|detail|
-            detail.starts_with("SEARCH i USING INDEX inbox_native_results (agent_id=? AND rowid>?)")), "{ready:?}");
+        for sql in [super::ready_native_page_sql(), super::native_unsettled_floor_sql()] {
+            let ready = plan(&conn, &sql, params!["", "", 0, 64]);
+            assert!(ready.first().is_some_and(|detail|
+                detail.starts_with("SEARCH i USING INDEX inbox_native_results (agent_id=? AND rowid>?)")), "{ready:?}");
+        }
     }
 }

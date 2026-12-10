@@ -5893,7 +5893,7 @@ fn ready_native_results_follow_lineage_from_a_settled_floor() {
          VALUES(?1,?2,?3,?4,1) ON CONFLICT(branch_id,event_id) DO UPDATE SET disposition=excluded.disposition",
         rusqlite::params![branch, id.to_string(), step, disposition]).unwrap();
     let ids = |rows: Vec<(EntityId, String)>| rows.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
-    let [first, second, third, fourth] = std::array::from_fn(|_| EntityId::new());
+    let [first, second, third, fourth, fifth] = std::array::from_fn(|_| EntityId::new());
     for id in [first, second, third] { admit(id); }
     dispose(&parent, first, r#""processed""#);
 
@@ -5921,6 +5921,17 @@ fn ready_native_results_follow_lineage_from_a_settled_floor() {
     let (rows, cursor) = store.ready_native_result_page(agent, cursor.as_ref(), 8).unwrap();
     assert!(rows.is_empty());
     admit(fourth);
-    let (rows, _) = store.ready_native_result_page(agent, cursor.as_ref(), 8).unwrap();
+    admit(fifth);
+    // The old harness's system deferral is not delivered, but it is not
+    // terminal either: it must not let the floor pass it.
+    dispose(&child, fifth, r#"{"disposition":"deferred","reason":"本轮未明确处置；系统保留待复查，未推定主体决定忽略"}"#);
+    let (rows, cursor) = store.ready_native_result_page(agent, cursor.as_ref(), 8).unwrap();
     assert_eq!(ids(rows), [fourth]);
+    dispose(&child, fourth, r#""processed""#);
+    let (rows, cursor) = store.ready_native_result_page(agent, cursor.as_ref(), 8).unwrap();
+    assert!(rows.is_empty());
+    // A later step's own deferral replaces it, and it is ready again.
+    dispose(&child, fifth, r#""deferred""#);
+    let (rows, _) = store.ready_native_result_page(agent, cursor.as_ref(), 8).unwrap();
+    assert_eq!(ids(rows), [fifth]);
 }
