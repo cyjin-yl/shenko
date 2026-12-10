@@ -1185,18 +1185,22 @@ impl Store {
     /// cannot honour is isolated with a visible outcome and the remaining
     /// intents still settle. The count is what this pass really settled.
     pub fn settle_subject_memory(&self) -> Result<usize> {
-        // The dispatcher runs this four times a second. An idle pass must not
-        // take the Node authority, CAS lease, writer line and a write
-        // transaction only to find nothing. The transaction below re-reads
-        // under the reservation; a row admitted after this probe settles on
-        // the next pass.
-        let ready: bool = self.ledger.conn.lock().query_row(
-            "SELECT EXISTS(SELECT 1 FROM subject_intents WHERE state='ready' AND kind='memory')",
-            [], |row| row.get(0))?;
-        if !ready { return Ok(0); }
+        // The dispatcher runs this four times a second, and this pass is also
+        // its fence: a changed authority or dispatch owner must fail it even
+        // when nothing is queued. An idle pass keeps those checks but reads
+        // them without the writer transaction; the transaction below re-reads
+        // under the same reservation.
         let authority = self.reserve_authority()?;
         authority.with_mutation(&self.ledger, || {
             let mut c = self.ledger.conn.lock();
+            {
+                authority.check(&c, self.capabilities.incarnation, None)?;
+                self.check_dispatch_owner(&c)?;
+                let ready: bool = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM subject_intents WHERE state='ready' AND kind='memory')",
+                    [], |row| row.get(0))?;
+                if !ready { return Ok(0); }
+            }
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             authority.check(&tx, self.capabilities.incarnation, None)?;
             self.check_dispatch_owner(&tx)?;
@@ -1289,7 +1293,7 @@ impl Store {
         Ok(serde_json::from_str(&payload)?)
     }
 
-    pub(crate) fn check_dispatch_owner(&self, tx: &Transaction<'_>) -> Result<()> {
+    pub(crate) fn check_dispatch_owner(&self, tx: &rusqlite::Connection) -> Result<()> {
         let owner: String = tx.query_row(
             "SELECT owner FROM subject_dispatch_owner WHERE singleton=1",
             [],
