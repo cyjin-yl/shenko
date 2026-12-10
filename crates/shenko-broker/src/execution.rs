@@ -1074,6 +1074,20 @@ mod tests {
         )
     }
 
+    /// A stream that delivered public text but no terminal response must not
+    /// be reported to the subject as "no provider answer was observed".
+    #[test]
+    fn unknown_outcome_evidence_names_partial_streamed_output() {
+        let (request, _rx) = new_request(EntityId::new(), &fixture_binding());
+        let stream = StreamEvidence { events: 0, batches: 0, public_chunks: 3, journaled: false };
+        let error = anyhow::anyhow!("connection reset mid-stream");
+        let result = failure_result(&request, RequestPurpose::Subject, &error, Some(stream));
+        assert!(result.response.is_none());
+        let evidence = result.unknown_outcome_evidence();
+        assert!(evidence.contains("partial streamed output was observed"), "{evidence}");
+        assert!(evidence.contains("3 public text chunks"), "{evidence}");
+    }
+
     /// The dispatch-boundary classification truth table. A local failure that
     /// provably happened before the provider was called is never dispatched;
     /// the pre-existing InvalidRequest mapping and the post-dispatch unknown

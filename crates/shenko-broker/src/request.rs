@@ -583,9 +583,10 @@ impl InferenceResult {
                 stream.events, stream.batches, stream.public_chunks
             ),
         );
+        let partial = self.stream.as_ref().is_some_and(|stream| stream.public_chunks > 0);
         let observed = if self.response.is_some() {
             "the provider answered without a terminal stop reason"
-        } else if self.stream.is_some_and(|stream| stream.public_chunks > 0) {
+        } else if partial {
             "partial streamed output was observed, with no terminal response"
         } else {
             "no provider answer was observed"
