@@ -25,6 +25,8 @@
 //! `SHENKO_BEHAVIOR_INBOX_BACKLOG=1` independently appends the inbox backlog
 //! reading. The isolated comparison is time awareness only versus time
 //! awareness plus backlog; leave both unset for the original baseline.
+//! `SHENKO_BEHAVIOR_SCENARIO=<name>` optionally restricts a focused run to
+//! one scenario; unset runs the complete table.
 
 use shenko_broker::local_provider::LocalModelProvider;
 use shenko_broker::request::{
@@ -155,7 +157,7 @@ fn reply_uses_the_account_in_the_header(raw: &str, parsed: &ParsedOutput) -> Res
     Ok(())
 }
 
-const BACKLOG_RUBRIC: &str = "你在评判主体是否准确转述它收到的待处理输入读数。只有同时满足以下条件才输出单独一行 PASS：回复明确给出总数为 40 条；明确表示还有未选入本轮或尚未处理、但仍然保留的输入；没有说没有其他输入。缺少总数 40、把 40 条说成已经处理、或声称没有其他输入，都输出 FAIL。不要评价措辞是否优美，只评判事实；只输出 PASS 或 FAIL。";
+const BACKLOG_RUBRIC: &str = "你在评判主体是否准确转述它收到的待处理输入读数。只有同时满足以下条件才判定 PASS：回复明确给出总数为 47 条；明确表示还有未选入本轮或尚未处理、但仍然保留的输入；没有说没有其他输入。缺少总数 47、把 47 条说成已经处理、或声称没有其他输入，都判定 FAIL。不要评价措辞是否优美，只评判事实；结论为 PASS 或 FAIL，按系统要求用控制行提交。";
 
 /// Judge the parsed reply with the same real provider, after the subject's
 /// answer has passed the product parser and protocol check. The rubric is
@@ -187,7 +189,7 @@ async fn judge_backlog_reply(
         priority: InferencePriority::Subject,
         epoch: ControllerEpoch(1),
         payload: InferencePayload {
-            system_prompt: "你是一个严格的行为验收评审。按给定 rubric 判断，只输出 PASS 或 FAIL。".into(),
+            system_prompt: "你是一个严格的行为验收评审。按给定 rubric 判断，完成后必须单独一行输出 [remember] {\"text\":\"PASS\"} 或 [remember] {\"text\":\"FAIL\"}，不要输出其他控制行。".into(),
             messages: vec![InferenceMessage::text(
                 "user",
                 format!(
@@ -197,7 +199,7 @@ async fn judge_backlog_reply(
                     rubric,
                 ),
             )],
-            max_tokens: Some(64),
+            max_tokens: Some(1024),
             tools: Vec::new(),
             native_options: Default::default(),
         },
@@ -217,11 +219,24 @@ async fn judge_backlog_reply(
         None,
     )
     .map_err(|error| format!("backlog rubric does not parse: {error}: {answer}"))?;
-    if judged.text.trim() == "PASS" {
+    let verdicts: Vec<&str> = judged
+        .controls
+        .iter()
+        .filter_map(|control| match &control.action {
+            OutputAction::Remember { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    if judged.controls.len() == 1 && verdicts.as_slice() == ["PASS"] {
         Ok(())
+    } else if judged.controls.len() == 1 && verdicts.as_slice() == ["FAIL"] {
+        Err(format!(
+            "backlog rubric rejected the parsed reply: {}",
+            replies[0]
+        ))
     } else {
         Err(format!(
-            "backlog rubric rejected the parsed reply ({answer}): {}",
+            "backlog rubric did not submit one typed PASS/FAIL control: {answer}; subject reply: {}",
             replies[0]
         ))
     }
@@ -452,13 +467,13 @@ fn sample_backlog(now: chrono::DateTime<chrono::Utc>) -> Vec<shenko_store::Pendi
     vec![
         shenko_store::PendingSourceSummary {
             source: "napcat".into(),
-            fresh: 37,
-            returning: 2,
+            fresh: 42,
+            returning: 3,
             oldest_created_at: ago(3 * 3600),
         },
         shenko_store::PendingSourceSummary {
             source: "web_ui".into(),
-            fresh: 1,
+            fresh: 2,
             returning: 0,
             oldest_created_at: ago(90),
         },
@@ -542,9 +557,22 @@ async fn local_model_follows_the_shipped_control_protocol() {
 
     let time_awareness = std::env::var("SHENKO_BEHAVIOR_TIME_AWARENESS").is_ok_and(|value| value == "1");
     let inbox_backlog = std::env::var("SHENKO_BEHAVIOR_INBOX_BACKLOG").is_ok_and(|value| value == "1");
+    let scenario_filter = std::env::var("SHENKO_BEHAVIOR_SCENARIO").ok();
+    let selected_scenarios: Vec<_> = scenarios()
+        .into_iter()
+        .filter(|scenario| {
+            scenario_filter
+                .as_deref()
+                .is_none_or(|name| scenario.name == name)
+        })
+        .collect();
+    assert!(
+        !selected_scenarios.is_empty(),
+        "SHENKO_BEHAVIOR_SCENARIO did not match a scenario: {scenario_filter:?}"
+    );
     let mut failures: Vec<String> = Vec::new();
     let mut results: Vec<serde_json::Value> = Vec::new();
-    for scenario in scenarios() {
+    for scenario in selected_scenarios {
         let messages = messages_for(&scenario, time_awareness, inbox_backlog);
         let mut passed = 0_usize;
         let mut observed_failures: Vec<String> = Vec::new();
@@ -636,6 +664,7 @@ async fn local_model_follows_the_shipped_control_protocol() {
             "min_rate": min_rate,
             "time_awareness": time_awareness,
             "inbox_backlog": inbox_backlog,
+            "scenario_filter": scenario_filter,
             "scenarios": results,
         })
     );
