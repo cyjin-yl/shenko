@@ -223,28 +223,31 @@ impl NativeChildService {
         let service = Arc::clone(self);
         tokio::task::spawn_blocking(move || -> Result<()> {
             let artifact = shenko_kernel::native_artifact::running_native_artifact()?;
-            let digest = artifact.digest();
-            if service.registry.read().retained_artifacts.contains(&digest) {
+            if service.registry.read().retained_artifacts.contains(&artifact.digest()) {
                 return Ok(());
             }
-            let retained = artifact.read(|file| {
-                Ok(service.store.cas.seal_reader(
-                    file,
-                    "application/octet-stream",
-                    "native-implementation",
-                    "native-executable",
-                    1,
-                )?
-                .object)
-            })?;
-            ensure!(
-                retained.digest == digest,
-                "retained native implementation digest changed"
-            );
-            service.registry.write().retained_artifacts.insert(retained.digest);
-            Ok(())
+            service.retain_running_artifact(artifact)
         })
         .await?
+    }
+
+    /// Retain the executing artifact as a recovery root. A restart of the same
+    /// build re-admits the object already in the CAS (verified in place)
+    /// instead of copying and fsyncing the whole executable again.
+    fn retain_running_artifact(
+        &self,
+        artifact: &shenko_kernel::native_artifact::NativeExecutableArtifact,
+    ) -> Result<()> {
+        let digest = artifact.digest();
+        if !self.store.cas.readmit_existing(&digest, artifact.object_ref().bytes)? {
+            let retained = artifact.read(|file| Ok(self.store.cas.seal_reader(
+                file, "application/octet-stream", "native-implementation", "native-executable", 1,
+            )?.object))?;
+            ensure!(retained.digest == digest,
+                "running native artifact changed while freezing its recovery object");
+        }
+        self.registry.write().retained_artifacts.insert(digest);
+        Ok(())
     }
 
     pub fn recover(&self) -> Result<usize> {
@@ -453,12 +456,7 @@ impl NativeChildService {
             if descriptor.implementation_ref.artifact_digest == artifact.digest()
                 && !self.registry.read().retained_artifacts.contains(&artifact.digest())
             {
-                let retained = artifact.read(|file| Ok(self.store.cas.seal_reader(
-                    file, "application/octet-stream", "native-implementation", "native-executable", 1,
-                )?.object))?;
-                ensure!(retained.digest == descriptor.implementation_ref.artifact_digest,
-                    "running native artifact changed while freezing its recovery object");
-                self.registry.write().retained_artifacts.insert(retained.digest);
+                self.retain_running_artifact(artifact)?;
             }
         }
         let definition = (descriptor.kind.clone(), descriptor.definition_version);
