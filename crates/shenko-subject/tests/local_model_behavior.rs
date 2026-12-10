@@ -799,6 +799,15 @@ async fn measure_variant(
     })
 }
 
+struct ScenarioRunMetadata<'a> {
+    model: &'a str,
+    base_url: &'a str,
+    harness: &'a str,
+    comparison: &'a str,
+    scenario_filter: Option<&'a str>,
+    variant_filter: Option<&'a str>,
+}
+
 async fn run_scenarios(
     provider: &LocalModelProvider,
     identity: &IdentityService,
@@ -806,12 +815,7 @@ async fn run_scenarios(
     scenarios: Vec<Scenario>,
     samples: usize,
     min_rate: f64,
-    model: &str,
-    base_url: &str,
-    harness: &str,
-    comparison: &str,
-    scenario_filter: Option<&str>,
-    variant_filter: Option<&str>,
+    metadata: &ScenarioRunMetadata<'_>,
 ) -> (serde_json::Value, Vec<String>) {
     let prompt_digest = Digest::blake3(system_prompt.as_bytes());
     let mut failures: Vec<String> = Vec::new();
@@ -826,7 +830,10 @@ async fn run_scenarios(
         };
         let mut variants = Vec::new();
         if let Some(baseline) = &scenario.baseline {
-            if variant_filter.is_none_or(|name| name == "disabled") {
+            if metadata
+                .variant_filter
+                .is_none_or(|name| name == "disabled")
+            {
                 variants.push((
                     "disabled",
                     baseline,
@@ -847,7 +854,7 @@ async fn run_scenarios(
             // 每个提示场景都重新跑两轮 enabled。
             for round in 1..=2 {
                 let name = if round == 1 { "enabled-1" } else { "enabled-2" };
-                if variant_filter.is_some_and(|filter| filter != name) {
+                if metadata.variant_filter.is_some_and(|filter| filter != name) {
                     continue;
                 }
                 variants.push((
@@ -866,7 +873,10 @@ async fn run_scenarios(
                     .await,
                 ));
             }
-        } else if variant_filter.is_none_or(|name| name == "enabled-1") {
+        } else if metadata
+            .variant_filter
+            .is_none_or(|name| name == "enabled-1")
+        {
             variants.push((
                 "enabled-1",
                 &enabled,
@@ -900,19 +910,19 @@ async fn run_scenarios(
         }));
     }
     let evidence = serde_json::json!({
-        "model": model,
-        "semantic_judge_model": model,
-        "base_url": base_url,
+        "model": metadata.model,
+        "semantic_judge_model": metadata.model,
+        "base_url": metadata.base_url,
         "source_revision": std::env::var("SHENKO_SOURCE_REVISION")
             .unwrap_or_else(|_| "unknown".to_owned()),
         "host": std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_owned()),
-        "harness": harness,
-        "comparison": comparison,
+        "harness": metadata.harness,
+        "comparison": metadata.comparison,
         "prompt_digest": prompt_digest.0,
         "samples_per_scenario": samples,
         "min_rate": min_rate,
-        "scenario_filter": scenario_filter,
-        "variant_filter": variant_filter,
+        "scenario_filter": metadata.scenario_filter,
+        "variant_filter": metadata.variant_filter,
         "scenarios": results,
     });
     (evidence, failures)
@@ -1196,13 +1206,24 @@ async fn runtime_decision_facts_are_understood() {
         );
         scenarios.retain(|scenario| scenario.name == name.as_str());
     }
+    let metadata = ScenarioRunMetadata {
+        model: &model,
+        base_url: &base_url,
+        harness: "local_model_behavior_runtime_decisions",
+        comparison: "three runtime-decision scenarios: disabled baseline and two enabled rounds; semantic acceptance judged separately against a stable rubric",
+        scenario_filter: scenario_filter.as_deref(),
+        variant_filter: variant_filter.as_deref(),
+    };
     let (evidence, failures) = run_scenarios(
-        &provider, &identity, &system_prompt, scenarios, samples, min_rate,
-        &model, &base_url, "local_model_behavior_runtime_decisions",
-        "three runtime-decision scenarios: disabled baseline and two enabled rounds; semantic acceptance judged separately against a stable rubric",
-        scenario_filter.as_deref(),
-        variant_filter.as_deref(),
-    ).await;
+        &provider,
+        &identity,
+        &system_prompt,
+        scenarios,
+        samples,
+        min_rate,
+        &metadata,
+    )
+    .await;
     write_evidence(&evidence, "SHENKO_RUNTIME_DECISION_EVIDENCE");
     assert!(
         failures.is_empty(),
