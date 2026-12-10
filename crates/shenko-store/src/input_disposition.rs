@@ -27,4 +27,3 @@ pub(crate) fn pending_disposition_sql(column: &str) -> String {
     let legacy = legacy_system_deferred_sql(column);
     format!("(({column} IS NULL OR {deferred}) AND NOT {legacy})")
 }
-

@@ -2005,6 +2005,131 @@ async fn a_recorded_provider_rejection_continues_the_same_sealed_subject_step() 
         }),
         "the retry is visible as a runtime fact"
     );
+    let errors = store.recent_runtime_errors(agent, 20).unwrap();
+    let settlement = errors
+        .iter()
+        .find(|error| error.kind.as_deref() == Some("subject_retry_settled"))
+        .expect("a real CommitRef settles the retry as committed");
+    assert_eq!(settlement.extra.as_ref().unwrap()["outcome"], "committed");
+    assert!(
+        settlement.extra.as_ref().unwrap()["successor_produced"]
+            .as_bool()
+            .expect("successor_produced is a boolean")
+    );
+    let step_id = step.step_id.to_string();
+    assert_eq!(
+        settlement.extra.as_ref().unwrap()["step_id"].as_str(),
+        Some(step_id.as_str())
+    );
+    let commit_ref = step
+        .commit_ref
+        .expect("the committed step keeps its CommitRef")
+        .to_string();
+    assert_eq!(
+        settlement.extra.as_ref().unwrap()["commit_ref"].as_str(),
+        Some(commit_ref.as_str())
+    );
+    assert!(
+        errors.iter().all(|error| {
+            !matches!(error.kind.as_deref(), Some("subject_retry_uncommitted" | "subject_retry_unconfirmed"))
+        }),
+        "a committed retry must not also be reported as uncommitted or unconfirmed: {errors:?}"
+    );
+}
+
+/// 重试请求已经到达 provider 后，在终态响应前取消属于未提交退出。
+/// 实时循环不能把它记成 settled，也不能从旧 head 凭空造出 successor。
+#[tokio::test]
+async fn cancelling_an_inflight_retry_records_uncommitted_without_a_successor() {
+    let (_dir, store, agent) = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (wires_tx, mut wires_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (second_started_tx, second_started_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut first, _) = listener.accept().await.unwrap();
+        let first_wire = read_wire(&mut first).await;
+        let rejection = serde_json::json!({"error": "rate limited"}).to_string();
+        first
+            .write_all(
+                format!(
+                    "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    rejection.len(), rejection
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        first.shutdown().await.unwrap();
+        wires_tx.send(first_wire).unwrap();
+
+        let (mut second, _) = listener.accept().await.unwrap();
+        let wire = read_wire(&mut second).await;
+        wires_tx.send(wire).unwrap();
+        second_started_tx.send(()).unwrap();
+        // 让请求保持在飞行中，直到 subject 取消；不交付任何 provider 终态。
+        std::future::pending::<()>().await;
+    });
+    let (broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint, "cancel-retry-fixture".into()),
+        1,
+    )
+    .unwrap();
+    let broker_task = tokio::spawn(broker.run());
+    let subject = state(store.clone(), agent).unwrap().with_broker(handle);
+    let cancel = CancellationToken::new();
+    let loop_task = tokio::spawn(super::super::run_subject_loop(subject, cancel.clone()));
+
+    let first = tokio::time::timeout(Duration::from_secs(20), wires_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(20), wires_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second["messages"], first["messages"]);
+    second_started_rx.await.unwrap();
+    cancel.cancel();
+    let stopped = tokio::time::timeout(Duration::from_secs(20), loop_task)
+        .await
+        .expect("the cancelled retry stops promptly");
+    assert!(matches!(&stopped, Ok(Ok(()))), "unexpected loop end: {stopped:?}");
+    server.abort();
+    broker_task.abort();
+
+    let (head, step) = store.load_subject(agent).unwrap();
+    assert_eq!(head.committed_step_no, 0);
+    assert!(head.committed_step_id.is_none(), "cancellation invented a successor");
+    assert_eq!(step.step_no, 1);
+    assert_eq!(step.state, SubjectStepState::AwaitingModel);
+    assert!(step.commit_ref.is_none());
+    assert_eq!(store.subject_request_attempts_for_step(agent, step.step_id).unwrap().len(), 2);
+    assert!(store.ready_publications(10).unwrap().is_empty());
+    let errors = store.recent_runtime_errors(agent, 20).unwrap();
+    let settlement = errors
+        .iter()
+        .find(|error| error.kind.as_deref() == Some("subject_retry_uncommitted"))
+        .expect("the retry's uncommitted end is durable");
+    assert_eq!(settlement.extra.as_ref().unwrap()["outcome"], "uncommitted");
+    assert!(
+        !settlement.extra.as_ref().unwrap()["successor_produced"]
+            .as_bool()
+            .expect("successor_produced is a boolean")
+    );
+    assert!(settlement.extra.as_ref().unwrap()["commit_ref"].is_null());
+    let step_id = step.step_id.to_string();
+    assert_eq!(
+        settlement.extra.as_ref().unwrap()["step_id"].as_str(),
+        Some(step_id.as_str())
+    );
+    assert!(settlement.message.contains("No successor was produced"));
+    assert!(
+        errors.iter().all(|error| {
+            !matches!(error.kind.as_deref(), Some("subject_retry_settled" | "subject_retry_unconfirmed"))
+        }),
+        "cancellation is not a committed or unconfirmed settlement: {errors:?}"
+    );
 }
 
 /// A refusal without retry evidence stops the subject for reconciliation: it is

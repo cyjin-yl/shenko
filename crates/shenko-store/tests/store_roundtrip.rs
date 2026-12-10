@@ -121,6 +121,31 @@ fn initialize_subject_in(store: &Store, bootstrap_event: &[u8]) -> shenko_types:
 
 
 #[test]
+fn prior_deferrals_reads_legacy_bare_enum_without_inventing_a_reason() -> Result<()> {
+    use shenko_types::ids::EntityId;
+
+    let (dir, store, agent) = initialized_subject();
+    let (head, _) = store.load_subject(agent)?;
+    let event_id = EntityId::new();
+    rusqlite::Connection::open(dir.join("head.db"))?.execute(
+        "INSERT INTO subject_event_dispositions (branch_id,event_id,step_id,disposition,commit_seq)
+         VALUES (?1,?2,?3,'\"deferred\"',0)",
+        rusqlite::params![
+            head.branch_id.0.to_string(),
+            event_id.to_string(),
+            head.next_step_id.to_string(),
+        ],
+    )?;
+
+    let deferrals = store.prior_deferrals(agent, &[event_id])?;
+    assert_eq!(deferrals.len(), 1);
+    assert_eq!(deferrals[0].event_id, event_id);
+    assert_eq!(deferrals[0].step_no, Some(1));
+    assert_eq!(deferrals[0].reason, None);
+    Ok(())
+}
+
+#[test]
 fn bootstrap_identity_survives_reopen_without_an_index_and_rejects_divergence() -> Result<()> {
     use shenko_types::{error::ShenkoError, ids::EntityId};
     let installation = EntityId::new();
@@ -2400,6 +2425,56 @@ fn publication_t1_claims_and_arms_in_one_commit() -> Result<()> {
     assert!(store.ready_publications(8).unwrap().is_empty());
     assert_eq!(store.external_operation_attempts(intent_id).unwrap().len(), 1);
     assert_eq!(store.current_commit_seq().unwrap(), after);
+    Ok(())
+}
+
+#[test]
+fn legacy_ready_publication_with_operation_is_not_refused_as_never_dispatched() -> Result<()> {
+    use shenko_types::ids::*;
+
+    let (dir, store, agent) = initialized_subject();
+    store.start_subject_dispatcher().unwrap();
+    let intent = publication_intent();
+    let intent_id = intent.intent_id;
+    commit_publication_step(&store, agent, &intent)?;
+    store
+        .arm_publication(intent_id, &publication_dispatch())
+        .unwrap()
+        .expect("the publication arms once");
+
+    // 模拟 legacy/恢复行：operation 和 armed attempt 还在，intent 索引却回到
+    // `ready`。此形态不能证明消息从未发出。
+    let connection = rusqlite::Connection::open(dir.join("head.db"))?;
+    connection.execute(
+        "UPDATE subject_intents SET state='ready',owner=NULL WHERE intent_id=?1",
+        [intent_id.to_string()],
+    )?;
+    drop(connection);
+    let before = store.current_commit_seq()?;
+
+    let error = store
+        .refuse_publication(intent_id, "no installed channel serves target.channel")
+        .expect_err("a legacy armed publication must not be refused as never dispatched");
+    assert!(
+        error.to_string().contains("already owns an operation"),
+        "the refusal must name the reconciliation reason: {error}"
+    );
+
+    assert_eq!(publication_state(&store, intent_id), "ready");
+    assert_eq!(store.current_commit_seq()?, before, "refusal must not settle an unknown external effect");
+    assert_eq!(store.external_operation_attempts(intent_id)?.len(), 1);
+    assert!(store.ready_publications(8)?.is_empty(), "an armed legacy row must not spin in the dispatch index");
+    assert!(store.committed_intent(intent_id)?.expect("intent remains readable").result_ref.is_none());
+    assert!(
+        store
+            .arm_publication(intent_id, &publication_dispatch())
+            .unwrap()
+            .is_none(),
+        "admission must leave the legacy ready+operation row for reconciliation"
+    );
+    let (head, _) = store.load_subject(agent)?;
+    let history = store.session_events_range(EntityId(head.branch_id.0), 0, i64::MAX)?;
+    assert!(history.iter().all(|event| !event.data.contains("publication_refused")));
     Ok(())
 }
 

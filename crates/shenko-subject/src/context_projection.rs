@@ -268,6 +268,23 @@ pub(super) fn collect_contributions(
             None => { material = Some(format!("[prepared contributions]\n{text}")); }
         }
     }
+    // An omitted reading is a fact about this request: an expired time
+    // reading means there is no current time here, not that nothing was
+    // ever prepared. The sealed plan records it; the subject reads it too.
+    const MAX_LISTED_OMISSIONS: usize = 6;
+    if !plan.omitted.is_empty() {
+        let mut lines = String::from("[未注入的上下文材料] 以下准备好的材料本轮没有送到你这里：");
+        for omission in plan.omitted.iter().take(MAX_LISTED_OMISSIONS) {
+            lines.push_str(&format!("\n- {}：{}", omission.key, omission.reason));
+        }
+        if plan.omitted.len() > MAX_LISTED_OMISSIONS {
+            lines.push_str(&format!("\n- 另有 {} 条未列出。", plan.omitted.len() - MAX_LISTED_OMISSIONS));
+        }
+        match &mut material {
+            Some(material) => { material.push('\n'); material.push_str(&lines); }
+            None => { material = Some(format!("[prepared contributions]\n{lines}")); }
+        }
+    }
     Ok(Some(CollectedContributions { plan, material }))
 }
 
@@ -564,6 +581,57 @@ impl HistorySource for AdoptionHistory<'_, '_> {
             self.restore(item)?;
         }
         Ok(item)
+    }
+}
+
+/// 按模型历史中的原样渲染 tool result。导出 formatter 让行为验收直接评测
+/// 主体读取的相同字节，而不是在测试里维护一份副本。
+pub fn runtime_tool_result_message(
+    call_id: impl std::fmt::Display,
+    status: &CallStatus,
+    text: &str,
+) -> String {
+    format!("[runtime tool_result call_id={call_id} ledger_status={status:?}]\n{text}")
+}
+
+/// 渲染 S0 可选事件边界，并带上持久化的历史 deferral 标记。
+/// 空选择明确禁止 `[dispose]`。
+pub fn selectable_events_prompt<'a>(
+    events: impl IntoIterator<Item = (EntityId, Option<&'a shenko_store::store::PriorDeferral>)>,
+) -> String {
+    let ids: Vec<String> = events
+        .into_iter()
+        .map(|(event_id, prior)| selectable_event_text(event_id, prior))
+        .collect();
+    if ids.is_empty() {
+        return "\n[本轮待处置事件] 无（切勿输出 [dispose]）。\n".into();
+    }
+    format!(
+        "\n[本轮待处置事件] 仅以下 event_id 属于本轮（仅可对这些 ID 使用 [dispose]）：{}\n",
+        ids.join(", ")
+    )
+}
+
+/// 渲染一个可选 event ID；若此 lineage 已呈现过，则带持久 deferral 标记。
+/// `None` 表示首次呈现。
+pub fn selectable_event_text(
+    event_id: EntityId,
+    prior: Option<&shenko_store::store::PriorDeferral>,
+) -> String {
+    let Some(prior) = prior else {
+        return event_id.to_string();
+    };
+    let at = prior.step_no.map_or_else(String::new, |n| format!(" step {n}"));
+    match prior.reason.as_deref() {
+        Some(crate::loop_runner::AUTO_DEFER_REASON) => format!(
+            "{event_id}（运行时持久记录确认：同一事件此前已经呈现给你，本次是再次呈现，不是首次呈现；即使当前上下文没有更早消息，也以该记录为准。上次在{at}选入，你没有处置，系统自动延后）"
+        ),
+        None => format!(
+            "{event_id}（运行时持久记录确认：同一事件此前已经呈现给你，本次是再次呈现，不是首次呈现；即使当前上下文没有更早消息，也以该记录为准。上次在{at}选入，旧记录只证明它被延后，没有保存理由）"
+        ),
+        Some(reason) => format!(
+            "{event_id}（运行时持久记录确认：同一事件此前已经呈现给你，本次是再次呈现，不是首次呈现；即使当前上下文没有更早消息，也以该记录为准。你在{at}延后了它，理由：{reason}）"
+        ),
     }
 }
 
@@ -1139,8 +1207,10 @@ fn project_payload(
                         "[cancelled assistant attempt; raw event {}]\n{}", item.at.event_id, item.text)),
                     ItemKind::ToolCall { call_id, tool, args_ref, status } => ("assistant", format!(
                         "[runtime tool_call call_id={call_id} tool={tool} args_ref={args_ref} ledger_status={status:?}]\n{}", item.text)),
-                    ItemKind::ToolResult { call_id, status } => ("user", format!(
-                        "[runtime tool_result call_id={call_id} ledger_status={status:?}]\n{}", item.text)),
+                    ItemKind::ToolResult { call_id, status } => (
+                        "user",
+                        runtime_tool_result_message(call_id, &status, &item.text),
+                    ),
                     ItemKind::Other { event_type, role } => {
                         let native_role = if role == "assistant" { "assistant" } else { "user" };
                         (native_role, format!("[raw event {} kind={event_type} original_role={role}]\n{}", item.at.event_id, item.text))
@@ -1252,7 +1322,7 @@ fn project_payload(
 
 fn omitted_image_notice(max_images: u32, omitted: usize) -> String {
     format!(
-        "[历史图片未内联] 目标推理引擎单次请求最多允许 {max_images} 张图片，本轮已保留最新 {max_images} 张，共省略较早的 {omitted} 张图片以防超限报错；原始附件摘要见相邻文字标注，如需查看旧图请带具体问题调用视觉工具/子代理读图。"
+        "[历史图片未内联] 目标推理引擎单次请求最多允许 {max_images} 张图片，本轮已保留最新 {max_images} 张，共省略较早的 {omitted} 张图片以防超限报错；原始附件摘要见相邻文字标注；这些较早的图片本轮看不到。"
     )
 }
 
@@ -2259,15 +2329,23 @@ fn prepare_context_inner(
     prompt.finish_section("义务摘要", "Store · subject_obligation_frontier");
     // Unmistakable S0 selectable-event boundary: prevents models from guessing
     // historical event IDs in `[dispose]` and triggering CONTROL_PROTOCOL_INVALID.
-    if recovered.is_empty() {
-        prompt.text.push_str("\n[本轮待处置事件] 无（无需调用 dispose）。\n");
+    // deferred 事件回来时看起来与新输入相同。说明哪些以前见过；读取失败
+    // 只会丢掉标记，不改变事件本身。
+    let event_ids: Vec<EntityId> = recovered.iter().map(|event| event.event_id).collect();
+    let prior = if event_ids.is_empty() {
+        Vec::new()
     } else {
-        let ids: Vec<String> = recovered.iter().map(|e| e.event_id.to_string()).collect();
-        prompt.text.push_str(&format!(
-            "\n[本轮待处置事件] 仅以下 event_id 属于本轮（仅可对这些 ID 调用 dispose）：{}\n",
-            ids.join(", ")
-        ));
-    }
+        state.store.prior_deferrals(state.agent_id, &event_ids).unwrap_or_else(|error| {
+            tracing::warn!(%error, "prior deferrals unavailable for the selectable-event line");
+            Vec::new()
+        })
+    };
+    prompt.text.push_str(&selectable_events_prompt(recovered.iter().map(|event| {
+        (
+            event.event_id,
+            prior.iter().find(|prior| prior.event_id == event.event_id),
+        )
+    })));
     prompt.finish_section("本轮事件边界", "shenko-subject · context_projection");
     let registry = Arc::clone(&state.context_registry);
     let binding = state.context_binding();
