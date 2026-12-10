@@ -468,9 +468,9 @@ fn storage_message(error: impl std::fmt::Display) -> StorageError {
 }
 
 // The policy already reads its required history. Retain only the mutable
-// execution states it actually saw, not another unbounded copy of that text.
-// Refuse this preparation before admitting more than this bounded index.
-const MAX_PREPARATION_CALL_OBSERVATIONS: usize = 65_536;
+// execution states it actually saw, not another copy of that text. The index
+// is sized by the rows this preparation read; a fixed count would turn the
+// branch's call history into a permanent refusal to ever compact again.
 
 struct RecordingHistory<'a> {
     history: BoundedHistory<'a>,
@@ -491,11 +491,6 @@ impl RecordingHistory<'_> {
                 ));
             }
             Some(_) => {}
-            None if calls.len() >= MAX_PREPARATION_CALL_OBSERVATIONS => {
-                return Err(storage_message(
-                    "policy preparation exceeds the bounded execution-observation index",
-                ));
-            }
             None => {
                 calls.insert(item.at.event_id, (item.at, status));
             }
