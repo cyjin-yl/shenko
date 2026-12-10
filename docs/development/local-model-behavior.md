@@ -58,9 +58,10 @@ cargo test -p shenko-subject --test local_model_behavior runtime_decision_facts_
 完整对照仍必须包含三个场景各自的 `disabled`、`enabled-1`、`enabled-2`。
 
 PR #515 的 2026-12-10 运行时决策实测记录在
-`docs/evidence/local-model-behavior-2026-12-10.json`。
+[`docs/evidence/local-model-behavior-2026-12-10.json`](../evidence/local-model-behavior-2026-12-10.json)。
 该文件保留逐场景、逐 variant 的成功率与失败原文，并把失败尝试与最终九 shard 对照分开；
-原始日志和私有 endpoint 不进入仓库。
+原始日志和私有 endpoint 不进入仓库。最终对照使用 `a9cea900` 的同一测试二进制：三个场景的
+`disabled` 均为 0/8，`enabled-1` 与 `enabled-2` 均为 8/8，六轮 enabled 全部达到 0.85 门槛。
 
 ## 与具体模型解耦 / Model-agnostic
 
