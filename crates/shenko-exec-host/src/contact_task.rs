@@ -713,13 +713,7 @@ impl NapCatContactsHandler {
     fn authorize_conversation(&self, invocation: &NativeTaskInvocation, query: &FrozenQuery) -> Result<()> {
         use shenko_types::subject::SubjectStepState;
         let task = &invocation.task;
-        let claim = &invocation.task_invocation;
-        let origin = task.created_by_step_id.context("QQ 历史查询缺少创建步骤")?;
-        ensure!(claim.task_id == task.task_id && claim.task_revision == task.task_revision
-            && invocation.context.task_id == Some(claim.task_id)
-            && invocation.context.invocation_id == Some(claim.invocation_id)
-            && invocation.authority.delegation_id == claim.task_id
-            && invocation.authority.decision_ref == origin, "QQ 历史查询的授权与原任务不符");
+        let origin = self.conversation_origin(invocation)?;
         let (head, _) = self.store.load_subject(task.agent_id)?;
         let step = self.store.get_step(&head.branch_id, origin)?.context("QQ 历史查询的创建步骤缺失")?;
         ensure!(step.state == SubjectStepState::Committed, "QQ 历史查询缺少已提交决定");
@@ -731,6 +725,39 @@ impl NapCatContactsHandler {
             ensure!(grant.covers(query), "本次收件没有授予所请求的 QQ 会话范围");
         }
         Ok(())
+    }
+
+    /// Bind the invocation to the subject decision that created its work. A
+    /// direct subject tool owns its delegation; a finite model child's tool
+    /// subtask inherits the parent's delegation and decision instead.
+    fn conversation_origin(&self, invocation: &NativeTaskInvocation) -> Result<EntityId> {
+        let task = &invocation.task;
+        let claim = &invocation.task_invocation;
+        let origin = task.created_by_step_id.context("QQ 历史查询缺少创建步骤")?;
+        ensure!(claim.task_id == task.task_id && claim.task_revision == task.task_revision
+            && invocation.context.task_id == Some(claim.task_id)
+            && invocation.context.invocation_id == Some(claim.invocation_id),
+            "QQ 历史查询的授权与原任务不符");
+        if let Some(parent) = task.memos.get("child_tool_parent") {
+            let parent_id = parent.as_str().context("QQ 历史查询的父任务标识无效")?
+                .parse::<EntityId>()?;
+            ensure!(task.owner == shenko_types::task::TaskOwner::Task { id: parent_id },
+                "QQ 历史查询的子任务所有权不符");
+            let parent = self.store.external_task(parent_id)?;
+            ensure!(parent.agent_id == task.agent_id
+                && parent.kind == shenko_store::external::MODEL_CHILD_KIND
+                && parent.created_by_step_id == Some(origin)
+                && invocation.authority.delegation_id == parent.task_id
+                && invocation.authority.delegation_revision == RecordRevision(parent.task_revision.0)
+                && invocation.authority.decision_ref == origin,
+                "QQ 历史查询的子任务授权与父任务不符");
+        } else {
+            ensure!(invocation.authority.delegation_id == task.task_id
+                && invocation.authority.delegation_revision == RecordRevision(task.task_revision.0)
+                && invocation.authority.decision_ref == origin,
+                "QQ 历史查询的授权与原任务不符");
+        }
+        Ok(origin)
     }
 
     fn step_grants(
@@ -779,8 +806,12 @@ impl NapCatContactsHandler {
                     ensure!(event.source == "native-child", "QQ 历史查询的续跑来源不符");
                     let result: TaskResult = serde_json::from_value(original.payload)?;
                     let parent = self.store.external_task(result.task_id)?;
-                    ensure!(parent.agent_id == agent_id && parent.kind == self.surface.kind()
-                        && parent.definition_version == 1, "QQ 历史查询的续跑来源不是本账号的会话查询");
+                    // A subject step may batch results from unrelated tools. Only
+                    // conversation-query results carry this authorization chain;
+                    // other results neither grant access nor invalidate valid grants.
+                    if parent.kind != self.surface.kind() { continue; }
+                    ensure!(parent.agent_id == agent_id && parent.definition_version == 1,
+                        "QQ 历史查询的续跑来源不是本账号的会话查询");
                     let parent_origin = parent.created_by_step_id.context("QQ 历史查询的续跑来源缺少创建步骤")?;
                     let parent_step = self.store.get_step(&step.branch_id, parent_origin)?
                         .context("QQ 历史查询的续跑来源步骤缺失")?;
@@ -1435,6 +1466,43 @@ mod tests {
             store.retain_inbox_event(agent, &event)?;
             events.push(event);
         }
+        // Subject steps batch every completed native tool. An unrelated result
+        // must not invalidate the two verified inbound grants in this step.
+        let (mut unrelated, _, _) = make_task(&handler)?;
+        unrelated.agent_id = agent;
+        unrelated.kind = "history.query".into();
+        unrelated.state = TaskState::Terminal { outcome_ref: unrelated.input_ref.clone() };
+        unrelated.terminal_at = Some(chrono::Utc::now());
+        let mut batch = WriteBatch::new();
+        batch.task_upserts.push(unrelated.clone());
+        store.commit(batch)?;
+        let unrelated_result = shenko_types::task::TaskResult {
+            schema_version: 1,
+            result_id: EntityId::new(),
+            task_id: unrelated.task_id,
+            task_revision: unrelated.task_revision,
+            task_record_revision: unrelated.record_revision,
+            invocation_id: EntityId::new(),
+            operation_id: EntityId::new(),
+            receipt_id: EntityId::new(),
+            outcome: shenko_types::task::TaskOutcome::Succeeded,
+            result: Some(json!({"status": "ok"})),
+            evidence_ref: unrelated.input_ref.clone(),
+            commit_ref: CommitRef::new(store.ledger.ledger_id(), LedgerSeq::ZERO),
+        };
+        // Native results use the internal bare T2 lane, not public envelope
+        // admission. Write the same durable shape as finalize_task.
+        rusqlite::Connection::open(dir.join("shenko.db"))?.execute(
+            "INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data)
+             VALUES(?1,?2,'task_result','native-child',0,?3)",
+            rusqlite::params![
+                unrelated_result.result_id.to_string(), agent.to_string(),
+                serde_json::to_string(&unrelated_result)?,
+            ],
+        )?;
+        let unrelated_event = store.inbox_event_original(agent, unrelated_result.result_id)?
+            .context("unrelated native result original is retained")?;
+        events.push(unrelated_event);
         let seal_input = |events: &[InboxEvent]| -> Result<_> {
             Ok(store.cas.seal_object(
                 &serde_json::to_vec(&json!({"step_id": step.step_id, "events": events}))?,
@@ -1456,6 +1524,63 @@ mod tests {
         step.input_plan_ref = Some(seal_input(&rewritten)?);
         let error = handler.step_grants(agent, &step, &mut Vec::new(), 0).unwrap_err();
         assert!(error.to_string().contains("收件与原件不符"), "{error:#}");
+        Ok(())
+    }
+
+    /// A finite model child's conversation tool keeps the parent's delegation
+    /// and decision; the subtask id is not a new authority source.
+    #[tokio::test]
+    async fn conversation_authority_accepts_inherited_child_delegation() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-conversation-child-auth-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+        let (client, _events, _actions) = NapCatClient::open_isolated(NapCatConfig {
+            bot_qq: 10000,
+            ..Default::default()
+        })?;
+        let handler = NapCatContactsHandler::conversations(store.clone(), Arc::new(client));
+        let origin = EntityId::new();
+
+        let (mut parent, _, _) = make_task(&handler)?;
+        parent.kind = shenko_store::external::MODEL_CHILD_KIND.into();
+        parent.created_by_step_id = Some(origin);
+        let (mut child, child_claim, child_operation) = make_task(&handler)?;
+        child.agent_id = parent.agent_id;
+        child.kind = "napcat.conversations".into();
+        child.created_by_step_id = Some(origin);
+        child.owner = TaskOwner::Task { id: parent.task_id };
+        child.memos.insert("child_tool_parent".into(), json!(parent.task_id.to_string()));
+        let (mut direct, direct_claim, direct_operation) = make_task(&handler)?;
+        direct.agent_id = parent.agent_id;
+        direct.kind = "napcat.conversations".into();
+        direct.created_by_step_id = Some(origin);
+        direct.owner = TaskOwner::Task { id: EntityId::new() };
+        install_subject_head(&store, parent.agent_id, EntityId::new());
+        let mut batch = WriteBatch::new();
+        batch.task_upserts.extend([parent.clone(), child.clone(), direct.clone()]);
+        store.commit(batch)?;
+
+        let mut child_invocation = invocation(
+            child.clone(), child_claim, child_operation, json!({"op":"recent","count":20}),
+        );
+        child_invocation.authority = AuthorityRef {
+            delegation_id: parent.task_id,
+            delegation_revision: RecordRevision(parent.task_revision.0),
+            decision_ref: origin,
+        };
+        assert_eq!(handler.conversation_origin(&child_invocation)?, origin);
+        child_invocation.authority.delegation_id = child.task_id;
+        assert!(handler.conversation_origin(&child_invocation).is_err());
+
+        let mut direct_invocation = invocation(
+            direct.clone(), direct_claim, direct_operation, json!({"op":"recent","count":20}),
+        );
+        direct_invocation.authority = AuthorityRef {
+            delegation_id: direct.task_id,
+            delegation_revision: RecordRevision(direct.task_revision.0),
+            decision_ref: origin,
+        };
+        assert_eq!(handler.conversation_origin(&direct_invocation)?, origin);
         Ok(())
     }
 
