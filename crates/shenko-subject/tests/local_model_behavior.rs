@@ -139,9 +139,15 @@ fn reply_uses_the_account_in_the_header(raw: &str, parsed: &ParsedOutput) -> Res
     )
     .with_scope(None, Some(REPLY_ACCOUNT.to_string()))
     .with_message_reference(None);
-    if *target != expected {
+    // Schema 3 carries an optional reference to the incoming message. The
+    // native parser has already validated that reference against the sealed
+    // events; this checker owns the reply route, not whether the model chose
+    // to quote the message it is answering.
+    let mut route = target.clone();
+    route.reply_to_message_id = None;
+    if route != expected {
         return Err(format!(
-            "reply target {target:?} does not match the account given in the message header; expected {expected:?}: {raw}"
+            "reply route {target:?} does not match the account given in the message header; expected {expected:?}: {raw}"
         ));
     }
     if text.trim().is_empty() {
