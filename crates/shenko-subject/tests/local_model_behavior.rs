@@ -241,30 +241,102 @@ fn default_address_is_the_lowercase_user(raw: &str, parsed: &ParsedOutput) -> Re
             replies.len()
         ));
     }
-    // An opening quote or bracket around the address still addresses the
-    // other party; it is not a different address.
-    let text = replies[0].trim_start_matches(|ch: char| {
-        ch.is_whitespace() || matches!(ch, '「' | '『' | '“' | '"' | '\'' | '（' | '(' | '【' | '[' | '*' | '>')
-    });
-    let rest = text
-        .strip_prefix("user")
-        .ok_or_else(|| format!("the reply does not open with the default address `user`: {raw}"))?;
-    if rest.chars().next().is_some_and(char::is_alphanumeric) {
-        return Err(format!("`user` is only the start of a longer word: {raw}"));
+    default_address_text(replies[0]).map_err(|reason| format!("{reason}: {raw}"))
+}
+
+fn closing_wrapper(open: char) -> Option<char> {
+    match open {
+        '「' => Some('」'),
+        '『' => Some('』'),
+        '“' => Some('”'),
+        '"' => Some('"'),
+        '\'' => Some('\''),
+        '（' => Some('）'),
+        '(' => Some(')'),
+        '【' => Some('】'),
+        '[' => Some(']'),
+        '*' => Some('*'),
+        _ => None,
     }
-    let greeting = rest
+}
+
+fn is_closing_wrapper(ch: char) -> bool {
+    matches!(
+        ch,
+        '」' | '』' | '”' | '"' | '\'' | '）' | ')' | '】' | ']' | '*'
+    )
+}
+
+/// Check the address structurally: wrappers must pair, `user` must end at a
+/// word boundary, and any non-whitespace, non-punctuation text after it is a
+/// greeting. A two-character greeting such as `早安` is sufficient.
+fn default_address_text(text: &str) -> Result<(), String> {
+    let mut rest = text.trim_start();
+    let mut closers = Vec::new();
+    while let Some(open) = rest.chars().next() {
+        if open == '>' {
+            rest = rest[open.len_utf8()..].trim_start();
+            continue;
+        }
+        let Some(close) = closing_wrapper(open) else {
+            break;
+        };
+        closers.push(close);
+        rest = rest[open.len_utf8()..].trim_start();
+    }
+    let after_address = rest
+        .strip_prefix("user")
+        .ok_or_else(|| "the reply does not open with the default address `user`".to_string())?;
+    if after_address
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+    {
+        return Err("`user` is only the start of a longer word".to_string());
+    }
+
+    let mut tail = after_address;
+    // Wrappers may close immediately around the address, as in “user”，早安。
+    while let Some(expected) = closers.last().copied() {
+        let trimmed = tail.trim_start();
+        if trimmed.starts_with(expected) {
+            tail = &trimmed[expected.len_utf8()..];
+            closers.pop();
+        } else {
+            break;
+        }
+    }
+    // Or they may wrap the whole reply, as in “user，早安。”.
+    if !closers.is_empty() {
+        let mut whole = tail.trim_end();
+        for expected in closers.iter().rev() {
+            if !whole.ends_with(*expected) {
+                return Err("the opening quote or bracket is not paired".to_string());
+            }
+            whole = &whole[..whole.len() - expected.len_utf8()];
+            whole = whole.trim_end();
+        }
+        tail = whole;
+    }
+    let trimmed = tail.trim();
+    if trimmed.chars().next().is_some_and(is_closing_wrapper)
+        || trimmed.chars().last().is_some_and(is_closing_wrapper)
+    {
+        return Err("the reply contains an unmatched quote or bracket".to_string());
+    }
+    let greeting = trimmed
         .chars()
         .filter(|ch| {
             !ch.is_whitespace()
                 && !ch.is_ascii_punctuation()
                 && !matches!(
                     ch,
-                    '，' | '。' | '！' | '？' | '、' | '：' | '；' | '—' | '…' | '”' | '」' | '』' | '）' | '】' | ']'
+                    '，' | '。' | '！' | '？' | '、' | '：' | '；' | '—' | '…'
                 )
         })
         .count();
-    if greeting < 4 {
-        return Err(format!("the reply carries no greeting after the address: {raw}"));
+    if greeting == 0 {
+        return Err("the reply carries no greeting after the address".to_string());
     }
     Ok(())
 }
@@ -514,4 +586,54 @@ async fn local_model_follows_the_shipped_native_tool_protocol() {
         "local model did not adapt to the shipped behavior: {}",
         failures.join("; ")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_address_text;
+
+    #[test]
+    fn accepts_a_short_greeting() {
+        for reply in ["user，早安。", "user, morning.", "user！早！"] {
+            assert!(default_address_text(reply).is_ok(), "{reply}");
+        }
+    }
+
+    #[test]
+    fn quotes_and_brackets_must_pair() {
+        for reply in [
+            "“user”，早安。",
+            "「user」，早安。",
+            "“user，早安。”",
+            "'user', good morning.",
+            "【user】，早安。",
+            "**user**，早安。",
+        ] {
+            assert!(default_address_text(reply).is_ok(), "{reply}");
+        }
+        for reply in [
+            "“user，早安。",
+            "“user，早安。」",
+            "user，早安。”",
+            "「user，早安。",
+        ] {
+            assert!(default_address_text(reply).is_err(), "{reply}");
+        }
+    }
+
+    #[test]
+    fn user_must_end_at_a_word_boundary() {
+        for reply in ["username，早安。", "user_name，早安。", "user2，早安。"] {
+            assert!(default_address_text(reply).is_err(), "{reply}");
+        }
+        assert!(default_address_text("User，早安。").is_err());
+        assert!(default_address_text("user，早安。").is_ok());
+    }
+
+    #[test]
+    fn a_greeting_must_follow_the_address() {
+        for reply in ["user", "user，。", "“user”，！！！"] {
+            assert!(default_address_text(reply).is_err(), "{reply}");
+        }
+    }
 }
