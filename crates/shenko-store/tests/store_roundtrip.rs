@@ -1643,6 +1643,83 @@ fn child_subject_dialogue_supersedes_only_an_unprocessed_question() -> Result<()
 }
 
 #[test]
+fn pending_inbox_summary_counts_input_beyond_the_selector_page() -> Result<()> {
+    use shenko_types::{ids::EntityId, inbox::{InboxEvent, InboxEventKind}};
+
+    let (_dir, store, agent) = initialized_subject();
+    for (source, count) in [("napcat", 9), ("web_ui", 3)] {
+        for index in 0..count {
+            let id = EntityId::new();
+            let event = InboxEvent {
+                event_id: id,
+                kind: InboxEventKind::Message,
+                payload: serde_json::json!({"text": format!("{source} {index}")}),
+                source: source.into(),
+                created_at: chrono::Utc::now(),
+            };
+            store.admit_inbox_event(id, agent, "message", source, &serde_json::to_value(&event)?)?;
+        }
+    }
+
+    let waiting = store.pending_inbox_summary(agent)?;
+    let count = |waiting: &[shenko_store::PendingSourceSummary], source: &str| {
+        waiting.iter().find(|s| s.source == source).map(|s| (s.fresh, s.returning))
+    };
+    assert_eq!(count(&waiting, "napcat"), Some((9, 0)), "{waiting:?}");
+    assert_eq!(count(&waiting, "web_ui"), Some((3, 0)), "{waiting:?}");
+    assert_eq!(store.pending_inbox_events(agent, 2)?.len(), 2);
+    assert_eq!(store.pending_inbox_summary(agent)?, waiting);
+    Ok(())
+}
+
+#[test]
+fn pending_inbox_summary_evaluates_new_filters_before_any_selector_call() -> Result<()> {
+    use shenko_store::message_filter::MessageFilterCandidate;
+    use shenko_types::{ids::EntityId, inbox::{InboxEvent, InboxEventKind}};
+
+    let (dir, store, agent) = initialized_subject();
+    for (source, text) in [("napcat", "spam one"), ("napcat", "spam two"), ("web_ui", "legal")] {
+        let id = EntityId::new();
+        let event = InboxEvent {
+            event_id: id,
+            kind: InboxEventKind::Message,
+            payload: serde_json::json!({"text": text}),
+            source: source.into(),
+            created_at: chrono::Utc::now(),
+        };
+        store.admit_inbox_event(id, agent, "message", source, &serde_json::to_value(&event)?)?;
+    }
+    let candidate = MessageFilterCandidate {
+        name: "spam filter".into(),
+        source_glob: Some("napcat".into()),
+        sender_glob: None,
+        contains: Some("spam".into()),
+    };
+    let rule_id = EntityId::new();
+    let decision_ref = store.cas.seal_object(
+        &serde_json::to_vec(&candidate)?, "application/json", "test", "MessageFilterDecision", 1,
+    )?.object;
+    store.upsert_message_filter_rule(agent, rule_id, &candidate, &decision_ref)?;
+    let evaluated_before: i64 = rusqlite::Connection::open(dir.join("head.db"))?.query_row(
+        "SELECT COUNT(*) FROM message_filter_events WHERE agent_id=?1",
+        [agent.to_string()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(evaluated_before, 0);
+
+    // Deliberately do not call pending_inbox_events first: the timer's summary
+    // must perform the same durable filter evaluation as the selector.
+    let waiting = store.pending_inbox_summary(agent)?;
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert_eq!(waiting[0].source, "web_ui");
+    assert_eq!((waiting[0].fresh, waiting[0].returning), (1, 0));
+    let health = store.message_filter_health(agent, 4)?;
+    assert_eq!(health.evaluated_messages, 3);
+    assert_eq!(health.quarantined_messages, 2);
+    Ok(())
+}
+
+#[test]
 fn message_filter_dry_run_quarantine_health_and_replay_are_durable() -> Result<()> {
     use shenko_store::message_filter::MessageFilterCandidate;
     use shenko_types::{ids::EntityId, inbox::{FILTER_HEALTH_SOURCE, InboxEvent, InboxEventKind}};

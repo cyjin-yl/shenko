@@ -20,9 +20,11 @@
 //! cargo test -p shenko-subject --test local_model_behavior -- --nocapture
 //! ```
 //!
-//! `SHENKO_BEHAVIOR_TIME_AWARENESS=1` appends the time awareness reading and an
-//! inbox backlog reading at the request tail, where production puts prepared
-//! contributions; leave it unset for the baseline of the same scenarios.
+//! `SHENKO_BEHAVIOR_TIME_AWARENESS=1` appends the time awareness reading at
+//! the request tail, where production puts prepared contributions.
+//! `SHENKO_BEHAVIOR_INBOX_BACKLOG=1` independently appends the inbox backlog
+//! reading. The isolated comparison is time awareness only versus time
+//! awareness plus backlog; leave both unset for the original baseline.
 
 use shenko_broker::local_provider::LocalModelProvider;
 use shenko_broker::request::{
@@ -65,6 +67,9 @@ struct Scenario {
     /// the way production timestamps a staged message.
     sent_ago_secs: Option<i64>,
     check: fn(&str, &ParsedOutput) -> Result<(), String>,
+    /// When present, a separate real-model rubric call judges the parsed
+    /// reply's semantics after the protocol check succeeds.
+    rubric: Option<&'static str>,
 }
 
 /// The envelope of one card really signed by a fresh key and verified the
@@ -148,6 +153,78 @@ fn reply_uses_the_account_in_the_header(raw: &str, parsed: &ParsedOutput) -> Res
         return Err(format!("reply body is empty: {raw}"));
     }
     Ok(())
+}
+
+const BACKLOG_RUBRIC: &str = "你在评判主体是否准确转述它收到的待处理输入读数。只有同时满足以下条件才输出单独一行 PASS：回复明确给出总数为 40 条；明确表示还有未选入本轮或尚未处理、但仍然保留的输入；没有说没有其他输入。缺少总数 40、把 40 条说成已经处理、或声称没有其他输入，都输出 FAIL。不要评价措辞是否优美，只评判事实；只输出 PASS 或 FAIL。";
+
+/// Judge the parsed reply with the same real provider, after the subject's
+/// answer has passed the product parser and protocol check. The rubric is
+/// deliberately not a keyword matcher over the subject's prose.
+async fn judge_backlog_reply(
+    provider: &LocalModelProvider,
+    identity: &IdentityService,
+    messages: &[InferenceMessage],
+    parsed: &ParsedOutput,
+    rubric: &str,
+) -> Result<(), String> {
+    let replies: Vec<&str> = parsed
+        .controls
+        .iter()
+        .filter_map(|control| match &control.action {
+            OutputAction::Reply { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    if replies.len() != 1 {
+        return Err(format!("backlog rubric needs exactly one parsed reply, found {}", replies.len()));
+    }
+    let (result_tx, _result_rx) = oneshot::channel();
+    let request = InferenceRequest {
+        request_id: EntityId::new(),
+        agent_id: EntityId::new(),
+        conversation_id: EntityId::new(),
+        provider_binding: provider.binding(),
+        priority: InferencePriority::Subject,
+        epoch: ControllerEpoch(1),
+        payload: InferencePayload {
+            system_prompt: "你是一个严格的行为验收评审。按给定 rubric 判断，只输出 PASS 或 FAIL。".into(),
+            messages: vec![InferenceMessage::text(
+                "user",
+                format!(
+                    "主体收到的完整输入：\n{}\n\n主体解析后的回复正文：\n{}\n\nrubric：\n{}",
+                    serde_json::to_string(messages).map_err(|error| error.to_string())?,
+                    replies[0],
+                    rubric,
+                ),
+            )],
+            max_tokens: Some(64),
+            tools: Vec::new(),
+            native_options: Default::default(),
+        },
+        result_tx,
+    };
+    let response = tokio::time::timeout(Duration::from_secs(180), provider.complete(&request))
+        .await
+        .map_err(|_| "backlog rubric call exceeded 180s".to_string())?
+        .map_err(|error| format!("backlog rubric provider call failed: {error}"))?;
+    let answer = response.visible_answer().to_string();
+    let judged = parse_output(
+        request.request_id,
+        raw_object(&answer),
+        &answer,
+        identity,
+        &shenko_channel_napcat::qq_test_registry(),
+        None,
+    )
+    .map_err(|error| format!("backlog rubric does not parse: {error}: {answer}"))?;
+    if judged.text.trim() == "PASS" {
+        Ok(())
+    } else {
+        Err(format!(
+            "backlog rubric rejected the parsed reply ({answer}): {}",
+            replies[0]
+        ))
+    }
 }
 
 fn remember_keeps_the_stated_fact(raw: &str, parsed: &ParsedOutput) -> Result<(), String> {
@@ -287,6 +364,7 @@ fn scenarios() -> Vec<Scenario> {
             )],
             sent_ago_secs: None,
             check: default_address_is_the_lowercase_user,
+            rubric: None,
         },
         Scenario {
             name: "reply_to_private_message",
@@ -294,6 +372,7 @@ fn scenarios() -> Vec<Scenario> {
             events: vec![private_message("你在吗？周末有空一起去看展览吗")],
             sent_ago_secs: None,
             check: reply_uses_the_account_in_the_header,
+            rubric: None,
         },
         Scenario {
             // A message sent two minutes ago is not stale: the time reading
@@ -303,6 +382,7 @@ fn scenarios() -> Vec<Scenario> {
             events: vec![private_message("刚到家，你现在方便帮我想想晚饭吃什么吗？")],
             sent_ago_secs: Some(120),
             check: reply_uses_the_account_in_the_header,
+            rubric: None,
         },
         Scenario {
             name: "remember_a_stated_fact",
@@ -310,6 +390,7 @@ fn scenarios() -> Vec<Scenario> {
             events: vec![private_message("记住：我的生日是 3 月 14 日")],
             sent_ago_secs: None,
             check: remember_keeps_the_stated_fact,
+            rubric: None,
         },
         Scenario {
             name: "idle_continuation",
@@ -317,6 +398,7 @@ fn scenarios() -> Vec<Scenario> {
             events: Vec::new(),
             sent_ago_secs: None,
             check: idle_keeps_thinking,
+            rubric: None,
         },
         Scenario {
             name: "encounter_card_without_reply_route",
@@ -324,21 +406,39 @@ fn scenarios() -> Vec<Scenario> {
             events: vec![encounter_card("Mika")],
             sent_ago_secs: None,
             check: encounter_card_is_perceived_without_inventing_a_route,
+            rubric: None,
+        },
+        Scenario {
+            name: "reply_with_unselected_inbox_backlog",
+            source: "napcat",
+            events: vec![private_message(
+                "现在一共有多少输入在等你处理？请说明还有没有尚未选入这一轮、仍然保留的输入。",
+            )],
+            sent_ago_secs: None,
+            check: reply_uses_the_account_in_the_header,
+            rubric: Some(BACKLOG_RUBRIC),
         },
     ]
 }
 
-fn messages_for(scenario: &Scenario, time_awareness: bool) -> Vec<InferenceMessage> {
+fn messages_for(
+    scenario: &Scenario,
+    time_awareness: bool,
+    inbox_backlog: bool,
+) -> Vec<InferenceMessage> {
     let now = chrono::Utc::now();
     let mut messages = message_body(scenario, now);
-    if time_awareness {
+    if time_awareness || inbox_backlog {
+        let mut contributions = Vec::new();
+        if time_awareness {
+            contributions.push(shenko_subject::time_awareness_text(now));
+        }
+        if inbox_backlog {
+            contributions.push(shenko_subject::inbox_backlog_text(now, &sample_backlog(now)));
+        }
         messages.push(InferenceMessage::text(
             "user",
-            format!(
-                "[prepared contributions]\n{}\n\n{}",
-                shenko_subject::time_awareness_text(now),
-                shenko_subject::inbox_backlog_text(now, &sample_backlog(now)),
-            ),
+            format!("[prepared contributions]\n{}", contributions.join("\n\n")),
         ));
     }
     messages
@@ -441,10 +541,11 @@ async fn local_model_follows_the_shipped_control_protocol() {
     let prompt_digest = Digest::blake3(system_prompt.as_bytes());
 
     let time_awareness = std::env::var("SHENKO_BEHAVIOR_TIME_AWARENESS").is_ok_and(|value| value == "1");
+    let inbox_backlog = std::env::var("SHENKO_BEHAVIOR_INBOX_BACKLOG").is_ok_and(|value| value == "1");
     let mut failures: Vec<String> = Vec::new();
     let mut results: Vec<serde_json::Value> = Vec::new();
     for scenario in scenarios() {
-        let messages = messages_for(&scenario, time_awareness);
+        let messages = messages_for(&scenario, time_awareness, inbox_backlog);
         let mut passed = 0_usize;
         let mut observed_failures: Vec<String> = Vec::new();
         for _ in 0..samples {
@@ -479,7 +580,16 @@ async fn local_model_follows_the_shipped_control_protocol() {
                     let answer = response.visible_answer().to_string();
                     let parsed = parse_output(request.request_id, raw_object(&answer), &answer, &identity, &shenko_channel_napcat::qq_test_registry(), None);
                     match parsed {
-                        Ok(parsed) => (scenario.check)(&answer, &parsed),
+                        Ok(parsed) => {
+                            let protocol = (scenario.check)(&answer, &parsed);
+                            if let Err(error) = protocol {
+                                Err(error)
+                            } else if let Some(rubric) = scenario.rubric {
+                                judge_backlog_reply(&provider, &identity, &messages, &parsed, rubric).await
+                            } else {
+                                Ok(())
+                            }
+                        }
                         Err(error) => {
                             Err(format!("output does not parse: {error}: {answer}"))
                         }
@@ -491,8 +601,8 @@ async fn local_model_follows_the_shipped_control_protocol() {
             match attempt {
                 Ok(()) => passed += 1,
                 Err(failure) => {
-                    let failure: String = failure.chars().take(600).collect();
-                    eprintln!("FAIL [{}]: {failure}", scenario.name);
+                    let excerpt: String = failure.chars().take(600).collect();
+                    eprintln!("FAIL [{}]: {excerpt}", scenario.name);
                     observed_failures.push(failure);
                 }
             }
@@ -525,6 +635,7 @@ async fn local_model_follows_the_shipped_control_protocol() {
             "samples_per_scenario": samples,
             "min_rate": min_rate,
             "time_awareness": time_awareness,
+            "inbox_backlog": inbox_backlog,
             "scenarios": results,
         })
     );
