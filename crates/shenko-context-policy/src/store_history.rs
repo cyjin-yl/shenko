@@ -226,8 +226,18 @@ impl StoreHistory {
     }
 
     /// Bring the shared call index up to `through` and refresh the statuses
-    /// whose bindings changed since the last read.
+    /// whose bindings changed since the last read. A failed read can leave a
+    /// page half-indexed (occurrences and unit components past `leaf`), so
+    /// the whole index is dropped and the next read rebuilds it from rows.
     fn advance(&self, index: &mut ProjectionIndex, through: u64) -> Result<(), StorageError> {
+        let result = self.advance_from_rows(index, through);
+        if result.is_err() {
+            *index = ProjectionIndex::default();
+        }
+        result
+    }
+
+    fn advance_from_rows(&self, index: &mut ProjectionIndex, through: u64) -> Result<(), StorageError> {
         let binding = (Arc::as_ptr(&self.store) as usize, self.session_id);
         if index.binding != Some(binding) {
             *index = ProjectionIndex { binding: Some(binding), ..Default::default() };
