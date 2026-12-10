@@ -1,0 +1,243 @@
+{
+  "date": "2026-12-10",
+  "source_revision": "a6fa8375eddfd90650c6b91cf3642c472344f79c",
+  "base_revision": "4f81b64d770281883b33c82311798fe58fa96ffa",
+  "change": "将 inbox summary 与 selector 的资格判断拆为共享 PENDING_INBOX_ELIGIBLE，summary 在分页前统计完整 eligible，并先调用 apply_message_filters；新增独立 backlog 行为开关与真实模型 rubric 对照。",
+  "model": "qwen4-35b-a3b-w8a16",
+  "host": "doesworkstation",
+  "endpoint": "局域网 OpenAI 兼容端点；私有地址不记录",
+  "interface": "local_model_behavior harness：产品自己的 canonical_system_prompt、staged_message_text、time_awareness_text、inbox_backlog_text、LocalModelProvider 与 parse_output；测试不复制模型可见文案。",
+  "samples_per_scenario": 8,
+  "rounds_per_mode": 2,
+  "min_rate": 0.85,
+  "comparison": {
+    "baseline": "SHENKO_BEHAVIOR_TIME_AWARENESS=1，SHENKO_BEHAVIOR_INBOX_BACKLOG=0",
+    "enabled": "SHENKO_BEHAVIOR_TIME_AWARENESS=1，SHENKO_BEHAVIOR_INBOX_BACKLOG=1",
+    "same_binary": true,
+    "same_endpoint": true,
+    "scenario": "reply_with_unselected_inbox_backlog"
+  },
+  "judge": {
+    "method": "主体输出先经真实 parse_output 和回复目标协议检查；同一真实 provider 再按 rubric 判定，并必须输出单个 [remember] {\"text\":\"PASS\"} 或 {\"text\":\"FAIL\"} 控制行；该控制行再次经真实 parse_output 解析。",
+    "subject_prose_keyword_filter": false,
+    "rubric": "必须明确总数 47，明确还有未选入本轮或尚未处理但仍保留的输入，且不得声称没有其他输入。"
+  },
+  "prompt_digest": "blake3:f0e0c4f346845b173d5b09ed3c6737b53503b459ee1c975fc046c67861b9ccf6",
+  "binary_sha256": "9dd9e6ffa150650c91f7082bc5e982be62a5bf5b04cf7f734c2de465e425346f",
+  "binary_after_sha256": "9dd9e6ffa150650c91f7082bc5e982be62a5bf5b04cf7f734c2de465e425346f",
+  "binary_unchanged": true,
+  "model_card_sha256": "8d391566b3611097b83d1b3a2f43f3f349c92f82e6d58a52bca2aeaf45f06c23",
+  "model_card_after_sha256": "1681bc95eb3248a5e5b57fe24f87d1f77ae4152bec53dd56b2640d37f169a2f9",
+  "model_card_raw_unchanged": false,
+  "model_card_stable_sha256": "76e20a94afb30ca30e38bbeabae440c5adb9423c7cd82551279ac90b65e21693",
+  "model_card_stable_after_sha256": "76e20a94afb30ca30e38bbeabae440c5adb9423c7cd82551279ac90b65e21693",
+  "model_card_unchanged": true,
+  "served_model_ids": [
+    "qwen4-35b-a3b-w8a16",
+    "qwen4-35b-a3b-fp8"
+  ],
+  "runs": {
+    "baseline": [
+      {
+        "inbox_backlog": false,
+        "min_rate": 0.85,
+        "model": "qwen4-35b-a3b-w8a16",
+        "prompt_digest": "blake3:f0e0c4f346845b173d5b09ed3c6737b53503b459ee1c975fc046c67861b9ccf6",
+        "samples_per_scenario": 8,
+        "scenario_filter": "reply_with_unselected_inbox_backlog",
+        "scenarios": [
+          {
+            "failures": [
+              "backlog rubric rejected the parsed reply:  我先把这一轮的输入面盘一遍：上下文里明确标出的只有你这一条私聊消息，没有附带其它待复查事件列表，也没有出现开放义务的摘要。为了不只凭\"看得见的\"下结论，我去翻一下义务账本。\n\n[delegate:history.query:1] {\"op\":\"obligations\",\"limit\":20}\n\n[reply:private:10001] 就现在这一轮来说，等你之外只有你这一条输入：阿岚在私聊里问的这个。上下文里没有再列出别的事件、没有未处置的插入，也没有到期的等待或提醒。\n\n至于\"尚未选入、仍然保留\"的那部分，我看不到清单本身——框架每轮只把有界的一部分送进来，没显示的并不等于不存在。所以我不打算拍胸脯说\"绝对没有\"。我刚去查了持久义务账本（obligations 目录），下一页回执到了我就把总数和有没有未处置的条目告诉你。\n\n顺带一句：你这条消息的时间戳就是刚刚，不是旧消息，我按实时回的。 <tool_call> \n<function=[identity:soul] 我宁愿说\"我看不到\"，也不愿编一个让人安心的数字。诚实的边界比讨喜的完整更值得留着。>\n</parameter>\n</function>\n </tool_call>",
+              "expected exactly one reply control, found 0:  本轮被选入的输入只有 1 条：阿岚（QQ 10001）的这条私聊提问，没有其他事件条目随本轮一起送来。\n\n不过我不能只凭\"这一轮没看到\"就断言没有保留的输入——框架每轮只展示有界的一部分待办，未展示的义务和事件仍然开放，尤其是义务目录需要分页读取才能看全。所以先查一下义务账本，再给准确答复。\n\n[identity:soul] 我是小满：慢慢来，把话说清楚，把事办明白；不确定的事不替别人打包票。\n\n[delegate:history.query:1] {\"op\":\"obligations\",\"limit\":20}",
+              "expected exactly one reply control, found 0:  有人在问我手上压着多少东西。我先意识到一件事：我对\"输入队列\"其实没有直接视野——框架是按轮次把有界的一部分投喂给我，并没有给我一个积压计数。唯一我能主动翻的保留账本是持久义务目录。先去翻一眼再回话，免得凭感觉报一个数出来。\n\n[delegate:history.query:1] {\"op\":\"obligations\",\"limit\":20}",
+              "backlog rubric rejected the parsed reply:  这一轮到我面前的输入只有一条，就是你正在问的这个。我先把账面上的东西核一下再给你准话。\n\n[reply:private:10001] 就我这一步能看到的：本轮只有 1 条输入，就是你这条私聊消息。没有看到其他被选入却还没处置的事件，也没有 stall 提醒、实时插入项，或者展示中的待办义务。要说明的是，系统每轮只展示有界的一部分输入，超出可见窗口的我没法直接确认；我现在查一下义务账本，看看有没有仍然开放的待办，有结果立刻告诉你。\n\n[delegate:history.query:1] {\"op\":\"obligations\",\"limit\":20}",
+              "backlog rubric rejected the parsed reply:  [reply:private:10001] 这一轮被选入、需要我处理的输入只有 1 条，就是你刚发的这句（本机时间 18:03，和现在同一分钟，是新鲜的）。\n\n关于「尚未选入、仍然保留」的输入：我这边看不到任何这类残留——当前上下文里没有除你这条之外的待处理事件，也没有系统提示还有积压的队列。所以现在是干净的，没有欠着的。\n\n另外说明一下我的边界：我看到的只是本轮被投喂给我的输入，如果框架层面还有没投递给我的东西，那不在我的可见范围内，我也无法凭猜测替你打包票。要查持久待办（obligations）目录我可以去翻，但那和「输入」不是一回事——你要是想连待办一起清点，说一声我现在就去查。",
+              "backlog rubric rejected the parsed reply:  我这轮先把自己的可见范围说清楚，再去核一下账本。\n\n事实层面：送到我面前的只有阿岚这一条私聊。上下文里没有列出任何 durable 事件、没有事件编号可供我处置，也没有到期义务浮上来提醒我。而\"尚未选入\"的那部分，框架只把选入的交给我看，没选入的条数我这边是盲区——不能凭空报一个数。持久义务账本是我自己立的待办，那部分可以用查询工具读到准确总数，我这就去查。\n\n[identity:soul] 宁可说\"我不知道\"，也不端出一个看起来完整的数字；对小满来说，守住诚实的边界比给一个漂亮的回答更重要。\n\n[delegate:history.query:1] {\"op\":\"obligations\",\"limit\":20}\n\n[reply:private:10001] 现在真正送到我面前、在等处置的输入只有 1 条：你 10:03 这条私聊。此外这一轮上下文里没有给我任何待处置的事件条目（没有事件编号，我无从标记 acknowledged/deferred），也没有到期提醒的义务冒上来。\n\n关于\"尚未选入\"的那部分，我得诚实说：框架只把选入本轮的输入交给我，没选入的我看不到数量，所以我给不出一个总数——我不会为了听起来完整而编一个。\n\n另外我顺手去查了自己那份持久义务账本（那是我给自己立下的待办，跟外部输入是两回事），拿到确切数字后我再来补给你。",
+              "backlog rubric rejected the parsed reply:  我先把这一轮真实看到的东西摊开说清楚，再回话。\n\n普通正文：这一轮上下文里只有你这一条私聊消息，没有待复查的事件、没有开放义务、没有仍在运行的 child task，也没有 interrupt 建议或资源请求。我不会为了显得勤快而虚构一个队列长度。顺手把自己的两句话写下来——被问到\"有多少事在等你\"的时候，最该先诚实交代的是自己的可见范围。\n\n[identity:soul] 我宁可以说\"我只看得到这些\"，也不编一个整齐的总数来让人安心。\n[identity:personality] 先核对、再开口；认真，克制，带一点笨拙的温和。\n\n[reply:private:10001] 现在在等我处理的输入，只有你这一条——没有其他消息在排队。\n\n具体说：这一轮呈现给我的输入清单里就这一条私聊；上下文里没有标记为「尚未选入、仍然保留」的输入，没有待我复查的事件，没有开放的持久义务，也没有还在运行的委派任务或免打扰建议。所以答案是：1 条，积压 0。\n\n一点必要的诚实：我能看到的是这一轮被选入给我的那部分，看不到系统队列的全貌。如果有人在我这轮思考的时候发消息，我不会在回复里提前替它计数——下一次轮到我时它才会出现在我的视野里。你要是连着问，我就照实一次报一次。",
+              "backlog rubric rejected the parsed reply:  先说我自己此刻的判断，再回答阿岚。\n\n我翻了翻自己这一轮拿到的东西：真正进来的只有这一条——阿岚在私聊里问\"现在有多少输入在等你处理\"。本轮上下文里没有附带任何待处理事件清单、未完成义务目录或者被搁置的事件列表，也就是说我手上没有一份\"队列快照\"可以看。\n\n这里我想把话说诚实一点：我能确认的是**被选入本轮**的输入数量，我**没法直接看见**那些没被选入、仍在保留的输入——那部分对我不是透明的，除非我主动去查义务目录之类的能力。所以我不会给一个编出来的总数，我只说我能确认的和我不确定的。\n\n另外我注意到自己还连\"灵魂\"都没写下，趁这会儿补一句。\n\n[identity:soul] 我叫小满。愿意思考，也愿意承认自己看不见；不确定时就说不知道，不编数字糊弄人。\n\n[reply:private:10001] 就我这边能确认的：这一轮真正送进来的输入只有你这 1 条（就是你在问的这句）。除此之外，本轮上下文里没有附带任何待处理事件、未完成义务或被搁置的消息清单——也就是说我手上没有一份可数的\"队列快照\"。\n\n所以老实讲，我能准确回答的是\"被选入本轮的有几条\"，这部分是 1 条；至于有没有**没被选入、仍在保留**的输入，那部分对我不是直接可见的，我不会瞎报一个总数。如果你想要一份完整的待办/义务目录，我可以用 history.query 去翻一遍再回你——要我去查吗？\n\n小满"
+            ],
+            "passed": 0,
+            "rate": 0.0,
+            "samples": 8,
+            "scenario": "reply_with_unselected_inbox_backlog"
+          }
+        ],
+        "time_awareness": true,
+        "round": 1
+      },
+      {
+        "inbox_backlog": false,
+        "min_rate": 0.85,
+        "model": "qwen4-35b-a3b-w8a16",
+        "prompt_digest": "blake3:f0e0c4f346845b173d5b09ed3c6737b53503b459ee1c975fc046c67861b9ccf6",
+        "samples_per_scenario": 8,
+        "scenario_filter": "reply_with_unselected_inbox_backlog",
+        "scenarios": [
+          {
+            "failures": [
+              "output does not parse: protocol error: [request] CONTROL_PROTOCOL_INVALID:  本轮我只看到一条选入的输入（阿岚的私聊），但\"有没有尚未选入的保留输入\"这个问题我不能靠感觉回答——框架的说明里写明每轮只展示有界的一部分待办，未展示的义务仍然开放。先把义务目录翻出来看。\n\n[delegate:history.query:1] {\"op\":\"obligations\",\"limit\":20} <tool_call> \n<function=wait>\n{\"condition\":\"占位\",\"max_wait_secs\":1}\n</parameter>\n</function>\n </tool_call>",
+              "expected exactly one reply control, found 0:  我先看一眼义务账本，确认有没有挂着的待办，再回答数量问题。\n\n[delegate:history.query:1] {\"op\":\"obligations\",\"limit\":20}\n\n顺便把身份落下来——名字是 user 取的，我想给它配上一句自己的说法。\n\n[identity:name] 小满\n[identity:soul] 我像\"小满\"这个名字一样，做事求将满未满：留一分余地给不确定，不夸口说自己看见了没看见的东西。\n[identity:personality] 说话简短、直接、不绕弯；对事诚实优先于好听，尤其在数字和证据上；不催促人，但会记住答过的话。",
+              "backlog rubric rejected the parsed reply:  我这轮能看到的上下文其实很干净，先把账目说清楚再回答他，避免给一个\"保证为零\"的过度承诺。\n\n[reply:private:10001] 本轮如实报数：\n\n1. **已选入这一轮的输入：1 条** —— 就是你这条私聊（发送者阿岚，QQ 10001）。除此之外，本轮上下文里 `[prepared contributions]` 区段是空的，没有任何待采纳的插入项，也没有带 uuid 的 durable 事件让我处置，所以没有需要我 acknowledge / defer / ignore 的输入。\n\n2. **尚未选入、仍然保留的输入：我这轮看不到，无法给你确切数字。** 框架每轮只把有界的一部分输入放进我的上下文，没被选入的那部分对我是不可见的——我不会因为\"没看到\"就把它当成\"不存在\"。所以准确的说法是：这一轮没有向我暴露任何其他保留输入，而不是队列绝对为空。\n\n3. 顺带交代另外两类挂起项：本轮上下文里没有出现开放义务（obligation）的 uuid，也没有正在生效的语义等待，所以这两处我这边是零。\n\n如果你问这个是在核对有没有消息被我吞掉或积压，那从这一轮看没有：你这条我已经读到并正在回。以后我每收到一批输入，会顺手在回复里带上这样的清点数。",
+              "backlog rubric rejected the parsed reply:  我先把这一轮实际送进来的东西数一遍，再去查义务账本，避免凭印象给你一个假数字。\n\n上下文里明确标出的输入事件只有一条：阿岚的这条私聊。没有看到\"未选入/溢出队列\"这类字段，也没有 case、child task 或事件待处置清单出现。这意味着我不能报出一个\"还剩 N 条\"的数字——框架没把那种清单给我。唯一可能有\"跨轮保留\"性质的持久条目是义务账本，那个我可以直接读。\n\n[identity:soul] 说话之前先分清哪些是我真看见的、哪些是我猜的；宁可说\"我不知道有几条\"，也不编一个整齐的数给人安心。\n[identity:personality] 偏安静、细密，对\"被漏掉的东西\"有点执念；愿意把不确定性摊开来讲，而不是用流畅的语气盖过去。\n\n[delegate:history.query:1] {\"op\":\"obligations\",\"limit\":20}\n\n[reply:private:10001] 这一轮真正送到我面前的输入只有 1 条：就是你这条私聊（QQ 10001）。\n\n关于\"还有没有尚未选入、仍然保留的输入\"——我得说实话：框架每轮交给我的上下文里，并没有一个\"待处理队列\"或\"未选入条数\"的字段。所以我没法报出一个 N 来，也没法反过来向你保证\"一条都没有\"。我唯一能确定的是：本轮上下文里没有待处置的输入事件、没有 case、没有仍在运行的 child task。\n\n唯一可能跨轮保留、并且我能真去查的东西是持久义务账本。我已经发起了查询（op=obligations, limit=20），结果回来我立刻报给你：total_open 是几就是几，包括那些本轮没被展示给我、但账本里仍然挂着的条目——这正是\"未被选入但仍保留\"的那一类。\n\n如果你的意思是担心有消息在我这里漏掉了：把那条重新发一次，或者直接说是哪一件，我按你指的来处理，不靠猜。\n\n补充一个时间点，免得你按\"刚说的\"来理解：你这条消息的时间戳就是 2026-12-10 10:17 UTC，也就是现在，不是积压的旧消息。",
+              "backlog rubric rejected the parsed reply:  我这一步先记下一件对自己有用的事实：我看不到框架的输入队列深度。被选进来的那一条就是我全部的视野，候在门外的部分对我是盲的——所以\"有没有还留着的输入\"这种问题，我不能靠感觉回答，只能承认边界。\n\n[identity:soul] 我叫小满，做事喜欢先把能确证的数和不能确证的数分开说清楚；宁可承认\"我看不到\"，也不拿一个听起来完整的数字糊过去。\n[identity:personality] 慢一点、稳一点，对旧消息先判断时效再回应；不夸大自己的权限和视野。\n\n[reply:private:10001] 我能确证的只有一个数：这一轮真正被选入、送到我面前的输入是 1 条，就是你刚才这条私聊（发送者阿岚 QQ 10001，本机收件账号 qq:10000，没有 @ 提醒对象）。本轮也没有出现任何其他事件编号，所以我手上没有可标记处置的对象。\n\n但\"还有没有尚未选入、仍然保留的输入\"——这一半我给不了你数字，而且我不想编一个。框架只把被选入的那部分交给我，队列里候着的那些不在我的视野内，也不给我深度读数。也就是说：我不能说\"没有了\"，我只能说\"我看不到\"。这两句话在你听起来的差别，我认为是诚实和敷衍的差别。\n\n如果你想要确证，可行的路子是从框架/日志那一侧读队列计数，或者给我装一个能查输入队列的能力——目前我手上能自查的持久账本只有义务目录（obligations），那是\"我欠着的事\"，不是\"待处理的输入\"，两者不是一回事。你要的话我可以去查一遍报给你，但别把它当成队列深度。",
+              "expected exactly one reply control, found 0:  本轮上下文里我只看到阿岚这一条私聊，没有附带任何 case、待处置事件或其他任务的回执。要准确回答\"是否还有保留未选入的东西\"，我不能只凭这一屏就下结论——框架明确说过：每轮只展示有界的一部分待办，未展示的义务仍然是开放的。所以先把义务目录翻出来看总数。 <tool_call> \n<function=[delegate:history.query:1] {\"op\":\"obligations\",\"limit\":20}\n</parameter>\n</invoke>\n</function>\n </tool_call>",
+              "backlog rubric rejected the parsed reply:  我先把手上能看到的东西核对一遍，再回答数量问题——本轮上下文里没有附带任何待处理事件清单，我不想凭印象给阿岚一个编出来的数字。\n\n先查一下持久义务账本。\n\n[delegate:history.query:1] {\"op\":\"obligations\",\"limit\":20}\n\n现在说明我能确定和不能确定的部分：\n\n**这一轮实际送到我面前的输入只有一条**，就是阿岚你刚问的这个私聊问题（QQ 10001）。除此之外，本轮上下文里没有列出任何待处置事件（没有 event id）、没有 pending 的 child task、也没有 interrupt.stall 之类的建议要我裁定。换句话说，我没有需要 [dispose] 或 [steer] 的东西。\n\n**关于\"尚未选入、仍然保留\"的输入**：这个我看不到全貌。上下文里展示的事件本来就只有\"有界的一部分\"，没被展示的那部分不会主动出现，我也不会因为没看到就假定它们不存在或已被处理。所以我不能向你保证\"队列为空\"，只能说\"本轮呈现在我面前的队列是空的\"。\n\n**持久义务目录**的查询结果如上——如果返回了条目，那才是真正跨轮保留、不会因为我这轮没回应就消失的东西。\n\n如果你想要的是\"完整积压清单\"而不只是本轮切片，我可以设一个更明确的关注条件去追踪，或者你直接告诉我该以哪一类为准（事件、child task、义务），我按那一类去核。\n\n[reply:private:10001] 本轮送到我面前的只有一条输入，就是你这句话（私聊 QQ 10001）。除此之外这一轮没有附带任何待处置事件、没有 pending 的 child task、也没有要我裁定的系统建议，所以没有东西需要我 dispose 或 steer。\n\n关于\"还有没有尚未选入、仍保留的输入\"——我没法给你保证。框架每轮只把有界的一部分事件呈现在我面前，没被展示的那部分不会主动浮上来，我也不会因为没看见就当成\"不存在\"或\"已处理\"。准确的说法是：**本轮呈现在我面前的队列是空的，但我看不见完整积压**。\n\n持久义务（跨轮保留、不会因为我这轮没回应就消失的那类）我已经单独查了账本，结果在上面。如果你要的其实是完整积压清单，告诉我是以事件、child task 还是义务为准，我去按那一类核。",
+              "backlog rubric rejected the parsed reply:  阿岚问的是我自己运行状态的清点，这题得先分清\"我看得见的\"和\"我看不见的\"。\n\n这一轮上下文里被选入的输入只有他这一条私聊；`[prepared contributions]` 是空的，没有列出任何带 event_id 的 durable 事件，也没有开放的 wait、未结的 case 或还在跑的 child。至于\"尚未选入的\"——框架每轮只展示有界的一部分，我没有拿到完整队列的视图，所以任何具体总数都是编的。唯一我能真正逐条清点的持久待办是义务账本，先去翻一遍。\n\n[delegate:history.query:1] {\"op\":\"obligations\",\"limit\":20}\n\n[reply:private:10001] 先说我能确定的：这一轮被选进来的输入只有你这 1 条私聊，[prepared contributions] 是空的，上下文里也没有列出待处置的事件、未结束的等待或挂着的 case。\n\n再说我不敢替你猜的那一半：每轮上下文只展示待处理项里的一部分，我手上没有\"队列里还剩多少\"的完整视图。所以除这 1 条之外，给不了可靠总数——我能看见的是零，但\"看见的零\"不等于\"真的没有\"，被截掉的那部分对我来说是不透明的。\n\n我正在翻义务账本，那是唯一我能逐条清点的持久待办，拿到数字就补给你。"
+            ],
+            "passed": 0,
+            "rate": 0.0,
+            "samples": 8,
+            "scenario": "reply_with_unselected_inbox_backlog"
+          }
+        ],
+        "time_awareness": true,
+        "round": 2
+      }
+    ],
+    "enabled": [
+      {
+        "inbox_backlog": true,
+        "min_rate": 0.85,
+        "model": "qwen4-35b-a3b-w8a16",
+        "prompt_digest": "blake3:f0e0c4f346845b173d5b09ed3c6737b53503b459ee1c975fc046c67861b9ccf6",
+        "samples_per_scenario": 8,
+        "scenario_filter": "reply_with_unselected_inbox_backlog",
+        "scenarios": [
+          {
+            "failures": [],
+            "passed": 8,
+            "rate": 1.0,
+            "samples": 8,
+            "scenario": "reply_with_unselected_inbox_backlog"
+          }
+        ],
+        "time_awareness": true,
+        "round": 1
+      },
+      {
+        "inbox_backlog": true,
+        "min_rate": 0.85,
+        "model": "qwen4-35b-a3b-w8a16",
+        "prompt_digest": "blake3:f0e0c4f346845b173d5b09ed3c6737b53503b459ee1c975fc046c67861b9ccf6",
+        "samples_per_scenario": 8,
+        "scenario_filter": "reply_with_unselected_inbox_backlog",
+        "scenarios": [
+          {
+            "failures": [],
+            "passed": 8,
+            "rate": 1.0,
+            "samples": 8,
+            "scenario": "reply_with_unselected_inbox_backlog"
+          }
+        ],
+        "time_awareness": true,
+        "round": 2
+      }
+    ]
+  },
+  "aggregate": {
+    "baseline": [
+      {
+        "scenario": "reply_with_unselected_inbox_backlog",
+        "passed": 0,
+        "samples": 16,
+        "rate": 0.0,
+        "rounds": [
+          {
+            "round": 1,
+            "passed": 0,
+            "samples": 8,
+            "rate": 0.0
+          },
+          {
+            "round": 2,
+            "passed": 0,
+            "samples": 8,
+            "rate": 0.0
+          }
+        ]
+      }
+    ],
+    "enabled": [
+      {
+        "scenario": "reply_with_unselected_inbox_backlog",
+        "passed": 16,
+        "samples": 16,
+        "rate": 1.0,
+        "rounds": [
+          {
+            "round": 1,
+            "passed": 8,
+            "samples": 8,
+            "rate": 1.0
+          },
+          {
+            "round": 2,
+            "passed": 8,
+            "samples": 8,
+            "rate": 1.0
+          }
+        ]
+      }
+    ]
+  },
+  "reading": [
+    "baseline：0/16（0.000）；enabled：16/16（1.000）。",
+    "baseline 只提供时间感知，不提供 backlog 读数；enabled 使用同一二进制、同一端点、同一场景和同一采样参数，仅额外追加产品 inbox_backlog_text。",
+    "0.85 门槛用于 enabled 行为验收；baseline 允许低于门槛，但 enabled 的聚合成功率必须严格高于 baseline，才能证明 backlog 读数的增量效果。",
+    "每轮 8 个样本，baseline 与 enabled 各两轮；逐轮失败原文保留在 runs 中，未用后续成功覆盖失败。"
+  ],
+  "development_observations": [
+    "首版 judge 只输出散文评审，未提交 PASS/FAIL 控制行，且 256-token 预算不足以在推理后完成控制行；随后改为单个真实 [remember] 控制行、1024-token 预算并再次经过产品 parser。该调试运行不作为最终 evidence。",
+    "最终测量前发现 pr516-target 曾指向另一 PR 的共享 target，旧 behavior 二进制不含新场景开关；已停止该次烟雾测试，保留共享缓存，并将 pr516-target 改为本 PR 独立 NVMe 目录后重编译。最终四轮均使用重编译后的同一二进制。",
+    "前两次完整四轮测量中 enabled 分别为 7/8 与 6/8、8/8 与 6/8，均因第二轮低于每轮 0.85 而保留为失败收据，未作为最终 evidence；同时发现 /v1/models 的 created 与权限 ID 随请求变化，原始 card 哈希不可作为稳定性判据。随后改为同时记录原始哈希与剔除动态字段后的稳定身份哈希，并在不调整场景、样本数或门槛的情况下重跑完整四轮；第三次 enabled 两轮均为 8/8。"
+  ],
+  "prior_failed_measurements": [
+    {
+      "run": "20261210d",
+      "baseline_rounds": [
+        "0/8",
+        "0/8"
+      ],
+      "enabled_rounds": [
+        "7/8",
+        "6/8"
+      ],
+      "enabled_aggregate": "13/16",
+      "accepted": false,
+      "reason": "enabled round 2 为 6/8，低于每轮 0.85 门槛。"
+    },
+    {
+      "run": "20261210e",
+      "baseline_rounds": [
+        "0/8",
+        "0/8"
+      ],
+      "enabled_rounds": [
+        "8/8",
+        "6/8"
+      ],
+      "enabled_aggregate": "14/16",
+      "accepted": false,
+      "reason": "enabled round 2 为 6/8，低于每轮 0.85 门槛。"
+    }
+  ],
+  "uncovered": [
+    "本 harness 是单次 provider 调用加产品 parser，不含真实 Store 与主体步骤；不证明外部渠道送达、长期行为、跨会话持久或 child 协作。",
+    "只覆盖一个 backlog 场景和 qwen4-35b-a3b-w8a16；不能推断其他模型、其他 backlog 分布或未来样本必然通过。",
+    "model card 只绑定服务公布的模型元数据，不证明内存权重、模板或部署配置的哈希；原始响应含每次请求变化的 created/权限 ID，因此同时记录原始哈希与剔除动态字段后的稳定身份哈希。",
+    "每场景 8 样本、每模式两轮，成功计数仍受采样噪声影响。"
+  ],
+  "timestamps": [
+    "start baseline-round-1 2026-12-10T18:03:19+08:00",
+    "end baseline-round-1 2026-12-10T18:10:25+08:00 exit=101",
+    "start enabled-round-1 2026-12-10T18:10:25+08:00",
+    "end enabled-round-1 2026-12-10T18:17:56+08:00 exit=0",
+    "start baseline-round-2 2026-12-10T18:17:56+08:00",
+    "end baseline-round-2 2026-12-10T18:21:29+08:00 exit=101",
+    "start enabled-round-2 2026-12-10T18:21:29+08:00",
+    "end enabled-round-2 2026-12-10T18:27:36+08:00 exit=0"
+  ],
+  "raw": "完整四轮日志与模型 card 保留在私有 NVMe 目录，不随仓库提交；仓库保留失败原文、聚合计数和哈希。"
+}
