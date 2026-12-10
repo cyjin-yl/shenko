@@ -55,6 +55,16 @@ pub struct SupersededVersion {
     pub reason: Option<String>,
 }
 
+/// The version a node currently offers for one unit, and whether it is
+/// enabled. Lifecycle watchers compare only this, so they do not rebuild the
+/// full [`InstalledUnitFact`] (every retained version) on every tick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CurrentUnitSelection {
+    pub revision: String,
+    pub artifact_digest: Digest,
+    pub enabled: bool,
+}
+
 /// The public, durable facts of one installed unit version.
 ///
 /// This is the single installation authority for perception, awareness,
@@ -419,6 +429,34 @@ impl Node {
     }
 
     // ------------------------------------------------- installation facts ---
+
+    /// Which version of one unit is current and whether it is enabled.
+    ///
+    /// Reads the current row and that one retained version, and parses its
+    /// descriptor, so a dangling or corrupt current version fails closed as
+    /// the full fact does. Other retained versions are not enumerated.
+    pub fn current_unit_selection(&self, unit_id: &str) -> Result<Option<CurrentUnitSelection>> {
+        let row: Option<(String, String, i64, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT c.revision,c.artifact_digest,c.enabled,v.data FROM unit_current c \
+                 LEFT JOIN unit_versions v ON v.unit_id=c.unit_id AND v.revision=c.revision \
+                 AND v.artifact_digest=c.artifact_digest WHERE c.unit_id=?1",
+                [unit_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((revision, digest, enabled, data)) = row else {
+            return Ok(None);
+        };
+        let data = data.context("current unit version is not retained")?;
+        serde_json::from_str::<StoredVersion>(&data)?;
+        Ok(Some(CurrentUnitSelection {
+            revision,
+            artifact_digest: Digest(digest),
+            enabled: enabled != 0,
+        }))
+    }
 
     /// The current version of one unit, without enumerating unrelated units
     /// or loading every retained historical version.
@@ -933,5 +971,40 @@ impl Node {
             "stored object corruption"
         );
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Node;
+    use crate::units::UnitRequest;
+    use crate::units::test_support::{export, package, scratch};
+
+    #[test]
+    fn current_selection_fails_closed_on_a_dangling_current_row() {
+        let dir = scratch("selection-node");
+        let packages = scratch("selection-packages");
+        let mut node = Node::open(&dir).unwrap();
+        let unit = package("demo.skill.selection", "1.0.0", b"selected", vec![]);
+        let digest = unit.unit.artifact_digest.clone();
+        node.handle_unit_request(UnitRequest::Import {
+            export: export(vec![unit]),
+            package_root: packages.to_string_lossy().into_owned(),
+            enable: Some(true),
+        })
+        .unwrap();
+        let current = node.current_unit_selection("demo.skill.selection").unwrap().unwrap();
+        assert!(current.enabled && current.artifact_digest == digest);
+
+        node.conn
+            .execute("UPDATE unit_versions SET data='{' WHERE unit_id='demo.skill.selection'", [])
+            .unwrap();
+        assert!(node.current_unit_selection("demo.skill.selection").is_err());
+        node.conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        node.conn
+            .execute("DELETE FROM unit_versions WHERE unit_id='demo.skill.selection'", [])
+            .unwrap();
+        assert!(node.current_unit_selection("demo.skill.selection").is_err());
+        assert!(node.installed_unit_fact("demo.skill.selection").is_err());
     }
 }
