@@ -37,7 +37,7 @@ impl Fixture {
             request_id: EntityId::new(), attempt_id: EntityId::new(), agent_id: agent,
             step_id: step.step_id, send_id: None, state: SubjectRequestState::Armed,
             input_plan_ref: plan, payload_digest: Digest::blake3(b"original request"),
-            provider_binding_digest: Digest::blake3(b"original provider"), terminal: None,
+            provider_binding_digest: Digest::blake3(b"original provider"), terminal: None, resolved_terminal: None,
             created_commit: head.committed_at };
         let old_revision = step.record_revision;
         step.state = SubjectStepState::AwaitingModel;
@@ -228,6 +228,7 @@ fn prepared_fixture_step(store: &Arc<Store>, agent: EntityId)
     step.state = SubjectStepState::ResultRecorded;
     step.model_result_ref = Some(raw.clone());
     step.model_outcome_ref = Some(store.cas.seal_object(&serde_json::to_vec(&SubjectModelOutcome {
+        tool_calls: Vec::new(),
         schema_version: 2,
         request_id: step.active_request_id.context("fixture request missing")?,
         result_ref: raw.clone(),
@@ -307,7 +308,14 @@ fn arm_only_first_claim_survives_sibling_claim_before_ordering() -> Result<()> {
                 .context("interleaved sibling claim missing")?;
             anyhow::ensure!(sibling_claim.task.record_revision == RecordRevision(1),
                 "sibling did not advance from Pending to its first Running revision");
-            let (head, step, next) = prepared_fixture_step(&store, agent)?;
+            let (head, mut step, next) = prepared_fixture_step(&store, agent)?;
+            let mut concurrent: StepDecision = serde_json::from_slice(&store.cas.read_object(
+                &step.decision_ref.as_ref().context("missing concurrent decision")?.digest)?)?;
+            let mut new_task = decision.delegated_task_intents[0].clone();
+            new_task.intent_id = EntityId::new();
+            concurrent.delegated_task_intents.push(new_task);
+            step.decision_ref = Some(store.cas.seal_object(&serde_json::to_vec(&concurrent)?,
+                "application/json", "test", "StepDecision", 8)?.object);
             store.commit_step_and_advance_head(&step, &head, next)?;
             let advanced = store.load_subject(agent)?.0;
             anyhow::ensure!(advanced.committed_step_no == frozen_head.committed_step_no + 1
@@ -344,7 +352,7 @@ fn arm_only_first_claim_survives_sibling_claim_before_ordering() -> Result<()> {
     let envelope: serde_json::Value = serde_json::from_slice(
         &store.cas.read_object(&grant.admission.payload_ref.digest)?)?;
     let reference: ObjectRef = serde_json::from_value(envelope["action"]["transition_ref"].clone())?;
-    assert_eq!(reference.codec.major, 7);
+    assert_eq!(reference.codec.major, 9);
     let transition: serde_json::Value =
         serde_json::from_slice(&store.cas.read_object(&reference.digest)?)?;
     assert_eq!(transition["plan"]["native_dispatch"], false);
@@ -353,6 +361,10 @@ fn arm_only_first_claim_survives_sibling_claim_before_ordering() -> Result<()> {
     assert_eq!(transition["canonical_claim"]["admission"]["action_id"],
         serde_json::to_value(EntityId::derived("commit-admission-action-v1",
             format!("task/{first}/claim/0").as_bytes()))?);
+    let intents = transition["rows"]["tables"].as_array().context("arm table witnesses missing")?
+        .iter().find(|table| table["before"]["table"]["name"] == "subject_intents").context("publication witness missing")?;
+    assert_eq!(intents["read_selector"], serde_json::json!({"kind":"arm_publication","task_id":first}));
+    assert!(intents["before"]["rows"].as_object().context("missing publication rows")?.is_empty());
     let tasks = transition["rows"]["tables"].as_array().context("arm table witnesses missing")?
         .iter().find(|table| table["before"]["table"]["name"] == "tasks")
         .context("arm task witness missing")?;
@@ -760,7 +772,7 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
     let health = tokio::runtime::Builder::new_current_thread().build()?.block_on(
         crate::runtime_model_health::initial_probe(&shenko_seed::ModelProfile {
             provider: None, model: None, configured: false, capacity: shenko_seed::ModelCapacity::Blocked,
-        }, successor.clone(), &CancellationToken::new()))?;
+        }, successor.clone(), &CancellationToken::new(), None))?;
     let runtime_id = EntityId::new();
     assert!(!health.is_eligible(runtime_id));
     global.bind_model_health(health, runtime_id);

@@ -30,6 +30,8 @@ use shenko_types::ids::EntityId;
 /// either as the other's identity.
 #[derive(Debug, Clone, Serialize)]
 pub struct StreamChunkDto {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_content: Option<bool>,
     pub schema_version: u32,
     #[serde(rename = "type")]
     pub kind: &'static str,
@@ -42,6 +44,8 @@ pub struct StreamChunkDto {
     pub terminal: bool,
     pub committed_only: bool,
     pub observed_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recorded_at: Option<String>,
     pub step: u64,
     pub stream_id: String,
     pub request_id: String,
@@ -58,6 +62,7 @@ impl From<StoredOutputPart> for StreamChunkDto {
     fn from(stored: StoredOutputPart) -> Self {
         let part = stored.part;
         StreamChunkDto {
+            web_content: part.kind.direct(),
             schema_version: 2,
             kind: "stream_part",
             role: "subject",
@@ -71,6 +76,7 @@ impl From<StoredOutputPart> for StreamChunkDto {
             // Never fabricate wall-clock `Utc::now()` for durable replay rows;
             // live publishes stamp real observation time in `StreamSink::dto`.
             observed_at: String::new(),
+            recorded_at: Some(stored.created_at),
             step: 0,
             stream_id: part.stream_id.to_string(),
             request_id: part.request_id.to_string(),
@@ -85,6 +91,7 @@ pub struct StreamSink {
     store: Arc<Store>,
     subject_id: EntityId,
     tx: tokio::sync::broadcast::Sender<StreamChunkDto>,
+    reasoning_wake: tokio::sync::watch::Sender<()>,
 }
 
 impl StreamSink {
@@ -94,11 +101,16 @@ impl StreamSink {
             store,
             subject_id,
             tx,
+            reasoning_wake: tokio::sync::watch::channel(()).0,
         })
     }
 
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<StreamChunkDto> {
         self.tx.subscribe()
+    }
+
+    pub(crate) fn subscribe_reasoning(&self) -> tokio::sync::watch::Receiver<()> {
+        self.reasoning_wake.subscribe()
     }
 
     /// Persist one ordered public-text chunk, then broadcast it. Replays do
@@ -130,6 +142,7 @@ impl StreamSink {
         commit: &shenko_types::commit::CommitRef,
     ) -> StreamChunkDto {
         StreamChunkDto {
+            web_content: part.kind.direct(),
             schema_version: 2,
             kind: "stream_part",
             role: "subject",
@@ -142,6 +155,7 @@ impl StreamSink {
             // Durable before visible: this chunk is a committed ledger fact.
             committed_only: true,
             observed_at: chrono::Utc::now().to_rfc3339(),
+            recorded_at: None,
             step,
             stream_id: part.stream_id.to_string(),
             request_id: part.request_id.to_string(),
@@ -188,7 +202,23 @@ impl UiPublicStreamSink {
     }
 }
 
+impl shenko_broker::stream::InspectReasoningSink for UiPublicStreamSink {
+    fn append_reasoning(&self, request: EntityId, identity: &shenko_broker::stream::StreamIdentity,
+        chunk_seq: u64, text: &str) -> Result<(), shenko_broker::stream::StreamSinkError> {
+        use shenko_broker::stream::StreamSinkError;
+        let message = identity.message_id.parse().map_err(|e| StreamSinkError::Publish(format!("invalid Inspect message: {e}")))?;
+        let source = shenko_store::output_parts::InspectStreamIdentity { message, request,
+            attempt: identity.attempt_id, stream: identity.stream_id };
+        self.sink.store.append_inspect_reasoning(self.sink.subject_id, source, chunk_seq, text)
+            .map_err(|e| StreamSinkError::Publish(e.to_string()))?;
+        self.sink.reasoning_wake.send_replace(());
+        Ok(())
+    }
+}
+
 impl shenko_broker::stream::PublicStreamSink for UiPublicStreamSink {
+    fn inspect_reasoning_sink(&self) -> Option<&dyn shenko_broker::stream::InspectReasoningSink> { Some(self) }
+
     fn publish_text(
         &self,
         chunk: &shenko_broker::stream::PublicTextChunk,
@@ -207,7 +237,7 @@ impl shenko_broker::stream::PublicStreamSink for UiPublicStreamSink {
             part_revision: "r1".to_string(),
             chunk_seq: chunk.chunk_seq,
             content: chunk.text.clone(),
-            kind: shenko_store::output_parts::OutputPartKind::PublicText,
+            kind: match chunk.web_content { Some(true) => shenko_store::output_parts::OutputPartKind::WebContent, Some(false) => shenko_store::output_parts::OutputPartKind::InspectContent, None => shenko_store::output_parts::OutputPartKind::PublicText },
             // The committed decision carries the terminal truth; a streamed
             // chunk is not the end of the story.
             terminal: false,

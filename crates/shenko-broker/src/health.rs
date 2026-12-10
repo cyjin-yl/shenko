@@ -47,7 +47,7 @@ pub(crate) fn classify_probe(
             (BindingUsability::Unknown, format!("invalid or conflicting model metadata: {error}"), None),
         Err(error) => {
             let explicit_refusal = snapshot.raw_evidence.iter().any(|document|
-                document["probe_endpoint"].as_str() == Some("/v1/models")
+                matches!(document["probe_endpoint"].as_str(), Some("/v1/models" | "/v1beta/models"))
                     && document["probe_http_status"].as_u64().is_some_and(|status|
                         matches!(status, 401 | 403 | 429 | 500..=599)));
             let complete_list = snapshot.raw_evidence.iter().any(|document|

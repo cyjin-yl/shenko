@@ -1226,6 +1226,8 @@ mod tests {
             .submit_stream_recorded(
                 request,
                 StreamIdentity {
+                    literal_content: false,
+                    direct_content: false,
                     message_id: EntityId::new().to_string(),
                     part_id: "text/0".into(),
                     stream_id: request_id,
@@ -1351,8 +1353,7 @@ mod tests {
         Ok(())
     }
 
-    async fn read_chat_request(socket: &mut tokio::net::TcpStream) -> Result<serde_json::Value> {
-        use anyhow::Context as _;
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> Result<(Vec<u8>, Vec<u8>)> {
         use tokio::io::AsyncReadExt as _;
 
         let mut wire = Vec::new();
@@ -1360,15 +1361,34 @@ mod tests {
             anyhow::ensure!(socket.read_buf(&mut wire).await? > 0, "incomplete HTTP request");
             let Some(end) = wire.windows(4).position(|part| part == b"\r\n\r\n") else { continue };
             let headers = std::str::from_utf8(&wire[..end])?;
-            anyhow::ensure!(headers.starts_with("POST /v1/chat/completions HTTP/1.1"));
             let length: usize = headers.lines().find_map(|line| {
                 let (name, value) = line.split_once(':')?;
                 name.eq_ignore_ascii_case("content-length").then_some(value.trim())
-            }).context("missing content length")?.parse()?;
-            if let Some(body) = wire.get(end + 4..end + 4 + length) {
-                return Ok(serde_json::from_slice(body)?);
+            }).map(str::parse).transpose()?.unwrap_or_default();
+            let total = end + 4 + length;
+            if wire.len() < total {
+                continue;
             }
+            return Ok((wire[..end].to_vec(), wire[end + 4..total].to_vec()));
         }
+    }
+
+    fn read_chat_body(headers: Vec<u8>, body: Vec<u8>) -> Result<serde_json::Value> {
+        use anyhow::Context as _;
+
+        let headers = std::str::from_utf8(&headers)?;
+        anyhow::ensure!(headers.starts_with("POST /v1/chat/completions HTTP/1.1"));
+        let length: usize = headers.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length").then_some(value.trim())
+        }).context("missing content length")?.parse()?;
+        anyhow::ensure!(length == body.len(), "incomplete HTTP body");
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    async fn read_chat_request(socket: &mut tokio::net::TcpStream) -> Result<serde_json::Value> {
+        let (headers, body) = read_http_request(socket).await?;
+        read_chat_body(headers, body)
     }
 
     #[tokio::test]
@@ -1415,6 +1435,7 @@ mod tests {
     #[test]
     fn local_http_deadline_keeps_the_frozen_request_and_unknown_debt() -> Result<()> {
         use crate::error_sink::{RuntimeErrorReport, RuntimeErrorSink};
+        use std::sync::atomic::AtomicUsize;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         #[derive(Default)]
@@ -1441,26 +1462,61 @@ mod tests {
         tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let address = listener.local_addr()?;
+            let (body_tx, body_rx) = tokio::sync::oneshot::channel();
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
+            let metrics_probes = Arc::new(AtomicUsize::new(0));
+            let server_metrics_probes = Arc::clone(&metrics_probes);
             let server = tokio::spawn(async move {
-                let (mut socket, _) = listener.accept().await?;
-                let body = read_chat_request(&mut socket).await?;
-                // The endpoint has accepted the exact real HTTP request but
-                // provides no terminal answer before the configured deadline.
-                socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n").await?;
-                // An active connection producing only heartbeats and empty deltas
-                // must reach the same idle deadline as a silent peer.
-                let frame = ": keepalive\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"\"}}],\"usage\":{\"completion_tokens\":1}}\n\n";
-                let chunk = format!("{:x}\r\n{}\r\n", frame.len(), frame);
+                let mut connections = tokio::task::JoinSet::new();
+                let mut body_tx = Some(body_tx);
                 loop {
-                    if socket.write_all(chunk.as_bytes()).await.is_err() { break; }
-                    tokio::time::sleep(Duration::from_millis(75)).await;
+                    tokio::select! {
+                        _accepted = listener.accept() => {
+                            let (mut socket, _) = _accepted?;
+                            let (headers, body) = read_http_request(&mut socket).await?;
+                            if headers.starts_with(b"GET /metrics HTTP/1.1") {
+                                server_metrics_probes.fetch_add(1, Ordering::SeqCst);
+                                connections.spawn(async move {
+                                    // A real engine still has the timed-out request
+                                    // running. These paired samples are therefore
+                                    // deliberately non-idle and cannot settle debt.
+                                    let body = "vllm:num_requests_running{model_name=\"timeout-fixture\",engine=\"0\"} 1\nvllm:num_requests_waiting{model_name=\"timeout-fixture\",engine=\"0\"} 0\n";
+                                    let headers = format!("HTTP/1.1 200 OK\r\ncontent-type: text/plain; version=0.0.4\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                                    socket.write_all(headers.as_bytes()).await?;
+                                    socket.write_all(body.as_bytes()).await?;
+                                    socket.shutdown().await?;
+                                    Ok::<_, anyhow::Error>(())
+                                });
+                                continue;
+                            }
+                            let body = read_chat_body(headers, body)?;
+                            body_tx.take().expect("only one inference request")
+                                .send(body).map_err(|_| anyhow::anyhow!("request body receiver dropped"))?;
+                            connections.spawn(async move {
+                                // The endpoint has accepted the exact real HTTP request but
+                                // provides no terminal answer before the configured deadline.
+                                socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n").await?;
+                                // An active connection producing only heartbeats and empty deltas
+                                // must reach the same idle deadline as a silent peer.
+                                let frame = ": keepalive\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"\"}}],\"usage\":{\"completion_tokens\":1}}\n\n";
+                                let chunk = format!("{:x}\r\n{}\r\n", frame.len(), frame);
+                                loop {
+                                    if socket.write_all(chunk.as_bytes()).await.is_err() { break; }
+                                    tokio::time::sleep(Duration::from_millis(75)).await;
+                                }
+                                let mut tail = Vec::new();
+                                if let Err(error) = socket.read_to_end(&mut tail).await {
+                                    anyhow::ensure!(error.kind() == std::io::ErrorKind::ConnectionReset, "{error}");
+                                }
+                                anyhow::ensure!(tail.is_empty());
+                                Ok::<_, anyhow::Error>(())
+                            });
+                        }
+                        _ = &mut stop_rx => break,
+                    }
                 }
-                let mut tail = Vec::new();
-                if let Err(error) = socket.read_to_end(&mut tail).await {
-                    anyhow::ensure!(error.kind() == std::io::ErrorKind::ConnectionReset, "{error}");
-                }
-                anyhow::ensure!(tail.is_empty());
-                Ok::<_, anyhow::Error>((listener, body))
+                connections.shutdown().await;
+                Ok::<_, anyhow::Error>(listener)
             });
 
             let original = crate::local_provider::LocalModelProvider::new(format!("http://{address}"), "timeout-fixture".into());
@@ -1491,7 +1547,7 @@ mod tests {
                 Some(observations.clone()), None, receipt.clone())?;
             let run = tokio::spawn(broker.run());
             let result = tokio::time::timeout(Duration::from_secs(5), result_rx).await??;
-            let (listener, body) = tokio::time::timeout(Duration::from_secs(5), server).await???;
+            let body = tokio::time::timeout(Duration::from_secs(5), body_rx).await??;
             anyhow::ensure!(body["stream"] == true && body["model"] == "timeout-fixture");
             anyhow::ensure!(result.request_id == request_id && result.effective.provider_binding == binding);
             anyhow::ensure!(result.status == InferenceStatus::Failed && result.termination.kind == TerminationKind::Unknown);
@@ -1519,7 +1575,16 @@ mod tests {
             anyhow::ensure!(handle.submit_recorded(rebound, receipt).is_err());
             let (queued, mut queued_rx) = new_request(EntityId::new(), &binding);
             handle.submit(queued)?;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while metrics_probes.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await?;
+            anyhow::ensure!(handle.active_count() == 1,
+                "non-idle engine evidence may not release unknown debt");
             anyhow::ensure!(tokio::time::timeout(Duration::from_millis(150), &mut queued_rx).await.is_err());
+            stop_tx.send(()).map_err(|_| anyhow::anyhow!("fixture server stopped early"))?;
+            let listener = tokio::time::timeout(Duration::from_secs(5), server).await???;
             anyhow::ensure!(tokio::time::timeout(Duration::from_millis(150), listener.accept()).await.is_err(),
                 "a timeout may not redispatch the original or spend a second slot");
             anyhow::ensure!(handle.active_count() == 1);
@@ -1569,7 +1634,8 @@ mod tests {
             };
             anyhow::ensure!(unrelated_err
                 .to_string()
-                .contains("original legacy binding has no installed resource-domain mapping"));
+                .contains("original legacy binding has no resource-domain mapping"),
+                "unexpected unrelated legacy mapping error: {unrelated_err}");
             Ok(())
         })
     }

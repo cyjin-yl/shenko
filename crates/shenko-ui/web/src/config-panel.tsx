@@ -243,7 +243,7 @@ function TypedControl({
 
 export function ConfigEntries({ node, emit }: { node: UiNode; emit: Emit }) {
   const labelPrefix = React.useId();
-  const rows = (Array.isArray(node.props.entries) ? node.props.entries : []) as ConfigEntryRow[];
+  const rows = ((Array.isArray(node.props.entries) ? node.props.entries : []) as ConfigEntryRow[]).filter(row => row.schema?.control !== 'inference_endpoints');
   const live = node.props.live === true;
   const [query, setQuery] = React.useState('');
   const [category, setCategory] = React.useState<string>('__all__');

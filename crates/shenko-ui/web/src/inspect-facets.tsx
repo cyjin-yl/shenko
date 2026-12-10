@@ -170,32 +170,14 @@ function StepInputsFacet({ step }: { step?: StepInspectDto }) {
               {prompts.map((item, idx) => (
                 <li key={`sys-${idx}`} className="inspect-item">
                   <div className="inspect-item-head">
-                    <span className="inspect-pill">{item.label ?? item.kind ?? 'system'}</span>
+                    <span>{item.label ?? item.kind ?? 'system'}</span>
                     {item.inserted_by && (
                       <span className="inspect-prompt-source">
                         {t('inspect.promptInsertedBy', { source: item.inserted_by })}
                       </span>
                     )}
-                    {item.self_modified && (
-                      <span className="inspect-pill is-self-modified">
-                        {t('inspect.promptSelfModified')}
-                      </span>
-                    )}
                   </div>
-                  {(item.reason || item.kv_cache_note) && (
-                    <div className="inspect-prompt-meta">
-                      {item.reason && (
-                        <div className="inspect-prompt-reason">
-                          {t('inspect.promptReason', { reason: item.reason })}
-                        </div>
-                      )}
-                      {item.kv_cache_note && (
-                        <div className="inspect-prompt-cache-note">
-                          {t('inspect.promptKvCacheNote', { note: item.kv_cache_note })}
-                        </div>
-                      )}
-                    </div>
-                  )}
+                  {item.reason && <p className="inspect-prompt-reason">{item.reason}</p>}
                   <pre className="inspect-item-text">{itemText(item)}</pre>
                 </li>
               ))}
@@ -208,9 +190,7 @@ function StepInputsFacet({ step }: { step?: StepInspectDto }) {
 }
 
 function ReasoningFacet({ part, step }: { part: TimelinePart; step?: StepInspectDto }) {
-  const reasoning = (typeof part.reasoning === 'string' && part.reasoning.trim())
-    ? part.reasoning
-    : (typeof step?.reasoning === 'string' && step.reasoning.trim() ? step.reasoning : null);
+  const reasoning = part.committed && step?.reasoning?.trim() ? step.reasoning : part.reasoning;
   if (!reasoning) return null;
   return (
     <CollapsibleRoot className="inspect-facet inspect-reasoning">

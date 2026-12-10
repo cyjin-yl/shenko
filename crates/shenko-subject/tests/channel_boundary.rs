@@ -1,12 +1,12 @@
-//! IM-channel plugin boundary tests: the reply grammar, reply-target
+//! IM-channel plugin boundary tests: the offered send tools, reply-target
 //! admission and ingress staging all resolve through the channel registry.
 //! The real QQ plugin comes from `shenko-channel-napcat`; a local stub proves
 //! the boundary is open to channels the subject core has never heard of.
 use std::sync::Arc;
 
 use shenko_channel_napcat::{QQ_CHANNEL_ID, qq_test_registry};
-use shenko_identity::{DefaultIdentityPolicy, IdentityService};
-use shenko_subject::output::parse_output;
+use shenko_store::{Store, raw_session::SubjectContextRef};
+use shenko_subject::native_output::{DecisionContext, catalog_for, parse as parse_native};
 use shenko_subject::{canonical_system_prompt, staged_message_text};
 use shenko_types::channel::{
     BoxFuture, ChannelAction, ChannelDispatch, ChannelEnvelope, ChannelError, ChannelPlugin,
@@ -14,7 +14,9 @@ use shenko_types::channel::{
 };
 use shenko_types::ids::EntityId;
 use shenko_types::object::{Digest, ObjectRef};
-use shenko_types::output::{OutputAction, PublicationTarget};
+use shenko_types::output::{OutputAction, ParsedOutput, ProviderToolCall, PublicationTarget};
+use shenko_types::subject::SubjectModelOutcome;
+use shenko_types::tool::provider_tool_name;
 
 fn raw_object(raw: &str) -> ObjectRef {
     ObjectRef {
@@ -31,19 +33,75 @@ fn raw_object(raw: &str) -> ObjectRef {
     }
 }
 
+/// The offered send tool of one registered channel, named the way the
+/// shipped catalog names it.
+fn send_tool(channels: &ChannelRegistry, channel_id: &str) -> String {
+    let handle = channels
+        .plugins()
+        .into_iter()
+        .find(|handle| handle.channel_id() == channel_id)
+        .unwrap_or_else(|| panic!("{channel_id} is not registered"));
+    provider_tool_name("send", &format!("{channel_id}_{}", handle.account_scope()), 1)
+}
+
+/// One native turn decoded through the shipped catalog: the visible content
+/// is returned verbatim and only the provider's structured calls become
+/// controls. Each call is `(tool name, arguments)`.
 fn parse(
-    raw: &str,
+    content: &str,
+    calls: &[(&str, serde_json::Value)],
     channels: &ChannelRegistry,
-) -> Result<shenko_types::output::ParsedOutput, shenko_types::error::ShenkoError> {
-    let identity = IdentityService::new(Arc::new(DefaultIdentityPolicy));
-    parse_output(
+) -> Result<ParsedOutput, shenko_types::error::ShenkoError> {
+    let tools = catalog_for(channels, None, Vec::new()).expect("build the shipped native tool catalog");
+    let raw_ref = raw_object(content);
+    let outcome = SubjectModelOutcome {
+        schema_version: 3,
+        request_id: EntityId::new(),
+        result_ref: raw_ref.clone(),
+        stop_reason: if calls.is_empty() { "stop".into() } else { "tool_use".into() },
+        tool_calls: calls
+            .iter()
+            .enumerate()
+            .map(|(index, (name, arguments))| ProviderToolCall {
+                id: format!("call_{index}"),
+                name: (*name).to_string(),
+                arguments: arguments.to_string(),
+            })
+            .collect(),
+        raw_response: "{}".to_string(),
+        usage: None,
+    };
+    let dir = std::env::temp_dir().join(format!("shenko-channel-boundary-{}", EntityId::new()));
+    std::fs::create_dir_all(&dir).expect("create the boundary store directory");
+    let store = Store::open(dir.join("store.db"), dir.join("cas")).expect("open the boundary store");
+    let source = SubjectContextRef {
+        scope_id: EntityId::new(),
+        source_commit_seq: 0,
+        leaf_seq: None,
+        input_raw_event_ids: Vec::new(),
+        window_id: EntityId::new(),
+        window_generation: 0,
+        model_generation: 0,
+    };
+    let parsed = parse_native(
         EntityId::new(),
-        raw_object(raw),
-        raw,
-        &identity,
-        channels,
-        None,
-    )
+        raw_ref,
+        content,
+        &outcome,
+        &tools,
+        &DecisionContext { channels, wait: None, events: &[], store: &store, source: &source },
+        false,
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    parsed
+}
+
+/// The refusal reason of a single call that was not admitted.
+fn tool_error(parsed: &ParsedOutput) -> String {
+    match &parsed.controls[0].action {
+        OutputAction::ToolError { reason } => reason.clone(),
+        other => panic!("expected a tool error, found {other:?}"),
+    }
 }
 
 /// A minimal second channel the subject core knows nothing about: one "room"
@@ -71,6 +129,7 @@ impl ChannelPlugin for StubChannel {
             thread: false,
             guild_channel: false,
             rich_text: false,
+            message_reference: false,
             attachments: false,
             edit: false,
             retract: false,
@@ -182,7 +241,7 @@ impl ChannelPlugin for StubChannel {
         )
     }
 
-    fn describe(&self, target: &PublicationTarget) -> Result<ChannelDispatch, ChannelError> {
+    fn describe(&self, target: &PublicationTarget, _content: &str) -> Result<ChannelDispatch, ChannelError> {
         Err(ChannelError::UnsupportedTarget {
             channel: target.channel.clone(),
             kind: target.kind.clone(),
@@ -224,20 +283,48 @@ fn stub_registry() -> ChannelRegistry {
 fn qq_group_target(id: &str) -> PublicationTarget {
     PublicationTarget::new(QQ_CHANNEL_ID, "group", id, "qq:10000")
         .with_scope(None, Some(id.to_string()))
+        .with_message_reference(None)
 }
 
-/// Registry-driven parse: the registered kind resolves to a typed target
-/// carrying its channel id and the connector account scope; an unregistered
-/// kind stays a protocol error.
+/// Registry-driven decode: the send tool of a registered channel offers only
+/// that channel's audiences and resolves one to a typed target carrying its
+/// channel id and the connector account scope. An audience the channel never
+/// registered, or a channel that is not installed, is refused as a tool
+/// error: no reply is admitted.
 #[test]
 fn registered_and_unknown_reply_kinds() {
     let channels = qq_test_registry();
-    let parsed = parse("[reply:group:7] 大家好", &channels).unwrap();
+    let qq_send = send_tool(&channels, QQ_CHANNEL_ID);
+    let catalog = catalog_for(&channels, None, Vec::new()).expect("build the shipped native tool catalog");
+    let offered = catalog
+        .iter()
+        .find(|tool| tool.name == qq_send)
+        .expect("the QQ send tool is offered");
+    let mut audiences: Vec<&str> = offered.parameters["properties"]["audience"]["enum"]
+        .as_array()
+        .expect("the offered schema enumerates the audiences")
+        .iter()
+        .map(|audience| audience.as_str().expect("audience tags are strings"))
+        .collect();
+    audiences.sort_unstable();
+    assert_eq!(audiences, ["group", "private"]);
+
+    let parsed = parse(
+        "",
+        &[(&qq_send, serde_json::json!({"audience":"group","id":"7","text":"大家好"}))],
+        &channels,
+    )
+    .unwrap();
     let OutputAction::Reply { target, .. } = &parsed.controls[0].action else {
         panic!("expected reply control")
     };
     assert_eq!(target, &qq_group_target("7"));
-    let private = parse("[reply:private:9] 你好", &channels).unwrap();
+    let private = parse(
+        "",
+        &[(&qq_send, serde_json::json!({"audience":"private","id":"9","text":"你好"}))],
+        &channels,
+    )
+    .unwrap();
     let OutputAction::Reply { target, .. } = &private.controls[0].action else {
         panic!("expected reply control")
     };
@@ -245,27 +332,44 @@ fn registered_and_unknown_reply_kinds() {
         target,
         &PublicationTarget::new(QQ_CHANNEL_ID, "private", "9", "qq:10000")
             .with_scope(None, Some("9".to_string()))
+            .with_message_reference(None)
     );
 
-    for raw in ["[reply:bogus:5] x", "[reply:matrix:5] x"] {
-        let error = parse(raw, &channels).unwrap_err().to_string();
-        assert!(error.contains("CONTROL_PROTOCOL_INVALID"), "{raw}: {error}");
+    for audience in ["bogus", "matrix"] {
+        let parsed = parse(
+            "",
+            &[(&qq_send, serde_json::json!({"audience":audience,"id":"5","text":"x"}))],
+            &channels,
+        )
+        .unwrap();
+        let reason = tool_error(&parsed);
+        assert!(!reason.is_empty(), "{audience}: refused without a reason");
     }
-    // Registration is authoritative: a different channel's tag is not admitted
-    // just because the model happened to emit it.
+    // Registration is authoritative: a channel that is not installed offers no
+    // send tool, so a call to another channel's tool is not admitted just
+    // because the model happened to emit it.
     let stub_only = stub_registry();
-    let error = parse("[reply:group:5] x", &stub_only)
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("CONTROL_PROTOCOL_INVALID"), "{error}");
+    let parsed = parse(
+        "",
+        &[(&qq_send, serde_json::json!({"audience":"group","id":"5","text":"x"}))],
+        &stub_only,
+    )
+    .unwrap();
+    assert_eq!(tool_error(&parsed), "该工具未在本请求中提供");
 }
 
-/// A channel the core never heard of drives grammar, parse and staging on its
-/// own descriptor — the boundary, not the platform, is what is registered.
+/// A channel the core never heard of drives its offered send tool, decode and
+/// staging on its own descriptor — the boundary, not the platform, is what is
+/// registered.
 #[test]
 fn stub_channel_is_a_first_class_reply_target() {
     let channels = stub_registry();
-    let parsed = parse("[reply:room:42] 到了", &channels).unwrap();
+    let parsed = parse(
+        "",
+        &[(&send_tool(&channels, "relay"), serde_json::json!({"audience":"room","id":"42","text":"到了"}))],
+        &channels,
+    )
+    .unwrap();
     let OutputAction::Reply { target, text } = &parsed.controls[0].action else {
         panic!("expected reply control")
     };
@@ -274,7 +378,7 @@ fn stub_channel_is_a_first_class_reply_target() {
         &PublicationTarget::new("relay", "room", "42", "relay:local")
             .with_scope(None, Some("42".to_string()))
     );
-    assert!(text.contains("到了"));
+    assert_eq!(text, "到了");
 
     let staged = staged_message_text(
         &serde_json::json!({"channel_type":"room","room_id":42,"nickname":"桥","text":"hi"}),
@@ -284,20 +388,26 @@ fn stub_channel_is_a_first_class_reply_target() {
     assert_eq!(staged, "[桥 · room 42] hi");
 
     let prompt = canonical_system_prompt(&channels);
-    assert!(prompt.contains("[reply:room:房间号]"), "{prompt}");
-    assert!(!prompt.contains("[reply:group:"), "{prompt}");
+    assert!(prompt.contains("从本次请求的工具表选择工具"), "{prompt}");
+    assert!(!prompt.contains("[reply:"), "{prompt}");
 }
 
 #[test]
-fn inline_html_examples_remain_root_text() -> Result<(), shenko_types::error::ShenkoError> {
+fn inline_html_examples_remain_text() -> Result<(), shenko_types::error::ShenkoError> {
     let literal = concat!(
         "Example <!--\n",
         "[remember] literal memory\n",
         "[reply:room:a+b/c=] literal reply\n",
         "-->\n\n",
     );
-    let raw = format!("{literal}[remember] actual memory\n");
-    let parsed = parse(&raw, &stub_registry())?;
+    // The visible content is what the web conversation reads, verbatim. Only
+    // the provider's structured calls act, so example lines inside the text
+    // never become controls.
+    let parsed = parse(
+        literal,
+        &[("remember", serde_json::json!({"text":"actual memory"}))],
+        &stub_registry(),
+    )?;
     assert_eq!(parsed.text, literal);
     assert_eq!(parsed.controls.len(), 1);
     assert!(matches!(
@@ -308,9 +418,7 @@ fn inline_html_examples_remain_root_text() -> Result<(), shenko_types::error::Sh
 }
 
 #[test]
-fn opaque_reply_ids_reach_the_channel_without_reclassifying_root_literals()
-    -> Result<(), shenko_types::error::ShenkoError>
-{
+fn opaque_reply_ids_reach_the_channel() -> Result<(), shenko_types::error::ShenkoError> {
     let literal = concat!(
         "[reply:room:a+b/c=](/example)\n\n",
         "[reply:room:reference+a/b=] linked example\n\n",
@@ -319,9 +427,15 @@ fn opaque_reply_ids_reach_the_channel_without_reclassifying_root_literals()
         "    [reply:room:a+b/c=] indented code\n\n",
         "> [reply:room:a+b/c=] quoted example\n\n",
     );
-    let raw = format!("{literal}[reply:room:a+b/c=] message\n");
-    let parsed = parse(&raw, &stub_registry())?;
-    assert_eq!(parsed.text, format!("{literal}message\n"));
+    // The id is opaque to the subject: the channel resolves it, and the text
+    // around the call stays the visible content.
+    let channels = stub_registry();
+    let parsed = parse(
+        literal,
+        &[(&send_tool(&channels, "relay"), serde_json::json!({"audience":"room","id":"a+b/c=","text":"message"}))],
+        &channels,
+    )?;
+    assert_eq!(parsed.text, literal);
     assert_eq!(parsed.controls.len(), 1);
     let OutputAction::Reply { target, text } = &parsed.controls[0].action else {
         panic!("expected the channel to resolve the opaque reply identity")
@@ -331,21 +445,19 @@ fn opaque_reply_ids_reach_the_channel_without_reclassifying_root_literals()
         &PublicationTarget::new("relay", "room", "a+b/c=", "relay:local")
             .with_scope(None, Some("a+b/c=".to_string()))
     );
-    assert_eq!(text, "message\n");
+    assert_eq!(text, "message");
     Ok(())
 }
 
-/// The prompt contract is assembled from the registered plugins: the shipped
-/// QQ grammar survives byte-identical, and an empty registry says plainly
-/// that no reply can be delivered.
+/// The stable prompt is the native-tool contract. Registered channels add
+/// offered tools to the request, never legacy control-line grammar to the
+/// prompt, so every registry produces the same stable prefix.
 #[test]
-fn contract_text_comes_from_the_registry() {
+fn canonical_prompt_is_the_channel_independent_native_tool_contract() {
     let qq = canonical_system_prompt(&qq_test_registry());
-    assert!(
-        qq.contains("[reply:group:群号] 正文 或 [reply:private:QQ号] 正文"),
-        "{qq}"
-    );
-    assert!(qq.contains("可回复的 QQ 号或群号"), "{qq}");
+    assert!(qq.contains("网页对话直接读到你的可见正文"), "{qq}");
+    assert!(qq.contains("从本次请求的工具表选择工具"), "{qq}");
+    assert!(!qq.contains("[reply:"), "{qq}");
 
     let mut both = ChannelRegistry::new();
     both.register(Arc::new(shenko_channel_napcat::NapCatChannel::new(
@@ -366,15 +478,13 @@ fn contract_text_comes_from_the_registry() {
     .unwrap();
     both.register(Arc::new(stub_channel())).unwrap();
     let multi = canonical_system_prompt(&both);
-    assert!(multi.contains("[reply:room:房间号]"), "{multi}");
-    assert!(multi.contains("房间号"), "{multi}");
+    assert_eq!(multi, qq);
 
     let none = canonical_system_prompt(&ChannelRegistry::new());
-    assert!(none.contains("当前没有注册的回复通道"), "{none}");
-    assert!(!none.contains("[reply:"), "{none}");
+    assert_eq!(none, qq);
 
-    // A receive-only channel serves no reply kind, so registering it leaves
-    // the stable prompt byte-identical, with or without other channels.
+    // A receive-only channel adds no offered send tool and leaves the stable
+    // prefix byte-identical, with or without other channels.
     let encounter = || {
         Arc::new(shenko_encounter::EncounterChannel::new(
             shenko_encounter::channel::account_scope("agent-1"),

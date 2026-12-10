@@ -1,7 +1,7 @@
 import { text as t, resolveMessage } from './messages';
 import * as React from 'react';
 import { RichDocument, type DocumentNodeView } from './document-view';
-import { partState, type ActionReceiptView, type ConnectionState, type DegradedDocument, type DocumentErrorView, type StepInspectDto, type Submission, type TimelinePart, type UiNode, type WorkView } from './projection';
+import { partState, timelinePartTime, type ActionReceiptView, type ConnectionState, type DegradedDocument, type DocumentErrorView, type StepInspectDto, type Submission, type TimelinePart, type UiNode, type WorkView } from './projection';
 import { Icon } from './icons';
 import { Markdown } from './markdown';
 import { Button, CollapsibleRoot, CollapsibleTrigger, CollapsibleContent, Separator, dayLabel, formatTime, type Emit } from './ui-kit';
@@ -28,8 +28,7 @@ function entryTime(entry: UiNode, stepsInspect?: Record<string, StepInspectDto>)
   if (entry.kind === 'subject_part') {
     const part = entry.props.part as TimelinePart;
     const info = stepsInspect?.[part.step_id];
-    const persisted = info?.committed_at ?? info?.created_at;
-    return persisted || part.observed_at || null;
+    return timelinePartTime(part, info) ?? null;
   }
   if (entry.kind === 'user_submission') return entry.props.submission.created_at;
   return null;
@@ -93,25 +92,51 @@ function SubjectPart({ node, emit, name, continued, stepInfo, liveSource }: {
   const part = node.props.part as TimelinePart;
   const state = partState(part);
   const live = state.streaming && !part.terminal;
-  const [fetchedStep, setFetchedStep] = React.useState<StepInspectDto | undefined>(undefined);
+  const entryRef = React.useRef<HTMLElement>(null);
+  const [fetchedStep, setFetchedStep] = React.useState<StepInspectDto>();
+  const stepId = part.step_id;
+  const detailKey = JSON.stringify([stepId, part.request_id, state.committed ? part.commit_ref : null]);
+  const fetchedKey = React.useRef<string | undefined>(undefined);
+  const [detailError, setDetailError] = React.useState<string>();
+  const [reload, setReload] = React.useState(0);
+  const sameRequest = (detail: StepInspectDto) => (!part.request_id || detail.request_id === part.request_id)
+    && (!part.attempt_id || detail.attempt_id === part.attempt_id);
+  const fullStep = stepInfo && sameRequest(stepInfo) && stepInfo?.inputs !== undefined && stepInfo.system_prompts !== undefined &&
+    (stepInfo.inputs.length > 0 || stepInfo.system_prompts.length > 0) && (!state.committed || stepInfo.state === 'committed');
   React.useEffect(() => {
-    if (!liveSource || !state.committed || !part.step_id) return;
-    if (stepInfo?.visible_output !== undefined && (stepInfo.reasoning !== undefined || stepInfo.inputs !== undefined)) return;
-    let active = true;
-    fetch(`/api/steps/${encodeURIComponent(part.step_id)}`, { cache: 'no-store' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (active && data && data.available === true && data.step && typeof data.step === 'object') {
-          setFetchedStep(data.step as StepInspectDto);
+    const entry = entryRef.current;
+    if (!liveSource || !stepId || !entry || fullStep || fetchedKey.current === detailKey) return;
+    const abort = new AbortController();
+    let loading = false;
+    const load = async () => {
+      if (loading) return;
+      loading = true;
+      try {
+        const response = await fetch(`/api/steps/${encodeURIComponent(stepId)}`, { cache: 'no-store', signal: abort.signal });
+        const data = await response.json();
+        if (!response.ok || !data.available || data.step?.step_id !== stepId) throw new Error(data.error ?? `HTTP ${response.status}`);
+        if (!sameRequest(data.step)) return;
+        if (!abort.signal.aborted) {
+          fetchedKey.current = detailKey;
+          setFetchedStep(data.step);
+          setDetailError(undefined);
         }
-      })
-      .catch(() => { /* optional inspect detail endpoint */ });
-    return () => { active = false; };
-  }, [liveSource, state.committed, part.step_id, stepInfo]);
+      } catch (error) {
+        if (!abort.signal.aborted) setDetailError(error instanceof Error ? error.message : String(error));
+      } finally { loading = false; }
+    };
+    if (typeof IntersectionObserver === 'undefined') { void load(); return () => abort.abort(); }
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(item => item.isIntersecting)) void load();
+    });
+    observer.observe(entry);
+    return () => { observer.disconnect(); abort.abort(); };
+  }, [liveSource, fullStep, detailKey, stepId, reload]);
 
-  const effectiveStep = stepInfo?.visible_output !== undefined ? stepInfo : fetchedStep ?? stepInfo;
+  const effectiveStep = fullStep ? stepInfo : fetchedKey.current === detailKey ? fetchedStep :
+    stepInfo && (sameRequest(stepInfo) || !stepInfo.inputs) ? stepInfo : undefined;
   const displayStep = effectiveStep?.cumulative_step_no ?? part.step;
-  const displayTime = effectiveStep?.committed_at ?? effectiveStep?.created_at ?? part.observed_at;
+  const displayTime = timelinePartTime(part, effectiveStep);
   const canonicalText = state.committed && (part.part_id === 'text/0' || part.part_id === `text/0@${part.commit_ref}`);
   const content = canonicalText ? effectiveStep?.visible_output ?? part.content : part.content;
   const reasoningOnly = canonicalText && effectiveStep?.visible_output === '' && effectiveStep.has_reasoning;
@@ -139,10 +164,13 @@ function SubjectPart({ node, emit, name, continued, stepInfo, liveSource }: {
 
   return (
     <article
+      ref={entryRef}
       className={`entry subject${continued ? ' is-continued' : ''}`}
       data-entry-key={node.node_id}
       data-message-id={part.message_id}
       data-part-id={part.part_id}
+      data-request-id={part.request_id}
+      data-attempt-id={part.attempt_id}
       data-part-revision={part.part_revision}
       data-next-chunk-seq={part.next_chunk_seq}
       data-commit-ref={part.commit_ref}
@@ -157,11 +185,14 @@ function SubjectPart({ node, emit, name, continued, stepInfo, liveSource }: {
             {live && <span className="live-dot" aria-hidden="true" />}
             {stepLabel}
           </span>
-          {displayTime && <time dateTime={displayTime} title={effectiveStep?.committed_at ? displayTime : t('timeline.receivedTime')}>{formatTime(displayTime)}</time>}
+          {displayTime && <time dateTime={displayTime} title={displayTime}>{formatTime(displayTime)}</time>}
           {!state.committed && <span className="tag tag-quiet">{t('timeline.uncommitted')}</span>}
           {part.gap && <span className="tag tag-warn">{t('timeline.gap')}</span>}
           {usageSummary && <span className="tag tag-quiet">{usageSummary}</span>}
         </header>
+        {detailError && !effectiveStep?.inputs?.length && <p className="entry-meta" role="status">{detailError}
+          <button type="button" className="im-link" onClick={() => setReload(value => value + 1)}>{t('common.retry')}</button>
+        </p>}
         {beforeFacets.map((facet) => <React.Fragment key={facet.id}>{facet.render(facetCtx)}</React.Fragment>)}
         {reasoningOnly && <p className="entry-meta">{t('inspect.noVisibleAnswer')}</p>}
         {prose && (

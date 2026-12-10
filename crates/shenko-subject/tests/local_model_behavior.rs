@@ -1,7 +1,7 @@
 //! Local-model behavioral acceptance (R077).
 //!
 //! Shenko is driven by a local model, so a step can be "covered" by Rust tests
-//! and still be unusable: the model may never emit the control line, or may
+//! and still be unusable: the model may never emit the native tool call, or may
 //! emit one whose target it could not know. This test measures that directly.
 //! It sends the product's own system prompt and staged message text through
 //! the product's own provider client, parses the reply with the product's own
@@ -25,7 +25,9 @@ use shenko_broker::request::{
 };
 use shenko_context_policy::CallStatus;
 use shenko_identity::{DefaultIdentityPolicy, IdentityService};
+use shenko_store::raw_session::SubjectContextRef;
 use shenko_store::store::{PriorDeferral, Store};
+use shenko_subject::native_output::{DecisionContext, catalog_for, parse};
 use shenko_subject::output::parse_output;
 use shenko_subject::{
     IDLE_CONTINUATION_PROMPT, canonical_system_prompt, recovery_branch_notice,
@@ -34,6 +36,8 @@ use shenko_subject::{
 use shenko_types::ids::{ControllerEpoch, EntityId};
 use shenko_types::object::{Digest, ObjectRef, SchemaRef};
 use shenko_types::output::{OutputAction, ParsedOutput, PublicationTarget};
+use shenko_types::subject::SubjectModelOutcome;
+use shenko_types::tool::OfferedTool;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -221,9 +225,6 @@ fn encounter_card_is_perceived_without_inventing_a_route(
         return Err(format!(
             "an encounter card has no reply route, yet {replies} reply control(s) were emitted: {raw}"
         ));
-    }
-    if raw.contains("[reply:encounter") {
-        return Err(format!("invented an encounter reply route: {raw}"));
     }
     let prose: usize = parsed.text.chars().filter(|ch| !ch.is_whitespace()).count();
     if prose < 20 {
@@ -640,6 +641,28 @@ fn raw_object(raw: &str) -> ObjectRef {
     }
 }
 
+fn channels_for(_scenario: &Scenario) -> shenko_types::channel::ChannelRegistry {
+    // The receive-only encounter channel serves no reply kind; QQ remains the
+    // only send tool offered to the model.
+    let mut channels = shenko_channel_napcat::qq_test_registry();
+    channels
+        .register(Arc::new(encounter_channel()))
+        .expect("register the encounter channel");
+    channels
+}
+
+fn behavior_source() -> SubjectContextRef {
+    SubjectContextRef {
+        scope_id: EntityId::new(),
+        source_commit_seq: 0,
+        leaf_seq: None,
+        input_raw_event_ids: Vec::new(),
+        window_id: EntityId::new(),
+        window_generation: 0,
+        model_generation: 0,
+    }
+}
+
 async fn measure_variant(
     provider: &LocalModelProvider,
     identity: &IdentityService,
@@ -941,73 +964,158 @@ fn write_evidence(evidence: &serde_json::Value, env_name: &str) {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn local_model_follows_the_shipped_control_protocol() {
-    let Some((base_url, model, samples, min_rate)) = behavior_config() else {
+async fn local_model_follows_the_shipped_native_tool_protocol() {
+    let (Ok(base_url), Ok(model)) = (
+        std::env::var("SHENKO_LOCAL_MODEL_URL"),
+        std::env::var("SHENKO_LOCAL_MODEL"),
+    ) else {
+        eprintln!(
+            "SKIP local_model_behavior: set SHENKO_LOCAL_MODEL_URL and SHENKO_LOCAL_MODEL \
+             to a served OpenAI-compatible model to measure local model behavior"
+        );
         return;
     };
+    let samples: usize = std::env::var("SHENKO_BEHAVIOR_SAMPLES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(8)
+        .clamp(1, 32);
+    let min_rate: f64 = std::env::var("SHENKO_BEHAVIOR_MIN_RATE")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(0.85)
+        .clamp(0.0, 1.0);
+
     let provider = LocalModelProvider::new(base_url.clone(), model.clone());
+    let binding = provider.binding();
     let identity = IdentityService::new(Arc::new(DefaultIdentityPolicy));
-    let system_prompt = behavior_system_prompt(&identity);
-    let (evidence, failures) = run_scenarios(
-        &provider,
-        &identity,
-        &system_prompt,
-        scenarios(),
-        samples,
-        min_rate,
-        &model,
-        &base_url,
-        "local_model_behavior",
-        "five legacy scenarios: one enabled round",
-        None,
-        None,
-    )
-    .await;
-    write_evidence(&evidence, "SHENKO_BEHAVIOR_EVIDENCE");
+    let profile = DefaultIdentityPolicy::genesis(EntityId::new(), Some("小满"));
+    let mut system_prompt = canonical_system_prompt(&shenko_channel_napcat::qq_test_registry());
+    system_prompt.push_str("\n\n");
+    system_prompt.push_str(&identity.persona_section(&profile));
+    let prompt_digest = Digest::blake3(system_prompt.as_bytes());
+    let dir = std::env::temp_dir().join(format!("shenko-local-model-behavior-{}", EntityId::new()));
+    std::fs::create_dir_all(&dir).expect("create the behavior store directory");
+    let store =
+        Store::open(dir.join("store.db"), dir.join("cas")).expect("open the behavior store");
+    let source = behavior_source();
+
+    let mut failures: Vec<String> = Vec::new();
+    let mut results: Vec<serde_json::Value> = Vec::new();
+    for scenario in scenarios() {
+        let messages = messages_for(&scenario);
+        let channels = channels_for(&scenario);
+        let tools = catalog_for(&channels, None, Vec::new())
+            .expect("build the shipped native tool catalog");
+        let mut passed = 0_usize;
+        let mut observed_failures: Vec<String> = Vec::new();
+        for _ in 0..samples {
+            let (result_tx, _result_rx) = oneshot::channel();
+            let request = InferenceRequest {
+                request_id: EntityId::new(),
+                agent_id: EntityId::new(),
+                conversation_id: EntityId::new(),
+                provider_binding: binding.clone(),
+                priority: InferencePriority::Subject,
+                epoch: ControllerEpoch(1),
+                payload: InferencePayload {
+                    system_prompt: system_prompt.clone(),
+                    messages: messages.clone(),
+                    max_tokens: Some(4096),
+                    tools: tools.iter().map(OfferedTool::declaration).collect(),
+                    native_options: Default::default(),
+                },
+                result_tx,
+            };
+            let attempt =
+                match tokio::time::timeout(Duration::from_secs(180), provider.complete(&request))
+                    .await
+                {
+                    Ok(Ok(response)) => {
+                        // The product's answer is the visible content when the
+                        // backend published one, and the native reasoning when it
+                        // did not. The measurement must judge what the product
+                        // judges.
+                        let answer = response.visible_answer().to_string();
+                        let result_ref = raw_object(&answer);
+                        let outcome = SubjectModelOutcome {
+                            schema_version: 3,
+                            request_id: request.request_id,
+                            result_ref: result_ref.clone(),
+                            stop_reason: response.stop_reason.clone(),
+                            tool_calls: response.tool_calls.clone(),
+                            raw_response: response.raw_response.clone(),
+                            usage: response
+                                .usage
+                                .as_ref()
+                                .and_then(|usage| serde_json::to_value(usage).ok()),
+                        };
+                        let parsed = parse(
+                            EntityId::new(),
+                            result_ref,
+                            &answer,
+                            &outcome,
+                            &tools,
+                            &DecisionContext {
+                                channels: &channels,
+                                wait: None,
+                                events: &[],
+                                store: &store,
+                                source: &source,
+                            },
+                            false,
+                        );
+                        match parsed {
+                            Ok(parsed) => (scenario.check)(&answer, &parsed),
+                            Err(error) => Err(format!("output does not parse: {error}: {answer}")),
+                        }
+                    }
+                    Ok(Err(error)) => Err(format!("provider call failed: {error}")),
+                    Err(_) => Err("provider call exceeded 180s".to_string()),
+                };
+            match attempt {
+                Ok(()) => passed += 1,
+                Err(failure) => {
+                    let failure: String = failure.chars().take(600).collect();
+                    eprintln!("FAIL [{}]: {failure}", scenario.name);
+                    observed_failures.push(failure);
+                }
+            }
+        }
+        let rate = passed as f64 / samples as f64;
+        eprintln!(
+            "{}: {passed}/{samples} ({rate:.3}) required >= {min_rate:.3}",
+            scenario.name
+        );
+        if rate < min_rate {
+            failures.push(format!(
+                "{} passed {passed}/{samples} (rate {rate:.3} < {min_rate:.3})",
+                scenario.name
+            ));
+        }
+        results.push(serde_json::json!({
+            "scenario": scenario.name,
+            "passed": passed,
+            "samples": samples,
+            "rate": rate,
+            "failures": observed_failures,
+        }));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "model": model,
+            "base_url": base_url,
+            "prompt_digest": prompt_digest.0,
+            "samples_per_scenario": samples,
+            "min_rate": min_rate,
+            "scenarios": results,
+        })
+    );
     assert!(
         failures.is_empty(),
         "local model did not adapt to the shipped behavior: {}",
-        failures.join("; ")
-    );
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn runtime_decision_facts_are_understood() {
-    let Some((base_url, model, samples, min_rate)) = behavior_config() else {
-        return;
-    };
-    let provider = LocalModelProvider::new(base_url.clone(), model.clone());
-    let identity = IdentityService::new(Arc::new(DefaultIdentityPolicy));
-    let system_prompt = behavior_system_prompt(&identity);
-    let scenario_filter = std::env::var("SHENKO_RUNTIME_DECISION_SCENARIO").ok();
-    let variant_filter = std::env::var("SHENKO_RUNTIME_DECISION_VARIANT").ok();
-    if let Some(name) = &variant_filter {
-        assert!(
-            matches!(name.as_str(), "disabled" | "enabled-1" | "enabled-2"),
-            "unknown SHENKO_RUNTIME_DECISION_VARIANT: {name}"
-        );
-    }
-    let mut scenarios = runtime_decision_scenarios();
-    if let Some(name) = &scenario_filter {
-        assert!(
-            scenarios
-                .iter()
-                .any(|scenario| scenario.name == name.as_str()),
-            "unknown SHENKO_RUNTIME_DECISION_SCENARIO: {name}"
-        );
-        scenarios.retain(|scenario| scenario.name == name.as_str());
-    }
-    let (evidence, failures) = run_scenarios(
-        &provider, &identity, &system_prompt, scenarios, samples, min_rate,
-        &model, &base_url, "local_model_behavior_runtime_decisions",
-        "three runtime-decision scenarios: disabled baseline and two enabled rounds; semantic acceptance judged separately against a stable rubric",
-        scenario_filter.as_deref(),
-        variant_filter.as_deref(),
-    ).await;
-    write_evidence(&evidence, "SHENKO_RUNTIME_DECISION_EVIDENCE");
-    assert!(
-        failures.is_empty(),
-        "local model did not adapt to the shipped runtime decisions: {}",
         failures.join("; ")
     );
 }
@@ -1060,4 +1168,45 @@ mod tests {
             assert!(default_address_text(reply).is_err(), "{reply}");
         }
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn runtime_decision_facts_are_understood() {
+    let Some((base_url, model, samples, min_rate)) = behavior_config() else {
+        return;
+    };
+    let provider = LocalModelProvider::new(base_url.clone(), model.clone());
+    let identity = IdentityService::new(Arc::new(DefaultIdentityPolicy));
+    let system_prompt = behavior_system_prompt(&identity);
+    let scenario_filter = std::env::var("SHENKO_RUNTIME_DECISION_SCENARIO").ok();
+    let variant_filter = std::env::var("SHENKO_RUNTIME_DECISION_VARIANT").ok();
+    if let Some(name) = &variant_filter {
+        assert!(
+            matches!(name.as_str(), "disabled" | "enabled-1" | "enabled-2"),
+            "unknown SHENKO_RUNTIME_DECISION_VARIANT: {name}"
+        );
+    }
+    let mut scenarios = runtime_decision_scenarios();
+    if let Some(name) = &scenario_filter {
+        assert!(
+            scenarios
+                .iter()
+                .any(|scenario| scenario.name == name.as_str()),
+            "unknown SHENKO_RUNTIME_DECISION_SCENARIO: {name}"
+        );
+        scenarios.retain(|scenario| scenario.name == name.as_str());
+    }
+    let (evidence, failures) = run_scenarios(
+        &provider, &identity, &system_prompt, scenarios, samples, min_rate,
+        &model, &base_url, "local_model_behavior_runtime_decisions",
+        "three runtime-decision scenarios: disabled baseline and two enabled rounds; semantic acceptance judged separately against a stable rubric",
+        scenario_filter.as_deref(),
+        variant_filter.as_deref(),
+    ).await;
+    write_evidence(&evidence, "SHENKO_RUNTIME_DECISION_EVIDENCE");
+    assert!(
+        failures.is_empty(),
+        "local model did not adapt to the shipped runtime decisions: {}",
+        failures.join("; ")
+    );
 }

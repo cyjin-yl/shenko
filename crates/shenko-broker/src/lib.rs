@@ -9,6 +9,7 @@ pub mod provider;
 pub mod local_provider;
 pub mod anthropic_rules;
 pub mod capability;
+pub mod model_catalog;
 pub mod compat;
 pub mod kv;
 pub mod native_provider;

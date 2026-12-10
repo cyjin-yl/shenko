@@ -346,8 +346,14 @@ impl Store {
     ) -> Result<Collected> {
         let (rows, derivatives, agent_id, high_water, snapshot_seq) =
             crate::timing::measure("snapshot.rows", || self.snapshot_rows(allocate_order, options.local_boundary_preserved, permit))?;
+        let historical_epoch = options.historical_controller_epoch;
+        let historical_commit_seq = options.historical_commit_seq;
         let (roots, declared_roots, external, missing_external) =
-            self.cognition_object_roots_detailed(&rows);
+            self.cognition_object_roots_detailed_filtered(&rows, |row| {
+                historical_epoch.is_none_or(|epoch| !historical_control_row(
+                    row, epoch, historical_commit_seq,
+                ))
+            });
         let (objects, missing) = crate::timing::measure("snapshot.closure", || self.collect_closure(&roots))?;
 
         let mut files: Vec<(CognitionFileDescriptor, PathBuf)> = Vec::new();
@@ -547,6 +553,36 @@ impl Store {
             LedgerSeq(high_water as u64),
             snapshot_seq,
         ))
+    }
+}
+
+pub(super) fn historical_control_row(
+    row: &CognitionRow,
+    current_epoch: u64,
+    historical_commit_seq: Option<u64>,
+) -> bool {
+    if !matches!(row.table.as_str(), "inbox_events" | "subject_request_attempts"
+        | "control_materializations" | "control_prepared_transitions")
+    {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(row.value("data").unwrap_or("")) else {
+        return false;
+    };
+    let epoch = value.pointer("/controller_epoch")
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| value.pointer("/admission/controller_epoch").and_then(serde_json::Value::as_u64))
+        .or_else(|| value.pointer("/payload/admission/controller_epoch").and_then(serde_json::Value::as_u64));
+    match (row.table.as_str(), epoch) {
+        ("inbox_events", Some(epoch)) => epoch < current_epoch,
+        ("subject_request_attempts", _) => historical_commit_seq.is_some_and(|head_seq| {
+            value.pointer("/state").and_then(serde_json::Value::as_str) == Some("terminal")
+                && value.pointer("/terminal/outcome/status").and_then(serde_json::Value::as_str) == Some("success")
+                && value.pointer("/terminal/recorded_commit/seq").and_then(serde_json::Value::as_u64)
+                    .is_some_and(|seq| seq < head_seq)
+        }),
+        ("control_materializations" | "control_prepared_transitions", Some(epoch)) => epoch < current_epoch,
+        _ => false,
     }
 }
 

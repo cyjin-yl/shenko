@@ -187,6 +187,13 @@ pub struct CognitionSnapshotOptions {
     /// stranded one. Peer replication must leave this unset — a peer archive
     /// cannot deliver a local boundary safely.
     pub local_boundary_preserved: bool,
+    /// Control recovery may retain pre-existing references from older
+    /// controller epochs whose bytes are already absent. Their rows remain
+    /// in the snapshot, but they do not block a new local transition.
+    pub historical_controller_epoch: Option<u64>,
+    /// Only terminal provider results recorded before this exact head may be
+    /// treated as historical. A later result remains required closure.
+    pub historical_commit_seq: Option<u64>,
 }
 
 impl Default for CognitionSnapshotOptions {
@@ -196,6 +203,8 @@ impl Default for CognitionSnapshotOptions {
             workspace_roots: Vec::new(),
             include_git_history: true,
             local_boundary_preserved: false,
+            historical_controller_epoch: None,
+            historical_commit_seq: None,
         }
     }
 }

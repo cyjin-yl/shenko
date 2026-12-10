@@ -179,6 +179,8 @@ fn import_delta_inner(
         // the complete paused boundary at the destination before the
         // archive is applied.
         local_boundary_preserved: true,
+        historical_controller_epoch: None,
+        historical_commit_seq: None,
     }, publication, permit)?;
     let source_control = CatchupSourceControl::from_snapshot(&export.manifest, source_subject)?;
     let archive_name = format!("activation-import-{}.shka", EntityId::new());

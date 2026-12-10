@@ -67,7 +67,7 @@ fn a_declared_action_describes_to_a_real_platform_action() {
             plugin.account_scope(),
         );
         let dispatch = plugin
-            .describe(&target)
+            .describe(&target, "")
             .expect("the declared audience is describable");
         assert_eq!(dispatch.action, ChannelAction::Send);
         assert_eq!(dispatch.platform_action, action);

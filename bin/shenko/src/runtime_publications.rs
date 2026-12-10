@@ -38,20 +38,33 @@ pub(crate) fn spawn(
             // The ready index owns the work.
             for publication in reply_store.ready_publications(32)? {
                 let intent_id = publication.intent_id;
-                let Some(plugin) = reply_registry.channel(&publication.target.channel) else {
+                let target = &publication.target;
+                let mut candidates = reply_registry.plugins().into_iter().filter(|handle| {
+                    handle.channel_id() == target.channel && (target.account.is_empty() || handle.account_scope() == target.account)
+                });
+                let Some(plugin) = candidates.next().filter(|_| candidates.next().is_none()) else {
                     // Ordinary ready publications have no operation and are
                     // safe to refuse as never dispatched. A legacy armed row
                     // is excluded from the ready index; if a racing arm wins
                     // here, refusal fails and leaves it for reconciliation.
+                    // Never dispatched: durable refusal, runtime keeps running.
                     if let Err(error) = reply_store.refuse_publication(
                         intent_id,
-                        "no installed channel serves target.channel",
+                        "no unique installed channel serves the target account",
                     ) {
                         tracing::warn!(err=%error, %intent_id, "publication refusal not committed");
                     }
                     continue;
                 };
-                let dispatch = match plugin.describe(&publication.target) {
+                if let Some(expected) = reply_store.publication_executor(intent_id)? {
+                    let artifact = shenko_kernel::native_artifact::native_artifact_digest()?;
+                    let observed = shenko_types::tool::ToolExecutor::channel(&plugin, &artifact);
+                    if observed.as_ref() != Ok(&expected) {
+                        reply_store.refuse_publication(intent_id, "S0 所选渠道、账号或实现已被替换")?;
+                        continue;
+                    }
+                }
+                let dispatch = match plugin.describe(target, &publication.content) {
                     Ok(dispatch) => dispatch,
                     Err(error) => {
                         if let Err(refusal_error) =

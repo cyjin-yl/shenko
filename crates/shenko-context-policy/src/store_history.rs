@@ -26,7 +26,7 @@ use shenko_store::{
 use shenko_types::ids::EntityId;
 use shenko_types::object::ObjectRef;
 
-use crate::history::{CallStatus, HistoryItem, HistorySource, ItemKind, ItemRef, StorageError};
+use crate::history::{CallStatus, HistoryItem, HistorySource, ItemKind, ItemRef, NativeExchange, NativeToolFact, StorageError};
 use crate::notes::{
     MAX_NOTE_BYTES, NoteRevision, NoteSource, NotesError, NotesJournal, ReminderJournal,
     RolloverJournal,
@@ -46,6 +46,10 @@ struct Payload {
     args_ref: Option<String>,
     operation_id: Option<String>,
     intent_id: Option<String>,
+    native_exchange: Option<NativeExchange>,
+    request_id: Option<EntityId>,
+    evidence: Option<serde_json::Value>,
+    is_error: Option<bool>,
 }
 
 /// Highest session event payload version this reader interprets.
@@ -103,6 +107,19 @@ impl StoreHistory {
     }
 
     fn call_status(&self, scope: EntityId, payload: &Payload) -> Result<CallStatus, StorageError> {
+        if let Some(exchange) = &payload.native_exchange {
+            // S1 同事务生成的决定回执有独立身份。分支视图在 fork 处截断。
+            let id = EntityId::derived("shenko.native-decision-result.v1", exchange.action_id.0.as_bytes());
+            if let Some(receipt) = self.store.branch_history_event(self.session_id, id).map_err(storage)? {
+                let result: Payload = serde_json::from_str(&receipt.data).map_err(storage)?;
+                if receipt.session_id == scope && receipt.event_type == "tool_result" && result.native_exchange.as_ref() == Some(exchange)
+                    && result.call_id == payload.call_id && result.tool == payload.tool && result.intent_id == payload.intent_id
+                    && let (Some(evidence), Some(failed)) = (result.evidence, result.is_error) {
+                    if matches!(evidence["status"].as_str(), Some("unknown" | "blocked")) { return Ok(CallStatus::Unknown); }
+                    return Ok(CallStatus::Executed { ok: !failed });
+                }
+            }
+        }
         Ok(match payload.intent_id.as_deref() {
             Some(id) => match id.parse::<EntityId>() {
                 Ok(id) => self.store.subject_call_evidence(scope, id).map_err(storage)?
@@ -129,6 +146,7 @@ impl StoreHistory {
         // raw data verbatim under a versioned Other kind.
         if let Some(v) = payload.v.filter(|v| *v > PAYLOAD_VERSION) {
             return Ok(HistoryItem {
+                native_tool: None, assistant_request: None,
                 at: ItemRef { seq, event_id: event.event_id },
                 kind: ItemKind::Other { event_type: format!("{}@v{v}", event.event_type), role: event.role },
                 tokens: (self.count)(&event.data),
@@ -136,7 +154,22 @@ impl StoreHistory {
             });
         }
         let call_status = self.call_status(event.session_id, &payload)?;
-        let kind = match (event.event_type.as_str(), payload.call_id) {
+        let native_tool = if let Some(exchange) = payload.native_exchange {
+            let id = payload.call_id.as_deref().ok_or_else(|| storage("native call lacks provider id"))?;
+            let name = payload.tool.as_deref().ok_or_else(|| storage("native call lacks tool name"))?;
+            let call = shenko_types::output::ProviderToolCall { id: id.into(), name: name.into(), arguments: String::new() };
+            let is_call = event.event_type == "tool_call";
+            if id.trim().is_empty() || exchange.action_id != call.action_id(exchange.request_id)
+                || payload.intent_id.as_deref().and_then(|s| s.parse().ok()) != Some(exchange.action_id)
+                || (is_call && event.event_id != EntityId::derived("shenko.native-call-fact.v1", exchange.action_id.0.as_bytes()))
+                || (!is_call && (event.event_type != "tool_result" || payload.is_error.is_none() || payload.evidence.is_none())) {
+                return Err(storage("native history fact differs from its call identity"));
+            }
+            Some(NativeToolFact { exchange, provider_id: call.id, name: call.name, is_error: payload.is_error })
+        } else { None };
+        let assistant_request = (event.event_type == "assistant").then_some(payload.request_id).flatten();
+        let pair_id = native_tool.as_ref().map(|fact| fact.exchange.action_id.to_string()).or(payload.call_id);
+        let kind = match (event.event_type.as_str(), pair_id) {
             ("system", _) => ItemKind::System,
             ("user", _) => ItemKind::User,
             ("assistant", _) => ItemKind::Assistant { cancelled: false },
@@ -150,7 +183,11 @@ impl StoreHistory {
             ("tool_result", Some(call_id)) => ItemKind::ToolResult { call_id, status: call_status },
             (other, _) => ItemKind::Other { event_type: other.to_owned(), role: event.role },
         };
-        let text = if matches!(kind, ItemKind::Other { .. }) { event.data } else { payload.text };
+        let text = match (&kind, &native_tool, payload.evidence) {
+            (ItemKind::Other { .. }, _, _) => event.data,
+            (ItemKind::ToolResult { .. }, Some(_), Some(receipt)) => receipt.to_string(),
+            _ => payload.text,
+        };
         let (kind, text) = if self.native_reasoning && matches!(kind, ItemKind::Assistant { cancelled: false })
             && let Some(reasoning) = self.store.historical_reasoning_only(
                 self.session_id, event.event_id, seq, &text,
@@ -162,6 +199,7 @@ impl StoreHistory {
         };
         let tokens = (self.count)(&text);
         Ok(HistoryItem {
+            native_tool, assistant_request,
             at: ItemRef { seq, event_id: event.event_id },
             kind,
             text,
@@ -273,8 +311,9 @@ impl HistorySource for StoreHistory {
                 let scope = event.session_id;
                 let mut item = self.item(event)?;
                 if !matches!(item.kind, ItemKind::ToolCall { .. } | ItemKind::ToolResult { .. }) { continue; }
-                payload.text.clear();
-                item.text.clear();
+                payload.text = String::new();
+                payload.evidence = None;
+                item.text = String::new();
                 item.tokens = 0;
                 if let Some(binding) = payload.intent_id.as_ref().or(payload.operation_id.as_ref()) {
                     index.by_binding.entry(binding.clone()).or_default().push(item.at.seq);
