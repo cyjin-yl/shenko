@@ -1180,6 +1180,9 @@ impl Store {
         &self,
         agent_id: EntityId,
     ) -> Result<Vec<PendingSourceSummary>, ShenkoError> {
+        // Same eligibility as the selector: evaluate filters first, or a rule
+        // added since the last page would still count its quarantined input.
+        self.apply_message_filters(agent_id)?;
         let conn = self.ledger.conn.lock();
         let mut stmt = conn
             .prepare_cached(&format!(

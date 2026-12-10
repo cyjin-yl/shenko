@@ -1698,13 +1698,14 @@ fn message_filter_dry_run_quarantine_health_and_replay_are_durable() -> Result<(
         &serde_json::to_vec(&candidate)?, "application/json", "test", "MessageFilterDecision", 1,
     )?.object;
     store.upsert_message_filter_rule(agent, rule_id, &candidate, &decision_ref)?;
-    let pending = store.pending_inbox_events(agent, 32)?;
-    assert!(pending.iter().all(|(id, _)| !spam_ids.contains(id)));
-    assert!(legal_ids.iter().all(|id| pending.iter().any(|(pending_id, _)| pending_id == id)));
-    // Quarantined originals are no longer waiting, in the reading as in the page.
+    // The reading applies a new rule itself; it does not wait for the
+    // selector to page first.
     let waiting = store.pending_inbox_summary(agent)?;
     assert_eq!(count(&waiting, "napcat"), None, "{waiting:?}");
     assert_eq!(count(&waiting, "web_ui"), Some((2, 0)), "{waiting:?}");
+    let pending = store.pending_inbox_events(agent, 32)?;
+    assert!(pending.iter().all(|(id, _)| !spam_ids.contains(id)));
+    assert!(legal_ids.iter().all(|id| pending.iter().any(|(pending_id, _)| pending_id == id)));
 
     let health = store.message_filter_health(agent, 4)?;
     assert_eq!(health.total_messages, 14);
