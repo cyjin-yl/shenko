@@ -233,6 +233,11 @@ pub(crate) async fn wake_due_obligations(
         // an instant rounded onto this tick, leave it for the next sweep.
         if obligation.due_at.is_none_or(|due| due > now) { continue; }
         let event = self_wake_event(&obligation);
+        // An overdue obligation the subject left open comes back on every
+        // sweep. Its wake is already a durable row; re-admitting it only to
+        // get Replay took the CAS lease, the installation permit and a write
+        // transaction four times a second per obligation. Read first.
+        if store.inbox_event_original(agent_id, event.event_id)?.is_some() { continue; }
         let admission = store.admit_inbox_event(
             event.event_id, agent_id, SELF_WAKE_KIND, SUBJECT_WAKE_SOURCE,
             &serde_json::to_value(&event)?,
