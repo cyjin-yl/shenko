@@ -5867,3 +5867,60 @@ fn task_summary_projects_title_publication_role_and_superseded_root() -> Result<
     assert_eq!(custom_row.title_source, "authored");
     Ok(())
 }
+
+/// Ready native results follow the head's lineage like the durable inbox
+/// drain: a result disposed before a fork stays settled on the child branch.
+/// The page cursor skips settled history and is discarded on a branch change.
+#[test]
+fn ready_native_results_follow_lineage_from_a_settled_floor() {
+    use shenko_types::ids::EntityId;
+
+    let (dir, store, agent) = initialized_subject();
+    let conn = rusqlite::Connection::open(dir.join("head.db")).unwrap();
+    let parent: String = conn
+        .query_row("SELECT branch_id FROM subject_branch_heads WHERE agent_id=?1",
+            [agent.to_string()], |row| row.get(0))
+        .unwrap();
+    let step: String = conn
+        .query_row("SELECT step_id FROM subject_steps LIMIT 1", [], |row| row.get(0))
+        .unwrap();
+    let admit = |id: EntityId| conn.execute(
+        "INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data)
+         VALUES(?1,?2,'task_result','native-child',0,'{}')",
+        rusqlite::params![id.to_string(), agent.to_string()]).unwrap();
+    let dispose = |branch: &str, id: EntityId, disposition: &str| conn.execute(
+        "INSERT INTO subject_event_dispositions(branch_id,event_id,step_id,disposition,commit_seq)
+         VALUES(?1,?2,?3,?4,1) ON CONFLICT(branch_id,event_id) DO UPDATE SET disposition=excluded.disposition",
+        rusqlite::params![branch, id.to_string(), step, disposition]).unwrap();
+    let ids = |rows: Vec<(EntityId, String)>| rows.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+    let [first, second, third, fourth] = std::array::from_fn(|_| EntityId::new());
+    for id in [first, second, third] { admit(id); }
+    dispose(&parent, first, r#""processed""#);
+
+    let (rows, cursor) = store.ready_native_result_page(agent, None, 8).unwrap();
+    assert_eq!(ids(rows), [second, third]);
+    dispose(&parent, second, r#""processed""#);
+    let (rows, cursor) = store.ready_native_result_page(agent, cursor.as_ref(), 8).unwrap();
+    assert_eq!(ids(rows), [third]);
+
+    // Fork: the old cursor names another branch and is not trusted, and the
+    // parent's dispositions still settle the inherited results.
+    let child = EntityId::new().to_string();
+    conn.execute("INSERT INTO subject_branch_forks(branch_id,agent_id,parent_branch_id,data,created_commit_seq)
+         VALUES(?1,?2,?3,'{}',1)", rusqlite::params![child, agent.to_string(), parent]).unwrap();
+    conn.execute("UPDATE subject_branch_heads SET branch_id=?1 WHERE agent_id=?2",
+        rusqlite::params![child, agent.to_string()]).unwrap();
+    dispose(&child, third, r#""deferred""#);
+    let (rows, cursor) = store.ready_native_result_page(agent, cursor.as_ref(), 8).unwrap();
+    assert_eq!(ids(rows), [third]);
+    assert_eq!(ids(store.ready_native_result_rows(agent, 8).unwrap()), [third]);
+
+    // Nothing ready: the floor moves past the newest result, and a result
+    // admitted afterwards is still found from it.
+    dispose(&child, third, r#""processed""#);
+    let (rows, cursor) = store.ready_native_result_page(agent, cursor.as_ref(), 8).unwrap();
+    assert!(rows.is_empty());
+    admit(fourth);
+    let (rows, _) = store.ready_native_result_page(agent, cursor.as_ref(), 8).unwrap();
+    assert_eq!(ids(rows), [fourth]);
+}

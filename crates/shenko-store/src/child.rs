@@ -18,6 +18,17 @@ use shenko_types::{
 use shenko_types::error::ShenkoError;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+/// Low-water mark of a ready-native-result scan on one head branch. Opaque:
+/// it is derived again from dispositions whenever the head branch changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeResultCursor {
+    branch_id: String,
+    floor: i64,
+}
+
+/// Ready rows (identity and original bytes) and the cursor for the next page.
+pub type NativeResultPage = (Vec<(EntityId, String)>, Option<NativeResultCursor>);
+
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS task_results(
  result_id TEXT PRIMARY KEY, task_id TEXT NOT NULL UNIQUE, agent_id TEXT NOT NULL,
@@ -26,6 +37,11 @@ CREATE TABLE IF NOT EXISTS task_results(
 );
 CREATE INDEX IF NOT EXISTS task_results_agent ON task_results(agent_id,commit_seq,result_id);
 CREATE INDEX IF NOT EXISTS inbox_task_result_ready ON inbox_events(agent_id,kind,consumed,event_id);
+-- Native results in arrival (rowid) order: the ready page seeks from its
+-- low-water mark instead of re-deciding the whole history every 250 ms. Its
+-- WHERE must stay textually implied by the page's kind/source terms.
+CREATE INDEX IF NOT EXISTS inbox_native_results ON inbox_events(agent_id)
+ WHERE kind='task_result' AND source='native-child';
 -- The native dispatcher scans live tasks four times a second while `tasks`
 -- keeps every historical row; this index holds only the live ones, in scan
 -- order. Its WHERE must stay textually identical to the scans' status term.
@@ -2100,33 +2116,66 @@ impl Store {
         agent_id: EntityId,
         limit: usize,
     ) -> Result<Vec<(EntityId, String)>> {
+        Ok(self.ready_native_result_page(agent_id, None, limit)?.0)
+    }
+
+    /// One page of ready native results at or after `cursor`.
+    ///
+    /// A result is ready while its effective disposition on the head's lineage
+    /// (the nearest branch that disposed it, as in the durable inbox drain) is
+    /// absent or deferred. A terminal disposition is never reverted on that
+    /// lineage, so every row before the oldest still-ready one stays settled:
+    /// the returned cursor is that low-water mark, valid only for the same
+    /// head branch, and a consumer polling four times a second reads from it
+    /// instead of re-deciding every result this subject ever received.
+    pub fn ready_native_result_page(
+        &self,
+        agent_id: EntityId,
+        cursor: Option<&NativeResultCursor>,
+        limit: usize,
+    ) -> Result<NativeResultPage> {
         let conn = self.ledger.conn.lock();
-        let pending_disposition = crate::input_disposition::pending_disposition_sql("d.disposition");
-        let sql = format!(
-            "SELECT i.event_id,i.data FROM inbox_events i
-             JOIN subject_branch_heads h ON h.agent_id=i.agent_id
-             LEFT JOIN subject_event_dispositions d
-               ON d.branch_id=h.branch_id AND d.event_id=i.event_id
-             WHERE i.agent_id=?1 AND i.kind='task_result' AND i.source='native-child'
-               AND {pending_disposition}
-             ORDER BY i.rowid LIMIT ?2"
-        );
-        let mut query = conn.prepare(
-            &sql,
-        )?;
-        let rows = query
-            .query_map(params![agent_id.to_string(), limit as i64], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        let Some(branch_id) = conn
+            .query_row(
+                "SELECT branch_id FROM subject_branch_heads WHERE agent_id=?1",
+                [agent_id.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            return Ok((Vec::new(), None));
+        };
+        let floor = cursor
+            .filter(|cursor| cursor.branch_id == branch_id)
+            .map_or(0, |cursor| cursor.floor);
+        let sql = ready_native_page_sql();
+        let rows = conn
+            .prepare_cached(&sql)?
+            .query_map(params![agent_id.to_string(), branch_id, floor, limit as i64], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows.into_iter()
-            .map(|(event_id, data)| {
+        // With nothing ready, everything up to the newest result is settled.
+        // The same connection lock admits no result between these reads.
+        let floor = match rows.first() {
+            Some((rowid, _, _)) => *rowid,
+            None => conn.query_row(
+                "SELECT COALESCE(MAX(rowid),-1)+1 FROM inbox_events
+                 WHERE agent_id=?1 AND kind='task_result' AND source='native-child'",
+                [agent_id.to_string()],
+                |row| row.get::<_, i64>(0),
+            )?.max(floor),
+        };
+        let rows = rows
+            .into_iter()
+            .map(|(_, event_id, data)| {
                 let event_id = event_id
                     .parse::<EntityId>()
                     .map_err(|error| anyhow::anyhow!("result event identity is not an id: {error}"))?;
                 Ok((event_id, data))
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        Ok((rows, Some(NativeResultCursor { branch_id, floor })))
     }
 
     /// Durable ready results, decoded strictly.
@@ -2595,6 +2644,32 @@ fn child_log(tx: &Transaction<'_>, store: &Store, commit: CommitRef, count: i64)
     Ok(())
 }
 
+/// Ready native results of one agent on one head lineage, from a rowid floor.
+/// Parameters: agent, head branch, floor rowid, limit.
+fn ready_native_page_sql() -> String {
+    let pending = crate::input_disposition::pending_disposition_sql("d.disposition");
+    format!(
+        "WITH RECURSIVE lineage(branch_id, depth) AS (
+             SELECT ?2, 0
+             UNION ALL
+             SELECT f.parent_branch_id, l.depth + 1
+             FROM subject_branch_forks f
+             JOIN lineage l ON f.branch_id = l.branch_id
+             WHERE l.depth < 64
+         )
+         SELECT i.rowid,i.event_id,i.data FROM inbox_events i
+         WHERE i.agent_id=?1 AND i.kind='task_result' AND i.source='native-child'
+           AND i.rowid>=?3
+           AND COALESCE((
+               SELECT {pending} FROM subject_event_dispositions d
+               JOIN lineage l ON l.branch_id=d.branch_id
+               WHERE d.event_id=i.event_id
+               ORDER BY l.depth LIMIT 1
+           ), 1)
+         ORDER BY i.rowid LIMIT ?4"
+    )
+}
+
 fn storage_failure(error: &anyhow::Error) -> bool {
     error.is::<rusqlite::Error>() || error.is::<serde_json::Error>()
 }
@@ -2657,5 +2732,11 @@ mod dispatch_index_tests {
                AND json_extract(data,'$.background')=0
                AND json_extract(data,'$.state.status')!='terminal' LIMIT 1", params!["t"]);
         assert!(child.iter().any(|detail| detail.contains("tasks_owner_task")), "{child:?}");
+        // The ready-result page seeks native results from its floor in rowid
+        // order instead of walking every inbox row of the agent. (Its only
+        // sort is the per-row nearest-lineage pick over at most 65 branches.)
+        let ready = plan(&conn, &super::ready_native_page_sql(), params!["", "", 0, 64]);
+        assert!(ready.first().is_some_and(|detail|
+            detail.starts_with("SEARCH i USING INDEX inbox_native_results (agent_id=? AND rowid>?)")), "{ready:?}");
     }
 }
