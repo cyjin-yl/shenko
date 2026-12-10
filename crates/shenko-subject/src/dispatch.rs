@@ -23,6 +23,9 @@ pub async fn run_committed_dispatcher(
     // One bounded due-page coordinate; durable inbox identity/disposition
     // replaces an ever-growing in-memory set of every wake ever produced.
     let mut wake_cursor = None;
+    // Low-water mark of ready native results on the current head branch:
+    // settled history is not re-decided on every pass.
+    let mut native_cursor = None;
     loop {
         tokio::select! { biased;
             _=cancel.cancelled()=>return Ok(()),
@@ -50,7 +53,9 @@ pub async fn run_committed_dispatcher(
                     // With no subject model, results stay durable for the later
                     // subject to consume. Do not fill an undrained in-memory inbox.
                     if let Some(task_result_tx) = task_result_tx.as_ref() {
-                        let ready = store.ready_native_result_rows(agent_id, 64)?;
+                        let (ready, cursor) =
+                            store.ready_native_result_page(agent_id, native_cursor.as_ref(), 64)?;
+                        native_cursor = cursor;
                         let ready_ids: HashSet<_> =
                             ready.iter().map(|(result_id, _)| *result_id).collect();
                         delivered.retain(|id| ready_ids.contains(id));
