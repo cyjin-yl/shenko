@@ -377,10 +377,10 @@ impl WindowLedger {
     /// step; its body carries every call state of the branch, so it is
     /// decoded once per head identity instead of once per read.
     pub fn current(&self) -> Result<Arc<CommittedWindow>, StorageError> {
-        if let Some(id) = self.log.head_id()? {
-            if let Some(head) = self.head.lock().as_ref().filter(|head| head.id == id) {
-                return Ok(Arc::clone(head));
-            }
+        if let Some(id) = self.log.head_id()?
+            && let Some(head) = self.head.lock().as_ref().filter(|head| head.id == id)
+        {
+            return Ok(Arc::clone(head));
         }
         let head = Arc::new(self.log.head()?);
         *self.head.lock() = Some(Arc::clone(&head));
