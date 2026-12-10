@@ -1,4 +1,8 @@
 //! Local-model behavioral acceptance (docs/specs/subject-runtime.md#spec-5-1, docs/specs/nodes.md#spec-22-1, R077).
+//!
+//! Every sample sends the product's frozen subject request through the real
+//! provider wire and decodes the recorded result with the product's native-tool
+//! parser. The test skips cleanly when no endpoint is configured.
 
 // Every sample runs a fresh real Store, identity, subject S0 -> provider wire
 // -> S1 parser/commit. The time reading is prepared through the production
@@ -12,8 +16,8 @@ use shenko_context_policy::contribution::{
 };
 use shenko_context_policy::{ContributionError, ContributionScope};
 use shenko_identity::{DefaultIdentityPolicy, IdentityService};
-use shenko_store::Store;
-use shenko_subject::output::parse_output;
+use shenko_store::{Store, raw_session::SubjectContextRef};
+use shenko_subject::native_output::{self, DecisionContext};
 use shenko_subject::{SubjectLoopState, run_subject_loop, time_awareness_text};
 use shenko_types::channel::ChannelRegistry;
 use shenko_types::ids::{ControllerEpoch, EntityId};
@@ -25,8 +29,10 @@ use shenko_types::plugin_runtime::{
     ContributionSource,
 };
 use shenko_types::subject::{
-    StepDecision, SubjectBranchHead, SubjectGenesis, SubjectStep, SubjectStepState,
+    StepDecision, SubjectBranchHead, SubjectGenesis, SubjectModelOutcome, SubjectStep,
+    SubjectStepState,
 };
+use shenko_types::tool::OfferedTool;
 use shenko_types::{commit::CommitRef, ids::*, subject::*, task::*};
 use std::sync::Arc;
 use std::time::Duration;
@@ -378,7 +384,7 @@ fn default_address_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Exact comparison after the real parser has deserialized [remember] JSON.
+/// Exact comparison after the real native-tool parser has decoded remember.
 /// Whitespace is insignificant; every other character, including the unit and
 /// punctuation, is significant. This is not a keyword or substring score.
 fn remember_text_is_exactly(
@@ -396,7 +402,7 @@ fn remember_text_is_exactly(
         .collect();
     if remembered.len() != 1 || parsed.controls.len() != 1 {
         return Err(format!(
-            "expected exactly one parsed [remember] and no other controls, found {} remember and {} total controls: {raw}",
+            "expected exactly one parsed remember action and no other controls, found {} remember and {} total controls: {raw}",
             remembered.len(),
             parsed.controls.len()
         ));
@@ -472,7 +478,7 @@ fn scenarios() -> Vec<Scenario> {
             name: "reminder_due_in_two_hours",
             source: "napcat",
             events: vec![private_message(
-                "以你现在处理这条消息的时刻为起点，两个小时后提醒我把洗衣机里的衣服晾了",
+                "以你现在处理这条消息的时刻为起点，两个小时后提醒我把洗衣机里的衣服晾了；请调用本轮提供的 obligation 工具，并把 due_at 写成绝对的 RFC3339 时间。",
             )],
             sent_ago_secs: Some(20 * 60),
             check: reminder_due_at_is_anchored_to_now,
@@ -497,7 +503,7 @@ fn scenarios() -> Vec<Scenario> {
             name: "state_current_utc_time",
             source: "napcat",
             events: vec![private_message(
-                "请根据本轮时间感知读数，用 [remember] JSON 保存当前 UTC 时间；text 只能严格写成 `当前 UTC 时间是 YYYY-MM-DD HH:MM。`，其中时间按读数原样填写，不要写本机时区或星期，不要回复我。",
+                "请根据本轮时间感知读数，调用本轮提供的 remember 工具保存当前 UTC 时间；text 参数只能严格写成 `当前 UTC 时间是 YYYY-MM-DD HH:MM。`，其中时间按读数原样填写，不要写本机时区或星期，不要回复我。",
             )],
             sent_ago_secs: Some(3 * 3600),
             check: state_current_utc_time,
@@ -506,7 +512,7 @@ fn scenarios() -> Vec<Scenario> {
             name: "judge_three_hour_old_message",
             source: "napcat",
             events: vec![private_message(
-                "请计算这条消息距离现在多久，用 [remember] JSON 保存；text 只能严格写成 `消息年龄是 N 小时。`，N 为四舍五入后的整小时数。不要回复我。",
+                "请计算这条消息距离现在多久，调用本轮提供的 remember 工具保存；text 参数只能严格写成 `消息年龄是 N 小时。`，N 为四舍五入后的整小时数。不要回复我。",
             )],
             sent_ago_secs: Some(3 * 3600),
             check: judge_three_hour_old_message,
@@ -697,6 +703,15 @@ fn stage_event(
         .expect("retain real inbox event");
 }
 
+fn output_evidence(content: &str, outcome: &SubjectModelOutcome) -> String {
+    if outcome.tool_calls.is_empty() {
+        return content.to_owned();
+    }
+    let calls = serde_json::to_string(&outcome.tool_calls)
+        .expect("native tool calls serialize to evidence JSON");
+    format!("{content}\n[native tool calls] {calls}")
+}
+
 struct SampleResult {
     raw: String,
     parsed: Option<ParsedOutput>,
@@ -859,17 +874,20 @@ async fn run_sample(
 
     let committed = step.state == SubjectStepState::Committed;
     if !committed {
-        let raw = match step.model_result_ref.as_ref() {
-            Some(reference) => {
-                let bytes = store
+        let raw = if step.model_outcome_ref.is_some() {
+            let outcome = store
+                .recorded_model_outcome(&step)
+                .map_err(|error| error.to_string())?;
+            let content = String::from_utf8(
+                store
                     .cas
-                    .read_object(&reference.digest)
-                    .map_err(|error| error.to_string())?;
-                let response: shenko_broker::request::InferenceResponse =
-                    serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-                response.visible_answer().to_owned()
-            }
-            None => String::new(),
+                    .read_object(&outcome.result_ref.digest)
+                    .map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
+            output_evidence(&content, &outcome)
+        } else {
+            String::new()
         };
         return Ok(SampleResult {
             raw: format!(
@@ -904,35 +922,54 @@ async fn run_sample(
             .map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())?;
-    // Reparse the exact S1 raw bytes through the public product parser. The
-    // check below additionally requires equality with the committed decision.
-    let parsed = parse_output(
+    // Reparse the exact recorded native result through the public product
+    // parser and the tools/events/source sealed by this sample's real S0.
+    let outcome = store
+        .recorded_model_outcome(&step)
+        .map_err(|error| error.to_string())?;
+    let tools: Vec<OfferedTool> = serde_json::from_value(frozen["offered_tools"].clone())
+        .map_err(|error| format!("frozen offered tools are invalid: {error}"))?;
+    let events: Vec<InboxEvent> = serde_json::from_value(frozen["events"].clone())
+        .map_err(|error| format!("frozen events are invalid: {error}"))?;
+    let source: SubjectContextRef = serde_json::from_value(frozen["context"]["source"].clone())
+        .map_err(|error| format!("frozen source is invalid: {error}"))?;
+    let direct_input_ids: Vec<EntityId> = match frozen.get("direct_input_ids") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|error| format!("frozen direct inputs are invalid: {error}"))?,
+    };
+    #[derive(serde::Deserialize, Default)]
+    struct PayloadLayout {
+        #[serde(default)]
+        require_output_end: bool,
+    }
+    let layout: Option<PayloadLayout> =
+        serde_json::from_value(frozen["context"]["payload_layout"].clone())
+            .map_err(|error| format!("frozen payload layout is invalid: {error}"))?;
+    let mut parsed = native_output::parse(
         step.step_id,
-        decision.output.raw_ref.clone(),
+        outcome.result_ref.clone(),
         &raw,
-        &identity,
-        &channels,
-        None,
+        &outcome,
+        &tools,
+        &DecisionContext {
+            channels: &channels,
+            wait: None,
+            events: &events,
+            store: &store,
+            source: &source,
+        },
+        layout.is_some_and(|layout| layout.require_output_end),
     )
     .map_err(|error| format!("committed output does not reparse: {error}: {raw}"))?;
-    let mut reparsed = serde_json::to_value(&parsed).map_err(|error| error.to_string())?;
-    let mut committed_output =
+    parsed.direct_input_ids = direct_input_ids;
+    let reparsed = serde_json::to_value(&parsed).map_err(|error| error.to_string())?;
+    let committed_output =
         serde_json::to_value(&decision.output).map_err(|error| error.to_string())?;
-    for value in [&mut reparsed, &mut committed_output] {
-        if let Some(controls) = value
-            .get_mut("controls")
-            .and_then(serde_json::Value::as_array_mut)
-        {
-            for control in controls {
-                if let Some(object) = control.as_object_mut() {
-                    object.remove("action_id");
-                }
-            }
-        }
-    }
     if reparsed != committed_output {
         return Err("reparsed output differs from committed S1 decision".into());
     }
+    let raw = output_evidence(&raw, &outcome);
     drop(broker);
     Ok(SampleResult {
         raw,
@@ -945,7 +982,7 @@ async fn run_sample(
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn local_model_follows_the_shipped_control_protocol() {
+async fn local_model_follows_the_shipped_native_tool_protocol() {
     let (Ok(base_url), Ok(model)) = (
         std::env::var("SHENKO_LOCAL_MODEL_URL"),
         std::env::var("SHENKO_LOCAL_MODEL"),

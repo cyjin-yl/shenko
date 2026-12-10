@@ -359,24 +359,34 @@ async fn serve(
             .lock()
             .map_err(|_| anyhow::anyhow!("stub body log poisoned"))?
             .push(body.clone());
-        let thought = scripted_reply(&body, known);
+        let (thought, calls) = scripted_decision(&body, known);
         let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         let usage = json!({"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2});
+        let finish = if calls.is_empty() { "stop" } else { "tool_calls" };
         if request["stream"] == true {
             let chunk = |delta: Value, finish: Value| {
                 json!({"id": "notice-ingress", "object": "chat.completion.chunk", "created": 0,
                     "model": MODEL, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
             };
-            let mut last = chunk(json!({}), json!("stop"));
+            let mut last = chunk(json!({}), json!(finish));
             last["usage"] = usage;
+            let mut delta = json!({"role": "assistant", "content": thought});
+            if !calls.is_empty() {
+                delta["tool_calls"] = Value::Array(calls
+                    .iter()
+                    .enumerate()
+                    .map(|(index, call)| {
+                        let mut call = call.clone();
+                        call["index"] = json!(index);
+                        call
+                    })
+                    .collect::<Vec<Value>>());
+            }
             (
                 "text/event-stream",
                 format!(
                     "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
-                    chunk(
-                        json!({"role": "assistant", "content": thought}),
-                        Value::Null
-                    ),
+                    chunk(delta, Value::Null),
                     last
                 ),
             )
@@ -385,8 +395,8 @@ async fn serve(
                 "application/json",
                 json!({"id": "notice-ingress", "object": "chat.completion", "created": 0,
                     "model": MODEL, "choices": [{"index": 0,
-                        "message": {"role": "assistant", "content": thought},
-                        "finish_reason": "stop"}], "usage": usage})
+                        "message": {"role": "assistant", "content": thought, "tool_calls": calls},
+                        "finish_reason": finish}], "usage": usage})
                 .to_string(),
             )
         }
@@ -409,7 +419,7 @@ async fn serve(
 /// message the conversation named, unless its own input says that message no
 /// longer exists. It disposes of exactly the events the runtime staged for
 /// this turn, and it stays silent when the runtime staged none.
-fn scripted_reply(body: &[u8], known: &Mutex<BTreeSet<EntityId>>) -> String {
+fn scripted_decision(body: &[u8], known: &Mutex<BTreeSet<EntityId>>) -> (String, Vec<Value>) {
     let request: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let admitted = known.lock().map(|known| known.clone()).unwrap_or_default();
     let staged: BTreeSet<EntityId> = staged_event_ids(&request)
@@ -423,18 +433,35 @@ fn scripted_reply(body: &[u8], known: &Mutex<BTreeSet<EntityId>>) -> String {
     } else {
         "[quote:901] "
     };
-    let mut reply = String::from("我先把群里刚发生的事记下来。\n");
+    let mut content = String::from("我先把群里刚发生的事记下来。\n");
+    let mut calls = Vec::new();
     for event in &staged {
-        reply.push_str(&format!(
-            "[dispose] {{\"event_id\":\"{event}\",\"disposition\":\"acknowledged\"}}\n"
-        ));
+        calls.push(json!({"id": format!("dispose-{event}"), "type": "function", "function": {
+            "name": "dispose",
+            "arguments": json!({"event_id": event, "disposition": "acknowledged"}).to_string()}}));
     }
     if !staged.is_empty() {
-        reply.push_str(&format!(
-            "[reply:group:{GROUP}] {quote}收到，我按现在的情况回复。"
-        ));
+        // The group answer is one offered channel tool; its name is the
+        // provider name of the installed account that serves this audience.
+        let send = request["tools"]
+            .as_array()
+            .and_then(|tools| {
+                tools.iter().find_map(|tool| {
+                    let name = tool["function"]["name"].as_str()?;
+                    let audiences =
+                        tool["function"]["parameters"]["properties"]["audience"]["enum"].as_array()?;
+                    (name.starts_with("send_") && audiences.iter().any(|audience| audience == "group"))
+                        .then(|| name.to_owned())
+                })
+            })
+            .expect("the group send tool is offered");
+        let reply = format!("{quote}收到，我按现在的情况回复。");
+        content.push_str(&reply);
+        calls.push(json!({"id": "reply-group", "type": "function", "function": {
+            "name": send,
+            "arguments": json!({"audience": "group", "id": GROUP.to_string(), "text": reply}).to_string()}}));
     }
-    reply
+    (content, calls)
 }
 
 /// The event ids the runtime staged for the turn this request carries.

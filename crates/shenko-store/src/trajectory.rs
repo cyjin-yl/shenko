@@ -82,6 +82,10 @@ pub struct StepSystemPrompt {
     pub kind: String,
     pub label: String,
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inserted_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// One durable `runtime_error` fact recorded on the subject's raw session.
@@ -98,10 +102,20 @@ pub struct StepRuntimeError {
     pub extra: Option<Value>,
 }
 
+struct RecentStepRow {
+    commit_seq: i64,
+    number: u64,
+    id: String,
+    data: (String, i64, String, String, String, Option<String>),
+    offset: u64,
+}
+
 /// Full inspect projection for one subject step, assembled strictly from durable
 /// ledger rows and CAS objects (zero fabrication; reasoning kept separate from prose).
 #[derive(Debug, Clone, Serialize)]
 pub struct StepInspect {
+    #[serde(flatten)]
+    pub origin: crate::output_parts::OutputOrigin,
     pub step_id: String,
     pub branch_id: String,
     pub step_no: u64,
@@ -502,6 +516,35 @@ impl Store {
         }
     }
 
+    /// Durable change coordinates used by live readers. Read only row revisions;
+    /// expanding task results and channel conversations belongs to their views.
+    pub fn trajectory_revision(&self, agent_id: EntityId) -> Result<[i64; 6]> {
+        let conn = self.ledger.conn.lock();
+        let revisions = conn.query_row(
+            "SELECT (SELECT COALESCE(MAX(updated_commit_seq),0) FROM tasks WHERE json_extract(data,'$.agent_id')=?1),
+                    (SELECT COALESCE(MAX(updated_seq),0) FROM subject_intents WHERE agent_id=?1),
+                    (SELECT COALESCE(MAX(commit_seq),0) FROM task_results WHERE agent_id=?1),
+                    (SELECT COALESCE(MAX(e.rowid),0) FROM session_events e JOIN raw_sessions r USING(session_id)
+                     WHERE r.agent_id=?1 AND e.event_type='user'),
+                    (SELECT COALESCE(MAX(e.updated_commit_seq),0) FROM evidence_receipts e JOIN subject_intents i
+                     ON i.intent_id=e.operation_id WHERE i.agent_id=?1 AND i.kind='publication'),
+                    (SELECT COALESCE(MAX(updated_commit_seq),0) FROM subject_branch_heads WHERE agent_id=?1)",
+            [agent_id.to_string()], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?]),
+        )?;
+        Ok(revisions)
+    }
+
+    /// 这项坐标只随本主体的新渠道收件前进，消费和 S0 暂存无关。
+    pub fn conversation_inbox_revision(&self, agent_id: EntityId) -> Result<i64> {
+        let conn = self.ledger.conn.lock();
+        Ok(conn.query_row(
+            "SELECT COALESCE((SELECT rowid FROM inbox_events WHERE agent_id=?1
+             AND kind IN ('message','media_priority') AND json_type(data,'$.payload.reply_target')='object'
+             ORDER BY rowid DESC LIMIT 1),0)",
+            [agent_id.to_string()], |row| row.get(0),
+        )?)
+    }
+
     /// Recent tasks with their parent and creating step, newest first.
     pub fn list_task_summaries(&self, agent_id: EntityId, limit: usize) -> Result<Vec<TaskSummary>> {
         let rows = {
@@ -663,7 +706,8 @@ impl Store {
         let row: Option<(String, String, Option<String>)> = conn
             .query_row(
                 "SELECT s.created_at, s.state, \
-                    (SELECT cl.created_at FROM commit_log cl WHERE cl.seq = s.updated_commit_seq LIMIT 1) \
+                    (SELECT cl.created_at FROM commit_log cl WHERE cl.seq=json_extract(s.data,'$.commit_ref.seq') \
+                         AND cl.ledger_id=json_extract(s.data,'$.commit_ref.ledger_id') LIMIT 1) \
                  FROM subject_steps s WHERE s.step_id = ?1",
                 [step_id.to_string()],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -674,7 +718,7 @@ impl Store {
             Some((created_at, state, commit_at)) => {
                 let created = utc_timestamp(&created_at)?;
                 let committed = if state == "committed" {
-                    commit_at.as_deref().map(utc_timestamp).transpose()?.or_else(|| Some(created.clone()))
+                    commit_at.as_deref().map(utc_timestamp).transpose()?
                 } else {
                     None
                 };
@@ -701,7 +745,8 @@ impl Store {
             let Some(raw) = conn
                 .query_row(
                     "SELECT s.branch_id, s.step_no, s.state, s.data, s.created_at, \
-                        (SELECT cl.created_at FROM commit_log cl WHERE cl.seq = s.updated_commit_seq LIMIT 1) \
+                        (SELECT cl.created_at FROM commit_log cl WHERE cl.seq=json_extract(s.data,'$.commit_ref.seq') \
+                         AND cl.ledger_id=json_extract(s.data,'$.commit_ref.ledger_id') LIMIT 1) \
                      FROM subject_steps s WHERE s.step_id=?1",
                     [step_id.to_string()],
                     |r| {
@@ -725,13 +770,29 @@ impl Store {
             };
             (raw, segment.cumulative_step_offset)
         };
-        Ok(Some(self.build_step_inspect(row, offset)?))
+        Ok(Some(self.build_step_inspect(agent_id, row, offset)?))
     }
 
-    /// Recent subject steps across the active branch lineage, newest first,
-    /// carrying persisted timestamps, verbatim reasoning, S0 inputs/prompts,
-    /// and runtime errors.
+    /// Recent subject steps across the active lineage with full inspect detail.
     pub fn list_step_inspects(&self, agent_id: EntityId, limit: usize) -> Result<Vec<StepInspect>> {
+        self.recent_step_rows(agent_id, limit)?.into_iter()
+            .map(|row| self.build_step_inspect(agent_id, row.data, row.offset)).collect()
+    }
+
+    /// Timeline chronology uses only ledger positions and timestamps. No CAS material is read.
+    pub fn list_step_chronology(&self, agent_id: EntityId, limit: usize) -> Result<Vec<Value>> {
+        self.recent_step_rows(agent_id, limit)?.into_iter().map(|row| {
+            let (branch, step_no, state, _, created, committed) = row.data;
+            let created = utc_timestamp(&created)?;
+            let committed = if state == "committed" {
+                committed.as_deref().map(utc_timestamp).transpose()?
+            } else { None };
+            Ok(serde_json::json!({"step_id": row.id, "branch_id": branch, "step_no": step_no,
+                "cumulative_step_no": row.number, "state": state, "created_at": created, "committed_at": committed}))
+        }).collect()
+    }
+
+    fn recent_step_rows(&self, agent_id: EntityId, limit: usize) -> Result<Vec<RecentStepRow>> {
         let limit = limit.clamp(1, 200);
         let rows = {
             let conn = self.ledger.conn.lock();
@@ -750,7 +811,8 @@ impl Store {
             for segment in &lineage {
                 let mut stmt = conn.prepare_cached(
                     "SELECT s.branch_id, s.step_no, s.state, s.data, s.created_at, \
-                        (SELECT cl.created_at FROM commit_log cl WHERE cl.seq = s.updated_commit_seq LIMIT 1), \
+                        (SELECT cl.created_at FROM commit_log cl WHERE cl.seq=json_extract(s.data,'$.commit_ref.seq') \
+                         AND cl.ledger_id=json_extract(s.data,'$.commit_ref.ledger_id') LIMIT 1), \
                         s.updated_commit_seq, s.step_id \
                      FROM subject_steps s \
                      WHERE s.branch_id=?1 \
@@ -782,16 +844,14 @@ impl Store {
                     {
                         continue;
                     }
-                    collected.push((commit_seq, offset.saturating_add(step_no), step_id, row, offset));
+                    collected.push(RecentStepRow { commit_seq, number: offset.saturating_add(step_no), id: step_id, data: row, offset });
                 }
             }
-            collected.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| b.2.cmp(&a.2)));
+            collected.sort_by(|a, b| (b.commit_seq, b.number, &b.id).cmp(&(a.commit_seq, a.number, &a.id)));
             collected.truncate(limit);
             collected
         };
-        rows.into_iter()
-            .map(|(_, _, _, row, offset)| self.build_step_inspect(row, offset))
-            .collect()
+        Ok(rows)
     }
 
     /// Recent durable `runtime_error` events across the subject's active branch lineage.
@@ -834,6 +894,7 @@ impl Store {
 
     fn build_step_inspect(
         &self,
+        agent_id: EntityId,
         row: (String, i64, String, String, String, Option<String>),
         cumulative_offset: u64,
     ) -> Result<StepInspect> {
@@ -847,7 +908,6 @@ impl Store {
                 .as_deref()
                 .map(utc_timestamp)
                 .transpose()?
-                .or_else(|| Some(created_at.clone()))
         } else {
             None
         };
@@ -887,13 +947,13 @@ impl Store {
         };
 
         // 3. Frozen S0 input -> external perturbations & system-injected prompts.
-        let (inputs, system_prompts) = step
-            .input_plan_ref
-            .as_ref()
-            .and_then(|reference| self.read_cas_verified(reference, 4 * 1024 * 1024))
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .map(|frozen| extract_step_s0_facts(&frozen))
-            .unwrap_or_default();
+        let (inputs, system_prompts) = match &step.input_plan_ref {
+            Some(reference) => {
+                let bytes = self.obligation_object_bytes(reference)?;
+                extract_step_s0_facts(serde_json::from_slice(&bytes)?)?
+            }
+            None => Default::default(),
+        };
 
         // 4. Runtime errors tied to this branch and step_no.
         let runtime_errors = {
@@ -915,6 +975,7 @@ impl Store {
         };
 
         Ok(StepInspect {
+            origin: self.step_output_origin(agent_id, &step)?,
             step_id: step.step_id.to_string(),
             branch_id,
             step_no,
@@ -1036,10 +1097,56 @@ fn parse_runtime_error(event_id: String, data: &str, created_at: &str) -> StepRu
     }
 }
 
-fn extract_step_s0_facts(frozen: &Value) -> (Vec<StepPerturbation>, Vec<StepSystemPrompt>) {
+mod historical_prompt;
+
+fn append_prompt_sections(output: &mut Vec<StepSystemPrompt>, kind: &str, label: &str, text: &str, source: Option<&Value>) {
+    use shenko_types::subject::SystemPromptSection;
+    let sections = source.and_then(|s| serde_json::from_value::<Vec<SystemPromptSection>>(s.clone()).ok());
+    let Some(sections) = sections.filter(|sections| SystemPromptSection::covers(sections, text)) else {
+        output.push(StepSystemPrompt { kind: kind.into(), label: label.into(), text: text.into(), inserted_by: None, reason: None });
+        return;
+    };
+    let mut start = 0;
+    for section in sections {
+        output.push(StepSystemPrompt { kind: kind.into(), label: section.label, inserted_by: Some(section.source),
+            text: text[start..section.end_byte].into(), reason: None });
+        start = section.end_byte;
+    }
+}
+
+// 只解码 Inspect 展示的消息。图片和长历史留在已核验的原件里。
+#[derive(Deserialize)]
+struct InspectInput<'a> {
+    #[serde(default)] schema_version: u32,
+    #[serde(default)] identity_provider_revision: String,
+    #[serde(default)] identity: Option<shenko_types::identity::IdentityProfile>,
+    #[serde(default)] obligations: Vec<shenko_types::subject::PendingObligation>,
+    #[serde(default)] events: Vec<Value>,
+    #[serde(default, borrow)] payload: InspectPayload<'a>,
+    #[serde(default)] context: InspectContext,
+    #[serde(default)] semantic_wait: Option<Value>,
+    #[serde(default)] contributions: Vec<Value>,
+}
+
+#[derive(Default, Deserialize)]
+struct InspectPayload<'a> {
+    #[serde(default)] system_prompt: String,
+    #[serde(default, borrow)] messages: Vec<&'a serde_json::value::RawValue>,
+}
+
+#[derive(Default, Deserialize)]
+struct InspectContext { payload_layout: Option<Value> }
+
+impl InspectPayload<'_> {
+    fn message(&self, index: u64) -> Result<Option<Value>> {
+        let raw = usize::try_from(index).ok().and_then(|index| self.messages.get(index));
+        Ok(raw.map(|raw| serde_json::from_str(raw.get())).transpose()?)
+    }
+}
+
+fn extract_step_s0_facts(frozen: InspectInput<'_>) -> Result<(Vec<StepPerturbation>, Vec<StepSystemPrompt>)> {
     let mut inputs = Vec::new();
-    if let Some(events) = frozen.get("events").and_then(Value::as_array) {
-        for event in events {
+    for event in &frozen.events {
             let event_id = event
                 .get("event_id")
                 .and_then(Value::as_str)
@@ -1115,60 +1222,65 @@ fn extract_step_s0_facts(frozen: &Value) -> (Vec<StepPerturbation>, Vec<StepSyst
                 raw,
             });
         }
-    }
 
     let mut system_prompts = Vec::new();
-    if let Some(sys) = frozen.pointer("/payload/system_prompt").and_then(Value::as_str)
-        && !sys.trim().is_empty()
-    {
-        system_prompts.push(StepSystemPrompt {
-            kind: "system_prompt".into(),
-            label: "System Prompt".into(),
-            text: sys.to_string(),
-        });
+    let sys = &frozen.payload.system_prompt;
+    if !sys.is_empty() {
+        let sections = frozen.context.payload_layout.as_ref().and_then(|layout| layout.get("system_sections"));
+        if sections.is_none() && (1..=16).contains(&frozen.schema_version) {
+            system_prompts = historical_prompt::sections(&frozen, &inputs);
+        } else {
+            append_prompt_sections(&mut system_prompts, "system_prompt", "系统提示", sys, sections);
+        }
     }
-    if let Some(messages) = frozen.pointer("/payload/messages").and_then(Value::as_array) {
-        // The final user message carries the S0 step context / idle continuation prompt.
-        if let Some(last_user) = messages
-            .iter()
-            .rev()
-            .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
-            && let Some(parts) = last_user.get("parts").and_then(Value::as_array)
+    // A selected chat message or a correction is not the runtime's own turn boundary.
+    if let Some(layout) = &frozen.context.payload_layout
+        && let Some(history) = layout.get("history_message_count").and_then(Value::as_u64)
+    {
+        let idle = layout.get("idle_message_count").and_then(Value::as_u64).unwrap_or(0);
+        let contributions = layout.get("contribution_message_count").and_then(Value::as_u64).unwrap_or(0);
+        let sections = layout.get("step_context_sections").filter(|value| value.as_array().is_some_and(|array| !array.is_empty()));
+        if let Some(sections) = sections
+            && let Some(index) = history.checked_add(idle)
+            && let Some(msg) = frozen.payload.message(index)?
+            && msg["role"] == "user"
+            && let Some(text) = msg.pointer("/parts/0/text").and_then(Value::as_str)
         {
-            let mut buf = String::new();
-            for part in parts {
-                if let Some(text) = part.get("text").and_then(Value::as_str) {
-                    if !buf.is_empty() {
-                        buf.push('\n');
-                    }
-                    buf.push_str(text);
-                }
-            }
-            if !buf.trim().is_empty() {
-                system_prompts.push(StepSystemPrompt {
-                    kind: "step_context".into(),
-                    label: "S0 Step Context".into(),
-                    text: buf,
-                });
+            append_prompt_sections(&mut system_prompts, "step_context", "本轮运行记录", text, Some(sections));
+        }
+        let section = if idle == 1 {
+            Some((history, "空闲续推", "shenko-subject · idle_perception"))
+        } else if layout.get("fresh_turn_boundary") == Some(&Value::Bool(true)) {
+            history.checked_add(u64::from(sections.is_some())).and_then(|i| i.checked_add(contributions)).map(|idx| (idx, "本轮结束边界", "shenko-subject · context_projection"))
+        } else { None };
+        if let Some((index, label, source)) = section
+            && let Some(msg) = frozen.payload.message(index)?
+            && msg.get("role").and_then(Value::as_str) == Some("user")
+            && let Some(parts) = msg.get("parts").and_then(Value::as_array)
+        {
+            let text = parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n");
+            if !text.is_empty() {
+                system_prompts.push(StepSystemPrompt { kind: "step_context".into(), label: label.into(),
+                    text, inserted_by: Some(source.into()), reason: None });
             }
         }
     }
-    if let Some(wait) = frozen.get("semantic_wait").filter(|v| !v.is_null())
+    if let Some(wait) = &frozen.semantic_wait
         && let Ok(pretty) = serde_json::to_string_pretty(wait)
     {
         system_prompts.push(StepSystemPrompt {
             kind: "semantic_wait".into(),
             label: "Semantic Wait".into(),
             text: pretty,
+            inserted_by: Some("Store · semantic_wait".into()), reason: None,
         });
     }
-    if let Some(contribs) = frozen.get("contributions").and_then(Value::as_array) {
-        for (idx, contrib) in contribs.iter().enumerate() {
-            let label = contrib
-                .get("producer")
-                .or_else(|| contrib.get("id"))
-                .and_then(Value::as_str)
-                .map(|s| format!("Contribution · {s}"))
+    for (idx, contrib) in frozen.contributions.iter().enumerate() {
+            let source = contrib.pointer("/source/plugin_id").and_then(Value::as_str)
+                .zip(contrib.pointer("/source/plugin_version").and_then(Value::as_str))
+                .map(|(id, version)| format!("{id}@{version}"))
+                .or_else(|| contrib.get("producer").and_then(Value::as_str).map(str::to_owned));
+            let label = contrib.get("key").and_then(Value::as_str).map(str::to_owned)
                 .unwrap_or_else(|| format!("Contribution #{}", idx + 1));
             let text = contrib
                 .get("text")
@@ -1180,18 +1292,74 @@ fn extract_step_s0_facts(frozen: &Value) -> (Vec<StepPerturbation>, Vec<StepSyst
                 system_prompts.push(StepSystemPrompt {
                     kind: "contribution".into(),
                     label,
-                    text: truncate_chars(&text, 4000),
+                    text, inserted_by: source,
+                    reason: contrib.get("reason").and_then(Value::as_str).map(str::to_owned),
                 });
             }
+    }
+    Ok((inputs, system_prompts))
+}
+
+/// 渠道原消息中的顺序。UI 只接收已封存对象的引用，定位器由渠道插件持有。
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConversationPart {
+    Text { text: String },
+    Attachment { id: String, file: crate::web_attachment::WebAttachment },
+    Unavailable { id: String, name: String },
+}
+
+fn conversation_parts(store: &Store, envelope: &shenko_types::channel::ChannelEnvelope) -> Vec<ConversationPart> {
+    use shenko_types::channel::ChannelAttachment;
+    if envelope.attachments.is_empty() && envelope.content.segments.iter().all(|part| part.attachment_id.is_none()) {
+        return Vec::new();
+    }
+    let attachment_part = |id: &str, attachment: Option<&ChannelAttachment>| {
+        let name = attachment.and_then(|item| item.name.as_deref()).filter(|name| !name.is_empty()).unwrap_or(id).to_owned();
+        match attachment.and_then(|item| item.object.as_ref()) {
+            Some(object) => {
+                let mut media_type = crate::web_attachment::normalise_media_type(Some(&object.media_type));
+                if media_type == "application/octet-stream" {
+                    match store.cas.read_prefix(&object.digest, 32) {
+                        Ok(bytes) => {
+                            media_type = crate::web_attachment::raster_media_type(&bytes).map(str::to_owned)
+                                .unwrap_or_else(|| crate::web_attachment::normalise_media_type(attachment.and_then(|a| a.mime.as_deref())));
+                        }
+                        Err(_) => return ConversationPart::Unavailable { id: id.to_owned(), name },
+                    }
+                }
+                ConversationPart::Attachment { id: id.to_owned(), file: crate::web_attachment::WebAttachment {
+                    digest: object.digest.clone(), bytes: object.bytes, name, media_type,
+                } }
+            }
+            None => ConversationPart::Unavailable { id: id.to_owned(), name },
+        }
+    };
+    let mut parts = Vec::new();
+    let mut referenced = std::collections::HashSet::new();
+    for segment in &envelope.content.segments {
+        if let Some(id) = segment.attachment_id.as_deref() {
+            referenced.insert(id);
+            parts.push(attachment_part(id, envelope.attachments.iter().find(|item| item.attachment_id == id)));
+        } else if let Some(text) = segment.text.as_ref().filter(|text| !text.is_empty()) {
+            parts.push(ConversationPart::Text { text: text.clone() });
         }
     }
-    (inputs, system_prompts)
+    if envelope.content.segments.is_empty() && !envelope.content.text.is_empty() {
+        parts.push(ConversationPart::Text { text: envelope.content.text.clone() });
+    }
+    for item in &envelope.attachments {
+        if !referenced.contains(item.attachment_id.as_str()) {
+            parts.push(attachment_part(&item.attachment_id, Some(item)));
+        }
+    }
+    parts
 }
 
 /// One message of a channel conversation, from the subject's own records:
 /// an inbound event whose payload is a classified [`ChannelEnvelope`], or a
 /// committed publication the subject addressed to that audience. Threads are
-/// keyed by the reply audience (`account|kind|id`), the same identity a
+/// keyed by channel, account, tenant and reply audience, the same identity a
 /// publication target carries, so both directions meet in one thread.
 ///
 /// Every channel plugin reaches this view the same way: an IM platform, a
@@ -1202,6 +1370,7 @@ fn extract_step_s0_facts(frozen: &Value) -> (Vec<StepPerturbation>, Vec<StepSyst
 #[derive(Debug, Clone, Serialize)]
 pub struct ConversationMessage {
     pub thread_key: String,
+    pub audience_id: String,
     /// The plugin's human label for the audience, when it gave one.
     pub thread_label: Option<String>,
     pub thread_kind: String,
@@ -1218,6 +1387,8 @@ pub struct ConversationMessage {
     /// The sender holds an owner-set administrative grant on this channel.
     pub sender_admin: bool,
     pub text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<ConversationPart>,
     /// When the platform says an inbound line happened; for a publication,
     /// the receipt observation, recorded task creation, or deciding step time.
     pub at: Option<String>,
@@ -1237,7 +1408,7 @@ struct PublicationRow {
 impl Store {
     /// The subject's recent channel conversation messages, oldest first.
     ///
-    /// Publications keep their most recent `limit` rows. Staged inputs are
+    /// Publications keep their most recent `limit` rows. Original inputs are
     /// scanned newest first until `limit` unique, classified messages with a
     /// reply audience have been admitted, or the history is exhausted. An
     /// own-account line that echoes a publication in that window is omitted
@@ -1276,10 +1447,11 @@ impl Store {
         };
 
         let mut out = Vec::new();
-        let mut published_targets: std::collections::HashMap<
-            String,
-            Vec<shenko_types::output::PublicationTarget>,
-        > = std::collections::HashMap::new();
+        // 平台的 ID 和账号都可以含分隔符，以结构化元组作为可逆的键。
+        let thread_key = |channel: &str, account: &str, tenant: Option<&str>, kind: &str, id: &str| {
+            serde_json::to_string(&(channel, account, tenant, kind, id))
+        };
+        let mut published_targets = std::collections::HashSet::new();
         for row in publications {
             let publication: shenko_types::subject::PublicationIntent =
                 serde_json::from_str(&row.payload)?;
@@ -1305,8 +1477,11 @@ impl Store {
                 None => row.recorded_at.as_deref().map(utc_timestamp).transpose()?,
             };
             let target = &publication.target;
+            let key = thread_key(&target.channel, &target.account, target.tenant.as_deref(), &target.kind, &target.id)?;
+            if let Some(provider_id) = provider_id { published_targets.insert((provider_id, key.clone())); }
             out.push(ConversationMessage {
-                thread_key: format!("{}|{}|{}", target.account, target.kind, target.id),
+                thread_key: key,
+                audience_id: target.id.clone(),
                 thread_label: None,
                 thread_kind: target.kind.clone(),
                 thread_shape: None,
@@ -1317,49 +1492,45 @@ impl Store {
                 sender_name: None,
                 sender_admin: false,
                 text: publication.content.clone(),
+                parts: Vec::new(),
                 at,
                 state: Some(row.state),
             });
-            if let Some(provider_id) = provider_id {
-                published_targets
-                    .entry(provider_id)
-                    .or_default()
-                    .push(publication.target);
-            }
         }
-        // A channel message is a staged input of the step that took it
-        // (`{"v":1,"inbox_event":…}`), not an `inbox_events` row. Deferred
-        // inputs can appear in many later steps. Stream the durable rows so
-        // neither those copies nor inapplicable inputs consume the window;
-        // retaining only admitted event ids bounds memory by the limit. The
-        // immutable owning raw session, not the envelope's channel account,
-        // determines which subject may read the input.
+        // 收件原件在 S0 之前就对会话可见。旧库可能只保留 raw session 中的暂存副本。
+        // 合并时只排序行坐标，按各自持久归属读取正文；两个表的 rowid 不能互相比较。
         let conn = self.ledger.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT json_extract(e.data,'$.inbox_event.event_id'), \
-                    json_extract(e.data,'$.inbox_event.payload') \
-             FROM session_events e \
-             WHERE e.event_type='user' \
-               AND json_extract(e.data,'$.inbox_event.kind')='message' \
-               AND EXISTS (SELECT 1 FROM raw_sessions r \
-                           WHERE r.session_id = e.session_id AND r.agent_id = ?1) \
-             ORDER BY e.rowid DESC",
+        let mut stmt = conn.prepare_cached(
+            "WITH arrivals(arrived, original, pos) AS (
+                SELECT i.created_at, 1, i.rowid FROM inbox_events i
+                WHERE i.agent_id=?1 AND i.kind IN ('message','media_priority')
+                  AND json_type(i.data,'$.payload.reply_target')='object'
+                UNION ALL
+                SELECT e.created_at, 0, e.rowid FROM session_events e JOIN raw_sessions r USING(session_id)
+                WHERE r.agent_id=?1 AND e.event_type='user'
+                  AND json_extract(e.data,'$.inbox_event.kind') IN ('message','media_priority')
+                  AND json_type(e.data,'$.inbox_event.payload.reply_target')='object'
+                  AND NOT EXISTS (SELECT 1 FROM inbox_events i WHERE i.agent_id=?1
+                    AND i.event_id=json_extract(e.data,'$.inbox_event.event_id')
+                    AND json_type(i.data,'$.payload.reply_target')='object')
+             ) SELECT original,pos FROM arrivals
+               ORDER BY julianday(arrived) DESC, original DESC, pos DESC",
         )?;
+        let mut admitted = conn.prepare_cached("SELECT event_id, json_extract(data,'$.payload') FROM inbox_events WHERE rowid=?1")?;
+        let mut staged = conn.prepare_cached("SELECT json_extract(data,'$.inbox_event.event_id'), json_extract(data,'$.inbox_event.payload') FROM session_events WHERE rowid=?1")?;
         let mut inbound = stmt.query([agent_key.as_str()])?;
         let mut seen = std::collections::HashSet::new();
         while seen.len() < limit {
             let Some(row) = inbound.next()? else {
                 break;
             };
-            let Some(event_id) = row.get::<_, Option<String>>(0)? else {
-                continue;
-            };
-            if seen.contains(&event_id) {
-                continue;
-            }
-            let Some(payload) = row.get::<_, Option<String>>(1)? else {
-                continue;
-            };
+            let original: bool = row.get(0)?;
+            let pos: i64 = row.get(1)?;
+            let source = if original { &mut admitted } else { &mut staged };
+            let (event_id, payload): (Option<String>, String) =
+                source.query_row([pos], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let Some(event_id) = event_id else { continue; };
+            if seen.contains(&event_id) { continue; }
             // Only classified envelopes carry a reply audience; other inputs
             // (the owner's web input, unclassified frames) are not channel threads.
             let Ok(envelope) = serde_json::from_str::<ChannelEnvelope>(&payload) else {
@@ -1368,23 +1539,15 @@ impl Store {
             let Some(target) = envelope.reply_target.as_ref() else {
                 continue;
             };
-            if envelope.actor.own_account == Some(true)
-                && published_targets
-                    .get(&envelope.message_id)
-                    .is_some_and(|targets| {
-                        targets.iter().any(|published| {
-                            published.channel == envelope.provider
-                                && published.account == target.account
-                                && published.kind == target.kind
-                                && published.id == target.id
-                        })
-                    })
+            let key = thread_key(&envelope.provider, &target.account, target.tenant.as_deref().or(envelope.tenant.as_deref()), &target.kind, &target.id)?;
+            if envelope.actor.own_account == Some(true) && published_targets.contains(&(envelope.message_id.clone(), key.clone()))
             {
                 continue;
             }
             seen.insert(event_id.clone());
             out.push(ConversationMessage {
-                thread_key: format!("{}|{}|{}", target.account, target.kind, target.id),
+                thread_key: key,
+                audience_id: target.id.clone(),
                 thread_label: Some(target.label.clone()).filter(|label| !label.is_empty()),
                 thread_kind: target.kind.clone(),
                 thread_shape: target.shape,
@@ -1403,6 +1566,7 @@ impl Store {
                     .or_else(|| envelope.actor.alias.clone()),
                 sender_admin: envelope.actor.role_grant_ref.is_some(),
                 text: envelope.content.text.clone(),
+                parts: conversation_parts(self, &envelope),
                 at: Some(
                     envelope
                         .occurred_at
@@ -1463,7 +1627,7 @@ mod tests {
         let decision = StepDecision {
             schema_version: crate::channel::DECISION_SCHEMA_VERSION, step_id,
             output: ParsedOutput {
-                schema_version: crate::channel::OUTPUT_SCHEMA_VERSION, step_id,
+                direct_input_ids: Vec::new(), schema_version: crate::channel::OUTPUT_SCHEMA_VERSION, step_id,
                 raw_ref: original.clone(), text: "PRIVATE_OTHER_OUTPUT".into(), controls: vec![],
             },
             identity_intent: None, input_plan_ref: original, model_result_ref: None,

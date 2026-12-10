@@ -140,7 +140,7 @@ impl SendReceipt {
 /// so a contact query can never reach `send_*` or another effectful action.
 /// The request is correlated by `echo` exactly like outbound sends; a missing
 /// response stays unknown, never an empty contact list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContactQuery {
     /// `get_login_info` — observed bot identity bound to this connection.
     LoginInfo,
@@ -154,6 +154,11 @@ pub enum ContactQuery {
     GroupMemberList { group_id: u64 },
     /// `get_group_member_info` — one exact member in one exact group.
     GroupMemberInfo { group_id: u64, user_id: u64, no_cache: bool },
+    /// 按平台消息 ID 读取原件，发送引用前检查其会话。
+    Message { message_id: serde_json::Number },
+    Recent { count: usize },
+    GroupHistory { group_id: u64, count: usize, message_seq: Option<u64> },
+    PrivateHistory { user_id: u64, count: usize, message_seq: Option<u64> },
 }
 
 impl ContactQuery {
@@ -167,8 +172,16 @@ impl ContactQuery {
         "get_group_member_info",
     ];
 
-    fn action(self) -> &'static str {
+    pub const CONVERSATION_ACTIONS: &'static [&'static str] = &[
+        "get_recent_contact", "get_group_msg_history", "get_friend_msg_history",
+    ];
+
+    pub(crate) fn action(&self) -> &'static str {
         match self {
+            Self::Message { .. } => "get_msg",
+            Self::Recent { .. } => "get_recent_contact",
+            Self::GroupHistory { .. } => "get_group_msg_history",
+            Self::PrivateHistory { .. } => "get_friend_msg_history",
             Self::LoginInfo => "get_login_info",
             Self::FriendList => "get_friend_list",
             Self::StrangerInfo { .. } => "get_stranger_info",
@@ -178,8 +191,17 @@ impl ContactQuery {
         }
     }
 
-    fn params(self) -> serde_json::Value {
+    pub(crate) fn params(self) -> serde_json::Value {
+        fn history(key: &str, peer: u64, count: usize, message_seq: Option<u64>) -> serde_json::Value {
+            let mut params = serde_json::json!({key: peer.to_string(), "count": count, "reverse_order": false});
+            if let Some(seq) = message_seq { params["message_seq"] = seq.to_string().into(); }
+            params
+        }
         match self {
+            Self::Message { message_id } => serde_json::json!({"message_id": message_id}),
+            Self::Recent { count } => serde_json::json!({"count": count}),
+            Self::GroupHistory { group_id, count, message_seq } => history("group_id", group_id, count, message_seq),
+            Self::PrivateHistory { user_id, count, message_seq } => history("user_id", user_id, count, message_seq),
             Self::LoginInfo | Self::FriendList | Self::GroupList => {
                 serde_json::Value::Null
             }

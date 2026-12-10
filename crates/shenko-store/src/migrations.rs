@@ -59,8 +59,10 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::context_windows::CONTEXT_WINDOWS_SCHEMA)?;
     ensure_column(conn, "context_window_scopes", "profile_digest", "TEXT")?;
     // Local per-request context preparation accounting. Additive and separate
-    // from immutable S0/S1 records; reopen reads the same bounded retry count.
+    // from immutable S0/S1 records; reopen reads the last admitted capacity.
     conn.execute_batch(crate::context_recompaction::CONTEXT_RECOMPACTION_SCHEMA)?;
+    ensure_column(conn, "subject_context_recompactions", "history_cap", "INTEGER")?;
+    ensure_column(conn, "subject_context_recompactions", "source_window", "TEXT")?;
     // Additive human-readable task title column preserving all existing task rows.
     ensure_column(conn, "tasks", "title", "TEXT")?;
     // Branch-journaled working notes: additive revision log.
@@ -1042,6 +1044,9 @@ CREATE TABLE IF NOT EXISTS inbox_events (
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_agent ON inbox_events(agent_id, consumed, created_at);
+-- 同一主体的有效渠道原件按隐式 rowid 排列，实时订阅只读末行。
+CREATE INDEX IF NOT EXISTS idx_channel_inbox_arrivals ON inbox_events(agent_id)
+    WHERE kind IN ('message','media_priority') AND json_type(data,'$.payload.reply_target')='object';
 "#;
 
 /// Memory-v2 tables: durable intent queue and supporting indexes.

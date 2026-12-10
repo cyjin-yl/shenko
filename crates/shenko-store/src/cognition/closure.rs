@@ -26,14 +26,12 @@ pub(crate) struct VerifiedInventoryClosure {
 }
 
 impl Store {
-    /// Return `(resolved_roots, declared_roots, external_digests, missing_external)`
-    /// in a single scan of `rows`, resolving each unique external digest in CAS
-    /// once so callers can avoid rescanning `rows` or re-stating `external`.
-    pub(crate) fn cognition_object_roots_detailed(
+    pub(crate) fn cognition_object_roots_detailed_filtered(
         &self,
         rows: &[CognitionRow],
+        include_row: impl Fn(&CognitionRow) -> bool,
     ) -> (Vec<ObjectRef>, Vec<ObjectRef>, Vec<Digest>, Vec<Digest>) {
-        let (declared, external) = declared_object_roots(rows);
+        let (declared, external) = declared_object_roots(rows.iter().filter(|row| include_row(row)));
         let mut resolved = declared.clone();
         let mut missing_external = Vec::new();
         let mut cache: HashMap<&Digest, Option<u64>> = HashMap::with_capacity(external.len());
@@ -208,10 +206,14 @@ impl Store {
     pub(crate) fn verify_declared_roots_against_verified(
         &self,
         manifest: &CognitionManifest,
-        verified_map: &HashMap<Digest, (u64, u8)>,
+        verified_map: &VerifiedObjectMap,
+        head: &shenko_types::subject::SubjectBranchHead,
     ) -> Vec<CognitionGap> {
         let listed: BTreeSet<&Digest> = manifest.objects.iter().map(|d| &d.digest).collect();
-        let (declared, _) = declared_object_roots(&manifest.rows);
+        // 按原操作封存的控制边界复查。历史行仍参与指纹，普通归档仍检查全部行。
+        let (declared, _) = declared_object_roots(manifest.rows.iter().filter(|row| {
+            !super::snapshot::historical_control_row(row, head.controller_epoch.0, Some(head.committed_at.seq.0))
+        }));
         let mut gaps = Vec::new();
         let mut seen_gap = HashSet::new();
         for object in declared {
@@ -271,8 +273,8 @@ impl Store {
 }
 
 /// Row schema supplies authority independently of an earlier opaque alias.
-fn declared_object_roots(rows: &[CognitionRow]) -> (Vec<ObjectRef>, Vec<Digest>) {
-    declared_text_object_roots(rows.iter().flat_map(|row| {
+fn declared_object_roots<'a>(rows: impl IntoIterator<Item = &'a CognitionRow>) -> (Vec<ObjectRef>, Vec<Digest>) {
+    declared_text_object_roots(rows.into_iter().flat_map(|row| {
         row.values.iter().filter_map(move |(name, value)| {
             value.as_deref().map(|value| (row.table.as_str(), name.as_str(), value))
         })

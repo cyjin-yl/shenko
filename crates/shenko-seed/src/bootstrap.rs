@@ -397,6 +397,11 @@ impl ModelProfile {
     /// Mirrors the real broker's provider precedence without reading or
     /// persisting credentials. Configured is not a successful probe.
     pub fn from_env() -> Self {
+        if std::env::var("SHENKO_PI_AI_BRIDGE_SCRIPT").is_ok_and(|value| !value.trim().is_empty()) {
+            let model = std::env::var("SHENKO_PI_AI_MODEL")
+                .or_else(|_| std::env::var("SHENKO_LOCAL_MODEL")).ok();
+            return Self { provider: Some("pi-ai".into()), model, configured: true, capacity: ModelCapacity::Unprobed };
+        }
         if std::env::var("SHENKO_USE_LOCAL_MODEL").as_deref() == Ok("1") {
             return Self {
                 provider: Some("local".into()),

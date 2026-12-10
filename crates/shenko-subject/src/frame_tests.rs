@@ -159,7 +159,7 @@ fn the_shipped_frame_seed_is_the_compiled_contract_verbatim() {
         .into_iter()
         .find(|package| package.unit_id == "subject.frame")
         .expect("the shipped seeds include subject.frame");
-    assert_eq!(seed.revision, "0.2.0");
+    assert_eq!(seed.revision, "0.3.0");
     assert_eq!(seed.body, super::SUBJECT_CONTRACT);
     assert!(
         seed.body.ends_with(

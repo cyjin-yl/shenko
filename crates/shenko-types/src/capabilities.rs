@@ -30,6 +30,9 @@ pub struct ChannelCapabilities {
     /// Structured rich text beyond plain text: the platform renders styled
     /// content rather than plain characters.
     pub rich_text: bool,
+    /// 渠道支持在发送参数中指定属于同一会话的原消息。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub message_reference: bool,
     /// Media on this channel: the platform carries images, files, voice and
     /// video, and the plugin can read what it receives.
     pub attachments: bool,

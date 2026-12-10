@@ -5,12 +5,12 @@
     "commit": "206da75b4772e676dde10ac4f171ce66b628afcf",
     "previous_reviewed_commit": "710a90df2ea57d9f93d7d09e43ebfb2b7b8e5057",
     "lock_sha256": "783eb0b2bf6ce16702aa10158825ae663902e8ff6a6d81ca6938a328cb6ef4e1",
-    "source_checkout": "/tmp/claude-0/-home-user/924776a1-933f-50e6-8c5c-5e8b48ee8c3a/scratchpad/webcheck1/proto-ui",
+    "source_checkout": "/__w/shenko/shenko/.ci/web/proto-ui",
     "build_receipt": {
       "script": "scripts/build/public-packages.mjs",
       "selected_package_count": 42,
-      "receipt_path": "/tmp/claude-0/-home-user/924776a1-933f-50e6-8c5c-5e8b48ee8c3a/scratchpad/webcheck1/upstream-build.json",
-      "receipt_sha256": "81bed365e8fe69a5f05a0f67e5b07757691014db89701b2bdadb78498ebd27c2"
+      "receipt_path": "/__w/shenko/shenko/.ci/web/upstream-build.json",
+      "receipt_sha256": "591603a794dca3a7b2b38c43a9d85590c3b3b7f383487a0aa9f708af421e8d3e"
     }
   },
   "packages": [
@@ -157,28 +157,28 @@
     "react": "19.3.1",
     "react_dom": "19.3.1"
   },
-  "web_root": "/tmp/claude-0/-home-user/924776a1-933f-50e6-8c5c-5e8b48ee8c3a/scratchpad/webcheck1/source/web",
-  "built_at": "2026-12-05T20:37:30.633Z",
+  "web_root": "/__w/shenko/shenko/.ci/web/source/web",
+  "built_at": "2026-12-10T09:43:21.433Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1417315,
-      "sha256": "59bf719f246708d1cf4653f631edc616ae3286770fdf2455f007c48fc436a653"
+      "bytes": 1432129,
+      "sha256": "56021ee00c0b1db50374dc88a8ae020978861a4d7858d810048e329cb71f301b"
     },
-    "chunks/chunk-GBBQMHPJ.js": {
-      "bytes": 84677,
-      "sha256": "97c1394ad1f2ed7055daf4c653b504abb0257a1d3705aa7e94e0f962fd15c6b0"
+    "chunks/chunk-G3LVLLSR.js": {
+      "bytes": 87130,
+      "sha256": "70dcacecead7e40c73d29974da1416db249bcc319d2be3c5af681aad5f3b99ef"
     },
-    "chunks/demo-controller-IAYF75VS.js": {
+    "chunks/demo-controller-URO5O6D3.js": {
       "bytes": 30612,
-      "sha256": "3a0c0a177274fb4a40c3fdcbd55d84ea98b6ccd166cc56c0e6cd8b7bee1f82f1"
+      "sha256": "e6d0e4c9216a7a017a172bbc1cb2f4effada78bdb15e06a6dddc9eaf39fc3648"
     },
     "app.css": {
-      "bytes": 112970,
-      "sha256": "3f8deb16be90283c50a6fc64b9b292cf9a35b7068b919b077b3b3ad348a77f62"
+      "bytes": 113730,
+      "sha256": "55bf0c349d7cc946d2a581267e34ea779209a3875617f328de8d3f7b3cfa7f55"
     },
     "proto-ui-style.css": {
       "bytes": 294,

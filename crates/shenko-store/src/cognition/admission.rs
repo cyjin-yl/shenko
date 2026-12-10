@@ -7,12 +7,13 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, anyhow, ensure};
 use shenko_types::ids::EntityId;
-use shenko_types::object::Digest;
 
 use crate::cognition_archive::{CognitionGap, CognitionManifest, CognitionRow};
 use crate::store::Store;
 
+use super::closure::VerifiedObjectMap;
 use super::rows::{TABLES, read_table, spec_for};
+use shenko_types::subject::SubjectBranchHead;
 use super::snapshot::fingerprint_of_manifest;
 
 impl Store {
@@ -30,15 +31,16 @@ impl Store {
     pub(crate) fn validate_control_manifest_with_verified(
         &self,
         manifest: &CognitionManifest,
-        verified_map: &HashMap<Digest, (u64, u8)>,
+        verified_map: &VerifiedObjectMap,
+        head: &SubjectBranchHead,
     ) -> Result<()> {
-        self.validate_control_manifest_inner(manifest, Some(verified_map))
+        self.validate_control_manifest_inner(manifest, Some((verified_map, head)))
     }
 
     fn validate_control_manifest_inner(
         &self,
         manifest: &CognitionManifest,
-        verified_map: Option<&HashMap<Digest, (u64, u8)>>,
+        verified_map: Option<(&VerifiedObjectMap, &SubjectBranchHead)>,
     ) -> Result<()> {
         ensure!(manifest.fingerprint == fingerprint_of_manifest(manifest), "control snapshot fingerprint differs");
         ensure!(manifest.files.is_empty() && manifest.file_origins.is_empty() && manifest.git_history.is_none(),
@@ -53,8 +55,8 @@ impl Store {
         gaps.extend(crate::media::media_recovery_gaps(&manifest.rows));
         gaps.extend(archive_membership_gaps(&manifest.rows));
         match verified_map {
-            Some(verified) if manifest.schema >= 13 => {
-                gaps.extend(self.verify_declared_roots_against_verified(manifest, verified));
+            Some((verified, head)) if manifest.schema >= 13 => {
+                gaps.extend(self.verify_declared_roots_against_verified(manifest, verified, head));
             }
             _ => gaps.extend(self.verify_manifest_closure(manifest)),
         }

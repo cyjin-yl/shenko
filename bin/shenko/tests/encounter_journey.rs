@@ -17,9 +17,9 @@
 //! pause`), so shutdown never interrupts a step's commit.
 //!
 //! The stub proves the wire and the durable path, never a model's behavior:
-//! its `[dispose]` line is scripted, because the shipped contract keeps an
-//! input `deferred` (and its ledger row unacknowledged) until the subject
-//! disposes of it explicitly.
+//! its native `dispose` tool calls are scripted, because the shipped contract
+//! keeps an input `deferred` (and its ledger row unacknowledged) until the
+//! subject disposes of it explicitly.
 //! The multicast port is never the product port, so a running Shenko on this
 //! host cannot hear the test and the test cannot hear it.
 #![cfg(unix)]
@@ -206,7 +206,13 @@ fn journey(root: &Path, observations: &mut Value) -> Result<()> {
         },
     )
     .with_context(|| log_tail(root, "phase-b"))?;
-    let thread_key = format!("encounter:{agent}|encounter|{identity}");
+    let thread_key = serde_json::to_string(&(
+        "encounter",
+        format!("encounter:{agent}"),
+        None::<String>,
+        "encounter",
+        identity.as_str(),
+    ))?;
     let conversation = wait_for(Duration::from_secs(60), "the encounter IM thread", || {
         let rows = encounter_messages(ui_port)?;
         Ok((!rows.is_empty()).then_some(rows))
@@ -370,6 +376,9 @@ fn start(
     command
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        // The endpoints surface keeps its private keys under the node's own
+        // config directory; a sanitized process has to name one.
+        .env("XDG_CONFIG_HOME", root.join("xdg-config"))
         .arg("--data-dir")
         .arg(data)
         .args(["--log", "info"])
@@ -427,6 +436,7 @@ fn control(root: &Path, data: &Path, arguments: &[&str], label: &str) -> Result<
     command
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("XDG_CONFIG_HOME", root.join("xdg-config"))
         .arg("--data-dir")
         .arg(data)
         .args(["--log", "warn", "runtime"])
@@ -620,18 +630,21 @@ fn walk_strings(value: &Value, out: &mut Vec<String>) {
     }
 }
 
-/// The stub's scripted answer: one plain thought, plus the explicit
-/// `[dispose]` control the shipped contract requires for each event staged in
-/// the current turn. Without it the product keeps the event deferred
-/// and its ledger row unacknowledged, as it should.
-fn scripted_reply(events: &BTreeSet<EntityId>) -> String {
-    let mut reply = STUB_THOUGHT.to_string();
-    for event in events {
-        reply.push_str(&format!(
-            "\n[dispose] {{\"event_id\":\"{event}\",\"disposition\":\"acknowledged\"}}"
-        ));
-    }
-    reply
+/// The stub's scripted answer: one plain thought, plus the explicit native
+/// `dispose` tool call the shipped contract requires for each event staged in
+/// the current turn. Without it the product keeps the event deferred and its
+/// ledger row unacknowledged, as it should.
+fn scripted_reply(events: &BTreeSet<EntityId>) -> (String, Vec<Value>) {
+    let calls = events
+        .iter()
+        .map(|event| {
+            json!({"id": format!("dispose-{event}"), "type": "function", "function": {
+                "name": "dispose",
+                "arguments": json!({"event_id": event, "disposition": "acknowledged"}).to_string()
+            }})
+        })
+        .collect();
+    (STUB_THOUGHT.to_string(), calls)
 }
 
 /// A loopback OpenAI-compatible stub. It answers model discovery, records
@@ -764,7 +777,8 @@ fn serve(mut stream: TcpStream, state: &StubState) -> Result<()> {
         let events = staged_events(&body);
         // Keep the subject's idle turns from spinning the host.
         thread::sleep(Duration::from_millis(200));
-        let thought = scripted_reply(&events);
+        let (thought, calls) = scripted_reply(&events);
+        let finish = if calls.is_empty() { "stop" } else { "tool_calls" };
         let streaming = serde_json::from_slice::<Value>(&body)
             .map(|request| request["stream"] == true)
             .unwrap_or(false);
@@ -774,21 +788,30 @@ fn serve(mut stream: TcpStream, state: &StubState) -> Result<()> {
                 json!({"id": "encounter-journey", "object": "chat.completion.chunk", "created": 0,
                     "model": MODEL, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
             };
-            let mut last = chunk(json!({}), json!("stop"));
+            let mut last = chunk(json!({}), json!(finish));
             last["usage"] = usage;
-            let events = format!(
+            let mut delta = json!({"role": "assistant", "content": thought});
+            if !calls.is_empty() {
+                delta["tool_calls"] = Value::Array(calls
+                    .iter()
+                    .enumerate()
+                    .map(|(index, call)| {
+                        let mut call = call.clone();
+                        call["index"] = json!(index);
+                        call
+                    })
+                    .collect::<Vec<_>>());
+            }
+            let response = format!(
                 "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
-                chunk(
-                    json!({"role": "assistant", "content": thought}),
-                    Value::Null
-                ),
+                chunk(delta, Value::Null),
                 last
             );
-            ("text/event-stream", events)
+            ("text/event-stream", response)
         } else {
             let completion = json!({"id": "encounter-journey", "object": "chat.completion", "created": 0,
-                "model": MODEL, "choices": [{"index": 0, "message": {"role": "assistant", "content": thought},
-                "finish_reason": "stop"}], "usage": usage});
+                "model": MODEL, "choices": [{"index": 0, "message": {"role": "assistant", "content": thought,
+                "tool_calls": calls}, "finish_reason": finish}], "usage": usage});
             ("application/json", completion.to_string())
         }
     } else {

@@ -295,6 +295,9 @@ impl Fixture {
             .env_clear()
             .current_dir(self.private())
             .env("PATH", self.path()?)
+            // The endpoints surface keeps its private keys under the node's
+            // own config directory; a sanitized process has to name one.
+            .env("XDG_CONFIG_HOME", self.private().join("xdg-config"))
             .env("LC_ALL", "C")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null");

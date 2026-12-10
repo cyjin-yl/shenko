@@ -3,8 +3,8 @@
 ## Why this exists
 
 Shenko 由**本地模型**驱动。一个行为即使有完整的 Rust 测试、正确的 SQLite 事务和
-正确的 parser，也可能在真实运行中不可用：模型可能从不输出控制行，可能把控制行缩进
-或用代码块包起来，也可能输出一个它根本无从得知的号码。测试通过只证明"代码按约定
+正确的 parser，也可能在真实运行中不可用：模型可能从不输出原生 tool call，可能填错工具参数，
+也可能输出一个它根本无从得知的号码。测试通过只证明"代码按约定
 执行"，**不证明模型会按约定行动**。
 
 所以对提示词、控制协议、事件投影这类会被模型读到的改动，验收对象是**真实本地模型
@@ -22,7 +22,7 @@ Shenko 由**本地模型**驱动。一个行为即使有完整的 Rust 测试、
 | 事件投影 | `shenko_subject::staged_message_text()`、`IDLE_CONTINUATION_PROMPT` |
 | 时间贡献 | `shenko_subject::time_awareness_text()`（enabled 条件经真实 `ContributionRegistry` 注入） |
 | 模型调用 | `shenko_broker::local_provider::LocalModelProvider`（真实 OpenAI wire） |
-| 输出判定 | `shenko_subject::output::parse_output()` |
+| 输出判定 | `shenko_subject::native_output::parse()`，与 S0 封存的实际 `offered_tools` 和 provider 原始调用一致 |
 
 任何一个组件改成测试内的复制品，都会让评测与产品分叉：产品改了提示词而评测仍用旧
 文案，就会给出假的绿灯。新增这类可见文本时，把它放进产品代码并导出，而不是写进测试。
@@ -84,7 +84,7 @@ Store/CAS，并写入 `plan.json`、每回合的 sealed input、原始模型输�
 证明：
 
 - 这份提示词 + 这份事件投影，在当前这个真实模型上，能让模型以声明的成功率产出可执行
-  的控制行（或在不该回复时保持思考）。
+  原生 tool call（或在不该回复时保持思考）。
 - 改动前后的成功率差异，可以直接作为提示词有效性的证据。
 
 不证明：

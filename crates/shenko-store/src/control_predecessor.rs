@@ -128,6 +128,41 @@ fn preparation_changed(
 }
 
 impl Store {
+    pub(crate) fn prepare_step_commit_predecessor_for_admission(
+        &self, head: &SubjectBranchHead, expected_steps: &[SubjectStep],
+    ) -> Result<ObjectRef, ShenkoError> {
+        let previous = match expected_steps {
+            [previous] => previous,
+            _ => return Err(ShenkoError::conflict("S1 predecessor requires exactly one previous step")),
+        };
+        let mut conn = self.ledger.conn.lock();
+        let tx = conn.transaction().map_err(crate::store::storage_error)?;
+        let actual: SubjectBranchHead = serde_json::from_str(&tx.query_row(
+            "SELECT data FROM subject_branch_heads WHERE agent_id=?1 AND branch_id=?2",
+            rusqlite::params![head.agent_id.to_string(), head.branch_id.0.to_string()],
+            |row| row.get::<_, String>(0),
+        ).map_err(crate::store::storage_error)?)?;
+        if serde_json::to_value(&actual)? != serde_json::to_value(head)? {
+            return Err(ShenkoError::conflict("subject predecessor changed before S1 capture"));
+        }
+        let actual: SubjectStep = serde_json::from_str(&tx.query_row(
+            "SELECT data FROM subject_steps WHERE step_id=?1",
+            [previous.step_id.to_string()], |row| row.get::<_, String>(0),
+        ).map_err(crate::store::storage_error)?)?;
+        if serde_json::to_value(&actual)? != serde_json::to_value(previous)? {
+            return Err(ShenkoError::conflict("registered step changed before S1 capture"));
+        }
+        drop(tx);
+        drop(conn);
+        self.cas.seal_object(&serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "kind": "store.control_step_commit_predecessor",
+            "head": head,
+            "previous_step": previous,
+        }))?, "application/json", "commit-authority", "store-control-step-commit-predecessor", 1)
+            .map(|sealed| sealed.object)
+    }
+
     /// Capture one consistent read snapshot before consensus, and require the
     /// exact head the caller used to construct its action. Final row CAS still
     /// happens at the existing Store transaction boundary.
@@ -153,6 +188,8 @@ impl Store {
         let (export, declared_roots, external) = crate::timing::measure("control.snapshot", || {
             self.export_cognition_for_control(&CognitionSnapshotOptions {
                 include_git_history: false,
+                historical_controller_epoch: Some(head.controller_epoch.0),
+                historical_commit_seq: Some(head.committed_at.seq.0),
                 ..Default::default()
             })
         })?;
@@ -169,8 +206,12 @@ impl Store {
             && actual.genesis_ref == head.genesis_ref && actual.branch_origin == head.branch_origin
             && actual.mode == head.mode && actual.mode_reason_ref == head.mode_reason_ref
             && actual.committed_at.ledger_id == head.committed_at.ledger_id
-            && actual.committed_at.seq > head.committed_at.seq
-            && actual.committed_step_no > head.committed_step_no
+            && ((actual.committed_at.seq > head.committed_at.seq
+                    && actual.committed_step_no > head.committed_step_no)
+                || (actual.committed_at == head.committed_at
+                    && actual.committed_step_no == head.committed_step_no
+                    && actual.committed_step_id == head.committed_step_id
+                    && actual.next_step_id != head.next_step_id))
         {
             return Err(preparation_changed(head.agent_id, ControlPreparationRecord::SubjectHead,
                 head.agent_id, head.record_revision.0, actual.record_revision.0));
@@ -369,7 +410,7 @@ impl Store {
             Ok(frame)
         }).collect::<Result<Vec<_>>>()?;
         crate::timing::measure("control.validate", || match &verified_map {
-            Some(verified) => self.validate_control_manifest_with_verified(&manifest, verified),
+            Some(verified) => self.validate_control_manifest_with_verified(&manifest, verified, &root.head),
             None => self.validate_control_manifest(&manifest),
         })?;
         let actual: SubjectBranchHead = serde_json::from_str(manifest.rows.iter()
@@ -608,6 +649,7 @@ mod tests {
 
         // Clean inspect + single-pass admission_objects must succeed and include child_ref.
         store.inspect_control_predecessor(&pred_ref, &admission)?;
+
         let shipped = store.admission_objects(&pred_ref)?;
         assert!(shipped.iter().any(|obj| obj.reference.digest == child_ref.digest && obj.bytes == child_bytes));
         // A receiver that holds everything but the child gets only the child.

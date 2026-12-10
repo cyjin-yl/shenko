@@ -173,6 +173,12 @@ impl NativeEffectContractMismatch {
 pub trait NativeTaskHandler: Send + Sync + 'static {
     fn descriptor(&self) -> Result<NativeTaskDescriptor>;
 
+    /// 接受开放 JSON 对象的插件可保留此形状；有类型的插件由自己的输入类型生成参数。
+    /// 每个 handler 仍在取得执行权限前执行原有的输入和作用域校验。
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({"type":"object", "additionalProperties":true})
+    }
+
     /// An executor owning work outside its async future (blocking guests,
     /// threads, resident sessions), or nested executors, must opt in. It
     /// propagates `invocation.cancellation` to that work and joins it before

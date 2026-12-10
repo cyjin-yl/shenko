@@ -28,7 +28,7 @@ const MAX_LIMIT: usize = 50;
 pub(crate) const MAX_PREVIEW_CHARS: usize = 400;
 pub(crate) const MAX_NORMALIZED_BYTES: usize = 480 * 1024;
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum HistoryOp {
     Search,
@@ -38,7 +38,7 @@ enum HistoryOp {
     ReadObligation,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HistoryInput {
     op: HistoryOp,
@@ -492,6 +492,10 @@ impl HistoryHandler {
 
 #[async_trait]
 impl NativeTaskHandler for HistoryHandler {
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<HistoryInput>()
+    }
+
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "history.query".into(),

@@ -24,6 +24,7 @@ function environment(t) {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   const storage = new Map();
   const sockets = [];
+  const tabStorage = new Map();
   class TestSocket {
     static OPEN = 1;
     readyState = 0;
@@ -53,6 +54,7 @@ function environment(t) {
       key: (index) => [...storage.keys()][index] ?? null,
       get length() { return storage.size; },
     },
+    sessionStorage: { getItem: key => tabStorage.get(key) ?? null, setItem: (key, value) => tabStorage.set(key, value) },
     WebSocket: TestSocket,
     fetch: async (path) => ({
       ok: true,
@@ -231,6 +233,41 @@ function committedPart(stepId, step, content) {
   };
 }
 
+test('同一标签页断线和刷新保留双方记录，实时绑定后按原身份去重', async (t) => {
+  const { sockets } = environment(t);
+  document.documentElement.dataset.timelineScope = 'fixture-subject/branch-a';
+  const first = createLiveController();
+  await setImmediate();
+  const socket = sockets[0];
+  open(socket);
+  const hello = { type: 'hello', subject_id: 'fixture-subject', branch_id: 'branch-a', active_step_id: 'next',
+    capabilities: { append: true, durable_input_receipts: true, streaming: true } };
+  socket.receive(hello);
+  intent(first, 'composer', 'composer.draft', {value: '已接纳的消息'});
+  intent(first, 'composer', 'composer.append');
+  const input = socket.sent.find(row => row.type === 'submit');
+  view(socket, input, 'selected', { selected_step_id: 'step-a' });
+  const body = { ...committedPart('step-a', 2, '封存正文'), recorded_at: '2026-12-03T06:42:51Z' };
+  socket.receive(body);
+  socket.close();
+  assert.deepEqual(timelineNode(first).children.map(row => row.kind), ['user_submission', 'subject_part']);
+  first.dispose();
+  const reopened = createLiveController();
+  t.after(() => reopened.dispose());
+  assert.equal(submission(reopened).receipt, 'selected');
+  const retained = timelineNode(reopened).children.find(row => row.kind === 'subject_part').props.part;
+  assert.equal(retained.recorded_at, body.recorded_at);
+  assert.equal(retained.content, body.content);
+  assert.equal(reopened.projection().actions['composer.append'].enabled, false);
+  sockets[1].open();
+  sockets[1].receive(hello);
+  sockets[1].receive(body);
+  assert.equal(timelineNode(reopened).children.filter(row => row.kind === 'subject_part').length, 1);
+  assert.equal(sockets[1].sent.some(row => row.type === 'submit'), false);
+  sockets[1].receive({ ...hello, branch_id: 'branch-b' });
+  assert.equal(timelineNode(reopened).children.filter(row => row.kind === 'subject_part').length, 0);
+});
+
 test('a degraded document renders beside the committed step that carried it', async (t) => {
   const { sockets } = environment(t);
   const controller = createLiveController();
@@ -398,6 +435,50 @@ test('reading place, code wrap and selection survive a page reopen', async (t) =
   assert.ok(persisted.some((value) => value.includes('"wrap":true')), persisted.join('|'));
 });
 
+test('Inspect replays reasoning before the first text chunk and absorbs the attempt at S1', async (t) => {
+  const { sockets } = environment(t);
+  const controller = createLiveController();
+  t.after(() => controller.dispose());
+  controller.inspectReasoning(true);
+  await setImmediate();
+  const hello = socket => { socket.open(); socket.receive({schema_version: 2, type: 'hello',
+    subject_id: 'fixture-subject', branch_id: 'b', active_step_id: 's', capabilities: {streaming: true}}); };
+  const socket = sockets[0];
+  hello(socket);
+  assert.ok(socket.sent.some(m => m.type === 'inspect_subscription' && m.enabled));
+  const identity = { message_id: 's', request_id: 'q', attempt_id: 'a', stream_id: 'q' };
+  const reasoning = (seq, content) => ({schema_version: 2, type: 'inspect_reasoning', commit_ref: `ledger/${10+seq}`,
+    part: {...identity, content, chunk_seq: seq, commit_seq: 10+seq, recorded_at: '2026-12-03T10:00:00Z'}});
+  const rows = () => timelineNode(controller).children.filter(n => n.kind === 'subject_part').map(n => n.props.part);
+  socket.receive(reasoning(0, '先思考'));
+  assert.deepEqual(rows().map(p => [p.reasoning,p.content]), [['先思考','']]);
+  socket.close();
+  t.mock.timers.tick(10000);
+  const next = sockets.at(-1);
+  assert.notEqual(next, socket);
+  hello(next);
+  assert.ok(next.sent.some(m => m.type === 'inspect_subscription' && m.enabled));
+  next.receive(reasoning(0, '先思考'));
+  next.receive(reasoning(2, '答'));
+  next.receive(reasoning(2, '答'));
+  next.receive(reasoning(1, '再回'));
+  const literal = '[reply:web_ui] 示例\n[end]';
+  next.receive({...identity, schema_version: 2, type: 'stream_part', role: 'subject', content: literal,
+    part_id: 'text/0', part_revision: 'r1', chunk_seq: 0, terminal: false, committed_only: true,
+    step: 0, commit_ref: 'ledger/15'});
+  assert.deepEqual(rows().map(p => [p.reasoning,p.content]), [['先思考再回答',literal]]);
+  const previous = { ...reasoning(0, '旧请求的思考'), part: { ...reasoning(0, '旧请求的思考').part, request_id: 'old', attempt_id: 'old-a', stream_id: 'old' } };
+  next.receive(previous);
+  assert.equal(new Set(timelineNode(controller).children.map(n => n.node_id)).size, 2);
+  next.receive({type:'stream_retired', schema_version:2, message_id:'s', request_id:'old', attempt_id:'old-a', stream_id:'old', reason:'attempt_superseded'});
+  next.receive(previous);
+  next.receive({...committedPart('s', 1, literal), ...identity});
+  next.receive(reasoning(3, '迟到'));
+  assert.deepEqual(rows().map(p => [p.committed,p.content,p.reasoning]), [[true,literal,'先思考再回答']]);
+  controller.inspectReasoning(false);
+  assert.deepEqual(next.sent.at(-1), {schema_version: 2, type: 'inspect_subscription', enabled: false});
+});
+
 test('a streamed prefix is not labelled committed and is replaced by the committed text', async (t) => {
   const { sockets } = environment(t);
   const controller = createLiveController();
@@ -429,7 +510,7 @@ test('a streamed prefix is not labelled committed and is replaced by the committ
   // this part's own step: the view must not present it as a committed step.
   assert.equal(entry().props.part.step, 4);
 
-  socket.receive(committedPart('step-5', 5, '正在生成并提交的完整正文'));
+  socket.receive({...committedPart('step-5', 5, '正在生成并提交的完整正文'), stream_id:'stream-1', request_id:'req-1', attempt_id:'att-1'});
   // The committed full text supersedes the streamed prefix in place: one
   // entry, no duplicate, and no truncated committed text.
   assert.deepEqual(

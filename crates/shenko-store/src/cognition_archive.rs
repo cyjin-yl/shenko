@@ -71,9 +71,9 @@ pub const ARCHIVE_MAGIC: &str = "shenko-cognition-archive/1";
 /// 10 through 13 keep their original format, membership and fingerprint rules.
 /// Schema 15 adds the reader for an original direct T2 whose materialization
 /// follows a later S1 on the same subject branch and authority.
-/// Schema 16 additionally declares control-predecessor codec 3, which keeps
-/// codec 2's frozen object inventory in a page tree instead of in its root.
-pub const ARCHIVE_SCHEMA: u32 = 16;
+/// 第 16 版有两种独立写入的历史：分页 predecessor 或 T1 发布读见证。
+/// 第 17 版允许同一归档同时携带两者。
+pub const ARCHIVE_SCHEMA: u32 = 17;
 pub(crate) const ROOT_FACT_SCHEMA: u32 = 14;
 const DIRECT_COMPLETION_SCHEMA: u32 = 15;
 pub(crate) const PAGED_INVENTORY_SCHEMA: u32 = 16;
@@ -87,7 +87,7 @@ pub(crate) const ROOT_FACT_CLASSES: &[&str] = &[
 /// The two native schema-7 families remain distinct; combining them requires
 /// their own writer format and both domains' complete recovery owners.
 pub(crate) fn validate_manifest_schema(manifest: &CognitionManifest) -> Result<()> {
-    ensure!(matches!(manifest.schema, 2..=7 | 10..=15 | ARCHIVE_SCHEMA),
+    ensure!(matches!(manifest.schema, 2..=7 | 10..=ARCHIVE_SCHEMA),
         "unsupported cognition archive schema {}", manifest.schema);
     if manifest.schema >= 6 {
         ensure!(!manifest.fact_classes.is_empty(),
@@ -97,10 +97,17 @@ pub(crate) fn validate_manifest_schema(manifest: &CognitionManifest) -> Result<(
         object.codec.name == crate::native_transition::CODEC
             && object.codec.major == crate::native_transition::DIRECT_COMPLETION_CODEC_MAJOR),
         "schema-{} archive cannot carry direct native T2 codec 6", manifest.schema);
-    ensure!(manifest.schema >= PAGED_INVENTORY_SCHEMA || !manifest.objects.iter().any(|object|
+    let paged = manifest.objects.iter().any(|object|
         object.codec.name == crate::control_predecessor::ROOT_CODEC
-            && object.codec.major == crate::control_predecessor::PAGED_INVENTORY_MAJOR),
+            && object.codec.major == crate::control_predecessor::PAGED_INVENTORY_MAJOR);
+    let publication = manifest.objects.iter().any(|object|
+        crate::arming_transition::uses_publication_predicate(&object.codec));
+    ensure!(manifest.schema >= PAGED_INVENTORY_SCHEMA || !paged,
         "schema-{} archive cannot carry control predecessor codec 3", manifest.schema);
+    ensure!(manifest.schema >= 16 || !publication,
+        "schema-{} archive cannot carry native arm codec 8/9", manifest.schema);
+    ensure!(manifest.schema != 16 || !(paged && publication),
+        "schema-16 archive combines two distinct producer formats");
     // Flags preserve historical duplicate declarations without allocating or
     // mistaking a repeated class for its missing companion.
     let mut dialogue = 0u8;

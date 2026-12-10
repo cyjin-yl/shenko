@@ -80,8 +80,28 @@ pub enum ItemKind {
     Other { event_type: String, role: String },
 }
 
+/// 账本按 action_id 区分各次请求，provider 则用原始 id 配对。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeExchange {
+    pub step_id: EntityId,
+    pub request_id: EntityId,
+    pub action_id: EntityId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeToolFact {
+    pub exchange: NativeExchange,
+    pub provider_id: String,
+    pub name: String,
+    pub is_error: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_tool: Option<NativeToolFact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_request: Option<EntityId>,
     pub at: ItemRef,
     pub kind: ItemKind,
     pub text: String,
@@ -129,7 +149,7 @@ impl MemoryHistory {
     pub fn append(&self, kind: ItemKind, text: impl Into<String>, tokens: u32) -> ItemRef {
         let mut items = self.items.write();
         let at = ItemRef { seq: items.len() as u64, event_id: EntityId::new() };
-        items.push(HistoryItem { at, kind, text: text.into(), tokens });
+        items.push(HistoryItem { at, kind, text: text.into(), tokens, native_tool: None, assistant_request: None });
         at
     }
 

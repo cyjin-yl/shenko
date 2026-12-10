@@ -3113,7 +3113,7 @@
       ],
       "evidence_level": "model",
       "implementation_refs": [
-        "crates/shenko-subject/tests/local_model_behavior.rs#local_model_follows_the_shipped_control_protocol",
+        "crates/shenko-subject/tests/local_model_behavior.rs#local_model_follows_the_shipped_native_tool_protocol",
         "crates/shenko-exec-host/tests/awareness_efficacy.rs#awareness_units_earn_their_place_in_the_sandbox",
         "crates/shenko-subject/src/output.rs#parse_output",
         "crates/shenko-subject/src/loop_runner.rs#run_subject_loop",
@@ -3121,7 +3121,7 @@
         "bin/shenko/src/main.rs#main"
       ],
       "audit_evidence_refs": [
-        "crates/shenko-subject/tests/local_model_behavior.rs:291 local_model_follows_the_shipped_control_protocol; crates/shenko-exec-host/tests/awareness_efficacy.rs:202 awareness_units_earn_their_place_in_the_sandbox",
+        "crates/shenko-subject/tests/local_model_behavior.rs:291 local_model_follows_the_shipped_native_tool_protocol; crates/shenko-exec-host/tests/awareness_efficacy.rs:202 awareness_units_earn_their_place_in_the_sandbox",
         "docs/evidence/local-model-and-awareness-20261027.json (served swift-qwen3.8-27b-nvfp4; control protocol passes at 0.85; capability-gap 12/18 vs 8/18; network-change 5/24 vs 4/24; both units accepted:false; status development_run_not_holdout; full_cases_passed empty)",
         "production code the measurement changed: crates/shenko-subject/src/output.rs parse_output, crates/shenko-subject/src/loop_runner.rs run_subject_loop, crates/shenko-awareness-core/src/cognition.rs CognitionPackage, bin/shenko/src/main.rs",
         "per-dimension mechanisms: knowledge/intuition units with provenance (crates/shenko-memory/src/knowledge.rs Git knowledge, cognition units), capability-query fallback (crates/shenko-exec-host/src/node_capabilities_task.rs:322; self://runtime/capabilities), typed few-parameter native tools plus REPL delegation, state maintenance (crates/shenko-context-policy strategies, compact/rollover plugins, stable-prefix disclosure)",
@@ -14955,7 +14955,7 @@
         "docs/specs/nodes.md#spec-22-1",
         "docs/specs/subject-runtime.md#spec-5-1"
       ],
-      "crates/shenko-subject/tests/local_model_behavior.rs#local_model_follows_the_shipped_control_protocol": [
+      "crates/shenko-subject/tests/local_model_behavior.rs#local_model_follows_the_shipped_native_tool_protocol": [
         "docs/specs/nodes.md#spec-22-1",
         "docs/specs/subject-runtime.md#spec-5-1"
       ],
@@ -30044,7 +30044,7 @@
           "crates/shenko-subject/tests/local_model_behavior.rs#REPLY_ACCOUNT",
           "crates/shenko-subject/tests/local_model_behavior.rs#Scenario",
           "crates/shenko-subject/tests/local_model_behavior.rs#idle_keeps_thinking",
-          "crates/shenko-subject/tests/local_model_behavior.rs#local_model_follows_the_shipped_control_protocol",
+          "crates/shenko-subject/tests/local_model_behavior.rs#local_model_follows_the_shipped_native_tool_protocol",
           "crates/shenko-subject/tests/local_model_behavior.rs#messages_for",
           "crates/shenko-subject/tests/local_model_behavior.rs#private_message",
           "crates/shenko-subject/tests/local_model_behavior.rs#raw_object",
@@ -43264,7 +43264,7 @@
           "crates/shenko-subject/tests/local_model_behavior.rs#REPLY_ACCOUNT",
           "crates/shenko-subject/tests/local_model_behavior.rs#Scenario",
           "crates/shenko-subject/tests/local_model_behavior.rs#idle_keeps_thinking",
-          "crates/shenko-subject/tests/local_model_behavior.rs#local_model_follows_the_shipped_control_protocol",
+          "crates/shenko-subject/tests/local_model_behavior.rs#local_model_follows_the_shipped_native_tool_protocol",
           "crates/shenko-subject/tests/local_model_behavior.rs#stage_event",
           "crates/shenko-subject/tests/local_model_behavior.rs#private_message",
           "crates/shenko-subject/tests/local_model_behavior.rs#run_sample",

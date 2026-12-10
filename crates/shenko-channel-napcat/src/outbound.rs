@@ -1,24 +1,7 @@
 //! The QQ surface syntax: what a body means on this platform.
 //!
-//! the kernel keeps ONE reply verb (`[reply:kind:id]`), while a
-//! channel plugin owns its own inline surface syntax and its platform
-//! rendering. On QQ that means three things the plain string could not do:
-//!
-//! * `@<qq>` (leading or inline, preceded by start-of-text or a non-word
-//!   boundary) addresses a person. The platform needs a real `at` segment for
-//!   that; a literal `@12345` in the text is not a mention.
-//! * `[quote:<message_id>]` answers a specific message. The platform needs a
-//!   `reply` segment; without it the answer floats in the group with no
-//!   visible referent.
-//! * Markdown markers (`**bold**`, `# heading`, fences, link syntax) are not
-//!   QQ syntax. QQ shows them literally, so a body written for a rich surface
-//!   arrives as noise. The body is downgraded to plain text that still says
-//!   the same thing.
-//!
-//! Nothing here changes the kernel contract, the durable ledger, the account
-//! scope or the acceptance predicate: it only decides what the wire carries.
-//! A body with no markers is sent exactly as before — one text segment — so
-//! the ordinary path keeps its current bytes.
+//! 原生发送工具单独指定原消息 ID。封存于旧版本的目标按原正文约定读取。
+//! QQ 的 `reply`、`at` 和 `text` 各自成为一个 OneBot 段。
 
 use serde_json::{Value, json};
 
@@ -58,8 +41,11 @@ impl OutboundMessage {
 /// The markers are the plugin's own syntax, not the kernel's: they are
 /// stripped from the text and become segments. An unknown or malformed marker
 /// stays literal text — the body is never lost to a parse error.
-pub fn build_outbound(body: &str) -> OutboundMessage {
+pub fn build_outbound(body: &str, target: &shenko_types::output::PublicationTarget) -> OutboundMessage {
     let mut segments: Vec<Value> = Vec::new();
+    if let Some(id) = &target.reply_to_message_id {
+        segments.push(json!({"type": "reply", "data": {"id": id}}));
+    }
     let mut text = body.trim().to_string();
 
     // A leading `@<qq>` addresses one person at the very front (preserving
@@ -71,7 +57,8 @@ pub fn build_outbound(body: &str) -> OutboundMessage {
 
     // `[quote:<message_id>]` answers one message. Only the first quote is a
     // segment; further markers stay literal so nothing is silently dropped.
-    if let Some(start) = text.find("[quote:") {
+    if target.schema_version == shenko_types::output::PUBLICATION_TARGET_SCHEMA_VERSION
+        && let Some(start) = text.find("[quote:") {
         let after = &text[start + "[quote:".len()..];
         if let Some(end) = after.find(']') {
             let message_id = after[..end].trim();
@@ -256,16 +243,20 @@ fn strip_inline_markdown(line: &str) -> String {
 mod tests {
     use super::*;
 
+    fn legacy_target() -> shenko_types::output::PublicationTarget {
+        shenko_types::output::PublicationTarget::new("qq", "group", "12345", "qq:10000")
+    }
+
     #[test]
     fn a_plain_body_stays_one_text_segment() {
-        let message = build_outbound("今晚八点，老地方见。");
+        let message = build_outbound("今晚八点，老地方见。", &legacy_target());
         assert!(!message.has_structure());
         assert_eq!(message.wire_message(), Value::String("今晚八点，老地方见。".into()));
     }
 
     #[test]
     fn a_leading_mention_becomes_an_at_segment() {
-        let message = build_outbound("@12345 你说的那件事，我查过了");
+        let message = build_outbound("@12345 你说的那件事，我查过了", &legacy_target());
         assert!(message.has_structure());
         let wire = message.wire_message();
         let segments = wire.as_array().expect("segments");
@@ -276,7 +267,7 @@ mod tests {
 
         // Mid-sentence mentions become inline `at` segments, while email-like
         // addresses remain literal text.
-        let inline = build_outbound("关于 @2738635606 的问题，联系 user@12345.com");
+        let inline = build_outbound("关于 @2738635606 的问题，联系 user@12345.com", &legacy_target());
         assert!(inline.has_structure());
         let wire = inline.wire_message();
         let segments = wire.as_array().expect("segments");
@@ -291,14 +282,14 @@ mod tests {
 
     #[test]
     fn a_mention_that_is_not_a_number_stays_text() {
-        let message = build_outbound("@someone 帮忙看一下");
+        let message = build_outbound("@someone 帮忙看一下", &legacy_target());
         assert!(!message.has_structure());
         assert_eq!(message.plain_text, "@someone 帮忙看一下");
     }
 
     #[test]
     fn a_quote_becomes_a_reply_segment() {
-        let message = build_outbound("[quote:998877] 是这一条，我查过了");
+        let message = build_outbound("[quote:998877] 是这一条，我查过了", &legacy_target());
         let wire = message.wire_message();
         let segments = wire.as_array().expect("segments");
         assert_eq!(segments[0]["type"], "reply");
@@ -308,7 +299,7 @@ mod tests {
 
     #[test]
     fn a_mention_and_a_quote_keep_their_order() {
-        let message = build_outbound("@12345 [quote:998877] 这一条我查过了");
+        let message = build_outbound("@12345 [quote:998877] 这一条我查过了", &legacy_target());
         let segments = message.wire_message();
         let segments = segments.as_array().expect("segments");
         assert_eq!(segments[0]["type"], "at");

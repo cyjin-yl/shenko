@@ -153,10 +153,25 @@ async fn runtime(
         handle,
         policy,
     ));
-    let implementation = handler.descriptor()?.implementation_ref;
     supervisor.spawn(NativeTaskHandlerPlugin, handler).await?;
     native.recover()?;
+    let implementation = registered_implementation(&native, "pma.evaluate", 1)?;
     Ok((supervisor, native, implementation))
+}
+
+/// The implementation identity the dispatcher actually bound: a generic task
+/// runs only against the exact registration that accepted the handler.
+fn registered_implementation(
+    native: &NativeChildService,
+    kind: &str,
+    version: u32,
+) -> Result<ImplementationRef> {
+    native
+        .installed_descriptors()
+        .into_iter()
+        .find(|registered| registered.kind == kind && registered.definition_version == version)
+        .map(|registered| registered.implementation_ref)
+        .with_context(|| format!("{kind} v{version} is registered"))
 }
 
 fn admit(
@@ -494,9 +509,9 @@ async fn shipped_silent_policy_settles_with_quota_and_withdrawn_runtime() -> Res
         shenko_memory::SilentMemoryInterventionPolicy,
     )));
     let handler: Arc<dyn NativeTaskHandler> = Arc::new(PmaEvaluateHandler::new(store.clone(), handle, policies));
-    let implementation = handler.descriptor()?.implementation_ref;
     supervisor.spawn(NativeTaskHandlerPlugin, handler).await?;
     native.recover()?;
+    let implementation = registered_implementation(&native, "pma.evaluate", 1)?;
     let task = self::admit(&store, agent, implementation, epoch.lineage_id, epoch.epoch_id)?;
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -649,8 +664,8 @@ async fn reminder_batches_are_scoped_and_rebind_after_plugin_restart() -> Result
     let projection = supervisor.spawn(MemoryInterventionPlugin, MemoryInterventionConfig {
         store: store.clone(), agent_id: a, policy: policy.clone(), failure_cancel: failure_cancel.clone(),
     }).await?;
-    let implementation = PmaEvaluateHandler::new(store.clone(), handle.clone(), policy).descriptor()?.implementation_ref;
     supervisor.spawn(shenko_subject::intervention::PmaEvaluatePlugin, (store.clone(), handle.clone())).await?;
+    let implementation = registered_implementation(&native, "pma.evaluate", 1)?;
     let keys = |scope| {
         let mut keys: Vec<_> = registry.collect(&scope_wide(scope), chrono::Utc::now().timestamp_millis())
             .contributions.into_iter().map(|item| item.key).collect();
