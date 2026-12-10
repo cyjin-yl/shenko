@@ -531,7 +531,10 @@ async fn single_sample_deadline_leaves_time_to_join_installed_plugins() -> Resul
     let (_broker, handle) = Broker::with_local_provider(
         LocalModelProvider::new("http://127.0.0.1:9".into(), "unused-trial-provider".into()), 1)?;
     let runtime = HeldObservation { entered: AtomicBool::new(false), retired: Arc::new(AtomicBool::new(false)) };
-    let stop = tokio::time::Instant::now() + Duration::from_secs(5);
+    // Installation shares the sample window. A cold CI filesystem can spend
+    // several seconds before prepare_subject; the behavior under test is that
+    // the installed plugin is joined after the deadline, not setup latency.
+    let stop = tokio::time::Instant::now() + Duration::from_secs(30);
     let error = run_prepared_sandbox(prepared, &handle, catalog, "held observation", stop, &runtime)
         .await.err().context("a held observation unexpectedly finished")?;
     assert!(runtime.entered.load(Ordering::SeqCst), "the sandbox never reached the held observation: {error:#}");
