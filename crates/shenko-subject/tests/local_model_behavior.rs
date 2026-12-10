@@ -137,10 +137,11 @@ fn reply_uses_the_account_in_the_header(raw: &str, parsed: &ParsedOutput) -> Res
         REPLY_ACCOUNT.to_string(),
         "qq:10000",
     )
-    .with_scope(None, Some(REPLY_ACCOUNT.to_string()));
+    .with_scope(None, Some(REPLY_ACCOUNT.to_string()))
+    .with_message_reference(None);
     if *target != expected {
         return Err(format!(
-            "reply target {target:?} is not the account given in the message header: {raw}"
+            "reply target {target:?} does not match the account given in the message header; expected {expected:?}: {raw}"
         ));
     }
     if text.trim().is_empty() {
@@ -821,6 +822,8 @@ async fn run_sample(
     }
     let (broker, handle) =
         Broker::with_local_provider(provider, 1).map_err(|error| error.to_string())?;
+    // 只有 BrokerHandle 不会执行推理；必须像真实宿主一样运行 broker 事件循环。
+    let broker_task = tokio::spawn(broker.run());
     let subject = SubjectLoopState::new(
         agent,
         Arc::new(shenko_subject::inbox::Inbox::new(8)),
@@ -858,6 +861,8 @@ async fn run_sample(
         task.abort();
         let _ = task.await;
     }
+    broker_task.abort();
+    let _ = broker_task.await;
 
     let step = store
         .get_step(&branch_id, first_step_id)
@@ -992,7 +997,6 @@ async fn run_sample(
         return Err("reparsed output differs from committed S1 decision".into());
     }
     let raw = output_evidence(&raw, &outcome);
-    drop(broker);
     Ok(SampleResult {
         raw,
         parsed: Some(parsed),
