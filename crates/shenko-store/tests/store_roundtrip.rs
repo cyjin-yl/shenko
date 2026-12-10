@@ -2398,6 +2398,28 @@ fn publication_t1_claims_and_arms_in_one_commit() -> Result<()> {
     Ok(())
 }
 
+/// A `ready` publication that already owns an operation (a legacy or
+/// restored record) may have an armed attempt. Refusing it would claim
+/// "never dispatched" about an effect that may have happened.
+#[test]
+fn ready_publication_owning_an_operation_is_not_refused() -> Result<()> {
+    let (dir, store, agent) = initialized_subject();
+    store.start_subject_dispatcher().unwrap();
+    let intent = publication_intent();
+    let intent_id = intent.intent_id;
+    commit_publication_step(&store, agent, &intent)?;
+    store.arm_publication(intent_id, &publication_dispatch())?.expect("a ready publication arms");
+    rusqlite::Connection::open(dir.join("head.db"))?.execute(
+        "UPDATE subject_intents SET state='ready' WHERE intent_id=?1", [intent_id.to_string()])?;
+    assert_eq!(publication_state(&store, intent_id), "ready");
+
+    let refused = store.refuse_publication(intent_id, "no channel serves this account");
+    assert!(refused.is_err_and(|error| error.to_string().contains("reconcile")));
+    assert_eq!(publication_state(&store, intent_id), "ready");
+    assert_eq!(store.external_operation_attempts(intent_id)?.len(), 1);
+    Ok(())
+}
+
 #[test]
 fn cancelled_publication_is_settled_never_dispatched_without_stopping_dispatch() -> Result<()> {
     use shenko_types::ids::*;

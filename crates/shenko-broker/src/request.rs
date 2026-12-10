@@ -578,10 +578,16 @@ impl InferenceResult {
         let field = |value: Option<u64>| value.map_or_else(|| "none".to_owned(), |v| v.to_string());
         let stream = self.stream.as_ref().map_or_else(
             || "not streamed".to_owned(),
-            |stream| format!("{} provider events, {} journal batches", stream.events, stream.batches),
+            |stream| format!(
+                "{} provider events, {} journal batches, {} public text chunks",
+                stream.events, stream.batches, stream.public_chunks
+            ),
         );
+        let partial = self.stream.as_ref().is_some_and(|stream| stream.public_chunks > 0);
         let observed = if self.response.is_some() {
             "the provider answered without a terminal stop reason"
+        } else if partial {
+            "partial streamed output was observed, with no terminal response"
         } else {
             "no provider answer was observed"
         };

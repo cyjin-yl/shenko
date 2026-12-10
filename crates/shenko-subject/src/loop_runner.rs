@@ -1466,7 +1466,11 @@ async fn run_subject_loop_owned(
             continue;
         }
         retry_journaled = false;
-        if let (Ok(_), Some((started, last_reason, attempts))) = (&outcome, retry_streak.take()) {
+        // Only a step that actually committed ends the streak. Ok(None) also
+        // covers cancellation and correction paths that commit nothing; those
+        // keep the streak open rather than claim a commit that did not happen.
+        let committed = outcome.is_ok() && state.head.committed_step_no >= seq;
+        if let Some((started, last_reason, attempts)) = committed.then(|| retry_streak.take()).flatten() {
             let waited_secs = (chrono::Utc::now() - started).num_seconds().max(0);
             state.store.journal_runtime_error(
                 state.agent_id,
@@ -2634,7 +2638,6 @@ async fn execute_step_with_hooks(
         // actually selected, except that a redundant `[dispose]` targeting a
         // real historical inbox event that is ALREADY settled on this agent is
         // tolerated as a no-op instead of rejecting the entire step.
-        let mut pending_ids_cache: Option<std::collections::HashSet<EntityId>> = None;
         let selected_event_ids: Vec<String> = input
             .events
             .iter()
@@ -2653,25 +2656,26 @@ async fn execute_step_with_hooks(
                         .ok()
                         .flatten()
                         .is_some();
-                    if is_real_event {
-                        let pending_ids = pending_ids_cache.get_or_insert_with(|| {
-                            state
-                                .store
-                                .pending_inbox_events(state.agent_id, MAX_STEP_EVENTS * 16)
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(|(id, _)| id)
-                                .collect()
-                        });
-                        if !pending_ids.contains(&spec.event_id) {
-                            unrecorded_dispositions.push(spec.event_id);
-                            info!(
-                                seq,
-                                event_id = %spec.event_id,
-                                "ignoring redundant [dispose] for already-settled historical event"
-                            );
-                            continue;
-                        }
+                    // Settled means a committed non-deferred disposition on
+                    // this lineage, read exactly. Absence from one bounded
+                    // pending page is not settlement: input held by DND, a
+                    // future review_after or paging is still undecided, and
+                    // dropping the subject's disposition of it would be wrong.
+                    let settled = is_real_event
+                        && state
+                            .store
+                            .event_disposition_commit(state.agent_id, spec.event_id)
+                            .ok()
+                            .flatten()
+                            .is_some();
+                    if settled {
+                        unrecorded_dispositions.push(spec.event_id);
+                        info!(
+                            seq,
+                            event_id = %spec.event_id,
+                            "ignoring redundant [dispose] for already-settled historical event"
+                        );
+                        continue;
                     }
                     (
                         "disposition names an event that was not selected into this step",
