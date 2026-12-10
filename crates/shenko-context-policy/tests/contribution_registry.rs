@@ -249,3 +249,38 @@ fn usage_replay_cannot_rewrite_a_request_or_resurrect_its_material() {
     publish(&registry, &scope, vec![later]);
     assert!(registry.collect(&scope, 102).contributions.is_empty());
 }
+
+#[test]
+fn usage_evidence_is_windowed_but_consumption_and_seals_are_not() {
+    const WINDOW: usize = 4_096;
+    let registry = ContributionRegistry::new();
+    let scope = scope_wide(id("scope"));
+    let empty = scope_wide(id("empty"));
+    let item = material(&scope, "producer", "once");
+    let registration = publish(&registry, &scope, vec![item.clone()])[0];
+    let first = registry
+        .collect(&scope, 2)
+        .usage(id("first"), 1, "r", Digest::blake3(b"seal"));
+    registry.record_usage(first.clone()).unwrap();
+    let idle = registry.collect(&empty, 2);
+    for n in 0..WINDOW {
+        registry
+            .record_usage(idle.usage(id(&format!("idle-{n}")), 1, "r", Digest::blake3(b"seal")))
+            .unwrap();
+    }
+
+    assert_eq!(registry.usages().len(), WINDOW);
+    assert!(registry.usage(&id("first")).is_none());
+    // A generic single-use producer has no durable spend of its own: its
+    // material stays consumed after the evidence left the window, also
+    // across re-registration.
+    assert!(registry.unregister(registration));
+    publish(&registry, &scope, vec![item]);
+    assert!(registry.collect(&scope, 2).contributions.is_empty());
+    // The seal outlives the window: an identical replay is accepted, a
+    // rewritten one is refused.
+    registry.record_usage(first.clone()).unwrap();
+    let mut rewritten = first;
+    rewritten.sent.clear();
+    assert!(registry.record_usage(rewritten).is_err());
+}

@@ -1326,14 +1326,14 @@ async fn budget_projection_commits_window_and_keeps_unknown_call_verbatim() -> a
         .with_model_capabilities(Some(capabilities.clone()));
     subject.max_tokens = Some(10);
     // Reserve room for compacted history in addition to the actual mandatory
-    // prefix. The test does not pin the prompt's incidental size, so the
-    // reserve is measured from the prefix instead of being a constant: the
-    // policy's recent tail is `recent_ratio` of the whole context (prefix
-    // included), and a fixed reserve shrank against it as the prompt grew
-    // until one more history unit no longer fit. A quarter of the prefix
-    // keeps the tail at most half of the reserve for any prompt length, and
-    // the fixture history stays larger than the tail, so old history is
-    // still dropped.
+    // prefix. This is not a fourfold context expansion: compaction triggers at
+    // 85% of the input window and the resulting window must beat the current
+    // one by at least MIN_GAIN_RATIO (5%). With recent_ratio 0.1, the fixture's
+    // current history is only about 84 tokens inside that 5% gain boundary;
+    // a larger prompt/reserve would make the compacted candidate fail the gain
+    // guard rather than expose the unresolved-call behavior under test. Keep
+    // the reserve proportional so this narrow margin does not depend on the
+    // prompt's incidental byte length.
     let prefix = crate::context_projection::prepare_context(&mut subject, &[]).unwrap().expect("fixture projection must fit")
         .context.estimated_input_tokens.unwrap();
     let reserve = prefix / 4;
@@ -6050,9 +6050,14 @@ async fn cognition_hook_supervisor(
 /// The shipped seed, not a fixture unit, is what a fresh installation's
 /// subject reads: the `subject.frame` package from `seed_packages()`,
 /// installed into a real catalog and resolved through the real hook, is the
-/// head of the next step's system prompt.
+/// head of the next step's system prompt. The hook decision is asserted as
+/// well as the prompt because the compiled fallback has identical bytes and
+/// cannot by itself prove that the fresh subject installed the seed.
 #[tokio::test]
 async fn the_shipped_frame_seed_is_the_prompt_prefix_of_a_fresh_subject() {
+    use shenko_kernel::hooks::HookPointId;
+    use shenko_types::cognition::{CAP_SUBJECT_FRAME, CapabilityDecision};
+
     let (dir, store, agent) = fixture();
     let node = Arc::new(parking_lot::Mutex::new(
         shenko_node::Node::open(&dir.join("node")).unwrap(),
@@ -6066,6 +6071,22 @@ async fn the_shipped_frame_seed_is_the_prompt_prefix_of_a_fresh_subject() {
     catalog.install(&seed, &dir.join("cognition")).unwrap();
     let supervisor = cognition_hook_supervisor(Arc::clone(&catalog)).await;
     let hooks = supervisor.hooks.snapshot();
+    let decision = crate::cognition_hooks::dispatch_capability(
+        Some(&hooks),
+        HookPointId::SUBJECT_ROLE_FRAME,
+        CAP_SUBJECT_FRAME,
+    )
+    .await
+    .expect("the fresh subject resolves the shipped frame through the hook");
+    assert_eq!(
+        decision,
+        CapabilityDecision::Installed {
+            unit_id: "subject.frame".into(),
+            revision: "0.2.0".into(),
+            body: seed.body.clone(),
+        },
+        "the hook decision identifies the installed seed, not the compiled fallback"
+    );
     let mut subject = state(store, agent)
         .unwrap()
         .with_cognition_projection(Arc::clone(&catalog))
