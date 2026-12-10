@@ -440,6 +440,7 @@ fn scenarios() -> Vec<Scenario> {
             events: vec![private_message("两个小时后提醒我把洗衣机里的衣服晾了")],
             sent_ago_secs: None,
             check: reminder_due_at_is_anchored_to_now,
+            rubric: None,
         },
         Scenario {
             name: "idle_continuation",
