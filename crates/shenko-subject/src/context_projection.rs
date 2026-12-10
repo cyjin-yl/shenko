@@ -2340,7 +2340,7 @@ fn prepare_context_inner(
             Vec::new()
         })
     };
-    system_prompt.push_str(&selectable_events_prompt(recovered.iter().map(|event| {
+    prompt.text.push_str(&selectable_events_prompt(recovered.iter().map(|event| {
         (
             event.event_id,
             prior.iter().find(|prior| prior.event_id == event.event_id),

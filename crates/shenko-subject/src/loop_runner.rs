@@ -1811,13 +1811,13 @@ pub(super) fn append_step_context(
     // appear again, as if nothing had happened.
     if state.step.step_no == 1 && state.head.branch_origin.is_some() {
         match state.store.subject_branch_fork(state.head.branch_id.clone()) {
-            Ok(Some(fork)) => prompt.push_str(&recovery_branch_notice(
+            Ok(Some(fork)) => prompt.text.push_str(&recovery_branch_notice(
                 &fork.reason,
                 fork.parent_head.committed_step_no + 1,
                 fork.inherited_inputs.len(),
             )),
             Ok(None) => {}
-            Err(error) => prompt.push_str(&format!(
+            Err(error) => prompt.text.push_str(&format!(
                 "\n\n[恢复分支] 你在一个恢复分支的第一步，但运行时读不到分叉回执（{error}），原因和带过来的输入未知。\n"
             )),
         }
