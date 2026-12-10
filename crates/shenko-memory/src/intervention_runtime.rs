@@ -14,6 +14,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{MemoryInterventionRegistry, PmaContributionProvider, ReminderPublisher};
 
+/// Consecutive failed projection passes tolerated before the runtime stops.
+/// With the capped backoff this is several minutes of persistent failure.
+const MAX_CONSECUTIVE_FAILURES: u32 = 20;
+
 pub struct MemoryInterventionConfig {
     pub store: Arc<Store>,
     pub agent_id: EntityId,
@@ -81,10 +85,37 @@ impl PmaContributionRuntime {
     async fn run(&self) -> anyhow::Result<()> {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // A transient storage failure (busy database, a full disk while
+        // sealing) must not stop the whole runtime on its first occurrence.
+        // The failed pass leaves `commit_seq` unchanged, so the next pass
+        // retries it; only a failure that persists stops the runtime.
+        let mut failures = 0_u32;
+        let mut last_reported = None::<String>;
         loop {
             tokio::select! { biased;
                 _ = self.stop.cancelled() => return Ok(()),
-                _ = tick.tick() => self.prepare_current()?,
+                _ = tick.tick() => match self.prepare_current() {
+                    Ok(()) => {
+                        failures = 0;
+                        last_reported = None;
+                    }
+                    Err(error) => {
+                        failures += 1;
+                        if failures >= MAX_CONSECUTIVE_FAILURES {
+                            return Err(error);
+                        }
+                        let message = format!("{error:#}");
+                        if last_reported.as_deref() != Some(message.as_str()) {
+                            self.report_failure(format!("PMA projection pass failed; retrying: {message}"));
+                            last_reported = Some(message);
+                        }
+                        let backoff = Duration::from_millis(250 << failures.min(7)).min(Duration::from_secs(30));
+                        tokio::select! { biased;
+                            _ = self.stop.cancelled() => return Ok(()),
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
+                    }
+                },
             }
         }
     }
