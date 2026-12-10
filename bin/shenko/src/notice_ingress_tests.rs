@@ -459,7 +459,7 @@ fn scripted_decision(body: &[u8], known: &Mutex<BTreeSet<EntityId>>) -> (String,
         content.push_str(&reply);
         calls.push(json!({"id": "reply-group", "type": "function", "function": {
             "name": send,
-            "arguments": json!({"audience": "group", "id": GROUP, "text": reply}).to_string()}}));
+            "arguments": json!({"audience": "group", "id": GROUP.to_string(), "text": reply}).to_string()}}));
     }
     (content, calls)
 }
