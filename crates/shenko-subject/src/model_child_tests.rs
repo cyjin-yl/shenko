@@ -2154,6 +2154,7 @@ async fn cloud_child_t1_and_result_keep_the_selected_send_not_a_later_budget() -
             contract: None,
             ttl: chrono::Duration::minutes(5),
             stale: StaleUse::Refuse,
+            clock_uncertainty: chrono::Duration::zero(),
         }],
         objective: PolicyObjective::Balanced,
         target_utilization_range: None,

@@ -76,7 +76,9 @@
 
 - **来源绑定**：预测只能从被策略承认的合同的读数计算；策略不承认的读数不参与规划。多个来源冲突时保留原始快照，按来源、时效与已知覆盖范围决定当前视图；最新的本地估算不覆盖较早的服务端事实后丢掉不确定性。
 - **覆盖**：`covered_through` 只由本地实测表给出（它包含本账本某 commit 之前的全部尝试）。没有覆盖证明时用区间，避免双计，也不假定在途请求已结算。
-- **预留身份**：预留绑定 (request, window, 单位, 账本 commit)。**单调事实**：已 armed/未知计费的预留跨更新决策、跨来源修订、跨跨期重算都保留历史；只有**确实未发送**（`NeverDispatched`）的取消释放预算。较旧决策不能因为较新预测的覆盖而复用额度。
+- **周期地板（`period_floor`）**：固定/日历周期窗（如 statusline 的 `five_hour`、`seven_day`）只计本周期自身的消耗。同一 provider、账户、来源合同与窗口此前**由供应商宣布**的周期结束 B，在本次读数时已过去（B + `clock_uncertainty` ≤ `observed_at`）且本读数宣布的结束晚于 B，则一个尝试若有 provider-terminal 终止证据（`LocalAttempt.ended.by`，只由供应商终止结果写入）且 `ended.by + clock_uncertainty + 1s ≤ B`（1s 是 `resets_at` 的整秒精度），它属于更早的周期，不再计入本窗。取消、断线、调用侧超时与未知结局没有终止证据，永不排除；可能跨越边界的请求也不排除。滚动窗、token bucket 与未知种类没有地板。所用 B 记录在预测窗的 `period_floor`，所用时钟偏移记录在 `options.clock_uncertainty`（来自 `SourceObservationPolicy.clock_uncertainty`，0 时省略）。宣布的周期结束（`quota_period_ends`）与 `quota_attempts.ended_by_ns` 是本地可重建的派生索引，不复制、不回填。
+- **本地账本水位（`local_ledger_commit`）**：预测在同一次读取中取得尝试行、周期地板与本地账本 head，并记录该 head；本账本 ≤ head 的尝试已在各窗中被计入、被证明属于更早周期或被覆盖，因此不再逐条列在 `accounted_attempts` 中（该列表只列其它账本或 head 之后的尝试，且总是序列化）。准入时，约束带 head 的窗口对本账本 ≤ head 的 armed 预留不再二次扣除；列出的尝试沿用原规则；其余预留（head 之后 armed、未 armed、其它账本且未列出）按完整上界扣除。没有 head 的旧预测/旧决策保持原有含义与字节。head 由策略接缝盖章，预测策略不能改写；决策记录只接受与所引预测一致的 head。
+- **预留身份**：预留绑定 (request, window, 单位, 账本 commit)。**单调事实**：已 armed/未知计费的预留跨更新决策、跨来源修订、跨跨期重算都保留历史；只有**确实未发送**（`NeverDispatched`）的取消释放预算。较旧决策不能因为较新预测的覆盖而复用额度。**澄清（2026-12-10）**：一笔 armed 费用约束其消耗可能落入的那些周期的读数；只有在其 provider-terminal 证据之后出现、由供应商宣布的固定周期边界（含记录的时钟偏移余量）之后，它才不再约束更晚的周期；不因此删除任何行、预留或快照。此条来源于 C18（armed 取消不能丢弃费用），与 R130"追求跨周期接近用完"共同成立：若一个周期的费用永远压在之后所有周期上，跨周期用满不可能。
 - **对账**：已 admitted 或已 armed 的请求在新决策下**对账**而不是重新准入：保留 armed 尝试行、计费历史、`admitted_at` 与节奏义务，不二次计费；覆盖不上则进入等待而不是死锁。
 - **单调单位/账户**：百分比、token、金额、请求数不混用；窗口、单位、账户范围在预留、尝试、结算三处保持同一身份。
 
@@ -91,7 +93,7 @@
 
 路由与语义预算在 **RequestSeal 之前**决定：被准入 profile 的 `model_ref` 必须等于封口绑定，否则 `MODEL_PROVIDER_BINDING_MISMATCH`；额度紧张不会在已封口请求内静默换模型，换模型需要新的 `request_id` 与封口。
 
-准入路径（`shenko-subject/src/quota_gate.rs`，主体与有限模型 child 共用）：读最新策略 →（过期时）按已记录快照与 `quota_attempts` 重算预测 → decide/record → `Store::admit_quota_send` → `Store::arm_quota_send` → step CAS **同事务** claim 精确 send_id → `broker.submit` → 响应观测与结算。claim 是持久派发授权，不是已发送证据。
+准入路径（`shenko-subject/src/quota_gate.rs`，主体与有限模型 child 共用）：读最新策略 →（过期时）按已记录快照与 `Store::quota_forecast_inputs`（周期地板、可能仍计入本期的尝试与本地账本 head，一次一致读取）重算预测 → decide/record → `Store::admit_quota_send` → `Store::arm_quota_send` → step CAS **同事务** claim 精确 send_id → `broker.submit` → 响应观测与 send 终止证据（`Store::record_quota_send_terminal`：provider-terminal 结果在一个事务内给该 send 的全部尝试行写入 `ended`，可测窗口同时结算，首个 `ended` 为准）。claim 是持久派发授权，不是已发送证据。
 
 **已知接口缝**：当前 gate 的 backend 可用性由封口绑定推导（profile 本地/云与 `model_ref` 匹配）。真实"该 provider/model 此刻确实可跑"应由 broker 的实际 provider 集合给出；该访问器就绪前，此处仍是绑定推导，文档如实标注，不冒充实时资格检查。
 
@@ -156,7 +158,7 @@
 
 已实现（源码）：来源合同与插件协议、账户范围与本地密钥绑定、具名 provider 插件注册、statusline/管理面/本地表三类观测器、耐久快照/预测/策略/决策/预留/尝试/send/事件与事件合并、预测变化与陈旧观测事件、运行期采集与主体可读视图通知、`bin/shenko` 启动装配。
 
-尚未取得运行证据：真实供应商账户上的观测与管理面端点（端点路径随 provider API 版本变化，由本地配置给出，未在本轮核对真实端点）、真实云账户额度行为、模型切换后的实际用量学习、跨周期（一周以上）误差统计。已知未闭合项：backend 实时资格检查仍为绑定推导（等 broker 的实际 provider 访问器）；封口前路由未实现（见 [§7](plugins.md#spec-7)）；`covered_through` 目前只有本地实测表一个生产者；多 scope 观测仍按策略绑定范围逐个处理。
+尚未取得运行证据：真实供应商账户上的观测与管理面端点（端点路径随 provider API 版本变化，由本地配置给出，未在本轮核对真实端点）、真实云账户额度行为、模型切换后的实际用量学习、跨周期（一周以上）误差统计。已知未闭合项：backend 实时资格检查仍为绑定推导（等 broker 的实际 provider 访问器）；封口前路由未实现（见 [§7](plugins.md#spec-7)）；`covered_through` 目前只有本地实测表一个生产者；多 scope 观测仍按策略绑定范围逐个处理；token bucket（`api:*`）窗没有周期地板，未覆盖的本地尝试仍以区间累计；升级前记录的尝试没有终止证据，仍按区间计入（对账回填另行处理）；复制来的快照不在本节点宣布周期结束。
 
 <a id="spec-13-1"></a>
 <!-- migrated-contract: SPEC:13.1 -->
@@ -395,6 +397,8 @@ QuotaPolicy {
 观测与预测记录采用 [§41](architecture.md#spec-41) 的持久事实 / 派生视图边界；预测可重建，原始来源证据保留引用。额度插件不能通过丢弃 usage 事实或改动系统时间使余额恢复。
 
 <!-- /migrated-contract: SPEC:42.4 -->
+
+实现说明：固定周期的边界比较使用来源准入的 `clock_uncertainty`（本地时钟与供应商时钟的最大偏移，记录于预测 `options`）与 `resets_at` 的 1 秒精度；只有 provider-terminal 证据之前、在供应商宣布且已过去的周期结束之前完成的尝试，才视为属于更早周期（见本文第 6 节的周期地板与 `local_ledger_commit`）。
 
 <a id="spec-42-5"></a>
 <!-- migrated-contract: SPEC:42.5 -->

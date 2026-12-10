@@ -17,9 +17,27 @@ use crate::model::*;
 pub enum AttemptBilling {
     /// Finished with a measured or estimated cost range.
     Settled,
-    /// Armed, disconnected or cancelled after send: may have cost anything up
-    /// to its upper bound, and is never refunded just because we stopped it.
+    /// The amount is not measured: the attempt may have cost anything up to
+    /// its upper bound, and is never refunded just because we stopped it.
+    /// Whether and when the provider finished it is a separate fact
+    /// ([`LocalAttempt::ended`]); an unknown amount can still have a known end.
     Unknown,
+}
+
+/// Provider-terminal evidence for one attempt: the provider finished it.
+///
+/// Only a provider-terminal result sets it. A cancel, a disconnect, a
+/// caller-side timeout or an unknown outcome is no end: the provider may
+/// still bill the attempt later, so it stays open forever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptEnded {
+    /// Local clock reading taken after the terminal result arrived. Every
+    /// consumption of the attempt happened at or before this instant, up to
+    /// the clock uncertainty its reader records.
+    pub by: DateTime<Utc>,
+    /// The commit of the transaction that recorded this end on the attempt
+    /// rows of the send.
+    pub commit: CommitRef,
 }
 
 /// One dispatched attempt charged against one provider window of one
@@ -36,6 +54,10 @@ pub struct LocalAttempt {
     pub ledger_commit: CommitRef,
     pub cost: Range,
     pub billing: AttemptBilling,
+    /// Provider-terminal evidence. Rows recorded before it existed, and
+    /// attempts that never reached a provider-terminal result, have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<AttemptEnded>,
 }
 
 impl LocalAttempt {
@@ -89,7 +111,7 @@ pub enum StaleUse {
 /// record can never masquerade as having been made from live evidence.
 impl Default for ForecastOptions {
     fn default() -> Self {
-        Self { ttl: chrono::Duration::zero(), stale: StaleUse::Refuse }
+        Self { ttl: chrono::Duration::zero(), stale: StaleUse::Refuse, clock_uncertainty: chrono::Duration::zero() }
     }
 }
 
@@ -98,6 +120,39 @@ pub struct ForecastOptions {
     /// How long a reading from this source stays current.
     pub ttl: chrono::Duration,
     pub stale: StaleUse,
+    /// The largest assumed offset between the local clock that stamped an
+    /// attempt's end and the provider's clock that placed a period boundary.
+    /// It widens every period-boundary comparison. Zero (the value every
+    /// earlier forecast implicitly assumed) is omitted from the record.
+    #[serde(default, skip_serializing_if = "is_zero_duration")]
+    pub clock_uncertainty: chrono::Duration,
+}
+
+pub(crate) fn is_zero_duration(duration: &chrono::Duration) -> bool {
+    duration.is_zero()
+}
+
+/// The resolution of a provider-announced period end. The statusline
+/// reports `resets_at` in whole epoch seconds, so the true boundary can lie
+/// up to one second before the announced instant.
+pub const PERIOD_END_RESOLUTION: chrono::Duration = chrono::Duration::seconds(1);
+
+/// The ledger facts one forecast is computed from, read together.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ForecastInputs {
+    /// Attempts on the snapshot's account that may still charge its windows.
+    /// A reader may leave out attempts it has proven to lie before the
+    /// window's period floor; every other attempt at or before
+    /// `local_ledger_commit` must be present.
+    pub attempts: Vec<LocalAttempt>,
+    /// Per window key: the latest provider-announced fixed-period end of
+    /// the same provider, account and source contract that had passed (with
+    /// the clock uncertainty) when the snapshot was observed.
+    pub period_floors: HashMap<String, DateTime<Utc>>,
+    /// The local ledger head the attempts were read at. Every attempt of this
+    /// ledger at or before it is accounted for by the forecast without being
+    /// listed. `None` asserts no head: every charged attempt is listed.
+    pub local_ledger_commit: Option<CommitRef>,
 }
 
 /// How long the source evidence used for this forecast can be relied on.
@@ -158,8 +213,17 @@ pub struct WindowForecast {
     pub external_cost: Option<Range>,
     /// Exact inputs used to produce this window's plan.
     pub assumptions: WindowAssumptions,
-    /// Attempts whose cost or provider coverage is already reflected here.
+    /// Charged attempts that the forecast's `local_ledger_commit` does not
+    /// already identify: attempts of other ledgers, or of the local ledger
+    /// after its head. A forecast recorded without a head lists every charged
+    /// attempt. Always serialized, so recorded decisions keep their bytes.
     pub accounted_attempts: Vec<AccountedAttempt>,
+    /// The provider-announced period end this window's own cost was counted
+    /// from: an attempt whose provider-terminal end lies before it, with the
+    /// clock uncertainty and the boundary resolution, was billed to an
+    /// earlier period. Only fixed and calendar periods have one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period_floor: Option<DateTime<Utc>>,
     /// Freshness of the reading this window was planned from.
     pub basis: Freshness,
     pub planning: Planning,
@@ -226,6 +290,12 @@ pub struct QuotaForecast {
     /// forecast keeps `unknown`.
     #[serde(default, skip_serializing_if = "Confidence::is_unknown")]
     pub confidence: Confidence,
+    /// The local ledger head the attempts were read at (`local_ledger_commit`).
+    /// Every attempt of that ledger at or before it is accounted for in each
+    /// window: charged, proven to lie in an earlier period, or covered.
+    /// Legacy forecasts have none and list every charged attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_ledger_commit: Option<CommitRef>,
     pub windows: Vec<WindowForecast>,
     /// Expected windows with no usable reading: unknown, never full or exhausted.
     pub unobserved: Vec<AbsentWindow>,
@@ -273,20 +343,65 @@ pub fn forecast_material(forecast: &QuotaForecast) -> String {
     )
 }
 
+/// Whether a fixed-period reading may count its own cost from a period
+/// floor: only a working provider reading of a fixed or calendar period.
+/// Rolling windows, token buckets and unknown kinds have no boundary that
+/// divides consumption into periods.
+pub fn period_floor_applies(snapshot: &QuotaSnapshot, window: &QuotaWindow) -> bool {
+    matches!(window.kind, WindowKind::Fixed | WindowKind::Calendar)
+        && snapshot.observation_status == ObservationStatus::Available
+        && matches!(snapshot.source_kind,
+            SourceKind::ApiHeaders | SourceKind::AdminApi | SourceKind::CliStatusline | SourceKind::CliUi)
+}
+
+/// The fixed-period ends a reading announces: `(window_key, resets_at)` for
+/// every window whose boundary can later serve as a period floor. A reader
+/// records them when the snapshot is recorded; nothing else qualifies.
+pub fn announced_period_ends(snapshot: &QuotaSnapshot) -> Vec<(&str, DateTime<Utc>)> {
+    snapshot.windows.iter()
+        .filter(|window| period_floor_applies(snapshot, window))
+        .filter_map(|window| window.resets_at.map(|at| (window.window_key.as_str(), at)))
+        .collect()
+}
+
 /// Own usage of this account's window that the snapshot does not reflect.
 /// A coverage proof only settles attempts committed in the same ledger;
 /// for any other attempt the overlap stays open (from nothing to its upper
 /// bound), so neither double counting nor premature settling.
-fn unreflected(snapshot: &QuotaSnapshot, window: &QuotaWindow, attempts: &[LocalAttempt]) -> Option<(Range, Vec<AccountedAttempt>)> {
+///
+/// An attempt whose provider-terminal end lies before the period floor `B`
+/// (`ended.by + clock_uncertainty + resolution <= B`) was consumed in an
+/// earlier period and does not charge this one. Nothing else leaves: an
+/// attempt without terminal evidence, or one that may have run across the
+/// boundary, stays charged.
+fn unreflected(
+    snapshot: &QuotaSnapshot,
+    window: &QuotaWindow,
+    inputs: &ForecastInputs,
+    floor: Option<DateTime<Utc>>,
+    clock_uncertainty: chrono::Duration,
+) -> Option<(Range, Vec<AccountedAttempt>)> {
     let mut total = Range::zero();
     let mut accounted = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mine = attempts.iter().filter(|a| {
+    let earlier_period = |attempt: &LocalAttempt| {
+        floor.zip(attempt.ended).is_some_and(|(boundary, ended)| {
+            ended.by.checked_add_signed(clock_uncertainty)
+                .and_then(|at| at.checked_add_signed(PERIOD_END_RESOLUTION))
+                .is_some_and(|at| at <= boundary)
+        })
+    };
+    let mine = inputs.attempts.iter().filter(|a| {
         a.provider_id == snapshot.provider_id
             && a.account_scope_ref == snapshot.account_scope_ref
             && a.window_key == window.window_key
     });
     for attempt in mine {
+        // Out of period first: an earlier period's row in a stale unit says
+        // nothing about this period.
+        if earlier_period(attempt) {
+            continue;
+        }
         if attempt.unit != window.unit {
             return None;
         }
@@ -295,8 +410,12 @@ fn unreflected(snapshot: &QuotaSnapshot, window: &QuotaWindow, attempts: &[Local
         let proof = snapshot.covered_through.map(|c| c.local_ledger_commit);
         let covered = proof.is_some_and(|c| c.ledger_id == attempt.ledger_commit.ledger_id
             && attempt.ledger_commit.seq <= c.seq);
-        accounted.push(AccountedAttempt { request_id: attempt.request_id, ledger_commit: attempt.ledger_commit,
-            cost_upper: charge.upper, covered });
+        let identified = inputs.local_ledger_commit.is_some_and(|head|
+            head.ledger_id == attempt.ledger_commit.ledger_id && attempt.ledger_commit.seq <= head.seq);
+        if !identified {
+            accounted.push(AccountedAttempt { request_id: attempt.request_id, ledger_commit: attempt.ledger_commit,
+                cost_upper: charge.upper, covered });
+        }
         match proof {
             Some(c) if c.ledger_id == attempt.ledger_commit.ledger_id => {
                 if attempt.ledger_commit.seq > c.seq {
@@ -311,7 +430,7 @@ fn unreflected(snapshot: &QuotaSnapshot, window: &QuotaWindow, attempts: &[Local
 
 pub fn forecast(
     snapshot: &QuotaSnapshot,
-    attempts: &[LocalAttempt],
+    inputs: &ForecastInputs,
     assumptions: &HashMap<String, WindowAssumptions>,
     now: DateTime<Utc>,
     options: ForecastOptions,
@@ -355,7 +474,20 @@ pub fn forecast(
             } else {
                 ProviderExhaustionEvidence::Unknown
             };
-            let (own, accounted_attempts) = match unreflected(snapshot, window, attempts) {
+            // The floor only divides periods when this reading announces a
+            // later period end than the floor itself.
+            let floor = inputs.period_floors.get(&window.window_key).copied()
+                .filter(|_| period_floor_applies(snapshot, window))
+                .filter(|floor| window.resets_at.is_some_and(|ends| ends > *floor));
+            // A floor that had not passed (with the clock uncertainty) when
+            // the reading was taken is not evidence of a finished period: the
+            // inputs are inconsistent and the own cost is unknown.
+            let floor_valid = floor.is_none_or(|floor| options.clock_uncertainty >= chrono::Duration::zero()
+                && floor.checked_add_signed(options.clock_uncertainty).is_some_and(|at| at <= snapshot.observed_at));
+            let (own, accounted_attempts) = match floor_valid
+                .then(|| unreflected(snapshot, window, inputs, floor, options.clock_uncertainty))
+                .flatten()
+            {
                 Some((cost, attempts)) => (Some(cost), attempts),
                 None => (None, Vec::new()),
             };
@@ -380,6 +512,7 @@ pub fn forecast(
                 external_cost: external,
                 assumptions: assume,
                 accounted_attempts,
+                period_floor: floor,
                 basis: freshness,
                 planning,
             }
@@ -409,6 +542,7 @@ pub fn forecast(
         cost_model_version: None,
         horizon,
         confidence,
+        local_ledger_commit: inputs.local_ledger_commit,
         windows,
         unobserved: snapshot.absent_windows.clone(),
     }

@@ -36,14 +36,20 @@ use serde::{Deserialize, Serialize};
 use shenko_types::ids::EntityId;
 
 use crate::admission::{AdmissionOutcome, Pacer};
-use crate::forecast::{forecast, LocalAttempt, QuotaForecast, WindowAssumptions};
+use crate::forecast::{forecast, ForecastInputs, QuotaForecast, WindowAssumptions};
 use crate::model::QuotaSnapshot;
 use crate::policy::{decide_with, BackendState, PolicyDecision, QuotaPolicy, WorkEvidence};
 
 /// The version of this replaceable-strategy protocol. A strategy built
 /// against another version is refused at registration instead of being
 /// interpreted with the wrong input or output meaning.
-pub const QUOTA_STRATEGY_PROTOCOL_VERSION: u32 = 1;
+///
+/// Version 2: a forecaster receives [`ForecastInputs`] read at a local
+/// ledger head, and its forecast is stamped with that head. It must account
+/// for every input attempt at or before the head that it does not prove to
+/// lie in an earlier period, because admission no longer charges those
+/// attempts a second time.
+pub const QUOTA_STRATEGY_PROTOCOL_VERSION: u32 = 2;
 
 /// The stable identifier of the built-in rolling planning baseline.
 pub const BASELINE_STRATEGY_ID: &str = "shenko.quota.rolling_baseline";
@@ -51,7 +57,7 @@ pub const BASELINE_STRATEGY_ID: &str = "shenko.quota.rolling_baseline";
 /// The algorithm version of the built-in baseline. It is recorded in every
 /// forecast and decision the baseline produces, so a later algorithm can be
 /// told apart from it in the same ledger.
-pub const BASELINE_STRATEGY_VERSION: &str = "1";
+pub const BASELINE_STRATEGY_VERSION: &str = "2";
 
 /// The longest identifier or version a strategy may declare. Identifiers are
 /// written into durable records and into the subject's readable view; a
@@ -184,7 +190,8 @@ fn check_descriptor(
 /// and no reading the library did not admit as evidence.
 pub struct ForecastRequest<'a> {
     pub snapshot: &'a QuotaSnapshot,
-    pub attempts: &'a [LocalAttempt],
+    /// Attempts, period floors and the ledger head, read together.
+    pub inputs: &'a ForecastInputs,
     pub assumptions: &'a HashMap<String, WindowAssumptions>,
     pub now: DateTime<Utc>,
     pub options: crate::forecast::ForecastOptions,
@@ -282,7 +289,7 @@ impl QuotaForecaster for RollingBaseline {
     fn forecast(&self, request: ForecastRequest<'_>) -> Result<QuotaForecast, StrategyError> {
         Ok(forecast(
             request.snapshot,
-            request.attempts,
+            request.inputs,
             request.assumptions,
             request.now,
             request.options,
@@ -563,8 +570,12 @@ impl QuotaStrategies {
     pub fn forecast(&self, request: ForecastRequest<'_>) -> Result<QuotaForecast, StrategyError> {
         let forecaster = self.registry.forecaster();
         let tag = forecaster.descriptor().tag();
+        // The head is a fact of the read, not of the algorithm: a forecaster
+        // can neither widen nor drop it.
+        let head = request.inputs.local_ledger_commit;
         let mut produced = forecaster.forecast(request)?;
         produced.cost_model_version = Some(tag);
+        produced.local_ledger_commit = head;
         Ok(produced)
     }
 
