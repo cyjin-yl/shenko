@@ -199,6 +199,18 @@ impl ModelEligibility {
         Ok(())
     }
 
+    /// Whether a metadata `Available` observation at `now` would change
+    /// nothing here except renewing the evidence window: fresh evidence, no
+    /// failure history, block, cooldown or open recovery window.
+    pub fn is_settled_available_at(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        self.evidence.as_ref().is_some_and(|evidence| evidence.is_fresh_at(now))
+            && self.capability_failures == 0
+            && self.generation_failures == 0
+            && !self.generation_blocked
+            && self.half_open_until.is_none_or(|until| now >= until)
+            && self.retry_after.is_none_or(|after| now >= after)
+    }
+
     pub fn candidate(
         &self, runtime_id: EntityId, profile_digest: &Digest,
         preference: Option<ComponentPreference>,
