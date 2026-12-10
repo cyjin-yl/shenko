@@ -147,6 +147,16 @@ CREATE TABLE IF NOT EXISTS quota_events (
     commit_seq INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_quota_events_scope ON quota_events(account_scope_ref, commit_seq);
+-- Every reader below asks for one scope's newest rows, or for the
+-- stream after a position. Without these each read scanned and sorted the
+-- whole append-only history, which only grows.
+CREATE INDEX IF NOT EXISTS idx_quota_events_seq ON quota_events(commit_seq);
+CREATE INDEX IF NOT EXISTS idx_quota_attempts_scope ON quota_attempts(provider_id, account_scope_ref, commit_seq);
+CREATE INDEX IF NOT EXISTS idx_quota_snapshots_scope ON quota_snapshots(provider_id, account_scope_ref, commit_seq);
+CREATE INDEX IF NOT EXISTS idx_quota_decisions_seq ON quota_decisions(commit_seq);
+CREATE INDEX IF NOT EXISTS idx_quota_forecasts_seq ON quota_forecasts(commit_seq);
+CREATE INDEX IF NOT EXISTS idx_quota_forecasts_scope ON quota_forecasts(
+    json_extract(data,'$.provider_id'), json_extract(data,'$.account_scope_ref'), commit_seq);
 "#;
 
 /// The pacer write produced by `admit_quota_send`: the typed admission
@@ -1195,6 +1205,23 @@ impl Store {
     ) -> Result<Vec<(EntityId, u64)>, ShenkoError> {
         let conn = self.ledger.conn.lock();
         quota_request_sends(&conn, request_id)
+    }
+
+    /// Whether this provider/account scope has any recorded attempt.
+    pub fn quota_scope_has_attempts(
+        &self,
+        provider_id: &str,
+        account_scope_ref: &str,
+    ) -> Result<bool, ShenkoError> {
+        self.ledger
+            .conn
+            .lock()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM quota_attempts WHERE provider_id=?1 AND account_scope_ref=?2)",
+                params![provider_id, account_scope_ref],
+                |r| r.get(0),
+            )
+            .map_err(storage_error)
     }
 
     /// Every recorded attempt in one provider/account scope, commit order.

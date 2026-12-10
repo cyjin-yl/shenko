@@ -443,11 +443,11 @@ impl QuotaRuntime {
     /// has: traffic of other clients stays invisible, which is exactly why
     /// a missing window never becomes a balance.
     fn first_response_seen(&self, account: &AccountBinding) -> bool {
-        let attempts = self
+        if self
             .store
-            .quota_attempts(&account.provider_id, &account.scope.scope_ref)
-            .unwrap_or_default();
-        if !attempts.is_empty() {
+            .quota_scope_has_attempts(&account.provider_id, &account.scope.scope_ref)
+            .unwrap_or(false)
+        {
             return true;
         }
         self.store
