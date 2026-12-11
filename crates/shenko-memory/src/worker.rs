@@ -68,8 +68,17 @@ impl MemoryWorker {
             tokio::select! {
                 _ = stop.cancelled() => break,
                 _ = ticker.tick() => {
-                    if let Err(error) = self.flush() {
-                        tracing::warn!(error = %error, "memory worker flush failed");
+                    // A pass is synchronous SQLite and Git subprocess work.
+                    // Run it on the blocking pool so a slow or stuck `git`
+                    // never occupies an async worker the subject shares, and
+                    // stop at shutdown without waiting for it.
+                    let worker = Arc::clone(&self);
+                    let pass = tokio::task::spawn_blocking(move || worker.flush());
+                    match stop.run_until_cancelled(pass).await {
+                        None => break,
+                        Some(Ok(Ok(_))) => {}
+                        Some(Ok(Err(error))) => tracing::warn!(error = %error, "memory worker flush failed"),
+                        Some(Err(error)) => tracing::warn!(error = %error, "memory worker flush did not complete"),
                     }
                 }
             }
