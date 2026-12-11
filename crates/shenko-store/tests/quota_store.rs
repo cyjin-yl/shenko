@@ -62,6 +62,7 @@ fn policy() -> QuotaPolicy {
             contract: None,
             ttl: chrono::Duration::minutes(5),
             stale: StaleUse::Refuse,
+            clock_uncertainty: chrono::Duration::zero(),
         }],
         objective: shenko_quota::PolicyObjective::Balanced,
         target_utilization_range: None,
@@ -101,10 +102,10 @@ fn decide_fixture(store: &Store, policy: &QuotaPolicy, remaining: u64) -> Policy
     store.record_quota_snapshot(&snap).unwrap();
     let forecast = forecast(
         &snap,
-        &store.quota_attempts("anthropic", "sub").unwrap(),
+        &store.quota_forecast_inputs(&snap, chrono::Duration::zero()).unwrap(),
         &HashMap::new(),
         now(),
-        ForecastOptions { ttl: chrono::Duration::minutes(5), stale: StaleUse::Refuse },
+        ForecastOptions { ttl: chrono::Duration::minutes(5), stale: StaleUse::Refuse, ..ForecastOptions::default() },
     );
     store.record_quota_forecast(&forecast).unwrap();
     let decision = decide(policy, &[forecast], &availability(), None, now()).unwrap();
@@ -334,10 +335,10 @@ fn decision_requires_policy_admitted_source_options() {
     // Same admitted source kind, but a stale-use the policy refuses.
     let forecast = forecast(
         &snap,
-        &[],
+        &shenko_quota::ForecastInputs::default(),
         &HashMap::new(),
         now(),
-        ForecastOptions { ttl: chrono::Duration::minutes(5), stale: StaleUse::LastKnown },
+        ForecastOptions { ttl: chrono::Duration::minutes(5), stale: StaleUse::LastKnown, ..ForecastOptions::default() },
     );
     store.record_quota_forecast(&forecast).unwrap();
     let decision =
@@ -414,10 +415,10 @@ fn coverage_proof_discounts_but_never_erases_reservation() {
     store.record_quota_snapshot(&covered).unwrap();
     let covered_forecast = forecast(
         &covered,
-        &store.quota_attempts("anthropic", "sub").unwrap(),
+        &store.quota_forecast_inputs(&covered, chrono::Duration::zero()).unwrap(),
         &HashMap::new(),
         now(),
-        ForecastOptions { ttl: chrono::Duration::minutes(5), stale: StaleUse::Refuse },
+        ForecastOptions { ttl: chrono::Duration::minutes(5), stale: StaleUse::Refuse, ..ForecastOptions::default() },
     );
     store.record_quota_forecast(&covered_forecast).unwrap();
     let next = decide(&policy, &[covered_forecast], &availability(), Some(&decision), now()).unwrap();
@@ -644,5 +645,290 @@ fn cadence_strategy_withholds_admission_without_spending_budget() {
     };
     assert_eq!(admitted.state, AdmissionState::Admitted);
     assert_eq!(admitted.estimated_cost.len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Synthetic clock for the period scenarios: start of the first five-hour
+/// period of a subscription.
+fn period_start() -> chrono::DateTime<chrono::Utc> {
+    use chrono::TimeZone;
+    chrono::Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap()
+}
+
+const PERIOD_CLOCK_UNCERTAINTY: chrono::Duration = chrono::Duration::seconds(2);
+
+fn window(key: &str) -> WindowRef {
+    WindowRef { provider_id: "anthropic".into(), account_scope_ref: "sub".into(), window_key: key.into() }
+}
+
+/// A subscription profile charged on the API request bucket and on the
+/// statusline five-hour window, admitted from both sources, unpaced.
+fn subscription_policy() -> QuotaPolicy {
+    let mut policy = policy();
+    policy.profiles[0].cost_per_request.push(WindowCost {
+        window: window("five_hour"),
+        unit: "percent".into(),
+        amount: Range::point(1.0).unwrap(),
+    });
+    policy.observation_sources.push(SourceObservationPolicy {
+        source_kind: SourceKind::CliStatusline,
+        contract: None,
+        ttl: chrono::Duration::minutes(5),
+        stale: StaleUse::Refuse,
+        clock_uncertainty: PERIOD_CLOCK_UNCERTAINTY,
+    });
+    policy.admission_pacing.enabled = false;
+    policy
+}
+
+/// Record one statusline reading (`used` percent, ending at `resets_at`) and
+/// one roomy request-bucket reading, both taken at `at`.
+fn observe_period(store: &Store, at: chrono::DateTime<chrono::Utc>, used: u32,
+    resets_at: chrono::DateTime<chrono::Utc>)
+{
+    let ctx = ObservationContext {
+        provider_id: "anthropic".into(),
+        account_scope_ref: "sub".into(),
+        source_version: None,
+        attribution: Attribution::Exclusive,
+        observed_at: at,
+    };
+    let statusline = shenko_quota::from_statusline(
+        &ctx,
+        &format!(r#"{{"rate_limits":{{"five_hour":{{"used_percentage":{used},"resets_at":{}}}}}}}"#, resets_at.timestamp()),
+        true,
+    );
+    store.record_quota_snapshot(&statusline).unwrap();
+    let headers = from_api_headers(&ctx, [
+        ("anthropic-ratelimit-requests-limit", "1000"),
+        ("anthropic-ratelimit-requests-remaining", "1000"),
+        ("anthropic-ratelimit-requests-reset", "2099-01-01T00:00:00Z"),
+    ]);
+    store.record_quota_snapshot(&headers).unwrap();
+}
+
+/// Forecast every admitted source from its latest reading and decide, the
+/// way the subject's quota gate does, recording each row.
+fn plan_at(store: &Store, policy: &QuotaPolicy, at: chrono::DateTime<chrono::Utc>)
+    -> (Vec<shenko_quota::QuotaForecast>, PolicyDecision)
+{
+    let strategies = shenko_quota::QuotaStrategies::baseline();
+    let mut forecasts = Vec::new();
+    for source in &policy.observation_sources {
+        let snapshot = store
+            .latest_quota_snapshot_for_source("anthropic", "sub", source.source_kind)
+            .unwrap()
+            .unwrap();
+        let inputs = store.quota_forecast_inputs(&snapshot, source.clock_uncertainty).unwrap();
+        let forecast = strategies
+            .forecast(shenko_quota::ForecastRequest {
+                snapshot: &snapshot,
+                inputs: &inputs,
+                assumptions: &HashMap::new(),
+                now: at,
+                options: source.options(),
+            })
+            .unwrap();
+        store.record_quota_forecast(&forecast).unwrap();
+        forecasts.push(forecast);
+    }
+    let decision = strategies
+        .route(shenko_quota::RouteRequest {
+            policy,
+            forecasts: &forecasts,
+            availability: &availability(),
+            previous: None,
+            work: None,
+            now: at,
+        })
+        .unwrap();
+    store.record_quota_decision(&decision).unwrap();
+    (forecasts, decision)
+}
+
+/// Admit and arm one send under `decision` at `at`; returns its send id.
+fn armed_send(store: &Store, policy: &QuotaPolicy, decision: &PolicyDecision,
+    at: chrono::DateTime<chrono::Utc>) -> EntityId
+{
+    let request_id = EntityId::new();
+    let send_id = EntityId::new();
+    let receipt = store
+        .admit_quota_send(request_id, policy, decision, send_id, &availability(), at)
+        .unwrap();
+    let AdmissionOutcome::Quota(admission) = receipt.outcome else {
+        panic!("expected a fresh admission, got {:?}", receipt.outcome);
+    };
+    assert_eq!(admission.state, AdmissionState::Admitted, "{}", admission.reason);
+    store.arm_quota_send(request_id, &admission).unwrap();
+    send_id
+}
+
+fn attempt_rows(dir: &std::path::Path, send_id: EntityId) -> Vec<(String, Option<i64>)> {
+    let conn = rusqlite::Connection::open(dir.join("quota.db")).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT data, ended_by_ns FROM quota_attempts WHERE request_id=?1 ORDER BY window_key")
+        .unwrap();
+    stmt.query_map([send_id.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// Provider-terminal evidence for one send lands on every bound window in
+/// one commit: measured windows settle, unmeasured ones keep their unknown
+/// amount, and all carry the same end. The first end is final.
+#[test]
+fn send_terminal_ends_every_window_in_one_commit() {
+    let dir = tmp_dir();
+    let store = Store::open(dir.join("quota.db"), dir.join("cas")).unwrap();
+    let policy = subscription_policy();
+    let start = period_start();
+    store.record_quota_policy(&policy, start).unwrap();
+    observe_period(&store, start, 10, start + chrono::Duration::hours(5));
+    let (_, decision) = plan_at(&store, &policy, start);
+    let send = armed_send(&store, &policy, &decision, start);
+    let unmeasured = armed_send(&store, &policy, &decision, start);
+
+    let by = start + chrono::Duration::minutes(1);
+    let measured = [(window("api:requests"), Range::point(1.0).unwrap())];
+    let receipt = store.record_quota_send_terminal(send, by, &measured).unwrap();
+    let rows = attempt_rows(&dir, send);
+    assert_eq!(rows.len(), 2);
+    for (data, ended_by_ns) in &rows {
+        let attempt: shenko_quota::LocalAttempt = serde_json::from_str(data).unwrap();
+        let ended = attempt.ended.expect("every bound window is ended");
+        assert_eq!(ended, shenko_quota::AttemptEnded { by, commit: receipt.commit_ref });
+        assert_eq!(*ended_by_ns, by.timestamp_nanos_opt());
+        match attempt.window_key.as_str() {
+            "api:requests" => assert_eq!((attempt.billing, attempt.cost), (shenko_quota::AttemptBilling::Settled,
+                Range::point(1.0).unwrap())),
+            _ => assert_eq!((attempt.billing, attempt.cost), (shenko_quota::AttemptBilling::Unknown,
+                Range::point(1.0).unwrap())),
+        }
+    }
+    // A replay at a later time neither moves the end nor commits again.
+    let replay = store
+        .record_quota_send_terminal(send, by + chrono::Duration::hours(1), &measured)
+        .unwrap();
+    assert!(replay.updated.is_empty());
+    assert_eq!(attempt_rows(&dir, send), rows);
+    // A different measurement of an ended attempt is a conflict, not a rewrite.
+    assert!(store
+        .record_quota_send_terminal(send, by, &[(window("api:requests"), Range::point(2.0).unwrap())])
+        .is_err());
+    assert_eq!(attempt_rows(&dir, send), rows);
+    // Nothing measured: the amount stays unknown, the end is still recorded.
+    store.record_quota_send_terminal(unmeasured, by, &[]).unwrap();
+    for (data, _) in attempt_rows(&dir, unmeasured) {
+        let attempt: shenko_quota::LocalAttempt = serde_json::from_str(&data).unwrap();
+        assert_eq!(attempt.billing, shenko_quota::AttemptBilling::Unknown);
+        assert!(attempt.ended.is_some());
+    }
+    // Only a window bound to the send can be measured, and only an armed
+    // send has rows to end.
+    let other = armed_send(&store, &policy, &decision, start);
+    assert!(store
+        .record_quota_send_terminal(other, by, &[(window("seven_day"), Range::point(1.0).unwrap())])
+        .is_err());
+    assert!(attempt_rows(&dir, other).iter().all(|(data, ended)| ended.is_none() && !data.contains("ended")));
+    assert!(store.record_quota_send_terminal(EntityId::new(), by, &[]).is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Across three five-hour periods each new period's plan counts only its
+/// own cost: attempts the provider finished before the announced reset stop
+/// charging later periods, the attempt without terminal evidence keeps
+/// charging, and recorded forecasts and decisions stop growing with history.
+#[test]
+fn each_fixed_period_counts_only_its_own_attempts() {
+    let dir = tmp_dir();
+    let store = Store::open(dir.join("quota.db"), dir.join("cas")).unwrap();
+    let policy = subscription_policy();
+    let start = period_start();
+    store.record_quota_policy(&policy, start).unwrap();
+    let five_hours = chrono::Duration::hours(5);
+    let five_hour = |decision: &PolicyDecision| decision.constraints.iter()
+        .find(|constraint| constraint.window.window_key == "five_hour")
+        .and_then(|constraint| constraint.available)
+        .expect("five_hour constraint");
+    let mut sizes = Vec::new();
+    let mut ended_sends: Vec<EntityId> = Vec::new();
+    for (period, sends) in [(0i32, 6), (1, 12), (2, 24)] {
+        let at = start + five_hours * period + chrono::Duration::hours(1);
+        let resets_at = start + five_hours * (period + 1);
+        observe_period(&store, at, 10, resets_at);
+        let (forecasts, decision) = plan_at(&store, &policy, at);
+        // 100 − 10 reported − 1 for the send that never reached a terminal
+        // result (from period 0 on): earlier periods' finished sends are gone.
+        let expected = if period == 0 { 90.0 } else { 89.0 };
+        assert_eq!(five_hour(&decision), expected, "period {period}");
+        assert!(forecasts.iter().flat_map(|f| &f.windows).all(|w| w.accounted_attempts.is_empty()));
+        assert!(decision.constraints.iter().all(|c| c.accounted_attempts.is_empty() && c.local_ledger_commit.is_some()));
+        sizes.push((serde_json::to_string(&forecasts).unwrap().len(), serde_json::to_string(&decision).unwrap().len()));
+        if period == 2 {
+            // Only rows that may still charge the period are read: the open
+            // send; the finished ones lie before the recorded floor.
+            let statusline = store
+                .latest_quota_snapshot_for_source("anthropic", "sub", SourceKind::CliStatusline)
+                .unwrap()
+                .unwrap();
+            let inputs = store.quota_forecast_inputs(&statusline, PERIOD_CLOCK_UNCERTAINTY).unwrap();
+            assert_eq!(inputs.period_floors.get("five_hour"), Some(&(start + five_hours * 2)));
+            assert_eq!(inputs.attempts.len(), 1);
+            assert_eq!(inputs.local_ledger_commit.unwrap().seq.0, store.current_commit_seq().unwrap());
+            // A row whose end exists only in its JSON (as a replicated row
+            // has) is read, and the forecast rule still places it earlier.
+            let conn = rusqlite::Connection::open(dir.join("quota.db")).unwrap();
+            conn.execute("UPDATE quota_attempts SET ended_by_ns=NULL WHERE request_id=?1",
+                [ended_sends[0].to_string()]).unwrap();
+            let inputs = store.quota_forecast_inputs(&statusline, PERIOD_CLOCK_UNCERTAINTY).unwrap();
+            assert_eq!(inputs.attempts.len(), 2);
+            let (_, replanned) = plan_at(&store, &policy, at);
+            assert_eq!(five_hour(&replanned), 89.0);
+        }
+        for index in 0..sends {
+            let send = armed_send(&store, &policy, &decision, at);
+            if period == 0 && index == 0 {
+                // Disconnected: the provider may still bill it, in any period.
+                continue;
+            }
+            store
+                .record_quota_send_terminal(send, at + chrono::Duration::minutes(1),
+                    &[(window("api:requests"), Range::point(1.0).unwrap())])
+                .unwrap();
+            ended_sends.push(send);
+        }
+        if period == 1 {
+            // Within the period its own finished sends still charge it.
+            let (_, mid) = plan_at(&store, &policy, at + chrono::Duration::minutes(2));
+            assert_eq!(five_hour(&mid), 89.0 - 12.0);
+        }
+    }
+    // The recorded rows do not grow with the attempt history.
+    let (first, last) = (sizes[1], sizes[2]);
+    assert!(last.0 <= first.0 + 64 && last.1 <= first.1 + 64, "{sizes:?}");
+    // Only working provider readings of fixed periods announce a period end.
+    let conn = rusqlite::Connection::open(dir.join("quota.db")).unwrap();
+    let ends: i64 = conn.query_row("SELECT count(*) FROM quota_period_ends", [], |r| r.get(0)).unwrap();
+    assert_eq!(ends, 3);
+    // A boundary the ledger cannot store exactly gives that window no floor
+    // instead of rejecting the whole reading.
+    let at = start + five_hours * 2 + chrono::Duration::hours(2);
+    let statusline = shenko_quota::from_statusline(
+        &ObservationContext {
+            provider_id: "anthropic".into(),
+            account_scope_ref: "sub".into(),
+            source_version: None,
+            attribution: Attribution::Exclusive,
+            observed_at: at,
+        },
+        &format!(r#"{{"rate_limits":{{"five_hour":{{"used_percentage":10,"resets_at":{}}},"seven_day":{{"used_percentage":10,"resets_at":32503680000}}}}}}"#,
+            (start + five_hours * 3).timestamp()),
+        true,
+    );
+    store.record_quota_snapshot(&statusline).unwrap();
+    let inputs = store.quota_forecast_inputs(&statusline, PERIOD_CLOCK_UNCERTAINTY).unwrap();
+    assert_eq!(inputs.period_floors.get("five_hour"), Some(&(start + five_hours * 2)));
+    assert!(!inputs.period_floors.contains_key("seven_day"));
     let _ = std::fs::remove_dir_all(dir);
 }

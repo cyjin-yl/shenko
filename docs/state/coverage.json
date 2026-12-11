@@ -5202,7 +5202,7 @@
         "docs/requirements/design-provenance.md §41.17 fixes the Pi Durable anchors DUR-P1..P7 with exact spec line ranges and states which parts are Shenko extensions",
         "docs/specs/subject-runtime.md:609 §41.5 gives typed SubjectBranchHead/SubjectStep/StepDecision records, a transition table with preconditions, the local durable commit point and out-of-transaction recovery for each transition",
         "docs/specs/web-interface.md:862 §41.18 gives WebInputSubmission/WebInputView types, dedup rules, placement values and withdrawal races",
-        "docs/specs/quota-resources.md:297 §42.3 and §42.5 give QuotaSnapshot/QuotaWindow/Measurement/QuotaForecast/QuotaPolicy/QuotaAdmission shapes and the replayable planning baseline",
+        "docs/specs/quota-resources.md:299 §42.3 and §42.5 give QuotaSnapshot/QuotaWindow/Measurement/QuotaForecast/QuotaPolicy/QuotaAdmission shapes and the replayable planning baseline",
         "docs/specs/plugins.md:617 §44.5-§44.6 give BootstrapRecord/SubjectLaunchReceipt/BootstrapView, the atomic launch transaction and the error contract",
         "docs/specs/cognition-units.md:979 §45.10.2 gives InstallableUnit/DependencySpec/ResolvedDependency with the two independent dependency axes",
         "docs/requirements/requirements.json carries 165 requirements with spec_locations and behaviour ids; acceptance case tables exist per chapter",
