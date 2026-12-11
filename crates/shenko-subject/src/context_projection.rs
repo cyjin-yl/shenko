@@ -511,8 +511,11 @@ pub(super) async fn wait_for_context_preparer_bounded(
     tokio::select! {
         biased;
         _ = cancel.cancelled() => { state.context_preparer.take(); return PreparerWait::Cancelled; }
-        result = &mut preparer.task => {
-            preparer.completed = Some(result);
+        // The underscore prefix is the select! convention this codebase uses:
+        // the macro's expansion rebinds the poll output, and an unprefixed name
+        // is a redundant binding that the forced lint reports.
+        _result = &mut preparer.task => {
+            preparer.completed = Some(_result);
             state.context_preparer_backoff = std::time::Duration::ZERO;
             return PreparerWait::Settled;
         }
