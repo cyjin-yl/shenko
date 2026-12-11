@@ -122,9 +122,11 @@ pub struct StorageError(pub String);
 /// status, in order, as one window observed them.
 pub type CallStates = BTreeMap<String, Vec<(u64, CallStatus)>>;
 
-/// The committed call facts of one window. Committed windows are immutable,
-/// so a durable source may reuse an earlier comparison against the same
-/// window identity instead of comparing every call again.
+/// The effective committed call facts of one window: its own complete
+/// `call_states`, or the baseline its delta body folds to over its source
+/// chain. Committed windows are immutable, so a durable source may reuse an
+/// earlier comparison against the same window identity instead of comparing
+/// every call again.
 #[derive(Clone, Copy)]
 pub struct CallBaseline<'a> {
     window: EntityId,
