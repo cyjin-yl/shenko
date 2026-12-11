@@ -264,25 +264,38 @@ fn json_holds_any_id(value: &serde_json::Value, ids: &HashSet<String>) -> bool {
     }
 }
 
-/// The first window in the STORED source chain of a delta named `source`,
-/// back to its nearest complete body, whose call states hold a rejected id.
-/// Read on the reconciled store: the dependency is the body actually kept,
-/// never a conflicting manifest candidate for the same window id. A body
-/// that is not JSON cannot be shown safe and is an error.
-pub(super) fn stored_chain_rejected_window(
+/// What an imported delta inherits from its stored source chain that the
+/// import must refuse.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum InheritedConflict {
+    /// A stored window in the chain names a task the closure rejected.
+    RejectedTask(String),
+    /// The manifest sent this chain window, but the store kept a different
+    /// local body under its id, so the delta would fold over the receiver's
+    /// call states instead of the publisher's.
+    ShadowedSource(String),
+}
+
+/// Walk an imported delta's source chain through the windows actually stored,
+/// back to the nearest complete body. The baseline it inherits is the stored
+/// one, never a manifest candidate that lost reconciliation. A body that is
+/// not JSON cannot be shown safe and is an error. `clean` holds windows
+/// already walked without a conflict in this import, so deltas sharing a
+/// chain read each stored body once.
+pub(super) fn stored_chain_conflict(
     conn: &rusqlite::Connection,
     source: &str,
+    imported: &HashMap<&str, &str>,
     rejected_ids: &HashSet<String>,
-) -> Result<Option<String>> {
-    if rejected_ids.is_empty() {
-        return Ok(None);
-    }
-    let mut seen = HashSet::new();
+    clean: &mut HashSet<String>,
+) -> Result<Option<InheritedConflict>> {
+    let mut seen = Vec::new();
     let mut next = Some(source.to_owned());
     while let Some(id) = next.take() {
-        if !seen.insert(id.clone()) {
+        if clean.contains(&id) || seen.contains(&id) {
             break;
         }
+        seen.push(id.clone());
         let stored: Option<String> = conn.query_row(
             "SELECT body FROM context_windows WHERE window_id=?1", [id.as_str()], |r| r.get(0),
         ).optional().map_err(db)?;
@@ -290,12 +303,16 @@ pub(super) fn stored_chain_rejected_window(
         let body: serde_json::Value = serde_json::from_str(&stored)
             .with_context(|| format!("stored context window {id} body is not JSON"))?;
         if body.get("call_states").is_some_and(|states| json_holds_any_id(states, rejected_ids)) {
-            return Ok(Some(id));
+            return Ok(Some(InheritedConflict::RejectedTask(id)));
+        }
+        if imported.get(id.as_str()).is_some_and(|sent| *sent != stored) {
+            return Ok(Some(InheritedConflict::ShadowedSource(id)));
         }
         if body.get("call_states_delta").and_then(serde_json::Value::as_bool) == Some(true) {
             next = body.pointer("/base/source_window").and_then(serde_json::Value::as_str).map(str::to_owned);
         }
     }
+    clean.extend(seen);
     Ok(None)
 }
 
@@ -475,7 +492,8 @@ mod delta_window_tests {
     /// reconciled an import cannot publish a delta (however its marker is
     /// spelled) that does not sit on its named source, or whose stored source
     /// chain holds a rejected task even when the manifest sent a clean
-    /// same-id source that lost to the local body.
+    /// same-id source that lost to the local body, or whose chain kept a local
+    /// body in place of one the manifest sent.
     #[test]
     fn delta_windows_follow_their_source_through_closure_and_import() {
         let dir = std::env::temp_dir().join(format!("shenko-delta-closure-{}", EntityId::new()));
@@ -511,8 +529,10 @@ mod delta_window_tests {
                 tx.execute("INSERT INTO context_windows(window_id,scope_id,generation,body,commit_seq) VALUES(?1,'scope',?2,?3,1)",
                     rusqlite::params![id, generation, body.to_string()]).unwrap();
             }
-            assert_eq!(stored_chain_rejected_window(&tx, "held-delta", &rejected_ids).unwrap().as_deref(), Some("held"));
-            assert_eq!(stored_chain_rejected_window(&tx, "clean", &rejected_ids).unwrap(), None);
+            let none = HashMap::new();
+            assert_eq!(stored_chain_conflict(&tx, "held-delta", &none, &rejected_ids, &mut HashSet::new()).unwrap(),
+                Some(InheritedConflict::RejectedTask("held".into())));
+            assert_eq!(stored_chain_conflict(&tx, "clean", &none, &rejected_ids, &mut HashSet::new()).unwrap(), None);
         }
 
         // A peer's source P5 loses to the local L5 at the same generation, so
@@ -564,6 +584,25 @@ mod delta_window_tests {
         insert(&local, "s", 5, serde_json::json!({"id": "s", "call_states": {"rejected-task": [[1, "Unknown"]]}}));
         let error = local.import_cognition_archive(&archive[..], &Default::default()).unwrap_err().to_string();
         assert!(error.contains("context window d, which inherits a rejected task from stored window s"), "{error}");
+        let published: i64 = local.ledger.conn.lock().query_row(
+            "SELECT COUNT(*) FROM context_windows WHERE window_id='d'", [], |row| row.get(0)).unwrap();
+        assert_eq!(published, 0);
+
+        // With no rejected task, a same-id source the receiver keeps with
+        // different call states still changes the baseline d was computed
+        // over, so d is refused rather than folded over the wrong states.
+        let peer = Store::open(dir.join("peer3.db"), dir.join("peer3-cas")).unwrap();
+        insert(&peer, "s", 5, serde_json::json!({"id": "s", "call_states": {"call": [[1, "Succeeded"]]}}));
+        insert(&peer, "d", 6, delta("d", "s"));
+        let export = peer.export_cognition(&Default::default()).unwrap();
+        let mut archive = Vec::new();
+        export.write_archive(&mut archive).unwrap();
+        drop(export);
+        let local = Store::open(dir.join("local3.db"), dir.join("local3-cas")).unwrap();
+        insert(&local, "s", 5, serde_json::json!({"id": "s", "call_states": {"call": [[1, "Failed"]]}}));
+        let error = local.import_cognition_archive(&archive[..], &Default::default()).unwrap_err().to_string();
+        assert!(error.contains("context window d folds its call states over window s, whose imported body lost"),
+            "{error}");
         let published: i64 = local.ledger.conn.lock().query_row(
             "SELECT COUNT(*) FROM context_windows WHERE window_id='d'", [], |row| row.get(0)).unwrap();
         assert_eq!(published, 0);

@@ -3,7 +3,7 @@
 //! Archive admission precedes reconciliation; required conflict closures are
 //! settled before file/Git publication, and source order advances with COMMIT.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::Arc;
 
@@ -36,7 +36,7 @@ use super::rows::{
     rows_equivalent, spec_for, update_row, write_baseline,
 };
 use super::snapshot::fingerprint_of_manifest;
-use super::tasks::{apply_task_closures, stored_chain_rejected_window, verify_no_rejected_task_consumers};
+use super::tasks::{InheritedConflict, apply_task_closures, stored_chain_conflict, verify_no_rejected_task_consumers};
 use super::{
     CognitionApplyOutcome, CognitionConflict, CognitionImportOptions, CognitionImportOutcome,
     db, is_constraint_violation, storage_failure,
@@ -761,12 +761,17 @@ fn check_import_order_conn(
 /// delta marker is read from the parsed body; every imported delta now stored
 /// must sit directly on its named source, and no stored window in its source
 /// chain back to the nearest complete body may hold a task id the task closure
-/// rejected. Otherwise the whole import is refused and rolled back.
+/// rejected, or be a window this manifest sent whose local body was kept
+/// instead (the delta was computed over the publisher's call states, not the
+/// receiver's). Otherwise the whole import is refused and rolled back.
 fn validate_window_delta_sources(
     conn: &rusqlite::Connection,
     rows: &[CognitionRow],
     rejected_ids: &HashSet<String>,
 ) -> Result<()> {
+    let windows: HashMap<&str, &str> = rows.iter().filter(|row| row.table == "context_windows")
+        .filter_map(|row| Some((row.key.as_str(), row.value("body")?))).collect();
+    let mut clean = HashSet::new();
     for row in rows.iter().filter(|row| row.table == "context_windows") {
         let imported = row.value("body")
             .with_context(|| format!("imported context window {} has no body", row.key))?;
@@ -793,10 +798,14 @@ fn validate_window_delta_sources(
         ensure!(predecessor.as_deref() == Some(source), "imported context window {} folds its call states over \
             {source}, but generation {} of its scope is {}; nothing published", row.key, generation - 1,
             predecessor.as_deref().unwrap_or("absent"));
-        if let Some(holder) = stored_chain_rejected_window(conn, source, rejected_ids)? {
-            bail!("cognition import refused: task closure rejection cannot publish dependent context window {}, \
-                which inherits a rejected task from stored window {holder}; the complete import is rolled back, \
-                nothing was applied", row.key);
+        match stored_chain_conflict(conn, source, &windows, rejected_ids, &mut clean)? {
+            None => {}
+            Some(InheritedConflict::RejectedTask(holder)) => bail!("cognition import refused: task closure \
+                rejection cannot publish dependent context window {}, which inherits a rejected task from stored \
+                window {holder}; the complete import is rolled back, nothing was applied", row.key),
+            Some(InheritedConflict::ShadowedSource(kept)) => bail!("cognition import refused: context window {} \
+                folds its call states over window {kept}, whose imported body lost to a different local body; the \
+                complete import is rolled back, nothing was applied", row.key),
         }
     }
     Ok(())
