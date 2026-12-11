@@ -239,6 +239,12 @@ impl SshExecutor {
             "PermitLocalCommand=no",
             "ProxyCommand=none",
             "ProxyJump=none",
+            // A black-holed or vanished peer must fail instead of holding a
+            // seat call for the kernel's TCP retry/keepalive limits (minutes
+            // to hours); calls without their own deadline rely on this.
+            "ConnectTimeout=10",
+            "ServerAliveInterval=15",
+            "ServerAliveCountMax=3",
         ] {
             command.arg("-o").arg(option);
         }
@@ -601,6 +607,8 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-o", "BatchMode=yes"]));
         assert!(args.windows(2).any(|w| w == ["-o", "IdentityAgent=none"]));
         assert!(args.windows(2).any(|w| w == ["-o", "ControlPath=none"]));
+        assert!(args.windows(2).any(|w| w == ["-o", "ConnectTimeout=10"]));
+        assert!(args.windows(2).any(|w| w == ["-o", "ServerAliveInterval=15"]));
         let known_hosts = format!(
             "UserKnownHostsFile=\"{}\"",
             executor.target.known_hosts_path.as_ref().unwrap().display()
