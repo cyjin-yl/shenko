@@ -1106,6 +1106,7 @@
   "max_model_len": 262144
  },
  "model_list_endpoint": "http://10.10.10.11:8000/v1/models",
+ "raw_model_list_response_path": "docs/evidence/local-model-behavior-time-awareness-models-2026-12-11.json",
  "raw_model_list_response_sha256": "4ee4da8abac7a0e81529c8955de8ad2a4022215ba57d2af5cc7bdb2306eaa89b",
  "raw_model_card_response_status_by_round": {
   "disabled": 404,
@@ -1120,6 +1121,7 @@
  "model_identity_verification": {
   "captured_at": "2026-12-11",
   "source": "http://10.10.10.11:8000/v1/models",
+  "raw_response_path": "docs/evidence/local-model-behavior-time-awareness-models-2026-12-11.json",
   "raw_response_sha256": "4ee4da8abac7a0e81529c8955de8ad2a4022215ba57d2af5cc7bdb2306eaa89b",
   "matches_earlier_measurement_model_cards": true,
   "earlier_metadata": [
