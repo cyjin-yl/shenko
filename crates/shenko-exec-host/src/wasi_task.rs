@@ -732,31 +732,36 @@ impl WasiExecHandler {
         });
         let mut cancellation_read_error = None;
         let join_result = {
+            // The guest's completion wakes this loop directly; the durable
+            // abort_request is polled on a slower cadence, the same as an MCP
+            // tool call.
+            tokio::pin!(blocking);
             loop {
-                if blocking.is_finished() {
-                    break blocking.await;
-                }
-                // Poll the durable task record: a committed abort_request
-                // reaches the guest through the cancellation token.
-                match self.store.external_task(invocation.task.task_id) {
-                    Ok(task) if task.abort_request.is_some() => cancel.cancel(),
-                    Ok(_) => {}
-                    Err(error) => {
-                        // Loss of durable cancellation authority must not be
-                        // silently treated as permission to keep running.
-                        // Request a stop, join, then preserve this primary
-                        // error; the armed operation remains unreplayed.
-                        cancellation_read_error = Some(error);
-                        cancel.cancel();
-                        break blocking.await;
-                    }
-                }
                 tokio::select! {
+                    joined = &mut blocking => break joined,
                     _ = invocation.cancellation.cancelled() => {
                         cancel.cancel();
-                        break blocking.await;
+                        break (&mut blocking).await;
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                        // Poll the durable task record: a committed
+                        // abort_request reaches the guest through the
+                        // cancellation token.
+                        match self.store.external_task(invocation.task.task_id) {
+                            Ok(task) if task.abort_request.is_some() => cancel.cancel(),
+                            Ok(_) => {}
+                            Err(error) => {
+                                // Loss of durable cancellation authority must
+                                // not be silently treated as permission to keep
+                                // running. Request a stop, join, then preserve
+                                // this primary error; the armed operation
+                                // remains unreplayed.
+                                cancellation_read_error = Some(error);
+                                cancel.cancel();
+                                break (&mut blocking).await;
+                            }
+                        }
+                    }
                 }
             }
         };
