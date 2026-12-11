@@ -283,20 +283,18 @@ pub trait WindowLog: Send + Sync {
     }
     /// Every committed window, oldest first; none is ever discarded.
     fn all(&self) -> Result<Vec<CommittedWindow>, StorageError>;
-    /// At most `limit` committed windows with a generation below `before`,
-    /// newest first, each with the byte length of its stored body (every
-    /// field but derivative payloads). The ledger folds delta call states through this,
-    /// reading back only to the nearest complete body. The default reads
-    /// the whole chain; a durable log should read one bounded page.
-    fn older(&self, before: u64, limit: usize) -> Result<Vec<(CommittedWindow, usize)>, StorageError> {
-        let mut windows = self.all()?;
-        windows.retain(|window| window.generation < before);
-        windows.into_iter().rev().take(limit)
-            .map(|window| {
-                let len = encode_body(&window)?.len();
-                Ok((window, len))
-            })
-            .collect()
+    /// The committed window with the highest generation below `before`, with
+    /// the byte length of its stored body (every field but derivative
+    /// payloads), or `None` when there is none. The ledger folds delta call
+    /// states through this one window at a time, so nothing older than the
+    /// nearest complete body is read or decoded. The default reads the whole
+    /// chain; a durable log should read the one row.
+    fn older(&self, before: u64) -> Result<Option<(CommittedWindow, usize)>, StorageError> {
+        let Some(window) = self.all()?.into_iter().rev().find(|window| window.generation < before) else {
+            return Ok(None);
+        };
+        let len = encode_body(&window)?.len();
+        Ok(Some((window, len)))
     }
     /// Atomically append while both the source head and model generation match.
     fn append(
@@ -402,10 +400,6 @@ impl WindowLog for MemoryWindowLog {
     }
 }
 
-/// Windows read per page while folding a delta chain back to its nearest
-/// complete body.
-const FOLD_PAGE: usize = 8;
-
 /// The effective call baseline of a delta window, folded over its source
 /// chain, with the figures the checkpoint rule reads.
 struct FoldedBaseline {
@@ -497,29 +491,28 @@ impl WindowLedger {
         let mut before = window.generation;
         // Delta maps newest first, applied oldest first over the base.
         let mut deltas: Vec<CallStates> = Vec::new();
-        let (mut states, complete_len) = 'chain: loop {
+        let (mut states, complete_len) = loop {
             if let Some(folded) = cached.as_ref().filter(|folded| folded.window == expected) {
                 chain_bytes += folded.chain_bytes;
-                break 'chain (folded.states.clone(), folded.complete_len);
+                break (folded.states.clone(), folded.complete_len);
             }
-            let page = self.log.older(before, FOLD_PAGE)?;
-            if page.is_empty() {
+            // One window per step: the walk stops at the nearest complete
+            // body, and nothing older is read or decoded.
+            let Some((mut older, len)) = self.log.older(before)? else {
                 return Err(missing(format!("{expected}, which is not in the chain")));
+            };
+            if older.id != expected {
+                return Err(missing(format!("{expected}, but generation {} holds {}", older.generation, older.id)));
             }
-            for (mut older, len) in page {
-                if older.id != expected {
-                    return Err(missing(format!("{expected}, but generation {} holds {}", older.generation, older.id)));
-                }
-                before = older.generation;
-                if !older.call_states_delta {
-                    let complete_len = encoded_len(&older.call_states)?;
-                    break 'chain (std::mem::take(&mut older.call_states), complete_len);
-                }
-                chain_bytes += len;
-                expected = older.base.as_ref().map(|base| base.source_window)
-                    .ok_or_else(|| missing(format!("{}, a delta without a source", older.id)))?;
-                deltas.push(std::mem::take(&mut older.call_states));
+            before = older.generation;
+            if !older.call_states_delta {
+                let complete_len = encoded_len(&older.call_states)?;
+                break (std::mem::take(&mut older.call_states), complete_len);
             }
+            chain_bytes += len;
+            expected = older.base.as_ref().map(|base| base.source_window)
+                .ok_or_else(|| missing(format!("{}, a delta without a source", older.id)))?;
+            deltas.push(std::mem::take(&mut older.call_states));
         };
         for delta in deltas.into_iter().rev() {
             states.extend(delta);
@@ -969,14 +962,15 @@ mod tests {
     /// projection of that complete body.
     #[test]
     fn delta_bodies_fold_to_the_observed_baseline_and_checkpoint() {
-        struct CountingLog { inner: MemoryWindowLog, pages: Mutex<Vec<u64>> }
+        struct CountingLog { inner: MemoryWindowLog, reads: Mutex<Vec<u64>> }
         impl WindowLog for CountingLog {
             fn scope_id(&self) -> EntityId { self.inner.scope_id() }
             fn head(&self) -> Result<CommittedWindow, StorageError> { self.inner.head() }
             fn all(&self) -> Result<Vec<CommittedWindow>, StorageError> { self.inner.all() }
-            fn older(&self, before: u64, limit: usize) -> Result<Vec<(CommittedWindow, usize)>, StorageError> {
-                self.pages.lock().push(before);
-                self.inner.older(before, limit)
+            fn older(&self, before: u64) -> Result<Option<(CommittedWindow, usize)>, StorageError> {
+                let older = self.inner.older(before)?;
+                self.reads.lock().extend(older.as_ref().map(|(window, _)| window.generation));
+                Ok(older)
             }
             fn append(&self, expected: EntityId, generation: u64, window: &CommittedWindow)
                 -> Result<WindowAppend, StorageError> { self.inner.append(expected, generation, window) }
@@ -997,7 +991,7 @@ mod tests {
             call(&format!("settled-{index}"), settled);
             result(&format!("settled-{index}"), settled);
         }
-        let log = Arc::new(CountingLog { inner: MemoryWindowLog::default(), pages: Mutex::new(Vec::new()) });
+        let log = Arc::new(CountingLog { inner: MemoryWindowLog::default(), reads: Mutex::new(Vec::new()) });
         let ledger = WindowLedger::new(log.clone());
         let commit = |ledger: &WindowLedger, leaf: u64| {
             let source = ledger.current().unwrap();
@@ -1058,14 +1052,18 @@ mod tests {
         assert!(deltas.len() > 2, "{} deltas before the checkpoint", deltas.len());
         assert_eq!(checkpoint.call_states, observed(leaf()));
 
-        // A fresh ledger folds a later delta reading back only to the checkpoint.
-        call("after-checkpoint", settled);
-        let head = commit(&ledger, leaf());
+        // A fresh ledger folds later deltas reading back exactly to the
+        // checkpoint: one body per step, none older than it.
+        for round in 0..2 {
+            call(&format!("after-checkpoint-{round}"), settled);
+            commit(&ledger, leaf());
+        }
+        let head = ledger.current().unwrap();
         assert!(head.call_states_delta);
-        log.pages.lock().clear();
+        log.reads.lock().clear();
         let cold = WindowLedger::new(log.clone());
         assert_eq!(cold.baseline(&head).unwrap().states(), &observed(leaf()));
-        assert_eq!(log.pages.lock().as_slice(), &[head.generation], "{} is the checkpoint", checkpoint.generation);
+        assert_eq!(log.reads.lock().as_slice(), &[head.generation - 1, checkpoint.generation]);
 
         // A model rebind root is an empty complete baseline again.
         ledger.rebind_model(1, "rebound").unwrap();

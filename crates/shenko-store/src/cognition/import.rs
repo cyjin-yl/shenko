@@ -36,7 +36,7 @@ use super::rows::{
     rows_equivalent, spec_for, update_row, write_baseline,
 };
 use super::snapshot::fingerprint_of_manifest;
-use super::tasks::{apply_task_closures, verify_no_rejected_task_consumers};
+use super::tasks::{apply_task_closures, stored_chain_rejected_window, verify_no_rejected_task_consumers};
 use super::{
     CognitionApplyOutcome, CognitionConflict, CognitionImportOptions, CognitionImportOutcome,
     db, is_constraint_violation, storage_failure,
@@ -347,6 +347,9 @@ impl Store {
                 let mut memory_applied = false;
                 let mut task_closure_applied = false;
                 let mut task_owned_rows = HashSet::new();
+                // Kept past reconciliation: imported delta windows are
+                // checked against the source chain actually stored.
+                let mut closure_rejected_ids = HashSet::new();
                 let mut semantic_units_applied = false;
                 let mut notebook_applied = false;
                 let mut unit_owned_rows: HashSet<(&str, &str)> = HashSet::new();
@@ -427,6 +430,7 @@ impl Store {
                             self, &tx, &ordered, &manifest.derivatives,
                             &rejected, &rejected_ids,
                         )?;
+                        closure_rejected_ids = rejected_ids;
                         task_closure_applied = true;
                     }
                     // Semantic conflict units (seats, research epochs, quota
@@ -626,8 +630,8 @@ impl Store {
                     }
                 }
                 // Rows are reconciled now: a delta window is checked against
-                // the predecessor actually stored, not the one it was sent with.
-                validate_window_delta_sources(&tx, &manifest.rows)?;
+                // the source chain actually stored, not the one it was sent with.
+                validate_window_delta_sources(&tx, &manifest.rows, &closure_rejected_ids)?;
                 // Staged inputs can reach prepare_context without traversing
                 // inbox_events again. Recheck the ACTUAL reconciled store,
                 // not only the incoming manifest: if a media conflict rolled
@@ -752,14 +756,20 @@ fn check_import_order_conn(
 /// A delta window body only means something over its source window's
 /// effective call baseline, and the fold reads that source as the row one
 /// generation older in the same scope. Run on the reconciled store inside the
-/// import transaction: an imported source that lost a uniqueness conflict to a
-/// local window leaves the delta over the wrong predecessor, so every imported
-/// delta that is now stored must sit directly on its named source, or the whole
-/// import is refused and rolled back.
-fn validate_window_delta_sources(conn: &rusqlite::Connection, rows: &[CognitionRow]) -> Result<()> {
+/// import transaction, so the source is the body actually kept, never a
+/// conflicting manifest candidate: every imported body must parse and the
+/// delta marker is read from the parsed body; every imported delta now stored
+/// must sit directly on its named source, and no stored window in its source
+/// chain back to the nearest complete body may hold a task id the task closure
+/// rejected. Otherwise the whole import is refused and rolled back.
+fn validate_window_delta_sources(
+    conn: &rusqlite::Connection,
+    rows: &[CognitionRow],
+    rejected_ids: &HashSet<String>,
+) -> Result<()> {
     for row in rows.iter().filter(|row| row.table == "context_windows") {
-        // Only a body that can carry the marker is parsed.
-        let Some(imported) = row.value("body").filter(|body| body.contains("\"call_states_delta\"")) else { continue };
+        let imported = row.value("body")
+            .with_context(|| format!("imported context window {} has no body", row.key))?;
         let body: serde_json::Value = serde_json::from_str(imported)
             .with_context(|| format!("imported context window {} body is not JSON", row.key))?;
         if body.get("call_states_delta").and_then(serde_json::Value::as_bool) != Some(true) {
@@ -783,6 +793,11 @@ fn validate_window_delta_sources(conn: &rusqlite::Connection, rows: &[CognitionR
         ensure!(predecessor.as_deref() == Some(source), "imported context window {} folds its call states over \
             {source}, but generation {} of its scope is {}; nothing published", row.key, generation - 1,
             predecessor.as_deref().unwrap_or("absent"));
+        if let Some(holder) = stored_chain_rejected_window(conn, source, rejected_ids)? {
+            bail!("cognition import refused: task closure rejection cannot publish dependent context window {}, \
+                which inherits a rejected task from stored window {holder}; the complete import is rolled back, \
+                nothing was applied", row.key);
+        }
     }
     Ok(())
 }

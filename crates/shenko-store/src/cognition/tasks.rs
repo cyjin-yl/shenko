@@ -264,6 +264,41 @@ fn json_holds_any_id(value: &serde_json::Value, ids: &HashSet<String>) -> bool {
     }
 }
 
+/// The first window in the STORED source chain of a delta named `source`,
+/// back to its nearest complete body, whose call states hold a rejected id.
+/// Read on the reconciled store: the dependency is the body actually kept,
+/// never a conflicting manifest candidate for the same window id. A body
+/// that is not JSON cannot be shown safe and is an error.
+pub(super) fn stored_chain_rejected_window(
+    conn: &rusqlite::Connection,
+    source: &str,
+    rejected_ids: &HashSet<String>,
+) -> Result<Option<String>> {
+    if rejected_ids.is_empty() {
+        return Ok(None);
+    }
+    let mut seen = HashSet::new();
+    let mut next = Some(source.to_owned());
+    while let Some(id) = next.take() {
+        if !seen.insert(id.clone()) {
+            break;
+        }
+        let stored: Option<String> = conn.query_row(
+            "SELECT body FROM context_windows WHERE window_id=?1", [id.as_str()], |r| r.get(0),
+        ).optional().map_err(db)?;
+        let Some(stored) = stored else { break };
+        let body: serde_json::Value = serde_json::from_str(&stored)
+            .with_context(|| format!("stored context window {id} body is not JSON"))?;
+        if body.get("call_states").is_some_and(|states| json_holds_any_id(states, rejected_ids)) {
+            return Ok(Some(id));
+        }
+        if body.get("call_states_delta").and_then(serde_json::Value::as_bool) == Some(true) {
+            next = body.pointer("/base/source_window").and_then(serde_json::Value::as_str).map(str::to_owned);
+        }
+    }
+    Ok(None)
+}
+
 /// A rejected task delivery must not survive through consumers committed in
 /// an earlier table phase. Rather than mutating sealed step/window records
 /// (which would falsify their identity), the ENTIRE import transaction is
@@ -319,26 +354,6 @@ pub(super) fn verify_no_rejected_task_consumers(
     let is_delta = |body: &serde_json::Value| {
         body.get("call_states_delta").and_then(serde_json::Value::as_bool) == Some(true)
     };
-    // A delta inherits every unlisted id from its source chain. Walk it back
-    // (manifest rows, then stored windows) to the nearest complete body, which
-    // the checkpoint rule keeps close, and test each predecessor's call states.
-    let inherits_rejected_id = |delta: &serde_json::Value| -> Result<bool> {
-        let mut seen = HashSet::new();
-        let mut source = delta.pointer("/base/source_window").and_then(serde_json::Value::as_str).map(str::to_owned);
-        while let Some(id) = source.take() {
-            if !seen.insert(id.clone()) {
-                break;
-            }
-            let Some(body) = window_body(&id)? else { break };
-            if body.get("call_states").is_some_and(|states| json_holds_any_id(states, rejected_ids)) {
-                return Ok(true);
-            }
-            if is_delta(&body) {
-                source = body.pointer("/base/source_window").and_then(serde_json::Value::as_str).map(str::to_owned);
-            }
-        }
-        Ok(false)
-    };
 
     // Transitive dirty-window closure: direct id hits, from/to ranges that
     // cover a rejected raw seq, and base.source_window predecessors.
@@ -381,12 +396,12 @@ pub(super) fn verify_no_rejected_task_consumers(
                         .and_then(serde_json::Value::as_str) == Some(s.as_str()))))
         };
         // A delta body's call states only mean something over its source's
-        // effective baseline, so a delta successor of a dirty window is dirty,
-        // and so is one that inherits a rejected id its own body omits.
+        // effective baseline, so a delta successor of a dirty window is dirty.
+        // Which source body a delta actually inherits from is known only once
+        // rows are reconciled; the import checks that stored chain then.
         let hit_source = is_delta(&body)
-            && (body.pointer("/base/source_window").and_then(serde_json::Value::as_str)
-                .is_some_and(|source| dirty_windows.contains(source))
-                || inherits_rejected_id(&body)?);
+            && body.pointer("/base/source_window").and_then(serde_json::Value::as_str)
+                .is_some_and(|source| dirty_windows.contains(source));
         if hit_ids || hit_range || hit_source {
             dirty_windows.insert(id.clone());
             if let Some(pred) = body.pointer("/base/source_window").and_then(serde_json::Value::as_str) {
@@ -456,10 +471,11 @@ mod delta_window_tests {
     }
 
     /// A delta body depends on its source's baseline: a delta successor of a
-    /// window that names a rejected task is dirty too, including a delta whose
-    /// manifest-free source chain reaches a stored window holding the id, and
-    /// an import cannot publish a delta that does not sit on its named source
-    /// once rows are reconciled.
+    /// window that names a rejected task is dirty too, and once rows are
+    /// reconciled an import cannot publish a delta (however its marker is
+    /// spelled) that does not sit on its named source, or whose stored source
+    /// chain holds a rejected task even when the manifest sent a clean
+    /// same-id source that lost to the local body.
     #[test]
     fn delta_windows_follow_their_source_through_closure_and_import() {
         let dir = std::env::temp_dir().join(format!("shenko-delta-closure-{}", EntityId::new()));
@@ -485,8 +501,8 @@ mod delta_window_tests {
                 .unwrap_err().to_string();
             assert!(error.contains(r#"["w1", "w2", "w3"]"#), "{error}");
 
-            // The complete source is stored here, not imported: the delta lists
-            // no rejected id itself but inherits one through its chain.
+            // A stored chain is walked through its deltas back to the
+            // complete body that holds the id.
             for (id, generation, body) in [
                 ("held", 10, serde_json::json!({"id": "held", "call_states": {"rejected-task": [[0, "Unknown"]]}})),
                 ("held-delta", 11, delta("held-delta", "held")),
@@ -495,14 +511,8 @@ mod delta_window_tests {
                 tx.execute("INSERT INTO context_windows(window_id,scope_id,generation,body,commit_seq) VALUES(?1,'scope',?2,?3,1)",
                     rusqlite::params![id, generation, body.to_string()]).unwrap();
             }
-            let inherited = [window("d1", 12, delta("d1", "held-delta"))];
-            let refs: Vec<&CognitionRow> = inherited.iter().collect();
-            let error = verify_no_rejected_task_consumers(&store, &tx, &refs, &[], &rejected, &rejected_ids)
-                .unwrap_err().to_string();
-            assert!(error.contains(r#""d1""#), "{error}");
-            let clean = [window("d2", 21, delta("d2", "clean"))];
-            let refs: Vec<&CognitionRow> = clean.iter().collect();
-            verify_no_rejected_task_consumers(&store, &tx, &refs, &[], &rejected, &rejected_ids).unwrap();
+            assert_eq!(stored_chain_rejected_window(&tx, "held-delta", &rejected_ids).unwrap().as_deref(), Some("held"));
+            assert_eq!(stored_chain_rejected_window(&tx, "clean", &rejected_ids).unwrap(), None);
         }
 
         // A peer's source P5 loses to the local L5 at the same generation, so
@@ -515,7 +525,12 @@ mod delta_window_tests {
         };
         let peer = Store::open(dir.join("peer.db"), dir.join("peer-cas")).unwrap();
         insert(&peer, "p5", 5, serde_json::json!({"id": "p5", "call_states": {"call": [[1, "Unknown"]]}}));
-        insert(&peer, "p6", 6, delta("p6", "p5"));
+        // The delta marker written with a JSON escape is still the marker.
+        let escaped = delta("p6", "p5").to_string().replace("\"call_states_delta\"", "\"call_states\\u005fdelta\"");
+        assert!(!escaped.contains("call_states_delta"));
+        peer.ledger.conn.lock().execute(
+            "INSERT INTO context_windows(window_id,scope_id,generation,body,commit_seq) VALUES('p6','branch',6,?1,1)",
+            [escaped]).unwrap();
         let export = peer.export_cognition(&Default::default()).unwrap();
         let mut archive = Vec::new();
         export.write_archive(&mut archive).unwrap();
@@ -532,6 +547,26 @@ mod delta_window_tests {
         let published: i64 = fresh.ledger.conn.lock().query_row(
             "SELECT COUNT(*) FROM context_windows WHERE window_id IN ('p5','p6')", [], |row| row.get(0)).unwrap();
         assert_eq!(published, 2);
+
+        // The peer's s holds no rejected id, but the receiver keeps its own
+        // conflicting s, which does: the delta d would inherit the task the
+        // closure rejects (an orphan operation), so nothing is published.
+        let peer = Store::open(dir.join("peer2.db"), dir.join("peer2-cas")).unwrap();
+        insert(&peer, "s", 5, serde_json::json!({"id": "s", "call_states": {"call": [[1, "Unknown"]]}}));
+        insert(&peer, "d", 6, delta("d", "s"));
+        peer.ledger.conn.lock().execute("INSERT INTO operations(operation_id,data,updated_commit_seq) \
+            VALUES('op','{\"task_id\":\"rejected-task\"}',1)", []).unwrap();
+        let export = peer.export_cognition(&Default::default()).unwrap();
+        let mut archive = Vec::new();
+        export.write_archive(&mut archive).unwrap();
+        drop(export);
+        let local = Store::open(dir.join("local2.db"), dir.join("local2-cas")).unwrap();
+        insert(&local, "s", 5, serde_json::json!({"id": "s", "call_states": {"rejected-task": [[1, "Unknown"]]}}));
+        let error = local.import_cognition_archive(&archive[..], &Default::default()).unwrap_err().to_string();
+        assert!(error.contains("context window d, which inherits a rejected task from stored window s"), "{error}");
+        let published: i64 = local.ledger.conn.lock().query_row(
+            "SELECT COUNT(*) FROM context_windows WHERE window_id='d'", [], |row| row.get(0)).unwrap();
+        assert_eq!(published, 0);
         drop((store, peer, local, fresh));
         let _ = std::fs::remove_dir_all(dir);
     }

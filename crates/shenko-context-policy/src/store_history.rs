@@ -672,15 +672,13 @@ impl WindowLog for StoreWindowLog {
             .ok_or_else(|| storage("genesis window missing after append"))
     }
 
-    /// One bounded page of bodies: no archive count and no derivatives,
-    /// which a call-state fold never needs.
-    fn older(&self, before: u64, limit: usize) -> Result<Vec<(CommittedWindow, usize)>, StorageError> {
-        self.store.context_window_bodies_before(self.scope_id,
-            i64::try_from(before).map_err(storage)?, i64::try_from(limit).map_err(storage)?)
+    /// One body row: no archive count and no derivatives, which a
+    /// call-state fold never needs.
+    fn older(&self, before: u64) -> Result<Option<(CommittedWindow, usize)>, StorageError> {
+        self.store.context_window_body_before(self.scope_id, i64::try_from(before).map_err(storage)?)
             .map_err(storage)?
-            .into_iter()
             .map(|(window_id, body)| Ok((decode_body(window_id, &body)?, body.len())))
-            .collect()
+            .transpose()
     }
 
     fn all(&self) -> Result<Vec<CommittedWindow>, StorageError> {
@@ -1245,8 +1243,9 @@ mod meta_page_tests {
     }
 
     /// A persisted version 4 body is a complete baseline as stored; a
-    /// version 5 delta over it folds to the baseline its commit observed,
-    /// and a delta whose source is not its predecessor fails closed.
+    /// version 5 delta over it folds to the baseline its commit observed
+    /// without reading anything older (here an undecodable body), and a
+    /// delta whose source is not its predecessor fails closed.
     #[test]
     fn v4_bodies_fold_as_complete_and_deltas_fail_closed() {
         use crate::{CostReport, MemoryHistory, PolicyManifest, PreparedWindow, WindowLedger};
@@ -1272,19 +1271,24 @@ mod meta_page_tests {
             }
             states
         };
+        // A body older than the checkpoint that no reader can decode.
+        let unreadable = EntityId::new();
+        assert_eq!(store.append_context_window(scope, Some(genesis.id), Some(0), &StoredContextWindow {
+            window_id: unreadable, generation: 1, body: "{\"truncated\"".into(), derivatives: Vec::new() }).unwrap(),
+            ContextWindowAppend::Appended);
         // The shape a version 4 writer persisted: no delta marker at all.
         let v4 = EntityId::new();
         let body = serde_json::json!({
-            "id": v4, "generation": 1, "body_version": 4,
-            "base": {"source_window": genesis.id, "leaf_seq": 199, "model_generation": 0, "policy_epoch": 0},
+            "id": v4, "generation": 2, "body_version": 4,
+            "base": {"source_window": unreadable, "leaf_seq": 199, "model_generation": 0, "policy_epoch": 0},
             "policy_id": "fixture", "policy_version": "1",
             "entries": [{"Pointer": {"from": 0, "to": 199, "note": "archived", "tokens": 1}}],
             "call_states": observed(199), "derivatives": [], "covers_through": 199,
             "model_generation": 0, "cost": CostReport::default(),
         }).to_string();
         assert!(!body.contains("call_states_delta"));
-        assert_eq!(store.append_context_window(scope, Some(genesis.id), Some(0), &StoredContextWindow {
-            window_id: v4, generation: 1, body, derivatives: Vec::new() }).unwrap(), ContextWindowAppend::Appended);
+        assert_eq!(store.append_context_window(scope, Some(unreadable), Some(0), &StoredContextWindow {
+            window_id: v4, generation: 2, body, derivatives: Vec::new() }).unwrap(), ContextWindowAppend::Appended);
         let stored = log.head().unwrap();
         assert!(stored.body_version == 4 && !stored.call_states_delta);
         assert_eq!(stored.call_states, observed(199));
@@ -1301,7 +1305,8 @@ mod meta_page_tests {
         }, &history).unwrap();
         assert!(delta.call_states_delta && delta.body_version == WINDOW_BODY_VERSION);
         assert_eq!(delta.call_states.keys().map(String::as_str).collect::<Vec<_>>(), vec!["call-5", "late"]);
-        // A reopened ledger folds the stored delta over the untouched v4 body.
+        // A reopened ledger folds the stored delta over the untouched v4 body
+        // and stops there, never decoding the body below it.
         let cold = WindowLedger::new(Arc::new(StoreWindowLog::new(Arc::clone(&store), scope)));
         let head = cold.current().unwrap();
         assert_eq!(*head, delta);

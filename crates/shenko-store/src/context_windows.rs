@@ -373,22 +373,22 @@ impl Store {
         read_window_meta_page(&tx, scope_id, before, limit)
     }
 
-    /// The bounded page a call-state fold walks: at most `limit` window
-    /// bodies below generation `before`, newest first, as stored text so the
-    /// caller has each body's stored length. Unlike the metadata page it
+    /// The one step a call-state fold takes: the window body directly below
+    /// generation `before`, as stored text so the caller has its stored
+    /// length. It seeks the scope's generation index for a single row and
     /// neither counts the archive nor reads derivative metadata, so a cold
-    /// fold costs only the rows it reads.
-    pub fn context_window_bodies_before(
+    /// fold reads exactly the bodies back to its nearest complete one.
+    pub fn context_window_body_before(
         &self,
         scope_id: EntityId,
         before: i64,
-        limit: i64,
-    ) -> Result<Vec<(EntityId, String)>, ShenkoError> {
+    ) -> Result<Option<(EntityId, String)>, ShenkoError> {
         let conn = self.ledger.conn.lock();
-        read_window_bodies(&conn, scope_id, Some(before), limit)?
+        read_window_bodies(&conn, scope_id, Some(before), 1)?
             .into_iter()
+            .next()
             .map(|(id, _, body)| Ok((id.parse::<EntityId>().map_err(storage)?, body)))
-            .collect()
+            .transpose()
     }
 
     /// Inspect one slot's locally owned subject branch using the same
