@@ -128,13 +128,14 @@ impl Store {
         }
         let selected: Vec<_> = parent.events.iter().map(|event| event.event_id).collect();
         // 只有能在原批次恢复后进入下一页的交互输入，才会打断固定补写。
-        let fresh: Option<String> = conn.prepare_cached(&format!("{}
+        let fresh: Option<String> = conn.prepare_cached(&format!("{}{}
             SELECT event_id FROM page WHERE priority=0
-            AND event_id NOT IN (SELECT value FROM json_each(?4))
-            ORDER BY source_round,queued LIMIT 1", crate::raw_session::PENDING_INBOX_PAGE))
+            AND event_id NOT IN (SELECT value FROM json_each(?3))
+            ORDER BY source_round,queued LIMIT 1", crate::raw_session::PENDING_INBOX_ELIGIBLE,
+                crate::raw_session::PENDING_INBOX_PAGE_SUFFIX))
             .map_err(storage_error)?
-            .query_row(params![head.agent_id.to_string(), page_limit, chrono::Utc::now().to_rfc3339(),
-                serde_json::to_string(&selected)?], |row| row.get(0)).optional().map_err(storage_error)?;
+            .query_row(params![head.agent_id.to_string(), chrono::Utc::now().to_rfc3339(),
+                serde_json::to_string(&selected)?, page_limit], |row| row.get(0)).optional().map_err(storage_error)?;
         let replacement = if let Some(id) = fresh {
             ControlOutputReplacement::ReselectInput { cause: ControlInputReselection::FreshInteractive {
                 event_id: id.parse().map_err(storage_error)?,

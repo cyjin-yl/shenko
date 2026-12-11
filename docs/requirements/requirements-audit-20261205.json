@@ -2819,7 +2819,7 @@
    "confidence": "medium",
    "evidence": [
     "crates/shenko-subject/src/loop_runner.rs:571-590 dispositions_for_events - an unmentioned event is recorded Deferred with the system no-decision reason and auto review_after; an authored disposition always wins",
-    "crates/shenko-store/src/raw_session.rs:289-352 PENDING_INBOX_PAGE - deferred rows stay eligible (d.disposition='deferred'), review_after and source pause are filtered before LIMIT, page ordered by priority, source_round, COALESCE(commit_seq,0), queued (rotation by presentation commit)",
+    "crates/shenko-store/src/raw_session.rs:290-373 PENDING_INBOX_ELIGIBLE + PENDING_INBOX_PAGE_SUFFIX - deferred rows stay eligible (d.disposition='deferred'), review_after and source pause are filtered before LIMIT, page ordered by priority, source_round, COALESCE(commit_seq,0), queued (rotation by presentation commit)",
     "crates/shenko-store/src/raw_session.rs:1101 Store::pending_inbox_events",
     "crates/shenko-subject/src/loop_runner.rs:606 hold_paused_sources (durable hold of paused-source input)",
     "tests: crates/shenko-subject/src/loop_runner.rs:3634 dispositions_for_events_sets_review_after_only_on_auto_deferred; crates/shenko-subject/src/recovery_tests.rs:724 deferred_channel_restage_preserves_first_projection; crates/shenko-subject/src/request_recovery_tests.rs:633-698 (deferred event stays undisposed for lineage); crates/shenko-store/tests/store_roundtrip.rs:5415 (ancestor-deferred event must remain selectable)"

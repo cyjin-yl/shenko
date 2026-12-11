@@ -8,6 +8,12 @@
 //! request tail like every contribution, so it never moves the cached
 //! history prefix, and it is frozen into the sealed input plan like every
 //! other contribution, so replay never re-reads the clock.
+//!
+//! The same producer publishes a second reading, `perception.inbox-backlog`:
+//! how much input is still waiting for the subject under the selector's own
+//! eligibility, per source, and how long the oldest has waited. A step only
+//! ever sees one bounded page of its inbox; without this reading the subject
+//! could not know that thousands of messages were still queued behind it.
 
 use std::{borrow::Cow, convert::Infallible, sync::Arc, time::Duration};
 
@@ -40,6 +46,54 @@ fn clock_plugin_id() -> EntityId {
 
 pub struct ClockContributionProvider {
     store: Arc<Store>,
+    /// Whose inbox backlog is read; `None` publishes only the time.
+    agent_id: Option<EntityId>,
+}
+
+impl ClockContributionProvider {
+    fn reading(
+        &self,
+        scope: &ContributionScope,
+        key: &str,
+        schema: &str,
+        text: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<ContextContribution, ContributionError> {
+        let provider_error = |reason: String| ContributionError::Provider {
+            provider: key.into(),
+            reason,
+        };
+        let bytes =
+            ContributionPayload::seal(text).map_err(|error| provider_error(error.to_string()))?;
+        let sealed = self
+            .store
+            .cas
+            .seal_object(
+                &bytes,
+                "application/json",
+                "context-contribution",
+                schema,
+                1,
+            )
+            .map_err(|error| provider_error(error.to_string()))?;
+        let tokens = u64::from(shenko_context_policy::policy::estimate_tokens(text));
+        let now_ms = now.timestamp_millis();
+        Ok(ContextContribution {
+            key: key.into(),
+            slot: ContributionSlot::TransientReminder,
+            source: self.manifest(),
+            scope: scope.clone(),
+            input_revision: format!("{schema}:{}", now.format("%Y-%m-%dT%H:%M")),
+            lifetime: ContributionLifetime::ExpiresAtMillis {
+                expires_at_ms: now_ms + VALID_FOR_MS,
+            },
+            required: false,
+            budget_tokens: tokens,
+            tokens,
+            data: sealed.object,
+            prepared_at_ms: now_ms,
+        })
+    }
 }
 
 impl ContributionProvider for ClockContributionProvider {
@@ -57,41 +111,29 @@ impl ContributionProvider for ClockContributionProvider {
         scope: &ContributionScope,
     ) -> Result<Vec<ContextContribution>, ContributionError> {
         let now = chrono::Utc::now();
-        let text = shenko_subject::time_awareness_text(now);
-        let provider_error = |reason: String| ContributionError::Provider {
-            provider: "perception.time-awareness".into(),
-            reason,
-        };
-        let bytes = ContributionPayload::seal(text.as_str())
-            .map_err(|error| provider_error(error.to_string()))?;
-        let sealed = self
-            .store
-            .cas
-            .seal_object(
-                &bytes,
-                "application/json",
-                "context-contribution",
-                "time-awareness",
-                1,
-            )
-            .map_err(|error| provider_error(error.to_string()))?;
-        let tokens = u64::from(shenko_context_policy::policy::estimate_tokens(&text));
-        let now_ms = now.timestamp_millis();
-        Ok(vec![ContextContribution {
-            key: "perception.time-awareness".into(),
-            slot: ContributionSlot::TransientReminder,
-            source: self.manifest(),
-            scope: scope.clone(),
-            input_revision: format!("clock:{}", now.format("%Y-%m-%dT%H:%M")),
-            lifetime: ContributionLifetime::ExpiresAtMillis {
-                expires_at_ms: now_ms + VALID_FOR_MS,
-            },
-            required: false,
-            budget_tokens: tokens,
-            tokens,
-            data: sealed.object,
-            prepared_at_ms: now_ms,
-        }])
+        let mut batch = vec![self.reading(
+            scope,
+            "perception.time-awareness",
+            "time-awareness",
+            &shenko_subject::time_awareness_text(now),
+            now,
+        )?];
+        // The backlog is a second, independent reading: failing to count it
+        // must not take the time away too, and it is then simply absent
+        // rather than stale.
+        if let Some(agent_id) = self.agent_id {
+            match self.store.pending_inbox_summary(agent_id) {
+                Ok(waiting) => batch.push(self.reading(
+                    scope,
+                    "perception.inbox-backlog",
+                    "inbox-backlog",
+                    &shenko_subject::inbox_backlog_text(now, &waiting),
+                    now,
+                )?),
+                Err(error) => tracing::warn!(%error, "inbox backlog reading skipped"),
+            }
+        }
+        Ok(batch)
     }
 }
 
@@ -216,6 +258,7 @@ impl Plugin for ClockContributionPlugin {
             .map_err(std::io::Error::other)?;
         let provider = Arc::new(ClockContributionProvider {
             store: config.store.clone(),
+            agent_id: Some(config.agent_id),
         });
         let registration = registry.register(provider.clone());
         let runtime = Arc::new(ClockContributionRuntime {
@@ -271,6 +314,7 @@ mod tests {
         let store = Arc::new(Store::open(root.join("store.db"), root.join("cas")).unwrap());
         let provider = Arc::new(ClockContributionProvider {
             store: store.clone(),
+            agent_id: None,
         });
         let registry = Arc::new(ContributionRegistry::new());
         let registration = registry.register(provider.clone());

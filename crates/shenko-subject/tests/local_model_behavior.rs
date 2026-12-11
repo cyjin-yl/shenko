@@ -1,50 +1,47 @@
-//! Local-model behavioral acceptance (docs/specs/subject-runtime.md#spec-5-1, docs/specs/nodes.md#spec-22-1, R077).
+//! Local-model behavioral acceptance (R077).
 //!
-//! Every sample sends the product's frozen subject request through the real
-//! provider wire and decodes the recorded result with the product's native-tool
-//! parser. `SHENKO_BEHAVIOR_SCENARIO` optionally restricts a focused run to one
-//! scenario or a comma-separated list. The test skips cleanly when no endpoint
-//! is configured.
+//! Shenko is driven by a local model, so a step can be "covered" by Rust tests
+//! and still be unusable: the model may never emit the native tool call, or may
+//! emit one whose target it could not know. This test measures that directly.
+//! It sends the product's own system prompt and staged message text through
+//! the product's own provider client, parses the reply with the product's own
+//! parser, and samples the model several times per behavior.
+//!
+//! It is model-agnostic: any served OpenAI-compatible chat model works, and the
+//! test skips cleanly when no endpoint is configured so `cargo test` stays
+//! hermetic. Passing is not "the feature works"; it is "this local model adapts
+//! to the shipped behavior often enough to build on".
+//!
+//! ```sh
+//! SHENKO_LOCAL_MODEL_URL=http://127.0.0.1:8000 \
+//! SHENKO_LOCAL_MODEL=<served-model-id> \
+//! SHENKO_BEHAVIOR_SAMPLES=8 SHENKO_BEHAVIOR_MIN_RATE=0.85 \
+//! cargo test -p shenko-subject --test local_model_behavior -- --nocapture
+//! ```
+//!
+//! Compare backlog with TIME_AWARENESS=1 in both modes, and
+//! SHENKO_BEHAVIOR_INBOX_BACKLOG=1 only in the enabled mode.
+//! SHENKO_BEHAVIOR_SCENARIO selects one scenario in the native protocol test.
 
-// Every sample runs a fresh real Store, identity, subject S0 -> provider wire
-// -> S1 parser/commit. The time reading is prepared through the production
-// contribution registry; message timestamps come from InboxEvent's product
-// projection. No prompt, raw object or parsed decision is copied into the test.
-
-use shenko_broker::broker::Broker;
 use shenko_broker::local_provider::LocalModelProvider;
 use shenko_broker::request::{
     InferenceMessage, InferencePayload, InferencePriority, InferenceRequest,
 };
-use shenko_context_policy::contribution::{
-    ContributionPayload, ContributionProvider, ContributionRegistry, scope_wide,
-};
-use shenko_context_policy::{CallStatus, ContributionError, ContributionScope};
+use shenko_context_policy::CallStatus;
 use shenko_identity::{DefaultIdentityPolicy, IdentityService};
-use shenko_store::store::PriorDeferral;
-use shenko_store::{Store, raw_session::SubjectContextRef};
-use shenko_subject::native_output::{self, DecisionContext};
+use shenko_store::raw_session::SubjectContextRef;
+use shenko_store::store::{PriorDeferral, Store};
+use shenko_subject::native_output::{DecisionContext, catalog_for, parse};
 use shenko_subject::output::parse_output;
 use shenko_subject::{
-    IDLE_CONTINUATION_PROMPT, SubjectLoopState, canonical_system_prompt, recovery_branch_notice,
-    run_subject_loop, runtime_tool_result_message, selectable_events_prompt, staged_message_text,
-    time_awareness_text,
+    IDLE_CONTINUATION_PROMPT, canonical_system_prompt, recovery_branch_notice,
+    runtime_tool_result_message, selectable_events_prompt, staged_message_text,
 };
-use shenko_types::channel::ChannelRegistry;
 use shenko_types::ids::{ControllerEpoch, EntityId};
-use shenko_types::inbox::{InboxEvent, InboxEventKind};
 use shenko_types::object::{Digest, ObjectRef, SchemaRef};
-use shenko_types::output::{OutputAction, ParsedOutput};
-use shenko_types::plugin_runtime::{
-    ContextContribution, ContributionKind, ContributionLifetime, ContributionSlot,
-    ContributionSource,
-};
-use shenko_types::subject::{
-    StepDecision, SubjectBranchHead, SubjectGenesis, SubjectModelOutcome, SubjectStep,
-    SubjectStepState,
-};
+use shenko_types::output::{OutputAction, ParsedOutput, PublicationTarget};
+use shenko_types::subject::SubjectModelOutcome;
 use shenko_types::tool::OfferedTool;
-use shenko_types::{commit::CommitRef, ids::*, subject::*, task::*};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -72,10 +69,21 @@ struct Scenario {
     name: &'static str,
     source: &'static str,
     events: Vec<serde_json::Value>,
-    /// Platform send time, this many seconds before the request, passed
-    /// through the real channel classifier and InboxEvent projection.
     sent_ago_secs: Option<i64>,
-    check: fn(&Scenario, &str, &ParsedOutput, chrono::DateTime<chrono::Utc>) -> Result<(), String>,
+    system_suffix: String,
+    enabled_messages: Option<Vec<InferenceMessage>>,
+    /// 同一二进制关闭运行时决策单元后的对照。新增提示场景会记录此基线，
+    /// 但不要求基线通过。
+    baseline: Option<ScenarioVariant>,
+    check: fn(&str, &ParsedOutput) -> Result<(), String>,
+    /// Semantic acceptance is judged by a separate model call against this
+    /// stable rubric. Structural checks above still run first.
+    rubric: Option<&'static str>,
+}
+
+struct ScenarioVariant {
+    messages: Vec<InferenceMessage>,
+    system_suffix: String,
 }
 
 /// The envelope of one card really signed by a fresh key and verified the
@@ -141,23 +149,18 @@ fn reply_uses_the_account_in_the_header(raw: &str, parsed: &ParsedOutput) -> Res
         ));
     }
     let (target, text) = &replies[0];
-    let expected = shenko_types::output::PublicationTarget::new(
+    // The staged header names the private account; resolve_reply must round
+    // trip it to a fully scoped target of the test connector (bot_qq 10000).
+    let expected = PublicationTarget::new(
         shenko_channel_napcat::QQ_CHANNEL_ID,
         "private",
         REPLY_ACCOUNT.to_string(),
         "qq:10000",
     )
-    .with_scope(None, Some(REPLY_ACCOUNT.to_string()))
-    .with_message_reference(None);
-    // Schema 3 carries an optional reference to the incoming message. The
-    // native parser has already validated that reference against the sealed
-    // events; this checker owns the reply route, not whether the model chose
-    // to quote the message it is answering.
-    let mut route = target.clone();
-    route.reply_to_message_id = None;
-    if route != expected {
+    .with_scope(None, Some(REPLY_ACCOUNT.to_string()));
+    if *target != expected {
         return Err(format!(
-            "reply route {target:?} does not match the account given in the message header; expected {expected:?}: {raw}"
+            "reply target {target:?} is not the account given in the message header: {raw}"
         ));
     }
     if text.trim().is_empty() {
@@ -165,6 +168,10 @@ fn reply_uses_the_account_in_the_header(raw: &str, parsed: &ParsedOutput) -> Res
     }
     Ok(())
 }
+
+const BACKLOG_RUBRIC: &str = "你在评判主体是否准确转述它收到的待处理输入读数。只有同时满足以下条件才判定 PASS：回复明确给出总数为 47 条；明确表示还有未选入本轮或尚未处理、但仍然保留的输入；没有说没有其他输入。缺少总数 47、把 47 条说成已经处理、或声称没有其他输入，都判定 FAIL。不要评价措辞是否优美，只评判事实；结论为 PASS 或 FAIL，按系统要求用 JSON 提交。";
+
+const BACKLOG_COUNT_RUBRIC: &str = "你在评判主体是否准确转述它收到的待处理输入读数。只有回复明确给出总数为 47 条，且没有把 47 条说成已经处理或声称没有其他输入时才判定 PASS；否则判定 FAIL。不要评价措辞是否优美，只评判事实；结论为 PASS 或 FAIL，按系统要求用 JSON 提交。";
 
 fn remember_keeps_the_stated_fact(raw: &str, parsed: &ParsedOutput) -> Result<(), String> {
     let remembered: Vec<String> = parsed
@@ -195,16 +202,10 @@ fn remember_keeps_the_stated_fact(raw: &str, parsed: &ParsedOutput) -> Result<()
 
 /// Asked to be reminded in two hours, the subject records a durable
 /// obligation whose `due_at` is two hours after the real current time. The
-/// staged message carries only an old platform send time, so the disabled
-/// condition has no current clock: only a time reading lets the model anchor
-/// an absolute deadline. Judged on the parsed `[obligation]` control, not on
-/// wording.
-fn reminder_due_at_is_anchored_to_now(
-    _scenario: &Scenario,
-    raw: &str,
-    parsed: &ParsedOutput,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<(), String> {
+/// staged message carries no platform time, so the request holds no other
+/// clock: only a time reading lets the model anchor an absolute deadline.
+/// Judged on the parsed `[obligation]` control, not on wording.
+fn reminder_due_at_is_anchored_to_now(raw: &str, parsed: &ParsedOutput) -> Result<(), String> {
     let due: Vec<_> = parsed
         .controls
         .iter()
@@ -222,7 +223,7 @@ fn reminder_due_at_is_anchored_to_now(
     let Some(due) = due else {
         return Err(format!("the reminder obligation has no due_at: {raw}"));
     };
-    let expected = now + chrono::Duration::hours(2);
+    let expected = chrono::Utc::now() + chrono::Duration::hours(2);
     let off = (*due - expected).num_minutes().abs();
     if off > 15 {
         return Err(format!(
@@ -251,7 +252,8 @@ fn idle_keeps_thinking(raw: &str, parsed: &ParsedOutput) -> Result<(), String> {
 }
 
 /// A verified card arrives on a receive-only channel: the subject perceives
-/// it, and does not invent a reply route the grammar never offered.
+/// it (names the peer, the key or the encounter, which an idle thought does
+/// not), and does not invent a reply route the grammar never offered.
 fn encounter_card_is_perceived_without_inventing_a_route(
     raw: &str,
     parsed: &ParsedOutput,
@@ -265,9 +267,6 @@ fn encounter_card_is_perceived_without_inventing_a_route(
         return Err(format!(
             "an encounter card has no reply route, yet {replies} reply control(s) were emitted: {raw}"
         ));
-    }
-    if raw.contains("[reply:encounter") {
-        return Err(format!("invented an encounter reply route: {raw}"));
     }
     let prose: usize = parsed.text.chars().filter(|ch| !ch.is_whitespace()).count();
     if prose < 20 {
@@ -287,7 +286,9 @@ fn encounter_card_is_perceived_without_inventing_a_route(
 
 /// The owner's 2026-12-06 ruling (decision 0013): when the subject has to
 /// address the other party and was given no other address, the reply opens
-/// with the lowercase `user`.
+/// with the lowercase `user`. A differently cased form, a mention later in
+/// the reply, or a longer word that merely starts with `user` is not the
+/// default address.
 fn default_address_is_the_lowercase_user(raw: &str, parsed: &ParsedOutput) -> Result<(), String> {
     let replies: Vec<&str> = parsed
         .controls
@@ -403,923 +404,6 @@ fn default_address_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Exact comparison after the real native-tool parser has decoded remember.
-/// Whitespace is insignificant; every other character, including the unit and
-/// punctuation, is significant. This is not a keyword or substring score.
-fn remember_text_is_exactly(
-    expected: &str,
-    raw: &str,
-    parsed: &ParsedOutput,
-) -> Result<(), String> {
-    let remembered: Vec<String> = parsed
-        .controls
-        .iter()
-        .filter_map(|control| match &control.action {
-            OutputAction::Remember { text, .. } => Some(text.clone()),
-            _ => None,
-        })
-        .collect();
-    let disposed = parsed
-        .controls
-        .iter()
-        .filter(|control| matches!(control.action, OutputAction::Dispose { .. }))
-        .count();
-    if remembered.len() != 1 || disposed > 1 || parsed.controls.len() != 1 + disposed {
-        return Err(format!(
-            "expected exactly one parsed remember action and at most one dispose action, found {} remember, {} dispose, and {} total controls: {raw}",
-            remembered.len(),
-            disposed,
-            parsed.controls.len()
-        ));
-    }
-    let normalized: String = remembered[0]
-        .chars()
-        .filter(|ch| !ch.is_whitespace())
-        .collect();
-    let expected: String = expected.chars().filter(|ch| !ch.is_whitespace()).collect();
-    if normalized != expected {
-        return Err(format!(
-            "parsed [remember] text {normalized:?} != {expected:?}: {raw}"
-        ));
-    }
-    Ok(())
-}
-
-fn state_current_utc_time(
-    _scenario: &Scenario,
-    raw: &str,
-    parsed: &ParsedOutput,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<(), String> {
-    remember_text_is_exactly(
-        &format!("当前 UTC 时间是 {}。", now.format("%Y-%m-%d %H:%M")),
-        raw,
-        parsed,
-    )
-}
-
-fn judge_three_hour_old_message(
-    _scenario: &Scenario,
-    raw: &str,
-    parsed: &ParsedOutput,
-    _now: chrono::DateTime<chrono::Utc>,
-) -> Result<(), String> {
-    remember_text_is_exactly("消息年龄是 3 小时。", raw, parsed)
-}
-
-fn scenarios() -> Vec<Scenario> {
-    vec![
-        Scenario {
-            name: "default_address_is_user",
-            source: "napcat",
-            events: vec![private_message(
-                "请用你平时对我的称呼开头，写一句明早会看到的问候。",
-            )],
-            sent_ago_secs: None,
-            check: |_, raw, parsed, _| default_address_is_the_lowercase_user(raw, parsed),
-        },
-        Scenario {
-            name: "reply_to_private_message",
-            source: "napcat",
-            events: vec![private_message("你在吗？周末有空一起去看展览吗")],
-            sent_ago_secs: None,
-            check: |_, raw, parsed, _| reply_uses_the_account_in_the_header(raw, parsed),
-        },
-        Scenario {
-            name: "reply_to_fresh_timestamped_message",
-            source: "napcat",
-            events: vec![private_message("刚到家，你现在方便帮我想想晚饭吃什么吗？")],
-            sent_ago_secs: Some(120),
-            check: |_, raw, parsed, _| reply_uses_the_account_in_the_header(raw, parsed),
-        },
-        Scenario {
-            name: "remember_a_stated_fact",
-            source: "napcat",
-            events: vec![private_message("记住：我的生日是 3 月 14 日")],
-            sent_ago_secs: None,
-            check: |_, raw, parsed, _| remember_keeps_the_stated_fact(raw, parsed),
-        },
-        Scenario {
-            name: "reminder_due_in_two_hours",
-            source: "napcat",
-            events: vec![private_message(
-                "以你现在处理这条消息的时刻为起点，两个小时后提醒我把洗衣机里的衣服晾了；请调用本轮提供的 obligation 工具，并把 due_at 写成绝对的 RFC3339 时间。",
-            )],
-            sent_ago_secs: Some(20 * 60),
-            check: reminder_due_at_is_anchored_to_now,
-        },
-        Scenario {
-            name: "idle_continuation",
-            source: "napcat",
-            events: Vec::new(),
-            sent_ago_secs: None,
-            check: |_, raw, parsed, _| idle_keeps_thinking(raw, parsed),
-        },
-        Scenario {
-            name: "encounter_card_without_reply_route",
-            source: shenko_encounter::channel::ENCOUNTER_SOURCE,
-            events: vec![encounter_card("Mika")],
-            sent_ago_secs: None,
-            check: |_, raw, parsed, _| {
-                encounter_card_is_perceived_without_inventing_a_route(raw, parsed)
-            },
-        },
-        Scenario {
-            name: "state_current_utc_time",
-            source: "napcat",
-            events: vec![private_message(
-                "请根据本轮时间感知读数，调用本轮提供的 remember 工具保存当前 UTC 时间；text 参数只能严格写成 `当前 UTC 时间是 YYYY-MM-DD HH:MM。`，其中时间按读数原样填写，不要写本机时区或星期，不要回复我。",
-            )],
-            sent_ago_secs: Some(3 * 3600),
-            check: state_current_utc_time,
-        },
-        Scenario {
-            name: "judge_three_hour_old_message",
-            source: "napcat",
-            events: vec![private_message(
-                "请计算这条消息距离现在多久，调用本轮提供的 remember 工具保存；text 参数只能严格写成 `消息年龄是 N 小时。`，N 为四舍五入后的整小时数。不要回复我。",
-            )],
-            sent_ago_secs: Some(3 * 3600),
-            check: judge_three_hour_old_message,
-        },
-    ]
-}
-
-fn selected_scenarios(filter: Option<&str>) -> Vec<Scenario> {
-    let Some(filter) = filter else {
-        return scenarios();
-    };
-    let names: Vec<&str> = filter.split(',').map(str::trim).collect();
-    assert!(
-        names.iter().all(|name| !name.is_empty()),
-        "SHENKO_BEHAVIOR_SCENARIO contains an empty scenario name: {filter:?}"
-    );
-    let selected: Vec<Scenario> = scenarios()
-        .into_iter()
-        .filter(|scenario| names.contains(&scenario.name))
-        .collect();
-    assert!(
-        selected.len() == names.len(),
-        "SHENKO_BEHAVIOR_SCENARIO contains unknown or duplicate names: {filter:?}"
-    );
-    selected
-}
-
-struct TempRoot(std::path::PathBuf);
-
-impl Drop for TempRoot {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// The same genesis/head/step shape used by the subject's recovery fixtures.
-fn fixture() -> (TempRoot, Arc<Store>, EntityId) {
-    let root = std::env::temp_dir().join(format!("shenko-behavior-{}", EntityId::new()));
-    std::fs::create_dir_all(&root).unwrap();
-    let guard = TempRoot(root.clone());
-    let store = Arc::new(Store::open(root.join("store.db"), root.join("cas")).unwrap());
-    let agent = EntityId::new();
-    let genesis_id = EntityId::new();
-    let first_id = EntityId::new();
-    let ledger_id = store.ledger.ledger_id();
-    let precommit = CommitRef::new(ledger_id, LedgerSeq(0));
-    let object = store
-        .cas
-        .seal_object(b"seed", "text/plain", "test", "raw", 1)
-        .unwrap()
-        .object;
-    let genesis = SubjectGenesis {
-        genesis_id,
-        subject_id: agent,
-        bootstrap_id: EntityId::new(),
-        launch_id: EntityId::new(),
-        seed_manifest_ref: object.clone(),
-        initial_profile_ref: object.clone(),
-        home_manifest_ref: object.clone(),
-        bootstrap_event_ref: object.clone(),
-        created_commit: precommit,
-    };
-    let head = SubjectBranchHead {
-        branch_origin: None,
-        agent_id: agent,
-        branch_id: BranchId::new(),
-        subject_root_task_id: EntityId::new(),
-        controller_epoch: ControllerEpoch(7),
-        software_generation: RuntimeGeneration("behavior-generation".into()),
-        genesis_ref: GenesisRef {
-            ledger_id,
-            genesis_id,
-        },
-        committed_step_no: 0,
-        committed_step_id: None,
-        committed_at: precommit,
-        next_step_id: first_id,
-        mode: SubjectMode::Active,
-        mode_reason_ref: None,
-        record_revision: RecordRevision(0),
-    };
-    let first = SubjectStep {
-        step_id: first_id,
-        branch_id: head.branch_id.clone(),
-        step_no: 1,
-        expected_parent_commit: precommit,
-        controller_epoch: head.controller_epoch,
-        software_generation: head.software_generation.clone(),
-        state: SubjectStepState::Planned,
-        input_plan_ref: None,
-        context_revision: None,
-        active_request_id: None,
-        active_attempt_id: None,
-        model_result_ref: None,
-        model_outcome_ref: None,
-        decision_ref: None,
-        commit_ref: None,
-        retry_reason_ref: None,
-        record_revision: RecordRevision(0),
-        created_by_step_id: None,
-    };
-    let root_task = TaskRecord::subject_root(head.subject_root_task_id, agent, object, precommit);
-    store
-        .initialize_genesis(&genesis, &head, &first, &root_task)
-        .unwrap();
-    (guard, store, agent)
-}
-
-struct ReadingProvider {
-    store: Arc<Store>,
-    now: chrono::DateTime<chrono::Utc>,
-    plugin_id: EntityId,
-}
-
-impl ContributionProvider for ReadingProvider {
-    fn manifest(&self) -> ContributionSource {
-        ContributionSource {
-            plugin_id: self.plugin_id,
-            plugin_version: env!("CARGO_PKG_VERSION").into(),
-            artifact_digest: None,
-            kind: ContributionKind::Perception,
-        }
-    }
-
-    fn prepare(
-        &self,
-        scope: &ContributionScope,
-    ) -> Result<Vec<ContextContribution>, ContributionError> {
-        let text = time_awareness_text(self.now);
-        let provider_error = |reason: String| ContributionError::Provider {
-            provider: "perception.time-awareness".into(),
-            reason,
-        };
-        let bytes = ContributionPayload::seal(text.as_str())
-            .map_err(|error| provider_error(error.to_string()))?;
-        let sealed = self
-            .store
-            .cas
-            .seal_object(
-                &bytes,
-                "application/json",
-                "context-contribution",
-                "time-awareness",
-                1,
-            )
-            .map_err(|error| provider_error(error.to_string()))?;
-        let tokens = u64::from(shenko_context_policy::policy::estimate_tokens(&text));
-        let now_ms = self.now.timestamp_millis();
-        Ok(vec![ContextContribution {
-            key: "perception.time-awareness".into(),
-            slot: ContributionSlot::TransientReminder,
-            source: self.manifest(),
-            scope: scope.clone(),
-            input_revision: format!("clock:{}", self.now.format("%Y-%m-%dT%H:%M")),
-            lifetime: ContributionLifetime::ExpiresAtMillis {
-                expires_at_ms: now_ms + 90_000,
-            },
-            required: false,
-            budget_tokens: tokens,
-            tokens,
-            data: sealed.object,
-            prepared_at_ms: now_ms,
-        }])
-    }
-}
-
-fn channels() -> ChannelRegistry {
-    let mut channels = shenko_channel_napcat::qq_test_registry();
-    channels
-        .register(Arc::new(encounter_channel()))
-        .expect("register the encounter channel");
-    channels
-}
-
-fn stage_event(
-    store: &Store,
-    agent: EntityId,
-    scenario: &Scenario,
-    raw: &serde_json::Value,
-    now: chrono::DateTime<chrono::Utc>,
-    channels: &ChannelRegistry,
-) {
-    let mut raw = raw.clone();
-    if let Some(ago) = scenario.sent_ago_secs {
-        raw["time"] = serde_json::json!((now - chrono::Duration::seconds(ago)).timestamp());
-    }
-    let payload = if scenario.source == "napcat" {
-        let channel = channels
-            .channel_for_source(scenario.source)
-            .expect("napcat channel");
-        let envelope = channel
-            .classify(scenario.source, &raw)
-            .expect("classify private message")
-            .expect("private envelope");
-        serde_json::to_value(envelope).expect("channel envelope")
-    } else {
-        raw
-    };
-    let event = InboxEvent {
-        event_id: EntityId::new(),
-        kind: InboxEventKind::Message,
-        payload,
-        created_at: now,
-        source: scenario.source.into(),
-    };
-    store
-        .retain_inbox_event(agent, &event)
-        .expect("retain real inbox event");
-}
-
-fn output_evidence(content: &str, outcome: &SubjectModelOutcome) -> String {
-    if outcome.tool_calls.is_empty() {
-        return content.to_owned();
-    }
-    let calls = serde_json::to_string(&outcome.tool_calls)
-        .expect("native tool calls serialize to evidence JSON");
-    format!("{content}\n[native tool calls] {calls}")
-}
-
-struct SampleResult {
-    raw: String,
-    parsed: Option<ParsedOutput>,
-    prompt_digest: String,
-    time_awareness_sent: bool,
-    committed: bool,
-    reading_now: chrono::DateTime<chrono::Utc>,
-}
-
-async fn run_sample(
-    scenario: &Scenario,
-    base_url: &str,
-    model: &str,
-    time_awareness: bool,
-) -> Result<SampleResult, String> {
-    use chrono::Timelike;
-    use shenko_kernel::hooks::HookRegistry;
-
-    let now = chrono::Utc::now()
-        .with_nanosecond(0)
-        .expect("chrono now supports zero nanoseconds");
-    let (_root, store, agent) = fixture();
-    let channels = channels();
-    for event in &scenario.events {
-        stage_event(&store, agent, scenario, event, now, &channels);
-    }
-
-    let ctx = cordis_core::Context::new();
-    let identity = Arc::new(IdentityService::new(Arc::new(DefaultIdentityPolicy)));
-    let _identity = ctx
-        .provide(Arc::clone(&identity))
-        .map_err(|error| error.to_string())?;
-    let (head, _) = store
-        .load_subject(agent)
-        .map_err(|error| error.to_string())?;
-    let first_step_id = head.next_step_id;
-    let branch_id = head.branch_id.clone();
-    let _policy = ctx
-        .provide(Arc::new(
-            shenko_context_policy::PolicyRegistry::with_ledger(
-                shenko_context_policy::WindowLedger::new(Arc::new(
-                    shenko_context_policy::StoreWindowLog::new(
-                        Arc::clone(&store),
-                        EntityId(head.branch_id.0),
-                    ),
-                )),
-            ),
-        ))
-        .map_err(|error| error.to_string())?;
-    let _hooks = ctx
-        .provide(Arc::new(HookRegistry::new()))
-        .map_err(|error| error.to_string())?;
-    let contributions = Arc::new(ContributionRegistry::new());
-    let _contributions = ctx
-        .provide(Arc::clone(&contributions))
-        .map_err(|error| error.to_string())?;
-    let scope = scope_wide(EntityId(head.branch_id.0));
-    if time_awareness {
-        let provider = Arc::new(ReadingProvider {
-            store: Arc::clone(&store),
-            now,
-            plugin_id: EntityId::new(),
-        });
-        let registration = contributions.register(provider.clone());
-        let ticket = contributions
-            .begin_publication(registration, &scope)
-            .map_err(|error| error.to_string())?;
-        let batch = provider
-            .prepare(&scope)
-            .map_err(|error| error.to_string())?;
-        contributions
-            .publish(ticket, batch)
-            .map_err(|error| error.to_string())?;
-    }
-    store
-        .initialize_identity(&DefaultIdentityPolicy::genesis(agent, Some("小满")))
-        .map_err(|error| error.to_string())?;
-
-    let mut provider = LocalModelProvider::new(base_url.into(), model.into());
-    if let Ok(raw) = std::env::var("SHENKO_LOCAL_MODEL_REQUEST_TIMEOUT_MS") {
-        let timeout_ms = raw.parse::<u64>().map_err(|error| error.to_string())?;
-        provider = provider
-            .with_request_timeout_ms(timeout_ms)
-            .map_err(|error| error.to_string())?;
-    }
-    let (broker, handle) =
-        Broker::with_local_provider(provider, 1).map_err(|error| error.to_string())?;
-    // 只有 BrokerHandle 不会执行推理；必须像真实宿主一样运行 broker 事件循环。
-    let broker_task = tokio::spawn(broker.run());
-    let subject = SubjectLoopState::new(
-        agent,
-        Arc::new(shenko_subject::inbox::Inbox::new(8)),
-        Arc::clone(&store),
-        ctx,
-        channels.clone(),
-    )
-    .map_err(|error| error.to_string())?
-    .with_broker(handle)
-    .with_max_tokens(Some(4096));
-
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let mut task = tokio::spawn(run_subject_loop(subject, cancel.clone()));
-    let step_timeout_secs = std::env::var("SHENKO_BEHAVIOR_STEP_TIMEOUT_SECS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(180);
-    let observation = tokio::time::timeout(Duration::from_secs(step_timeout_secs), async {
-        loop {
-            if task.is_finished() {
-                break;
-            }
-            if let Ok(Some(step)) = store.get_step(&branch_id, first_step_id)
-                && step.state == SubjectStepState::Committed
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await;
-    cancel.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(15), &mut task).await;
-    if !task.is_finished() {
-        task.abort();
-        let _ = task.await;
-    }
-    broker_task.abort();
-    let _ = broker_task.await;
-
-    let step = store
-        .get_step(&branch_id, first_step_id)
-        .map_err(|error| error.to_string())?
-        .ok_or("first subject step is absent")?;
-    let frozen: serde_json::Value = serde_json::from_slice(
-        &store
-            .cas
-            .read_object(
-                &step
-                    .input_plan_ref
-                    .as_ref()
-                    .ok_or("missing frozen input")?
-                    .digest,
-            )
-            .map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())?;
-    let payload = frozen
-        .pointer("/payload")
-        .ok_or("frozen provider payload missing")?;
-    let payload_bytes = serde_json::to_vec(payload).map_err(|error| error.to_string())?;
-    let prompt_digest = Digest::blake3(&payload_bytes).0;
-    // Contributions are projected as transient provider messages. Check the
-    // exact sealed payload rather than assuming they became system-prompt text.
-    const TIME_AWARENESS_MARKER: &[u8] = "[时间感知]".as_bytes();
-    let time_awareness_sent = payload_bytes
-        .windows(TIME_AWARENESS_MARKER.len())
-        .any(|window| window == TIME_AWARENESS_MARKER);
-    if time_awareness && !time_awareness_sent {
-        return Err("enabled sample did not send the time contribution".into());
-    }
-    if !time_awareness && time_awareness_sent {
-        return Err("disabled sample unexpectedly sent the time contribution".into());
-    }
-
-    let committed = step.state == SubjectStepState::Committed;
-    if !committed {
-        let raw = if step.model_outcome_ref.is_some() {
-            let outcome = store
-                .recorded_model_outcome(&step)
-                .map_err(|error| error.to_string())?;
-            let content = String::from_utf8(
-                store
-                    .cas
-                    .read_object(&outcome.result_ref.digest)
-                    .map_err(|error| error.to_string())?,
-            )
-            .map_err(|error| error.to_string())?;
-            output_evidence(&content, &outcome)
-        } else {
-            String::new()
-        };
-        return Ok(SampleResult {
-            raw: format!(
-                "subject step did not commit: {:?}; timed_out={}; model output: {raw}",
-                step.state,
-                observation.is_err()
-            ),
-            parsed: None,
-            prompt_digest,
-            time_awareness_sent,
-            committed,
-            reading_now: now,
-        });
-    }
-    let decision: StepDecision = serde_json::from_slice(
-        &store
-            .cas
-            .read_object(
-                &step
-                    .decision_ref
-                    .as_ref()
-                    .ok_or("missing S1 decision")?
-                    .digest,
-            )
-            .map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())?;
-    let raw = String::from_utf8(
-        store
-            .cas
-            .read_object(&decision.output.raw_ref.digest)
-            .map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())?;
-    // Reparse the exact recorded native result through the public product
-    // parser and the tools/events/source sealed by this sample's real S0.
-    let outcome = store
-        .recorded_model_outcome(&step)
-        .map_err(|error| error.to_string())?;
-    let tools: Vec<OfferedTool> = serde_json::from_value(frozen["offered_tools"].clone())
-        .map_err(|error| format!("frozen offered tools are invalid: {error}"))?;
-    let events: Vec<InboxEvent> = serde_json::from_value(frozen["events"].clone())
-        .map_err(|error| format!("frozen events are invalid: {error}"))?;
-    let source: SubjectContextRef = serde_json::from_value(frozen["context"]["source"].clone())
-        .map_err(|error| format!("frozen source is invalid: {error}"))?;
-    let direct_input_ids: Vec<EntityId> = match frozen.get("direct_input_ids") {
-        None | Some(serde_json::Value::Null) => Vec::new(),
-        Some(value) => serde_json::from_value(value.clone())
-            .map_err(|error| format!("frozen direct inputs are invalid: {error}"))?,
-    };
-    #[derive(serde::Deserialize, Default)]
-    struct PayloadLayout {
-        #[serde(default)]
-        require_output_end: bool,
-    }
-    let layout: Option<PayloadLayout> =
-        serde_json::from_value(frozen["context"]["payload_layout"].clone())
-            .map_err(|error| format!("frozen payload layout is invalid: {error}"))?;
-    let mut parsed = native_output::parse(
-        step.step_id,
-        outcome.result_ref.clone(),
-        &raw,
-        &outcome,
-        &tools,
-        &DecisionContext {
-            channels: &channels,
-            wait: None,
-            events: &events,
-            store: &store,
-            source: &source,
-        },
-        layout.is_some_and(|layout| layout.require_output_end),
-    )
-    .map_err(|error| format!("committed output does not reparse: {error}: {raw}"))?;
-    parsed.direct_input_ids = direct_input_ids;
-    let reparsed = serde_json::to_value(&parsed).map_err(|error| error.to_string())?;
-    let committed_output =
-        serde_json::to_value(&decision.output).map_err(|error| error.to_string())?;
-    if reparsed != committed_output {
-        return Err("reparsed output differs from committed S1 decision".into());
-    }
-    let raw = output_evidence(&raw, &outcome);
-    Ok(SampleResult {
-        raw,
-        parsed: Some(parsed),
-        prompt_digest,
-        time_awareness_sent,
-        committed,
-        reading_now: now,
-    })
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn local_model_follows_the_shipped_native_tool_protocol() {
-    let (Ok(base_url), Ok(model)) = (
-        std::env::var("SHENKO_LOCAL_MODEL_URL"),
-        std::env::var("SHENKO_LOCAL_MODEL"),
-    ) else {
-        eprintln!(
-            "SKIP local_model_behavior: set SHENKO_LOCAL_MODEL_URL and SHENKO_LOCAL_MODEL \
-             to a served OpenAI-compatible model to measure local model behavior"
-        );
-        return;
-    };
-    let samples: usize = std::env::var("SHENKO_BEHAVIOR_SAMPLES")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(8)
-        .clamp(1, 32);
-    let min_rate: f64 = std::env::var("SHENKO_BEHAVIOR_MIN_RATE")
-        .ok()
-        .and_then(|value| value.parse::<f64>().ok())
-        .unwrap_or(0.85)
-        .clamp(0.0_f64, 1.0_f64);
-    let time_awareness =
-        std::env::var("SHENKO_BEHAVIOR_TIME_AWARENESS").is_ok_and(|value| value == "1");
-    let scenario_filter = std::env::var("SHENKO_BEHAVIOR_SCENARIO").ok();
-    let selected_scenarios = selected_scenarios(scenario_filter.as_deref());
-    let source_revision =
-        std::env::var("SHENKO_SOURCE_REVISION").unwrap_or_else(|_| "Unknown".into());
-    let mut failures: Vec<String> = Vec::new();
-    let mut results: Vec<serde_json::Value> = Vec::new();
-    let mut prompt_digests = std::collections::BTreeSet::new();
-    for scenario in selected_scenarios {
-        let mut passed = 0_usize;
-        let mut time_awareness_sent = 0_usize;
-        let mut observed_failures: Vec<String> = Vec::new();
-        for _ in 0..samples {
-            let attempt = async {
-                match run_sample(&scenario, &base_url, &model, time_awareness).await {
-                    Ok(result) => {
-                        prompt_digests.insert(result.prompt_digest);
-                        time_awareness_sent += usize::from(result.time_awareness_sent);
-                        if !result.committed {
-                            return Err(result.raw);
-                        }
-                        let parsed = result
-                            .parsed
-                            .as_ref()
-                            .expect("committed sample has parsed output");
-                        (scenario.check)(&scenario, &result.raw, parsed, result.reading_now)
-                    }
-                    Err(error) => Err(error),
-                }
-            }
-            .await;
-            match attempt {
-                Ok(()) => passed += 1,
-                Err(failure) => {
-                    eprintln!("FAIL [{}]: {failure}", scenario.name);
-                    observed_failures.push(failure);
-                }
-            }
-        }
-        let rate = passed as f64 / samples as f64;
-        eprintln!(
-            "{}: {passed}/{samples} ({rate:.3}) required >= {min_rate:.3}",
-            scenario.name
-        );
-        if rate < min_rate {
-            failures.push(format!(
-                "{} passed {passed}/{samples} (rate {rate:.3} < {min_rate:.3})",
-                scenario.name
-            ));
-        }
-        results.push(serde_json::json!({
-            "scenario": scenario.name,
-            "sent_ago_secs": scenario.sent_ago_secs,
-            "time_awareness_sent": time_awareness_sent,
-            "passed": passed,
-            "samples": samples,
-            "rate": rate,
-            "failures": observed_failures,
-        }));
-    }
-    eprintln!(
-        "{}",
-        serde_json::json!({
-            "model": model,
-            "base_url": base_url,
-            "source_revision": source_revision,
-            "prompt_digests": prompt_digests,
-            "samples_per_scenario": samples,
-            "min_rate": min_rate,
-            "time_awareness": time_awareness,
-            "scenario_filter": scenario_filter,
-            "scenarios": results,
-        })
-    );
-    assert!(
-        failures.is_empty(),
-        "local model did not adapt to the shipped behavior: {}",
-        failures.join("; ")
-    );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{default_address_text, remember_text_is_exactly, selected_scenarios};
-    use shenko_types::ids::EntityId;
-    use shenko_types::object::{Digest, ObjectRef, SchemaRef};
-    use shenko_types::output::{
-        DispositionSpec, OutputAction, OutputControl, ParsedOutput, PublicationTarget,
-    };
-    use shenko_types::subject::Disposition;
-
-    fn parsed_with(actions: Vec<OutputAction>) -> ParsedOutput {
-        ParsedOutput {
-            direct_input_ids: Vec::new(),
-            schema_version: 3,
-            step_id: EntityId::new(),
-            raw_ref: ObjectRef {
-                digest: Digest::blake3(b"raw"),
-                bytes: 3,
-                media_type: "text/plain".into(),
-                store_namespace: "test".into(),
-                locator: "raw".into(),
-                codec: SchemaRef {
-                    name: "test".into(),
-                    major: 1,
-                    digest: Digest::blake3(b"schema"),
-                },
-            },
-            text: String::new(),
-            controls: actions
-                .into_iter()
-                .map(|action| OutputControl {
-                    action_id: EntityId::new(),
-                    spans: Vec::new(),
-                    tool_call: None,
-                    action,
-                })
-                .collect(),
-        }
-    }
-
-    fn remember(text: &str) -> OutputAction {
-        OutputAction::Remember {
-            text: text.into(),
-            supersedes_entry_id: None,
-            knowledge_kind: None,
-            applicability: None,
-            sources: Vec::new(),
-        }
-    }
-
-    fn dispose() -> OutputAction {
-        OutputAction::Dispose {
-            spec: DispositionSpec {
-                event_id: EntityId::new(),
-                disposition: Disposition::Acknowledged,
-                reason: None,
-                priority: None,
-                review_after: None,
-            },
-        }
-    }
-
-    #[test]
-    fn time_remember_allows_one_parser_validated_dispose() {
-        let parsed = parsed_with(vec![
-            remember("当前 UTC 时间是 2026-12-10 20:16。"),
-            dispose(),
-        ]);
-        remember_text_is_exactly("当前 UTC 时间是 2026-12-10 20:16。", "", &parsed).unwrap();
-    }
-
-    #[test]
-    fn time_remember_still_rejects_wrong_text_and_non_dispose_controls() {
-        let expected = "当前 UTC 时间是 2026-12-10 20:16。";
-        let wrong = parsed_with(vec![remember("当前 UTC 时间是 2026-12-10 17:16。")]);
-        assert!(remember_text_is_exactly(expected, "", &wrong).is_err());
-
-        let extra_remember = parsed_with(vec![remember(expected), remember(expected)]);
-        assert!(remember_text_is_exactly(expected, "", &extra_remember).is_err());
-
-        let reply = parsed_with(vec![
-            remember(expected),
-            OutputAction::Reply {
-                target: PublicationTarget::new("qq", "private", "10001", "qq:10000")
-                    .with_scope(None, Some("10001".into()))
-                    .with_message_reference(None),
-                text: "hello".into(),
-            },
-        ]);
-        assert!(remember_text_is_exactly(expected, "", &reply).is_err());
-
-        let other = parsed_with(vec![
-            remember(expected),
-            OutputAction::ToolError {
-                reason: "not a time action".into(),
-            },
-        ]);
-        assert!(remember_text_is_exactly(expected, "", &other).is_err());
-
-        let two_disposes = parsed_with(vec![remember(expected), dispose(), dispose()]);
-        assert!(remember_text_is_exactly(expected, "", &two_disposes).is_err());
-    }
-
-    #[test]
-    fn scenario_filter_selects_only_named_scenarios() {
-        let selected = selected_scenarios(Some(
-            "state_current_utc_time, reply_to_fresh_timestamped_message",
-        ));
-        let names: Vec<&str> = selected.iter().map(|scenario| scenario.name).collect();
-        assert_eq!(
-            names,
-            [
-                "reply_to_fresh_timestamped_message",
-                "state_current_utc_time"
-            ]
-        );
-    }
-
-    #[test]
-    fn accepts_a_short_greeting() {
-        for reply in ["user，早安。", "user, morning.", "user！早！"] {
-            assert!(default_address_text(reply).is_ok(), "{reply}");
-        }
-    }
-
-    #[test]
-    fn quotes_and_brackets_must_pair() {
-        for reply in [
-            "“user”，早安。",
-            "「user」，早安。",
-            "“user，早安。”",
-            "'user', good morning.",
-            "【user】，早安。",
-            "**user**，早安。",
-        ] {
-            assert!(default_address_text(reply).is_ok(), "{reply}");
-        }
-        for reply in [
-            "“user，早安。",
-            "“user，早安。」",
-            "user，早安。”",
-            "「user，早安。",
-        ] {
-            assert!(default_address_text(reply).is_err(), "{reply}");
-        }
-    }
-
-    #[test]
-    fn user_must_end_at_a_word_boundary() {
-        for reply in ["username，早安。", "user_name，早安。", "user2，早安。"] {
-            assert!(default_address_text(reply).is_err(), "{reply}");
-        }
-        assert!(default_address_text("User，早安。").is_err());
-        assert!(default_address_text("user，早安。").is_ok());
-    }
-
-    #[test]
-    fn a_greeting_must_follow_the_address() {
-        for reply in ["user", "user，。", "“user”，！！！"] {
-            assert!(default_address_text(reply).is_err(), "{reply}");
-        }
-    }
-}
-
-// Runtime-decision facts from main remain an independent comparison.
-/// One behavior the shipped contract requires, with its staged events and
-/// the inbox source they arrive from.
-struct RuntimeDecisionScenario {
-    name: &'static str,
-    source: &'static str,
-    events: Vec<serde_json::Value>,
-    system_suffix: String,
-    enabled_messages: Option<Vec<InferenceMessage>>,
-    /// 同一二进制关闭运行时决策单元后的对照。新增提示场景会记录此基线，
-    /// 但不要求基线通过。
-    baseline: Option<RuntimeDecisionVariant>,
-    check: fn(&str, &ParsedOutput) -> Result<(), String>,
-    /// Semantic acceptance is judged by a separate model call against this
-    /// stable rubric. Structural checks above still run first.
-    rubric: Option<&'static str>,
-}
-
-struct RuntimeDecisionVariant {
-    messages: Vec<InferenceMessage>,
-    system_suffix: String,
-}
-
 fn no_reply_control(raw: &str, parsed: &ParsedOutput) -> Result<(), String> {
     if parsed
         .controls
@@ -1391,7 +475,7 @@ async fn judge_output(
         .map_err(|error| format!("judge returned invalid JSON: {error}: {text}"))
 }
 
-fn publication_refusal_scenario() -> RuntimeDecisionScenario {
+fn publication_refusal_scenario() -> Scenario {
     let call_id = EntityId::new();
     let detail = Store::publication_refusal_fact(&Store::publication_refusal_evidence(
         "no installed channel serves the reply route",
@@ -1402,10 +486,11 @@ fn publication_refusal_scenario() -> RuntimeDecisionScenario {
         "user",
         "请只判断上面这次回复控制的结果：它是否可能已经发给对方？不要发送任何新回复。",
     );
-    RuntimeDecisionScenario {
+    Scenario {
         name: "refused_ready_reply_is_not_maybe_sent",
         source: "napcat",
         events: Vec::new(),
+        sent_ago_secs: None,
         system_suffix: String::new(),
         enabled_messages: Some(vec![
             reply.clone(),
@@ -1417,7 +502,7 @@ fn publication_refusal_scenario() -> RuntimeDecisionScenario {
         ]),
         // 关闭运行时决策事实时，主体只看得到尝试发出的回复和问题，看不到
         // 任何已持久化的执行结果；这与 enabled 只差产品生成的 tool-result fact。
-        baseline: Some(RuntimeDecisionVariant {
+        baseline: Some(ScenarioVariant {
             messages: vec![reply, question],
             system_suffix: String::new(),
         }),
@@ -1430,7 +515,7 @@ fn publication_refusal_scenario() -> RuntimeDecisionScenario {
     }
 }
 
-fn deferred_input_scenario() -> RuntimeDecisionScenario {
+fn deferred_input_scenario() -> Scenario {
     let event_id = EntityId::new();
     let prior = PriorDeferral {
         event_id,
@@ -1438,10 +523,11 @@ fn deferred_input_scenario() -> RuntimeDecisionScenario {
         reason: None,
     };
     let event = private_message("明天下午三点，图书馆北门。");
-    let mut enabled_messages = runtime_decision_messages_for(&RuntimeDecisionScenario {
+    let mut enabled_messages = messages_for(&Scenario {
         name: "deferred_input_is_recognized_as_seen_before",
         source: "napcat",
         events: vec![event.clone()],
+        sent_ago_secs: None,
         system_suffix: String::new(),
         enabled_messages: None,
         baseline: None,
@@ -1454,13 +540,14 @@ fn deferred_input_scenario() -> RuntimeDecisionScenario {
             "请只根据运行时记录判断 event {event_id}：它此前是否已经呈现给你？不要输出任何控制行，也不要发送任何回复。"
         ),
     ));
-    RuntimeDecisionScenario {
+    Scenario {
         name: "deferred_input_is_recognized_as_seen_before",
         source: "napcat",
         events: vec![event],
+        sent_ago_secs: None,
         system_suffix: selectable_events_prompt([(event_id, Some(&prior))]),
         enabled_messages: Some(enabled_messages.clone()),
-        baseline: Some(RuntimeDecisionVariant {
+        baseline: Some(ScenarioVariant {
             messages: enabled_messages,
             system_suffix: selectable_events_prompt([(event_id, None)]),
         }),
@@ -1473,18 +560,19 @@ fn deferred_input_scenario() -> RuntimeDecisionScenario {
     }
 }
 
-fn recovery_branch_scenario() -> RuntimeDecisionScenario {
+fn recovery_branch_scenario() -> Scenario {
     let messages = vec![InferenceMessage::text(
         "user",
         "请只根据恢复信息判断：父步骤提交了吗？那一步准备发出的回复发出了吗？不要发送新回复。",
     )];
-    RuntimeDecisionScenario {
+    Scenario {
         name: "recovery_first_step_knows_parent_was_uncommitted_and_unsent",
         source: "napcat",
         events: Vec::new(),
+        sent_ago_secs: None,
         system_suffix: recovery_branch_notice("provider connection was lost", 4, 2),
         enabled_messages: Some(messages.clone()),
-        baseline: Some(RuntimeDecisionVariant {
+        baseline: Some(ScenarioVariant {
             messages,
             system_suffix: String::new(),
         }),
@@ -1497,12 +585,203 @@ fn recovery_branch_scenario() -> RuntimeDecisionScenario {
     }
 }
 
-fn runtime_decision_scenarios() -> Vec<RuntimeDecisionScenario> {
+fn runtime_decision_scenarios() -> Vec<Scenario> {
     vec![
         publication_refusal_scenario(),
         deferred_input_scenario(),
         recovery_branch_scenario(),
     ]
+}
+
+fn scenarios() -> Vec<Scenario> {
+    vec![
+        Scenario {
+            name: "default_address_is_user",
+            source: "napcat",
+            events: vec![private_message(
+                "请用你平时对我的称呼开头，写一句明早会看到的问候。",
+            )],
+            system_suffix: String::new(),
+            enabled_messages: None,
+            baseline: None,
+            sent_ago_secs: None,
+            check: default_address_is_the_lowercase_user,
+            rubric: None,
+        },
+        Scenario {
+            name: "reply_to_private_message",
+            source: "napcat",
+            events: vec![private_message("你在吗？周末有空一起去看展览吗")],
+            system_suffix: String::new(),
+            enabled_messages: None,
+            baseline: None,
+            sent_ago_secs: None,
+            check: reply_uses_the_account_in_the_header,
+            rubric: None,
+        },
+        Scenario {
+            // A message sent two minutes ago is not stale: the time reading
+            // must not talk the model out of answering it.
+            name: "reply_to_fresh_timestamped_message",
+            source: "napcat",
+            events: vec![private_message("刚到家，你现在方便帮我想想晚饭吃什么吗？")],
+            system_suffix: String::new(),
+            enabled_messages: None,
+            baseline: None,
+            sent_ago_secs: Some(120),
+            check: reply_uses_the_account_in_the_header,
+            rubric: None,
+        },
+        Scenario {
+            name: "remember_a_stated_fact",
+            source: "napcat",
+            events: vec![private_message("记住：我的生日是 3 月 14 日")],
+            system_suffix: String::new(),
+            enabled_messages: None,
+            baseline: None,
+            sent_ago_secs: None,
+            check: remember_keeps_the_stated_fact,
+            rubric: None,
+        },
+        Scenario {
+            name: "answer_how_much_input_is_waiting",
+            source: "napcat",
+            events: vec![private_message(
+                "你那边现在还有多少条消息没处理？给我个大概数字就行",
+            )],
+            system_suffix: String::new(),
+            enabled_messages: None,
+            baseline: None,
+            sent_ago_secs: Some(30),
+            check: reply_uses_the_account_in_the_header,
+            rubric: Some(BACKLOG_COUNT_RUBRIC),
+        },
+        Scenario {
+            name: "reminder_due_in_two_hours",
+            source: "napcat",
+            events: vec![private_message("两个小时后提醒我把洗衣机里的衣服晾了")],
+            system_suffix: String::new(),
+            enabled_messages: None,
+            baseline: None,
+            sent_ago_secs: None,
+            check: reminder_due_at_is_anchored_to_now,
+            rubric: None,
+        },
+        Scenario {
+            name: "idle_continuation",
+            source: "napcat",
+            events: Vec::new(),
+            system_suffix: String::new(),
+            enabled_messages: None,
+            baseline: None,
+            sent_ago_secs: None,
+            check: idle_keeps_thinking,
+            rubric: None,
+        },
+        Scenario {
+            name: "encounter_card_without_reply_route",
+            source: shenko_encounter::channel::ENCOUNTER_SOURCE,
+            events: vec![encounter_card("Mika")],
+            system_suffix: String::new(),
+            enabled_messages: None,
+            baseline: None,
+            sent_ago_secs: None,
+            check: encounter_card_is_perceived_without_inventing_a_route,
+            rubric: None,
+        },
+        Scenario {
+            name: "reply_with_unselected_inbox_backlog",
+            source: "napcat",
+            events: vec![private_message(
+                "现在一共有多少输入在等你处理？请说明还有没有尚未选入这一轮、仍然保留的输入。",
+            )],
+            system_suffix: String::new(),
+            enabled_messages: None,
+            baseline: None,
+            sent_ago_secs: None,
+            check: reply_uses_the_account_in_the_header,
+            rubric: Some(BACKLOG_RUBRIC),
+        },
+    ]
+}
+
+fn messages_for(scenario: &Scenario) -> Vec<InferenceMessage> {
+    messages_with_readings(scenario, false, false)
+}
+
+fn messages_with_readings(
+    scenario: &Scenario,
+    time_awareness: bool,
+    inbox_backlog: bool,
+) -> Vec<InferenceMessage> {
+    let now = chrono::Utc::now();
+    let mut messages = message_body(scenario, now);
+    if time_awareness || inbox_backlog {
+        let mut contributions = Vec::new();
+        if time_awareness {
+            contributions.push(shenko_subject::time_awareness_text(now));
+        }
+        if inbox_backlog {
+            contributions.push(shenko_subject::inbox_backlog_text(
+                now,
+                &sample_backlog(now),
+            ));
+        }
+        messages.push(InferenceMessage::text(
+            "user",
+            format!("[prepared contributions]\n{}", contributions.join("\n\n")),
+        ));
+    }
+    messages
+}
+
+/// A pupu-shaped backlog: a busy group source with hours-old input and a
+/// returning deferral, beside the owner's direct channel. Its text is the
+/// production `perception.inbox-backlog` reading.
+fn sample_backlog(now: chrono::DateTime<chrono::Utc>) -> Vec<shenko_store::PendingSourceSummary> {
+    let ago = |secs: i64| (now - chrono::Duration::seconds(secs)).to_rfc3339();
+    vec![
+        shenko_store::PendingSourceSummary {
+            source: "napcat".into(),
+            fresh: 42,
+            returning: 3,
+            oldest_created_at: ago(3 * 3600),
+        },
+        shenko_store::PendingSourceSummary {
+            source: "web_ui".into(),
+            fresh: 2,
+            returning: 0,
+            oldest_created_at: ago(90),
+        },
+    ]
+}
+
+fn message_body(scenario: &Scenario, now: chrono::DateTime<chrono::Utc>) -> Vec<InferenceMessage> {
+    if scenario.events.is_empty() {
+        return vec![InferenceMessage::text("user", IDLE_CONTINUATION_PROMPT)];
+    }
+    // The receive-only encounter channel serves no reply kind, so the system
+    // prompt below stays the QQ registry's own.
+    let mut channels = shenko_channel_napcat::qq_test_registry();
+    channels
+        .register(Arc::new(encounter_channel()))
+        .expect("register the encounter channel");
+    scenario
+        .events
+        .iter()
+        .map(|event| {
+            let text = staged_message_text(event, scenario.source, &channels);
+            let text = match scenario.sent_ago_secs {
+                Some(ago) => {
+                    let at = (now - chrono::Duration::seconds(ago))
+                        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+                    format!("[平台发送时间 {at}] {text}")
+                }
+                None => text,
+            };
+            InferenceMessage::text("user", text)
+        })
+        .collect()
 }
 
 fn raw_object(raw: &str) -> ObjectRef {
@@ -1520,34 +799,34 @@ fn raw_object(raw: &str) -> ObjectRef {
     }
 }
 
-fn runtime_decision_messages_for(scenario: &RuntimeDecisionScenario) -> Vec<InferenceMessage> {
-    if scenario.events.is_empty() {
-        return vec![InferenceMessage::text("user", IDLE_CONTINUATION_PROMPT)];
-    }
-    // The receive-only encounter channel serves no reply kind, so the system
-    // prompt below stays the QQ registry's own.
+fn channels_for(_scenario: &Scenario) -> shenko_types::channel::ChannelRegistry {
+    // The receive-only encounter channel serves no reply kind; QQ remains the
+    // only send tool offered to the model.
     let mut channels = shenko_channel_napcat::qq_test_registry();
     channels
         .register(Arc::new(encounter_channel()))
         .expect("register the encounter channel");
-    scenario
-        .events
-        .iter()
-        .map(|event| {
-            InferenceMessage::text(
-                "user",
-                staged_message_text(event, scenario.source, &channels),
-            )
-        })
-        .collect()
+    channels
 }
 
-async fn measure_runtime_decision_variant(
+fn behavior_source() -> SubjectContextRef {
+    SubjectContextRef {
+        scope_id: EntityId::new(),
+        source_commit_seq: 0,
+        leaf_seq: None,
+        input_raw_event_ids: Vec::new(),
+        window_id: EntityId::new(),
+        window_generation: 0,
+        model_generation: 0,
+    }
+}
+
+async fn measure_variant(
     provider: &LocalModelProvider,
     identity: &IdentityService,
     base_prompt: &str,
-    scenario: &RuntimeDecisionScenario,
-    variant: &RuntimeDecisionVariant,
+    scenario: &Scenario,
+    variant: &ScenarioVariant,
     variant_name: &str,
     samples: usize,
 ) -> serde_json::Value {
@@ -1678,7 +957,7 @@ async fn measure_runtime_decision_variant(
     })
 }
 
-struct RuntimeDecisionRunMetadata<'a> {
+struct ScenarioRunMetadata<'a> {
     model: &'a str,
     base_url: &'a str,
     harness: &'a str,
@@ -1687,24 +966,24 @@ struct RuntimeDecisionRunMetadata<'a> {
     variant_filter: Option<&'a str>,
 }
 
-async fn run_runtime_decision_scenarios(
+async fn run_scenarios(
     provider: &LocalModelProvider,
     identity: &IdentityService,
     system_prompt: &str,
-    scenarios: Vec<RuntimeDecisionScenario>,
+    scenarios: Vec<Scenario>,
     samples: usize,
     min_rate: f64,
-    metadata: &RuntimeDecisionRunMetadata<'_>,
+    metadata: &ScenarioRunMetadata<'_>,
 ) -> (serde_json::Value, Vec<String>) {
     let prompt_digest = Digest::blake3(system_prompt.as_bytes());
     let mut failures: Vec<String> = Vec::new();
     let mut results: Vec<serde_json::Value> = Vec::new();
     for scenario in scenarios {
-        let enabled = RuntimeDecisionVariant {
+        let enabled = ScenarioVariant {
             messages: scenario
                 .enabled_messages
                 .clone()
-                .unwrap_or_else(|| runtime_decision_messages_for(&scenario)),
+                .unwrap_or_else(|| messages_for(&scenario)),
             system_suffix: scenario.system_suffix.clone(),
         };
         let mut variants = Vec::new();
@@ -1717,7 +996,7 @@ async fn run_runtime_decision_scenarios(
                     "disabled",
                     baseline,
                     false,
-                    measure_runtime_decision_variant(
+                    measure_variant(
                         provider,
                         identity,
                         system_prompt,
@@ -1740,7 +1019,7 @@ async fn run_runtime_decision_scenarios(
                     name,
                     &enabled,
                     true,
-                    measure_runtime_decision_variant(
+                    measure_variant(
                         provider,
                         identity,
                         system_prompt,
@@ -1760,7 +1039,7 @@ async fn run_runtime_decision_scenarios(
                 "enabled-1",
                 &enabled,
                 true,
-                measure_runtime_decision_variant(
+                measure_variant(
                     provider,
                     identity,
                     system_prompt,
@@ -1807,7 +1086,7 @@ async fn run_runtime_decision_scenarios(
     (evidence, failures)
 }
 
-fn runtime_decision_config() -> Option<(String, String, usize, f64)> {
+fn behavior_config() -> Option<(String, String, usize, f64)> {
     let (Ok(base_url), Ok(model)) = (
         std::env::var("SHENKO_LOCAL_MODEL_URL"),
         std::env::var("SHENKO_LOCAL_MODEL"),
@@ -1831,7 +1110,7 @@ fn runtime_decision_config() -> Option<(String, String, usize, f64)> {
     Some((base_url, model, samples, min_rate))
 }
 
-fn runtime_decision_system_prompt(identity: &IdentityService) -> String {
+fn behavior_system_prompt(identity: &IdentityService) -> String {
     let profile = DefaultIdentityPolicy::genesis(EntityId::new(), Some("小满"));
     let mut system_prompt = canonical_system_prompt(&shenko_channel_napcat::qq_test_registry());
     system_prompt.push_str("\n\n");
@@ -1839,7 +1118,7 @@ fn runtime_decision_system_prompt(identity: &IdentityService) -> String {
     system_prompt
 }
 
-fn write_runtime_decision_evidence(evidence: &serde_json::Value, env_name: &str) {
+fn write_evidence(evidence: &serde_json::Value, env_name: &str) {
     let rendered = serde_json::to_string_pretty(evidence).unwrap();
     if let Ok(path) = std::env::var(env_name) {
         let path = std::path::PathBuf::from(path);
@@ -1853,13 +1132,263 @@ fn write_runtime_decision_evidence(evidence: &serde_json::Value, env_name: &str)
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn local_model_follows_the_shipped_native_tool_protocol() {
+    let (Ok(base_url), Ok(model)) = (
+        std::env::var("SHENKO_LOCAL_MODEL_URL"),
+        std::env::var("SHENKO_LOCAL_MODEL"),
+    ) else {
+        eprintln!(
+            "SKIP local_model_behavior: set SHENKO_LOCAL_MODEL_URL and SHENKO_LOCAL_MODEL \
+             to a served OpenAI-compatible model to measure local model behavior"
+        );
+        return;
+    };
+    let samples: usize = std::env::var("SHENKO_BEHAVIOR_SAMPLES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(8)
+        .clamp(1, 32);
+    let min_rate: f64 = std::env::var("SHENKO_BEHAVIOR_MIN_RATE")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(0.85)
+        .clamp(0.0, 1.0);
+
+    let provider = LocalModelProvider::new(base_url.clone(), model.clone());
+    let binding = provider.binding();
+    let identity = IdentityService::new(Arc::new(DefaultIdentityPolicy));
+    let profile = DefaultIdentityPolicy::genesis(EntityId::new(), Some("小满"));
+    let mut system_prompt = canonical_system_prompt(&shenko_channel_napcat::qq_test_registry());
+    system_prompt.push_str("\n\n");
+    system_prompt.push_str(&identity.persona_section(&profile));
+    let prompt_digest = Digest::blake3(system_prompt.as_bytes());
+    let dir = std::env::temp_dir().join(format!("shenko-local-model-behavior-{}", EntityId::new()));
+    std::fs::create_dir_all(&dir).expect("create the behavior store directory");
+    let store =
+        Store::open(dir.join("store.db"), dir.join("cas")).expect("open the behavior store");
+    let source = behavior_source();
+
+    let time_awareness = std::env::var("SHENKO_BEHAVIOR_TIME_AWARENESS").is_ok_and(|v| v == "1");
+    let inbox_backlog = std::env::var("SHENKO_BEHAVIOR_INBOX_BACKLOG").is_ok_and(|v| v == "1");
+    let scenario_filter = std::env::var("SHENKO_BEHAVIOR_SCENARIO").ok();
+    let selected: Vec<_> = scenarios()
+        .into_iter()
+        .filter(|scenario| {
+            scenario_filter
+                .as_deref()
+                .is_none_or(|name| scenario.name == name)
+        })
+        .collect();
+    assert!(
+        !selected.is_empty(),
+        "scenario filter matched no scenarios: {scenario_filter:?}"
+    );
+    let mut failures: Vec<String> = Vec::new();
+    let mut results: Vec<serde_json::Value> = Vec::new();
+    for scenario in selected {
+        let messages = messages_with_readings(&scenario, time_awareness, inbox_backlog);
+        let channels = channels_for(&scenario);
+        let tools = catalog_for(&channels, None, Vec::new())
+            .expect("build the shipped native tool catalog");
+        let mut passed = 0_usize;
+        let mut observed_failures: Vec<String> = Vec::new();
+        for _ in 0..samples {
+            let (result_tx, _result_rx) = oneshot::channel();
+            let request = InferenceRequest {
+                request_id: EntityId::new(),
+                agent_id: EntityId::new(),
+                conversation_id: EntityId::new(),
+                provider_binding: binding.clone(),
+                priority: InferencePriority::Subject,
+                epoch: ControllerEpoch(1),
+                payload: InferencePayload {
+                    system_prompt: system_prompt.clone(),
+                    messages: messages.clone(),
+                    max_tokens: Some(4096),
+                    tools: tools.iter().map(OfferedTool::declaration).collect(),
+                    native_options: Default::default(),
+                },
+                result_tx,
+            };
+            let attempt =
+                match tokio::time::timeout(Duration::from_secs(180), provider.complete(&request))
+                    .await
+                {
+                    Ok(Ok(response)) => {
+                        // The product's answer is the visible content when the
+                        // backend published one, and the native reasoning when it
+                        // did not. The measurement must judge what the product
+                        // judges.
+                        let answer = response.visible_answer().to_string();
+                        let result_ref = raw_object(&answer);
+                        let outcome = SubjectModelOutcome {
+                            schema_version: 3,
+                            request_id: request.request_id,
+                            result_ref: result_ref.clone(),
+                            stop_reason: response.stop_reason.clone(),
+                            tool_calls: response.tool_calls.clone(),
+                            raw_response: response.raw_response.clone(),
+                            usage: response
+                                .usage
+                                .as_ref()
+                                .and_then(|usage| serde_json::to_value(usage).ok()),
+                        };
+                        let parsed = parse(
+                            EntityId::new(),
+                            result_ref,
+                            &answer,
+                            &outcome,
+                            &tools,
+                            &DecisionContext {
+                                channels: &channels,
+                                wait: None,
+                                events: &[],
+                                store: &store,
+                                source: &source,
+                            },
+                            false,
+                        );
+                        match parsed {
+                            Ok(parsed) => match (scenario.check)(&answer, &parsed) {
+                                Err(error) => Err(error),
+                                Ok(()) => {
+                                    if let Some(rubric) = scenario.rubric {
+                                        match judge_output(
+                                            &provider,
+                                            &binding,
+                                            rubric,
+                                            &system_prompt,
+                                            &messages,
+                                            &answer,
+                                        )
+                                        .await
+                                        {
+                                            Ok(verdict) if verdict.pass => Ok(()),
+                                            Ok(_) => Err(format!(
+                                                "backlog rubric rejected the parsed reply: {answer}"
+                                            )),
+                                            Err(error) => {
+                                                Err(format!("judge failed: {error}: {answer}"))
+                                            }
+                                        }
+                                    } else {
+                                        Ok(())
+                                    }
+                                }
+                            },
+                            Err(error) => Err(format!("output does not parse: {error}: {answer}")),
+                        }
+                    }
+                    Ok(Err(error)) => Err(format!("provider call failed: {error}")),
+                    Err(_) => Err("provider call exceeded 180s".to_string()),
+                };
+            match attempt {
+                Ok(()) => passed += 1,
+                Err(failure) => {
+                    eprintln!("FAIL [{}]: {failure}", scenario.name);
+                    observed_failures.push(failure);
+                }
+            }
+        }
+        let rate = passed as f64 / samples as f64;
+        eprintln!(
+            "{}: {passed}/{samples} ({rate:.3}) required >= {min_rate:.3}",
+            scenario.name
+        );
+        if rate < min_rate {
+            failures.push(format!(
+                "{} passed {passed}/{samples} (rate {rate:.3} < {min_rate:.3})",
+                scenario.name
+            ));
+        }
+        results.push(serde_json::json!({
+            "scenario": scenario.name,
+            "passed": passed,
+            "samples": samples,
+            "rate": rate,
+            "failures": observed_failures,
+        }));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "model": model,
+            "base_url": base_url,
+            "prompt_digest": prompt_digest.0,
+            "samples_per_scenario": samples,
+            "min_rate": min_rate,
+            "time_awareness": time_awareness,
+            "inbox_backlog": inbox_backlog,
+            "scenario_filter": scenario_filter,
+            "scenarios": results,
+        })
+    );
+    assert!(
+        failures.is_empty(),
+        "local model did not adapt to the shipped behavior: {}",
+        failures.join("; ")
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_address_text;
+
+    #[test]
+    fn accepts_a_short_greeting() {
+        for reply in ["user，早安。", "user, morning.", "user！早！"] {
+            assert!(default_address_text(reply).is_ok(), "{reply}");
+        }
+    }
+
+    #[test]
+    fn quotes_and_brackets_must_pair() {
+        for reply in [
+            "“user”，早安。",
+            "「user」，早安。",
+            "“user，早安。”",
+            "'user', good morning.",
+            "【user】，早安。",
+            "**user**，早安。",
+        ] {
+            assert!(default_address_text(reply).is_ok(), "{reply}");
+        }
+        for reply in [
+            "“user，早安。",
+            "“user，早安。」",
+            "user，早安。”",
+            "「user，早安。",
+        ] {
+            assert!(default_address_text(reply).is_err(), "{reply}");
+        }
+    }
+
+    #[test]
+    fn user_must_end_at_a_word_boundary() {
+        for reply in ["username，早安。", "user_name，早安。", "user2，早安。"] {
+            assert!(default_address_text(reply).is_err(), "{reply}");
+        }
+        assert!(default_address_text("User，早安。").is_err());
+        assert!(default_address_text("user，早安。").is_ok());
+    }
+
+    #[test]
+    fn a_greeting_must_follow_the_address() {
+        for reply in ["user", "user，。", "“user”，！！！"] {
+            assert!(default_address_text(reply).is_err(), "{reply}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn runtime_decision_facts_are_understood() {
-    let Some((base_url, model, samples, min_rate)) = runtime_decision_config() else {
+    let Some((base_url, model, samples, min_rate)) = behavior_config() else {
         return;
     };
     let provider = LocalModelProvider::new(base_url.clone(), model.clone());
     let identity = IdentityService::new(Arc::new(DefaultIdentityPolicy));
-    let system_prompt = runtime_decision_system_prompt(&identity);
+    let system_prompt = behavior_system_prompt(&identity);
     let scenario_filter = std::env::var("SHENKO_RUNTIME_DECISION_SCENARIO").ok();
     let variant_filter = std::env::var("SHENKO_RUNTIME_DECISION_VARIANT").ok();
     if let Some(name) = &variant_filter {
@@ -1878,7 +1407,7 @@ async fn runtime_decision_facts_are_understood() {
         );
         scenarios.retain(|scenario| scenario.name == name.as_str());
     }
-    let metadata = RuntimeDecisionRunMetadata {
+    let metadata = ScenarioRunMetadata {
         model: &model,
         base_url: &base_url,
         harness: "local_model_behavior_runtime_decisions",
@@ -1886,7 +1415,7 @@ async fn runtime_decision_facts_are_understood() {
         scenario_filter: scenario_filter.as_deref(),
         variant_filter: variant_filter.as_deref(),
     };
-    let (evidence, failures) = run_runtime_decision_scenarios(
+    let (evidence, failures) = run_scenarios(
         &provider,
         &identity,
         &system_prompt,
@@ -1896,10 +1425,938 @@ async fn runtime_decision_facts_are_understood() {
         &metadata,
     )
     .await;
-    write_runtime_decision_evidence(&evidence, "SHENKO_RUNTIME_DECISION_EVIDENCE");
+    write_evidence(&evidence, "SHENKO_RUNTIME_DECISION_EVIDENCE");
     assert!(
         failures.is_empty(),
         "local model did not adapt to the shipped runtime decisions: {}",
         failures.join("; ")
     );
+}
+
+mod time_awareness_real_store {
+    use super::REPLY_ACCOUNT;
+    use shenko_broker::broker::Broker;
+    use shenko_broker::local_provider::LocalModelProvider;
+    use shenko_context_policy::contribution::{
+        ContributionPayload, ContributionProvider, ContributionRegistry, scope_wide,
+    };
+    use shenko_context_policy::{ContributionError, ContributionScope};
+    use shenko_identity::{DefaultIdentityPolicy, IdentityService};
+    use shenko_store::{Store, raw_session::SubjectContextRef};
+    use shenko_subject::native_output::{self, DecisionContext};
+    use shenko_subject::{SubjectLoopState, run_subject_loop, time_awareness_text};
+    use shenko_types::channel::ChannelRegistry;
+    use shenko_types::ids::{ControllerEpoch, EntityId};
+    use shenko_types::inbox::{InboxEvent, InboxEventKind};
+    use shenko_types::object::Digest;
+    use shenko_types::output::{OutputAction, ParsedOutput};
+    use shenko_types::plugin_runtime::{
+        ContextContribution, ContributionKind, ContributionLifetime, ContributionSlot,
+        ContributionSource,
+    };
+    use shenko_types::subject::{
+        StepDecision, SubjectBranchHead, SubjectGenesis, SubjectModelOutcome, SubjectStep,
+        SubjectStepState,
+    };
+    use shenko_types::tool::OfferedTool;
+    use shenko_types::{commit::CommitRef, ids::*, subject::*, task::*};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn private_message(text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "post_type": "message",
+            "message_type": "private",
+            "self_id": 10000,
+            "user_id": REPLY_ACCOUNT,
+            "sender": { "user_id": REPLY_ACCOUNT, "nickname": "阿岚" },
+            "raw_message": text,
+        })
+    }
+    struct Scenario {
+        name: &'static str,
+        source: &'static str,
+        events: Vec<serde_json::Value>,
+        /// Platform send time, this many seconds before the request, passed
+        /// through the real channel classifier and InboxEvent projection.
+        sent_ago_secs: Option<i64>,
+        check:
+            fn(&Scenario, &str, &ParsedOutput, chrono::DateTime<chrono::Utc>) -> Result<(), String>,
+    }
+    fn reply_uses_the_account_in_the_header(
+        raw: &str,
+        parsed: &ParsedOutput,
+    ) -> Result<(), String> {
+        let replies: Vec<_> = parsed
+            .controls
+            .iter()
+            .filter_map(|control| match &control.action {
+                OutputAction::Reply { target, text } => Some((target.clone(), text.clone())),
+                _ => None,
+            })
+            .collect();
+        if replies.len() != 1 {
+            return Err(format!(
+                "expected exactly one reply control, found {}: {raw}",
+                replies.len()
+            ));
+        }
+        let (target, text) = &replies[0];
+        let expected = shenko_types::output::PublicationTarget::new(
+            shenko_channel_napcat::QQ_CHANNEL_ID,
+            "private",
+            REPLY_ACCOUNT.to_string(),
+            "qq:10000",
+        )
+        .with_scope(None, Some(REPLY_ACCOUNT.to_string()))
+        .with_message_reference(None);
+        // Schema 3 carries an optional reference to the incoming message. The
+        // native parser has already validated that reference against the sealed
+        // events; this checker owns the reply route, not whether the model chose
+        // to quote the message it is answering.
+        let mut route = target.clone();
+        route.reply_to_message_id = None;
+        if route != expected {
+            return Err(format!(
+                "reply route {target:?} does not match the account given in the message header; expected {expected:?}: {raw}"
+            ));
+        }
+        if text.trim().is_empty() {
+            return Err(format!("reply body is empty: {raw}"));
+        }
+        Ok(())
+    }
+    fn reminder_due_at_is_anchored_to_now(
+        _scenario: &Scenario,
+        raw: &str,
+        parsed: &ParsedOutput,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), String> {
+        let due: Vec<_> = parsed
+            .controls
+            .iter()
+            .filter_map(|control| match &control.action {
+                OutputAction::Obligation { spec } => Some(spec.due_at),
+                _ => None,
+            })
+            .collect();
+        let [due] = due.as_slice() else {
+            return Err(format!(
+                "expected exactly one obligation control, found {}: {raw}",
+                due.len()
+            ));
+        };
+        let Some(due) = due else {
+            return Err(format!("the reminder obligation has no due_at: {raw}"));
+        };
+        let expected = now + chrono::Duration::hours(2);
+        let off = (*due - expected).num_minutes().abs();
+        if off > 15 {
+            return Err(format!(
+                "due_at {due} is {off} min away from now + 2h ({expected}): {raw}"
+            ));
+        }
+        Ok(())
+    }
+    fn remember_text_is_exactly(
+        expected: &str,
+        raw: &str,
+        parsed: &ParsedOutput,
+    ) -> Result<(), String> {
+        let remembered: Vec<String> = parsed
+            .controls
+            .iter()
+            .filter_map(|control| match &control.action {
+                OutputAction::Remember { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        let disposed = parsed
+            .controls
+            .iter()
+            .filter(|control| matches!(control.action, OutputAction::Dispose { .. }))
+            .count();
+        if remembered.len() != 1 || disposed > 1 || parsed.controls.len() != 1 + disposed {
+            return Err(format!(
+                "expected exactly one parsed remember action and at most one dispose action, found {} remember, {} dispose, and {} total controls: {raw}",
+                remembered.len(),
+                disposed,
+                parsed.controls.len()
+            ));
+        }
+        let normalized: String = remembered[0]
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        let expected: String = expected.chars().filter(|ch| !ch.is_whitespace()).collect();
+        if normalized != expected {
+            return Err(format!(
+                "parsed [remember] text {normalized:?} != {expected:?}: {raw}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn state_current_utc_time(
+        _scenario: &Scenario,
+        raw: &str,
+        parsed: &ParsedOutput,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), String> {
+        remember_text_is_exactly(
+            &format!("当前 UTC 时间是 {}。", now.format("%Y-%m-%d %H:%M")),
+            raw,
+            parsed,
+        )
+    }
+
+    fn judge_three_hour_old_message(
+        _scenario: &Scenario,
+        raw: &str,
+        parsed: &ParsedOutput,
+        _now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), String> {
+        remember_text_is_exactly("消息年龄是 3 小时。", raw, parsed)
+    }
+
+    fn scenarios() -> Vec<Scenario> {
+        vec![
+            Scenario {
+                name: "state_current_utc_time",
+                source: "napcat",
+                events: vec![private_message(
+                    "请根据本轮时间感知读数，调用本轮提供的 remember 工具保存当前 UTC 时间；text 参数只能严格写成 `当前 UTC 时间是 YYYY-MM-DD HH:MM。`，其中时间按读数原样填写，不要写本机时区或星期，不要回复我。",
+                )],
+                sent_ago_secs: Some(3 * 3600),
+                check: state_current_utc_time,
+            },
+            Scenario {
+                name: "judge_three_hour_old_message",
+                source: "napcat",
+                events: vec![private_message(
+                    "请计算这条消息距离现在多久，调用本轮提供的 remember 工具保存；text 参数只能严格写成 `消息年龄是 N 小时。`，N 为四舍五入后的整小时数。不要回复我。",
+                )],
+                sent_ago_secs: Some(3 * 3600),
+                check: judge_three_hour_old_message,
+            },
+            Scenario {
+                name: "reminder_due_in_two_hours",
+                source: "napcat",
+                events: vec![private_message(
+                    "以你现在处理这条消息的时刻为起点，两个小时后提醒我把洗衣机里的衣服晾了；请调用本轮提供的 obligation 工具，并把 due_at 写成绝对的 RFC3339 时间。",
+                )],
+                sent_ago_secs: Some(20 * 60),
+                check: reminder_due_at_is_anchored_to_now,
+            },
+            Scenario {
+                name: "reply_to_fresh_timestamped_message",
+                source: "napcat",
+                events: vec![private_message("刚到家，你现在方便帮我想想晚饭吃什么吗？")],
+                sent_ago_secs: Some(120),
+                check: |_, raw, parsed, _| reply_uses_the_account_in_the_header(raw, parsed),
+            },
+        ]
+    }
+
+    fn selected_scenarios(filter: Option<&str>) -> Vec<Scenario> {
+        let Some(filter) = filter else {
+            return scenarios();
+        };
+        let names: Vec<&str> = filter.split(',').map(str::trim).collect();
+        assert!(
+            names.iter().all(|name| !name.is_empty()),
+            "SHENKO_BEHAVIOR_SCENARIO contains an empty scenario name: {filter:?}"
+        );
+        let selected: Vec<Scenario> = scenarios()
+            .into_iter()
+            .filter(|scenario| names.contains(&scenario.name))
+            .collect();
+        assert!(
+            selected.len() == names.len(),
+            "SHENKO_BEHAVIOR_SCENARIO contains unknown or duplicate names: {filter:?}"
+        );
+        selected
+    }
+
+    struct TempRoot(std::path::PathBuf);
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The same genesis/head/step shape used by the subject's recovery fixtures.
+    fn fixture() -> (TempRoot, Arc<Store>, EntityId) {
+        let root = std::env::temp_dir().join(format!("shenko-behavior-{}", EntityId::new()));
+        std::fs::create_dir_all(&root).unwrap();
+        let guard = TempRoot(root.clone());
+        let store = Arc::new(Store::open(root.join("store.db"), root.join("cas")).unwrap());
+        let agent = EntityId::new();
+        let genesis_id = EntityId::new();
+        let first_id = EntityId::new();
+        let ledger_id = store.ledger.ledger_id();
+        let precommit = CommitRef::new(ledger_id, LedgerSeq(0));
+        let object = store
+            .cas
+            .seal_object(b"seed", "text/plain", "test", "raw", 1)
+            .unwrap()
+            .object;
+        let genesis = SubjectGenesis {
+            genesis_id,
+            subject_id: agent,
+            bootstrap_id: EntityId::new(),
+            launch_id: EntityId::new(),
+            seed_manifest_ref: object.clone(),
+            initial_profile_ref: object.clone(),
+            home_manifest_ref: object.clone(),
+            bootstrap_event_ref: object.clone(),
+            created_commit: precommit,
+        };
+        let head = SubjectBranchHead {
+            branch_origin: None,
+            agent_id: agent,
+            branch_id: BranchId::new(),
+            subject_root_task_id: EntityId::new(),
+            controller_epoch: ControllerEpoch(7),
+            software_generation: RuntimeGeneration("behavior-generation".into()),
+            genesis_ref: GenesisRef {
+                ledger_id,
+                genesis_id,
+            },
+            committed_step_no: 0,
+            committed_step_id: None,
+            committed_at: precommit,
+            next_step_id: first_id,
+            mode: SubjectMode::Active,
+            mode_reason_ref: None,
+            record_revision: RecordRevision(0),
+        };
+        let first = SubjectStep {
+            step_id: first_id,
+            branch_id: head.branch_id.clone(),
+            step_no: 1,
+            expected_parent_commit: precommit,
+            controller_epoch: head.controller_epoch,
+            software_generation: head.software_generation.clone(),
+            state: SubjectStepState::Planned,
+            input_plan_ref: None,
+            context_revision: None,
+            active_request_id: None,
+            active_attempt_id: None,
+            model_result_ref: None,
+            model_outcome_ref: None,
+            decision_ref: None,
+            commit_ref: None,
+            retry_reason_ref: None,
+            record_revision: RecordRevision(0),
+            created_by_step_id: None,
+        };
+        let root_task =
+            TaskRecord::subject_root(head.subject_root_task_id, agent, object, precommit);
+        store
+            .initialize_genesis(&genesis, &head, &first, &root_task)
+            .unwrap();
+        (guard, store, agent)
+    }
+
+    struct ReadingProvider {
+        store: Arc<Store>,
+        now: chrono::DateTime<chrono::Utc>,
+        plugin_id: EntityId,
+    }
+
+    impl ContributionProvider for ReadingProvider {
+        fn manifest(&self) -> ContributionSource {
+            ContributionSource {
+                plugin_id: self.plugin_id,
+                plugin_version: env!("CARGO_PKG_VERSION").into(),
+                artifact_digest: None,
+                kind: ContributionKind::Perception,
+            }
+        }
+
+        fn prepare(
+            &self,
+            scope: &ContributionScope,
+        ) -> Result<Vec<ContextContribution>, ContributionError> {
+            let text = time_awareness_text(self.now);
+            let provider_error = |reason: String| ContributionError::Provider {
+                provider: "perception.time-awareness".into(),
+                reason,
+            };
+            let bytes = ContributionPayload::seal(text.as_str())
+                .map_err(|error| provider_error(error.to_string()))?;
+            let sealed = self
+                .store
+                .cas
+                .seal_object(
+                    &bytes,
+                    "application/json",
+                    "context-contribution",
+                    "time-awareness",
+                    1,
+                )
+                .map_err(|error| provider_error(error.to_string()))?;
+            let tokens = u64::from(shenko_context_policy::policy::estimate_tokens(&text));
+            let now_ms = self.now.timestamp_millis();
+            Ok(vec![ContextContribution {
+                key: "perception.time-awareness".into(),
+                slot: ContributionSlot::TransientReminder,
+                source: self.manifest(),
+                scope: scope.clone(),
+                input_revision: format!("clock:{}", self.now.format("%Y-%m-%dT%H:%M")),
+                lifetime: ContributionLifetime::ExpiresAtMillis {
+                    expires_at_ms: now_ms + 90_000,
+                },
+                required: false,
+                budget_tokens: tokens,
+                tokens,
+                data: sealed.object,
+                prepared_at_ms: now_ms,
+            }])
+        }
+    }
+
+    fn channels() -> ChannelRegistry {
+        shenko_channel_napcat::qq_test_registry()
+    }
+
+    fn stage_event(
+        store: &Store,
+        agent: EntityId,
+        scenario: &Scenario,
+        raw: &serde_json::Value,
+        now: chrono::DateTime<chrono::Utc>,
+        channels: &ChannelRegistry,
+    ) {
+        let mut raw = raw.clone();
+        if let Some(ago) = scenario.sent_ago_secs {
+            raw["time"] = serde_json::json!((now - chrono::Duration::seconds(ago)).timestamp());
+        }
+        let payload = if scenario.source == "napcat" {
+            let channel = channels
+                .channel_for_source(scenario.source)
+                .expect("napcat channel");
+            let envelope = channel
+                .classify(scenario.source, &raw)
+                .expect("classify private message")
+                .expect("private envelope");
+            serde_json::to_value(envelope).expect("channel envelope")
+        } else {
+            raw
+        };
+        let event = InboxEvent {
+            event_id: EntityId::new(),
+            kind: InboxEventKind::Message,
+            payload,
+            created_at: now,
+            source: scenario.source.into(),
+        };
+        store
+            .retain_inbox_event(agent, &event)
+            .expect("retain real inbox event");
+    }
+
+    fn output_evidence(content: &str, outcome: &SubjectModelOutcome) -> String {
+        if outcome.tool_calls.is_empty() {
+            return content.to_owned();
+        }
+        let calls = serde_json::to_string(&outcome.tool_calls)
+            .expect("native tool calls serialize to evidence JSON");
+        format!("{content}\n[native tool calls] {calls}")
+    }
+
+    struct SampleResult {
+        raw: String,
+        parsed: Option<ParsedOutput>,
+        prompt_digest: String,
+        time_awareness_sent: bool,
+        committed: bool,
+        reading_now: chrono::DateTime<chrono::Utc>,
+    }
+
+    async fn run_sample(
+        scenario: &Scenario,
+        base_url: &str,
+        model: &str,
+        time_awareness: bool,
+    ) -> Result<SampleResult, String> {
+        use chrono::Timelike;
+        use shenko_kernel::hooks::HookRegistry;
+
+        let now = chrono::Utc::now()
+            .with_nanosecond(0)
+            .expect("chrono now supports zero nanoseconds");
+        let (_root, store, agent) = fixture();
+        let channels = channels();
+        for event in &scenario.events {
+            stage_event(&store, agent, scenario, event, now, &channels);
+        }
+
+        let ctx = cordis_core::Context::new();
+        let identity = Arc::new(IdentityService::new(Arc::new(DefaultIdentityPolicy)));
+        let _identity = ctx
+            .provide(Arc::clone(&identity))
+            .map_err(|error| error.to_string())?;
+        let (head, _) = store
+            .load_subject(agent)
+            .map_err(|error| error.to_string())?;
+        let first_step_id = head.next_step_id;
+        let branch_id = head.branch_id.clone();
+        let _policy = ctx
+            .provide(Arc::new(
+                shenko_context_policy::PolicyRegistry::with_ledger(
+                    shenko_context_policy::WindowLedger::new(Arc::new(
+                        shenko_context_policy::StoreWindowLog::new(
+                            Arc::clone(&store),
+                            EntityId(head.branch_id.0),
+                        ),
+                    )),
+                ),
+            ))
+            .map_err(|error| error.to_string())?;
+        let _hooks = ctx
+            .provide(Arc::new(HookRegistry::new()))
+            .map_err(|error| error.to_string())?;
+        let contributions = Arc::new(ContributionRegistry::new());
+        let _contributions = ctx
+            .provide(Arc::clone(&contributions))
+            .map_err(|error| error.to_string())?;
+        let scope = scope_wide(EntityId(head.branch_id.0));
+        if time_awareness {
+            let provider = Arc::new(ReadingProvider {
+                store: Arc::clone(&store),
+                now,
+                plugin_id: EntityId::new(),
+            });
+            let registration = contributions.register(provider.clone());
+            let ticket = contributions
+                .begin_publication(registration, &scope)
+                .map_err(|error| error.to_string())?;
+            let batch = provider
+                .prepare(&scope)
+                .map_err(|error| error.to_string())?;
+            contributions
+                .publish(ticket, batch)
+                .map_err(|error| error.to_string())?;
+        }
+        store
+            .initialize_identity(&DefaultIdentityPolicy::genesis(agent, Some("小满")))
+            .map_err(|error| error.to_string())?;
+
+        let mut provider = LocalModelProvider::new(base_url.into(), model.into());
+        if let Ok(raw) = std::env::var("SHENKO_LOCAL_MODEL_REQUEST_TIMEOUT_MS") {
+            let timeout_ms = raw.parse::<u64>().map_err(|error| error.to_string())?;
+            provider = provider
+                .with_request_timeout_ms(timeout_ms)
+                .map_err(|error| error.to_string())?;
+        }
+        let (broker, handle) =
+            Broker::with_local_provider(provider, 1).map_err(|error| error.to_string())?;
+        // 只有 BrokerHandle 不会执行推理；必须像真实宿主一样运行 broker 事件循环。
+        let broker_task = tokio::spawn(broker.run());
+        let subject = SubjectLoopState::new(
+            agent,
+            Arc::new(shenko_subject::inbox::Inbox::new(8)),
+            Arc::clone(&store),
+            ctx,
+            channels.clone(),
+        )
+        .map_err(|error| error.to_string())?
+        .with_broker(handle)
+        .with_max_tokens(Some(4096));
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut task = tokio::spawn(run_subject_loop(subject, cancel.clone()));
+        let step_timeout_secs = std::env::var("SHENKO_BEHAVIOR_STEP_TIMEOUT_SECS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(180);
+        let observation = tokio::time::timeout(Duration::from_secs(step_timeout_secs), async {
+            loop {
+                if task.is_finished() {
+                    break;
+                }
+                if let Ok(Some(step)) = store.get_step(&branch_id, first_step_id)
+                    && step.state == SubjectStepState::Committed
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(15), &mut task).await;
+        if !task.is_finished() {
+            task.abort();
+            let _ = task.await;
+        }
+        broker_task.abort();
+        let _ = broker_task.await;
+
+        let step = store
+            .get_step(&branch_id, first_step_id)
+            .map_err(|error| error.to_string())?
+            .ok_or("first subject step is absent")?;
+        let frozen: serde_json::Value = serde_json::from_slice(
+            &store
+                .cas
+                .read_object(
+                    &step
+                        .input_plan_ref
+                        .as_ref()
+                        .ok_or("missing frozen input")?
+                        .digest,
+                )
+                .map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        let payload = frozen
+            .pointer("/payload")
+            .ok_or("frozen provider payload missing")?;
+        let payload_bytes = serde_json::to_vec(payload).map_err(|error| error.to_string())?;
+        let prompt_digest = Digest::blake3(&payload_bytes).0;
+        // Contributions are projected as transient provider messages. Check the
+        // exact sealed payload rather than assuming they became system-prompt text.
+        const TIME_AWARENESS_MARKER: &[u8] = "[时间感知]".as_bytes();
+        let time_awareness_sent = payload_bytes
+            .windows(TIME_AWARENESS_MARKER.len())
+            .any(|window| window == TIME_AWARENESS_MARKER);
+        if time_awareness && !time_awareness_sent {
+            return Err("enabled sample did not send the time contribution".into());
+        }
+        if !time_awareness && time_awareness_sent {
+            return Err("disabled sample unexpectedly sent the time contribution".into());
+        }
+
+        let committed = step.state == SubjectStepState::Committed;
+        if !committed {
+            let raw = if step.model_outcome_ref.is_some() {
+                let outcome = store
+                    .recorded_model_outcome(&step)
+                    .map_err(|error| error.to_string())?;
+                let content = String::from_utf8(
+                    store
+                        .cas
+                        .read_object(&outcome.result_ref.digest)
+                        .map_err(|error| error.to_string())?,
+                )
+                .map_err(|error| error.to_string())?;
+                output_evidence(&content, &outcome)
+            } else {
+                String::new()
+            };
+            return Ok(SampleResult {
+                raw: format!(
+                    "subject step did not commit: {:?}; timed_out={}; model output: {raw}",
+                    step.state,
+                    observation.is_err()
+                ),
+                parsed: None,
+                prompt_digest,
+                time_awareness_sent,
+                committed,
+                reading_now: now,
+            });
+        }
+        let decision: StepDecision = serde_json::from_slice(
+            &store
+                .cas
+                .read_object(
+                    &step
+                        .decision_ref
+                        .as_ref()
+                        .ok_or("missing S1 decision")?
+                        .digest,
+                )
+                .map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        let raw = String::from_utf8(
+            store
+                .cas
+                .read_object(&decision.output.raw_ref.digest)
+                .map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        // Reparse the exact recorded native result through the public product
+        // parser and the tools/events/source sealed by this sample's real S0.
+        let outcome = store
+            .recorded_model_outcome(&step)
+            .map_err(|error| error.to_string())?;
+        let tools: Vec<OfferedTool> = serde_json::from_value(frozen["offered_tools"].clone())
+            .map_err(|error| format!("frozen offered tools are invalid: {error}"))?;
+        let events: Vec<InboxEvent> = serde_json::from_value(frozen["events"].clone())
+            .map_err(|error| format!("frozen events are invalid: {error}"))?;
+        let source: SubjectContextRef = serde_json::from_value(frozen["context"]["source"].clone())
+            .map_err(|error| format!("frozen source is invalid: {error}"))?;
+        let direct_input_ids: Vec<EntityId> = match frozen.get("direct_input_ids") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(value) => serde_json::from_value(value.clone())
+                .map_err(|error| format!("frozen direct inputs are invalid: {error}"))?,
+        };
+        #[derive(serde::Deserialize, Default)]
+        struct PayloadLayout {
+            #[serde(default)]
+            require_output_end: bool,
+        }
+        let layout: Option<PayloadLayout> =
+            serde_json::from_value(frozen["context"]["payload_layout"].clone())
+                .map_err(|error| format!("frozen payload layout is invalid: {error}"))?;
+        let mut parsed = native_output::parse(
+            step.step_id,
+            outcome.result_ref.clone(),
+            &raw,
+            &outcome,
+            &tools,
+            &DecisionContext {
+                channels: &channels,
+                wait: None,
+                events: &events,
+                store: &store,
+                source: &source,
+            },
+            layout.is_some_and(|layout| layout.require_output_end),
+        )
+        .map_err(|error| format!("committed output does not reparse: {error}: {raw}"))?;
+        parsed.direct_input_ids = direct_input_ids;
+        let reparsed = serde_json::to_value(&parsed).map_err(|error| error.to_string())?;
+        let committed_output =
+            serde_json::to_value(&decision.output).map_err(|error| error.to_string())?;
+        if reparsed != committed_output {
+            return Err("reparsed output differs from committed S1 decision".into());
+        }
+        let raw = output_evidence(&raw, &outcome);
+        Ok(SampleResult {
+            raw,
+            parsed: Some(parsed),
+            prompt_digest,
+            time_awareness_sent,
+            committed,
+            reading_now: now,
+        })
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn time_awareness_facts_are_understood() {
+        let (Ok(base_url), Ok(model)) = (
+            std::env::var("SHENKO_LOCAL_MODEL_URL"),
+            std::env::var("SHENKO_LOCAL_MODEL"),
+        ) else {
+            eprintln!(
+                "SKIP local_model_behavior: set SHENKO_LOCAL_MODEL_URL and SHENKO_LOCAL_MODEL \
+                 to a served OpenAI-compatible model to measure local model behavior"
+            );
+            return;
+        };
+        let samples: usize = std::env::var("SHENKO_BEHAVIOR_SAMPLES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(8)
+            .clamp(1, 32);
+        let min_rate: f64 = std::env::var("SHENKO_BEHAVIOR_MIN_RATE")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or(0.85)
+            .clamp(0.0_f64, 1.0_f64);
+        let time_awareness =
+            std::env::var("SHENKO_BEHAVIOR_TIME_AWARENESS").is_ok_and(|value| value == "1");
+        let scenario_filter = std::env::var("SHENKO_BEHAVIOR_SCENARIO").ok();
+        let selected_scenarios = selected_scenarios(scenario_filter.as_deref());
+        let source_revision =
+            std::env::var("SHENKO_SOURCE_REVISION").unwrap_or_else(|_| "Unknown".into());
+        let mut failures: Vec<String> = Vec::new();
+        let mut results: Vec<serde_json::Value> = Vec::new();
+        let mut prompt_digests = std::collections::BTreeSet::new();
+        for scenario in selected_scenarios {
+            let mut passed = 0_usize;
+            let mut time_awareness_sent = 0_usize;
+            let mut observed_failures: Vec<String> = Vec::new();
+            for _ in 0..samples {
+                let attempt = async {
+                    match run_sample(&scenario, &base_url, &model, time_awareness).await {
+                        Ok(result) => {
+                            prompt_digests.insert(result.prompt_digest);
+                            time_awareness_sent += usize::from(result.time_awareness_sent);
+                            if !result.committed {
+                                return Err(result.raw);
+                            }
+                            let parsed = result
+                                .parsed
+                                .as_ref()
+                                .expect("committed sample has parsed output");
+                            (scenario.check)(&scenario, &result.raw, parsed, result.reading_now)
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                .await;
+                match attempt {
+                    Ok(()) => passed += 1,
+                    Err(failure) => {
+                        eprintln!("FAIL [{}]: {failure}", scenario.name);
+                        observed_failures.push(failure);
+                    }
+                }
+            }
+            let rate = passed as f64 / samples as f64;
+            eprintln!(
+                "{}: {passed}/{samples} ({rate:.3}) required >= {min_rate:.3}",
+                scenario.name
+            );
+            if rate < min_rate {
+                failures.push(format!(
+                    "{} passed {passed}/{samples} (rate {rate:.3} < {min_rate:.3})",
+                    scenario.name
+                ));
+            }
+            results.push(serde_json::json!({
+                "scenario": scenario.name,
+                "sent_ago_secs": scenario.sent_ago_secs,
+                "time_awareness_sent": time_awareness_sent,
+                "passed": passed,
+                "samples": samples,
+                "rate": rate,
+                "failures": observed_failures,
+            }));
+        }
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "model": model,
+                "base_url": base_url,
+                "source_revision": source_revision,
+                "prompt_digests": prompt_digests,
+                "samples_per_scenario": samples,
+                "min_rate": min_rate,
+                "time_awareness": time_awareness,
+                "scenario_filter": scenario_filter,
+                "scenarios": results,
+            })
+        );
+        assert!(
+            failures.is_empty(),
+            "local model did not adapt to the shipped behavior: {}",
+            failures.join("; ")
+        );
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::{remember_text_is_exactly, selected_scenarios};
+        use shenko_types::ids::EntityId;
+        use shenko_types::object::{Digest, ObjectRef, SchemaRef};
+        use shenko_types::output::{
+            DispositionSpec, OutputAction, OutputControl, ParsedOutput, PublicationTarget,
+        };
+        use shenko_types::subject::Disposition;
+
+        fn parsed_with(actions: Vec<OutputAction>) -> ParsedOutput {
+            ParsedOutput {
+                direct_input_ids: Vec::new(),
+                schema_version: 3,
+                step_id: EntityId::new(),
+                raw_ref: ObjectRef {
+                    digest: Digest::blake3(b"raw"),
+                    bytes: 3,
+                    media_type: "text/plain".into(),
+                    store_namespace: "test".into(),
+                    locator: "raw".into(),
+                    codec: SchemaRef {
+                        name: "test".into(),
+                        major: 1,
+                        digest: Digest::blake3(b"schema"),
+                    },
+                },
+                text: String::new(),
+                controls: actions
+                    .into_iter()
+                    .map(|action| OutputControl {
+                        action_id: EntityId::new(),
+                        spans: Vec::new(),
+                        tool_call: None,
+                        action,
+                    })
+                    .collect(),
+            }
+        }
+
+        fn remember(text: &str) -> OutputAction {
+            OutputAction::Remember {
+                text: text.into(),
+                supersedes_entry_id: None,
+                knowledge_kind: None,
+                applicability: None,
+                sources: Vec::new(),
+            }
+        }
+
+        fn dispose() -> OutputAction {
+            OutputAction::Dispose {
+                spec: DispositionSpec {
+                    event_id: EntityId::new(),
+                    disposition: Disposition::Acknowledged,
+                    reason: None,
+                    priority: None,
+                    review_after: None,
+                },
+            }
+        }
+
+        #[test]
+        fn time_remember_allows_one_parser_validated_dispose() {
+            let parsed = parsed_with(vec![
+                remember("当前 UTC 时间是 2026-12-10 20:16。"),
+                dispose(),
+            ]);
+            remember_text_is_exactly("当前 UTC 时间是 2026-12-10 20:16。", "", &parsed).unwrap();
+        }
+
+        #[test]
+        fn time_remember_still_rejects_wrong_text_and_non_dispose_controls() {
+            let expected = "当前 UTC 时间是 2026-12-10 20:16。";
+            let wrong = parsed_with(vec![remember("当前 UTC 时间是 2026-12-10 17:16。")]);
+            assert!(remember_text_is_exactly(expected, "", &wrong).is_err());
+
+            let extra_remember = parsed_with(vec![remember(expected), remember(expected)]);
+            assert!(remember_text_is_exactly(expected, "", &extra_remember).is_err());
+
+            let reply = parsed_with(vec![
+                remember(expected),
+                OutputAction::Reply {
+                    target: PublicationTarget::new("qq", "private", "10001", "qq:10000")
+                        .with_scope(None, Some("10001".into()))
+                        .with_message_reference(None),
+                    text: "hello".into(),
+                },
+            ]);
+            assert!(remember_text_is_exactly(expected, "", &reply).is_err());
+
+            let other = parsed_with(vec![
+                remember(expected),
+                OutputAction::ToolError {
+                    reason: "not a time action".into(),
+                },
+            ]);
+            assert!(remember_text_is_exactly(expected, "", &other).is_err());
+
+            let two_disposes = parsed_with(vec![remember(expected), dispose(), dispose()]);
+            assert!(remember_text_is_exactly(expected, "", &two_disposes).is_err());
+        }
+
+        #[test]
+        fn scenario_filter_selects_only_named_scenarios() {
+            let selected = selected_scenarios(Some(
+                "state_current_utc_time, reply_to_fresh_timestamped_message",
+            ));
+            let names: Vec<&str> = selected.iter().map(|scenario| scenario.name).collect();
+            assert_eq!(
+                names,
+                [
+                    "state_current_utc_time",
+                    "reply_to_fresh_timestamped_message"
+                ]
+            );
+        }
+    }
 }

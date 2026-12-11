@@ -285,8 +285,9 @@ pub struct SubjectHistoryInput {
     pub data: serde_json::Value,
 }
 
-// 正常 S0 与 R0 的补写判断共用同一页；?4 是退休时恢复投递资格的原事件。
-pub(super) const PENDING_INBOX_PAGE: &str = "WITH RECURSIVE
+// 正常 S0 与 R0 的补写判断共用同一页；?3 是退休时恢复投递资格的原事件，?4 是页大小。
+// summary 只取完整 eligible，不经过分页 CTE，避免无界读数被 selector 的页大小截断。
+pub(super) const PENDING_INBOX_ELIGIBLE: &str = "WITH RECURSIVE
              lineage(branch_id, depth) AS (
                  SELECT h.branch_id, 0 FROM subject_branch_heads h WHERE h.agent_id=?1
                  UNION ALL
@@ -296,7 +297,7 @@ pub(super) const PENDING_INBOX_PAGE: &str = "WITH RECURSIVE
                  WHERE l.depth < 64
              ),
              -- Only three kinds of original can be on the page: unconsumed
-             -- ones, a retiring batch handed back in ?4, and ones whose
+             -- ones, a retiring batch handed back in ?3, and ones whose
              -- nearest lineage disposition is a deferral. Seek exactly those,
              -- then resolve each one's nearest disposition, instead of
              -- joining the whole inbox to every disposition on every pass.
@@ -304,7 +305,7 @@ pub(super) const PENDING_INBOX_PAGE: &str = "WITH RECURSIVE
                  SELECT i.event_id FROM inbox_events i INDEXED BY idx_inbox_agent
                  WHERE i.agent_id=?1 AND i.consumed=0
                  UNION
-                 SELECT value FROM json_each(?4)
+                 SELECT value FROM json_each(?3)
                  UNION
                  SELECT d.event_id FROM lineage l
                  JOIN subject_event_dispositions d ON d.branch_id=l.branch_id
@@ -345,16 +346,16 @@ pub(super) const PENDING_INBOX_PAGE: &str = "WITH RECURSIVE
                    SELECT 1 FROM web_input_withdrawals w
                    WHERE w.agent_id=i.agent_id AND w.event_id=i.event_id
                      AND w.result='\"withdrawn_before_presentation\"')
-               AND (i.consumed=0 OR i.event_id IN (SELECT value FROM json_each(?4)) OR d.disposition='\"deferred\"'
+               AND (i.consumed=0 OR i.event_id IN (SELECT value FROM json_each(?3)) OR d.disposition='\"deferred\"'
                     OR json_extract(d.disposition,'$.disposition')='deferred')
                AND (d.disposition IS NULL OR d.disposition='\"deferred\"'
                     OR json_extract(d.disposition,'$.disposition')='deferred')
                AND (json_extract(d.disposition,'$.review_after') IS NULL
-                    OR julianday(json_extract(d.disposition,'$.review_after'))<=julianday(?3))
+                    OR julianday(json_extract(d.disposition,'$.review_after'))<=julianday(?2))
                AND NOT EXISTS (
                    SELECT 1 FROM attention a WHERE a.state='\"off\"'
                      AND COALESCE(a.phase,'\"active\"')='\"active\"'
-                     AND (a.review_after IS NULL OR julianday(a.review_after)>julianday(?3))
+                     AND (a.review_after IS NULL OR julianday(a.review_after)>julianday(?2))
                      AND (json_array_length(a.sources)=0 OR EXISTS (
                          SELECT 1 FROM json_each(a.sources) s WHERE s.value=i.source
                      ))
@@ -375,13 +376,29 @@ pub(super) const PENDING_INBOX_PAGE: &str = "WITH RECURSIVE
                                         json_extract(i.data,'$.payload.target_task_id')))
                      )
                )
-             ), ranked AS (
+             )
+";
+
+pub(super) const PENDING_INBOX_PAGE_SUFFIX: &str = ", ranked AS (
                  SELECT *, CASE WHEN priority=0 THEN
                      ROW_NUMBER() OVER (PARTITION BY priority,source ORDER BY queued)
                  ELSE 0 END AS source_round FROM eligible
              ), page AS (
-                 SELECT * FROM ranked ORDER BY priority,source_round,COALESCE(commit_seq,0),queued LIMIT ?2
+                 SELECT * FROM ranked ORDER BY priority,source_round,COALESCE(commit_seq,0),queued LIMIT ?4
              )";
+
+/// Waiting input of one source, as [`Store::pending_inbox_summary`] counts it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PendingSourceSummary {
+    pub source: String,
+    /// Interactive input with no disposition yet.
+    pub fresh: u64,
+    /// Everything else still eligible: deferred input whose review time has
+    /// come, and non-interactive events.
+    pub returning: u64,
+    /// The store's `created_at` of the oldest waiting row.
+    pub oldest_created_at: String,
+}
 
 /// Durable source coordinates of an S0 projection, checked again by its CAS.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1210,11 +1227,11 @@ impl Store {
         let limit = i64::try_from(limit)
             .map_err(|_| ShenkoError::conflict("pending input limit is too large"))?;
         let conn = self.ledger.conn.lock();
-        let mut stmt = conn.prepare_cached(&format!("{PENDING_INBOX_PAGE}
+        let mut stmt = conn.prepare_cached(&format!("{PENDING_INBOX_ELIGIBLE}{PENDING_INBOX_PAGE_SUFFIX}
             SELECT i.event_id,i.kind,i.source,i.data FROM page r JOIN inbox_events i ON i.rowid=r.queued
             ORDER BY r.priority,r.source_round,COALESCE(r.commit_seq,0),r.queued"))
             .map_err(storage_error)?;
-        let rows = stmt.query_map(params![agent_id.to_string(), limit, chrono::Utc::now().to_rfc3339(), "[]"],
+        let rows = stmt.query_map(params![agent_id.to_string(), chrono::Utc::now().to_rfc3339(), "[]", limit],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?, row.get::<_, String>(3)?)))
             .map_err(storage_error)?
@@ -1239,6 +1256,47 @@ impl Store {
                 Ok((event_id, data))
             })
             .collect()
+    }
+
+    /// How much input is waiting for the subject, per source, under exactly
+    /// the eligibility the step selector uses (dispositions on this lineage,
+    /// filters, withdrawals, review times and attention pauses). A step only
+    /// sees a bounded page of it; the subject has a right to know how much is
+    /// left and how long the oldest has waited.
+    pub fn pending_inbox_summary(
+        &self,
+        agent_id: EntityId,
+    ) -> Result<Vec<PendingSourceSummary>, ShenkoError> {
+        // The timer can ask while the subject is paused, before any selector
+        // call. Evaluate newly installed rules here too, through the same
+        // durable entry point, so the reading cannot count input that the
+        // next page would already quarantine.
+        self.apply_message_filters(agent_id)?;
+        let conn = self.ledger.conn.lock();
+        let mut stmt = conn
+            .prepare_cached(&format!(
+                "{PENDING_INBOX_ELIGIBLE}
+            SELECT e.source, SUM(e.priority=0), SUM(e.priority<>0), MIN(i.created_at)
+            FROM eligible e JOIN inbox_events i ON i.rowid=e.queued
+            GROUP BY e.source ORDER BY e.source"
+            ))
+            .map_err(storage_error)?;
+        let rows = stmt
+            .query_map(
+                params![agent_id.to_string(), chrono::Utc::now().to_rfc3339(), "[]"],
+                |row| {
+                    Ok(PendingSourceSummary {
+                        source: row.get(0)?,
+                        fresh: row.get::<_, i64>(1)?.max(0) as u64,
+                        returning: row.get::<_, i64>(2)?.max(0) as u64,
+                        oldest_created_at: row.get(3)?,
+                    })
+                },
+            )
+            .map_err(storage_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(storage_error)?;
+        Ok(rows)
     }
 
     /// Stage the real input facts of one planned subject step.
@@ -1807,10 +1865,10 @@ mod pending_page_plan {
         drop(crate::Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap());
         let conn = rusqlite::Connection::open(dir.join("shenko.db")).unwrap();
         let mut stmt = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {} SELECT * FROM page", super::PENDING_INBOX_PAGE))
+            .prepare(&format!("EXPLAIN QUERY PLAN {}{} SELECT * FROM page", super::PENDING_INBOX_ELIGIBLE, super::PENDING_INBOX_PAGE_SUFFIX))
             .unwrap();
         let plan = stmt
-            .query_map(rusqlite::params!["a", 8, "2026-01-01T00:00:00Z", "[]"], |row| row.get::<_, String>(3))
+            .query_map(rusqlite::params!["a", "2026-01-01T00:00:00Z", "[]", 8], |row| row.get::<_, String>(3))
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();

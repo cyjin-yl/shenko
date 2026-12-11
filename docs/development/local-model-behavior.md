@@ -84,6 +84,25 @@ cargo test -p shenko-subject --test local_model_behavior -- --nocapture
 - 当前在用的模型 ID 从引擎真实响应读取（`GET /v1/models`），不要从历史记录推断：
   `/tank/hot/models/...` 里的目录名不是服务名。
 
+## Inbox backlog 独立对照 / Isolated backlog comparison
+
+`SHENKO_BEHAVIOR_INBOX_BACKLOG=1` 是独立开关，不复用
+`SHENKO_BEHAVIOR_TIME_AWARENESS`。隔离对照的 baseline 只追加
+`time_awareness_text`，enabled 再追加产品 `inbox_backlog_text`；两边使用同一
+二进制、同一端点、同一场景表和同一采样参数，当场各至少运行两轮。
+
+`reply_with_unselected_inbox_backlog` 与 `answer_how_much_input_is_waiting`
+场景先要求主体输出经过当前产品的 native-tool parser 和回复目标协议检查，
+再由同一真实 provider 按 rubric 评判。合入 main 后沿用现行 `judge_output`
+协议，judge 必须提交单个 `{"pass":true}` 或 `{"pass":false}` JSON 对象；
+主体散文不做关键词匹配。证据保留逐轮成功率、聚合成功率和完整失败原文，
+旧 evidence 的数字不作为新 baseline。
+
+`docs/evidence/local-model-behavior-2026-12-10-inbox-backlog.json` 是旧 head 的
+实际测量记录，使用当时的 `parse_output` 与 `[remember]` judge 协议；原样保留，
+不能作为当前 native-tool harness 已实测的证明。2026-12-11 整合时 Crater
+不可达，未重跑真实模型测量，当前 head 的模型效果仍为 Unknown。
+
 ## 多轮真实模型沙箱 / Repeated real-model turns
 
 单次 provider 调用的采样不能证明多轮上下文、持久步骤和输出解析在同一次安装里
@@ -164,7 +183,7 @@ SHENKO_BEHAVIOR_SCENARIO=state_current_utc_time,judge_three_hour_old_message,rem
 SHENKO_LOCAL_MODEL_URL=http://10.10.10.11:8000 \
 SHENKO_LOCAL_MODEL=qwen4-35b-a3b-w8a16 \
 SHENKO_BEHAVIOR_SAMPLES=8 SHENKO_BEHAVIOR_MIN_RATE=0.85 \
-cargo test -p shenko-subject --test local_model_behavior -- --nocapture
+cargo test -p shenko-subject --test local_model_behavior time_awareness_real_store::time_awareness_facts_are_understood -- --nocapture
 ```
 
 该过滤只改变被测场景集合，不改变任何场景判定；baseline 与 enabled 必须使用相同的
