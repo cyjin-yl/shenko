@@ -327,7 +327,8 @@ struct PreparationBaseline {
 
 enum PreparationFailure {
     Policy(shenko_context_policy::PrepareError),
-    ObservationMoved { before: u64, after: u64 },
+    /// An execution fact the worker read changed before it finished.
+    ObservationMoved,
 }
 
 type PreparationResult =
@@ -364,7 +365,6 @@ fn launch_context_preparer(
                 storage_message(error),
             ))
         };
-        let before = store.current_commit_seq().map_err(policy_error)?;
         let history = StoreHistory::with_cache(Arc::clone(&store), scope_id, Arc::new(estimate_tokens), cache)
             .with_native_reasoning(source.native_history_reasoning);
         // Build the call metadata in the owned background worker before the
@@ -379,12 +379,25 @@ fn launch_context_preparer(
                 leaf: source.leaf,
             },
             calls: parking_lot::Mutex::new(HashMap::new()),
+            moved: std::sync::atomic::AtomicBool::new(false),
         };
         let candidate = registry.prepare_candidate(&observed, &caps, used_tokens);
-        let after = store.current_commit_seq().map_err(policy_error)?;
-        if before != after {
-            return Err(PreparationFailure::ObservationMoved { before, after });
+        // The prefix through `leaf` is immutable raw history; only the call
+        // statuses it carries can move. Re-reading them after the run proves
+        // every status the worker used still holds, so the observation is the
+        // state now. Writes elsewhere in the ledger (other subjects, ingress,
+        // this subject's own S0) do not touch it and must not discard it.
+        if let Some(leaf) = source.leaf
+            && let Err(error) = observed.call_items(leaf)
+            && !observed.moved.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(PreparationFailure::Policy(
+                shenko_context_policy::PrepareError::Storage(error)));
         }
+        if observed.moved.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(PreparationFailure::ObservationMoved);
+        }
+        let before = store.current_commit_seq().map_err(policy_error)?;
         tracing::debug!(source_commit_seq = before, leaf = ?source.leaf,
             call_observations = observed.calls.lock().len(),
             "context policy prepared against a stable execution observation");
@@ -483,6 +496,7 @@ fn storage_message(error: impl std::fmt::Display) -> StorageError {
 struct RecordingHistory<'a> {
     history: BoundedHistory<'a>,
     calls: parking_lot::Mutex<HashMap<EntityId, (ItemRef, CallStatus)>>,
+    moved: std::sync::atomic::AtomicBool,
 }
 
 impl RecordingHistory<'_> {
@@ -494,6 +508,7 @@ impl RecordingHistory<'_> {
         let mut calls = self.calls.lock();
         match calls.get(&item.at.event_id) {
             Some(previous) if *previous != (item.at, status) => {
+                self.moved.store(true, std::sync::atomic::Ordering::Relaxed);
                 return Err(storage_message(
                     "execution state changed during policy preparation",
                 ));
@@ -1648,11 +1663,9 @@ fn select_context_window(
                 result
             }
             Ok(Err(PreparationFailure::Policy(error))) => Err(error),
-            Ok(Err(PreparationFailure::ObservationMoved { before, after })) => {
+            Ok(Err(PreparationFailure::ObservationMoved)) => {
                 return Err(ShenkoError::ResnapshotRequired {
-                    reason: format!(
-                        "policy worker observed ledger movement {before}->{after}; no candidate published or request sealed",
-                    ),
+                    reason: "a call status the policy worker read changed during preparation; no candidate published or request sealed".into(),
                 });
             }
             Err(error) => {

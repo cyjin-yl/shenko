@@ -71,6 +71,11 @@ pub struct Store {
     /// A WAL reader for whole-store snapshot reads, opened on first use. It
     /// keeps full-table reads off `ledger.conn`, which every writer shares.
     pub(crate) snapshot_reader: Mutex<Option<Connection>>,
+    /// Chat-only reasoning verdicts by model outcome digest. A history read
+    /// classifies every assistant item; the outcome object (with the raw
+    /// provider response) is content-addressed, so its verdict never changes
+    /// and need not be re-read and re-parsed.
+    pub(crate) reasoning_memo: Mutex<crate::raw_session::ReasoningMemo>,
 }
 
 /// Acquire before any enclosing installation/Node/SQLite reservation, and
@@ -257,6 +262,7 @@ impl Store {
             cognition_fingerprint_memo: Mutex::new(Vec::new()),
             db_path: db_path.clone(),
             snapshot_reader: Mutex::new(None),
+            reasoning_memo: Mutex::new(Default::default()),
         };
         // Explicit migration of the sealed publication targets. It never
         // aborts the open: a record that cannot be converted stays
