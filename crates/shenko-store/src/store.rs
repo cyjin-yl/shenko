@@ -65,7 +65,12 @@ pub struct Store {
     pub(crate) error_journal_dropped: AtomicU64,
     /// The last cognition fingerprint and what it covered. Process-local:
     /// a new handle recomputes once.
-    pub(crate) cognition_fingerprint_memo: Mutex<Option<crate::cognition::FingerprintMemo>>,
+    pub(crate) cognition_fingerprint_memo: Mutex<Vec<crate::cognition::FingerprintMemo>>,
+    /// Database file this handle opened; read-only snapshot readers open it.
+    pub(crate) db_path: PathBuf,
+    /// A WAL reader for whole-store snapshot reads, opened on first use. It
+    /// keeps full-table reads off `ledger.conn`, which every writer shares.
+    pub(crate) snapshot_reader: Mutex<Option<Connection>>,
 }
 
 /// Acquire before any enclosing installation/Node/SQLite reservation, and
@@ -249,7 +254,9 @@ impl Store {
             cognition_import_gate: Mutex::new(cognition_import_gate),
             semantic_wait_clock: Mutex::new(WaitClock::new()),
             error_journal_dropped: AtomicU64::new(0),
-            cognition_fingerprint_memo: Mutex::new(None),
+            cognition_fingerprint_memo: Mutex::new(Vec::new()),
+            db_path: db_path.clone(),
+            snapshot_reader: Mutex::new(None),
         };
         // Explicit migration of the sealed publication targets. It never
         // aborts the open: a record that cannot be converted stays

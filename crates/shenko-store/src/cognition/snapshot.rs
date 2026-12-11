@@ -68,6 +68,18 @@ pub(crate) struct FingerprintStamp {
 /// repair, so such a change shows within this bound.
 const FINGERPRINT_MEMO_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(600);
 
+impl FingerprintStamp {
+    fn same_options(&self, other: &Self) -> bool {
+        self.memory_root == other.memory_root
+            && self.workspace_roots == other.workspace_roots
+            && self.include_git_history == other.include_git_history
+            && self.local_boundary_preserved == other.local_boundary_preserved
+    }
+}
+
+/// Distinct option sets remembered at once (the report plus a few peers).
+const FINGERPRINT_MEMO_SLOTS: usize = 8;
+
 pub(crate) struct FingerprintMemo {
     stamp: FingerprintStamp,
     computed_at: std::time::Instant,
@@ -302,8 +314,8 @@ impl Store {
         let _publication = self.ledger.acquire_cas_publication()?;
         // Taken before collecting: a change after this point differs next time.
         let stamp = self.fingerprint_stamp(options)?;
-        if let Some(memo) = self.cognition_fingerprint_memo.lock().as_ref()
-            .filter(|memo| memo.stamp == stamp && memo.computed_at.elapsed() < FINGERPRINT_MEMO_MAX_AGE)
+        if let Some(memo) = self.cognition_fingerprint_memo.lock().iter()
+            .find(|memo| memo.stamp == stamp && memo.computed_at.elapsed() < FINGERPRINT_MEMO_MAX_AGE)
         {
             return Ok((memo.fingerprint.clone(), memo.high_water));
         }
@@ -311,8 +323,14 @@ impl Store {
         let collected = self.collect_snapshot(options, false, false, None)?;
         let fingerprint = fingerprint_of(&collected);
         let high_water = collected.high_water;
-        *self.cognition_fingerprint_memo.lock() =
-            Some(FingerprintMemo { stamp, computed_at, fingerprint: fingerprint.clone(), high_water });
+        // One entry per option set: the local report and each peer's options
+        // are asked every replication pass and must not evict each other.
+        let mut memos = self.cognition_fingerprint_memo.lock();
+        memos.retain(|memo| !memo.stamp.same_options(&stamp));
+        if memos.len() >= FINGERPRINT_MEMO_SLOTS {
+            memos.remove(0);
+        }
+        memos.push(FingerprintMemo { stamp, computed_at, fingerprint: fingerprint.clone(), high_water });
         Ok((fingerprint, high_water))
     }
 
@@ -485,6 +503,19 @@ impl Store {
         if allocate_order && let Some((domain, _, _)) = &self.ledger.installation {
             borrowed.or(owned.as_ref()).context("snapshot order requires an installation permit")?.validate(domain)?;
         }
+        // A read-only snapshot reads every replicated table. In WAL mode a
+        // separate reader sees one committed state without holding the
+        // shared connection mutex that every step, ingress and UI read waits
+        // on. Ordered exports write their sequence, so they stay on it.
+        if !allocate_order && let Some(mut reader) = self.snapshot_reader()? {
+            let reader = reader.as_mut().context("snapshot reader opened")?;
+            let _begin = crate::timing::Phase::new("sqlite.begin_deferred_reader");
+            let tx = reader.transaction_with_behavior(TransactionBehavior::Deferred).map_err(db)?;
+            drop(_begin);
+            let read = self.read_snapshot(&tx, false, local_boundary_preserved)?;
+            tx.commit().map_err(db)?;
+            return Ok(read);
+        }
         let mut conn = crate::timing::measure("sqlite.mutex_wait", || self.ledger.conn.lock());
         let behavior = if allocate_order {
             TransactionBehavior::Immediate
@@ -494,6 +525,42 @@ impl Store {
         let _begin = crate::timing::Phase::new(if allocate_order { "sqlite.begin_immediate" } else { "sqlite.begin_deferred" });
         let tx = conn.transaction_with_behavior(behavior).map_err(db)?;
         drop(_begin);
+        let read = self.read_snapshot(&tx, allocate_order, local_boundary_preserved)?;
+        crate::timing::measure("sqlite.commit", || tx.commit()).map_err(db)?;
+        Ok(read)
+    }
+
+    /// The snapshot reader, or `None` when this database has no file a
+    /// second connection could share (an in-memory store).
+    fn snapshot_reader(&self) -> Result<Option<parking_lot::MutexGuard<'_, Option<rusqlite::Connection>>>> {
+        let path = self.db_path.as_os_str();
+        if path.is_empty() || path == ":memory:" || !self.capabilities.wal_mode {
+            return Ok(None);
+        }
+        let mut reader = self.snapshot_reader.lock();
+        if reader.is_none() {
+            let conn = rusqlite::Connection::open_with_flags(&self.db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)
+                .context("open the cognition snapshot reader")?;
+            conn.busy_timeout(std::time::Duration::from_secs(30)).map_err(db)?;
+            crate::contacts::register_profile_slot(&conn).map_err(db)?;
+            *reader = Some(conn);
+        }
+        Ok(Some(reader))
+    }
+
+    fn read_snapshot(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        allocate_order: bool,
+        local_boundary_preserved: bool,
+    ) -> Result<(
+        Vec<CognitionRow>,
+        Vec<CognitionDerivative>,
+        Option<EntityId>,
+        LedgerSeq,
+        Option<u64>,
+    )> {
         // The subject boundary request is local controller state, not part of
         // this archive schema. A paused head without its request would strand
         // a peer receiver and must never be acknowledged as a complete
@@ -545,7 +612,6 @@ impl Store {
                 row.get(0)
             })
             .map_err(db)?;
-        crate::timing::measure("sqlite.commit", || tx.commit()).map_err(db)?;
         Ok((
             rows,
             derivatives,
@@ -692,4 +758,31 @@ fn fingerprint_parts<'a>(
         }
     }
     Digest(format!("blake3:{}", hasher.finalize().to_hex()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The fingerprint's full-table read runs on the WAL snapshot reader, so
+    /// it completes while a writer holds the shared connection.
+    #[test]
+    fn fingerprint_reads_without_the_shared_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("shenko.db"), dir.path().join("cas")).unwrap());
+        let held = store.ledger.conn.lock();
+        let (done, finished) = std::sync::mpsc::channel();
+        let reader = Arc::clone(&store);
+        let worker = std::thread::spawn(move || {
+            // The stamp briefly reads two counters from the shared
+            // connection; only the table read must not wait on it.
+            let fingerprint = reader.collect_snapshot(&CognitionSnapshotOptions::default(), false, false, None)
+                .map(|collected| collected.high_water);
+            done.send(fingerprint.is_ok()).unwrap();
+        });
+        let completed = finished.recv_timeout(std::time::Duration::from_secs(20));
+        drop(held);
+        worker.join().unwrap();
+        assert_eq!(completed, Ok(true), "snapshot read waited on the shared connection");
+    }
 }
