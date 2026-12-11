@@ -97,7 +97,8 @@ mod tests {
             let first = node.lock().installed_unit_fact(INSTALLATION_UNITS)?.context("resource fact")?
                 .descriptor.config;
             gate.armed.store(true, Ordering::SeqCst);
-            tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await
+            // The catalogue source is revisited on its own five-second cadence.
+            tokio::time::timeout(Duration::from_secs(15), gate.entered.notified()).await
                 .context("recurring worker did not revisit the source")?;
             let retiring = supervisor.uninstall(&plugin);
             tokio::pin!(retiring);
@@ -157,7 +158,7 @@ mod tests {
         ensure!(fact.summary.contains("本机当前时间"), "{}", fact.summary);
         let age = chrono::Utc::now() - chrono::DateTime::parse_from_rfc3339(&fact.observed_at)?.with_timezone(&chrono::Utc);
         ensure!(age < chrono::TimeDelta::seconds(30), "clock reading is {age} old");
-        // Every reading is archived, so the 250 ms catalogue cadence must not
+        // Every reading is archived, so the faster catalogue cadence must not
         // drive the clock.
         tokio::time::sleep(Duration::from_millis(1200)).await;
         let archived = catalog.observations(HOST_CLOCK)?.len();
