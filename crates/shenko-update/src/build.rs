@@ -995,7 +995,7 @@ async fn observe_command(program: &Path, args: &[String], cwd: &Path, target_dir
         Ok(tree) => tree,
         Err(error) => { report.error = Some(error.to_string()); report.finished_at = now(); return report; }
     };
-    let child = match command.spawn() {
+    let child = match crate::smoke::spawn_executable(&mut command).await {
         Ok(child) => child,
         Err(error) => { report.error = Some(format!("process did not spawn: {error}")); report.finished_at = now(); return report; }
     };
