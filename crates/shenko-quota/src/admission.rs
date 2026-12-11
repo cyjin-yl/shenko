@@ -234,6 +234,15 @@ fn valid_pacer(pacer: &Pacer) -> bool {
     true
 }
 
+/// Outstanding reservations a window's `available` does not already count.
+///
+/// Per reservation: an attempt the constraint lists keeps the listed rule
+/// (covered adds nothing, otherwise its listed charge is subtracted). An
+/// armed attempt of the constraint's local ledger at or before its head was
+/// read by the forecast, so `available` already counts it — charged, proven
+/// to lie in an earlier period, or covered — and it adds nothing. Every other
+/// reservation (armed later, unarmed, or of another ledger and unlisted)
+/// adds its full outstanding upper bound.
 fn reserved_upper(pacer: &Pacer, constraint: &crate::policy::WindowConstraint) -> Option<f64> {
     let mut total = Range::zero();
     for (request_id, reservation) in &pacer.reservations {
@@ -244,10 +253,17 @@ fn reserved_upper(pacer: &Pacer, constraint: &crate::policy::WindowConstraint) -
             let mut accounted = Range::zero();
             let mut covered = false;
             if let Some(bound) = reservation.attempts.iter().find(|bound| bound.window == cost.window) {
+                let mut listed = false;
                 for attempt in constraint.accounted_attempts.iter().filter(|attempt|
                     attempt.request_id == *request_id && attempt.ledger_commit == bound.ledger_commit) {
+                    listed = true;
                     if attempt.covered { covered = true; break; }
                     accounted = accounted.checked_add(Range::point(attempt.cost_upper)?)?;
+                }
+                if !listed && constraint.local_ledger_commit.is_some_and(|head|
+                    head.ledger_id == bound.ledger_commit.ledger_id && bound.ledger_commit.seq <= head.seq)
+                {
+                    continue;
                 }
             }
             if !covered {
