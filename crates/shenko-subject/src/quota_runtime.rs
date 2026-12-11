@@ -31,6 +31,7 @@ use shenko_quota::{
     MANAGEMENT_USAGE_CONTRACT,
 };
 use shenko_store::Store;
+use shenko_types::error::ShenkoError;
 use shenko_types::ids::EntityId;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -373,9 +374,20 @@ impl QuotaRuntime {
             };
             let input = match &endpoint.endpoint {
                 EndpointKind::StatuslineFile { path } => match std::fs::read_to_string(path) {
-                    Ok(json) => ObservationInput::StatuslineJson {
-                        json,
-                        first_response_seen: self.first_response_seen(account),
+                    Ok(json) => match self.first_response_seen(account) {
+                        Ok(first_response_seen) => ObservationInput::StatuslineJson { json, first_response_seen },
+                        Err(error) => {
+                            // Without the ledger's own traffic a missing
+                            // window cannot be classified; read nothing
+                            // rather than guess either way.
+                            warn!(
+                                %error,
+                                provider = %account.provider_id,
+                                scope = %account.scope.scope_ref,
+                                "quota ledger traffic unreadable; statusline not observed"
+                            );
+                            continue;
+                        }
                     },
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         // The CLI session has not written a document yet.
@@ -442,23 +454,17 @@ impl QuotaRuntime {
     /// observed". The ledger's own traffic is the only evidence this node
     /// has: traffic of other clients stays invisible, which is exactly why
     /// a missing window never becomes a balance.
-    fn first_response_seen(&self, account: &AccountBinding) -> bool {
-        let attempts = self
-            .store
-            .quota_attempts(&account.provider_id, &account.scope.scope_ref)
-            .unwrap_or_default();
-        if !attempts.is_empty() {
-            return true;
+    fn first_response_seen(&self, account: &AccountBinding) -> Result<bool, ShenkoError> {
+        if self.store.has_quota_attempts(&account.provider_id, &account.scope.scope_ref)? {
+            return Ok(true);
         }
-        self.store
+        Ok(self.store
             .latest_quota_snapshot_for_source(
                 &account.provider_id,
                 &account.scope.scope_ref,
                 SourceKind::ApiHeaders,
-            )
-            .ok()
-            .flatten()
-            .is_some()
+            )?
+            .is_some())
     }
 
     /// Read one management API document with the account's own credential.

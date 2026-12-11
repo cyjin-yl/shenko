@@ -139,6 +139,12 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     // policies, decisions, the single-writer pacer and attempt ledger. All
     // writes happen inside the shared IMMEDIATE mutation line.
     conn.execute_batch(crate::quota::QUOTA_SCHEMA)?;
+    // Local, rebuildable period evidence: the provider-terminal end of an
+    // attempt (mirrored from its JSON for indexed reads) and the fixed-period
+    // ends providers announced. Additive; no existing row is rewritten or
+    // backfilled, so attempts recorded earlier keep no end.
+    ensure_column(conn, "quota_attempts", "ended_by_ns", "INTEGER")?;
+    conn.execute_batch(crate::quota::QUOTA_PERIOD_SCHEMA)?;
     // Durable browser input submission bindings. Additive,
     // never rewrites the original event or its admission fact.
     conn.execute_batch(crate::web_input::WEB_INPUT_SCHEMA)?;
