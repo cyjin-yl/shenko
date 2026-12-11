@@ -1032,8 +1032,13 @@ impl Store {
         let leaf = crate::subject_branches::history_leaf_conn(tx, context.scope_id)?;
         let leaf = leaf.map(u64::try_from).transpose()
             .map_err(|error| ShenkoError::storage(error.to_string()))?;
-        let window: Option<(String, i64, String)> = tx.query_row(
-            "SELECT window_id, generation, body FROM context_windows WHERE scope_id = ?1
+        // Only the head's model generation is needed here: extract it in SQL
+        // instead of decoding the whole (potentially large) window body.
+        let window: Option<(String, i64, Option<i64>)> = tx.query_row(
+            "SELECT window_id, generation,
+                    CASE WHEN json_type(body,'$.model_generation')='integer'
+                         THEN json_extract(body,'$.model_generation') END
+             FROM context_windows WHERE scope_id = ?1
              ORDER BY generation DESC LIMIT 1",
             params![context.scope_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).optional().map_err(storage_error)?;
@@ -1045,9 +1050,8 @@ impl Store {
             input.pointer("/context/profile_digest").cloned()
                 .ok_or_else(|| ShenkoError::conflict("S0 context profile missing"))?
         )?;
-        let window = window.map(|(id, generation, body)| -> Result<(String, i64, u64), ShenkoError> {
-            let body: serde_json::Value = serde_json::from_str(&body)?;
-            let model_generation = body.get("model_generation").and_then(serde_json::Value::as_u64)
+        let window = window.map(|(id, generation, model_generation)| -> Result<(String, i64, u64), ShenkoError> {
+            let model_generation = model_generation.and_then(|value| u64::try_from(value).ok())
                 .ok_or_else(|| ShenkoError::conflict("S0 window model generation missing"))?;
             Ok((id, generation, model_generation))
         }).transpose()?;
