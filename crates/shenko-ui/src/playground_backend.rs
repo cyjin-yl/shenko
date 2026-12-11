@@ -729,6 +729,9 @@ struct RunningService {
     artifact_revision: u64,
     manifest_digest: Digest,
     child: std::process::Child,
+    /// Identity read at launch. The retained `child` keeps its pid from being
+    /// reused, so actions re-check only the start token, not the executable.
+    identity: ProcessIdentity,
     stdin: std::process::ChildStdin,
     stdout: std::sync::Mutex<BufReader<std::process::ChildStdout>>,
     /// A partial/unknown exchange cannot lend its next response to a new call.
@@ -851,7 +854,9 @@ impl ArtifactServiceController {
             "artifact service instance was stopped; retry the action");
         let service = &mut *service;
         ensure!(!service.uncertain, "original artifact service exchange is unresolved; reconcile before reuse");
-        let identity = process_identity(service.child.id()).context("owned artifact service identity unavailable")?;
+        let identity = service.identity.clone();
+        ensure!(process_start_token(identity.pid).as_deref() == Some(identity.process_start_token.as_str()),
+            "owned artifact service identity unavailable");
         let result = service_exchange(service, request_line, cancellation, &self.admission_closed);
         if let Err(error) = result {
             service.uncertain = true;
@@ -987,7 +992,7 @@ fn launch_service(
         service_contract_ref: seal_json(store, &json!({"protocol": descriptor.protocol}), "artifact-service-contract")?,
         selected_root: root.clone(),
         root_identity: directory_identity(&root),
-        process_identity: Some(identity),
+        process_identity: Some(identity.clone()),
         state: "running".into(),
         started_at_commit: CommitRef::new(EntityId::nil(), LedgerSeq::ZERO),
         updated_commit: CommitRef::new(EntityId::nil(), LedgerSeq::ZERO),
@@ -996,7 +1001,7 @@ fn launch_service(
     Ok(RunningService {
         instance_id, artifact_id, artifact_revision,
         manifest_digest: manifest_digest.clone(),
-        child, stdin,
+        child, identity, stdin,
         stdout: std::sync::Mutex::new(BufReader::new(stdout)),
         uncertain: false,
     })
@@ -1006,9 +1011,7 @@ fn launch_service(
 /// of its executable image. All three together tell "the same process" from
 /// "a new process that reused the pid".
 fn process_identity(pid: u32) -> Option<ProcessIdentity> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after_comm = stat.rsplit(") ").next()?;
-    let start_token = after_comm.split_whitespace().nth(19)?.to_string();
+    let start_token = process_start_token(pid)?;
     let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
     let bytes = std::fs::read(exe).ok()?;
     Some(ProcessIdentity {
@@ -1016,6 +1019,13 @@ fn process_identity(pid: u32) -> Option<ProcessIdentity> {
         process_start_token: start_token,
         executable_digest: Digest::blake3(&bytes),
     })
+}
+
+/// The kernel start token of a live process (field 22 of /proc/<pid>/stat).
+fn process_start_token(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit(") ").next()?;
+    Some(after_comm.split_whitespace().nth(19)?.to_string())
 }
 
 fn process_alive(identity: &ProcessIdentity) -> bool {
