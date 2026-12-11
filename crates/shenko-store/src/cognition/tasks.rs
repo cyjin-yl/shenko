@@ -356,7 +356,12 @@ pub(super) fn verify_no_rejected_task_consumers(
                     && (body.get("scope_id").or_else(|| body.pointer("/base/scope_id"))
                         .and_then(serde_json::Value::as_str) == Some(s.as_str()))))
         };
-        if hit_ids || hit_range {
+        // A delta body's call states only mean something over its source's
+        // effective baseline, so a delta successor of a dirty window is dirty.
+        let hit_source = body.get("call_states_delta").and_then(serde_json::Value::as_bool) == Some(true)
+            && body.pointer("/base/source_window").and_then(serde_json::Value::as_str)
+                .is_some_and(|source| dirty_windows.contains(source));
+        if hit_ids || hit_range || hit_source {
             dirty_windows.insert(id.clone());
             if let Some(pred) = body.pointer("/base/source_window").and_then(serde_json::Value::as_str) {
                 work.push(pred.to_owned());
@@ -404,4 +409,62 @@ pub(super) fn verify_no_rejected_task_consumers(
     // An imported context_window_scopes row naming a rejected window's scope
     // is safe only when no window became dirty — already covered above.
     Ok(())
+}
+
+#[cfg(test)]
+mod delta_window_tests {
+    use super::*;
+
+    fn window(id: &str, generation: u32, body: serde_json::Value) -> CognitionRow {
+        CognitionRow {
+            table: "context_windows".into(),
+            key: id.into(),
+            values: vec![
+                ("window_id".into(), Some(id.into())),
+                ("scope_id".into(), Some("scope".into())),
+                ("generation".into(), Some(generation.to_string())),
+                ("body".into(), Some(body.to_string())),
+                ("commit_seq".into(), Some("1".into())),
+            ],
+        }
+    }
+
+    /// A delta body depends on its source's baseline: a delta successor of a
+    /// window that names a rejected task is dirty too, and an import cannot
+    /// publish a delta whose source is neither stored nor imported with it.
+    #[test]
+    fn delta_windows_follow_their_source_through_closure_and_import() {
+        let dir = std::env::temp_dir().join(format!("shenko-delta-closure-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap();
+        let delta = |id: &str, source: &str| serde_json::json!({
+            "id": id, "base": {"source_window": source}, "call_states": {}, "call_states_delta": true,
+        });
+        let rows = [
+            window("w1", 1, serde_json::json!({"id": "w1", "base": null,
+                "call_states": {"rejected-task": [[0, "Unknown"]]}})),
+            window("w2", 2, delta("w2", "w1")),
+            window("w3", 3, delta("w3", "w2")),
+            window("w4", 4, serde_json::json!({"id": "w4", "base": {"source_window": "w3"}, "call_states": {}})),
+        ];
+        let rejected = HashSet::from([("tasks", "rejected-task")]);
+        let rejected_ids = HashSet::from(["rejected-task".to_owned()]);
+        let mut conn = store.ledger.conn.lock();
+        let tx = conn.transaction().unwrap();
+        let refs: Vec<&CognitionRow> = rows.iter().collect();
+        let error = verify_no_rejected_task_consumers(&store, &tx, &refs, &[], &rejected, &rejected_ids)
+            .unwrap_err().to_string();
+        assert!(error.contains(r#"["w1", "w2", "w3"]"#), "{error}");
+
+        let validate = crate::cognition::import::validate_window_delta_sources;
+        validate(&tx, &rows).unwrap();
+        let orphan = [window("w5", 5, delta("w5", "local"))];
+        assert!(validate(&tx, &orphan).unwrap_err().to_string().contains("neither stored here nor imported"));
+        tx.execute("INSERT INTO context_windows(window_id,scope_id,generation,body,commit_seq) VALUES('local','scope',0,'{}',1)", [])
+            .unwrap();
+        validate(&tx, &orphan).unwrap();
+        drop(tx);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

@@ -187,8 +187,8 @@ async fn snapcompact_renders_frames_and_uninstalls_independently() {
     let ids: Vec<_> = chain.iter().skip(1).map(|w| w.id).collect();
     assert_eq!(ids, vec![a.id, b.id, durable_rebound.id, c.id], "genesis + two cuts + model-rebind root + rebound cut");
     assert_eq!(chain[4], c, "frames and body read back byte-identical");
-    let frames: Vec<_> = chain[4]
-        .project(&h)
+    let frames: Vec<_> = reopened
+        .project(&chain[4], &h)
         .unwrap()
         .into_iter()
         .filter_map(|p| match p {

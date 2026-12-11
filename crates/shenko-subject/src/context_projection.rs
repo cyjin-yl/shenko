@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use shenko_broker::request::{InferenceMessage, InferencePart, InferencePayload, ProviderCapabilities};
 use shenko_context_policy::{
     Attempt, CONTRACT_VERSION, CallBaseline, CallStatus, CommittedWindow, HistoryItem, HistorySource, ItemKind, ItemRef, ModelCaps,
-    Projected, StorageError, StoreHistory, VisionCaps, estimate_tokens,
+    Projected, StorageError, StoreHistory, VisionCaps, WindowLedger, estimate_tokens,
 };
 use shenko_kernel::hooks::HookSnapshot;
 use shenko_store::{Store, SubjectContextRef, SubjectHistoryInput};
@@ -1103,7 +1103,7 @@ struct ProjectedPayload {
 fn project_payload(
     store: &Store,
     scope: EntityId,
-    window: &CommittedWindow,
+    (window, ledger): (&CommittedWindow, &WindowLedger),
     history: &dyn HistorySource,
     base_system_prompt: String,
     fresh_ids: &[EntityId],
@@ -1133,7 +1133,7 @@ fn project_payload(
     let fresh_vision_tokens;
     let mut counted_fresh = std::collections::BTreeSet::new();
     let mut projection = Vec::new();
-    for projected in window.project(history).map_err(storage)? {
+    for projected in ledger.project(window, history).map_err(storage)? {
         let range = match &projected {
             Projected::Note { from, to, .. } | Projected::Frame { from, to, .. }
                 if fresh_items.range(*from..=*to).next().is_some() => Some((*from, *to)),
@@ -1432,7 +1432,7 @@ pub(super) struct StableProjection {
 pub(super) fn project_payload_stable(
     store: &Store,
     scope: EntityId,
-    window: &CommittedWindow,
+    window: (&CommittedWindow, &WindowLedger),
     history: &dyn HistorySource,
     base_system_prompt: String,
     fresh_ids: &[EntityId],
@@ -1810,7 +1810,7 @@ struct CorrectionProjection<'a> {
 fn project_correction(
     store: &Store,
     history: &BoundedHistory<'_>,
-    window: &CommittedWindow,
+    (window, ledger): (&CommittedWindow, &WindowLedger),
     parent: &CorrectionProjection<'_>,
     caps: Option<&ModelCaps>,
     tail: &[InferenceMessage],
@@ -1835,7 +1835,7 @@ fn project_correction(
     let ProjectedPayload { mut payload, unfinished_call_ids: unfinished, payload_layout: mut layout, .. } = project_payload(
         store,
         parent_context.source.scope_id,
-        window,
+        (window, ledger),
         history,
         parent_payload.system_prompt[..prefix_end].to_owned(),
         &parent_context.source.input_raw_event_ids,
@@ -2034,7 +2034,7 @@ pub(super) fn prepare_corrected_context(
         loop {
             if reproject {
                 let (next_payload, next_layout, observation, unfinished) = project_correction(
-                    &store, &history, &window, &parent_projection, Some(caps), &tail)?;
+                    &store, &history, (&window, registry.ledger()), &parent_projection, Some(caps), &tail)?;
                 payload = next_payload;
                 layout = next_layout;
                 new_observation = Some(observation);
@@ -2055,7 +2055,7 @@ pub(super) fn prepare_corrected_context(
                 let prefix_end = usize::try_from(parent_layout.system_prefix_bytes)
                     .map_err(|_| ShenkoError::conflict("frozen system prefix overflow"))?;
                 let fresh = project_payload(
-                    &store, parent_context.source.scope_id, &window, &history,
+                    &store, parent_context.source.scope_id, (&window, registry.ledger()), &history,
                     parent_payload.system_prompt[..prefix_end].to_owned(),
                     &parent_context.source.input_raw_event_ids,
                     PayloadProjectionOptions { caps: Some(caps), max_tokens: parent_payload.max_tokens, idle_text: None, message_timestamps: parent_layout.message_timestamps, native_history_reasoning: parent_layout.native_history_reasoning, native_history_tools: parent_layout.native_history_tools },
@@ -2422,7 +2422,7 @@ fn prepare_context_inner(
         budget_provenance, unfinished_call_ids, source_commit_seq, payload_layout) = loop {
         let StableProjection { mut payload, unfinished_call_ids,
             source_commit_seq, mut payload_layout, .. } = project_payload_stable(
-            &state.store, scope_id, &window, &history, stable.text.clone(), &input_raw_event_ids,
+            &state.store, scope_id, (&window, registry.ledger()), &history, stable.text.clone(), &input_raw_event_ids,
             PayloadProjectionOptions { caps: caps.as_ref(), max_tokens, idle_text: recovered.is_empty().then_some(idle_text.as_str()), message_timestamps: true, native_history_reasoning, native_history_tools: true },
         )?;
         payload.tools.clone_from(&tools);

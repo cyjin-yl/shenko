@@ -545,25 +545,9 @@ impl WindowMetaPage {
     pub fn from_stored(page: StoredWindowPage) -> Result<Self, StorageError> {
         let mut windows = Vec::with_capacity(page.windows.len());
         for stored in page.windows {
-            let window: CommittedWindow =
-                serde_json::from_str(&stored.body).map_err(storage)?;
-            if window.id != stored.window_id {
-                return Err(storage(format!(
-                    "window row {} holds body of {}",
-                    stored.window_id, window.id
-                )));
-            }
             // The metadata page decodes the same committed bodies, so it
-            // applies the same admission: a newer format is refused instead
-            // of being reported as a window this reader cannot represent,
-            // and a mixed notebook never reaches a reader.
-            if window.body_version > WINDOW_BODY_VERSION {
-                return Err(storage(format!(
-                    "window row {} holds body version {}, this reader understands up to {}",
-                    stored.window_id, window.body_version, WINDOW_BODY_VERSION
-                )));
-            }
-            crate::window::validate_entries(&window.entries)?;
+            // applies the same admission as the live reader.
+            let window = decode_body(stored.window_id, &stored.body)?;
             windows.push(CommittedWindowMeta {
                 window,
                 derivatives: stored
@@ -585,17 +569,35 @@ impl WindowMetaPage {
     }
 }
 
+/// Decode one committed body with the live reader's admission: a newer
+/// format is refused instead of being guessed at, a mixed notebook never
+/// reaches a reader, and a call-state delta must name a source to fold over.
+fn decode_body(window_id: EntityId, body: &str) -> Result<CommittedWindow, StorageError> {
+    let window: CommittedWindow = serde_json::from_str(body).map_err(storage)?;
+    if window.id != window_id {
+        return Err(storage(format!("window row {window_id} holds body of {}", window.id)));
+    }
+    if window.body_version > WINDOW_BODY_VERSION {
+        return Err(storage(format!(
+            "window row {window_id} holds body version {}, this reader understands up to {}",
+            window.body_version, WINDOW_BODY_VERSION
+        )));
+    }
+    crate::window::validate_entries(&window.entries)?;
+    crate::window::validate_call_states(&window)?;
+    Ok(window)
+}
+
 impl StoreWindowLog {
     pub fn new(store: Arc<Store>, scope_id: EntityId) -> Self {
         Self { store, scope_id }
     }
 
     fn encode(window: &CommittedWindow) -> Result<StoredContextWindow, StorageError> {
-        let body = CommittedWindow { derivatives: Vec::new(), ..window.clone() };
         Ok(StoredContextWindow {
             window_id: window.id,
             generation: i64::try_from(window.generation).map_err(storage)?,
-            body: serde_json::to_string(&body).map_err(storage)?,
+            body: crate::window::encode_body(window)?,
             derivatives: window
                 .derivatives
                 .iter()
@@ -609,17 +611,7 @@ impl StoreWindowLog {
     }
 
     fn decode(stored: StoredContextWindow) -> Result<CommittedWindow, StorageError> {
-        let mut window: CommittedWindow = serde_json::from_str(&stored.body).map_err(storage)?;
-        if window.id != stored.window_id {
-            return Err(storage(format!("window row {} holds body of {}", stored.window_id, window.id)));
-        }
-        if window.body_version > WINDOW_BODY_VERSION {
-            return Err(storage(format!(
-                "window row {} holds body version {}, this reader understands up to {}",
-                stored.window_id, window.body_version, WINDOW_BODY_VERSION
-            )));
-        }
-        crate::window::validate_entries(&window.entries)?;
+        let mut window = decode_body(stored.window_id, &stored.body)?;
         window.derivatives = stored
             .derivatives
             .into_iter()
@@ -678,6 +670,17 @@ impl WindowLog for StoreWindowLog {
             .map(Self::decode)
             .transpose()?
             .ok_or_else(|| storage("genesis window missing after append"))
+    }
+
+    /// One bounded metadata page: bodies without derivative payloads, which
+    /// a call-state fold never needs.
+    fn older(&self, before: u64, limit: usize) -> Result<Vec<(CommittedWindow, usize)>, StorageError> {
+        let page = self.store.context_window_meta_page(self.scope_id,
+            Some(i64::try_from(before).map_err(storage)?), i64::try_from(limit).map_err(storage)?)
+            .map_err(storage)?;
+        page.windows.into_iter()
+            .map(|stored| Ok((decode_body(stored.window_id, &stored.body)?, stored.body.len())))
+            .collect()
     }
 
     fn all(&self) -> Result<Vec<CommittedWindow>, StorageError> {
@@ -1239,6 +1242,88 @@ mod meta_page_tests {
         let head = ledger.current().unwrap();
         assert_eq!(head.id, next.id);
         assert!(Arc::ptr_eq(&head, &ledger.current().unwrap()));
+    }
+
+    /// A persisted version 4 body is a complete baseline as stored; a
+    /// version 5 delta over it folds to the baseline its commit observed,
+    /// and a delta whose source is not its predecessor fails closed.
+    #[test]
+    fn v4_bodies_fold_as_complete_and_deltas_fail_closed() {
+        use crate::{CostReport, MemoryHistory, PolicyManifest, PreparedWindow, WindowLedger};
+        let dir = std::env::temp_dir().join(format!("shenko-delta-fold-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap());
+        let scope = EntityId::new();
+        let log = Arc::new(StoreWindowLog::new(Arc::clone(&store), scope));
+        let genesis = log.head().unwrap();
+        let history = MemoryHistory::new();
+        let settled = CallStatus::Executed { ok: true };
+        for index in 0..100 {
+            history.append(ItemKind::ToolCall { call_id: format!("call-{index}"), tool: "native".into(),
+                args_ref: "args".into(), status: settled }, "call", 1);
+            history.append(ItemKind::ToolResult { call_id: format!("call-{index}"), status: settled }, "result", 1);
+        }
+        let observed = |leaf: u64| {
+            let mut states = crate::history::CallStates::new();
+            for item in history.call_items(leaf).unwrap() {
+                if let ItemKind::ToolCall { call_id, status, .. } | ItemKind::ToolResult { call_id, status } = item.kind {
+                    states.entry(call_id).or_default().push((item.at.seq, status));
+                }
+            }
+            states
+        };
+        // The shape a version 4 writer persisted: no delta marker at all.
+        let v4 = EntityId::new();
+        let body = serde_json::json!({
+            "id": v4, "generation": 1, "body_version": 4,
+            "base": {"source_window": genesis.id, "leaf_seq": 199, "model_generation": 0, "policy_epoch": 0},
+            "policy_id": "fixture", "policy_version": "1",
+            "entries": [{"Pointer": {"from": 0, "to": 199, "note": "archived", "tokens": 1}}],
+            "call_states": observed(199), "derivatives": [], "covers_through": 199,
+            "model_generation": 0, "cost": CostReport::default(),
+        }).to_string();
+        assert!(!body.contains("call_states_delta"));
+        assert_eq!(store.append_context_window(scope, Some(genesis.id), Some(0), &StoredContextWindow {
+            window_id: v4, generation: 1, body, derivatives: Vec::new() }).unwrap(), ContextWindowAppend::Appended);
+        let stored = log.head().unwrap();
+        assert!(stored.body_version == 4 && !stored.call_states_delta);
+        assert_eq!(stored.call_states, observed(199));
+
+        history.set_call_status("call-5", CallStatus::Unknown);
+        history.append(ItemKind::ToolCall { call_id: "late".into(), tool: "native".into(),
+            args_ref: "args".into(), status: CallStatus::Pending }, "call", 1);
+        let ledger = WindowLedger::new(log.clone());
+        let delta = ledger.commit(PreparedWindow {
+            base: WindowBase { source_window: v4, leaf_seq: 200, model_generation: 0, policy_epoch: 0 },
+            policy: PolicyManifest { id: "fixture".into(), version: "1".into(), ..PolicyManifest::default() },
+            entries: vec![WindowEntry::Pointer { from: 0, to: 200, note: "archived".into(), tokens: 1 }],
+            carried_calls: vec![], derivatives: vec![], cost: CostReport::default(),
+        }, &history).unwrap();
+        assert!(delta.call_states_delta && delta.body_version == WINDOW_BODY_VERSION);
+        assert_eq!(delta.call_states.keys().map(String::as_str).collect::<Vec<_>>(), vec!["call-5", "late"]);
+        // A reopened ledger folds the stored delta over the untouched v4 body.
+        let cold = WindowLedger::new(Arc::new(StoreWindowLog::new(Arc::clone(&store), scope)));
+        let head = cold.current().unwrap();
+        assert_eq!(*head, delta);
+        let complete = CommittedWindow { call_states: observed(200), call_states_delta: false, ..delta.clone() };
+        assert_eq!(cold.project(&head, &history).unwrap(), WindowLedger::default().project(&complete, &history).unwrap());
+
+        // A delta whose recorded source is not the window before it.
+        let mut orphan = CommittedWindow::genesis();
+        orphan.generation = delta.generation + 1;
+        orphan.base = Some(WindowBase { source_window: EntityId::new(), leaf_seq: 200, model_generation: 0, policy_epoch: 0 });
+        orphan.entries = vec![WindowEntry::Pointer { from: 0, to: 200, note: "archived".into(), tokens: 1 }];
+        orphan.call_states_delta = true;
+        assert_eq!(log.append(delta.id, 0, &orphan).unwrap(), WindowAppend::Appended);
+        let error = WindowLedger::new(log.clone()).project(&log.head().unwrap(), &history).unwrap_err();
+        assert!(error.0.contains("folds its call states over"), "{error}");
+        // A delta that names no source at all is refused when decoded.
+        let mut sourceless = CommittedWindow::genesis();
+        sourceless.generation = orphan.generation + 1;
+        sourceless.call_states_delta = true;
+        assert_eq!(log.append(orphan.id, 0, &sourceless).unwrap(), WindowAppend::Appended);
+        assert!(log.head().unwrap_err().0.contains("without a version 5 base"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

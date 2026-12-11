@@ -317,6 +317,7 @@ impl Store {
                 self.validate_obligation_rows(&manifest.rows)?;
                 check_import_order_conn(&tx, manifest)?;
                 validate_subject_boundaries(&tx, manifest)?;
+                validate_window_delta_sources(&tx, &manifest.rows)?;
                 // One admission decision governs both head archival and the
                 // complete activation unit. A parallel branch's newer selector
                 // revision cannot grant authority over the retained local head.
@@ -750,6 +751,35 @@ fn check_import_order_conn(
 /// 2/3. A peer cannot manufacture that authority merely by importing a head.
 /// Likewise a divergent peer's step must not be applied independently of a
 /// retained paused head, even if the step still matches the peer baseline.
+/// A delta window body only means something over its source window's
+/// effective call baseline. Publishing one whose source is neither stored
+/// here nor imported with it would leave a chain whose fold fails closed at
+/// the first projection, so the whole import is refused instead.
+pub(super) fn validate_window_delta_sources(conn: &rusqlite::Connection, rows: &[CognitionRow]) -> Result<()> {
+    let imported: HashSet<&str> = rows.iter()
+        .filter(|row| row.table == "context_windows").map(|row| row.key.as_str()).collect();
+    for row in rows.iter().filter(|row| row.table == "context_windows") {
+        // Only a body that can carry the marker is parsed.
+        let Some(body) = row.value("body").filter(|body| body.contains("\"call_states_delta\"")) else { continue };
+        let body: serde_json::Value = serde_json::from_str(body)
+            .with_context(|| format!("imported context window {} body is not JSON", row.key))?;
+        if body.get("call_states_delta").and_then(serde_json::Value::as_bool) != Some(true) {
+            continue;
+        }
+        let source = body.pointer("/base/source_window").and_then(serde_json::Value::as_str)
+            .with_context(|| format!("imported delta context window {} names no source window", row.key))?;
+        if imported.contains(source) {
+            continue;
+        }
+        let present: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM context_windows WHERE window_id=?1)", [source], |row| row.get(0),
+        ).map_err(db)?;
+        ensure!(present, "imported context window {} folds its call states over {source}, which is neither \
+            stored here nor imported with it; nothing published", row.key);
+    }
+    Ok(())
+}
+
 fn validate_subject_boundaries(
     conn: &rusqlite::Connection,
     manifest: &CognitionManifest,

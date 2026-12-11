@@ -24,7 +24,13 @@ pub const CONTRACT_VERSION: u32 = 5;
 /// body, whose entries and raw ranges are unchanged. Committed bodies are
 /// immutable, so nothing is rewritten to the new version: existing windows
 /// keep their bytes and keep decoding.
-pub const WINDOW_BODY_VERSION: u32 = 4;
+///
+/// Version 5 bodies may set `call_states_delta`: their `call_states` then
+/// list only the identities that changed against the source window's
+/// effective baseline. A version 4 reader would take that partial map for a
+/// complete baseline, so it refuses the body; every version 4 body still
+/// decodes here as a complete baseline.
+pub const WINDOW_BODY_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyManifest {
