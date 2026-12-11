@@ -648,6 +648,36 @@ fn cadence_strategy_withholds_admission_without_spending_budget() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The scope and stream readers seek their indexes instead of scanning and
+/// sorting the whole append-only quota history.
+#[test]
+fn quota_history_readers_use_their_indexes() {
+    let dir = tmp_dir();
+    drop(Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap());
+    let conn = rusqlite::Connection::open(dir.join("shenko.db")).unwrap();
+    let plan = |sql: &str| -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let rows = stmt.query_map([], |r| r.get::<_, String>(3)).unwrap();
+        rows.collect::<rusqlite::Result<Vec<_>>>().unwrap().join(" | ")
+    };
+    for (sql, index) in [
+        ("SELECT data FROM quota_attempts WHERE provider_id='p' AND account_scope_ref='s' ORDER BY commit_seq",
+            "idx_quota_attempts_scope"),
+        ("SELECT data FROM quota_snapshots WHERE provider_id='p' AND account_scope_ref='s' ORDER BY commit_seq DESC LIMIT 1",
+            "idx_quota_snapshots_scope"),
+        ("SELECT data, policy_id, policy_revision FROM quota_decisions ORDER BY commit_seq DESC LIMIT 1",
+            "idx_quota_decisions_seq"),
+        ("SELECT data FROM quota_forecasts WHERE json_extract(data,'$.provider_id')='p'
+            AND json_extract(data,'$.account_scope_ref')='s' ORDER BY commit_seq DESC LIMIT 1",
+            "idx_quota_forecasts_scope"),
+        ("SELECT commit_seq, data FROM quota_events WHERE commit_seq > 0 ORDER BY commit_seq LIMIT 8",
+            "idx_quota_events_seq"),
+    ] {
+        let plan = plan(sql);
+        assert!(plan.contains(index) && !plan.contains("TEMP B-TREE"), "{sql}: {plan}");
+    }
+}
+
 /// Synthetic clock for the period scenarios: start of the first five-hour
 /// period of a subscription.
 fn period_start() -> chrono::DateTime<chrono::Utc> {
@@ -931,4 +961,109 @@ fn each_fixed_period_counts_only_its_own_attempts() {
     assert_eq!(inputs.period_floors.get("five_hour"), Some(&(start + five_hours * 2)));
     assert!(!inputs.period_floors.contains_key("seven_day"));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Attempt rows armed before ends were recorded get an end only from the
+/// durable provider-terminal evidence of their own send: the subject's
+/// request terminal that names the send, at its commit time. A send the
+/// terminal does not name, and a send whose outcome stayed unknown, keep
+/// charging every later period.
+#[test]
+fn legacy_attempts_end_only_from_durable_provider_terminal_evidence() {
+    use chrono::{SubsecRound, Utc};
+    use shenko_store::subject_request::{SubjectRequestAttempt, SubjectRequestState, SubjectRequestTerminal};
+    use shenko_types::commit::CommitRef;
+    use shenko_types::ids::LedgerSeq;
+    for (kind, status) in [("provider_terminal", "success"), ("unknown", "failed")] {
+        let (dir, store, agent_id) = initialized_subject();
+        let policy = subscription_policy();
+        // Real clock: the evidence commit time is the store's own.
+        let base = Utc::now().trunc_subsecs(0);
+        store.record_quota_policy(&policy, base).unwrap();
+        observe_period(&store, base, 10, base + chrono::Duration::hours(1));
+        let (_, decision) = plan_at(&store, &policy, base);
+        let (head, planned) = store.load_subject(agent_id).unwrap();
+        let preparing = preparing_step(&store, &head, planned);
+        // Two armed sends of one request; the step dispatches the first.
+        let request_id = EntityId::new();
+        let sends = [EntityId::new(), EntityId::new()];
+        for send in sends {
+            let receipt = store
+                .admit_quota_send(request_id, &policy, &decision, send, &availability(), base)
+                .unwrap();
+            let AdmissionOutcome::Quota(admission) = receipt.outcome else {
+                panic!("expected a fresh admission, got {:?}", receipt.outcome);
+            };
+            assert_eq!(admission.state, AdmissionState::Admitted, "{}", admission.reason);
+            store.arm_quota_send(request_id, &admission).unwrap();
+        }
+        let mut awaiting = preparing.clone();
+        awaiting.state = SubjectStepState::AwaitingModel;
+        awaiting.record_revision = RecordRevision(2);
+        awaiting.active_request_id = Some(request_id);
+        let attempt = SubjectRequestAttempt {
+            schema_version: 1,
+            request_id,
+            attempt_id: EntityId::new(),
+            agent_id,
+            step_id: awaiting.step_id,
+            send_id: Some(sends[0]),
+            state: SubjectRequestState::Armed,
+            input_plan_ref: awaiting.input_plan_ref.clone().unwrap(),
+            payload_digest: shenko_types::object::Digest::blake3(b"payload"),
+            provider_binding_digest: shenko_types::object::Digest::blake3(b"binding"),
+            terminal: None,
+            resolved_terminal: None,
+            created_commit: CommitRef::new(EntityId::nil(), LedgerSeq::ZERO),
+        };
+        store
+            .upsert_step_arming_request(&awaiting, &head, preparing.record_revision, Some(sends[0]), &attempt)
+            .unwrap();
+        store.mark_subject_request_dispatched(request_id).unwrap();
+        let before = Utc::now().trunc_subsecs(0);
+        store
+            .record_subject_request_terminal(request_id, &SubjectRequestTerminal {
+                outcome: serde_json::json!({"status": status, "termination": {"kind": kind}}),
+                result_ref: None,
+                recorded_commit: CommitRef::new(EntityId::nil(), LedgerSeq::ZERO),
+            })
+            .unwrap();
+        // A ledger from before attempt ends: every row here predates them.
+        drop(store);
+        rusqlite::Connection::open(dir.join("head.db"))
+            .unwrap()
+            .execute("DELETE FROM quota_legacy_attempt_ends", [])
+            .unwrap();
+        let store = Store::open(dir.join("head.db"), dir.join("cas")).unwrap();
+        // The next period's reading, after the announced end has passed.
+        observe_period(&store, base + chrono::Duration::hours(2), 10, base + chrono::Duration::hours(6));
+        let statusline = store
+            .latest_quota_snapshot_for_source("anthropic", "sub", SourceKind::CliStatusline)
+            .unwrap()
+            .unwrap();
+        let inputs = store.quota_forecast_inputs(&statusline, PERIOD_CLOCK_UNCERTAINTY).unwrap();
+        assert_eq!(inputs.period_floors.get("five_hour"), Some(&(base + chrono::Duration::hours(1))));
+        let charged: Vec<EntityId> = inputs.attempts.iter()
+            .filter(|attempt| attempt.window_key == "five_hour")
+            .map(|attempt| attempt.request_id)
+            .collect();
+        let ended = kind == "provider_terminal";
+        assert_eq!(charged, if ended { vec![sends[1]] } else { sends.to_vec() }, "{kind}");
+        for attempt in store.quota_attempts("anthropic", "sub").unwrap() {
+            assert_eq!(attempt.billing, shenko_quota::AttemptBilling::Unknown, "no cost is measured");
+            match attempt.ended {
+                Some(end) => {
+                    assert!(ended && attempt.request_id == sends[0], "{kind}: {attempt:?}");
+                    assert!(end.by > before && end.by <= Utc::now() + chrono::Duration::seconds(1));
+                }
+                None => assert!(!ended || attempt.request_id == sends[1], "{kind}: {attempt:?}"),
+            }
+        }
+        // Reconciliation runs once: a second forecast writes nothing.
+        let head_seq = store.current_commit_seq().unwrap();
+        store.quota_forecast_inputs(&statusline, PERIOD_CLOCK_UNCERTAINTY).unwrap();
+        assert_eq!(store.current_commit_seq().unwrap(), head_seq);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
