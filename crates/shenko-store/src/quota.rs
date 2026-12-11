@@ -150,6 +150,16 @@ CREATE TABLE IF NOT EXISTS quota_events (
     commit_seq INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_quota_events_scope ON quota_events(account_scope_ref, commit_seq);
+-- Every reader below asks for one scope's newest rows, or for the
+-- stream after a position. Without these each read scanned and sorted the
+-- whole append-only history, which only grows.
+CREATE INDEX IF NOT EXISTS idx_quota_events_seq ON quota_events(commit_seq);
+CREATE INDEX IF NOT EXISTS idx_quota_attempts_scope ON quota_attempts(provider_id, account_scope_ref, commit_seq);
+CREATE INDEX IF NOT EXISTS idx_quota_snapshots_scope ON quota_snapshots(provider_id, account_scope_ref, commit_seq);
+CREATE INDEX IF NOT EXISTS idx_quota_decisions_seq ON quota_decisions(commit_seq);
+CREATE INDEX IF NOT EXISTS idx_quota_forecasts_seq ON quota_forecasts(commit_seq);
+CREATE INDEX IF NOT EXISTS idx_quota_forecasts_scope ON quota_forecasts(
+    json_extract(data,'$.provider_id'), json_extract(data,'$.account_scope_ref'), commit_seq);
 "#;
 
 /// Local period evidence, applied after `quota_attempts.ended_by_ns` exists.
