@@ -2067,7 +2067,7 @@ async fn cloud_child_t1_and_result_keep_the_selected_send_not_a_later_budget() -
         let (mut socket, wire) = read_wire(&listener).await;
         wire_tx.send(wire).unwrap();
         release_rx.await.unwrap();
-        let raw = r#"{"content":[{"type":"text","text":"scripted quota-bound cloud result"}],"stop_reason":"end_turn","usage":{"input_tokens":12,"output_tokens":7}}"#;
+        let raw = r#"{"content":[{"type":"text","text":"scripted quota-bound cloud result"}],"stop_reason":"end_turn","usage":{"input_tokens":12,"cache_creation_input_tokens":2,"output_tokens":7}}"#;
         socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{raw}", raw.len()).as_bytes()).await.unwrap();
         socket.shutdown().await?;
         Ok::<(), std::io::Error>(())
@@ -2154,6 +2154,7 @@ async fn cloud_child_t1_and_result_keep_the_selected_send_not_a_later_budget() -
             contract: None,
             ttl: chrono::Duration::minutes(5),
             stale: StaleUse::Refuse,
+            clock_uncertainty: chrono::Duration::zero(),
         }],
         objective: PolicyObjective::Balanced,
         target_utilization_range: None,
@@ -2299,8 +2300,9 @@ async fn cloud_child_t1_and_result_keep_the_selected_send_not_a_later_budget() -
             assert_eq!(row.billing, AttemptBilling::Settled);
             assert_eq!(
                 row.cost,
+                // Uncached input (12 plus 2 cache writes) and 7 output.
                 Range::point(if row.window_key == "api:tokens" {
-                    19.0
+                    21.0
                 } else {
                     1.0
                 })
