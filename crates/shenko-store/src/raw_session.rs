@@ -29,6 +29,9 @@ use shenko_types::subject::{
 use crate::session_events::{COLUMNS, StoredSessionEvent, parse_row, row};
 use crate::store::{Store, checked_head, checked_head_mode, read_step, storage_error, validate_step_binding};
 
+/// Bound on the negative reasoning memo (about 1.6 MB of digests); cleared when full.
+const REASONING_ABSENT_MEMO: usize = 16_384;
+
 /// One read-only input projection for both durable selection and volatile
 /// native-result wakes. Its time comes from the original T2 task fact, never
 /// from the current dispatcher/restart clock.
@@ -1659,8 +1662,17 @@ impl Store {
             || step.model_result_ref.as_ref() != Some(&fact.model_result_ref)
             || fact.model_result_ref.digest != shenko_types::object::Digest::blake3(text.as_bytes())
         { return Ok(None); }
-        let outcome = self.recorded_model_outcome(&step)?;
-        Ok(outcome.chat_reasoning_for_result(text))
+        // The outcome binds the result digest checked above, so its digest
+        // alone decides the verdict.
+        let outcome_digest = &fact.model_outcome_ref.digest;
+        if self.reasoning_absent.lock().contains(outcome_digest) { return Ok(None); }
+        let reasoning = self.recorded_model_outcome(&step)?.chat_reasoning_for_result(text);
+        if reasoning.is_none() {
+            let mut absent = self.reasoning_absent.lock();
+            if absent.len() >= REASONING_ABSENT_MEMO { absent.clear(); }
+            absent.insert(outcome_digest.clone());
+        }
+        Ok(reasoning)
     }
 
     /// Append the recorded model result of a step to the branch raw history.
