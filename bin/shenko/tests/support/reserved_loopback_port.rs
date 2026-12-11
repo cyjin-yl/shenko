@@ -32,7 +32,26 @@ impl ReservedLoopbackPort {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
+    use std::{
+        collections::BTreeSet,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    /// A process spawned concurrently by another test in this binary holds a
+    /// duplicate of every open socket between its fork and exec, so the port
+    /// can stay listening for a moment after this test drops its listener.
+    fn bind_released(port: u16) -> io::Result<TcpListener> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                result => return result,
+            }
+        }
+    }
 
     #[test]
     fn ports_stay_distinct_and_owned_until_individual_release() -> io::Result<()> {
@@ -51,7 +70,7 @@ mod tests {
             );
         }
 
-        let receiver = TcpListener::bind((Ipv4Addr::LOCALHOST, first.release()))?;
+        let receiver = bind_released(first.release())?;
         assert_eq!(receiver.local_addr()?.port(), ports[0]);
         for port in [second.port(), third.port()] {
             assert!(
