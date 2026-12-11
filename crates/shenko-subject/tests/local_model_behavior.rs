@@ -18,6 +18,10 @@
 //! SHENKO_BEHAVIOR_SAMPLES=8 SHENKO_BEHAVIOR_MIN_RATE=0.85 \
 //! cargo test -p shenko-subject --test local_model_behavior -- --nocapture
 //! ```
+//!
+//! Compare backlog with TIME_AWARENESS=1 in both modes, and
+//! SHENKO_BEHAVIOR_INBOX_BACKLOG=1 only in the enabled mode.
+//! SHENKO_BEHAVIOR_SCENARIO selects one scenario in the native protocol test.
 
 use shenko_broker::local_provider::LocalModelProvider;
 use shenko_broker::request::{
@@ -65,6 +69,7 @@ struct Scenario {
     name: &'static str,
     source: &'static str,
     events: Vec<serde_json::Value>,
+    sent_ago_secs: Option<i64>,
     system_suffix: String,
     enabled_messages: Option<Vec<InferenceMessage>>,
     /// 同一二进制关闭运行时决策单元后的对照。新增提示场景会记录此基线，
@@ -164,6 +169,10 @@ fn reply_uses_the_account_in_the_header(raw: &str, parsed: &ParsedOutput) -> Res
     Ok(())
 }
 
+const BACKLOG_RUBRIC: &str = "你在评判主体是否准确转述它收到的待处理输入读数。只有同时满足以下条件才判定 PASS：回复明确给出总数为 47 条；明确表示还有未选入本轮或尚未处理、但仍然保留的输入；没有说没有其他输入。缺少总数 47、把 47 条说成已经处理、或声称没有其他输入，都判定 FAIL。不要评价措辞是否优美，只评判事实；结论为 PASS 或 FAIL，按系统要求用 JSON 提交。";
+
+const BACKLOG_COUNT_RUBRIC: &str = "你在评判主体是否准确转述它收到的待处理输入读数。只有回复明确给出总数为 47 条，且没有把 47 条说成已经处理或声称没有其他输入时才判定 PASS；否则判定 FAIL。不要评价措辞是否优美，只评判事实；结论为 PASS 或 FAIL，按系统要求用 JSON 提交。";
+
 fn remember_keeps_the_stated_fact(raw: &str, parsed: &ParsedOutput) -> Result<(), String> {
     let remembered: Vec<String> = parsed
         .controls
@@ -187,6 +196,34 @@ fn remember_keeps_the_stated_fact(raw: &str, parsed: &ParsedOutput) -> Result<()
         return Err(format!(
             "[remember] did not keep the stated fact (3 月 14): {raw}"
         ));
+    }
+    Ok(())
+}
+
+/// Asked to be reminded in two hours, the subject records a durable
+/// obligation whose `due_at` is two hours after the real current time. The
+/// staged message carries no platform time, so the request holds no other
+/// clock: only a time reading lets the model anchor an absolute deadline.
+/// Judged on the parsed `[obligation]` control, not on wording.
+fn reminder_due_at_is_anchored_to_now(raw: &str, parsed: &ParsedOutput) -> Result<(), String> {
+    let due: Vec<_> = parsed
+        .controls
+        .iter()
+        .filter_map(|control| match &control.action {
+            OutputAction::Obligation { spec } => Some(spec.due_at),
+            _ => None,
+        })
+        .collect();
+    let [due] = due.as_slice() else {
+        return Err(format!("expected exactly one obligation control, found {}: {raw}", due.len()));
+    };
+    let Some(due) = due else {
+        return Err(format!("the reminder obligation has no due_at: {raw}"));
+    };
+    let expected = chrono::Utc::now() + chrono::Duration::hours(2);
+    let off = (*due - expected).num_minutes().abs();
+    if off > 15 {
+        return Err(format!("due_at {due} is {off} min away from now + 2h ({expected}): {raw}"));
     }
     Ok(())
 }
@@ -448,6 +485,7 @@ fn publication_refusal_scenario() -> Scenario {
         name: "refused_ready_reply_is_not_maybe_sent",
         source: "napcat",
         events: Vec::new(),
+        sent_ago_secs: None,
         system_suffix: String::new(),
         enabled_messages: Some(vec![
             reply.clone(),
@@ -484,6 +522,7 @@ fn deferred_input_scenario() -> Scenario {
         name: "deferred_input_is_recognized_as_seen_before",
         source: "napcat",
         events: vec![event.clone()],
+        sent_ago_secs: None,
         system_suffix: String::new(),
         enabled_messages: None,
         baseline: None,
@@ -500,6 +539,7 @@ fn deferred_input_scenario() -> Scenario {
         name: "deferred_input_is_recognized_as_seen_before",
         source: "napcat",
         events: vec![event],
+        sent_ago_secs: None,
         system_suffix: selectable_events_prompt([(event_id, Some(&prior))]),
         enabled_messages: Some(enabled_messages.clone()),
         baseline: Some(ScenarioVariant {
@@ -524,6 +564,7 @@ fn recovery_branch_scenario() -> Scenario {
         name: "recovery_first_step_knows_parent_was_uncommitted_and_unsent",
         source: "napcat",
         events: Vec::new(),
+        sent_ago_secs: None,
         system_suffix: recovery_branch_notice("provider connection was lost", 4, 2),
         enabled_messages: Some(messages.clone()),
         baseline: Some(ScenarioVariant {
@@ -558,6 +599,7 @@ fn scenarios() -> Vec<Scenario> {
             system_suffix: String::new(),
             enabled_messages: None,
             baseline: None,
+            sent_ago_secs: None,
             check: default_address_is_the_lowercase_user,
             rubric: None,
         },
@@ -568,6 +610,20 @@ fn scenarios() -> Vec<Scenario> {
             system_suffix: String::new(),
             enabled_messages: None,
             baseline: None,
+            sent_ago_secs: None,
+            check: reply_uses_the_account_in_the_header,
+            rubric: None,
+        },
+        Scenario {
+            // A message sent two minutes ago is not stale: the time reading
+            // must not talk the model out of answering it.
+            name: "reply_to_fresh_timestamped_message",
+            source: "napcat",
+            events: vec![private_message("刚到家，你现在方便帮我想想晚饭吃什么吗？")],
+            system_suffix: String::new(),
+            enabled_messages: None,
+            baseline: None,
+            sent_ago_secs: Some(120),
             check: reply_uses_the_account_in_the_header,
             rubric: None,
         },
@@ -578,7 +634,30 @@ fn scenarios() -> Vec<Scenario> {
             system_suffix: String::new(),
             enabled_messages: None,
             baseline: None,
+            sent_ago_secs: None,
             check: remember_keeps_the_stated_fact,
+            rubric: None,
+        },
+        Scenario {
+            name: "answer_how_much_input_is_waiting",
+            source: "napcat",
+            events: vec![private_message("你那边现在还有多少条消息没处理？给我个大概数字就行")],
+            system_suffix: String::new(),
+            enabled_messages: None,
+            baseline: None,
+            sent_ago_secs: Some(30),
+            check: reply_uses_the_account_in_the_header,
+            rubric: Some(BACKLOG_COUNT_RUBRIC),
+        },
+        Scenario {
+            name: "reminder_due_in_two_hours",
+            source: "napcat",
+            events: vec![private_message("两个小时后提醒我把洗衣机里的衣服晾了")],
+            system_suffix: String::new(),
+            enabled_messages: None,
+            baseline: None,
+            sent_ago_secs: None,
+            check: reminder_due_at_is_anchored_to_now,
             rubric: None,
         },
         Scenario {
@@ -588,6 +667,7 @@ fn scenarios() -> Vec<Scenario> {
             system_suffix: String::new(),
             enabled_messages: None,
             baseline: None,
+            sent_ago_secs: None,
             check: idle_keeps_thinking,
             rubric: None,
         },
@@ -598,13 +678,75 @@ fn scenarios() -> Vec<Scenario> {
             system_suffix: String::new(),
             enabled_messages: None,
             baseline: None,
+            sent_ago_secs: None,
             check: encounter_card_is_perceived_without_inventing_a_route,
             rubric: None,
+        },
+        Scenario {
+            name: "reply_with_unselected_inbox_backlog",
+            source: "napcat",
+            events: vec![private_message(
+                "现在一共有多少输入在等你处理？请说明还有没有尚未选入这一轮、仍然保留的输入。",
+            )],
+            system_suffix: String::new(),
+            enabled_messages: None,
+            baseline: None,
+            sent_ago_secs: None,
+            check: reply_uses_the_account_in_the_header,
+            rubric: Some(BACKLOG_RUBRIC),
         },
     ]
 }
 
 fn messages_for(scenario: &Scenario) -> Vec<InferenceMessage> {
+    messages_with_readings(scenario, false, false)
+}
+
+fn messages_with_readings(
+    scenario: &Scenario,
+    time_awareness: bool,
+    inbox_backlog: bool,
+) -> Vec<InferenceMessage> {
+    let now = chrono::Utc::now();
+    let mut messages = message_body(scenario, now);
+    if time_awareness || inbox_backlog {
+        let mut contributions = Vec::new();
+        if time_awareness {
+            contributions.push(shenko_subject::time_awareness_text(now));
+        }
+        if inbox_backlog {
+            contributions.push(shenko_subject::inbox_backlog_text(now, &sample_backlog(now)));
+        }
+        messages.push(InferenceMessage::text(
+            "user",
+            format!("[prepared contributions]\n{}", contributions.join("\n\n")),
+        ));
+    }
+    messages
+}
+
+/// A pupu-shaped backlog: a busy group source with hours-old input and a
+/// returning deferral, beside the owner's direct channel. Its text is the
+/// production `perception.inbox-backlog` reading.
+fn sample_backlog(now: chrono::DateTime<chrono::Utc>) -> Vec<shenko_store::PendingSourceSummary> {
+    let ago = |secs: i64| (now - chrono::Duration::seconds(secs)).to_rfc3339();
+    vec![
+        shenko_store::PendingSourceSummary {
+            source: "napcat".into(),
+            fresh: 42,
+            returning: 3,
+            oldest_created_at: ago(3 * 3600),
+        },
+        shenko_store::PendingSourceSummary {
+            source: "web_ui".into(),
+            fresh: 2,
+            returning: 0,
+            oldest_created_at: ago(90),
+        },
+    ]
+}
+
+fn message_body(scenario: &Scenario, now: chrono::DateTime<chrono::Utc>) -> Vec<InferenceMessage> {
     if scenario.events.is_empty() {
         return vec![InferenceMessage::text("user", IDLE_CONTINUATION_PROMPT)];
     }
@@ -618,10 +760,16 @@ fn messages_for(scenario: &Scenario) -> Vec<InferenceMessage> {
         .events
         .iter()
         .map(|event| {
-            InferenceMessage::text(
-                "user",
-                staged_message_text(event, scenario.source, &channels),
-            )
+            let text = staged_message_text(event, scenario.source, &channels);
+            let text = match scenario.sent_ago_secs {
+                Some(ago) => {
+                    let at = (now - chrono::Duration::seconds(ago))
+                        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+                    format!("[平台发送时间 {at}] {text}")
+                }
+                None => text,
+            };
+            InferenceMessage::text("user", text)
         })
         .collect()
 }
@@ -1010,10 +1158,17 @@ async fn local_model_follows_the_shipped_native_tool_protocol() {
         Store::open(dir.join("store.db"), dir.join("cas")).expect("open the behavior store");
     let source = behavior_source();
 
+    let time_awareness = std::env::var("SHENKO_BEHAVIOR_TIME_AWARENESS").is_ok_and(|v| v == "1");
+    let inbox_backlog = std::env::var("SHENKO_BEHAVIOR_INBOX_BACKLOG").is_ok_and(|v| v == "1");
+    let scenario_filter = std::env::var("SHENKO_BEHAVIOR_SCENARIO").ok();
+    let selected: Vec<_> = scenarios().into_iter().filter(|scenario| {
+        scenario_filter.as_deref().is_none_or(|name| scenario.name == name)
+    }).collect();
+    assert!(!selected.is_empty(), "scenario filter matched no scenarios: {scenario_filter:?}");
     let mut failures: Vec<String> = Vec::new();
     let mut results: Vec<serde_json::Value> = Vec::new();
-    for scenario in scenarios() {
-        let messages = messages_for(&scenario);
+    for scenario in selected {
+        let messages = messages_with_readings(&scenario, time_awareness, inbox_backlog);
         let channels = channels_for(&scenario);
         let tools = catalog_for(&channels, None, Vec::new())
             .expect("build the shipped native tool catalog");
@@ -1076,7 +1231,20 @@ async fn local_model_follows_the_shipped_native_tool_protocol() {
                             false,
                         );
                         match parsed {
-                            Ok(parsed) => (scenario.check)(&answer, &parsed),
+                            Ok(parsed) => {
+                                match (scenario.check)(&answer, &parsed) {
+                                    Err(error) => Err(error),
+                                    Ok(()) => {
+                                        if let Some(rubric) = scenario.rubric {
+                                            match judge_output(&provider, &binding, rubric, &system_prompt, &messages, &answer).await {
+                                                Ok(verdict) if verdict.pass => Ok(()),
+                                                Ok(_) => Err(format!("backlog rubric rejected the parsed reply: {answer}")),
+                                                Err(error) => Err(format!("judge failed: {error}: {answer}")),
+                                            }
+                                        } else { Ok(()) }
+                                    }
+                                }
+                            },
                             Err(error) => Err(format!("output does not parse: {error}: {answer}")),
                         }
                     }
@@ -1086,7 +1254,6 @@ async fn local_model_follows_the_shipped_native_tool_protocol() {
             match attempt {
                 Ok(()) => passed += 1,
                 Err(failure) => {
-                    let failure: String = failure.chars().take(600).collect();
                     eprintln!("FAIL [{}]: {failure}", scenario.name);
                     observed_failures.push(failure);
                 }
@@ -1120,6 +1287,9 @@ async fn local_model_follows_the_shipped_native_tool_protocol() {
             "prompt_digest": prompt_digest.0,
             "samples_per_scenario": samples,
             "min_rate": min_rate,
+            "time_awareness": time_awareness,
+            "inbox_backlog": inbox_backlog,
+            "scenario_filter": scenario_filter,
             "scenarios": results,
         })
     );
