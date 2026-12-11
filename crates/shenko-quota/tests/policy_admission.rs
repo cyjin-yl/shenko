@@ -5,6 +5,11 @@ use chrono::{DateTime, Duration, TimeZone, Utc};
 use shenko_quota::*;
 use shenko_types::{commit::CommitRef, ids::{EntityId, LedgerSeq}};
 
+/// Forecast inputs read without a ledger head: every charged attempt is listed.
+fn listed(attempts: &[LocalAttempt]) -> ForecastInputs {
+    ForecastInputs { attempts: attempts.to_vec(), ..ForecastInputs::default() }
+}
+
 fn now() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 10, 27, 12, 0, 0).unwrap()
 }
@@ -23,10 +28,11 @@ fn forecast_of(rows: Vec<(&str, Planning, Option<Range>)>) -> QuotaForecast {
         computed_at: now(),
         freshness: Freshness::Fresh,
         source_validity: SourceValidity::FreshUntil { exclusive: now() + Duration::hours(24) },
-        options: ForecastOptions { ttl: Duration::minutes(5), stale: StaleUse::Refuse },
+        options: ForecastOptions { ttl: Duration::minutes(5), stale: StaleUse::Refuse, ..ForecastOptions::default() },
         cost_model_version: None,
         horizon: None,
         confidence: Confidence::Unknown,
+        local_ledger_commit: None,
         windows: rows
             .into_iter()
             .map(|(key, planning, remaining)| WindowForecast {
@@ -38,6 +44,7 @@ fn forecast_of(rows: Vec<(&str, Planning, Option<Range>)>) -> QuotaForecast {
                 external_cost: Some(Range::zero()),
                 assumptions: WindowAssumptions::default(),
                 accounted_attempts: Vec::new(),
+                period_floor: None,
                 basis: Freshness::Fresh,
                 planning,
             })
@@ -138,7 +145,7 @@ fn request_snapshot(remaining: &str) -> QuotaSnapshot {
 }
 
 fn options(stale: StaleUse) -> ForecastOptions {
-    ForecastOptions { ttl: Duration::minutes(5), stale }
+    ForecastOptions { ttl: Duration::minutes(5), stale, ..ForecastOptions::default() }
 }
 
 /// PR88 post-merge review: a reported empty request bucket is exhausted.
@@ -147,7 +154,7 @@ fn options(stale: StaleUse) -> ForecastOptions {
 fn replenishing_provider_reported_empty_is_exhausted() {
     let p = single_window_policy("api:requests", "requests", &[("cloud", 1.0)]);
     let refill = now() + Duration::minutes(10);
-    let empty = forecast(&request_snapshot("0"), &[], &HashMap::new(), now(), options(StaleUse::Refuse));
+    let empty = forecast(&request_snapshot("0"), &ForecastInputs::default(), &HashMap::new(), now(), options(StaleUse::Refuse));
     let exhausted = decide_fixture(&p, &[empty], false, None, now());
     assert_eq!(exhausted.choice, Choice::ProviderExhausted {
         windows: vec![wref("api:requests")], until: Some(refill),
@@ -178,8 +185,8 @@ fn passed_refill_recomputes_multiwindow_exhaustion_before_admission() {
     let attempt = LocalAttempt { request_id: EntityId::new(), provider_id: "anthropic".into(),
         account_scope_ref: "sub".into(), window_key: "api:input-tokens".into(), unit: "tokens".into(),
         ledger_commit: CommitRef::new(EntityId::new(), LedgerSeq(1)),
-        cost: Range::point(500.0).unwrap(), billing: AttemptBilling::Unknown };
-    let observed = forecast(&snapshot, &[attempt], &HashMap::new(), now(), options(StaleUse::Refuse));
+        cost: Range::point(500.0).unwrap(), billing: AttemptBilling::Unknown, ended: None };
+    let observed = forecast(&snapshot, &listed(&[attempt]), &HashMap::new(), now(), options(StaleUse::Refuse));
     let initial = decide_fixture(&p, &[observed.clone()], false, None, now());
     assert_eq!(initial.choice, Choice::ProviderExhausted {
         windows: vec![wref("api:requests")], until: Some(now() + Duration::minutes(10)),
@@ -203,7 +210,7 @@ fn passed_refill_recomputes_multiwindow_exhaustion_before_admission() {
 fn stale_last_known_empty_is_not_current_provider_exhaustion() {
     let p = single_window_policy("api:requests", "requests", &[("cloud", 1.0)]);
     let later = now() + Duration::minutes(6);
-    let stale = forecast(&request_snapshot("0"), &[], &HashMap::new(), later, options(StaleUse::LastKnown));
+    let stale = forecast(&request_snapshot("0"), &ForecastInputs::default(), &HashMap::new(), later, options(StaleUse::LastKnown));
     let decision = decide_fixture(&p, &[stale], false, None, later);
     assert_eq!(decision.choice, Choice::Wait { until: Some(now() + Duration::minutes(10)) });
     let AdmissionOutcome::Quota(admission) = admit_fixture(
@@ -219,7 +226,7 @@ fn local_configured_cap_is_not_provider_exhaustion() {
     snapshot.source_kind = SourceKind::LocalMeter;
     snapshot.windows[0].enforcement = Enforcement::ConfiguredCap;
     snapshot.windows[0].remaining.as_mut().unwrap().basis = Basis::LocallyMeasured;
-    let local = forecast(&snapshot, &[], &HashMap::new(), now(), options(StaleUse::Refuse));
+    let local = forecast(&snapshot, &ForecastInputs::default(), &HashMap::new(), now(), options(StaleUse::Refuse));
     let decision = decide_fixture(&p, &[local], false, None, now());
     assert_eq!(decision.choice, Choice::Wait { until: Some(now() + Duration::minutes(10)) });
     let AdmissionOutcome::Quota(admission) = admit_fixture(
@@ -235,7 +242,7 @@ fn locally_reconciled_zero_is_not_provider_exhaustion() {
     snapshot.windows[0].remaining = Some(Measurement { value: None, lower: Some(0.0), upper: Some(2.0),
         basis: Basis::ProviderReported, precision: None });
     snapshot.windows[0].capacity = Some(Measurement { basis: Basis::LocallyMeasured, ..Measurement::reported(0.0) });
-    let reconciled = forecast(&snapshot, &[], &HashMap::new(), now(), options(StaleUse::Refuse));
+    let reconciled = forecast(&snapshot, &ForecastInputs::default(), &HashMap::new(), now(), options(StaleUse::Refuse));
     assert_eq!(reconciled.windows[0].remaining, Some(Range::zero()));
     let decision = decide_fixture(&p, &[reconciled], false, None, now());
     assert_eq!(decision.choice, Choice::Wait { until: Some(now() + Duration::minutes(10)) });
@@ -244,7 +251,7 @@ fn locally_reconciled_zero_is_not_provider_exhaustion() {
 #[test]
 fn legacy_forecast_without_exhaustion_evidence_cannot_claim_provider_limit() {
     let p = single_window_policy("api:requests", "requests", &[("cloud", 1.0)]);
-    let fresh = forecast(&request_snapshot("0"), &[], &HashMap::new(), now(), options(StaleUse::Refuse));
+    let fresh = forecast(&request_snapshot("0"), &ForecastInputs::default(), &HashMap::new(), now(), options(StaleUse::Refuse));
     let mut encoded = serde_json::to_value(fresh).unwrap();
     encoded["windows"][0].as_object_mut().unwrap().remove("provider_exhaustion").unwrap();
     let legacy: QuotaForecast = serde_json::from_value(encoded).unwrap();
@@ -380,7 +387,7 @@ fn admission_paces_and_keeps_wait_exhaustion_and_unknown_apart() {
         (now() + Duration::hours(2)).timestamp(), (now() + Duration::hours(80)).timestamp()
     );
     let snapshot = from_statusline(&ctx, &statusline, true);
-    let at_limit = forecast(&snapshot, &[], &HashMap::new(), now(), options(StaleUse::Refuse));
+    let at_limit = forecast(&snapshot, &ForecastInputs::default(), &HashMap::new(), now(), options(StaleUse::Refuse));
     let d = decide_fixture(&p, &[at_limit], false, None, now());
     assert!(matches!(&d.choice, Choice::ProviderExhausted { windows, .. } if windows == &vec![wref("five_hour")]));
     assert_eq!(state(admit_fixture(&p, &d, EntityId::new(), &mut Pacer::default(), now())).state, AdmissionState::ProviderExhausted);
@@ -442,6 +449,7 @@ fn exhaustion_fallback_capacity_block_and_cancellation() {
         request_id: admitted.request_id, provider_id: cost.window.provider_id.clone(),
         account_scope_ref: cost.window.account_scope_ref.clone(), window_key: cost.window.window_key.clone(),
         unit: cost.unit.clone(), ledger_commit: commit, cost: cost.amount, billing: AttemptBilling::Unknown,
+        ended: None,
     }).collect();
     let armed = mark_armed(&mut sent_pacer, &admitted, &attempts).unwrap();
     assert_eq!(mark_armed(&mut sent_pacer, &admitted, &attempts).unwrap(), armed);
@@ -469,8 +477,8 @@ fn bucket_reservations_survive_replay_cancel_and_coverage() {
         ("anthropic-ratelimit-requests-limit", "1"),
         ("anthropic-ratelimit-requests-remaining", "1"),
     ]);
-    let options = ForecastOptions { ttl: Duration::minutes(5), stale: StaleUse::Refuse };
-    let first_forecast = forecast(&snapshot, &[], &HashMap::new(), now(), options);
+    let options = ForecastOptions { ttl: Duration::minutes(5), stale: StaleUse::Refuse, ..ForecastOptions::default() };
+    let first_forecast = forecast(&snapshot, &ForecastInputs::default(), &HashMap::new(), now(), options);
     let decision = decide(&p, &[first_forecast], &available, None, now()).unwrap();
     assert!(matches!(decision.choice, Choice::Cloud { rate_per_hour: None, .. }));
     let encoded = serde_json::to_string(&decision).unwrap();
@@ -501,7 +509,7 @@ fn bucket_reservations_survive_replay_cancel_and_coverage() {
     let ledger = EntityId::new();
     let attempt = LocalAttempt { request_id: sent_id, provider_id: "anthropic".into(), account_scope_ref: "sub".into(),
         window_key: "api:requests".into(), unit: "requests".into(), ledger_commit: CommitRef::new(ledger, LedgerSeq(3)),
-        cost: Range::point(1.0).unwrap(), billing: AttemptBilling::Unknown };
+        cost: Range::point(1.0).unwrap(), billing: AttemptBilling::Unknown, ended: None };
     let armed = mark_armed(&mut sent_pacer, &sent, &[attempt.clone()]).unwrap();
     let saved = serde_json::to_string(&sent_pacer).unwrap();
     sent_pacer = serde_json::from_str(&saved).unwrap();
@@ -513,13 +521,13 @@ fn bucket_reservations_survive_replay_cancel_and_coverage() {
 
     let unrelated = LocalAttempt { ledger_commit: CommitRef::new(EntityId::new(), LedgerSeq(3)), ..attempt.clone() };
     snapshot.covered_through = Some(CoveredThrough { local_ledger_commit: unrelated.ledger_commit });
-    let wrong = forecast(&snapshot, &[unrelated], &HashMap::new(), now(), options);
+    let wrong = forecast(&snapshot, &listed(&[unrelated]), &HashMap::new(), now(), options);
     let wrong_decision = decide(&p, &[wrong], &available, None, now()).unwrap();
     assert!(matches!(admit(&p, &wrong_decision, waiting_id, &mut sent_pacer, &available, now()),
         AdmissionOutcome::Quota(admission) if admission.state == AdmissionState::QuotaPolicyWait),
         "same request and sequence in a different ledger must not release the bound reservation");
     snapshot.covered_through = Some(CoveredThrough { local_ledger_commit: CommitRef::new(ledger, LedgerSeq(3)) });
-    let covered = forecast(&snapshot, &[attempt.clone()], &HashMap::new(), now(), options);
+    let covered = forecast(&snapshot, &listed(&[attempt.clone()]), &HashMap::new(), now(), options);
     assert!(covered.windows[0].accounted_attempts.iter().any(|a| a.request_id == sent_id && a.covered));
     let next = decide(&p, &[covered], &available, None, now()).unwrap();
     assert!(matches!(admit(&p, &next, waiting_id, &mut sent_pacer, &available, now()),
@@ -531,14 +539,14 @@ fn bucket_reservations_survive_replay_cancel_and_coverage() {
         ("anthropic-ratelimit-requests-limit", "2"),
         ("anthropic-ratelimit-requests-remaining", "2"),
     ]);
-    let original = forecast(&larger, &[], &HashMap::new(), now(), options);
+    let original = forecast(&larger, &ForecastInputs::default(), &HashMap::new(), now(), options);
     let decision = decide(&p, &[original], &available, None, now()).unwrap();
     let mut pacer = Pacer::default();
     let AdmissionOutcome::Quota(first) = admit(&p, &decision, sent_id, &mut pacer, &available, now()) else { panic!("first must admit") };
     mark_armed(&mut pacer, &first, &[attempt.clone()]).unwrap();
-    let duplicate = forecast(&larger, &[attempt.clone(), attempt.clone()], &HashMap::new(), now(), options);
+    let duplicate = forecast(&larger, &listed(&[attempt.clone(), attempt.clone()]), &HashMap::new(), now(), options);
     assert!(matches!(duplicate.windows[0].planning, Planning::Unknown { .. }));
-    let unreflected = forecast(&larger, &[attempt.clone()], &HashMap::new(), now(), options);
+    let unreflected = forecast(&larger, &listed(&[attempt.clone()]), &HashMap::new(), now(), options);
     assert!(!unreflected.windows[0].accounted_attempts[0].covered);
     let decision = decide(&p, &[unreflected], &available, None, now()).unwrap();
     assert!(matches!(admit(&p, &decision, EntityId::new(), &mut pacer, &available, now()),
@@ -550,7 +558,7 @@ fn bucket_reservations_survive_replay_cancel_and_coverage() {
         ("anthropic-ratelimit-requests-limit", "1"),
         ("anthropic-ratelimit-requests-remaining", "1"),
     ]);
-    let old_forecast = forecast(&old_snapshot, &[], &HashMap::new(), now(), options);
+    let old_forecast = forecast(&old_snapshot, &ForecastInputs::default(), &HashMap::new(), now(), options);
     let old_decision = decide(&p, &[old_forecast], &available, None, now()).unwrap();
     let mut stale_pacer = Pacer::default();
     let old_id = EntityId::new();
@@ -564,7 +572,7 @@ fn bucket_reservations_survive_replay_cancel_and_coverage() {
         ("anthropic-ratelimit-requests-remaining", "0"),
     ]);
     spent.covered_through = Some(CoveredThrough { local_ledger_commit: old_attempt.ledger_commit });
-    let newer = forecast(&spent, &[old_attempt], &HashMap::new(), later, options);
+    let newer = forecast(&spent, &listed(&[old_attempt]), &HashMap::new(), later, options);
     let _newer_decision = decide(&p, &[newer], &available, None, later).unwrap();
     assert!(!matches!(admit(&p, &old_decision, EntityId::new(), &mut stale_pacer, &available, later),
         AdmissionOutcome::Quota(admission) if admission.state == AdmissionState::Admitted),
@@ -593,15 +601,15 @@ fn source_freshness_expires_both_forecasts_and_decisions() {
         source_version: None, attribution: Attribution::Exclusive, observed_at: now() };
     let snapshot = from_api_headers(&ctx, [("anthropic-ratelimit-requests-limit", "1"),
         ("anthropic-ratelimit-requests-remaining", "1")]);
-    let options = ForecastOptions { ttl: Duration::minutes(5), stale: StaleUse::Refuse };
-    let original = forecast(&snapshot, &[], &HashMap::new(), now(), options);
+    let options = ForecastOptions { ttl: Duration::minutes(5), stale: StaleUse::Refuse, ..ForecastOptions::default() };
+    let original = forecast(&snapshot, &ForecastInputs::default(), &HashMap::new(), now(), options);
     let decision = decide(&p, &[original.clone()], &available, None, now()).unwrap();
     let later = now() + Duration::minutes(6);
     assert!(matches!(admit(&p, &decision, EntityId::new(), &mut Pacer::default(), &available, later),
         AdmissionOutcome::Quota(record) if record.state == AdmissionState::Eligible));
     let expired = decide(&p, &[original], &available, None, later).unwrap();
     assert!(matches!(expired.choice, Choice::ObservationBlocked { .. }));
-    let last_known = forecast(&snapshot, &[], &HashMap::new(), later,
+    let last_known = forecast(&snapshot, &ForecastInputs::default(), &HashMap::new(), later,
         ForecastOptions { stale: StaleUse::LastKnown, ..options });
     assert_eq!(last_known.freshness, Freshness::Stale);
     assert!(matches!(decide(&p, &[last_known], &available, None, later).unwrap().choice, Choice::Cloud { .. }));
@@ -692,4 +700,75 @@ fn unrelated_quota_windows_do_not_share_a_pacing_clock() {
     assert!(matches!(admit(&p, &a, EntityId::new(), &mut pacer, &only_a, next_now),
         AdmissionOutcome::Quota(admission) if admission.state == AdmissionState::Admitted),
         "a newly observed period must not inherit an old period's pacing clock");
+}
+
+/// A constraint that names its forecast's ledger head already counts every
+/// armed attempt of that ledger at or before the head, so admission adds
+/// nothing for them. Anything the head does not cover is still reserved in
+/// full, and a listed attempt keeps the listed rule.
+#[test]
+fn ledger_head_counts_armed_attempts_once() {
+    let window = wref("api:requests");
+    let p = single_window_policy("api:requests", "requests", &[("cloud", 1.0)]);
+    let available = availability(&p, false);
+    let ctx = ObservationContext { provider_id: "anthropic".into(), account_scope_ref: "sub".into(),
+        source_version: None, attribution: Attribution::Exclusive, observed_at: now() };
+    let bucket = |remaining: &str| from_api_headers(&ctx, [
+        ("anthropic-ratelimit-requests-limit", "10"),
+        ("anthropic-ratelimit-requests-remaining", remaining),
+    ]);
+    let roomy = forecast(&bucket("10"), &ForecastInputs::default(), &HashMap::new(), now(), options(StaleUse::Refuse));
+    let roomy = decide(&p, &[roomy], &available, None, now()).unwrap();
+    let ledger = EntityId::new();
+    let foreign = EntityId::new();
+    let mut pacer = Pacer::default();
+    let mut rows = Vec::new();
+    // Armed at or before the head, armed after it, armed in another ledger,
+    // and admitted but never armed.
+    for commit in [Some(CommitRef::new(ledger, LedgerSeq(3))), Some(CommitRef::new(ledger, LedgerSeq(9))),
+        Some(CommitRef::new(foreign, LedgerSeq(2))), None]
+    {
+        let id = EntityId::new();
+        let AdmissionOutcome::Quota(admitted) = admit(&p, &roomy, id, &mut pacer, &available, now()) else {
+            panic!("roomy decision admits");
+        };
+        let Some(commit) = commit else { continue };
+        let row = LocalAttempt { request_id: id, provider_id: "anthropic".into(), account_scope_ref: "sub".into(),
+            window_key: "api:requests".into(), unit: "requests".into(), ledger_commit: commit,
+            cost: Range::point(1.0).unwrap(), billing: AttemptBilling::Unknown, ended: None };
+        mark_armed(&mut pacer, &admitted, std::slice::from_ref(&row)).unwrap();
+        rows.push(row);
+    }
+    // The store reads at head (ledger, 5): the row armed at 9 is not there yet.
+    let head = CommitRef::new(ledger, LedgerSeq(5));
+    let inputs = ForecastInputs { attempts: vec![rows[0].clone(), rows[2].clone()], local_ledger_commit: Some(head),
+        ..ForecastInputs::default() };
+    let read = forecast(&bucket("5"), &inputs, &HashMap::new(), now(), options(StaleUse::Refuse));
+    assert_eq!(read.windows[0].unreflected_own_cost, Range::new(0.0, 2.0));
+    assert_eq!(read.windows[0].accounted_attempts.len(), 1, "only the foreign attempt is listed");
+    let decision = decide(&p, &[read], &available, None, now()).unwrap();
+    let constraint = &decision.constraints[0];
+    assert_eq!((constraint.window.clone(), constraint.available, constraint.local_ledger_commit), (window, Some(3.0), Some(head)));
+    // Reserved: 0 (counted) + 1 (after head) + 0 (listed: 1 − 1) + 1 (unarmed),
+    // so exactly one more request fits in the 3 held.
+    let reopened: PolicyDecision = serde_json::from_str(&serde_json::to_string(&decision).unwrap()).unwrap();
+    assert!(matches!(admit(&p, &reopened, EntityId::new(), &mut pacer, &available, now()),
+        AdmissionOutcome::Quota(admission) if admission.state == AdmissionState::Admitted));
+    assert!(matches!(admit(&p, &reopened, EntityId::new(), &mut pacer, &available, now()),
+        AdmissionOutcome::Quota(admission) if admission.state == AdmissionState::QuotaPolicyWait));
+
+    // The same constraint without a head (a legacy record) charges the
+    // unlisted armed attempt again: today's conservative numbers.
+    let mut legacy = reopened.clone();
+    legacy.decision_id = EntityId::new();
+    legacy.constraints[0].local_ledger_commit = None;
+    legacy.constraints[0].available = Some(5.0);
+    let encoded = serde_json::to_string(&legacy).unwrap();
+    assert!(!encoded.contains("local_ledger_commit"));
+    let mut fresh_pacer = pacer.clone();
+    // Reserved now: 1 + 1 + 0 + 1 + 1 (the request admitted above) = 4 of 5.
+    assert!(matches!(admit(&p, &legacy, EntityId::new(), &mut fresh_pacer, &available, now()),
+        AdmissionOutcome::Quota(admission) if admission.state == AdmissionState::Admitted));
+    assert!(matches!(admit(&p, &legacy, EntityId::new(), &mut fresh_pacer, &available, now()),
+        AdmissionOutcome::Quota(admission) if admission.state == AdmissionState::QuotaPolicyWait));
 }

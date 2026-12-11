@@ -49,7 +49,7 @@ fn request_snapshot(remaining: &str, observed_at: DateTime<Utc>) -> QuotaSnapsho
 }
 
 fn options() -> ForecastOptions {
-    ForecastOptions { ttl: Duration::minutes(5), stale: StaleUse::Refuse }
+    ForecastOptions { ttl: Duration::minutes(5), stale: StaleUse::Refuse, ..ForecastOptions::default() }
 }
 
 /// One cloud profile costing one request of the only window.
@@ -91,11 +91,12 @@ fn availability(policy: &QuotaPolicy, state: BackendState) -> HashMap<String, Ba
 }
 
 fn request_forecast(snapshot: &QuotaSnapshot) -> QuotaForecast {
-    forecast(snapshot, &[], &HashMap::new(), now(), options())
+    forecast(snapshot, &ForecastInputs::default(), &HashMap::new(), now(), options())
 }
 
 /// A forecaster that keeps the reading but publishes no plan at all: the
-/// replacement is visible in the record without inventing a balance.
+/// replacement is visible in the record without inventing a balance. It also
+/// claims a ledger head it was never given, which the seam must not keep.
 struct ScriptedForecaster;
 
 impl QuotaForecaster for ScriptedForecaster {
@@ -108,6 +109,8 @@ impl QuotaForecaster for ScriptedForecaster {
         for window in &mut produced.windows {
             window.planning = Planning::Unknown { reason: "scripted: no plan published".into() };
         }
+        produced.local_ledger_commit = Some(shenko_types::commit::CommitRef::new(
+            EntityId::new(), shenko_types::ids::LedgerSeq(u64::MAX)));
         Ok(produced)
     }
 }
@@ -177,7 +180,7 @@ fn baseline_strategy_reproduces_the_pure_functions_and_is_attributed() {
     let produced = baseline
         .forecast(ForecastRequest {
             snapshot: &snapshot,
-            attempts: &[],
+            inputs: &ForecastInputs::default(),
             assumptions: &HashMap::new(),
             now: now(),
             options: options(),
@@ -185,12 +188,12 @@ fn baseline_strategy_reproduces_the_pure_functions_and_is_attributed() {
         .unwrap();
     assert_eq!(
         produced.cost_model_version.as_deref(),
-        Some("shenko.quota.rolling_baseline@1")
+        Some("shenko.quota.rolling_baseline@2")
     );
     // The content identity includes provenance; the facade deliberately adds
     // its strategy identity without changing the underlying forecast.
     let mut expected = pure.clone();
-    expected.cost_model_version = Some("shenko.quota.rolling_baseline@1".into());
+    expected.cost_model_version = Some("shenko.quota.rolling_baseline@2".into());
     assert_eq!(
         forecast_material(&expected),
         forecast_material(&produced),
@@ -200,7 +203,7 @@ fn baseline_strategy_reproduces_the_pure_functions_and_is_attributed() {
     // Attribution is additive: a record produced without the seam keeps no
     // key at all, so a legacy row still round-trips byte for byte.
     assert!(!serde_json::to_string(&pure).unwrap().contains("cost_model_version"));
-    assert!(serde_json::to_string(&produced).unwrap().contains("shenko.quota.rolling_baseline@1"));
+    assert!(serde_json::to_string(&produced).unwrap().contains("shenko.quota.rolling_baseline@2"));
 
     // The same for the routing strategy.
     let policy = policy();
@@ -217,7 +220,7 @@ fn baseline_strategy_reproduces_the_pure_functions_and_is_attributed() {
             now: now(),
         })
         .unwrap();
-    assert_eq!(routed.strategy.as_deref(), Some("shenko.quota.rolling_baseline@1"));
+    assert_eq!(routed.strategy.as_deref(), Some("shenko.quota.rolling_baseline@2"));
     assert_eq!(routed.choice, pure_decision.choice);
 
     // And for admission: the durable record is identical under the baseline.
@@ -258,10 +261,11 @@ fn replacement_forecaster_is_used_and_refusal_fabricates_nothing() {
     registry.register_forecaster(Box::new(ScriptedForecaster)).unwrap();
     registry.select(StrategyKind::Forecast, "test.scripted_forecast").unwrap();
     let strategies = QuotaStrategies::from_registry(registry);
+    let head = shenko_types::commit::CommitRef::new(EntityId::new(), shenko_types::ids::LedgerSeq(7));
     let produced = strategies
         .forecast(ForecastRequest {
             snapshot: &snapshot,
-            attempts: &[],
+            inputs: &ForecastInputs { local_ledger_commit: Some(head), ..ForecastInputs::default() },
             assumptions: &HashMap::new(),
             now: now(),
             options: options(),
@@ -271,6 +275,8 @@ fn replacement_forecaster_is_used_and_refusal_fabricates_nothing() {
         produced.cost_model_version.as_deref(),
         Some("test.scripted_forecast@1")
     );
+    // The head is the fact of the read: a forecaster cannot widen it.
+    assert_eq!(produced.local_ledger_commit, Some(head));
     assert!(produced
         .windows
         .iter()
@@ -285,7 +291,7 @@ fn replacement_forecaster_is_used_and_refusal_fabricates_nothing() {
     let error = refusing
         .forecast(ForecastRequest {
             snapshot: &snapshot,
-            attempts: &[],
+            inputs: &ForecastInputs::default(),
             assumptions: &HashMap::new(),
             now: now(),
             options: options(),
@@ -432,6 +438,7 @@ fn cadence_withholds_fresh_admissions_without_spending_or_rewriting_history() {
             ledger_commit: commit,
             cost: cost.amount,
             billing: AttemptBilling::Unknown,
+            ended: None,
         })
         .collect();
     let armed = mark_armed(&mut armed_pacer, &admitted, &attempts).unwrap();
@@ -480,6 +487,15 @@ fn strategy_registration_refuses_ambiguous_or_reserved_identities() {
     }
     assert_eq!(
         registry.register_forecaster(Box::new(Fixed(wrong_version))),
+        Err(StrategyError::ProtocolMismatch)
+    );
+    // A version-1 forecaster predates the ledger head: it may not count an
+    // armed attempt that admission no longer charges again.
+    let mut before_head = descriptor(StrategyKind::Forecast, "test.before_head", "1");
+    before_head.protocol_version = 1;
+    assert_eq!(QUOTA_STRATEGY_PROTOCOL_VERSION, 2);
+    assert_eq!(
+        registry.register_forecaster(Box::new(Fixed(before_head))),
         Err(StrategyError::ProtocolMismatch)
     );
     // An empty or padded identifier is not a stable name.
@@ -556,14 +572,14 @@ fn stale_evidence_keeps_its_unknown_plan_through_the_strategy_layer() {
     let produced = baseline
         .forecast(ForecastRequest {
             snapshot: &snapshot,
-            attempts: &[],
+            inputs: &ForecastInputs::default(),
             assumptions: &HashMap::new(),
             now: now(),
             options: options(),
         })
         .unwrap();
     assert_ne!(produced.freshness, Freshness::Fresh);
-    assert_eq!(produced.cost_model_version.as_deref(), Some("shenko.quota.rolling_baseline@1"));
+    assert_eq!(produced.cost_model_version.as_deref(), Some("shenko.quota.rolling_baseline@2"));
     assert!(
         produced
             .windows
