@@ -1360,9 +1360,17 @@ fn publication_parent_authority(
 }
 
 /// The rows of a table that still hold a legacy publication target.
+/// Publication intents whose target has no `schema_version` yet. Current
+/// targets always serialize it, so they are filtered here instead of being
+/// re-read and parsed on every open. A payload that is not valid JSON still
+/// reaches the Rust parser and fails there, as before.
 fn legacy_publication_rows(conn: &rusqlite::Connection) -> Result<Vec<String>> {
     let mut statement = conn.prepare(
-        "SELECT intent_id FROM subject_intents WHERE kind='publication' AND payload LIKE '%\"target\":%'",
+        "SELECT intent_id FROM subject_intents WHERE kind='publication' AND payload LIKE '%\"target\":%'
+           AND CASE WHEN json_valid(payload)
+                    THEN json_type(payload,'$.target') IS NOT NULL
+                         AND json_type(payload,'$.target.schema_version') IS NULL
+                    ELSE 1 END",
     )?;
     Ok(statement
         .query_map([], |row| row.get::<_, String>(0))?
@@ -1612,5 +1620,25 @@ pub(crate) fn rewrite_legacy_targets(decision: &mut serde_json::Value) {
         if output.get("schema_version").and_then(|v| v.as_u64()) == Some(4) {
             output.insert("schema_version".to_string(), serde_json::json!(5));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn open_scan_selects_only_unversioned_publication_targets() -> anyhow::Result<()> {
+        let conn = rusqlite::Connection::open_in_memory()?;
+        conn.execute_batch(
+            r#"CREATE TABLE subject_intents(intent_id TEXT, kind TEXT, payload TEXT);
+               INSERT INTO subject_intents VALUES
+                 ('legacy','publication','{"target":{"kind":"qq_group","id":7}}'),
+                 ('current','publication','{"target":{"schema_version":3,"kind":"qq_group","id":"7"}}'),
+                 ('broken','publication','{"target":'),
+                 ('other','reply','{"target":{"kind":"qq_group","id":7}}');"#,
+        )?;
+        let mut rows = super::legacy_publication_rows(&conn)?;
+        rows.sort();
+        assert_eq!(rows, ["broken", "legacy"]);
+        Ok(())
     }
 }
