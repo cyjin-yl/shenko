@@ -17,6 +17,7 @@ use crate::cognition_hooks::{CognitionDecisions, resolve_cognition};
 use crate::loop_runner::{
     SubjectLoopState, SystemPrompt, append_step_context, stable_system_prompt_with_frame,
 };
+use crate::observability::LogSite;
 
 #[path = "subject_attachment.rs"]
 mod subject_attachment;
@@ -349,6 +350,23 @@ impl Drop for ContextPreparer {
     }
 }
 
+/// Reports a blocking worker's completion. `JoinHandle::abort` cannot preempt a
+/// `spawn_blocking` closure, so without this line a preparer that ran to the
+/// end after its owner was dropped is never observed at all.
+#[must_use]
+struct PreparerCompletion {
+    started: std::time::Instant,
+    leaf: Option<u64>,
+}
+
+impl Drop for PreparerCompletion {
+    fn drop(&mut self) {
+        let elapsed_ms = self.started.elapsed().as_millis() as u64;
+        tracing::info!(elapsed_ms, leaf = ?self.leaf,
+            "context preparer finished on its blocking worker; an abort cannot preempt it");
+    }
+}
+
 fn launch_context_preparer(
     registry: &Arc<shenko_context_policy::PolicyRegistry>,
     store: Arc<Store>,
@@ -359,7 +377,12 @@ fn launch_context_preparer(
 ) -> ContextPreparer {
     let registry = Arc::clone(registry);
     let used_tokens = source.used_tokens;
+    // The heavy work itself is a subject phase, not a Store one: a window that
+    // timed out here was invisible while the subject waited for it.
+    let worker_leaf = source.leaf;
     let task = tokio::task::spawn_blocking(move || {
+        let _work = shenko_store::timing::Phase::new("subject.preparer_work");
+        let _completion = PreparerCompletion { started: std::time::Instant::now(), leaf: worker_leaf };
         let policy_error = |error| {
             PreparationFailure::Policy(shenko_context_policy::PrepareError::Storage(
                 storage_message(error),
@@ -439,6 +462,95 @@ pub(super) async fn wait_for_context_preparer(
         _ = cancel.cancelled() => { state.context_preparer.take(); }
         result = &mut preparer.task => { preparer.completed = Some(result); }
     }
+}
+
+/// What one bounded wait for the owned context preparer concluded.
+///
+/// Every variant leaves the durable step exactly as it was: this wait never
+/// seals an S0, never admits a request and never changes a gate.
+pub(super) enum PreparerWait {
+    /// The worker finished, had already finished, or was never started.
+    Settled,
+    /// The subject was cancelled; the worker was released, as it always is.
+    Cancelled,
+    /// No candidate within the watchdog deadline. The worker keeps running and
+    /// stays owned, so the next projection can still adopt its result; the step
+    /// is re-run after the backoff. The waited span is reported by the wait
+    /// itself, which is the only place that knows it.
+    Expired,
+}
+
+/// Wait for the owned context preparer under a wall-time bound.
+///
+/// The unbounded wait above is correct for a correction boundary that is
+/// already holding a recorded result. On the S0 path it is a blind spot: the
+/// heavy work runs on `spawn_blocking`, which `JoinHandle::abort` cannot
+/// preempt, so nothing observes a worker that never finishes.
+///
+/// This adds only an ending. It never cancels the runtime, never calls
+/// `request_recovery`, and never tears the subject down; it reports what it
+/// waited for and returns a retryable outcome, so the outer loop runs the same
+/// Planned step again.
+pub(super) async fn wait_for_context_preparer_bounded(
+    state: &mut SubjectLoopState,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> PreparerWait {
+    if cancel.is_cancelled() {
+        state.context_preparer.take();
+        return PreparerWait::Cancelled;
+    }
+    let Some(preparer) = state.context_preparer.as_mut() else {
+        return PreparerWait::Settled;
+    };
+    // A projection consumes a stored result; awaiting it twice would panic.
+    if preparer.completed.is_some() {
+        return PreparerWait::Settled;
+    }
+    let watchdog = state.context_preparer_watchdog;
+    let started = std::time::Instant::now();
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => { state.context_preparer.take(); return PreparerWait::Cancelled; }
+        result = &mut preparer.task => {
+            preparer.completed = Some(result);
+            state.context_preparer_backoff = std::time::Duration::ZERO;
+            return PreparerWait::Settled;
+        }
+        _ = tokio::time::sleep(watchdog.timeout) => {}
+    }
+    let waited = started.elapsed();
+    let step_no = state.step.step_no;
+    let step_id = state.step.step_id;
+    let step_state = state.step.state;
+    let (worker_leaf, worker_used_tokens, worker_max_context) = state
+        .context_preparer
+        .as_ref()
+        .map(|preparer| {
+            (Some(preparer.source.leaf), preparer.source.used_tokens, preparer.source.caps.max_context)
+        })
+        .unwrap_or((None, 0, 0));
+    tracing::warn!(
+        seq = step_no,
+        %step_id,
+        ?step_state,
+        waited_ms = waited.as_millis() as u64,
+        timeout_ms = watchdog.timeout.as_millis() as u64,
+        ?worker_leaf,
+        worker_used_tokens,
+        worker_max_context,
+        "context preparer exceeded its watchdog deadline; the step stays Planned and is re-run after a backoff"
+    );
+    // Keep the worker and its result: a candidate that arrives later is still
+    // adopted against the same bounded history, so the retry makes progress
+    // instead of discarding work that already ran.
+    let backoff = state.context_preparer_backoff;
+    state.context_preparer_backoff = watchdog.next_backoff(backoff);
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => { state.context_preparer.take(); return PreparerWait::Cancelled; }
+        _ = tokio::time::sleep(backoff) => {}
+    }
+    PreparerWait::Expired
 }
 
 /// Bound the append-only source before selecting/projecting a window. A later
@@ -1588,6 +1700,10 @@ fn select_context_window(
     request: WindowRequest<'_>,
     mut recompactions: u32,
 ) -> Result<WindowSelection, ShenkoError> {
+    // One phase for the whole selection: policy adoption, an existing worker's
+    // result and a new worker's launch. A step that never adopted a window was
+    // invisible here, so this is the first thing the subject path reports.
+    let _selection = shenko_store::timing::Phase::new("subject.context_select");
     let WindowRequest { native_history_reasoning, boundary, caps, preparation_caps, trigger: trigger_budget_input_tokens, input_limit, additional } = request;
     let Some(caps) = caps else {
         return Ok(WindowSelection {
@@ -1664,6 +1780,16 @@ fn select_context_window(
             }
             Ok(Err(PreparationFailure::Policy(error))) => Err(error),
             Ok(Err(PreparationFailure::ObservationMoved)) => {
+                // A moved call status discards the worker's candidate and the
+                // step is silently re-projected. At debug level this is
+                // invisible in a production `info` log, which is exactly the
+                // shape of the silent spin this PR exists to make visible.
+                if let Some(suppressed) =
+                    state.log_throttle.admit(LogSite::ObservationMoved, std::time::Instant::now())
+                {
+                    tracing::info!(seq = state.step.step_no, %suppressed,
+                        "context worker observed a moved call status and published no candidate; the step is re-projected");
+                }
                 return Err(ShenkoError::ResnapshotRequired {
                     reason: "a call status the policy worker read changed during preparation; no candidate published or request sealed".into(),
                 });
@@ -1770,6 +1896,19 @@ fn select_context_window(
             }
         }
     };
+    // A step that returns Preparing re-runs unchanged after the wait, so an
+    // unbounded chain of them is the shape of a silent spin. Report it, bounded
+    // per interval, with whether this call launched the worker or is still
+    // holding the one from the previous step.
+    if matches!(selection, ContextSelection::Preparing { .. })
+        && let Some(suppressed) =
+            state.log_throttle.admit(LogSite::Preparing, std::time::Instant::now())
+    {
+        tracing::info!(seq = state.step.step_no, %suppressed,
+            worker_owned = state.context_preparer.is_some(),
+            used_tokens = trigger_budget_input_tokens,
+            "context window not adopted yet; the step waits for its preparer");
+    }
     Ok(WindowSelection {
         selection,
         preparation_error,
