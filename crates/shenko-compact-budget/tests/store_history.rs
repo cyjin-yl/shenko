@@ -86,12 +86,13 @@ fn window_over_store_survives_reopen_and_keeps_every_raw_event() {
     // Reopen: no plugin, no registry, only the store.
     let store = Arc::new(Store::open(db, cas).unwrap());
     let history = StoreHistory::new(store.clone(), session, count);
-    let head = WindowLedger::new(Arc::new(StoreWindowLog::new(store, session))).current().unwrap();
+    let ledger = WindowLedger::new(Arc::new(StoreWindowLog::new(store, session)));
+    let head = ledger.current().unwrap();
     assert_eq!(*head, window, "committed window is the durable head");
     let visible = head.materialize(&history).unwrap();
     // What the model would see: raw events resolved with kind and ledger
     // status intact, window notes kept apart from raw truth.
-    let projected = head.project(&history).unwrap();
+    let projected = ledger.project(&head, &history).unwrap();
     assert_eq!(projected.len(), visible.len());
     assert!(projected.iter().any(|p| matches!(p, Projected::Note { .. })));
     assert!(projected.iter().any(|p| matches!(p,

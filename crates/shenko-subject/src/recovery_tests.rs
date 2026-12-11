@@ -2505,7 +2505,7 @@ fn execution_commit_during_projection_is_rejected() {
     let error = crate::context_projection::project_payload_stable(
         &store,
         scope,
-        &window,
+        (&window, &shenko_context_policy::WindowLedger::default()),
         &history,
         "fixture".into(),
         &[],

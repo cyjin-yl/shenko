@@ -258,7 +258,7 @@ fn the_notebook_is_its_own_range_free_entry_and_coverage_is_exact() {
         })
         .sum();
     assert_eq!(window.cost.raw_events_covered, expected);
-    let projected = window.project(&history).unwrap();
+    let projected = ledger.project(&window, &history).unwrap();
     let working: Vec<(u64, NoteSource, String)> = projected
         .iter()
         .filter_map(|projected| match projected {
