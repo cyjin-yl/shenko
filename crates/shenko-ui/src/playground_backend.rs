@@ -865,20 +865,32 @@ impl ArtifactServiceController {
             if self.admission_closed.load(std::sync::atomic::Ordering::Acquire) {
                 return Err(error);
             }
-            // The retained Child owns this group until reaped. Stop it before
-            // releasing the worker; otherwise a late stdout line could become
-            // the next action's invented answer or mutate state after unload.
-            if let Err(stop) = stop_owned_service_group(service, &identity) {
+            if let Err(stop) = self.retire_unresolved(instance_id, &entry, service) {
                 return Err(error.context(format!("owned service stop remains unconfirmed: {stop:#}")));
             }
-            if let Some(mut record) = self.store.runtime_instance(instance_id)? {
-                record.state = "stopped".into();
-                self.store.put_runtime_instance(&record)?;
-            }
-            self.services.write().remove(&instance_id);
             return Err(error);
         }
         result
+    }
+
+    /// Stop an instance whose exchange did not complete, mark its runtime
+    /// record stopped and drop it from the map. The retained Child owns the
+    /// group until reaped; stopping it first keeps a late stdout line from
+    /// becoming the next action's invented answer or mutating state after
+    /// unload.
+    fn retire_unresolved(&self, instance_id: EntityId, entry: &Arc<Mutex<RunningService>>,
+        service: &mut RunningService) -> Result<()> {
+        let identity = service.identity.clone();
+        stop_owned_service_group(service, &identity)?;
+        if let Some(mut record) = self.store.runtime_instance(instance_id)? {
+            record.state = "stopped".into();
+            self.store.put_runtime_instance(&record)?;
+        }
+        let mut services = self.services.write();
+        if services.get(&instance_id).is_some_and(|current| Arc::ptr_eq(current, entry)) {
+            services.remove(&instance_id);
+        }
+        Ok(())
     }
 }
 
@@ -1165,6 +1177,19 @@ impl ArtifactServiceController {
                 row.artifact_revision, &row.manifest_digest, &descriptor)?;
             self.services.write().insert(instance_id, Arc::new(Mutex::new(launched)));
             self.quiesced.write().retain(|id| *id != instance_id);
+        }
+        // A failed quiesce may have left an exchange it interrupted (marked
+        // uncertain, still running) unstopped. Retire those before reopening
+        // admission; otherwise every later action on that artifact fails
+        // while its process keeps the state directory.
+        let entries: Vec<(EntityId, Arc<Mutex<RunningService>>)> = self.services.read().iter()
+            .map(|(id, entry)| (*id, Arc::clone(entry))).collect();
+        for (instance_id, entry) in entries {
+            let mut service = entry.try_lock_for(std::time::Duration::from_secs(5))
+                .context("interrupted artifact service exchange still active; resume unconfirmed")?;
+            if service.uncertain {
+                self.retire_unresolved(instance_id, &entry, &mut service)?;
+            }
         }
         self.admission_closed.store(false, std::sync::atomic::Ordering::Release);
         Ok(())
@@ -1581,6 +1606,35 @@ mod service_lock_tests {
         assert!(hung.join().unwrap().is_err());
         assert!(controller.services.read().is_empty());
         assert!(stopped.len() >= 2, "{stopped:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resume_after_a_failed_quiesce_retires_an_interrupted_service() {
+        let root = std::env::temp_dir().join(format!("shenko-services-{}", EntityId::new()));
+        fs::create_dir_all(&root).unwrap();
+        let store = Arc::new(Store::open(root.join("shenko.db"), root.join("cas")).unwrap());
+        let controller = Arc::new(ArtifactServiceController::new(store, root.join("playground")));
+        let silent = EntityId::new();
+        let owner = Arc::clone(&controller);
+        let hung = std::thread::spawn(move || {
+            let (digest, descriptor) = (Digest::blake3(b"silent"), shell("cat > /dev/null"));
+            owner.exchange(launch(silent, &digest, &descriptor), b"{}\n", &WasiCancellation::default())
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !controller.services.read().contains_key(&silent) {
+            assert!(Instant::now() < deadline, "silent service never launched");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pid = controller.store.runtime_instance(silent).unwrap().unwrap().process_identity.unwrap().pid;
+        // A quiesce that closes admission and then fails before reaching this
+        // entry: the interrupted exchange leaves it mapped and uncertain.
+        controller.admission_closed.store(true, std::sync::atomic::Ordering::Release);
+        assert!(hung.join().unwrap().is_err());
+        assert!(controller.services.read()[&silent].lock().uncertain);
+        controller.resume_after_abandoned_activation().unwrap();
+        assert!(controller.services.read().is_empty());
+        assert!(process_start_token(pid).is_none(), "interrupted service still running");
         let _ = fs::remove_dir_all(&root);
     }
 }
