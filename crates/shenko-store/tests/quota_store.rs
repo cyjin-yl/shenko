@@ -648,6 +648,36 @@ fn cadence_strategy_withholds_admission_without_spending_budget() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The scope and stream readers seek their indexes instead of scanning and
+/// sorting the whole append-only quota history.
+#[test]
+fn quota_history_readers_use_their_indexes() {
+    let dir = tmp_dir();
+    drop(Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap());
+    let conn = rusqlite::Connection::open(dir.join("shenko.db")).unwrap();
+    let plan = |sql: &str| -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let rows = stmt.query_map([], |r| r.get::<_, String>(3)).unwrap();
+        rows.collect::<rusqlite::Result<Vec<_>>>().unwrap().join(" | ")
+    };
+    for (sql, index) in [
+        ("SELECT data FROM quota_attempts WHERE provider_id='p' AND account_scope_ref='s' ORDER BY commit_seq",
+            "idx_quota_attempts_scope"),
+        ("SELECT data FROM quota_snapshots WHERE provider_id='p' AND account_scope_ref='s' ORDER BY commit_seq DESC LIMIT 1",
+            "idx_quota_snapshots_scope"),
+        ("SELECT data, policy_id, policy_revision FROM quota_decisions ORDER BY commit_seq DESC LIMIT 1",
+            "idx_quota_decisions_seq"),
+        ("SELECT data FROM quota_forecasts WHERE json_extract(data,'$.provider_id')='p'
+            AND json_extract(data,'$.account_scope_ref')='s' ORDER BY commit_seq DESC LIMIT 1",
+            "idx_quota_forecasts_scope"),
+        ("SELECT commit_seq, data FROM quota_events WHERE commit_seq > 0 ORDER BY commit_seq LIMIT 8",
+            "idx_quota_events_seq"),
+    ] {
+        let plan = plan(sql);
+        assert!(plan.contains(index) && !plan.contains("TEMP B-TREE"), "{sql}: {plan}");
+    }
+}
+
 /// Synthetic clock for the period scenarios: start of the first five-hour
 /// period of a subscription.
 fn period_start() -> chrono::DateTime<chrono::Utc> {
