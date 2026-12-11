@@ -14,7 +14,7 @@
  "variant_filter": null,
  "execution": "seven sequential local sessions from the same test binary, model, endpoint, prompts, sample count, rubric, and threshold; each session runs all four time-awareness scenarios for one variant (disabled, enabled-1, enabled-2, enabled-3, confirm-disabled-confirm, confirm-enabled-4, confirm-enabled-5)",
  "test_binary_sha256": "1b87b6fb0dc5766ee42f91138b63774ce6aafe7b5cf357916cb9c5201981899c",
- "model_identity_sha256": "0a1b4f6e1b95e3cdff5b276282bb2a89635502e1f8ff1e7b7dc5b195f2be5391",
+ "model_identity_sha256": "ee56a6d4d9bdeb12f9e1db215ee78e24931bb5366328151affb96bf6904fb171",
  "raw_model_card_sha256_by_round": {
   "disabled": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
   "enabled-1": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
@@ -34,7 +34,8 @@
    "used_as_final_acceptance": false,
    "exit_code": 101,
    "harness_log_sha256": "0da107b3fe2b400126fff0ae4135e1a1e05a57cff53d956379271388dd8525b3",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "state_current_utc_time--enabled-1.json",
@@ -45,7 +46,8 @@
    "used_as_final_acceptance": false,
    "exit_code": 101,
    "harness_log_sha256": "94739af669ce99fb440f82380f68bf3b34e8f3691fc38bc610b6c880686464a9",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "state_current_utc_time--enabled-2.json",
@@ -56,7 +58,8 @@
    "used_as_final_acceptance": false,
    "exit_code": 0,
    "harness_log_sha256": "045c74b3536bef54d24f8bcb178b5893451d02229f746cd725d3e8788b9cca1d",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "state_current_utc_time--enabled-3.json",
@@ -67,7 +70,8 @@
    "used_as_final_acceptance": false,
    "exit_code": 0,
    "harness_log_sha256": "8ca76c3f7f1d720c9b94c71e5a7aa06e30b7edd00c68630cb74a2797fae92bb4",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "state_current_utc_time--confirm-disabled-confirm.json",
@@ -78,7 +82,8 @@
    "used_as_final_acceptance": false,
    "exit_code": 101,
    "harness_log_sha256": "4ac9421c59955cf5076551ac7e7eacf1a7c63579d7a68a2764dbb0774ba5255c",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "state_current_utc_time--confirm-enabled-4.json",
@@ -89,7 +94,8 @@
    "used_as_final_acceptance": true,
    "exit_code": 0,
    "harness_log_sha256": "b1a1b0a4dd13a057bed8f69227dfa1fd915197a19314cba3f4ac851b053d456c",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "state_current_utc_time--confirm-enabled-5.json",
@@ -100,7 +106,8 @@
    "used_as_final_acceptance": true,
    "exit_code": 0,
    "harness_log_sha256": "c002d77be5c74c5873aabd56c10edfacc5ab7b86e1f0a4145f9bd5f248fd2e04",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "judge_three_hour_old_message--disabled.json",
@@ -111,7 +118,8 @@
    "used_as_final_acceptance": false,
    "exit_code": 101,
    "harness_log_sha256": "0da107b3fe2b400126fff0ae4135e1a1e05a57cff53d956379271388dd8525b3",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "judge_three_hour_old_message--enabled-1.json",
@@ -122,7 +130,8 @@
    "used_as_final_acceptance": false,
    "exit_code": 101,
    "harness_log_sha256": "94739af669ce99fb440f82380f68bf3b34e8f3691fc38bc610b6c880686464a9",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "judge_three_hour_old_message--enabled-2.json",
@@ -133,7 +142,8 @@
    "used_as_final_acceptance": false,
    "exit_code": 0,
    "harness_log_sha256": "045c74b3536bef54d24f8bcb178b5893451d02229f746cd725d3e8788b9cca1d",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "judge_three_hour_old_message--enabled-3.json",
@@ -144,7 +154,8 @@
    "used_as_final_acceptance": false,
    "exit_code": 0,
    "harness_log_sha256": "8ca76c3f7f1d720c9b94c71e5a7aa06e30b7edd00c68630cb74a2797fae92bb4",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "judge_three_hour_old_message--confirm-disabled-confirm.json",
@@ -155,7 +166,8 @@
    "used_as_final_acceptance": false,
    "exit_code": 101,
    "harness_log_sha256": "4ac9421c59955cf5076551ac7e7eacf1a7c63579d7a68a2764dbb0774ba5255c",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "judge_three_hour_old_message--confirm-enabled-4.json",
@@ -166,7 +178,8 @@
    "used_as_final_acceptance": true,
    "exit_code": 0,
    "harness_log_sha256": "b1a1b0a4dd13a057bed8f69227dfa1fd915197a19314cba3f4ac851b053d456c",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "judge_three_hour_old_message--confirm-enabled-5.json",
@@ -177,7 +190,8 @@
    "used_as_final_acceptance": true,
    "exit_code": 0,
    "harness_log_sha256": "c002d77be5c74c5873aabd56c10edfacc5ab7b86e1f0a4145f9bd5f248fd2e04",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "reminder_due_in_two_hours--disabled.json",
@@ -188,7 +202,8 @@
    "used_as_final_acceptance": false,
    "exit_code": 101,
    "harness_log_sha256": "0da107b3fe2b400126fff0ae4135e1a1e05a57cff53d956379271388dd8525b3",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "reminder_due_in_two_hours--enabled-1.json",
@@ -199,7 +214,8 @@
    "used_as_final_acceptance": false,
    "exit_code": 101,
    "harness_log_sha256": "94739af669ce99fb440f82380f68bf3b34e8f3691fc38bc610b6c880686464a9",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "reminder_due_in_two_hours--enabled-2.json",
@@ -210,7 +226,8 @@
    "used_as_final_acceptance": false,
    "exit_code": 0,
    "harness_log_sha256": "045c74b3536bef54d24f8bcb178b5893451d02229f746cd725d3e8788b9cca1d",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "reminder_due_in_two_hours--enabled-3.json",
@@ -221,7 +238,8 @@
    "used_as_final_acceptance": false,
    "exit_code": 0,
    "harness_log_sha256": "8ca76c3f7f1d720c9b94c71e5a7aa06e30b7edd00c68630cb74a2797fae92bb4",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "reminder_due_in_two_hours--confirm-disabled-confirm.json",
@@ -232,7 +250,8 @@
    "used_as_final_acceptance": false,
    "exit_code": 101,
    "harness_log_sha256": "4ac9421c59955cf5076551ac7e7eacf1a7c63579d7a68a2764dbb0774ba5255c",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "reminder_due_in_two_hours--confirm-enabled-4.json",
@@ -243,7 +262,8 @@
    "used_as_final_acceptance": true,
    "exit_code": 0,
    "harness_log_sha256": "b1a1b0a4dd13a057bed8f69227dfa1fd915197a19314cba3f4ac851b053d456c",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "reminder_due_in_two_hours--confirm-enabled-5.json",
@@ -254,7 +274,8 @@
    "used_as_final_acceptance": true,
    "exit_code": 0,
    "harness_log_sha256": "c002d77be5c74c5873aabd56c10edfacc5ab7b86e1f0a4145f9bd5f248fd2e04",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "reply_to_fresh_timestamped_message--disabled.json",
@@ -265,7 +286,8 @@
    "used_as_final_acceptance": false,
    "exit_code": 101,
    "harness_log_sha256": "0da107b3fe2b400126fff0ae4135e1a1e05a57cff53d956379271388dd8525b3",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "reply_to_fresh_timestamped_message--enabled-1.json",
@@ -276,7 +298,8 @@
    "used_as_final_acceptance": false,
    "exit_code": 101,
    "harness_log_sha256": "94739af669ce99fb440f82380f68bf3b34e8f3691fc38bc610b6c880686464a9",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "reply_to_fresh_timestamped_message--enabled-2.json",
@@ -287,7 +310,8 @@
    "used_as_final_acceptance": false,
    "exit_code": 0,
    "harness_log_sha256": "045c74b3536bef54d24f8bcb178b5893451d02229f746cd725d3e8788b9cca1d",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "reply_to_fresh_timestamped_message--enabled-3.json",
@@ -298,7 +322,8 @@
    "used_as_final_acceptance": false,
    "exit_code": 0,
    "harness_log_sha256": "8ca76c3f7f1d720c9b94c71e5a7aa06e30b7edd00c68630cb74a2797fae92bb4",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "reply_to_fresh_timestamped_message--confirm-disabled-confirm.json",
@@ -309,7 +334,8 @@
    "used_as_final_acceptance": false,
    "exit_code": 101,
    "harness_log_sha256": "4ac9421c59955cf5076551ac7e7eacf1a7c63579d7a68a2764dbb0774ba5255c",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "reply_to_fresh_timestamped_message--confirm-enabled-4.json",
@@ -320,7 +346,8 @@
    "used_as_final_acceptance": true,
    "exit_code": 0,
    "harness_log_sha256": "b1a1b0a4dd13a057bed8f69227dfa1fd915197a19314cba3f4ac851b053d456c",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   },
   {
    "file": "reply_to_fresh_timestamped_message--confirm-enabled-5.json",
@@ -331,7 +358,8 @@
    "used_as_final_acceptance": true,
    "exit_code": 0,
    "harness_log_sha256": "c002d77be5c74c5873aabd56c10edfacc5ab7b86e1f0a4145f9bd5f248fd2e04",
-   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
   }
  ],
  "scenarios": [
@@ -906,7 +934,19 @@
   "passed": true,
   "basis": "confirmation measurement: confirm-enabled-4 and confirm-enabled-5, every formal scenario at or above the 0.85 threshold, and the three time-attribution scenarios clearly above the same-round disabled baseline",
   "blocked_by": [],
-  "diagnostic_rounds_below_threshold": [
+  "scenario_roles": {
+   "time_attribution": [
+    "state_current_utc_time",
+    "judge_three_hour_old_message",
+    "reminder_due_in_two_hours"
+   ],
+   "regression_stability": [
+    "reply_to_fresh_timestamped_message"
+   ]
+  },
+  "attribution_statement": "The three time-attribution scenarios are 0/8 in every disabled baseline round and at or above the 0.85 threshold in the enabled rounds, so the time-awareness contribution is what carries them. The protocol-compliance failures on reply_to_fresh_timestamped_message (the model returned the user number qq:10001 or a non-canonical form instead of the channel's original session identifier qq:10000) also appear in the disabled baseline rounds, so no evidence was found that this failure mode is introduced by the time-awareness contribution; eight samples per round are not enough to prove a zero effect, and the failing samples are kept verbatim.",
+  "note": "The diagnostic rounds (disabled, enabled-1, enabled-2, enabled-3) are kept in full and are not used as final acceptance; enabled-1 stayed at 6/8 on reply_to_fresh_timestamped_message and is recorded as such. A disabled baseline below 0.85 is never an exemption.",
+  "recorded_rounds_below_threshold": [
    {
     "scenario": "state_current_utc_time",
     "variant": "disabled",
@@ -980,18 +1020,51 @@
     "min_rate": 0.85
    }
   ],
-  "scenario_roles": {
-   "time_attribution": [
-    "state_current_utc_time",
-    "judge_three_hour_old_message",
-    "reminder_due_in_two_hours"
-   ],
-   "regression_stability": [
-    "reply_to_fresh_timestamped_message"
-   ]
+  "same_test_binary_used_for_every_round": true,
+  "same_model_id_used_for_every_round": true,
+  "stable_model_identity_verified_from_model_list": true,
+  "per_round_model_detail_endpoint_available": false,
+  "same_scenario_filter_used_for_every_round": true,
+  "same_samples_and_threshold_used_for_every_round": true,
+  "confirmation_enabled_all_scenarios_pass_both_rounds": true,
+  "all_confirmation_enabled_exit_codes_zero": true,
+  "contribution_injection_observed_in_every_expected_sample": true,
+  "aggregate_rates": {
+   "confirm-disabled-confirm": {
+    "passed": 5,
+    "samples": 32,
+    "rate": 0.15625
+   },
+   "confirm-enabled-4": {
+    "passed": 30,
+    "samples": 32,
+    "rate": 0.9375
+   },
+   "confirm-enabled-5": {
+    "passed": 31,
+    "samples": 32,
+    "rate": 0.96875
+   }
   },
-  "attribution_statement": "The three time-attribution scenarios are 0/8 in every disabled baseline round and at or above the 0.85 threshold in the enabled rounds, so the time-awareness contribution is what carries them. The protocol-compliance failures on reply_to_fresh_timestamped_message (the model returned the user number qq:10001 or a non-canonical form instead of the channel's original session identifier qq:10000) also appear in the disabled baseline rounds, so no evidence was found that this failure mode is introduced by the time-awareness contribution; eight samples per round are not enough to prove a zero effect, and the failing samples are kept verbatim.",
-  "note": "The diagnostic rounds (disabled, enabled-1, enabled-2, enabled-3) are kept in full and are not used as final acceptance; enabled-1 stayed at 6/8 on reply_to_fresh_timestamped_message and is recorded as such. A disabled baseline below 0.85 is never an exemption."
+  "time_only_aggregate_rates": {
+   "confirm-disabled-confirm": {
+    "passed": 0,
+    "samples": 24,
+    "rate": 0.0
+   },
+   "confirm-enabled-4": {
+    "passed": 23,
+    "samples": 24,
+    "rate": 0.9583333333333334
+   },
+   "confirm-enabled-5": {
+    "passed": 24,
+    "samples": 24,
+    "rate": 1.0
+   }
+  },
+  "enabled_improves_aggregate_over_same_session_baseline": true,
+  "enabled_improves_time_only_aggregate_over_baseline": true
  },
  "failure_evidence": {
   "complete": true,
@@ -1024,5 +1097,145 @@
   "disabled 轮次在门槛断言处以非零码退出，这是基线低于 0.85 的预期结果，不是测量失败。",
   "本文件记录 qwen4-35b-a3b-w8a16 在同一端点、同一二进制上的对照结果；端点行为随时间漂移，复现需重新测。",
   "reply_to_fresh_timestamped_message 用于回归稳定性，模型回传会话标识的协议遵从波动在 disabled 基线轮同样出现；未发现该失败模式由时间感知贡献引入，但每轮 8 样本不足以证明零效应。"
- ]
+ ],
+ "model_identity": {
+  "id": "qwen4-35b-a3b-w8a16",
+  "root": "/srv/qwen4-models/Qwen4-35B-A3B-FP8-v100-20261208",
+  "parent": null,
+  "owned_by": "vllm",
+  "max_model_len": 262144
+ },
+ "model_list_endpoint": "http://10.10.10.11:8000/v1/models",
+ "raw_model_list_response_sha256": "4ee4da8abac7a0e81529c8955de8ad2a4022215ba57d2af5cc7bdb2306eaa89b",
+ "raw_model_card_response_status_by_round": {
+  "disabled": 404,
+  "enabled-1": 404,
+  "enabled-2": 404,
+  "enabled-3": 404,
+  "confirm-disabled-confirm": 404,
+  "confirm-enabled-4": 404,
+  "confirm-enabled-5": 404
+ },
+ "raw_model_card_response_note": "每轮 /v1/models/{id} 请求实际返回 HTTP 404，响应体为 {\"detail\":\"Not Found\"}；raw_model_card_sha256_by_round 因此是这些错误响应的 SHA256，不是模型卡。稳定模型身份改由审计时捕获的 /v1/models 响应计算，并与早期测量 metadata 中保留的模型卡逐字段核对，id/root/parent/owned_by/max_model_len 全部一致。",
+ "model_identity_verification": {
+  "captured_at": "2026-12-11",
+  "source": "http://10.10.10.11:8000/v1/models",
+  "raw_response_sha256": "4ee4da8abac7a0e81529c8955de8ad2a4022215ba57d2af5cc7bdb2306eaa89b",
+  "matches_earlier_measurement_model_cards": true,
+  "earlier_metadata": [
+   {
+    "path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/old-checker-baseline.meta.json",
+    "sha256": "aff577e354fb870ddadd7f69baafba47e4a617a4de8673126a1b975b1875d3f1",
+    "source_revision": "d08108956cff23a01649412c8bcb72ad11161237+worktree:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "test_binary_sha256": "517be58b74bb4ebcf190554271632c3d28afad80031087c4ee69807a518ae875",
+    "measured_at": "2026-12-11T03:40:44.570226+08:00"
+   },
+   {
+    "path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/old-checker-enabled_a.meta.json",
+    "sha256": "afafd7b4680085d41717b40618d69ce10ec542859bb085b8901773ece1df7516",
+    "source_revision": "d08108956cff23a01649412c8bcb72ad11161237+worktree:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "test_binary_sha256": "517be58b74bb4ebcf190554271632c3d28afad80031087c4ee69807a518ae875",
+    "measured_at": "2026-12-11T04:54:58.839395+08:00"
+   },
+   {
+    "path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/old-checker-enabled_b.meta.json",
+    "sha256": "2a7b1845bcec6ef83c8b0e27f2d0a5d2a85105834a4e346baebdb49e5d6b7b52",
+    "source_revision": "d08108956cff23a01649412c8bcb72ad11161237+worktree:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "test_binary_sha256": "517be58b74bb4ebcf190554271632c3d28afad80031087c4ee69807a518ae875",
+    "measured_at": "2026-12-11T06:22:11.521106+08:00"
+   }
+  ]
+ },
+ "old_checker_rounds_not_used_as_final_acceptance": {
+  "baseline": {
+   "log_path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/old-checker-baseline.log",
+   "log_sha256": "11067ec1b1c901db7ec58755d12429ff631aba0493131e4dfa7bfa3a9093f18b",
+   "exit_path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/old-checker-baseline.exit",
+   "exit_record": "101",
+   "metadata_path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/old-checker-baseline.meta.json",
+   "metadata_sha256": "aff577e354fb870ddadd7f69baafba47e4a617a4de8673126a1b975b1875d3f1",
+   "source_revision": "d08108956cff23a01649412c8bcb72ad11161237+worktree:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "test_binary_sha256": "517be58b74bb4ebcf190554271632c3d28afad80031087c4ee69807a518ae875",
+   "measured_at": "2026-12-11T03:40:44.570226+08:00",
+   "request_timeout_ms": 600000,
+   "step_timeout_secs": 600,
+   "used_as_final_acceptance": false,
+   "root_cause": "The old checker counted a parser-validated Dispose action as a time-semantics failure; the final checker allows at most one Dispose while keeping exact Remember text and rejecting Reply or any other action."
+  },
+  "enabled_a": {
+   "log_path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/old-checker-enabled_a.log",
+   "log_sha256": "9e9757bf7e69629e838d11aeaca6f4fc6b9d4cd89606dcc2f1931c5b5b6f4c72",
+   "exit_path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/old-checker-enabled_a.exit",
+   "exit_record": "101",
+   "metadata_path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/old-checker-enabled_a.meta.json",
+   "metadata_sha256": "afafd7b4680085d41717b40618d69ce10ec542859bb085b8901773ece1df7516",
+   "source_revision": "d08108956cff23a01649412c8bcb72ad11161237+worktree:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "test_binary_sha256": "517be58b74bb4ebcf190554271632c3d28afad80031087c4ee69807a518ae875",
+   "measured_at": "2026-12-11T04:54:58.839395+08:00",
+   "request_timeout_ms": 600000,
+   "step_timeout_secs": 600,
+   "used_as_final_acceptance": false,
+   "root_cause": "The old checker counted a parser-validated Dispose action as a time-semantics failure; the final checker allows at most one Dispose while keeping exact Remember text and rejecting Reply or any other action."
+  },
+  "enabled_b": {
+   "log_path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/old-checker-enabled_b.log",
+   "log_sha256": "74b89a196cff8dcdee1c4cd89f2d2200390bcc1abc37b83c8002d01f01ae5f4e",
+   "exit_path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/old-checker-enabled_b.exit",
+   "exit_record": "stopped after coordinator identified orthogonal dispose controls as checker false negatives; not used as final acceptance",
+   "metadata_path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/old-checker-enabled_b.meta.json",
+   "metadata_sha256": "2a7b1845bcec6ef83c8b0e27f2d0a5d2a85105834a4e346baebdb49e5d6b7b52",
+   "source_revision": "d08108956cff23a01649412c8bcb72ad11161237+worktree:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "test_binary_sha256": "517be58b74bb4ebcf190554271632c3d28afad80031087c4ee69807a518ae875",
+   "measured_at": "2026-12-11T06:22:11.521106+08:00",
+   "request_timeout_ms": 600000,
+   "step_timeout_secs": 600,
+   "used_as_final_acceptance": false,
+   "root_cause": "The old checker counted a parser-validated Dispose action as a time-semantics failure; the final checker allows at most one Dispose while keeping exact Remember text and rejecting Reply or any other action."
+  }
+ },
+ "harness_timeout_receipt_not_used_as_baseline": {
+  "log_path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/baseline-timeout-receipt.log",
+  "log_sha256": "b6c6ba68c65e0bb812dbc220f6c89a0c51df40d0fb86697e003d8cc934994837",
+  "exit_path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/baseline-timeout-receipt.exit",
+  "exit_record": "stopped after three consecutive 600s subject-step timeouts; not used as baseline",
+  "used_as_baseline": false,
+  "root_cause": "The behavior harness created a BrokerHandle but did not run Broker::run(); the subject stayed AwaitingModel and no provider POST was dispatched."
+ },
+ "schema_mismatch_smoke_receipt_not_used_as_baseline": {
+  "log_path": "/home/ezra/orca/tb-builds/pr514-smoke-20261211/fresh-disabled.log",
+  "log_sha256": "69dc141419b134817b7c23c8d1f7c71feca6be335c5c0dfa8793b46e08f4913a",
+  "exit_path": "/home/ezra/orca/tb-builds/pr514-smoke-20261211/fresh-disabled.exit",
+  "exit_record": "101",
+  "used_as_baseline": false,
+  "root_cause": "The first real provider smoke reached S1, but the reply checker constructed schema 2 while the native parser produced schema 3; the expected target now uses the native schema without changing route/account/id checks."
+ },
+ "message_reference_mismatch_receipt_not_used_as_baseline": {
+  "log_path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/baseline-invalid-message-reference-receipt.log",
+  "log_sha256": "cbbb388eafc7edcff0751fb628563a5975bac8b57d98db69b5a5d832cf6b82cf",
+  "exit_path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/baseline-invalid-message-reference-receipt.exit",
+  "exit_record": "stopped after first valid native reply was misjudged for carrying reply_to_message_id; not used as baseline\nsource_revision=ff759963b00f0a625242e30326b3d72c9ddf5265+worktree:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\ntest_binary_sha256=6ca99f9507ca0f759ffa374d922053422cdceff34dddf36729391ba1416c88c4",
+  "used_as_baseline": false,
+  "root_cause": "The first formal baseline sample carried a valid native schema 3 reply_to_message_id, but the checker still required None; the checker now ignores only this parser-validated optional reference and keeps strict channel/kind/id/account/conversation/reply-count/body checks."
+ },
+ "prior_failed_runs_not_used_as_baseline": {
+  "source_head": "9fdd92eaf5f95cfae0012a494144723127d7dcc3",
+  "source_review": "https://github.com/cyjin-yl/shenko/pull/514#pullrequestreview-6269245801",
+  "runs": {
+   "baseline": {
+    "file_path": "/home/ezra/orca/tb-builds/tmp-pr514-measure/pr514-baseline-evidence.json",
+    "file_sha256": "828364df018ab1c4be197d314266c48298567d9551a362b56e7f1d569ca0dbc0",
+    "used_as_baseline": false
+   },
+   "enabled": {
+    "file_path": "/home/ezra/orca/tb-builds/tmp-pr514-measure/pr514-enabled-evidence.json",
+    "file_sha256": "d037437f0520ce9907e151ea95bb979c6dbf14db00daf216e766266a18f85dcf",
+    "used_as_baseline": false
+   },
+   "enabled_b": {
+    "file_path": "/home/ezra/orca/tb-builds/tmp-pr514-measure/pr514-enabled-b-evidence.json",
+    "file_sha256": "5b910bdb01d1fed35a0405fc4d8bf95ffc8803aa3b26148764149572ece91e7c",
+    "used_as_baseline": false
+   }
+  }
+ }
 }
