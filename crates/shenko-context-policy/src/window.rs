@@ -3,14 +3,14 @@
 //! A committed window records its decoder (policy id/version), source refs and
 //! derivatives, so it can be materialized without the plugin that produced it.
 //! Where the chain lives is a [`WindowLog`]: in-process, or the durable store.
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use shenko_types::ids::EntityId;
 
-use crate::history::{CallStatus, HistoryItem, HistorySource, ItemKind, ItemRef, StorageError, units};
+use crate::history::{CallBaseline, CallStatus, HistoryItem, HistorySource, ItemKind, ItemRef, StorageError};
 use crate::notes::NoteSource;
 use crate::policy::{
     CostReport, Derivative, PreparedWindow, WINDOW_BODY_VERSION, WindowBase, WindowEntry,
@@ -98,26 +98,16 @@ impl CommittedWindow {
         let lossy: Vec<_> = entries.iter().filter_map(|entry| lossy_range(entry).transpose())
             .collect::<Result<_, _>>()?;
         if lossy.is_empty() { return Ok(entries); }
-        let calls = match history.leaf_seq()? {
-            Some(leaf) => history.call_items(leaf)?,
+        // Only units that hold a call whose facts moved since this window was
+        // cut (or that is still unresolved) come back, and only where they
+        // overlap a lossy range. Numeric endpoints keep all ordinary and
+        // interleaved events inside the indivisible unit.
+        let restore_ranges: Vec<(u64, u64)> = match history.leaf_seq()? {
+            Some(leaf) => history.call_restore_spans(leaf,
+                CallBaseline::new(self.id, self.generation, &self.call_states))?,
             None => Vec::new(),
-        };
-        let changed = calls_requiring_restore(&calls, &self.call_states);
-        // Pairing only needs ordered call metadata. Numeric endpoints keep
-        // all ordinary/interleaved events inside the indivisible unit.
-        let mut restore_ranges = Vec::new();
-        for unit in units(&calls) {
-            let slice = &calls[unit];
-            let (Some(first), Some(last)) = (slice.first(), slice.last()) else {
-                return Err(StorageError("call metadata unit is empty".into()));
-            };
-            let (from, to) = (first.at.seq, last.at.seq);
-            if lossy.iter().any(|(start, end)| from <= *end && to >= *start)
-                && slice.iter().any(|item| match &item.kind {
-                    ItemKind::ToolCall { call_id, .. } | ItemKind::ToolResult { call_id, .. } => changed.contains_key(call_id.as_str()),
-                    _ => false,
-                }) { restore_ranges.push((from, to)); }
-        }
+        }.into_iter().filter(|(from, to)| lossy.iter().any(|(start, end)| from <= end && to >= start))
+            .collect();
         if restore_ranges.is_empty() { return Ok(entries); }
         let mut fetch_ranges = coalesce(restore_ranges.clone());
         loop {
@@ -204,42 +194,6 @@ pub(crate) fn validate_entries(entries: &[WindowEntry]) -> Result<(), StorageErr
         note = Some(*revision);
     }
     Ok(())
-}
-
-#[derive(Default)]
-struct CallComparison {
-    observed: usize,
-    has_call: bool,
-    resolved: bool,
-    changed: bool,
-}
-
-/// Compare the ordered seq/status stream directly with the committed facts.
-/// Borrow call identities and retain only one accumulator per identity, rather
-/// than copying every identity and rebuilding every baseline vector on each
-/// projection. Pairing still uses the complete metadata stream below.
-fn calls_requiring_restore<'a>(
-    items: &'a [HistoryItem], baseline: &BTreeMap<String, Vec<(u64, CallStatus)>>,
-) -> HashMap<&'a str, CallComparison> {
-    let mut comparisons: HashMap<&str, CallComparison> = HashMap::new();
-    for item in items {
-        let (call_id, status, is_call) = match &item.kind {
-            ItemKind::ToolCall { call_id, status, .. } => (call_id.as_str(), *status, true),
-            ItemKind::ToolResult { call_id, status } => (call_id.as_str(), *status, false),
-            _ => continue,
-        };
-        let comparison = comparisons.entry(call_id).or_default();
-        comparison.changed |= baseline.get(call_id).and_then(|states| states.get(comparison.observed))
-            != Some(&(item.at.seq, status));
-        comparison.observed += 1;
-        comparison.has_call |= is_call;
-        comparison.resolved |= status.is_resolved();
-    }
-    comparisons.retain(|call_id, comparison| {
-        comparison.changed || (comparison.has_call && !comparison.resolved)
-            || baseline.get(*call_id).is_none_or(|states| states.len() != comparison.observed)
-    });
-    comparisons
 }
 
 fn call_states(items: &[HistoryItem]) -> BTreeMap<String, Vec<(u64, CallStatus)>> {
@@ -797,8 +751,8 @@ mod tests {
             for (id, states) in &original {
                 if baseline.get(id) != Some(states) { expected.insert(id.clone()); }
             }
-            let actual = calls_requiring_restore(&items, &baseline);
-            assert_eq!(actual.keys().copied().collect::<BTreeSet<_>>(),
+            let actual = crate::history::calls_requiring_restore(&items, &baseline);
+            assert_eq!(actual.into_iter().collect::<BTreeSet<_>>(),
                 expected.iter().map(String::as_str).collect::<BTreeSet<_>>());
         }
     }
