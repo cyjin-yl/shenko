@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS subject_intents(
  state TEXT NOT NULL, owner TEXT, revision INTEGER NOT NULL DEFAULT 0,
  created_seq INTEGER NOT NULL, updated_seq INTEGER NOT NULL, result_ref TEXT);
 CREATE INDEX IF NOT EXISTS subject_intents_ready ON subject_intents(state,kind,created_seq,intent_id);
+CREATE INDEX IF NOT EXISTS subject_intents_agent_revision ON subject_intents(agent_id,updated_seq);
 CREATE INDEX IF NOT EXISTS subject_intents_continued_child ON subject_intents(kind,json_extract(payload,'$.definition.kind'),json_extract(payload,'$.definition.input.continued_from'));
 CREATE INDEX IF NOT EXISTS subject_intents_participation ON subject_intents(agent_id,contract,created_seq) WHERE contract='subject.participation/v1';
 CREATE TABLE IF NOT EXISTS subject_dispatch_owner(singleton INTEGER PRIMARY KEY CHECK(singleton=1), owner TEXT NOT NULL);

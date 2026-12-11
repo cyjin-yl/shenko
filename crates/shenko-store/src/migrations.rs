@@ -1002,6 +1002,17 @@ CREATE INDEX IF NOT EXISTS idx_memory_kind ON memory_entries(kind);
 CREATE INDEX IF NOT EXISTS idx_session_events_session ON session_events(session_id, seq);
 CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(task_id);
 CREATE INDEX IF NOT EXISTS idx_ops_task ON operations(operation_id);
+-- Idempotency (task_id, logical_key) lookups run on every armed operation,
+-- once inside the arming write transaction; per-task operation counts and the
+-- UI's once-per-second trajectory revision filter by agent. Without these each
+-- scanned and JSON-parsed tables that only grow with the daemon's history.
+CREATE INDEX IF NOT EXISTS idx_operations_task_key ON operations(
+    json_extract(data,'$.task_id'), json_extract(data,'$.logical_key'));
+CREATE INDEX IF NOT EXISTS idx_tasks_agent_revision ON tasks(
+    json_extract(data,'$.agent_id'), updated_commit_seq);
+CREATE INDEX IF NOT EXISTS idx_raw_sessions_agent ON raw_sessions(agent_id);
+CREATE INDEX IF NOT EXISTS idx_session_events_user ON session_events(session_id)
+    WHERE event_type='user';
 
 CREATE TABLE IF NOT EXISTS subject_branch_heads (
     agent_id TEXT PRIMARY KEY,

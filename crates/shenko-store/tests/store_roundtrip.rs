@@ -6025,3 +6025,34 @@ fn ready_native_results_follow_lineage_from_a_settled_floor() {
     let (rows, _) = store.ready_native_result_page(agent, cursor.as_ref(), 8).unwrap();
     assert_eq!(ids(rows), [fifth]);
 }
+
+/// Per-call idempotency, per-task operation counts and the UI's per-second
+/// trajectory revision seek indexes instead of scanning history tables.
+#[test]
+fn history_lookups_by_agent_and_task_use_indexes() {
+    let dir = tmp_dir();
+    drop(Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap());
+    let conn = rusqlite::Connection::open(dir.join("shenko.db")).unwrap();
+    let plan = |sql: &str| -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let rows = stmt.query_map([], |r| r.get::<_, String>(3)).unwrap();
+        rows.collect::<rusqlite::Result<Vec<_>>>().unwrap().join(" | ")
+    };
+    for (sql, index) in [
+        ("SELECT data FROM operations WHERE json_extract(data,'$.task_id')='t' AND json_extract(data,'$.logical_key')='k'",
+            "idx_operations_task_key"),
+        ("SELECT (SELECT COUNT(*) FROM operations o WHERE json_extract(o.data,'$.task_id')=+t.task_id) FROM tasks t WHERE json_extract(t.data,'$.agent_id')='a'",
+            "idx_operations_task_key (<expr>=?)"),
+        ("SELECT MAX(updated_commit_seq) FROM tasks WHERE json_extract(data,'$.agent_id')='a'",
+            "idx_tasks_agent_revision"),
+        ("SELECT MAX(updated_seq) FROM subject_intents WHERE agent_id='a'",
+            "subject_intents_agent_revision"),
+        ("SELECT MAX(e.rowid) FROM session_events e JOIN raw_sessions r USING(session_id) WHERE r.agent_id='a' AND e.event_type='user'",
+            "idx_session_events_user"),
+    ] {
+        let plan = plan(sql);
+        assert!(plan.contains(index), "{sql}\n  plan: {plan}");
+        assert!(!plan.contains("SCAN"), "{sql}\n  plan: {plan}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

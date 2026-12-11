@@ -552,7 +552,7 @@ impl Store {
             let mut stmt = conn.prepare(
                 "SELECT t.task_id, t.data, t.created_at, json_extract(h.data,'$.subject_root_task_id'), \
                         i.kind, t.title, i.payload, i.state, i.result_ref, tr.data, \
-                        (SELECT COUNT(*) FROM operations o WHERE json_extract(o.data,'$.task_id')=t.task_id) \
+                        (SELECT COUNT(*) FROM operations o WHERE json_extract(o.data,'$.task_id')=+t.task_id) \
                  FROM tasks t \
                  LEFT JOIN subject_branch_heads h ON h.agent_id=json_extract(t.data,'$.agent_id') \
                  LEFT JOIN subject_intents i ON i.intent_id=t.task_id AND i.agent_id=json_extract(t.data,'$.agent_id') \
@@ -598,7 +598,7 @@ impl Store {
                 .query_row(
                     "SELECT t.task_id, t.data, t.created_at, json_extract(h.data,'$.subject_root_task_id'), \
                             i.kind, i.step_id, i.decision_ref, t.title, i.payload, i.state, i.result_ref, tr.data, \
-                            (SELECT COUNT(*) FROM operations o WHERE json_extract(o.data,'$.task_id')=t.task_id) \
+                            (SELECT COUNT(*) FROM operations o WHERE json_extract(o.data,'$.task_id')=+t.task_id) \
                      FROM tasks t \
                      LEFT JOIN subject_branch_heads h ON h.agent_id=json_extract(t.data,'$.agent_id') \
                      LEFT JOIN subject_intents i ON i.intent_id=t.task_id AND i.agent_id=json_extract(t.data,'$.agent_id') \
@@ -640,7 +640,7 @@ impl Store {
             let mut stmt = conn.prepare(
                 "SELECT t.task_id, t.data, t.created_at, json_extract(h.data,'$.subject_root_task_id'), \
                         i.kind, t.title, i.payload, i.state, i.result_ref, tr.data, \
-                        (SELECT COUNT(*) FROM operations o WHERE json_extract(o.data,'$.task_id')=t.task_id) \
+                        (SELECT COUNT(*) FROM operations o WHERE json_extract(o.data,'$.task_id')=+t.task_id) \
                  FROM tasks t \
                  LEFT JOIN subject_branch_heads h ON h.agent_id=json_extract(t.data,'$.agent_id') \
                  LEFT JOIN subject_intents i ON i.intent_id=t.task_id AND i.agent_id=json_extract(t.data,'$.agent_id') \
