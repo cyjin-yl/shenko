@@ -16,7 +16,7 @@
 //! the real memory receipt or task/operation/T2 records of this branch.
 //! A referenced operation that is missing, unparsable or unreadable as a
 //! record reads as Unknown, never as the event's own claim.
-use std::{collections::{BTreeMap, HashMap}, sync::Arc};
+use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, sync::Arc};
 use parking_lot::Mutex;
 
 use serde::Deserialize;
@@ -26,7 +26,10 @@ use shenko_store::{
 use shenko_types::ids::EntityId;
 use shenko_types::object::ObjectRef;
 
-use crate::history::{CallStatus, HistoryItem, HistorySource, ItemKind, ItemRef, NativeExchange, NativeToolFact, StorageError};
+use crate::history::{
+    CallBaseline, CallComparison, CallStatus, HistoryItem, HistorySource, ItemKind, ItemRef, NativeExchange,
+    NativeToolFact, StorageError, restore_spans,
+};
 use crate::notes::{
     MAX_NOTE_BYTES, NoteRevision, NoteSource, NotesError, NotesJournal, ReminderJournal,
     RolloverJournal,
@@ -72,8 +75,124 @@ struct ProjectionIndex {
     revision: Option<u64>,
     calls: BTreeMap<u64, IndexedCall>,
     by_binding: HashMap<String, Vec<u64>>,
+    /// Every call/result seq per call identity, ascending.
+    by_call: HashMap<String, Vec<u64>>,
+    first_call: HashMap<String, u64>,
+    /// Disjoint seq components (start -> end) of the multi-event call units
+    /// through `leaf`: a call and its last result plus everything between,
+    /// merged with every overlapping unit, exactly as `units` partitions.
+    spans: BTreeMap<u64, u64>,
+    /// Identities whose status was refreshed since the last restore check.
+    touched: HashSet<String>,
+    restore: Option<RestoreState>,
     #[cfg(test)]
     call_rows_scanned: usize,
+    #[cfg(test)]
+    restore_ids_evaluated: usize,
+}
+
+/// The identities requiring restore against one committed window, as of
+/// `through`. Committed windows are immutable, so only refreshed identities
+/// and later occurrences can move an identity into or out of the set.
+struct RestoreState {
+    window: (EntityId, u64, usize),
+    through: u64,
+    changed: BTreeSet<String>,
+}
+
+impl ProjectionIndex {
+    /// Record one call/result occurrence. Occurrences arrive in seq order,
+    /// so a result always extends its identity's unit to the latest result.
+    fn index_occurrence(&mut self, item: &HistoryItem) {
+        let seq = item.at.seq;
+        match &item.kind {
+            ItemKind::ToolCall { call_id, .. } => {
+                self.first_call.entry(call_id.clone()).or_insert(seq);
+                self.by_call.entry(call_id.clone()).or_default().push(seq);
+            }
+            ItemKind::ToolResult { call_id, .. } => {
+                if let Some(first) = self.first_call.get(call_id).copied().filter(|first| *first < seq) {
+                    self.insert_span(first, seq);
+                }
+                self.by_call.entry(call_id.clone()).or_default().push(seq);
+            }
+            _ => {}
+        }
+    }
+
+    fn insert_span(&mut self, from: u64, to: u64) {
+        let (mut start, mut end) = (from, to);
+        let overlapping: Vec<u64> = self.spans.range(..=to).rev()
+            .take_while(|(_, span_end)| **span_end >= from).map(|(span_start, _)| *span_start).collect();
+        for key in overlapping {
+            if let Some(span_end) = self.spans.remove(&key) {
+                start = start.min(key);
+                end = end.max(span_end);
+            }
+        }
+        self.spans.insert(start, end);
+    }
+
+    /// Restore spans through `index.leaf`, reusing the previous comparison
+    /// against the same committed window: only refreshed identities and
+    /// occurrences after the previous boundary are compared again.
+    fn restore_spans(&mut self, through: u64, baseline: CallBaseline<'_>) -> Vec<(u64, u64)> {
+        let states = baseline.states();
+        let key = (baseline.window(), baseline.generation(), states.len());
+        let changed = match self.restore.take() {
+            Some(state) if state.window == key && state.through <= through => {
+                let mut ids: BTreeSet<String> = std::mem::take(&mut self.touched).into_iter().collect();
+                let later = (state.through < through).then(|| self.calls.range(state.through + 1..=through));
+                ids.extend(later.into_iter().flatten().filter_map(|(_, call)|
+                    match &call.item.kind {
+                        ItemKind::ToolCall { call_id, .. } | ItemKind::ToolResult { call_id, .. } => Some(call_id.clone()),
+                        _ => None,
+                    }));
+                let mut changed = state.changed;
+                for id in ids {
+                    if self.requires_restore(&id, through, states) { changed.insert(id); } else { changed.remove(&id); }
+                }
+                changed
+            }
+            _ => {
+                self.touched.clear();
+                let ids: Vec<String> = self.by_call.keys().cloned().collect();
+                ids.into_iter().filter(|id| self.requires_restore(id, through, states)).collect()
+            }
+        };
+        let mut spans = BTreeSet::new();
+        for id in &changed {
+            for seq in self.by_call.get(id).into_iter().flatten().take_while(|seq| **seq <= through) {
+                spans.insert(self.span_of(*seq));
+            }
+        }
+        self.restore = Some(RestoreState { window: key, through, changed });
+        spans.into_iter().collect()
+    }
+
+    fn span_of(&self, seq: u64) -> (u64, u64) {
+        self.spans.range(..=seq).next_back().filter(|(_, end)| **end >= seq)
+            .map_or((seq, seq), |(start, end)| (*start, *end))
+    }
+
+    fn requires_restore(&mut self, call_id: &str, through: u64, baseline: &crate::history::CallStates) -> bool {
+        #[cfg(test)]
+        { self.restore_ids_evaluated += 1; }
+        let base = baseline.get(call_id).map(Vec::as_slice);
+        let mut comparison = CallComparison::default();
+        let mut observed = false;
+        for seq in self.by_call.get(call_id).into_iter().flatten().take_while(|seq| **seq <= through) {
+            let Some(call) = self.calls.get(seq) else { continue };
+            let (status, is_call) = match &call.item.kind {
+                ItemKind::ToolCall { status, .. } => (*status, true),
+                ItemKind::ToolResult { status, .. } => (*status, false),
+                _ => continue,
+            };
+            comparison.observe(base, *seq, status, is_call);
+            observed = true;
+        }
+        observed && comparison.requires_restore(base)
+    }
 }
 
 struct IndexedCall {
@@ -105,6 +224,85 @@ impl StoreHistory {
         self.native_reasoning = enabled;
         self
     }
+
+    /// Bring the shared call index up to `through` and refresh the statuses
+    /// whose bindings changed since the last read. A failed read can leave a
+    /// page half-indexed (occurrences and unit components past `leaf`), so
+    /// the whole index is dropped and the next read rebuilds it from rows.
+    fn advance(&self, index: &mut ProjectionIndex, through: u64) -> Result<(), StorageError> {
+        let result = self.advance_from_rows(index, through);
+        if result.is_err() {
+            *index = ProjectionIndex::default();
+        }
+        result
+    }
+
+    fn advance_from_rows(&self, index: &mut ProjectionIndex, through: u64) -> Result<(), StorageError> {
+        let binding = (Arc::as_ptr(&self.store) as usize, self.session_id);
+        if index.binding != Some(binding) {
+            *index = ProjectionIndex { binding: Some(binding), ..Default::default() };
+        }
+        // Capture the watermark BEFORE reads. Changes racing these reads are
+        // revisited on the next projection, never hidden by advancing after it.
+        let (revision, changed) = self.store.context_execution_changes(index.revision).map_err(storage)?;
+        if index.revision.is_some_and(|old| old > revision) {
+            *index = ProjectionIndex { binding: Some(binding), ..Default::default() };
+        }
+        for binding in changed {
+            let sequences = index.by_binding.get(&binding).cloned().unwrap_or_default();
+            for seq in sequences {
+                if let Some(call) = index.calls.get_mut(&seq) {
+                    let current = self.call_status(call.scope, &call.payload)?;
+                    match &mut call.item.kind {
+                        ItemKind::ToolCall { call_id, status, .. } | ItemKind::ToolResult { call_id, status } => {
+                            *status = current;
+                            let call_id = call_id.clone();
+                            index.touched.insert(call_id);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut from = index.leaf.map_or(0, |leaf| leaf.saturating_add(1));
+        // SQLite selects call/result rows over original ancestral segments.
+        // Fixed bounds and a global row limit avoid loading ordinary bodies.
+        while from <= through {
+            let page = self.store.branch_history_call_page(self.session_id,
+                i64::try_from(from).map_err(storage)?, i64::try_from(through).map_err(storage)?, 512)
+                .map_err(storage)?;
+            for event in page.events {
+                #[cfg(test)]
+                { index.call_rows_scanned += 1; }
+                let mut payload = serde_json::from_str::<Payload>(&event.data).unwrap_or_default();
+                let scope = event.session_id;
+                let mut item = self.item(event)?;
+                if !matches!(item.kind, ItemKind::ToolCall { .. } | ItemKind::ToolResult { .. }) { continue; }
+                payload.text = String::new();
+                payload.evidence = None;
+                item.text = String::new();
+                item.tokens = 0;
+                if let Some(binding) = payload.intent_id.as_ref().or(payload.operation_id.as_ref()) {
+                    index.by_binding.entry(binding.clone()).or_default().push(item.at.seq);
+                }
+                index.index_occurrence(&item);
+                index.calls.insert(item.at.seq, IndexedCall { scope, payload, item });
+            }
+            match page.next_from {
+                Some(next) => {
+                    from = u64::try_from(next).map_err(storage)?;
+                    index.leaf = Some(from - 1);
+                }
+                None => {
+                    index.leaf = Some(through);
+                    break;
+                }
+            }
+        }
+        index.revision = Some(revision);
+        Ok(())
+    }
+
 
     fn call_status(&self, scope: EntityId, payload: &Payload) -> Result<CallStatus, StorageError> {
         if let Some(exchange) = &payload.native_exchange {
@@ -275,64 +473,22 @@ impl HistorySource for StoreHistory {
 
     fn call_items(&self, through: u64) -> Result<Vec<HistoryItem>, StorageError> {
         let mut index = self.cache.inner.lock();
-        let binding = (Arc::as_ptr(&self.store) as usize, self.session_id);
-        if index.binding != Some(binding) {
-            *index = ProjectionIndex { binding: Some(binding), ..Default::default() };
-        }
-        // Capture the watermark BEFORE reads. Changes racing these reads are
-        // revisited on the next projection, never hidden by advancing after it.
-        let (revision, changed) = self.store.context_execution_changes(index.revision).map_err(storage)?;
-        if index.revision.is_some_and(|old| old > revision) {
-            *index = ProjectionIndex { binding: Some(binding), ..Default::default() };
-        }
-        for binding in changed {
-            let sequences = index.by_binding.get(&binding).cloned().unwrap_or_default();
-            for seq in sequences {
-                if let Some(call) = index.calls.get_mut(&seq) {
-                    let current = self.call_status(call.scope, &call.payload)?;
-                    match &mut call.item.kind {
-                        ItemKind::ToolCall { status, .. } | ItemKind::ToolResult { status, .. } => *status = current,
-                        _ => {}
-                    }
-                }
-            }
-        }
-        let mut from = index.leaf.map_or(0, |leaf| leaf.saturating_add(1));
-        // SQLite selects call/result rows over original ancestral segments.
-        // Fixed bounds and a global row limit avoid loading ordinary bodies.
-        while from <= through {
-            let page = self.store.branch_history_call_page(self.session_id,
-                i64::try_from(from).map_err(storage)?, i64::try_from(through).map_err(storage)?, 512)
-                .map_err(storage)?;
-            for event in page.events {
-                #[cfg(test)]
-                { index.call_rows_scanned += 1; }
-                let mut payload = serde_json::from_str::<Payload>(&event.data).unwrap_or_default();
-                let scope = event.session_id;
-                let mut item = self.item(event)?;
-                if !matches!(item.kind, ItemKind::ToolCall { .. } | ItemKind::ToolResult { .. }) { continue; }
-                payload.text = String::new();
-                payload.evidence = None;
-                item.text = String::new();
-                item.tokens = 0;
-                if let Some(binding) = payload.intent_id.as_ref().or(payload.operation_id.as_ref()) {
-                    index.by_binding.entry(binding.clone()).or_default().push(item.at.seq);
-                }
-                index.calls.insert(item.at.seq, IndexedCall { scope, payload, item });
-            }
-            match page.next_from {
-                Some(next) => {
-                    from = u64::try_from(next).map_err(storage)?;
-                    index.leaf = Some(from - 1);
-                }
-                None => {
-                    index.leaf = Some(through);
-                    break;
-                }
-            }
-        }
-        index.revision = Some(revision);
+        self.advance(&mut index, through)?;
         Ok(index.calls.range(..=through).map(|(_, call)| call.item.clone()).collect())
+    }
+
+    fn call_restore_spans(&self, through: u64, baseline: CallBaseline<'_>)
+        -> Result<Vec<(u64, u64)>, StorageError> {
+        let mut index = self.cache.inner.lock();
+        self.advance(&mut index, through)?;
+        if index.leaf != Some(through) {
+            // Another reader advanced the shared index past this boundary, so
+            // its unit components may include later results. Stay exact.
+            let items: Vec<_> = index.calls.range(..=through).map(|(_, call)| call.item.clone()).collect();
+            drop(index);
+            return Ok(restore_spans(&items, baseline.states()));
+        }
+        Ok(index.restore_spans(through, baseline))
     }
 
     fn leaf_seq(&self) -> Result<Option<u64>, StorageError> {
@@ -1235,6 +1391,13 @@ mod projection_index_tests {
             "inherited metadata retains the original evidence scope");
         history.call_items(1).unwrap();
         assert_eq!(cache.inner.lock().call_rows_scanned, 1, "a second projection must not reread calls");
+        let (window, empty) = (EntityId::new(), crate::history::CallStates::new());
+        assert_eq!(history.call_restore_spans(1, CallBaseline::new(window, 1, &empty)).unwrap(), vec![(0, 0)],
+            "an unresolved call is restored");
+        let evaluated = cache.inner.lock().restore_ids_evaluated;
+        history.call_restore_spans(1, CallBaseline::new(window, 1, &empty)).unwrap();
+        assert_eq!(cache.inner.lock().restore_ids_evaluated, evaluated,
+            "an unchanged boundary against the same window compares nothing again");
         operation.record_revision = RecordRevision(1);
         operation.state = OperationState::Resolved;
         operation.outcome = Some(OperationOutcome::Succeeded);
@@ -1245,6 +1408,9 @@ mod projection_index_tests {
         assert!(matches!(history.call_items(1).unwrap()[0].kind,
             ItemKind::ToolCall { status: CallStatus::Executed { ok: true }, .. }));
         assert_eq!(cache.inner.lock().call_rows_scanned, 1, "changed execution must use the binding index");
+        assert_eq!(history.call_restore_spans(1, CallBaseline::new(window, 1, &empty)).unwrap(), vec![(0, 0)]);
+        assert_eq!(cache.inner.lock().restore_ids_evaluated, evaluated + 1,
+            "a refreshed binding compares only its own call again");
         let mut tail = WriteBatch::new();
         tail.session_event_upserts.push(RawSessionEvent { event_id: EntityId::new(), session_id: scope,
             seq: 2, event_type: "user".into(), role: "user".into(), data: "new tail".into() });
@@ -1280,5 +1446,68 @@ mod projection_index_tests {
             ItemKind::ToolCall { status: CallStatus::Executed { ok: true }, .. }));
         drop(history);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn incremental_restore_spans_match_the_exact_unit_partition() {
+        use crate::history::{CallStates, restore_spans, units};
+        // A deterministic stream with orphan results, results before their
+        // calls, duplicate identities, interleaved units, late results and
+        // status refreshes of earlier occurrences, compared at every step.
+        let statuses = [CallStatus::Pending, CallStatus::Executed { ok: true },
+            CallStatus::Executed { ok: false }, CallStatus::Cancelled, CallStatus::Unknown];
+        let mut seed = 0x2545_f491_u64;
+        let mut next = |bound: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % bound
+        };
+        let mut index = ProjectionIndex::default();
+        let mut items: Vec<HistoryItem> = Vec::new();
+        let (mut window, mut generation, mut baseline) = (EntityId::new(), 0, CallStates::new());
+        for seq in 0..600_u64 {
+            // Mostly settled facts, so a missed refresh or a missed later
+            // occurrence changes the answer instead of hiding in an
+            // unresolved unit.
+            let status = if next(10) == 0 { statuses[next(5) as usize] } else { CallStatus::Executed { ok: true } };
+            let call_id = format!("call-{}", next(60));
+            let kind = if next(2) == 0 {
+                ItemKind::ToolCall { call_id, tool: "fixture".into(), args_ref: "args".into(), status }
+            } else {
+                ItemKind::ToolResult { call_id, status }
+            };
+            let item = HistoryItem { native_tool: None, assistant_request: None,
+                at: ItemRef { seq, event_id: EntityId::new() }, kind, text: String::new(), tokens: 0 };
+            index.index_occurrence(&item);
+            index.calls.insert(seq, IndexedCall { scope: window, payload: Payload::default(), item: item.clone() });
+            index.leaf = Some(seq);
+            items.push(item);
+            if next(4) == 0 {
+                let (target, refreshed) = (next(seq + 1), statuses[next(5) as usize]);
+                for kind in [&mut index.calls.get_mut(&target).unwrap().item.kind, &mut items[target as usize].kind] {
+                    if let ItemKind::ToolCall { call_id, status, .. } | ItemKind::ToolResult { call_id, status } = kind {
+                        *status = refreshed;
+                        index.touched.insert(call_id.clone());
+                    }
+                }
+            }
+            if seq % 50 == 49 {
+                // A newly committed window carries the facts it observed.
+                (window, generation, baseline) = (EntityId::new(), generation + 1, CallStates::new());
+                for item in &items {
+                    if let ItemKind::ToolCall { call_id, status, .. } | ItemKind::ToolResult { call_id, status } = &item.kind {
+                        baseline.entry(call_id.clone()).or_default().push((item.at.seq, *status));
+                    }
+                }
+            }
+            for unit in units(&items) {
+                let span = (items[unit.start].at.seq, items[unit.end - 1].at.seq);
+                assert!(items[unit].iter().all(|item| index.span_of(item.at.seq) == span), "unit {span:?} at {seq}");
+            }
+            assert_eq!(index.restore_spans(seq, CallBaseline::new(window, generation, &baseline)),
+                restore_spans(&items, &baseline), "restore spans at {seq}");
+        }
+        let evaluated = index.restore_ids_evaluated;
+        index.restore_spans(599, CallBaseline::new(window, generation, &baseline));
+        assert_eq!(index.restore_ids_evaluated, evaluated, "a steady head compares nothing again");
     }
 }
