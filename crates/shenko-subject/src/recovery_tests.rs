@@ -2651,8 +2651,9 @@ fn compaction_wait_late_arrivals_retry_without_stale_refusal() -> anyhow::Result
             assert!(crate::context_projection::prepare_context(&mut subject, &[])?.is_none());
             tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
                 .await?;
-            // A commit while the worker reads mutable execution projections invalidates
-            // that observation. Re-prepare against a stable source; keep the late event.
+            // A ledger commit past the worker's leaf touches no execution fact
+            // it read. The worker's candidate stays valid and is adopted on
+            // the next projection, which still carries the late event.
             subject.store.append_subject_raw_fact(
                 &subject.head,
                 EntityId::new(),
@@ -2660,14 +2661,6 @@ fn compaction_wait_late_arrivals_retry_without_stale_refusal() -> anyhow::Result
                 &serde_json::json!({"v":1,"text":"arrived during preparation"}),
             )?;
             release.release();
-            crate::context_projection::wait_for_context_preparer(
-                &mut subject,
-                &tokio_util::sync::CancellationToken::new(),
-            )
-            .await;
-            let moved = crate::context_projection::prepare_context(&mut subject, &[]);
-            assert!(matches!(moved, Err(ShenkoError::ResnapshotRequired { .. })));
-            assert!(crate::context_projection::prepare_context(&mut subject, &[])?.is_none());
             crate::context_projection::wait_for_context_preparer(
                 &mut subject,
                 &tokio_util::sync::CancellationToken::new(),
@@ -2690,7 +2683,7 @@ fn compaction_wait_late_arrivals_retry_without_stale_refusal() -> anyhow::Result
                 if text.contains("arrived during preparation"))
                     )
             );
-            assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+            assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
             let (_, pending) = subject.store.load_subject(subject.agent_id)?;
             assert_eq!(pending.state, SubjectStepState::Planned);
             assert!(pending.input_plan_ref.is_none());
