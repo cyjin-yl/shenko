@@ -15096,7 +15096,7 @@
         "docs/specs/nodes.md#spec-22-1",
         "docs/specs/subject-runtime.md#spec-5-1"
       ],
-      "crates/shenko-subject/tests/local_model_behavior.rs#time_awareness_real_store::stage_event": [
+      "crates/shenko-subject/tests/local_model_behavior.rs#messages_for": [
         "docs/specs/nodes.md#spec-22-1",
         "docs/specs/subject-runtime.md#spec-5-1"
       ],
@@ -15104,7 +15104,7 @@
         "docs/specs/nodes.md#spec-22-1",
         "docs/specs/subject-runtime.md#spec-5-1"
       ],
-      "crates/shenko-subject/tests/local_model_behavior.rs#time_awareness_real_store::run_sample": [
+      "crates/shenko-subject/tests/local_model_behavior.rs#raw_object": [
         "docs/specs/nodes.md#spec-22-1",
         "docs/specs/subject-runtime.md#spec-5-1"
       ],
@@ -30223,10 +30223,10 @@
           "crates/shenko-subject/tests/local_model_behavior.rs#REPLY_ACCOUNT",
           "crates/shenko-subject/tests/local_model_behavior.rs#Scenario",
           "crates/shenko-subject/tests/local_model_behavior.rs#idle_keeps_thinking",
-          "crates/shenko-subject/tests/local_model_behavior.rs#local_model_follows_the_shipped_native_tool_protocol",
-          "crates/shenko-subject/tests/local_model_behavior.rs#time_awareness_real_store::stage_event",
+          "crates/shenko-subject/tests/local_model_behavior.rs#local_model_follows_the_shipped_control_protocol",
+          "crates/shenko-subject/tests/local_model_behavior.rs#messages_for",
           "crates/shenko-subject/tests/local_model_behavior.rs#private_message",
-          "crates/shenko-subject/tests/local_model_behavior.rs#time_awareness_real_store::run_sample",
+          "crates/shenko-subject/tests/local_model_behavior.rs#raw_object",
           "crates/shenko-subject/tests/local_model_behavior.rs#remember_keeps_the_stated_fact",
           "crates/shenko-subject/tests/local_model_behavior.rs#reply_uses_the_account_in_the_header",
           "crates/shenko-subject/tests/local_model_behavior.rs#scenarios"
@@ -35675,7 +35675,7 @@
         "occurrences": 1
       }
     ],
-    "citation_migration_content_sha256": "b995b13422ec87945a09270f48896db9669a914fd2d00958f71e5e744bdb9d48",
+    "citation_migration_content_sha256": "cd9d9044a712a3a98db58729b48c6a075c962f5a670b0e911cd3185147a045b2",
     "current_bindings": {
       "229be3a0228de4c8e2b81bdaec16e030e098c2c62f2fd686cdf7495e201d57ea": {
         "symbol_refs": [
@@ -43438,6 +43438,24 @@
           "crates/shenko-context-policy/src/window.rs": 1
         }
       },
+      "9dd01f36b5b1d26498faaaca7c697e59edcf2f33d943dd512f68de916cc707f6": {
+        "symbol_refs": [
+          "crates/shenko-subject/tests/local_model_behavior.rs#REPLY_ACCOUNT",
+          "crates/shenko-subject/tests/local_model_behavior.rs#Scenario",
+          "crates/shenko-subject/tests/local_model_behavior.rs#idle_keeps_thinking",
+          "crates/shenko-subject/tests/local_model_behavior.rs#local_model_follows_the_shipped_native_tool_protocol",
+          "crates/shenko-subject/tests/local_model_behavior.rs#messages_for",
+          "crates/shenko-subject/tests/local_model_behavior.rs#private_message",
+          "crates/shenko-subject/tests/local_model_behavior.rs#raw_object",
+          "crates/shenko-subject/tests/local_model_behavior.rs#remember_keeps_the_stated_fact",
+          "crates/shenko-subject/tests/local_model_behavior.rs#reply_uses_the_account_in_the_header",
+          "crates/shenko-subject/tests/local_model_behavior.rs#scenarios"
+        ],
+        "binding_scope": "compilation_unit_declarations",
+        "citation_locations": {
+          "crates/shenko-subject/tests/local_model_behavior.rs": 1
+        }
+      },
       "9dec66b5980b2122d180628da0b8de12cbf6a4f4eb32bbb9ae9996c5aa980353": {
         "symbol_refs": [
           "crates/shenko-node/src/units/codec.rs#UnitDescriptor::contracts"
@@ -48490,24 +48508,6 @@
         "binding_scope": "documented_declaration",
         "citation_locations": {
           "crates/shenko-mobile/src/handlers.rs": 1
-        }
-      },
-      "bc39311d0f14fafb2b789a3c8f636e251a1c1372c5f00a25011f8741e2010496": {
-        "symbol_refs": [
-          "crates/shenko-subject/tests/local_model_behavior.rs#REPLY_ACCOUNT",
-          "crates/shenko-subject/tests/local_model_behavior.rs#Scenario",
-          "crates/shenko-subject/tests/local_model_behavior.rs#idle_keeps_thinking",
-          "crates/shenko-subject/tests/local_model_behavior.rs#local_model_follows_the_shipped_native_tool_protocol",
-          "crates/shenko-subject/tests/local_model_behavior.rs#time_awareness_real_store::stage_event",
-          "crates/shenko-subject/tests/local_model_behavior.rs#private_message",
-          "crates/shenko-subject/tests/local_model_behavior.rs#time_awareness_real_store::run_sample",
-          "crates/shenko-subject/tests/local_model_behavior.rs#remember_keeps_the_stated_fact",
-          "crates/shenko-subject/tests/local_model_behavior.rs#reply_uses_the_account_in_the_header",
-          "crates/shenko-subject/tests/local_model_behavior.rs#scenarios"
-        ],
-        "binding_scope": "compilation_unit_declarations",
-        "citation_locations": {
-          "crates/shenko-subject/tests/local_model_behavior.rs": 1
         }
       }
     },
