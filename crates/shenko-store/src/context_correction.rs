@@ -428,9 +428,22 @@ impl Store {
                     "SELECT model_generation,profile_digest FROM context_window_scopes WHERE scope_id=?1",
                     params![new_source.scope_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)),
                 ).optional().map_err(storage_error)?;
-                let window: Option<(String, i64, String)> = tx.query_row(
-                    "SELECT window_id,generation,body FROM context_windows WHERE scope_id=?1 ORDER BY generation DESC LIMIT 1",
-                    params![new_source.scope_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                // The boundary check needs four scalar fields of the head body;
+                // extract them in SQL rather than decoding the whole body.
+                let window: Option<(String, i64, HeadBodyFields)> = tx.query_row(
+                    "SELECT window_id,generation,
+                            CASE WHEN json_type(body,'$.id')='text' THEN json_extract(body,'$.id') END,
+                            CASE WHEN json_type(body,'$.generation')='integer' THEN json_extract(body,'$.generation') END,
+                            CASE WHEN json_type(body,'$.model_generation')='integer' THEN json_extract(body,'$.model_generation') END,
+                            CASE WHEN json_type(body,'$.covers_through')='integer' THEN json_extract(body,'$.covers_through') END
+                     FROM context_windows WHERE scope_id=?1 ORDER BY generation DESC LIMIT 1",
+                    params![new_source.scope_id.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?, HeadBodyFields {
+                        id: row.get(2)?,
+                        generation: row.get(3)?,
+                        model_generation: row.get(4)?,
+                        covers_through: row.get(5)?,
+                    })),
                 ).optional().map_err(storage_error)?;
                 let digest = next
                     .pointer("/context/profile_digest")
@@ -453,15 +466,11 @@ impl Store {
                 }
                 let (_, _, window_body) =
                     window.ok_or_else(|| invalid("current window missing"))?;
-                let window_body: Value = serde_json::from_str(&window_body)?;
-                if window_body.get("id") != Some(&serde_json::to_value(new_source.window_id)?)
-                    || window_body.get("generation").and_then(Value::as_u64)
-                        != Some(new_source.window_generation)
-                    || window_body.get("model_generation").and_then(Value::as_u64)
-                        != Some(new_source.model_generation)
-                    || window_body
-                        .get("covers_through")
-                        .and_then(Value::as_u64)
+                let as_u64 = |value: Option<i64>| value.and_then(|value| u64::try_from(value).ok());
+                if window_body.id.as_deref() != Some(new_source.window_id.to_string().as_str())
+                    || as_u64(window_body.generation) != Some(new_source.window_generation)
+                    || as_u64(window_body.model_generation) != Some(new_source.model_generation)
+                    || as_u64(window_body.covers_through)
                         .is_some_and(|through| {
                             new_source.leaf_seq.is_none_or(|leaf| through > leaf)
                         })
@@ -475,4 +484,12 @@ impl Store {
         }
         Ok(())
     }
+}
+
+/// Scalar fields of a context window head body read by the R0 boundary check.
+struct HeadBodyFields {
+    id: Option<String>,
+    generation: Option<i64>,
+    model_generation: Option<i64>,
+    covers_through: Option<i64>,
 }

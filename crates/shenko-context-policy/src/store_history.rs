@@ -495,6 +495,10 @@ impl WindowLog for StoreWindowLog {
         self.scope_id
     }
 
+    fn head_id(&self) -> Result<Option<EntityId>, StorageError> {
+        self.store.context_window_head_id(self.scope_id).map_err(storage)
+    }
+
     fn head(&self) -> Result<CommittedWindow, StorageError> {
         if let Some(head) = self.store.context_window_head(self.scope_id).map_err(storage)? {
             return Self::decode(head);
@@ -1055,6 +1059,31 @@ mod notes_journal_tests {
 mod meta_page_tests {
     use super::*;
     use crate::WindowEntry;
+
+    /// The ledger decodes a durable head once per identity: repeated reads
+    /// share it, and a head another writer appended is read afresh.
+    #[test]
+    fn ledger_reuses_a_decoded_head_until_the_log_head_changes() {
+        let dir = std::env::temp_dir().join(format!("shenko-head-cache-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap());
+        let scope = EntityId::new();
+        let ledger = crate::WindowLedger::new(Arc::new(StoreWindowLog::new(Arc::clone(&store), scope)));
+        let genesis = ledger.current().unwrap();
+        assert!(Arc::ptr_eq(&genesis, &ledger.current().unwrap()));
+
+        let other = StoreWindowLog::new(store, scope);
+        let mut next = CommittedWindow::genesis();
+        next.generation = genesis.generation + 1;
+        next.base = Some(WindowBase {
+            source_window: genesis.id, leaf_seq: 0,
+            model_generation: genesis.model_generation, policy_epoch: 0,
+        });
+        assert_eq!(other.append(genesis.id, 0, &next).unwrap(), WindowAppend::Appended);
+        let head = ledger.current().unwrap();
+        assert_eq!(head.id, next.id);
+        assert!(Arc::ptr_eq(&head, &ledger.current().unwrap()));
+    }
 
     #[test]
     fn meta_page_bounds_cost_and_preserves_identity_without_payloads() {

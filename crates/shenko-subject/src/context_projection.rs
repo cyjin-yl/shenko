@@ -1561,7 +1561,7 @@ struct WindowRequest<'a> {
 fn select_context_window(
     state: &mut SubjectLoopState,
     history: &BoundedHistory<'_>,
-    window: &mut CommittedWindow,
+    window: &mut Arc<CommittedWindow>,
     request: WindowRequest<'_>,
     mut recompactions: u32,
 ) -> Result<WindowSelection, ShenkoError> {
@@ -1708,7 +1708,7 @@ fn select_context_window(
                                 worker_leaf = ?prepared.leaf, window_id = %adopted.id,
                                 "context window adopted with its worker execution observation");
                 }
-                *window = adopted;
+                *window = Arc::new(adopted);
                 ContextSelection::Compacted { attempts }
             }
             None => {

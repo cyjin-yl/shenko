@@ -360,7 +360,7 @@ impl PolicyRegistry {
     /// must be recomputed. Both are input-identity bounds, never a backend
     /// cache-hit measurement — `kv_accounting` says which.
     pub fn current_cost(&self) -> Result<CostReport, StorageError> {
-        Ok(self.ledger.current()?.cost)
+        Ok(self.ledger.current()?.cost.clone())
     }
 
     /// Whether a window switch is waiting to be adopted.
