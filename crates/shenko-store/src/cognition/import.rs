@@ -3,7 +3,7 @@
 //! Archive admission precedes reconciliation; required conflict closures are
 //! settled before file/Git publication, and source order advances with COMMIT.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::Arc;
 
@@ -36,7 +36,7 @@ use super::rows::{
     rows_equivalent, spec_for, update_row, write_baseline,
 };
 use super::snapshot::fingerprint_of_manifest;
-use super::tasks::{apply_task_closures, verify_no_rejected_task_consumers};
+use super::tasks::{InheritedConflict, apply_task_closures, stored_chain_conflict, verify_no_rejected_task_consumers};
 use super::{
     CognitionApplyOutcome, CognitionConflict, CognitionImportOptions, CognitionImportOutcome,
     db, is_constraint_violation, storage_failure,
@@ -347,6 +347,9 @@ impl Store {
                 let mut memory_applied = false;
                 let mut task_closure_applied = false;
                 let mut task_owned_rows = HashSet::new();
+                // Kept past reconciliation: imported delta windows are
+                // checked against the source chain actually stored.
+                let mut closure_rejected_ids = HashSet::new();
                 let mut semantic_units_applied = false;
                 let mut notebook_applied = false;
                 let mut unit_owned_rows: HashSet<(&str, &str)> = HashSet::new();
@@ -427,6 +430,7 @@ impl Store {
                             self, &tx, &ordered, &manifest.derivatives,
                             &rejected, &rejected_ids,
                         )?;
+                        closure_rejected_ids = rejected_ids;
                         task_closure_applied = true;
                     }
                     // Semantic conflict units (seats, research epochs, quota
@@ -625,6 +629,9 @@ impl Store {
                         unchanged += 1;
                     }
                 }
+                // Rows are reconciled now: a delta window is checked against
+                // the source chain actually stored, not the one it was sent with.
+                validate_window_delta_sources(&tx, &manifest.rows, &closure_rejected_ids)?;
                 // Staged inputs can reach prepare_context without traversing
                 // inbox_events again. Recheck the ACTUAL reconciled store,
                 // not only the incoming manifest: if a media conflict rolled
@@ -741,6 +748,64 @@ fn check_import_order_conn(
                 "conflicting cognition snapshots share source ledger {} and durable export order {snapshot_seq}",
                 manifest.source_ledger_id
             );
+        }
+    }
+    Ok(())
+}
+
+/// A delta window body only means something over its source window's
+/// effective call baseline, and the fold reads that source as the row one
+/// generation older in the same scope. Run on the reconciled store inside the
+/// import transaction, so the source is the body actually kept, never a
+/// conflicting manifest candidate: every imported body must parse and the
+/// delta marker is read from the parsed body; every imported delta now stored
+/// must sit directly on its named source, and no stored window in its source
+/// chain back to the nearest complete body may hold a task id the task closure
+/// rejected, or be a window this manifest sent whose local body was kept
+/// instead (the delta was computed over the publisher's call states, not the
+/// receiver's). Otherwise the whole import is refused and rolled back.
+fn validate_window_delta_sources(
+    conn: &rusqlite::Connection,
+    rows: &[CognitionRow],
+    rejected_ids: &HashSet<String>,
+) -> Result<()> {
+    let windows: HashMap<&str, &str> = rows.iter().filter(|row| row.table == "context_windows")
+        .filter_map(|row| Some((row.key.as_str(), row.value("body")?))).collect();
+    let mut clean = HashSet::new();
+    for row in rows.iter().filter(|row| row.table == "context_windows") {
+        let imported = row.value("body")
+            .with_context(|| format!("imported context window {} has no body", row.key))?;
+        let body: serde_json::Value = serde_json::from_str(imported)
+            .with_context(|| format!("imported context window {} body is not JSON", row.key))?;
+        if body.get("call_states_delta").and_then(serde_json::Value::as_bool) != Some(true) {
+            continue;
+        }
+        let source = body.pointer("/base/source_window").and_then(serde_json::Value::as_str)
+            .with_context(|| format!("imported delta context window {} names no source window", row.key))?;
+        let stored: Option<(String, i64, String)> = conn.query_row(
+            "SELECT scope_id, generation, body FROM context_windows WHERE window_id=?1", [row.key.as_str()],
+            |stored| Ok((stored.get(0)?, stored.get(1)?, stored.get(2)?)),
+        ).optional().map_err(db)?;
+        // A row that kept its local value was not published by this import.
+        let Some((scope, generation, stored_body)) = stored else { continue };
+        if stored_body != imported {
+            continue;
+        }
+        let predecessor: Option<String> = conn.query_row(
+            "SELECT window_id FROM context_windows WHERE scope_id=?1 AND generation=?2",
+            params![scope, generation - 1], |stored| stored.get(0),
+        ).optional().map_err(db)?;
+        ensure!(predecessor.as_deref() == Some(source), "imported context window {} folds its call states over \
+            {source}, but generation {} of its scope is {}; nothing published", row.key, generation - 1,
+            predecessor.as_deref().unwrap_or("absent"));
+        match stored_chain_conflict(conn, source, &windows, rejected_ids, &mut clean)? {
+            None => {}
+            Some(InheritedConflict::RejectedTask(holder)) => bail!("cognition import refused: task closure \
+                rejection cannot publish dependent context window {}, which inherits a rejected task from stored \
+                window {holder}; the complete import is rolled back, nothing was applied", row.key),
+            Some(InheritedConflict::ShadowedSource(kept)) => bail!("cognition import refused: context window {} \
+                folds its call states over window {kept}, whose imported body lost to a different local body; the \
+                complete import is rolled back, nothing was applied", row.key),
         }
     }
     Ok(())

@@ -2,7 +2,7 @@
 //!
 //! The raw session ledger (#6) and history child (#14) own the real storage;
 //! policies only see this read-only view, addressed by sequence and event id.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
 use parking_lot::RwLock;
@@ -118,6 +118,101 @@ pub struct HistoryItem {
 #[error("storage failed: {0}")]
 pub struct StorageError(pub String);
 
+/// Committed execution facts per call identity: every occurrence's seq and
+/// status, in order, as one window observed them.
+pub type CallStates = BTreeMap<String, Vec<(u64, CallStatus)>>;
+
+/// The effective committed call facts of one window: its own complete
+/// `call_states`, or the baseline its delta body folds to over its source
+/// chain. Committed windows are immutable, so a durable source may reuse an
+/// earlier comparison against the same window identity instead of comparing
+/// every call again.
+#[derive(Clone, Copy)]
+pub struct CallBaseline<'a> {
+    window: EntityId,
+    generation: u64,
+    states: &'a CallStates,
+}
+
+impl<'a> CallBaseline<'a> {
+    pub(crate) fn new(window: EntityId, generation: u64, states: &'a CallStates) -> Self {
+        Self { window, generation, states }
+    }
+
+    pub fn window(&self) -> EntityId {
+        self.window
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn states(&self) -> &'a CallStates {
+        self.states
+    }
+}
+
+/// One call identity's ordered occurrences compared with its baseline.
+#[derive(Default)]
+pub(crate) struct CallComparison {
+    observed: usize,
+    has_call: bool,
+    resolved: bool,
+    changed: bool,
+}
+
+impl CallComparison {
+    pub(crate) fn observe(&mut self, baseline: Option<&[(u64, CallStatus)]>, seq: u64,
+        status: CallStatus, is_call: bool) {
+        self.changed |= baseline.and_then(|states| states.get(self.observed)) != Some(&(seq, status));
+        self.observed += 1;
+        self.has_call |= is_call;
+        self.resolved |= status.is_resolved();
+    }
+
+    /// A call needs its raw unit back when its facts moved since the window
+    /// was cut, or when it is still unresolved.
+    pub(crate) fn requires_restore(&self, baseline: Option<&[(u64, CallStatus)]>) -> bool {
+        self.changed || (self.has_call && !self.resolved)
+            || baseline.is_none_or(|states| states.len() != self.observed)
+    }
+}
+
+fn call_fact(item: &HistoryItem) -> Option<(&str, CallStatus, bool)> {
+    match &item.kind {
+        ItemKind::ToolCall { call_id, status, .. } => Some((call_id.as_str(), *status, true)),
+        ItemKind::ToolResult { call_id, status } => Some((call_id.as_str(), *status, false)),
+        _ => None,
+    }
+}
+
+/// Call identities requiring restore, over complete call metadata. Borrows
+/// identities and keeps one accumulator per identity rather than rebuilding
+/// every baseline vector.
+pub(crate) fn calls_requiring_restore<'a>(items: &'a [HistoryItem], baseline: &CallStates) -> HashSet<&'a str> {
+    let mut comparisons: HashMap<&str, CallComparison> = HashMap::new();
+    for item in items {
+        let Some((call_id, status, is_call)) = call_fact(item) else { continue };
+        comparisons.entry(call_id).or_default()
+            .observe(baseline.get(call_id).map(Vec::as_slice), item.at.seq, status, is_call);
+    }
+    comparisons.into_iter()
+        .filter(|(call_id, comparison)| comparison.requires_restore(baseline.get(*call_id).map(Vec::as_slice)))
+        .map(|(call_id, _)| call_id).collect()
+}
+
+/// Exact restore spans over complete call metadata: the seq span of every
+/// call unit that holds an occurrence of a call requiring restore.
+pub(crate) fn restore_spans(items: &[HistoryItem], baseline: &CallStates) -> Vec<(u64, u64)> {
+    let changed = calls_requiring_restore(items, baseline);
+    units(items).into_iter().filter_map(|unit| {
+        let slice = &items[unit];
+        let (first, last) = (slice.first()?, slice.last()?);
+        slice.iter().any(|item| call_fact(item).is_some_and(|(id, ..)| changed.contains(id)))
+            .then_some((first.at.seq, last.at.seq))
+    }).collect()
+}
+
 /// Read access to raw history, independent of any policy plugin being alive.
 pub trait HistorySource: Send + Sync {
     /// Items with `from <= seq <= to`, in order.
@@ -131,6 +226,15 @@ pub trait HistorySource: Send + Sync {
         Ok(self.read_range(0, through)?.into_iter().filter(|item|
             matches!(item.kind, ItemKind::ToolCall { .. } | ItemKind::ToolResult { .. })
         ).collect())
+    }
+    /// Seq spans, ascending, of the indivisible call units through `through`
+    /// that hold an occurrence of a call whose facts differ from `baseline`
+    /// or that is still unresolved. An implementation must return exactly
+    /// what this default returns; a durable adapter may answer from an
+    /// incremental index instead of reading every call again.
+    fn call_restore_spans(&self, through: u64, baseline: CallBaseline<'_>)
+        -> Result<Vec<(u64, u64)>, StorageError> {
+        Ok(restore_spans(&self.call_items(through)?, baseline.states()))
     }
 }
 
