@@ -56,7 +56,7 @@ fn the_platform_has_no_edit_so_the_plugin_offers_no_edit() {
         !plugin.capabilities().edit,
         "the capability table does not advertise an edit"
     );
-    let error = plugin.describe(&target).expect_err("there is no edit to describe");
+    let error = plugin.describe(&target, "").expect_err("there is no edit to describe");
     assert!(
         matches!(error, ChannelError::UnsupportedTarget { .. }),
         "the refusal says the target is not one this plugin serves: {error:?}"
@@ -69,7 +69,7 @@ fn the_platform_has_no_edit_so_the_plugin_offers_no_edit() {
 fn a_retract_without_anything_to_retract_is_refused() {
     let plugin = plugin();
     let target = conversation_target(&plugin, QQ_OFFICIAL_KIND_RETRACT, "conversation-1");
-    let error = plugin.describe(&target).expect_err("nothing to retract");
+    let error = plugin.describe(&target, "").expect_err("nothing to retract");
     assert!(
         matches!(error, ChannelError::UnresolvedReply { .. }),
         "the refusal names the audience it could not resolve: {error:?}"
@@ -91,7 +91,7 @@ fn a_retract_older_than_the_platform_window_is_refused_with_its_reason() {
         chrono::Utc::now() - chrono::Duration::minutes(3),
     );
     let target = conversation_target(&plugin, QQ_OFFICIAL_KIND_RETRACT, "conversation-old");
-    let error = plugin.describe(&target).expect_err("the platform would refuse it");
+    let error = plugin.describe(&target, "").expect_err("the platform would refuse it");
     match error {
         ChannelError::Rejected { detail, .. } => assert!(
             detail.contains("2 minutes"),
@@ -114,7 +114,7 @@ fn a_retract_carries_the_audience_of_the_message_it_retracts() {
         "group-openid-2",
     );
     let target = conversation_target(&plugin, QQ_OFFICIAL_KIND_RETRACT, "conversation-2");
-    let dispatch = plugin.describe(&target).expect("the retract is describable");
+    let dispatch = plugin.describe(&target, "").expect("the retract is describable");
     assert_eq!(dispatch.action, ChannelAction::Retract);
     assert_eq!(dispatch.platform_action, "retract_message");
     assert_eq!(dispatch.params["scope"].as_str(), Some("group"));
@@ -149,7 +149,7 @@ fn a_message_outside_the_platform_window_is_not_addressable() {
     let target = conversation_target(&plugin, QQ_OFFICIAL_KIND_RETRACT, "conversation-3");
     // The entry is still inside the window, so it resolves; the point of the
     // case is that the cache is bounded by the window rather than by memory.
-    assert!(plugin.describe(&target).is_ok());
+    assert!(plugin.describe(&target, "").is_ok());
 }
 
 /// The capability table lists what the plugin can really produce.
@@ -336,7 +336,7 @@ fn default_passive_reply_window_is_sixty_minutes_and_notes_match() {
         plugin.capabilities().notes
     );
     let target = conversation_target(&plugin, QQ_OFFICIAL_KIND_GROUP, "group-openid-1");
-    let dispatch = plugin.describe(&target).expect("describe group send");
+    let dispatch = plugin.describe(&target, "").expect("describe group send");
     assert_eq!(
         dispatch.params.get("msg_id").and_then(|v| v.as_str()),
         Some("inbound-10m-ago"),

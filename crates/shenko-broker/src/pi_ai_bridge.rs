@@ -148,6 +148,15 @@ impl PiAiBridgeConfig {
     }
 }
 
+pub(crate) fn auth_for(method: AuthMethod, key: Option<&str>, key_header: &str) -> AuthBinding {
+    let fingerprint = key.map(|key| shenko_types::object::Digest::blake3(key.as_bytes()).0);
+    match method {
+        AuthMethod::Bearer => AuthBinding::bearer(fingerprint),
+        AuthMethod::ApiKeyHeader => AuthBinding { method, header: key_header.into(), credential_fingerprint: fingerprint },
+        AuthMethod::None => AuthBinding::none(),
+    }
+}
+
 /// Provider runtime combining Shenko's native Rust engine/KV telemetry probe
 /// with a real `pi-ai` data-plane bridge process.
 #[derive(Debug, Clone)]
@@ -200,10 +209,6 @@ impl PiAiBridgeProvider {
             .or_else(|_| std::env::var("SHENKO_LOCAL_MODEL_API_KEY"))
             .ok()
             .filter(|key| !key.is_empty());
-        let fingerprint = api_key
-            .as_ref()
-            .map(|key| shenko_types::object::Digest::blake3(key.as_bytes()).0);
-
         let backend_family = match std::env::var("SHENKO_PI_AI_BACKEND_FAMILY")
             .ok()
             .as_deref()
@@ -232,55 +237,18 @@ impl PiAiBridgeProvider {
 
         let is_anthropic = matches!(api_protocol, Some(ApiProtocol::AnthropicMessages))
             || matches!(backend_family, BackendFamily::Anthropic);
-        let auth = match (&fingerprint, is_anthropic) {
-            (Some(_), true) => AuthBinding::api_key_header(fingerprint),
-            (Some(_), false) => AuthBinding::bearer(fingerprint),
-            (None, _) => AuthBinding::none(),
+        let method = match (&api_key, is_anthropic) {
+            (None, _) => AuthMethod::None,
+            (Some(_), true) => AuthMethod::ApiKeyHeader,
+            (Some(_), false) => AuthMethod::Bearer,
         };
-        let usage = if is_anthropic {
-            UsageFieldMapping {
-                input_tokens_path: Some("usage.input_tokens".into()),
-                output_tokens_path: Some("usage.output_tokens".into()),
-                cache_read_tokens_path: Some("usage.cache_read_input_tokens".into()),
-                cache_write_tokens_path: Some("usage.cache_creation_input_tokens".into()),
-            }
-        } else {
-            UsageFieldMapping {
-                input_tokens_path: Some("usage.prompt_tokens".into()),
-                output_tokens_path: Some("usage.completion_tokens".into()),
-                cache_read_tokens_path: Some("usage.prompt_tokens_details.cached_tokens".into()),
-                cache_write_tokens_path: None,
-            }
-        };
+        let profile_id = format!("pi_ai.{}", backend_family.as_str());
+        let profile = Self::http_profile(&profile_id, base_url, model, backend_family, api_protocol,
+            auth_for(method, api_key.as_deref(), "x-api-key"), "unclassified.pi_ai");
+        Self::configured(profile, api_key, script)
+    }
 
-        let mut profile = ProviderProfile {
-            profile_id: format!("pi_ai.{}", backend_family.as_str()),
-            revision: 1,
-            backend_family,
-            transport: TransportKind::Stdio,
-            endpoint_origin: base_url,
-            model_id: model,
-            api_version: is_anthropic.then(|| ANTHROPIC_API_VERSION.to_string()),
-            sdk: Some(crate::profile::SdkBinding { name: "@earendil-works/pi-ai".into(), version: "1.7.0".into(),
-                default_auth: if is_anthropic { AuthMethod::ApiKeyHeader } else { AuthMethod::Bearer } }),
-            request_schema_revision: 1,
-            response_schema_revision: 1,
-            gateway_profile: None,
-            beta_features: Vec::new(),
-            sampling: SamplingCapabilities::default(),
-            auth,
-            usage,
-            native_namespaces: Vec::new(),
-            resource_domain_id: "unclassified.pi_ai".into(),
-            engine_incarnation: None,
-            default_max_tokens: DEFAULT_MAX_TOKENS,
-            serializer_revision: 2,
-            local_request_timeout_ms: None,
-            process_generation: None,
-            api_protocol,
-            compat: None,
-        };
-
+    pub(crate) fn configured(mut profile: ProviderProfile, api_key: Option<String>, script: String) -> Result<Self> {
         let node_bin = std::env::var("SHENKO_PI_AI_NODE").unwrap_or_else(|_| "node".to_string());
         let mut config = PiAiBridgeConfig::with_node_binary(node_bin, script)
             .with_insecure_certs(std::env::var("SHENKO_LOCAL_INSECURE").as_deref() == Ok("1"));
@@ -297,6 +265,55 @@ impl PiAiBridgeProvider {
         }
         profile.local_request_timeout_ms = Some(config.timeout_ms);
         Self::new(profile, api_key, config)
+    }
+
+    pub(crate) fn http_profile(profile_id: &str, base_url: String, model: String, backend_family: BackendFamily,
+        api_protocol: Option<ApiProtocol>, auth: AuthBinding, domain: &str) -> ProviderProfile {
+        let is_anthropic = matches!(api_protocol, Some(ApiProtocol::AnthropicMessages))
+            || matches!(backend_family, BackendFamily::Anthropic);
+        let usage = if is_anthropic {
+            UsageFieldMapping {
+                input_tokens_path: Some("usage.input_tokens".into()),
+                output_tokens_path: Some("usage.output_tokens".into()),
+                cache_read_tokens_path: Some("usage.cache_read_input_tokens".into()),
+                cache_write_tokens_path: Some("usage.cache_creation_input_tokens".into()),
+            }
+        } else {
+            UsageFieldMapping {
+                input_tokens_path: Some("usage.prompt_tokens".into()),
+                output_tokens_path: Some("usage.completion_tokens".into()),
+                cache_read_tokens_path: Some("usage.prompt_tokens_details.cached_tokens".into()),
+                cache_write_tokens_path: None,
+            }
+        };
+
+        ProviderProfile {
+            profile_id: profile_id.into(),
+            revision: 1,
+            backend_family,
+            transport: TransportKind::Stdio,
+            endpoint_origin: base_url,
+            model_id: model,
+            api_version: is_anthropic.then(|| ANTHROPIC_API_VERSION.to_string()),
+            sdk: Some(crate::profile::SdkBinding { name: "@earendil-works/pi-ai".into(), version: "1.7.0".into(),
+                default_auth: if is_anthropic { AuthMethod::ApiKeyHeader } else { AuthMethod::Bearer } }),
+            request_schema_revision: 1,
+            response_schema_revision: 1,
+            gateway_profile: None,
+            beta_features: Vec::new(),
+            sampling: SamplingCapabilities::default(),
+            auth,
+            usage,
+            native_namespaces: Vec::new(),
+            resource_domain_id: domain.into(),
+            engine_incarnation: None,
+            default_max_tokens: DEFAULT_MAX_TOKENS,
+            serializer_revision: 2,
+            local_request_timeout_ms: None,
+            process_generation: None,
+            api_protocol,
+            compat: None,
+        }
     }
 
     pub fn with_compat(mut self, compat: ProviderCompat) -> Result<Self> {
@@ -365,7 +382,7 @@ impl PiAiBridgeProvider {
                 .endpoint_origin
                 .trim_end_matches('/')
                 .to_string(),
-            api_protocol: protocol,
+            api_protocol: protocol.as_str(),
             backend_family: self.profile.backend_family.as_str().to_string(),
             api_version: self.profile.api_version.clone(),
             auth_method,
@@ -792,6 +809,11 @@ impl ProviderRuntime for PiAiBridgeProvider {
         self.probe_scope(crate::ProbeScope::Full).await
     }
 
+    async fn idle_compute_evidence(&self, model: &str) -> Option<Vec<String>> {
+        let client = build_http_client(self.config.timeout_ms, self.config.allow_invalid_certs).ok()?;
+        crate::capability::idle_compute_evidence(&client, &self.profile, &self.profile.endpoint_origin, self.api_key.as_deref(), model).await
+    }
+
     async fn probe_scope(&self, scope: crate::ProbeScope) -> Result<BackendCapabilitySnapshot> {
         // Engine telemetry & KV slot discovery run directly in Rust against the
         // backend control plane (`/v1/models`, `/metrics`, 1Cat diagnostics),
@@ -820,7 +842,7 @@ struct BridgeRequest {
     mode: String,
     model: String,
     base_url: String,
-    api_protocol: ApiProtocol,
+    api_protocol: &'static str,
     backend_family: String,
     api_version: Option<String>,
     auth_method: AuthMethod,

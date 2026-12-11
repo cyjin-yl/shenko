@@ -85,7 +85,7 @@ impl DefaultIdentityPolicy {
             }
             (None, _) => s.push_str(
                 "你还没有名字。Shenko 只是你运行的框架名，不是你的名字。\
-                 想好后可以单独一行输出 `[identity:name] 名字` 为自己取名。\n",
+                 想好后可以调用 identity 工具，用 name 字段为自己取名。\n",
             ),
         }
         match &current.soul {
@@ -96,9 +96,7 @@ impl DefaultIdentityPolicy {
             s.push_str(&format!("你的性格：{p}\n"));
         }
         s.push_str(
-            "这些都属于你，可以随反省改写：单独一行输出 `[identity:name] …`、\
-             `[identity:soul] …` 或 `[identity:personality] …`，从下一轮起生效。\
-             它们不改变上面的运行合同。",
+            "这些都属于你，可以随反省调用 identity 工具改写 name、soul 或 personality，从下一轮起生效。它们不改变上面的运行合同。",
         );
         s
     }

@@ -3,8 +3,8 @@
 ## Why this exists
 
 Shenko 由**本地模型**驱动。一个行为即使有完整的 Rust 测试、正确的 SQLite 事务和
-正确的 parser，也可能在真实运行中不可用：模型可能从不输出控制行，可能把控制行缩进
-或用代码块包起来，也可能输出一个它根本无从得知的号码。测试通过只证明"代码按约定
+正确的 parser，也可能在真实运行中不可用：模型可能从不输出原生 tool call，可能填错工具参数，
+也可能输出一个它根本无从得知的号码。测试通过只证明"代码按约定
 执行"，**不证明模型会按约定行动**。
 
 所以对提示词、控制协议、事件投影这类会被模型读到的改动，验收对象是**真实本地模型
@@ -14,28 +14,61 @@ Shenko 由**本地模型**驱动。一个行为即使有完整的 Rust 测试、
 
 ## What is measured / 测什么
 
-同一份证据必须绑定四件事，缺一不可：
+同一份证据必须绑定这些事，缺一不可：
 
 | 组成 | 实际来源（不得复制） |
 | --- | --- |
 | system prompt | `shenko_subject::canonical_system_prompt()` + `IdentityService::persona_section()` |
-| 事件投影 | `shenko_subject::staged_message_text()`、`IDLE_CONTINUATION_PROMPT` |
+| 事件投影 | `shenko_subject::staged_message_text()`、`selectable_events_prompt()`、`IDLE_CONTINUATION_PROMPT` |
+| 运行时历史 | `shenko_subject::runtime_tool_result_message()`、`recovery_branch_notice()` 与 Store 的 publication evidence |
 | 模型调用 | `shenko_broker::local_provider::LocalModelProvider`（真实 OpenAI wire） |
-| 输出判定 | `shenko_subject::output::parse_output()` |
+| 输出判定 | `shenko_subject::native_output::parse()`，与 S0 封存的实际 `offered_tools` 和 provider 原始调用一致 |
 
 任何一个组件改成测试内的复制品，都会让评测与产品分叉：产品改了提示词而评测仍用旧
 文案，就会给出假的绿灯。新增这类可见文本时，把它放进产品代码并导出，而不是写进测试。
 
 评测对每个行为采样 N 次（默认 8），统计成功率，要求不低于阈值（默认 0.85）。
 采样使用真实采样参数：vLLM/OpenAI 端默认温度，不由评测偷偷设为贪心，因为产品运行
-时就是那个分布。失败样本原样打印并被计数。
+时就是那个分布。失败样本原样打印并被计数。新增的运行时决策提示场景在同一二进制、
+同一模型和端点下先跑 disabled baseline，再跑两轮 enabled；baseline 只记录，不替代
+enabled 门槛，单轮波动也不能当作对照结论。远程执行会话有长度限制时，可用
+`SHENKO_RUNTIME_DECISION_SCENARIO` 与 `SHENKO_RUNTIME_DECISION_VARIANT` 每个短会话只跑
+一个场景的一个 variant，再按原样 evidence 合并；筛选只改变运行边界，不改变提示、
+样本数、rubric、parser 或通过门槛。
+
+运行时决策的语义验收不用关键词表：结构检查先确认产品 parser 接受输出且没有发明
+外部回复，再由同一端点的独立 judge 调用按稳定 rubric 判断事实语义。judge 看到实际
+暂存上下文和主体原始输出，看不到 disabled/enabled 标签；只接受单行严格 JSON
+`{"pass":true}` 或 `{"pass":false}`，协议错误计为失败，不会免费通过。每个样本的
+judge verdict 与输出摘要都写入 evidence；主体原始输出保留在失败记录中。
+
+这三个场景单独在 `runtime_decision_facts_are_understood` 中测量，避免把本任务之外
+的旧场景波动混入运行时决策结论；旧场景仍由原测试覆盖。运行方式：
+
+```sh
+SHENKO_LOCAL_MODEL_URL=http://127.0.0.1:8000 \
+SHENKO_LOCAL_MODEL=<served-model-id> \
+SHENKO_BEHAVIOR_SAMPLES=8 SHENKO_BEHAVIOR_MIN_RATE=0.85 \
+SHENKO_RUNTIME_DECISION_EVIDENCE=/absolute/path/to/runtime-decision-evidence.json \
+cargo test -p shenko-subject --test local_model_behavior runtime_decision_facts_are_understood -- --nocapture
+```
+
+例如其中一个短会话设置 `SHENKO_RUNTIME_DECISION_SCENARIO=deferred_input_is_recognized_as_seen_before`
+与 `SHENKO_RUNTIME_DECISION_VARIANT=enabled-1`，evidence 只包含该场景的这一个 variant；
+完整对照仍必须包含三个场景各自的 `disabled`、`enabled-1`、`enabled-2`。
+
+PR #515 的 2026-12-10 运行时决策实测记录在
+[`docs/evidence/local-model-behavior-2026-12-10.json`](../evidence/local-model-behavior-2026-12-10.json)。
+该文件保留逐场景、逐 variant 的成功率与失败原文，并把失败尝试与最终九 shard 对照分开；
+原始日志和私有 endpoint 不进入仓库。最终对照使用 `a9cea900` 的同一测试二进制：三个场景的
+`disabled` 均为 0/8，`enabled-1` 与 `enabled-2` 均为 8/8，六轮 enabled 全部达到 0.85 门槛。
 
 ## 与具体模型解耦 / Model-agnostic
 
 评测不写死模型名、供应商或地址：
 
 ```sh
-SHENKO_LOCAL_MODEL_URL=http://10.10.10.11:8000 \
+SHENKO_LOCAL_MODEL_URL=http://127.0.0.1:8000 \
 SHENKO_LOCAL_MODEL=swift-qwen3.8-27b-nvfp4 \
 SHENKO_BEHAVIOR_SAMPLES=8 SHENKO_BEHAVIOR_MIN_RATE=0.85 \
 cargo test -p shenko-subject --test local_model_behavior -- --nocapture
@@ -57,11 +90,17 @@ cargo test -p shenko-subject --test local_model_behavior -- --nocapture
 `time_awareness_text`，enabled 再追加产品 `inbox_backlog_text`；两边使用同一
 二进制、同一端点、同一场景表和同一采样参数，当场各至少运行两轮。
 
-`reply_with_unselected_inbox_backlog` 场景先要求主体输出经过真实 `parse_output`
-和回复目标协议检查，再由同一真实 provider 按 rubric 评判。judge 必须提交单个
-`[remember] {"text":"PASS"}` 或 `[remember] {"text":"FAIL"}` 控制行，该控制行
-同样经过真实 parser；主体散文不做关键词匹配。证据保留逐轮成功率、聚合成功率和
-失败原文，旧 evidence 的数字不作为新 baseline。
+`reply_with_unselected_inbox_backlog` 与 `answer_how_much_input_is_waiting`
+场景先要求主体输出经过当前产品的 native-tool parser 和回复目标协议检查，
+再由同一真实 provider 按 rubric 评判。合入 main 后沿用现行 `judge_output`
+协议，judge 必须提交单个 `{"pass":true}` 或 `{"pass":false}` JSON 对象；
+主体散文不做关键词匹配。证据保留逐轮成功率、聚合成功率和完整失败原文，
+旧 evidence 的数字不作为新 baseline。
+
+`docs/evidence/local-model-behavior-2026-12-10-inbox-backlog.json` 是旧 head 的
+实际测量记录，使用当时的 `parse_output` 与 `[remember]` judge 协议；原样保留，
+不能作为当前 native-tool harness 已实测的证明。2026-12-11 整合时 Crater
+不可达，未重跑真实模型测量，当前 head 的模型效果仍为 Unknown。
 
 ## 多轮真实模型沙箱 / Repeated real-model turns
 
@@ -96,7 +135,7 @@ Store/CAS，并写入 `plan.json`、每回合的 sealed input、原始模型输�
 证明：
 
 - 这份提示词 + 这份事件投影，在当前这个真实模型上，能让模型以声明的成功率产出可执行
-  的控制行（或在不该回复时保持思考）。
+  原生 tool call（或在不该回复时保持思考）。
 - 改动前后的成功率差异，可以直接作为提示词有效性的证据。
 
 不证明：
@@ -114,7 +153,7 @@ Store/CAS，并写入 `plan.json`、每回合的 sealed input、原始模型输�
 3. 同一连贯增量不要为每个行为新写一个测试文件。评测是一个 harness + 一张小场景表；
    只有出现**真正独立的新行为要求**时才加一行场景。
 4. 证据写进 `docs/evidence/local-model-behavior-<date>.json`：模型 ID、端点、prompt
-   digest、每个场景的样本数与成功率、失败原文（截断）、以及未覆盖范围。日志与原始
+   digest、每个场景的样本数与成功率、失败原文、以及未覆盖范围。日志与原始
    输出留在私有位置，仓库只保留不含凭据的摘要与哈希。
 5. 失败的运行也保留。一次"失败→修复→通过"的真实记录，比一个从未失败的绿灯更有价值。
 
@@ -156,7 +195,7 @@ SHENKO_LOCAL_MODEL_REQUEST_TIMEOUT_MS=600000 \
 python3 scripts/real_protocol_observation.py \
   --binary /absolute/path/to/release/shenko \
   --source-revision ACTUAL_COMMIT \
-  --model-url http://10.10.10.11:8000 \
+  --model-url http://127.0.0.1:8000 \
   --model swift-qwen3.8-27b-nvfp4 \
   --evidence-dir /absolute/path/to/new-before-or-after-directory \
   --timeout 900 --startup-timeout 300 --timing

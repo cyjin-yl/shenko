@@ -46,6 +46,7 @@ fn attempt(store: &Store) -> SubjectRequestAttempt {
         payload_digest: Digest::blake3(b"retired-generation-authority/payload"),
         provider_binding_digest: Digest::blake3(b"retired-generation-authority/binding"),
         terminal: None,
+        resolved_terminal: None,
         // The store assigns the real commit inside its own transaction.
         created_commit: CommitRef::new(store.ledger.ledger_id(), LedgerSeq(0)),
     }

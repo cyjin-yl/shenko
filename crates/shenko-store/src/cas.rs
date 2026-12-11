@@ -42,6 +42,21 @@ pub struct ContentStore {
     synced_links: RwLock<HashMap<Digest, SyncedLink>>,
 }
 
+/// Bound on remembered synced links. The map is only a skip-fsync cache: a
+/// forgotten entry costs one redundant directory sync, never correctness.
+/// Unbounded, it kept one entry for every object a long-running process ever
+/// sealed (pupu seals many objects per action, for days).
+#[cfg(unix)]
+const SYNCED_LINKS_CAPACITY: usize = 16_384;
+
+#[cfg(unix)]
+fn remember_synced(map: &mut HashMap<Digest, SyncedLink>, digest: Digest, link: SyncedLink) {
+    if map.len() >= SYNCED_LINKS_CAPACITY && !map.contains_key(&digest) {
+        map.clear();
+    }
+    map.insert(digest, link);
+}
+
 /// Provisional child references for one internal graph construction. There is
 /// no SealedObjectRef here: only seal_graph_root can finish the directory
 /// barrier and then publish the root through the ordinary durable path.
@@ -92,7 +107,7 @@ impl PendingObjectGraph<'_> {
         if !self.pending_synced.is_empty() {
             let mut synced = self.cas.synced_links.write();
             for (digest, link) in self.pending_synced {
-                synced.insert(digest, link);
+                remember_synced(&mut synced, digest, link);
             }
         }
         Ok(())
@@ -146,7 +161,7 @@ impl ContentStore {
 
     #[cfg(unix)]
     fn record_synced_link(&self, digest: &Digest, link: SyncedLink) {
-        self.synced_links.write().insert(digest.clone(), link);
+        remember_synced(&mut self.synced_links.write(), digest.clone(), link);
     }
 
     pub fn seal_object(
@@ -329,6 +344,34 @@ impl ContentStore {
                 shenko_types::ids::EntityId::nil(), shenko_types::ids::LedgerSeq::ZERO,
             ),
         })
+    }
+
+    /// Re-admit an object this CAS already holds, without restaging its bytes.
+    /// Like a deduplicated `seal_object` hit, the full on-disk bytes are
+    /// verified and the directory entries made durable. `Ok(false)` means the
+    /// object is absent and must be sealed from its source.
+    pub fn readmit_existing(&self, digest: &Digest, bytes: u64) -> Result<bool, ShenkoError> {
+        let path = self.object_path(digest)?;
+        let mut existing = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(ShenkoError::storage(format!("CAS object open: {error}"))),
+        };
+        let result = verify_file(&mut existing, digest, bytes).and_then(|_meta| {
+            #[cfg(unix)]
+            {
+                let link = SyncedLink::from_metadata(&_meta);
+                if !self.is_link_synced(digest, link) {
+                    self.sync_object_directories(&path)?;
+                    self.record_synced_link(digest, link);
+                }
+            }
+            #[cfg(not(unix))]
+            self.sync_object_directories(&path)?;
+            Ok(())
+        });
+        result.map_err(|error| ShenkoError::storage(format!("CAS object re-admission: {error}")))?;
+        Ok(true)
     }
 
     /// The stored length of an object, or `None` when this CAS holds none.
@@ -612,6 +655,46 @@ fn verify_file(file: &mut fs::File, digest: &Digest, expected_bytes: u64) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn synced_link_cache_stays_bounded() {
+        let link = SyncedLink { dev: 1, ino: 2, ctime: 3, ctime_nsec: 4 };
+        let digest = |n: usize| Digest::blake3(&n.to_le_bytes());
+        let mut map = HashMap::new();
+        for n in 0..SYNCED_LINKS_CAPACITY {
+            remember_synced(&mut map, digest(n), link);
+        }
+        assert_eq!(map.len(), SYNCED_LINKS_CAPACITY);
+        // Refreshing a remembered link keeps the cache; a new one past the
+        // bound starts it over instead of growing it.
+        remember_synced(&mut map, digest(0), link);
+        assert_eq!(map.len(), SYNCED_LINKS_CAPACITY);
+        remember_synced(&mut map, digest(SYNCED_LINKS_CAPACITY), link);
+        assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn readmission_verifies_in_place_and_never_repairs() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let cas = ContentStore::new(directory.path().join("cas"))?;
+        let bytes = b"executable bytes";
+        let digest = Digest::blake3(bytes);
+        assert!(!cas.readmit_existing(&digest, bytes.len() as u64)?);
+        cas.seal_reader(&mut &bytes[..], "application/octet-stream", "test", "raw", 1)?;
+        assert!(cas.readmit_existing(&digest, bytes.len() as u64)?);
+        // A damaged object of the same length is refused, not re-admitted
+        // and not overwritten from a fresh source.
+        let path = cas.object_path(&digest)?;
+        let damaged = vec![b'!'; bytes.len()];
+        fs::write(&path, &damaged)?;
+        let Err(refused) = cas.readmit_existing(&digest, bytes.len() as u64) else {
+            anyhow::bail!("a damaged object was re-admitted");
+        };
+        assert!(format!("{refused:#}").contains("digest/size mismatch"));
+        assert_eq!(fs::read(&path)?, damaged);
+        Ok(())
+    }
 
     #[test]
     fn graph_root_waits_for_children_and_reopens_without_overwrite() -> Result<()> {

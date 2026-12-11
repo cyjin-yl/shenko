@@ -7,6 +7,12 @@
   "interface": "local_model_behavior harness：产品自己的 canonical_system_prompt、staged_message_text、LocalModelProvider 与 parse_output；不使用测试内的提示词副本",
   "samples_per_scenario": 8,
   "min_rate": 0.85,
+  "failure_evidence": {
+    "complete": false,
+    "scope": "runs.*.scenarios[*].failures[]",
+    "max_characters_per_failure": 600,
+    "note": "每个失败字符串都是截断后的摘要；短错误可能未触及上限，触及上限或明显中途结束的字符串不是完整模型输出。完整日志与原始输出只在 raw 所指的私有位置。"
+  },
   "runs": {
     "baseline": {
       "prompt_digest": "blake3:c32a8bf1ec8c584a36b516940a70f07eea35154e1e62f741b4fb500be735faf3",
@@ -105,7 +111,7 @@
           "samples": 8,
           "rate": 0.875,
           "failures": [
-            "provider call failed: error sending request for url (http://10.10.10.11:8000/v1/chat/completions)"
+            "provider call failed: error sending request for url (<private-endpoint>)"
           ]
         }
       ]

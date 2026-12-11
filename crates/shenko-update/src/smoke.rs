@@ -227,7 +227,7 @@ async fn collect_bounded(
     // The owner exists before the candidate does, so no candidate process can
     // be created outside the tree.
     let mut tree = OwnedTree::before_spawn()?;
-    let mut child = command.spawn().map_err(SmokeError::Launch)?;
+    let mut child = spawn_executable(&mut command).await.map_err(SmokeError::Launch)?;
     // `child` is declared after `tree`: if this future is dropped instead of
     // finishing, the leader goes first and the tree second. A cancelled future
     // cannot join anything, so that path signals the leader through
@@ -405,6 +405,27 @@ type TreeOwner = ();
 
 /// The processes one smoke launch started, and the kernel object that owns
 /// them.
+/// Spawn a program that may have just been written. On Linux, `execve`
+/// fails with `ETXTBSY` while any process holds the file open for writing.
+/// A thread of this (multi-threaded) process that forks between our close of
+/// the copy and its own `exec` briefly holds such a descriptor, so a freshly
+/// copied candidate can be refused for a few milliseconds through no fault of
+/// its own. Retry only that error, a bounded number of times; every other
+/// launch error, and a file that stays busy, is still a failed launch.
+pub(crate) async fn spawn_executable(command: &mut Command) -> std::io::Result<tokio::process::Child> {
+    const ATTEMPTS: u64 = 8;
+    let mut attempt = 1;
+    loop {
+        match command.spawn() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < ATTEMPTS => {
+                tokio::time::sleep(Duration::from_millis(10 * attempt)).await;
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(crate) struct OwnedTree {
     owner: TreeOwner,
     /// The tree is stopped at most once: the second stop would report an
@@ -949,6 +970,42 @@ mod win32 {
         if previous == u32::MAX {
             return Err(std::io::Error::last_os_error());
         }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod spawn_tests {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+    use anyhow::Context;
+
+    /// A program that is still open for writing cannot be executed (ETXTBSY).
+    /// The launch waits out a writer that goes away and still refuses one that
+    /// never does.
+    #[tokio::test]
+    async fn a_briefly_busy_executable_launches_once_its_writer_closes() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-busy-exec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let program = dir.join("candidate");
+        let mut writer = std::fs::File::create(&program)?;
+        writer.write_all(&std::fs::read("/bin/true")?)?;
+        writer.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+
+        let held = spawn_executable(&mut Command::new(&program)).await
+            .err().context("a program held open for writing must not launch")?;
+        anyhow::ensure!(held.kind() == std::io::ErrorKind::ExecutableFileBusy, "{held:?}");
+
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            drop(writer);
+        });
+        let status = spawn_executable(&mut Command::new(&program)).await?.wait().await?;
+        release.join().map_err(|_| anyhow::anyhow!("writer thread panicked"))?;
+        anyhow::ensure!(status.success());
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }

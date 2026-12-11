@@ -136,6 +136,28 @@ fn read_window(
     Ok(StoredContextWindow { window_id, generation, body, derivatives })
 }
 
+/// At most `limit` window rows below `before`, newest generation first: the
+/// identity, generation and body text only, never derivatives or a count.
+fn read_window_bodies(
+    conn: &rusqlite::Connection,
+    scope_id: EntityId,
+    before: Option<i64>,
+    limit: i64,
+) -> Result<Vec<(String, i64, String)>, ShenkoError> {
+    conn.prepare_cached(
+        "SELECT window_id, generation, body FROM context_windows
+         WHERE scope_id = ?1 AND generation < ?2
+         ORDER BY generation DESC LIMIT ?3",
+    )
+    .map_err(storage)?
+    .query_map(params![scope_id.to_string(), before.unwrap_or(i64::MAX), limit.max(0)], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+    })
+    .map_err(storage)?
+    .collect::<rusqlite::Result<Vec<_>>>()
+    .map_err(storage)
+}
+
 /// Read metadata through the caller's transaction; never fetch derivative BLOBs.
 fn read_window_meta_page(
     conn: &rusqlite::Connection,
@@ -153,26 +175,7 @@ fn read_window_meta_page(
     let limit = limit.max(0);
     // One extra row proves whether older windows remain without a second
     // scan or another round-trip.
-    let rows = conn
-        .prepare_cached(
-            "SELECT window_id, generation, body FROM context_windows
-             WHERE scope_id = ?1 AND generation < ?2
-             ORDER BY generation DESC LIMIT ?3",
-        )
-        .map_err(storage)?
-        .query_map(
-            params![scope_id.to_string(), before.unwrap_or(i64::MAX), limit.saturating_add(1)],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            },
-        )
-        .map_err(storage)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(storage)?;
+    let rows = read_window_bodies(conn, scope_id, before, limit.saturating_add(1))?;
     let has_older = rows.len() as i64 > limit;
     let mut windows = Vec::with_capacity(rows.len().min(limit as usize));
     for (id, generation, body) in rows.into_iter().take(limit as usize) {
@@ -321,6 +324,22 @@ impl Store {
     }
 
     /// Only the current window and its derivatives, verified like `all`.
+    /// Identity of the scope's newest window, without its body or
+    /// derivative bytes. Committed windows are immutable, so a reader that
+    /// already holds this window can keep using it.
+    pub fn context_window_head_id(&self, scope_id: EntityId) -> Result<Option<EntityId>, ShenkoError> {
+        let conn = self.ledger.conn.lock();
+        conn.query_row(
+            "SELECT window_id FROM context_windows WHERE scope_id = ?1 ORDER BY generation DESC LIMIT 1",
+            params![scope_id.to_string()],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(storage)?
+        .map(|id| id.parse().map_err(|_| storage("invalid context window id")))
+        .transpose()
+    }
+
     pub fn context_window_head(&self, scope_id: EntityId) -> Result<Option<StoredContextWindow>, ShenkoError> {
         let conn = self.ledger.conn.lock();
         conn.query_row(
@@ -352,6 +371,24 @@ impl Store {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
             .map_err(storage)?;
         read_window_meta_page(&tx, scope_id, before, limit)
+    }
+
+    /// The one step a call-state fold takes: the window body directly below
+    /// generation `before`, as stored text so the caller has its stored
+    /// length. It seeks the scope's generation index for a single row and
+    /// neither counts the archive nor reads derivative metadata, so a cold
+    /// fold reads exactly the bodies back to its nearest complete one.
+    pub fn context_window_body_before(
+        &self,
+        scope_id: EntityId,
+        before: i64,
+    ) -> Result<Option<(EntityId, String)>, ShenkoError> {
+        let conn = self.ledger.conn.lock();
+        read_window_bodies(&conn, scope_id, Some(before), 1)?
+            .into_iter()
+            .next()
+            .map(|(id, _, body)| Ok((id.parse::<EntityId>().map_err(storage)?, body)))
+            .transpose()
     }
 
     /// Inspect one slot's locally owned subject branch using the same

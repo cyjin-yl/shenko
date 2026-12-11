@@ -292,6 +292,7 @@ fn options(data_dir: &Path, workspace_roots: Vec<PathBuf>) -> CognitionSnapshotO
         include_git_history: true,
         // Peer exports do not carry the complete local boundary database.
         local_boundary_preserved: false,
+        ..Default::default()
     }
 }
 
@@ -612,6 +613,15 @@ where
             "StrictHostKeyChecking=yes",
             "-o",
             "ConnectTimeout=8",
+            // A peer that accepted the connection and then went silent
+            // (suspended VM, wedged sshd) fails within about 30 s instead of
+            // holding the caller for the full 120 s budget. Slower than that
+            // would keep a dead peer blocking; faster would cut off a peer
+            // that is only loaded and slow to answer keepalives.
+            "-o",
+            "ServerAliveInterval=10",
+            "-o",
+            "ServerAliveCountMax=3",
             "--",
         ])
         .arg(&peer.ssh_target)
@@ -868,11 +878,11 @@ pub fn commit_admission(
     data_dir: &Path,
     store: &Store,
     admission: &shenko_types::authority::CommitAdmission,
-    objects: &[shenko_types::authority::CommitAdmissionObject],
+    objects: impl Iterator<Item = Result<shenko_types::authority::CommitAdmissionObject>>,
     cancel: &CancellationToken,
 ) -> Result<shenko_types::authority::CommitAuthorityGrant> {
     let mut node = open_node(data_dir, store)?;
-    let proposed = node.propose_admission(admission, objects)?;
+    let proposed = node.propose_admission_stream(admission, objects)?;
     if let Some(grant) = proposed.grant {
         return Ok(grant);
     }

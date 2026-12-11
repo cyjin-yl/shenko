@@ -133,9 +133,14 @@ retirement or discard its native error/panic payload.
 
 The same worker also binds the shipped `perception.host-clock` unit when it is
 installed and enabled, through `HostClockSource` under its exact revision.
-Every clock reading is archived (an older reading is a fact about its own
+Every clock reading's bytes are retained (an older reading is a fact about its own
 instant), so the clock is read initially and then every 60 s instead of every
-250 ms: about 1,440 retained readings a day. Its card states the reading's own
+250 ms: about 1,440 retained readings a day. Every reading's bytes stay in the
+Node `objects` table by digest; the version row lists only the latest 64
+`perception_observation` entries (other observation kinds are never evicted),
+and registering an observation adds no `unit_version_history` row, because it
+changes neither the descriptor nor adoption. Copying the row per reading would
+grow that history quadratically under a once-a-minute source. Its card states the reading's own
 `observed_at`; a reading up to a minute old still dates input that waited
 hours. Before this, the installed unit had no production source and its card
 read Unknown on every step.
@@ -189,7 +194,12 @@ re-observes state, it never replays.
   for the unit. Read-only. A replaced source stops producing readings, but
   the readings it already registered stay bound to their exact version and
   remain readable here instead of being answered for by the replacement's
-  observations. This is where a judgement finds real facts to cite.
+  observations. A recurring perception source is listed only by its latest
+  64 `perception_observation` readings per version; an older reading is still
+  retained (its bytes stay in the Node `objects` table by digest) but is no
+  longer listed here, so it is not offered as a citable observation. Other
+  observation kinds are always listed. This is where a judgement finds real
+  facts to cite.
 - `cognition.unit.write:1` — input carries the authored unit plus optional
   `derived_from` (the real observation it came from: kind + reference +
   optional digest) and optional `judgement` (`adopt|reject|retire`, `method`,

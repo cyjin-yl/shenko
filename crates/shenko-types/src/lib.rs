@@ -53,4 +53,5 @@ pub use capability::*;
 pub use task::*;
 
 pub mod output;
+pub mod tool;
 pub mod installation;

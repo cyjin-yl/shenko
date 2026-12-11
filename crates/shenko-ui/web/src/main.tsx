@@ -11,7 +11,7 @@ async function mount(host: HTMLElement): Promise<void> {
     ? await import('./demo-controller')
     : undefined;
   const controller = demo ? demo.createDemoController() : createLiveController();
-  const renderer = createReactProjectionRenderer(host, demo?.demoThreadData);
+  const renderer = createReactProjectionRenderer(host, demo?.demoThreadData, controller.inspectReasoning);
   const render = () => renderer.patch(controller.projection());
   const unsubscribe = controller.subscribe(render);
   renderer.render(controller.projection(), (intent) => controller.dispatch(intent));

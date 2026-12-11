@@ -5,8 +5,8 @@ use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use shenko_broker::request::{InferenceMessage, InferencePart, InferencePayload, ProviderCapabilities};
 use shenko_context_policy::{
-    Attempt, CONTRACT_VERSION, CallStatus, CommittedWindow, HistoryItem, HistorySource, ItemKind, ItemRef, ModelCaps,
-    Projected, StorageError, StoreHistory, VisionCaps, estimate_tokens,
+    Attempt, CONTRACT_VERSION, CallBaseline, CallStatus, CommittedWindow, HistoryItem, HistorySource, ItemKind, ItemRef, ModelCaps,
+    Projected, StorageError, StoreHistory, VisionCaps, WindowLedger, estimate_tokens,
 };
 use shenko_kernel::hooks::HookSnapshot;
 use shenko_store::{Store, SubjectContextRef, SubjectHistoryInput};
@@ -15,11 +15,13 @@ use shenko_types::{error::ShenkoError, ids::EntityId, object::Digest, task::Task
 use shenko_types::inbox::{InboxEvent, InboxEventKind};
 use crate::cognition_hooks::{CognitionDecisions, resolve_cognition};
 use crate::loop_runner::{
-    SubjectLoopState, stable_system_prompt_with_frame, system_prompt_suffix,
+    SubjectLoopState, SystemPrompt, append_step_context, stable_system_prompt_with_frame,
 };
 
 #[path = "subject_attachment.rs"]
 mod subject_attachment;
+#[path = "native_history.rs"]
+mod native_history;
 
 /// The user turn the product adds when a step has no external event. It keeps
 /// the thought loop going without inventing an instruction, and behavior
@@ -56,7 +58,7 @@ pub(super) enum ContextSelection {
 }
 
 /// 已呈现的模型输入和运行时请求分成两条消息，群聊、工具输出和历史原文均保持原样。
-const FRESH_TURN_BOUNDARY: &str = "[运行时：本轮输入已呈现完毕] 现在轮到你完成这一轮。上面是收到的原始消息和此前的经历；无需抄录事件清单。请形成自己的完整判断，在可见正文写下本轮的结论和你选择的控制行。正文会进入本实例的 Inspect 时间线。";
+const FRESH_TURN_BOUNDARY: &str = "[运行时：本轮输入已呈现完毕] 现在轮到你完成这一轮。上面是收到的原始消息和此前的经历；无需抄录事件清单。请形成自己的完整判断，在可见正文写下给网页读者的完整回答，其他动作使用本轮提供的工具。";
 
 /// Exact partitions of the sealed payload. Counts describe rendered messages,
 /// never raw-history sequence numbers. Only the history partition may be
@@ -65,6 +67,11 @@ const FRESH_TURN_BOUNDARY: &str = "[运行时：本轮输入已呈现完毕] 现
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct FrozenPayloadLayout {
     pub system_prefix_bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub system_sections: Vec<shenko_types::subject::SystemPromptSection>,
+    /// 本轮运行事实在历史和空闲提示之后，占一条有来源的消息。旧 seal 留空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_context_sections: Vec<shenko_types::subject::SystemPromptSection>,
     pub history_message_count: u64,
     pub idle_message_count: u64,
     pub contribution_message_count: u64,
@@ -79,12 +86,24 @@ pub(super) struct FrozenPayloadLayout {
     pub message_timestamps: bool,
     #[serde(default)]
     pub native_history_reasoning: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_history_tools: bool,
     pub vision_tokens: u32,
     #[serde(default)]
     pub fresh_input_tokens: Option<u32>,
 }
 
 impl FrozenPayloadLayout {
+    pub(super) fn step_context<'a>(&self, payload: &'a InferencePayload) -> Option<&'a str> {
+        if self.step_context_sections.is_empty() { return None; }
+        let index = self.history_message_count.checked_add(self.idle_message_count)?;
+        let message = payload.messages.get(usize::try_from(index).ok()?)?;
+        match (message.role.as_str(), message.parts.as_slice()) {
+            ("user", [InferencePart::Text { text }]) => Some(text),
+            _ => None,
+        }
+    }
+
     pub(super) fn partitions(
         &self,
         payload: &InferencePayload,
@@ -96,6 +115,7 @@ impl FrozenPayloadLayout {
         let contribution_start = self
             .history_message_count
             .checked_add(self.idle_message_count)
+            .and_then(|value| value.checked_add(u64::from(!self.step_context_sections.is_empty())))
             .and_then(|value| usize::try_from(value).ok())
             .ok_or_else(|| ShenkoError::conflict("frozen retained message count overflow"))?;
         let contribution_end = contribution_start
@@ -117,10 +137,18 @@ impl FrozenPayloadLayout {
             || payload.messages[tail_start..].iter().any(|message| message.parts.iter().any(|part| match part {
                 InferencePart::Text { .. } => false,
                 InferencePart::Thinking { .. } => !self.native_history_reasoning || message.role != "assistant",
+                InferencePart::ToolCall { .. } => !self.native_history_tools || message.role != "assistant",
+                InferencePart::ToolResult { .. } => !self.native_history_tools || message.role != "tool",
                 _ => true,
             }))
         {
             return Err(ShenkoError::conflict("invalid frozen payload partitions"));
+        }
+        if !self.step_context_sections.is_empty() {
+            let text = self.step_context(payload).ok_or_else(|| ShenkoError::conflict("missing frozen step context"))?;
+            if !shenko_types::subject::SystemPromptSection::covers(&self.step_context_sections, text) {
+                return Err(ShenkoError::conflict("invalid step context provenance"));
+            }
         }
         let has_image = payload.messages[..history]
             .iter()
@@ -169,6 +197,7 @@ pub(super) struct FrozenContextInput {
 }
 
 pub(super) struct PreparedContextInput {
+    pub offered_tools: Vec<shenko_types::tool::OfferedTool>,
     pub obligations: Vec<shenko_types::subject::PendingObligation>,
     pub events: Vec<InboxEvent>,
     pub semantic_wait: Option<shenko_types::subject::SemanticWait>,
@@ -239,6 +268,23 @@ pub(super) fn collect_contributions(
             None => { material = Some(format!("[prepared contributions]\n{text}")); }
         }
     }
+    // An omitted reading is a fact about this request: an expired time
+    // reading means there is no current time here, not that nothing was
+    // ever prepared. The sealed plan records it; the subject reads it too.
+    const MAX_LISTED_OMISSIONS: usize = 6;
+    if !plan.omitted.is_empty() {
+        let mut lines = String::from("[未注入的上下文材料] 以下准备好的材料本轮没有送到你这里：");
+        for omission in plan.omitted.iter().take(MAX_LISTED_OMISSIONS) {
+            lines.push_str(&format!("\n- {}：{}", omission.key, omission.reason));
+        }
+        if plan.omitted.len() > MAX_LISTED_OMISSIONS {
+            lines.push_str(&format!("\n- 另有 {} 条未列出。", plan.omitted.len() - MAX_LISTED_OMISSIONS));
+        }
+        match &mut material {
+            Some(material) => { material.push('\n'); material.push_str(&lines); }
+            None => { material = Some(format!("[prepared contributions]\n{lines}")); }
+        }
+    }
     Ok(Some(CollectedContributions { plan, material }))
 }
 
@@ -255,12 +301,6 @@ fn adopt_error(error: shenko_context_policy::CommitError) -> ShenkoError {
         },
     }
 }
-
-/// A complete projection may still exceed the request limit after one window
-/// adoption: policy entries do not include the S0 prefix, fresh input,
-/// contributions, image charges or message envelopes. Permit only a bounded
-/// number of additional preparations, each reserving those observed costs.
-const MAX_CONTEXT_RECOMPACTIONS: u32 = 2;
 
 #[derive(PartialEq, Eq)]
 struct PreparationSource {
@@ -404,6 +444,14 @@ impl HistorySource for BoundedHistory<'_> {
         }
     }
 
+    fn call_restore_spans(&self, through: u64, baseline: CallBaseline<'_>)
+        -> Result<Vec<(u64, u64)>, StorageError> {
+        match self.leaf {
+            Some(leaf) => self.history.call_restore_spans(through.min(leaf), baseline),
+            None => Ok(Vec::new()),
+        }
+    }
+
     fn leaf_seq(&self) -> Result<Option<u64>, StorageError> {
         Ok(self.leaf)
     }
@@ -428,9 +476,9 @@ fn storage_message(error: impl std::fmt::Display) -> StorageError {
 }
 
 // The policy already reads its required history. Retain only the mutable
-// execution states it actually saw, not another unbounded copy of that text.
-// Refuse this preparation before admitting more than this bounded index.
-const MAX_PREPARATION_CALL_OBSERVATIONS: usize = 65_536;
+// execution states it actually saw, not another copy of that text. The index
+// is sized by the rows this preparation read; a fixed count would turn the
+// branch's call history into a permanent refusal to ever compact again.
 
 struct RecordingHistory<'a> {
     history: BoundedHistory<'a>,
@@ -451,11 +499,6 @@ impl RecordingHistory<'_> {
                 ));
             }
             Some(_) => {}
-            None if calls.len() >= MAX_PREPARATION_CALL_OBSERVATIONS => {
-                return Err(storage_message(
-                    "policy preparation exceeds the bounded execution-observation index",
-                ));
-            }
             None => {
                 calls.insert(item.at.event_id, (item.at, status));
             }
@@ -544,6 +587,57 @@ impl HistorySource for AdoptionHistory<'_, '_> {
     }
 }
 
+/// 按模型历史中的原样渲染 tool result。导出 formatter 让行为验收直接评测
+/// 主体读取的相同字节，而不是在测试里维护一份副本。
+pub fn runtime_tool_result_message(
+    call_id: impl std::fmt::Display,
+    status: &CallStatus,
+    text: &str,
+) -> String {
+    format!("[runtime tool_result call_id={call_id} ledger_status={status:?}]\n{text}")
+}
+
+/// 渲染 S0 可选事件边界，并带上持久化的历史 deferral 标记。
+/// 空选择明确禁止 `[dispose]`。
+pub fn selectable_events_prompt<'a>(
+    events: impl IntoIterator<Item = (EntityId, Option<&'a shenko_store::store::PriorDeferral>)>,
+) -> String {
+    let ids: Vec<String> = events
+        .into_iter()
+        .map(|(event_id, prior)| selectable_event_text(event_id, prior))
+        .collect();
+    if ids.is_empty() {
+        return "\n[本轮待处置事件] 无（切勿输出 [dispose]）。\n".into();
+    }
+    format!(
+        "\n[本轮待处置事件] 仅以下 event_id 属于本轮（仅可对这些 ID 使用 [dispose]）：{}\n",
+        ids.join(", ")
+    )
+}
+
+/// 渲染一个可选 event ID；若此 lineage 已呈现过，则带持久 deferral 标记。
+/// `None` 表示首次呈现。
+pub fn selectable_event_text(
+    event_id: EntityId,
+    prior: Option<&shenko_store::store::PriorDeferral>,
+) -> String {
+    let Some(prior) = prior else {
+        return event_id.to_string();
+    };
+    let at = prior.step_no.map_or_else(String::new, |n| format!(" step {n}"));
+    match prior.reason.as_deref() {
+        Some(crate::loop_runner::AUTO_DEFER_REASON) => format!(
+            "{event_id}（运行时持久记录确认：同一事件此前已经呈现给你，本次是再次呈现，不是首次呈现；即使当前上下文没有更早消息，也以该记录为准。上次在{at}选入，你没有处置，系统自动延后）"
+        ),
+        None => format!(
+            "{event_id}（运行时持久记录确认：同一事件此前已经呈现给你，本次是再次呈现，不是首次呈现；即使当前上下文没有更早消息，也以该记录为准。上次在{at}选入，旧记录只证明它被延后，没有保存理由）"
+        ),
+        Some(reason) => format!(
+            "{event_id}（运行时持久记录确认：同一事件此前已经呈现给你，本次是再次呈现，不是首次呈现；即使当前上下文没有更早消息，也以该记录为准。你在{at}延后了它，理由：{reason}）"
+        ),
+    }
+}
+
 /// The visible text one accepted ingress event contributes to the model
 /// history.
 ///
@@ -628,6 +722,11 @@ fn stage_input(state: &SubjectLoopState, event: &InboxEvent) -> Result<SubjectHi
                     return Err(ShenkoError::conflict("native task result before intent settlement"));
                 }
                 data["intent_id"] = serde_json::json!(result.task_id);
+            }
+            if let Some(call) = state.store.subject_native_call(EntityId(state.head.branch_id.0), result.task_id)? {
+                for field in ["native_exchange", "call_id", "tool", "intent_id"] { data[field] = call[field].clone(); }
+                data["is_error"] = serde_json::json!(result.outcome != shenko_types::task::TaskOutcome::Succeeded);
+                data["evidence"] = serde_json::to_value(&result)?;
             }
             "tool_result"
         }
@@ -969,6 +1068,7 @@ pub(super) struct PayloadProjectionOptions<'a> {
     pub(super) idle_text: Option<&'a str>,
     pub(super) message_timestamps: bool,
     pub(super) native_history_reasoning: bool,
+    pub(super) native_history_tools: bool,
 }
 
 /// Reserve context headroom for model output. When `max_tokens` is explicitly
@@ -1003,15 +1103,16 @@ struct ProjectedPayload {
 fn project_payload(
     store: &Store,
     scope: EntityId,
-    window: &CommittedWindow,
+    (window, ledger): (&CommittedWindow, &WindowLedger),
     history: &dyn HistorySource,
     base_system_prompt: String,
     fresh_ids: &[EntityId],
     options: PayloadProjectionOptions<'_>,
 ) -> Result<ProjectedPayload, ShenkoError> {
-    let PayloadProjectionOptions { caps, max_tokens, idle_text, message_timestamps, native_history_reasoning } = options;
+    let PayloadProjectionOptions { caps, max_tokens, idle_text, message_timestamps, native_history_reasoning, native_history_tools } = options;
     let system_prefix_bytes = base_system_prompt.len() as u64;
     let mut system_prompt = base_system_prompt;
+    let mut system_sections = Vec::new();
     let mut messages = Vec::new();
     let mut unfinished = std::collections::BTreeSet::new();
     let mut attachments = subject_attachment::AttachmentProjection::new(store, scope, caps);
@@ -1032,7 +1133,7 @@ fn project_payload(
     let fresh_vision_tokens;
     let mut counted_fresh = std::collections::BTreeSet::new();
     let mut projection = Vec::new();
-    for projected in window.project(history).map_err(storage)? {
+    for projected in ledger.project(window, history).map_err(storage)? {
         let range = match &projected {
             Projected::Note { from, to, .. } | Projected::Frame { from, to, .. }
                 if fresh_items.range(*from..=*to).next().is_some() => Some((*from, *to)),
@@ -1043,14 +1144,17 @@ fn project_payload(
             projection.extend(fresh_items.range(from..=to).map(|(_, item)| Projected::Event(item.clone())));
         }
     }
-    let mut missing: std::collections::HashSet<_> = fresh_ids.iter().copied().collect();
+    let fresh_set: std::collections::HashSet<_> = fresh_ids.iter().copied().collect();
+    let mut missing = fresh_set.clone();
     for item in &projection {
         if let Projected::Event(item) = item { missing.remove(&item.at.event_id); }
     }
     if !missing.is_empty() {
         return Err(ShenkoError::conflict("pending raw input absent from projection; no dispatch"));
     }
-    for projected in projection {
+    let mut native_messages = native_history::NativeMessages::collect(&projection, history, &fresh_set, native_history_tools)?;
+    fresh_text_tokens = fresh_text_tokens.saturating_add(native_messages.fresh_tokens());
+    for (index, projected) in projection.into_iter().enumerate() {
         match projected {
             Projected::Event(item) => {
                 let fresh = fresh_items.get(&item.at.seq).is_some_and(|fresh| fresh.at.event_id == item.at.event_id);
@@ -1076,10 +1180,17 @@ fn project_payload(
                         if !status.is_resolved() => { unfinished.insert(call_id.clone()); }
                     _ => {}
                 }
+                if let Some(batch) = native_messages.take(index) {
+                    messages.extend(batch);
+                    continue;
+                }
                 let (role, text) = match item.kind {
                     ItemKind::System => {
                         system_prompt.push_str("\n\n");
                         system_prompt.push_str(&item.text);
+                        system_sections.push(shenko_types::subject::SystemPromptSection {
+                            label: "历史系统事件".into(), source: item.at.event_id.to_string(), end_byte: system_prompt.len(),
+                        });
                         continue;
                     }
                     ItemKind::User => {
@@ -1099,8 +1210,10 @@ fn project_payload(
                         "[cancelled assistant attempt; raw event {}]\n{}", item.at.event_id, item.text)),
                     ItemKind::ToolCall { call_id, tool, args_ref, status } => ("assistant", format!(
                         "[runtime tool_call call_id={call_id} tool={tool} args_ref={args_ref} ledger_status={status:?}]\n{}", item.text)),
-                    ItemKind::ToolResult { call_id, status } => ("user", format!(
-                        "[runtime tool_result call_id={call_id} ledger_status={status:?}]\n{}", item.text)),
+                    ItemKind::ToolResult { call_id, status } => (
+                        "user",
+                        runtime_tool_result_message(call_id, &status, &item.text),
+                    ),
                     ItemKind::Other { event_type, role } => {
                         let native_role = if role == "assistant" { "assistant" } else { "user" };
                         (native_role, format!("[raw event {} kind={event_type} original_role={role}]\n{}", item.at.event_id, item.text))
@@ -1202,8 +1315,8 @@ fn project_payload(
         payload,
         unfinished_call_ids: unfinished.into_iter().collect(),
         payload_layout: FrozenPayloadLayout {
-            system_prefix_bytes, history_message_count, idle_message_count,
-            contribution_message_count: 0, fresh_turn_boundary: false, require_output_end: false, message_timestamps, native_history_reasoning,
+            system_sections, step_context_sections: Vec::new(), system_prefix_bytes, history_message_count, idle_message_count,
+            contribution_message_count: 0, fresh_turn_boundary: false, require_output_end: false, message_timestamps, native_history_reasoning, native_history_tools,
             vision_tokens,
             fresh_input_tokens: Some(fresh_text_tokens.saturating_add(fresh_vision_tokens)),
         },
@@ -1212,7 +1325,7 @@ fn project_payload(
 
 fn omitted_image_notice(max_images: u32, omitted: usize) -> String {
     format!(
-        "[历史图片未内联] 目标推理引擎单次请求最多允许 {max_images} 张图片，本轮已保留最新 {max_images} 张，共省略较早的 {omitted} 张图片以防超限报错；原始附件摘要见相邻文字标注，如需查看旧图请带具体问题调用视觉工具/子代理读图。"
+        "[历史图片未内联] 目标推理引擎单次请求最多允许 {max_images} 张图片，本轮已保留最新 {max_images} 张，共省略较早的 {omitted} 张图片以防超限报错；原始附件摘要见相邻文字标注；这些较早的图片本轮看不到。"
     )
 }
 
@@ -1319,7 +1432,7 @@ pub(super) struct StableProjection {
 pub(super) fn project_payload_stable(
     store: &Store,
     scope: EntityId,
-    window: &CommittedWindow,
+    window: (&CommittedWindow, &WindowLedger),
     history: &dyn HistorySource,
     base_system_prompt: String,
     fresh_ids: &[EntityId],
@@ -1357,14 +1470,14 @@ pub(super) fn project_payload_stable(
 /// Bind a window to the actual subject configuration without staging input or
 /// calling a model. Preparers use the same binding as the next S0; a later
 /// configuration change still invalidates their window through the usual rebind.
-pub(super) fn bind_context_profile(state: &SubjectLoopState, stable_prompt: &str) -> Result<Digest, ShenkoError> {
+pub(super) fn bind_context_profile(state: &SubjectLoopState, stable_prompt: &str, tools: &[serde_json::Value]) -> Result<Digest, ShenkoError> {
     let registry = &state.context_registry;
     let binding = state.context_binding();
     if state.context_model_capabilities().as_ref().is_some_and(|caps| Some(&caps.binding) != binding) {
         return Err(ShenkoError::conflict("context capabilities/provider binding mismatch"));
     }
     let mut profile_digest = Digest::blake3(&serde_json::to_vec(&(
-        binding, state.context_model_capabilities(), stable_prompt, state.context_output_budget(),
+        binding, state.context_model_capabilities(), stable_prompt, tools, state.context_output_budget(),
         "heuristic:cjk-1-other-4@1", CONTRACT_VERSION,
     ))?);
     if let Some(effort) = state.context_effort() {
@@ -1392,11 +1505,7 @@ struct WindowSelection {
     recompactions: u32,
 }
 
-#[derive(Clone, Copy)]
-struct ContextRecompactionBoundary {
-    step_id: EntityId,
-    correction_context_revision: u64,
-}
+use shenko_store::ContextRecompactionBoundary;
 
 /// Charge material that every later window must retain: the complete system
 /// prompt, fresh raw inputs, idle text, contributions and the correction tail.
@@ -1460,7 +1569,7 @@ struct WindowRequest<'a> {
 fn select_context_window(
     state: &mut SubjectLoopState,
     history: &BoundedHistory<'_>,
-    window: &mut CommittedWindow,
+    window: &mut Arc<CommittedWindow>,
     request: WindowRequest<'_>,
     mut recompactions: u32,
 ) -> Result<WindowSelection, ShenkoError> {
@@ -1505,6 +1614,13 @@ fn select_context_window(
         caps: preparation_caps.clone(),
         recompactions,
     };
+    // 轮询已有 worker 时核对它实际获准的容量；新一轮的上界只在派生 worker 时收紧。
+    if additional && let Some(preparer) = &state.context_preparer {
+        preparation_source.caps.max_context = preparation_source.caps.max_context.min(preparer.source.caps.max_context);
+        if let Some(vision) = &mut preparation_source.caps.vision {
+            vision.max_image_context = vision.max_image_context.min(preparation_source.caps.max_context);
+        }
+    }
     let completed = state.context_preparer.as_mut().and_then(|preparer| {
         preparer
             .completed
@@ -1600,7 +1716,7 @@ fn select_context_window(
                                 worker_leaf = ?prepared.leaf, window_id = %adopted.id,
                                 "context window adopted with its worker execution observation");
                 }
-                *window = adopted;
+                *window = Arc::new(adopted);
                 ContextSelection::Compacted { attempts }
             }
             None => {
@@ -1618,22 +1734,22 @@ fn select_context_window(
                         attempts: failed_attempts,
                     }
                 } else {
-                    if additional && state.context_preparer.is_none() && recompactions >= MAX_CONTEXT_RECOMPACTIONS {
-                        return Err(ShenkoError::conflict(format!(
-                            "complete input remains over budget after {recompactions} bounded re-compactions; no dispatch"
-                        )));
-                    }
                     if state.context_preparer.is_none() {
                         if additional {
-                            recompactions = state.store.reserve_subject_context_recompaction(
-                                &state.head, boundary.step_id, boundary.correction_context_revision,
-                                recompactions, MAX_CONTEXT_RECOMPACTIONS,
+                            let (next, cap) = state.store.reserve_subject_context_recompaction(
+                                &state.head, boundary,
+                                recompactions, window.id, preparation_caps.max_context, published_current_source,
                             )?;
-                            preparation_source.recompactions = recompactions;
+                            recompactions = next;
+                            preparation_source.recompactions = next;
+                            preparation_source.caps.max_context = cap;
+                            if let Some(vision) = &mut preparation_source.caps.vision {
+                                vision.max_image_context = vision.max_image_context.min(cap);
+                            }
                         }
                         state.context_preparer = Some(launch_context_preparer(
                             &registry, Arc::clone(&state.store), registry.ledger().scope_id(),
-                            preparation_caps.clone(), preparation_source, Arc::clone(&state.context_history_cache),
+                            preparation_source.caps.clone(), preparation_source, Arc::clone(&state.context_history_cache),
                         ));
                     }
                     ContextSelection::Preparing { attempts: Vec::new() }
@@ -1694,7 +1810,7 @@ struct CorrectionProjection<'a> {
 fn project_correction(
     store: &Store,
     history: &BoundedHistory<'_>,
-    window: &CommittedWindow,
+    (window, ledger): (&CommittedWindow, &WindowLedger),
     parent: &CorrectionProjection<'_>,
     caps: Option<&ModelCaps>,
     tail: &[InferenceMessage],
@@ -1719,7 +1835,7 @@ fn project_correction(
     let ProjectedPayload { mut payload, unfinished_call_ids: unfinished, payload_layout: mut layout, .. } = project_payload(
         store,
         parent_context.source.scope_id,
-        window,
+        (window, ledger),
         history,
         parent_payload.system_prompt[..prefix_end].to_owned(),
         &parent_context.source.input_raw_event_ids,
@@ -1729,6 +1845,7 @@ fn project_correction(
             idle_text: None,
             message_timestamps: parent_layout.message_timestamps,
             native_history_reasoning: parent_layout.native_history_reasoning,
+            native_history_tools: parent_layout.native_history_tools,
         },
     )?;
     if payload.system_prompt != parent_payload.system_prompt {
@@ -1743,6 +1860,8 @@ fn project_correction(
     payload.max_tokens = parent_payload.max_tokens;
     payload.tools = parent_payload.tools.clone();
     payload.native_options = parent_payload.native_options.clone();
+    layout.system_sections.clone_from(&parent_layout.system_sections);
+    layout.step_context_sections.clone_from(&parent_layout.step_context_sections);
     layout.fresh_turn_boundary = parent_layout.fresh_turn_boundary;
     layout.require_output_end = parent_layout.require_output_end;
     layout.idle_message_count = parent_layout.idle_message_count;
@@ -1774,8 +1893,8 @@ pub(super) struct CorrectionInput<'a> {
     pub contribution_tokens: u64,
     pub observed_input_tokens: Option<u32>,
     pub raw_output: &'a str,
-    pub native_reasoning: Option<String>,
-    pub feedback: String,
+    pub outcome: &'a shenko_types::subject::SubjectModelOutcome,
+    pub rejection: &'a shenko_types::subject::ControlOutputRejection,
 }
 
 pub(super) fn prepare_corrected_context(
@@ -1790,19 +1909,13 @@ pub(super) fn prepare_corrected_context(
         contribution_tokens,
         observed_input_tokens,
         raw_output,
-        native_reasoning,
-        feedback,
+        outcome,
+        rejection,
     } = correction;
-    let original_response = match native_reasoning {
-        Some(text) => {
-            let mut parts = vec![InferencePart::Thinking { text }];
-            if !raw_output.is_empty() && raw_output.trim().is_empty() {
-                parts.push(InferencePart::Text { text: raw_output.into() });
-            }
-            InferenceMessage { role: "assistant".into(), parts }
-        }
-        None => InferenceMessage::text("assistant", raw_output),
-    };
+    let layout = parent_context.payload_layout.as_ref();
+    let feedback_messages = shenko_store::control_correction_messages(outcome, raw_output,
+        layout.is_some_and(|l| l.native_history_tools), layout.is_some_and(|l| l.native_history_reasoning), rejection)
+        .into_iter().map(serde_json::from_value::<InferenceMessage>).collect::<Result<Vec<_>, _>>()?;
     if let Some(max_tokens) = parent_payload.max_tokens
         && max_tokens != u64::from(parent_context.reserved_output_tokens)
     {
@@ -1826,8 +1939,7 @@ pub(super) fn prepare_corrected_context(
                 "legacy correction contribution charge requires explicit layout migration; no dispatch",
             ));
         }
-        payload.messages.push(original_response);
-        payload.messages.push(InferenceMessage::text("user", feedback));
+        payload.messages.extend(feedback_messages);
         let previous = correction_estimate(parent_payload, 0)?;
         let estimate = correction_estimate(&payload, 0)?;
         let budget = budget_tokens(estimate, observed_input_tokens.zip(Some(previous)));
@@ -1852,10 +1964,7 @@ pub(super) fn prepare_corrected_context(
         return Ok(Some((payload, context)));
     };
     let (_, contribution_start, tail_start) = parent_layout.partitions(parent_payload)?;
-    payload.messages.push(original_response);
-    payload
-        .messages
-        .push(InferenceMessage::text("user", feedback));
+    payload.messages.extend(feedback_messages);
     let mut context = parent_context.clone();
     let parent_projection = CorrectionProjection {
         payload: parent_payload,
@@ -1925,7 +2034,7 @@ pub(super) fn prepare_corrected_context(
         loop {
             if reproject {
                 let (next_payload, next_layout, observation, unfinished) = project_correction(
-                    &store, &history, &window, &parent_projection, Some(caps), &tail)?;
+                    &store, &history, (&window, registry.ledger()), &parent_projection, Some(caps), &tail)?;
                 payload = next_payload;
                 layout = next_layout;
                 new_observation = Some(observation);
@@ -1946,10 +2055,10 @@ pub(super) fn prepare_corrected_context(
                 let prefix_end = usize::try_from(parent_layout.system_prefix_bytes)
                     .map_err(|_| ShenkoError::conflict("frozen system prefix overflow"))?;
                 let fresh = project_payload(
-                    &store, parent_context.source.scope_id, &window, &history,
+                    &store, parent_context.source.scope_id, (&window, registry.ledger()), &history,
                     parent_payload.system_prompt[..prefix_end].to_owned(),
                     &parent_context.source.input_raw_event_ids,
-                    PayloadProjectionOptions { caps: Some(caps), max_tokens: parent_payload.max_tokens, idle_text: None, message_timestamps: parent_layout.message_timestamps, native_history_reasoning: parent_layout.native_history_reasoning },
+                    PayloadProjectionOptions { caps: Some(caps), max_tokens: parent_payload.max_tokens, idle_text: None, message_timestamps: parent_layout.message_timestamps, native_history_reasoning: parent_layout.native_history_reasoning, native_history_tools: parent_layout.native_history_tools },
                 )?;
                 if fresh.payload.system_prompt != parent_payload.system_prompt
                     || fresh.payload_layout.history_message_count != parent_layout.history_message_count
@@ -2038,7 +2147,7 @@ fn obligation_references(events: &[InboxEvent]) -> Vec<EntityId> {
 /// an omitted record is never reported as completed or forgotten.
 fn obligation_frontier_text(frontier: &shenko_store::subject_state::ObligationFrontier)
     -> Result<String, ShenkoError> {
-    let mut text = format!("\n\n持久义务工作前沿：开放总数 {}，本轮 {}，轮转起点 {}。以下为预览；完整原文仍保留，未展示不表示完成或遗忘。全集：[delegate:history.query:1] {{\"op\":\"obligations\",\"limit\":20}}；按返回page.next作为after续页。全文：[delegate:history.query:1] {{\"op\":\"read_obligation\",\"obligation_id\":\"...\"}}。完成/取消仍需显式终态和理由。\n",
+    let mut text = format!("\n\n持久义务工作前沿：开放总数 {}，本轮 {}，轮转起点 {}。以下为预览。使用本轮提供的 history.query 工具可读取全集（op=obligations，limit=20，以返回的 page.next 作为 after 续页）或单条原文（op=read_obligation，传入 obligation_id）。完成或取消需要显式终态和理由。\n",
         frontier.total_open, frontier.obligations.len(), frontier.rotation_start);
     let budget = OBLIGATION_FRONTIER_BYTES.saturating_sub(text.len() + frontier.obligations.len())
         / frontier.obligations.len().max(1);
@@ -2171,16 +2280,33 @@ fn prepare_context_inner(
     // The once-per-window reminder is READ here and answered by the commit of
     // the request that carries it. Reading it twice is idempotent.
     state.pending_reminder = state.context_registry.pending_rollover_reminder();
-    let frame = state.subject_frame_with(decisions.frame.as_ref());
-    let mut system_prompt = stable_system_prompt_with_frame(state, frame.as_deref());
-    let stable_prefix_len = system_prompt.len();
-    system_prompt.push_str(&system_prompt_suffix(state, &awareness, &[]));
-    system_prompt.push_str(&state.cognition_ambiguity_text([
+    let offered_tools = crate::native_output::catalog(state)?;
+    let stable = stable_system_prompt_with_frame(state, decisions.frame.as_ref());
+    let tools: Vec<_> = offered_tools.iter().map(shenko_types::tool::OfferedTool::declaration).collect();
+    let mut prompt = SystemPrompt::default();
+    prompt.text.push_str("[本轮运行记录]");
+    prompt.finish_section("本轮运行记录", "shenko-subject · context_projection");
+    append_step_context(state, &awareness, &[], &mut prompt);
+    let listening = state.store.listening_conversations(state.agent_id, EntityId(state.head.branch_id.0)).map_err(storage)?;
+    if !listening.is_empty() {
+        prompt.text.push_str("\n当前只接收的会话与来源，直到新的参与决定生效：\n");
+        for policy in listening {
+            if let shenko_types::subject::PolicyKind::Participation { spec, target } = policy.kind {
+                prompt.text.push_str(&serde_json::to_string(&serde_json::json!({"channel":target.channel,"account":target.account,
+                    "audience":target.kind,"id":target.id,"reason":spec.reason,"event_id":spec.event_id}))?);
+                prompt.text.push('\n');
+            }
+        }
+        prompt.finish_section("会话参与约定", "Store · listening_conversations");
+    }
+    prompt.text.push_str(&state.cognition_ambiguity_text([
         decisions.frame.as_ref(),
         decisions.idle.as_ref(),
         decisions.attention.as_ref(),
     ]));
-    system_prompt.push_str(&attitude_application.text);
+    prompt.finish_section("认知歧义", "shenko-subject · cognition_ambiguity_text");
+    prompt.text.push_str(&attitude_application.text);
+    prompt.finish_section("本轮态度", "shenko-subject · attitude_application");
     // Leave three quarters of the remaining known input budget to raw input,
     // recovery controls and working history. The normal final budget check
     // still accounts for the whole payload, including this frontier.
@@ -2191,7 +2317,7 @@ fn prepare_context_inner(
     )?;
     let frontier_tokens = state.context_model_capabilities().as_deref()
         .and_then(|capabilities| input_model_caps(capabilities, reserved_output_tokens))
-        .map(|caps| caps.max_context.saturating_sub(estimate_tokens(&system_prompt)) / 4);
+        .map(|caps| caps.max_context.saturating_sub(estimate_tokens(&stable.text)).saturating_sub(estimate_tokens(&prompt.text)) / 4);
     let mut obligation_text = obligation_frontier_text(&frontier)?;
     while frontier_tokens.is_some_and(|budget| estimate_tokens(&obligation_text) > budget)
         && !frontier.obligations.is_empty() {
@@ -2202,18 +2328,28 @@ fn prepare_context_inner(
         obligation_text = format!("\n义务开放 {}；本轮预算只容纳查询指针，完整记录仍可用 history.query 的 obligations/read_obligation 读取。\n", frontier.total_open);
     }
     let obligations = frontier.obligations;
-    system_prompt.push_str(&obligation_text);
+    prompt.text.push_str(&obligation_text);
+    prompt.finish_section("义务摘要", "Store · subject_obligation_frontier");
     // Unmistakable S0 selectable-event boundary: prevents models from guessing
     // historical event IDs in `[dispose]` and triggering CONTROL_PROTOCOL_INVALID.
-    if recovered.is_empty() {
-        system_prompt.push_str("\n[本轮待处置事件] 无（切勿输出 [dispose]）。\n");
+    // deferred 事件回来时看起来与新输入相同。说明哪些以前见过；读取失败
+    // 只会丢掉标记，不改变事件本身。
+    let event_ids: Vec<EntityId> = recovered.iter().map(|event| event.event_id).collect();
+    let prior = if event_ids.is_empty() {
+        Vec::new()
     } else {
-        let ids: Vec<String> = recovered.iter().map(|e| e.event_id.to_string()).collect();
-        system_prompt.push_str(&format!(
-            "\n[本轮待处置事件] 仅以下 event_id 属于本轮（仅可对这些 ID 使用 [dispose]）：{}\n",
-            ids.join(", ")
-        ));
-    }
+        state.store.prior_deferrals(state.agent_id, &event_ids).unwrap_or_else(|error| {
+            tracing::warn!(%error, "prior deferrals unavailable for the selectable-event line");
+            Vec::new()
+        })
+    };
+    prompt.text.push_str(&selectable_events_prompt(recovered.iter().map(|event| {
+        (
+            event.event_id,
+            prior.iter().find(|prior| prior.event_id == event.event_id),
+        )
+    })));
+    prompt.finish_section("本轮事件边界", "shenko-subject · context_projection");
     let registry = Arc::clone(&state.context_registry);
     let binding = state.context_binding();
     let native_history_reasoning = match binding {
@@ -2223,7 +2359,7 @@ fn prepare_context_inner(
         }
         _ => false,
     };
-    let profile_digest = bind_context_profile(state, &system_prompt[..stable_prefix_len])?;
+    let profile_digest = bind_context_profile(state, &stable.text, &tools)?;
     let model_generation = registry.ledger().model_generation().map_err(storage)?;
     let scope_id = EntityId(state.head.branch_id.0);
     let source = StoreHistory::with_cache(Arc::clone(&state.store), scope_id, Arc::new(estimate_tokens),
@@ -2245,7 +2381,7 @@ fn prepare_context_inner(
     // this subject. The compiled sentence stays as the fallback.
     let idle_text = state.idle_perception_with(decisions.idle.as_ref());
     let turn_boundary = if !recovered.is_empty() && state.require_output_end {
-        format!("{FRESH_TURN_BOUNDARY}\n写完可见正文和本轮所有控制行后，最后单独一行写 {} 表示已经写完。结束行从行首开始，放在代码块和引用之外。", crate::output::TURN_END)
+        format!("{FRESH_TURN_BOUNDARY}\n写完可见正文和本轮所有工具调用后，最后单独一行写 {} 表示已经写完。结束行从行首开始，放在代码块和引用之外。", shenko_types::output::TURN_END)
     } else {
         FRESH_TURN_BOUNDARY.to_owned()
     };
@@ -2286,9 +2422,12 @@ fn prepare_context_inner(
         budget_provenance, unfinished_call_ids, source_commit_seq, payload_layout) = loop {
         let StableProjection { mut payload, unfinished_call_ids,
             source_commit_seq, mut payload_layout, .. } = project_payload_stable(
-            &state.store, scope_id, &window, &history, system_prompt.clone(), &input_raw_event_ids,
-            PayloadProjectionOptions { caps: caps.as_ref(), max_tokens, idle_text: recovered.is_empty().then_some(idle_text.as_str()), message_timestamps: true, native_history_reasoning },
+            &state.store, scope_id, (&window, registry.ledger()), &history, stable.text.clone(), &input_raw_event_ids,
+            PayloadProjectionOptions { caps: caps.as_ref(), max_tokens, idle_text: recovered.is_empty().then_some(idle_text.as_str()), message_timestamps: true, native_history_reasoning, native_history_tools: true },
         )?;
+        payload.tools.clone_from(&tools);
+        payload.messages.push(InferenceMessage::text("user", prompt.text.clone()));
+        payload_layout.step_context_sections.clone_from(&prompt.sections);
         if let Some(effort) = state.context_effort() {
             effort.apply(&mut payload.native_options).map_err(|error|
                 ShenkoError::conflict(format!("selected effort cannot enter the request: {error}")))?;
@@ -2341,9 +2480,13 @@ fn prepare_context_inner(
             None if adopted => "selected compacted heuristic".to_string(),
             None => "final charged estimate; no matching previous provider/estimate anchor".to_string(),
         };
+        let mut sections = stable.sections;
+        sections.append(&mut payload_layout.system_sections);
+        payload_layout.system_sections = sections;
         break (payload, Some(final_estimate), budget, provenance, unfinished_call_ids, source_commit_seq, payload_layout);
     };
     Ok(Some(PreparedContextInput {
+        offered_tools,
         obligations,
         events: recovered, semantic_wait: state.semantic_wait.clone(),
         payload,

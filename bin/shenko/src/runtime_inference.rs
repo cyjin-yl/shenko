@@ -43,6 +43,7 @@ pub(crate) struct InferenceInstall<'a> {
     pub(crate) subject_inbox: &'a Arc<shenko_subject::inbox::Inbox>,
     pub(crate) cognition: &'a Arc<shenko_awareness_core::CognitionCatalog>,
     pub(crate) installed: &'a InstalledDefinitions,
+    pub(crate) endpoints: &'a Arc<shenko_ui::endpoints::Endpoints>,
     pub(crate) cancel: &'a tokio_util::sync::CancellationToken,
     pub(crate) consumer_cancel: &'a tokio_util::sync::CancellationToken,
     pub(crate) model_health: &'a Arc<crate::runtime_model_health::RuntimeModelHealth>,
@@ -55,7 +56,7 @@ pub(crate) struct InferenceInstall<'a> {
 pub(crate) async fn install(input: InferenceInstall<'_>) -> Result<Option<InferenceServices>> {
     let InferenceInstall {
         supervisor, store, data_dir, agent_id, subject_inbox,
-        cognition, installed, cancel, consumer_cancel, model_health, authority, host_stop,
+        cognition, installed, endpoints, cancel, consumer_cancel, model_health, authority, host_stop,
     } = input;
     let handoff_participants = &installed.handoff_participants;
     let self_knowledge = &installed.self_knowledge;
@@ -177,7 +178,9 @@ pub(crate) async fn install(input: InferenceInstall<'_>) -> Result<Option<Infere
             Arc::clone(store), Arc::clone(&context_registry),
         )?,
     ));
-    let (broker, broker_handle) = shenko_broker::broker::Broker::new()?;
+    let (broker, broker_handle) = endpoints.broker()?;
+    endpoints.attach(&broker, &broker_handle);
+    installed.config_service.register(endpoints.clone());
     shenko_subject::loop_runner::restore_inference_accounting(store, agent_id, &broker_handle)?;
     inference_runtime::install_runtime_error_sink(&broker_handle, Arc::clone(store));
     inference_runtime::install_model_health(&broker_handle, model_health)?;

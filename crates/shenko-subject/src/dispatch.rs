@@ -23,6 +23,9 @@ pub async fn run_committed_dispatcher(
     // One bounded due-page coordinate; durable inbox identity/disposition
     // replaces an ever-growing in-memory set of every wake ever produced.
     let mut wake_cursor = None;
+    // Low-water mark of ready native results on the current head branch:
+    // settled history is not re-decided on every pass.
+    let mut native_cursor = None;
     loop {
         tokio::select! { biased;
             _=cancel.cancelled()=>return Ok(()),
@@ -35,14 +38,24 @@ pub async fn run_committed_dispatcher(
                 // ordinary progress is re-read on a later tick; real failures
                 // remain durable runtime facts and propagate.
                 let pass: anyhow::Result<()> = async {
-                    store.settle_subject_memory()?;
-                    store.reconcile_subject_publications()?;
+                    // Both settle through commit admission, which can wait
+                    // on a replication peer: keep that off the async workers.
+                    let settling = Arc::clone(&store);
+                    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                        settling.settle_subject_memory()?;
+                        settling.reconcile_subject_publications()?;
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|error| anyhow::anyhow!("dispatcher settlement did not complete: {error}"))??;
                     native.run_once().await?;
 
                     // With no subject model, results stay durable for the later
                     // subject to consume. Do not fill an undrained in-memory inbox.
                     if let Some(task_result_tx) = task_result_tx.as_ref() {
-                        let ready = store.ready_native_result_rows(agent_id, 64)?;
+                        let (ready, cursor) =
+                            store.ready_native_result_page(agent_id, native_cursor.as_ref(), 64)?;
+                        native_cursor = cursor;
                         let ready_ids: HashSet<_> =
                             ready.iter().map(|(result_id, _)| *result_id).collect();
                         delivered.retain(|id| ready_ids.contains(id));
@@ -225,6 +238,11 @@ pub(crate) async fn wake_due_obligations(
         // an instant rounded onto this tick, leave it for the next sweep.
         if obligation.due_at.is_none_or(|due| due > now) { continue; }
         let event = self_wake_event(&obligation);
+        // An overdue obligation the subject left open comes back on every
+        // sweep. Its wake is already a durable row; re-admitting it only to
+        // get Replay took the CAS lease, the installation permit and a write
+        // transaction four times a second per obligation. Read first.
+        if store.inbox_event_original(agent_id, event.event_id)?.is_some() { continue; }
         let admission = store.admit_inbox_event(
             event.event_id, agent_id, SELF_WAKE_KIND, SUBJECT_WAKE_SOURCE,
             &serde_json::to_value(&event)?,

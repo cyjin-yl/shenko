@@ -43,6 +43,7 @@ fn fixture_selected_input(root: &Path, request: &serde_json::Value)
     struct Input {
         step_id: EntityId,
         events: Vec<InboxEvent>,
+        provider_binding: Option<shenko_broker::request::ProviderBinding>,
         payload: InferencePayload,
     }
     let mut directories = vec![(root.to_owned(), 0)];
@@ -77,23 +78,21 @@ fn fixture_selected_input(root: &Path, request: &serde_json::Value)
                 && Digest::blake3(&bytes) == reference.digest, "fixture S0 identity mismatch");
             let input: Input = serde_json::from_slice(&bytes)?;
             ensure!(input.step_id == step.step_id, "fixture S0 belongs to a different step");
-            let mut messages = Vec::new();
-            if !input.payload.system_prompt.is_empty() {
-                messages.push(serde_json::json!({
-                    "role": "system", "content": input.payload.system_prompt,
-                }));
-            }
-            for message in input.payload.messages {
-                let mut content = String::new();
-                for part in message.parts {
-                    let shenko_broker::request::InferencePart::Text { text } = part else {
-                        bail!("the cognition fixture expects a text-only sealed request");
-                    };
-                    content.push_str(&text);
+            let profile = match input.provider_binding {
+                Some(shenko_broker::request::ProviderBinding::Local { base_url, model, .. }) => {
+                    LocalModelProvider::new(base_url, model).profile().clone()
                 }
-                messages.push(serde_json::json!({"role": message.role, "content": content}));
-            }
-            if request["messages"] == serde_json::json!(messages) {
+                Some(shenko_broker::request::ProviderBinding::Profile { profile, .. }) => profile,
+                Some(binding) => bail!("unsupported fixture provider binding: {binding:?}"),
+                None => bail!("fixture S0 has no provider binding"),
+            };
+            let projected = shenko_broker::compat::wire::project_request(
+                &profile,
+                &input.payload,
+                request["model"].as_str().context("fixture request model missing")?,
+                request["stream"] == true,
+            )?;
+            if projected.body["messages"] == request["messages"] {
                 ensure!(selected.is_none(), "fixture wire request matches more than one S0");
                 selected = Some((directory.clone(), input.events));
             }
@@ -102,15 +101,37 @@ fn fixture_selected_input(root: &Path, request: &serde_json::Value)
     selected.context("fixture wire request has no matching awaiting-model S0")
 }
 
-fn fixture_acknowledgements(events: &[InboxEvent], answer: &str) -> String {
-    let mut content = String::new();
-    for event in events {
-        content.push_str(&format!("[dispose] {}\n", serde_json::json!({
-            "event_id": event.event_id, "disposition": "acknowledged",
-        })));
+/// The native-protocol shape of one fixture decision: the visible answer plus
+/// one offered tool call per control the sealed request asks for. Every staged
+/// event is acknowledged, and `delegation` is the native read's input JSON.
+fn fixture_decision(
+    events: &[InboxEvent],
+    answer: &str,
+    delegation: Option<&serde_json::Value>
+) -> (String, Vec<serde_json::Value>) {
+    let mut calls: Vec<serde_json::Value> = events
+        .iter()
+        .map(|event| {
+            serde_json::json!({"id": format!("dispose-{}", event.event_id), "type": "function",
+                "function": {"name": "dispose", "arguments": serde_json::json!({
+                    "event_id": event.event_id, "disposition": "acknowledged",
+                }).to_string()}})
+        })
+        .collect();
+    if let Some(arguments) = delegation {
+        calls.push(serde_json::json!({"id": "native-read", "type": "function", "function": {
+            "name": shenko_types::tool::provider_tool_name("task", "cognition.unit.read", 1),
+            "arguments": arguments.to_string(),
+        }}));
     }
-    content.push_str(answer);
-    content
+    (answer.to_owned(), calls)
+}
+
+/// The native read's own input object. The native protocol carries the
+/// structured arguments of the offered tool, not the legacy control line that
+/// once spelled the same request out.
+fn native_read_input(unit_id: &str, revision: &str) -> serde_json::Value {
+    serde_json::json!({"unit_id": unit_id, "revision": revision})
 }
 
 #[tokio::test]
@@ -148,10 +169,15 @@ async fn native_read_fixture(followup: bool, missing: bool) -> Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let requested = if missing { "uninstalled.fixture.unit" } else { &package.unit_id };
-    let delegate = format!("[delegate:cognition.unit.read:1] {{\"unit_id\":\"{requested}\",\"revision\":\"{}\"}}", package.revision);
+    let delegate = native_read_input(requested, &package.revision);
     // The reader accepts surrounding whitespace; observation must validate
-    // the same normalized identity when this later read is consumed.
-    let second_delegate = format!("[delegate:cognition.unit.read:1] {{\"unit_id\":\" {} \",\"revision\":\" {} \"}}", second.unit_id, second.revision);
+    // the same normalized identity when this later read is consumed. The
+    // whitespace belongs inside the addressed values, because that is what the
+    // reader normalizes before it looks the unit up.
+    let second_delegate = serde_json::json!({
+        "unit_id": format!(" {} ", second.unit_id),
+        "revision": format!(" {} ", second.revision),
+    });
     let fixture_root = root.clone();
     let server = tokio::spawn(async move {
         let mut delegated = false;
@@ -164,18 +190,19 @@ async fn native_read_fixture(followup: bool, missing: bool) -> Result<()> {
                 .any(|message| message["content"].as_str().is_some_and(|text| text.contains(BODY_MARKER)));
             let has_second = request["messages"].as_array().context("messages missing")?.iter()
                 .any(|message| message["content"].as_str().is_some_and(|text| text.contains(FOLLOWUP_MARKER)));
-            let content = if followup && has_body && !delegated_second {
+            let (answer, delegation) = if followup && has_body && !delegated_second {
                 delegated_second = true;
-                &second_delegate
+                ("", Some(second_delegate.clone()))
             } else if (followup && has_second) || (!followup && has_body) {
-                "native body reached this continuation"
+                ("native body reached this continuation", None)
             } else if !delegated {
                 delegated = true;
-                &delegate
-            } else { "intervening thought while the native read runs" };
-            let content = fixture_acknowledgements(&selected, content);
+                ("", Some(delegate.clone()))
+            } else { ("intervening thought while the native read runs", None) };
+            let (content, calls) = fixture_decision(&selected, answer, delegation.as_ref());
             let body = serde_json::to_vec(&serde_json::json!({
-                "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+                "choices": [{"message": {"content": content, "tool_calls": calls},
+                    "finish_reason": if calls.is_empty() { "stop" } else { "tool_calls" }}],
                 "usage": {"prompt_tokens": 1, "completion_tokens": 1}
             }))?;
             socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await?;
@@ -323,7 +350,7 @@ async fn prepared_fixture(learned: bool, empty_judge: bool, entry: FixtureEntry)
         .find(|unit| unit.unit_id == unit_id).context("source candidate missing")?)?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
-    let delegate = format!("[delegate:cognition.unit.read:1] {{\"unit_id\":\"{unit_id}\",\"revision\":\"{revision}\"}}");
+    let delegate = native_read_input(&unit_id, &revision);
     let fixture_root = root.clone();
     let server = tokio::spawn(async move {
         let mut delegated = false;
@@ -348,20 +375,23 @@ async fn prepared_fixture(learned: bool, empty_judge: bool, entry: FixtureEntry)
             };
             let body_or_failure = messages.iter().any(|message| message["content"].as_str()
                 .is_some_and(|text| text.contains(BODY_MARKER) || text.contains("unit_not_readable")));
-            let content = if is_judge {
-                if empty_judge { "" } else { "EFFECTIVE the native read reached this decision" }
+            let (answer, delegation) = if is_judge {
+                (if empty_judge { "" } else { "EFFECTIVE the native read reached this decision" }, None)
             } else if body_or_failure {
-                "native body reached this continuation"
+                ("native body reached this continuation", None)
             } else if !delegated {
                 delegated = true;
-                &delegate
+                ("", Some(delegate.clone()))
             } else {
-                "intervening thought while the native read runs"
+                ("intervening thought while the native read runs", None)
             };
-            let content = selected.as_ref().map(|events| fixture_acknowledgements(events, content))
-                .unwrap_or_else(|| content.to_owned());
+            let (content, calls) = match selected.as_ref() {
+                Some(events) => fixture_decision(events, answer, delegation.as_ref()),
+                None => (answer.to_owned(), Vec::new()),
+            };
             let body = serde_json::to_vec(&serde_json::json!({
-                "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+                "choices": [{"message": {"content": content, "tool_calls": calls},
+                    "finish_reason": if calls.is_empty() { "stop" } else { "tool_calls" }}],
                 "usage": {"prompt_tokens": 37, "completion_tokens": 3},
             }))?;
             socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await?;
@@ -501,7 +531,10 @@ async fn single_sample_deadline_leaves_time_to_join_installed_plugins() -> Resul
     let (_broker, handle) = Broker::with_local_provider(
         LocalModelProvider::new("http://127.0.0.1:9".into(), "unused-trial-provider".into()), 1)?;
     let runtime = HeldObservation { entered: AtomicBool::new(false), retired: Arc::new(AtomicBool::new(false)) };
-    let stop = tokio::time::Instant::now() + Duration::from_secs(5);
+    // Installation shares the sample window. A cold CI filesystem can spend
+    // several seconds before prepare_subject; the behavior under test is that
+    // the installed plugin is joined after the deadline, not setup latency.
+    let stop = tokio::time::Instant::now() + Duration::from_secs(30);
     let error = run_prepared_sandbox(prepared, &handle, catalog, "held observation", stop, &runtime)
         .await.err().context("a held observation unexpectedly finished")?;
     assert!(runtime.entered.load(Ordering::SeqCst), "the sandbox never reached the held observation: {error:#}");
@@ -731,7 +764,7 @@ async fn a_timed_out_judge_retains_its_original_late_result_after_drain() -> Res
     let text = "This action has not been verified.";
     let raw_ref = store.cas.seal_object(text.as_bytes(), "text/plain", "fixture",
         "cognition-late-judge-raw-output", 1)?.object;
-    let output = ParsedOutput { schema_version: 1, step_id: EntityId::new(), raw_ref,
+    let output = ParsedOutput { direct_input_ids: Vec::new(), schema_version: 1, step_id: EntityId::new(), raw_ref,
         text: text.into(), controls: Vec::new() };
     let sample_ref = seal_trial_object(&store, &serde_json::json!({
         "scope": "synthetic parsed output for broker-lifetime proof; no subject trial",

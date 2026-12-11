@@ -70,6 +70,15 @@ pub struct ImplementationRef {
     pub registry_revision: u64,
 }
 
+impl ImplementationRef {
+    /// 实现身份由插件与不可变制品决定；`registry_revision` 只是本地注册 epoch，
+    /// 同一实现卸载后重装或进程重启都会变化，不构成身份漂移。
+    pub fn same_implementation(&self, other: &Self) -> bool {
+        self.plugin_id == other.plugin_id
+            && self.artifact_digest == other.artifact_digest
+    }
+}
+
 /// 取消请求
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AbortRequest {

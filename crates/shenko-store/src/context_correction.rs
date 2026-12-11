@@ -42,8 +42,24 @@ fn partitions(plan: &Value) -> Result<(usize, usize, usize), ShenkoError> {
         None => false,
         Some(value) => value.as_bool().ok_or_else(|| invalid("invalid fresh turn boundary"))?,
     };
+    let sections: Vec<shenko_types::subject::SystemPromptSection> = match layout.get("step_context_sections") {
+        Some(value) => serde_json::from_value(value.clone())?,
+        None => Vec::new(),
+    };
+    let step_context = !sections.is_empty();
+    if step_context {
+        let msg = history.checked_add(idle).and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| messages(plan).ok()?.get(i)).ok_or_else(|| invalid("missing step context"))?;
+        let parts = msg["parts"].as_array().ok_or_else(|| invalid("missing step context parts"))?;
+        let text = msg.pointer("/parts/0/text").and_then(Value::as_str).ok_or_else(|| invalid("missing step context text"))?;
+        if msg["role"] != "user" || parts.len() != 1 || parts[0]["type"] != "text"
+            || !shenko_types::subject::SystemPromptSection::covers(&sections, text) {
+            return Err(invalid("invalid step context provenance"));
+        }
+    }
     let tail = history
         .checked_add(idle)
+        .and_then(|value| value.checked_add(u64::from(step_context)))
         .and_then(|value| value.checked_add(contribution))
         .and_then(|value| value.checked_add(u64::from(fresh_boundary)))
         .and_then(|value| usize::try_from(value).ok())
@@ -70,7 +86,21 @@ fn sealed_json(store: &Store, reference: &ObjectRef) -> Result<Value, ShenkoErro
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+#[derive(serde::Deserialize)]
+struct SelectedEvent { event_id: EntityId }
+#[derive(serde::Deserialize)]
+struct CorrectionOrigin { parent_input_ref: ObjectRef }
+#[derive(serde::Deserialize, Default)]
+struct CorrectionContext { correction_observation: Option<CorrectionOrigin> }
+#[derive(serde::Deserialize)]
+struct CorrectionParent { schema_version: u64, events: Vec<SelectedEvent>, #[serde(default)] context: CorrectionContext }
+
 impl Store {
+    fn correction_parent(&self, reference: &ObjectRef) -> Result<CorrectionParent, ShenkoError> {
+        let bytes = self.obligation_object_bytes(reference).map_err(storage_error)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
     /// Plan R0 using durable input and exact parent-seal provenance. The
     /// atomic replacement validates this observation again under its lock.
     pub fn control_output_correction(&self, head: &SubjectBranchHead, previous: &SubjectStep, page_limit: usize)
@@ -87,20 +117,16 @@ impl Store {
             return Err(invalid("unknown/nonterminal model outcome cannot replace its step"));
         }
         let parent_ref = previous.input_plan_ref.as_ref().ok_or_else(|| invalid("parent seal missing"))?;
-        let parent = sealed_json(self, parent_ref)?;
-        let current_format = matches!(parent["schema_version"].as_u64(), Some(14..=16));
-        let mut observed = parent.clone();
+        let parent = self.correction_parent(parent_ref)?;
+        let current_format = matches!(parent.schema_version, 14..=18);
+        let mut observation = parent.context.correction_observation;
         let mut prior_pinned_corrections = 0;
         while prior_pinned_corrections < MAX_PINNED_CONTROL_CORRECTIONS {
-            let Some(reference) = observed.pointer("/context/correction_observation/parent_input_ref") else { break; };
-            let reference: ObjectRef = serde_json::from_value(reference.clone())?;
-            observed = sealed_json(self, &reference)?;
+            let Some(previous) = observation else { break };
+            observation = self.correction_parent(&previous.parent_input_ref)?.context.correction_observation;
             prior_pinned_corrections += 1;
         }
-        let selected: Vec<EntityId> = parent.get("events").and_then(Value::as_array)
-            .ok_or_else(|| invalid("selected input identities missing"))?.iter()
-            .map(|event| serde_json::from_value(event["event_id"].clone()).map_err(ShenkoError::from))
-            .collect::<Result<_, _>>()?;
+        let selected: Vec<_> = parent.events.iter().map(|event| event.event_id).collect();
         // 只有能在原批次恢复后进入下一页的交互输入，才会打断固定补写。
         let fresh: Option<String> = conn.prepare_cached(&format!("{}{}
             SELECT event_id FROM page WHERE priority=0
@@ -124,10 +150,8 @@ impl Store {
 
     pub(crate) fn requeue_rejected_inputs(&self, tx: &Transaction<'_>,
         head: &SubjectBranchHead, previous: &SubjectStep) -> Result<(), ShenkoError> {
-        let parent = sealed_json(self, previous.input_plan_ref.as_ref()
-            .ok_or_else(|| invalid("reselected parent seal missing"))?)?;
-        let selected = parent.get("events").and_then(Value::as_array)
-            .ok_or_else(|| invalid("reselected event identities missing"))?;
+        let parent = self.correction_parent(previous.input_plan_ref.as_ref().ok_or_else(|| invalid("reselected parent seal missing"))?)?;
+        let selected: Vec<_> = parent.events.iter().map(|event| event.event_id).collect();
         // Staging's consumed flag is only a delivery checkpoint, never an
         // acknowledgement. Re-open it atomically when its owner is retired;
         // already terminal dispositions remain terminal and raw is unchanged.
@@ -141,13 +165,13 @@ impl Store {
             )
             UPDATE inbox_events SET consumed=0
             WHERE agent_id=?1 AND event_id IN (
-                SELECT json_extract(value,'$.event_id') FROM json_each(?3))
+                SELECT value FROM json_each(?3))
               AND NOT EXISTS (SELECT 1 FROM subject_event_dispositions d
                 JOIN lineage l ON l.branch_id = d.branch_id
                 WHERE d.event_id=inbox_events.event_id
                   AND d.disposition!='\"deferred\"'
                   AND COALESCE(json_extract(d.disposition,'$.disposition'),'')!='deferred')",
-            params![head.agent_id.to_string(), head.branch_id.0.to_string(), serde_json::to_string(selected)?])
+            params![head.agent_id.to_string(), head.branch_id.0.to_string(), serde_json::to_string(&selected)?])
             .map_err(storage_error)?;
         Ok(())
     }
@@ -193,7 +217,7 @@ impl Store {
                 "correction cannot downgrade or reinterpret its parent's schema",
             ));
         }
-        if !matches!(version, Some(14..=16)) {
+        if !matches!(version, Some(14..=18)) {
             return Ok(());
         }
         if [next_ref, parent_ref].iter().any(|reference| {
@@ -240,6 +264,8 @@ impl Store {
             "events",
             "provider_binding",
             "child_provider_bindings",
+            "offered_tools",
+            "direct_input_ids",
             "provider_selection",
             "identity",
             "identity_provider_revision",
@@ -278,7 +304,7 @@ impl Store {
         let (next_prefix, next_history, next_tail) = partitions(&next)?;
         let parent_messages = messages(&parent)?;
         let next_messages = messages(&next)?;
-        for field in ["message_timestamps", "native_history_reasoning", "require_output_end"] {
+        for field in ["message_timestamps", "native_history_reasoning", "native_history_tools", "require_output_end"] {
             let path = format!("/context/payload_layout/{field}");
             let old = parent.pointer(&path);
             let new = next.pointer(&path);
@@ -286,6 +312,12 @@ impl Store {
                 || old.and_then(Value::as_bool).unwrap_or(false) != new.and_then(Value::as_bool).unwrap_or(false)
             {
                 return Err(invalid("original message projection changed"));
+            }
+        }
+        for field in ["system_sections", "step_context_sections"] {
+            let path = format!("/context/payload_layout/{field}");
+            if parent.pointer(&path) != next.pointer(&path) {
+                return Err(invalid("pinned prompt provenance changed"));
             }
         }
         let boundary = "/context/payload_layout/fresh_turn_boundary";
@@ -314,19 +346,8 @@ impl Store {
         let output = String::from_utf8(output).map_err(storage_error)?;
         let mut tail = parent_messages[parent_tail..].to_vec();
         let native = parent.pointer("/context/payload_layout/native_history_reasoning") == Some(&Value::Bool(true));
-        let reasoning = if native { self.recorded_model_outcome(previous)?.chat_reasoning_for_result(&output) } else { None };
-        let parts = match reasoning {
-            Some(text) => {
-                let mut parts = vec![serde_json::json!({"type":"thinking","text":text})];
-                if !output.is_empty() && output.trim().is_empty() {
-                    parts.push(serde_json::json!({"type":"text","text":output}));
-                }
-                parts
-            }
-            None => vec![serde_json::json!({"type":"text","text":output})],
-        };
-        tail.push(serde_json::json!({"role":"assistant","parts":parts}));
-        tail.push(serde_json::json!({"role":"user","parts":[{"type":"text","text":crate::control_rejection_feedback(rejection)}]}));
+        let tools = parent.pointer("/context/payload_layout/native_history_tools") == Some(&Value::Bool(true));
+        tail.extend(crate::control_correction_messages(&self.recorded_model_outcome(previous)?, &output, tools, native, rejection));
         if next_messages[next_tail..] != tail
             || observation
                 .get("tail_message_count")
@@ -408,9 +429,22 @@ impl Store {
                     "SELECT model_generation,profile_digest FROM context_window_scopes WHERE scope_id=?1",
                     params![new_source.scope_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)),
                 ).optional().map_err(storage_error)?;
-                let window: Option<(String, i64, String)> = tx.query_row(
-                    "SELECT window_id,generation,body FROM context_windows WHERE scope_id=?1 ORDER BY generation DESC LIMIT 1",
-                    params![new_source.scope_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                // The boundary check needs four scalar fields of the head body;
+                // extract them in SQL rather than decoding the whole body.
+                let window: Option<(String, i64, HeadBodyFields)> = tx.query_row(
+                    "SELECT window_id,generation,
+                            CASE WHEN json_type(body,'$.id')='text' THEN json_extract(body,'$.id') END,
+                            CASE WHEN json_type(body,'$.generation')='integer' THEN json_extract(body,'$.generation') END,
+                            CASE WHEN json_type(body,'$.model_generation')='integer' THEN json_extract(body,'$.model_generation') END,
+                            CASE WHEN json_type(body,'$.covers_through')='integer' THEN json_extract(body,'$.covers_through') END
+                     FROM context_windows WHERE scope_id=?1 ORDER BY generation DESC LIMIT 1",
+                    params![new_source.scope_id.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?, HeadBodyFields {
+                        id: row.get(2)?,
+                        generation: row.get(3)?,
+                        model_generation: row.get(4)?,
+                        covers_through: row.get(5)?,
+                    })),
                 ).optional().map_err(storage_error)?;
                 let digest = next
                     .pointer("/context/profile_digest")
@@ -433,15 +467,11 @@ impl Store {
                 }
                 let (_, _, window_body) =
                     window.ok_or_else(|| invalid("current window missing"))?;
-                let window_body: Value = serde_json::from_str(&window_body)?;
-                if window_body.get("id") != Some(&serde_json::to_value(new_source.window_id)?)
-                    || window_body.get("generation").and_then(Value::as_u64)
-                        != Some(new_source.window_generation)
-                    || window_body.get("model_generation").and_then(Value::as_u64)
-                        != Some(new_source.model_generation)
-                    || window_body
-                        .get("covers_through")
-                        .and_then(Value::as_u64)
+                let as_u64 = |value: Option<i64>| value.and_then(|value| u64::try_from(value).ok());
+                if window_body.id.as_deref() != Some(new_source.window_id.to_string().as_str())
+                    || as_u64(window_body.generation) != Some(new_source.window_generation)
+                    || as_u64(window_body.model_generation) != Some(new_source.model_generation)
+                    || as_u64(window_body.covers_through)
                         .is_some_and(|through| {
                             new_source.leaf_seq.is_none_or(|leaf| through > leaf)
                         })
@@ -455,4 +485,12 @@ impl Store {
         }
         Ok(())
     }
+}
+
+/// Scalar fields of a context window head body read by the R0 boundary check.
+struct HeadBodyFields {
+    id: Option<String>,
+    generation: Option<i64>,
+    model_generation: Option<i64>,
+    covers_through: Option<i64>,
 }

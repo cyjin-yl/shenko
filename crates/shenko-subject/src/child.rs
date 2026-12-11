@@ -178,7 +178,7 @@ pub struct NativeChildService {
     generation: RuntimeGeneration,
     instance_id: EntityId,
     registry: RwLock<RegistryState>,
-    run_lock: tokio::sync::Mutex<()>,
+    run_lock: Arc<tokio::sync::Mutex<()>>,
     /// Handles of spawned managed executions, keyed by task identity. A task
     /// with a live worker is already `Running` in the store; the handle only
     /// bounds local concurrency and drives settlement, it is never the source
@@ -209,7 +209,7 @@ impl NativeChildService {
             generation,
             instance_id: EntityId::new(),
             registry: RwLock::new(RegistryState::default()),
-            run_lock: tokio::sync::Mutex::new(()),
+            run_lock: Arc::new(tokio::sync::Mutex::new(())),
             executions: parking_lot::Mutex::new(Executions::default()),
             scan: std::sync::Mutex::new(ScanState::default()),
         }
@@ -223,28 +223,31 @@ impl NativeChildService {
         let service = Arc::clone(self);
         tokio::task::spawn_blocking(move || -> Result<()> {
             let artifact = shenko_kernel::native_artifact::running_native_artifact()?;
-            let digest = artifact.digest();
-            if service.registry.read().retained_artifacts.contains(&digest) {
+            if service.registry.read().retained_artifacts.contains(&artifact.digest()) {
                 return Ok(());
             }
-            let retained = artifact.read(|file| {
-                Ok(service.store.cas.seal_reader(
-                    file,
-                    "application/octet-stream",
-                    "native-implementation",
-                    "native-executable",
-                    1,
-                )?
-                .object)
-            })?;
-            ensure!(
-                retained.digest == digest,
-                "retained native implementation digest changed"
-            );
-            service.registry.write().retained_artifacts.insert(retained.digest);
-            Ok(())
+            service.retain_running_artifact(artifact)
         })
         .await?
+    }
+
+    /// Retain the executing artifact as a recovery root. A restart of the same
+    /// build re-admits the object already in the CAS (verified in place)
+    /// instead of copying and fsyncing the whole executable again.
+    fn retain_running_artifact(
+        &self,
+        artifact: &shenko_kernel::native_artifact::NativeExecutableArtifact,
+    ) -> Result<()> {
+        let digest = artifact.digest();
+        if !self.store.cas.readmit_existing(&digest, artifact.object_ref().bytes)? {
+            let retained = artifact.read(|file| Ok(self.store.cas.seal_reader(
+                file, "application/octet-stream", "native-implementation", "native-executable", 1,
+            )?.object))?;
+            ensure!(retained.digest == digest,
+                "running native artifact changed while freezing its recovery object");
+        }
+        self.registry.write().retained_artifacts.insert(digest);
+        Ok(())
     }
 
     pub fn recover(&self) -> Result<usize> {
@@ -453,12 +456,7 @@ impl NativeChildService {
             if descriptor.implementation_ref.artifact_digest == artifact.digest()
                 && !self.registry.read().retained_artifacts.contains(&artifact.digest())
             {
-                let retained = artifact.read(|file| Ok(self.store.cas.seal_reader(
-                    file, "application/octet-stream", "native-implementation", "native-executable", 1,
-                )?.object))?;
-                ensure!(retained.digest == descriptor.implementation_ref.artifact_digest,
-                    "running native artifact changed while freezing its recovery object");
-                self.registry.write().retained_artifacts.insert(retained.digest);
+                self.retain_running_artifact(artifact)?;
             }
         }
         let definition = (descriptor.kind.clone(), descriptor.definition_version);
@@ -511,11 +509,13 @@ impl NativeChildService {
     }
 
     fn frozen_handler(&self, task: &TaskRecord) -> Option<RegisteredHandler> {
-        if !memo_flag(task, NATIVE_CHILD) { return self.handler(&task.kind, task.definition_version); }
+        if !memo_flag(task, NATIVE_CHILD) && task.implementation_ref.plugin_id == EntityId::nil() {
+            return self.handler(&task.kind, task.definition_version);
+        }
         self.registry.read().handlers.get(&(task.kind.clone(), task.definition_version,
             task.implementation_ref.artifact_digest.clone())).filter(|registered|
                 !registered.recovery_only
-                && registered.descriptor.implementation_ref.plugin_id == task.implementation_ref.plugin_id).cloned()
+                && registered.descriptor.implementation_ref.same_implementation(&task.implementation_ref)).cloned()
     }
 
     /// A historical reader can only query a genuine durable original attempt.
@@ -582,7 +582,9 @@ impl NativeChildService {
     /// jobs that keep finishing unresolved cannot re-fill every slot before a
     /// ready sibling is even seen.
     pub async fn run_once(self: &Arc<Self>) -> Result<usize> {
-        let _guard = self.run_lock.lock().await;
+        // Owned, so it moves into the blocking pass below and lives exactly as
+        // long as that pass, even if this future is dropped mid-await.
+        let guard = Arc::clone(&self.run_lock).lock_owned().await;
         if self.executions.lock().closed {
             return Ok(0);
         }
@@ -593,8 +595,20 @@ impl NativeChildService {
                 .map_err(|_| anyhow::anyhow!("native dispatch scan state poisoned"))?;
             (state.cursor.clone(), state.upper.clone(), state.cursor.is_none())
         };
-        let upper = if fresh_round { self.store.native_task_scan_upper()? } else { upper };
-        self.scan_once(after, upper, fresh_round, PAGE)
+        // The pass is synchronous Store work: SQLite reads, CAS seals and
+        // commit admission, which can wait on a replication peer. Run it on
+        // the blocking pool so a slow peer holds one blocking thread, not an
+        // async worker every other task (inference streams, channels, the
+        // subject loop) is scheduled on. `run_lock` still serializes passes;
+        // spawned executions inherit the runtime context of the pool thread.
+        let this = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let upper = if fresh_round { this.store.native_task_scan_upper()? } else { upper };
+            this.scan_once(after, upper, fresh_round, PAGE)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("native dispatch pass did not complete: {error}"))?
     }
 
     /// Fetch one page after `after`, visit candidates under the worker
@@ -941,45 +955,19 @@ impl NativeChildService {
     /// frozen kind/version. The registry supplies the callable address even
     /// when the handler's usage text omits it.
     pub fn installed_prompt_sections(&self) -> Vec<String> {
+        self.prompt_definitions().into_iter().map(|(_, section)| section).collect()
+    }
+
+    pub(crate) fn prompt_definitions(&self) -> Vec<(String, String)> {
         let registry = self.registry.read();
         registry.current.iter().filter_map(|((kind, version), digest)| {
                 let registered = registry.handlers.get(&(kind.clone(), *version, digest.clone()))?;
                 let descriptor = &registered.descriptor;
                 descriptor.prompt_section.as_ref().map(|section| {
-                    format!(
-                        "[delegate:{}:{}] 后接该定义的 JSON 输入。\n{section}",
-                        descriptor.kind, descriptor.definition_version
-                    )
+                    let source = format!("{}@{}", descriptor.kind, descriptor.definition_version);
+                    (source, format!("[delegate:{}:{}] 后接该定义的 JSON 输入。\n{section}",
+                        descriptor.kind, descriptor.definition_version))
                 })
-            })
-            .collect()
-    }
-
-    /// The narrower direct-delegation surface advertised to the continuous
-    /// subject. Finite children still receive the full installed registry;
-    /// the subject only sees definitions admitted by the host allowlist.
-    pub fn subject_installed_prompt_sections(&self) -> Vec<String> {
-        let registry = self.registry.read();
-        registry.current.iter().filter_map(|((kind, version), digest)| {
-                let registered = registry.handlers.get(&(kind.clone(), *version, digest.clone()))?;
-                let descriptor = &registered.descriptor;
-                let section = descriptor.prompt_section.as_ref()?;
-                if kind == "model.child" {
-                    // The finite-child authoring schema stays visible: it
-                    // documents the `[delegate] {json}` form the parser
-                    // accepts, including tool grants and budgets. Its direct
-                    // `[delegate:model.child:…]` address is never advertised
-                    // and the parser rejects that address, so this cannot
-                    // widen the subject's direct execution surface.
-                    return Some(format!("[model.child 定义] {section}"));
-                }
-                if !crate::output::subject_delegable_kind(kind) {
-                    return None;
-                }
-                Some(format!(
-                    "[delegate:{}:{}] 后接该定义的 JSON 输入。\n{section}",
-                    descriptor.kind, descriptor.definition_version
-                ))
             })
             .collect()
     }
@@ -1008,6 +996,27 @@ impl NativeChildService {
                 Some(registered.descriptor.clone())
             })
             .collect()
+    }
+
+    /// 一次读取同一注册快照的当前条目。历史 reader 不向模型授予新调用。
+    pub(crate) fn offered_tools(&self, allowed: Option<&[shenko_types::output::ModelChildTool]>) -> Vec<shenko_types::tool::OfferedTool> {
+        use shenko_types::tool::{OfferedTool, ToolExecutor, provider_tool_name};
+        let registry = self.registry.read();
+        registry.current.iter().filter_map(|((kind, version), digest)| {
+            let offered = match allowed {
+                Some(grants) => grants.iter().any(|grant| grant.kind == *kind && grant.definition_version == *version),
+                None => kind == crate::model_child::MODEL_CHILD_KIND || crate::output::subject_delegable_kind(kind),
+            };
+            if !offered { return None; }
+            let registered = registry.handlers.get(&(kind.clone(), *version, digest.clone()))?;
+            let descriptor = &registered.descriptor;
+            Some(OfferedTool {
+                name: provider_tool_name("task", kind, *version),
+                description: descriptor.prompt_section.as_ref().map_or_else(|| kind.clone(), |section| format!("{kind} v{version}\n{section}")),
+                parameters: registered.handler.input_schema(),
+                executor: ToolExecutor::Native { kind: kind.clone(), definition_version: *version, implementation: descriptor.implementation_ref.clone() },
+            })
+        }).collect()
     }
 
     /// The runtime handle a finite model child receives. It is this very
@@ -2385,16 +2394,16 @@ mod subject_prompt_tests {
         service.install(Arc::new(FakeHandler { kind: "history.query" }))?;
         service.install(Arc::new(FakeHandler { kind: "wasi.exec" }))?;
         service.install(Arc::new(FakeHandler { kind: "model.child" }))?;
-        let subject = service.subject_installed_prompt_sections();
-        assert_eq!(subject.len(), 2);
-        assert!(subject.iter().any(|section| section.contains("[delegate:history.query:1]")));
-        // The finite-child authoring schema stays visible without its direct
-        // delegation address, which the parser rejects.
-        assert!(subject.iter().any(|section| section.contains("[model.child 定义]")
-            && section.contains("fixture help for model.child")));
-        assert!(!subject.iter().any(|section| section.contains("wasi.exec")));
-        assert!(!subject.iter().any(|section| section.contains("[delegate:model.child:1]")));
-        assert_eq!(service.installed_prompt_sections().len(), 3);
+        use shenko_types::tool::provider_tool_name;
+        let subject = service.offered_tools(None);
+        let names: Vec<_> = subject.iter().map(|tool| tool.name.as_str()).collect();
+        assert_eq!(names, [provider_tool_name("task", "history.query", 1),
+                           provider_tool_name("task", "model.child", 1)]);
+        let grants = [shenko_types::output::ModelChildTool { kind: "wasi.exec".into(), definition_version: 1 }];
+        let child = service.offered_tools(Some(&grants));
+        assert_eq!(child.len(), 1);
+        assert_eq!(child[0].name, provider_tool_name("task", "wasi.exec", 1));
+        assert!(service.offered_tools(Some(&[])).is_empty());
         drop(service);
         drop(store);
         std::fs::remove_dir_all(dir)?;

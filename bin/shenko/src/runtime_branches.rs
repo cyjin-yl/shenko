@@ -292,7 +292,7 @@ mod tests {
             input_plan_ref: plan,
             payload_digest: Digest::blake3(b"frozen request"),
             provider_binding_digest: Digest::blake3(b"original provider binding"),
-            terminal: None,
+            terminal: None, resolved_terminal: None,
             created_commit: parent.committed_at,
         };
         // Real S0 and atomic request ownership precede the durable send marker.

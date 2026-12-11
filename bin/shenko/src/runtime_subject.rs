@@ -31,8 +31,8 @@ fn original_ready(store: &Store, agent: EntityId) -> Result<bool, ShenkoError> {
     }
     let Some(request) = step.active_request_id else { return Ok(false); };
     let Some(attempt) = store.subject_request_attempt(request)? else { return Ok(false); };
-    let Some(terminal) = attempt.terminal else { return Ok(false); };
-    let Some(result_ref) = terminal.result_ref else { return Ok(false); };
+    let Some(terminal) = attempt.latest_terminal() else { return Ok(false); };
+    let Some(result_ref) = terminal.result_ref.as_ref() else { return Ok(false); };
     let result: shenko_broker::request::InferenceResult = serde_json::from_slice(
         &store.cas.read_object(&result_ref.digest)?,
     )?;
@@ -52,6 +52,7 @@ pub(crate) async fn supervise(
     cancel: CancellationToken,
 ) -> Result<(), ShenkoError> {
     let mut last_original_recovery = None;
+    let mut retry_delay = std::time::Duration::from_secs(1);
     loop {
         if cancel.is_cancelled() { return Ok(()); }
         let result = match make() {
@@ -94,6 +95,7 @@ pub(crate) async fn supervise(
         if missing_policy_revision.is_none() && original_ready(&store, agent)?
             && last_original_recovery.as_ref() != Some(&before) {
             last_original_recovery = Some(before);
+            retry_delay = std::time::Duration::from_secs(1);
             continue;
         }
         let (head, step) = store.load_subject(agent)?;
@@ -109,15 +111,26 @@ pub(crate) async fn supervise(
             ..Default::default()
         });
         live.set_subject_blocked(Some(format!(
-            "第 {round} 轮（分支步骤 {}）已暂停。新消息会持久接收，查询与恢复服务仍可用。", step.step_no
+            "第 {round} 轮（分支步骤 {}）暂时无法推进。新消息继续接收，运行时正在核对恢复条件。", step.step_no
         )));
+        let deadline = tokio::time::Instant::now() + retry_delay;
+        let paused = store.open_subject_quiesce(agent)?.is_some();
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),
                 _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {},
             }
+            // A missing context policy waits for the configuration itself to
+            // change; every other blocked state retries on the deadline.
             if missing_policy_revision.is_some_and(|revision| policies.configuration_revision() != revision)
-                || recovery_fingerprint(&store, agent)? != before { break; }
+                || recovery_fingerprint(&store, agent)? != before {
+                retry_delay = std::time::Duration::from_secs(1);
+                break;
+            }
+            if missing_policy_revision.is_none() && !paused && tokio::time::Instant::now() >= deadline {
+                retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(30));
+                break;
+            }
         }
     }
 }

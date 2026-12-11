@@ -22,6 +22,16 @@ use crate::cas::ContentStore;
 use crate::ledger::Ledger;
 use crate::semantic_wait::WaitClock;
 
+/// The nearest deferral of one event on the subject's lineage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PriorDeferral {
+    pub event_id: EntityId,
+    /// Step number of the step that deferred it, when the row carries one.
+    pub step_no: Option<u64>,
+    /// The reason written with the deferral.
+    pub reason: Option<String>,
+}
+
 /// Existing ledger/subject authority, projected without initialization,
 /// migrations, CAS setup, or recovery writes.
 #[derive(Debug, PartialEq, Eq)]
@@ -578,23 +588,7 @@ impl Store {
                 reason: trimmed.to_string(),
             },
         };
-        let bytes = serde_json::to_vec(&new_evidence)?;
-        let evidence_ref = self
-            .cas
-            .seal_object(
-                &bytes,
-                "application/json",
-                "retry_evidence",
-                "subject_retry_evidence",
-                1,
-            )
-            .map_err(|error| ShenkoError::storage(error.to_string()))?
-            .object;
-        let expected_revision = step.record_revision;
-        let mut next = step;
-        next.retry_reason_ref = Some(evidence_ref);
-        next.record_revision = RecordRevision(expected_revision.0 + 1);
-        self.upsert_step(&next, &head, expected_revision)?;
+        let next = self.seal_dispatch_reconciliation(&head, step, new_evidence)?;
         self.journal_runtime_error(
             agent_id,
             crate::RuntimeErrorContext {
@@ -613,6 +607,40 @@ impl Store {
                 }),
             },
         );
+        Ok(next)
+    }
+
+    /// 恢复器在同一 S1 边界核对原 attempt 和外部意图。迟到的确定终局优先采用。
+    pub fn reconcile_interrupted_inference(
+        &self, head: &SubjectBranchHead, step: &SubjectStep, attempt_id: EntityId,
+    ) -> Result<SubjectStep, ShenkoError> {
+        let request_id = step.active_request_id.ok_or_else(|| ShenkoError::conflict("missing interrupted request"))?;
+        let dispatch_lost_ref = step.retry_reason_ref.clone().ok_or_else(|| ShenkoError::conflict("missing dispatch evidence"))?;
+        let evidence = shenko_types::subject::SubjectRetryEvidence { request_id, fact:
+            shenko_types::subject::InferenceRetryFact::RuntimeReconciled { attempt_id, dispatch_lost_ref } };
+        self.seal_dispatch_reconciliation(head, step.clone(), evidence)
+    }
+
+    fn seal_dispatch_reconciliation(
+        &self, head: &SubjectBranchHead, step: SubjectStep, new_evidence: shenko_types::subject::SubjectRetryEvidence,
+    ) -> Result<SubjectStep, ShenkoError> {
+        let bytes = serde_json::to_vec(&new_evidence)?;
+        let evidence_ref = self
+            .cas
+            .seal_object(
+                &bytes,
+                "application/json",
+                "retry_evidence",
+                "subject_retry_evidence",
+                1,
+            )
+            .map_err(|error| ShenkoError::storage(error.to_string()))?
+            .object;
+        let expected_revision = step.record_revision;
+        let mut next = step;
+        next.retry_reason_ref = Some(evidence_ref);
+        next.record_revision = RecordRevision(expected_revision.0 + 1);
+        self.upsert_step(&next, head, expected_revision)?;
         Ok(next)
     }
 
@@ -727,6 +755,7 @@ impl Store {
                 | (AwaitingModel, RetryPending)
                 | (RetryPending, RetryPending)
                 | (RetryPending, AwaitingModel)
+                | (RetryPending, ResultRecorded)
         );
         if !legal
             || previous.record_revision != expected_revision
@@ -783,26 +812,69 @@ impl Store {
                 ));
             }
             let next_obj = step.retry_reason_ref.as_ref().ok_or_else(|| {
-                ShenkoError::conflict("retry reconciliation requires operator_reconciled evidence")
+                ShenkoError::conflict("retry reconciliation requires evidence for the original request")
             })?;
             let next_bytes = self.cas.read_object(&next_obj.digest)?;
             let next_evidence: shenko_types::subject::SubjectRetryEvidence =
                 serde_json::from_slice(&next_bytes)?;
-            let next_is_operator_reconciled = next_bytes.len() as u64 == next_obj.bytes
-                && shenko_types::object::Digest::blake3(&next_bytes) == next_obj.digest
-                && next_evidence.request_id == original_request_id
-                && matches!(
-                    &next_evidence.fact,
-                    shenko_types::subject::InferenceRetryFact::OperatorReconciled { reason }
-                        if !reason.trim().is_empty()
-                );
-            if !next_is_operator_reconciled {
-                return Err(ShenkoError::conflict(
-                    "retry_pending self-transition requires non-empty operator_reconciled evidence for the same request",
-                ));
+            if next_bytes.len() as u64 != next_obj.bytes || Digest::blake3(&next_bytes) != next_obj.digest
+                || !next_evidence.reconciled(Some(original_request_id)) {
+                return Err(ShenkoError::conflict("reconciliation does not bind the original dispatch"));
+            }
+            if !matches!(next_evidence.fact, shenko_types::subject::InferenceRetryFact::OperatorReconciled { .. }
+                | shenko_types::subject::InferenceRetryFact::RuntimeReconciled { .. }) {
+                return Err(ShenkoError::conflict("original dispatch lacks reconciliation evidence"));
+            }
+            if let shenko_types::subject::InferenceRetryFact::RuntimeReconciled { attempt_id, dispatch_lost_ref } = &next_evidence.fact {
+                let attempt = self.read_subject_request_tx(&tx, original_request_id)?
+                    .ok_or_else(|| ShenkoError::conflict("original request attempt missing"))?;
+                let eligible = match (&attempt.state, attempt.latest_terminal()) {
+                    // 旧版本队列关闭时也可能记录 DispatchLost。写事务内的 Armed 行仍未跨越派发边界。
+                    (crate::subject_request::SubjectRequestState::Armed | crate::subject_request::SubjectRequestState::Dispatched, None) => true,
+                    (crate::subject_request::SubjectRequestState::Terminal, Some(terminal)) =>
+                        terminal.outcome.pointer("/termination/kind").and_then(|v| v.as_str()) == Some("unknown")
+                        || terminal.outcome.pointer("/status/rejected/http_status").and_then(|v| v.as_u64()) == Some(400),
+                    _ => false,
+                };
+                let materialized: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM subject_intents WHERE step_id=?1) OR EXISTS(SELECT 1 FROM subject_event_dispositions WHERE step_id=?1) OR EXISTS(SELECT 1 FROM tasks WHERE json_extract(data,'$.created_by_step_id')=?1)",
+                    [step.step_id.to_string()], |row| row.get(0),
+                ).map_err(storage_error)?;
+                if dispatch_lost_ref != prev_obj || attempt.attempt_id != *attempt_id || attempt.agent_id != head.agent_id
+                    || attempt.step_id != step.step_id || Some(&attempt.input_plan_ref) != step.input_plan_ref.as_ref() || !eligible || materialized {
+                    return Err(ShenkoError::conflict("original attempt or step effects changed during inference recovery"));
+                }
             }
         }
-        if step.state == RetryPending || previous.state == RetryPending {
+        if previous.state == AwaitingModel && step.state == RetryPending {
+            let object = step.retry_reason_ref.as_ref().ok_or_else(|| ShenkoError::conflict("missing retry evidence"))?;
+            let fact: shenko_types::subject::SubjectRetryEvidence = serde_json::from_slice(&self.cas.read_object(&object.digest)?)?;
+            if fact.reconciled(previous.active_request_id) { return Err(ShenkoError::conflict("reconciliation requires the original dispatch_lost fact")); }
+        }
+        if previous.state == RetryPending && step.state == AwaitingModel
+            && let Some(id) = previous.active_request_id
+            && let Some(original) = self.read_subject_request_tx(&tx, id)?
+            && original.latest_terminal().is_some_and(|t| t.outcome.pointer("/termination/kind").and_then(|v| v.as_str()) == Some("provider_terminal")
+                && t.outcome["status"] == "success") {
+            return Err(ShenkoError::conflict("original provider terminal arrived before retry admission"));
+        }
+        if previous.state == RetryPending && step.state == ResultRecorded {
+            let request_id = previous.active_request_id.ok_or_else(|| ShenkoError::conflict("late result has no original request"))?;
+            let attempt = self.read_subject_request_tx(&tx, request_id)?.ok_or_else(|| ShenkoError::conflict("late request missing"))?;
+            let terminal = attempt.latest_terminal().filter(|t| t.outcome.pointer("/termination/kind").and_then(|v| v.as_str()) == Some("provider_terminal"))
+                .ok_or_else(|| ShenkoError::conflict("late original has no provider terminal"))?;
+            let raw = terminal.result_ref.as_ref().ok_or_else(|| ShenkoError::conflict("late original missing sealed response"))?;
+            let result: serde_json::Value = serde_json::from_slice(&self.obligation_object_bytes(raw).map_err(|e| ShenkoError::storage(e.to_string()))?)?;
+            let outcome = self.recorded_model_outcome(step)?;
+            if attempt.step_id != step.step_id || attempt.agent_id != head.agent_id || Some(&attempt.input_plan_ref) != step.input_plan_ref.as_ref()
+                || result["request_id"] != serde_json::to_value(request_id)? || result["status"] != "success"
+                || result.pointer("/response/raw_response").and_then(|v| v.as_str()) != Some(outcome.raw_response.as_str())
+                || result.pointer("/response/content").and_then(|v| v.as_str()).map(|v| Digest::blake3(v.as_bytes())) != Some(outcome.result_ref.digest.clone())
+                || result.pointer("/response/stop_reason").and_then(|v| v.as_str()) != Some(outcome.stop_reason.as_str())
+                || (outcome.schema_version == 3 && result.pointer("/response/tool_calls").cloned().unwrap_or_else(|| serde_json::json!([])) != serde_json::to_value(&outcome.tool_calls)?) {
+                return Err(ShenkoError::conflict("late result differs from original terminal receipt"));
+            }
+        } else if step.state == RetryPending || previous.state == RetryPending {
             let evidence_ref = if step.state == RetryPending {
                 &step.retry_reason_ref
             } else {
@@ -863,7 +935,7 @@ impl Store {
         // A recorded model result is a real fact: its sealed text joins the
         // branch raw history in the SAME transaction, even when the protocol
         // rejects it afterwards.
-        if previous.state == SubjectStepState::AwaitingModel
+        if matches!(previous.state, SubjectStepState::AwaitingModel | SubjectStepState::RetryPending)
             && step.state == SubjectStepState::ResultRecorded
         {
             self.append_model_result_fact(&tx, &head, step)?;
@@ -1002,28 +1074,37 @@ impl Store {
         // rejected or incomplete output is never read as accepted work.
         self.append_rejection_fact(&tx, &head, retired, &rejection)?;
         self.recorded_model_outcome(&previous)?;
+        let receipt = self.replace_subject_step(&tx, &mut head, &previous, retired, replacement)?;
+        tx.commit().map_err(storage_error)?;
+        Ok(receipt)
+    }
+
+    pub(crate) fn replace_subject_step(
+        &self, tx: &rusqlite::Transaction<'_>, head: &mut SubjectBranchHead,
+        previous: &SubjectStep, retired: &SubjectStep, replacement: &SubjectStep,
+    ) -> Result<CommitReceipt, ShenkoError> {
+        let expected_revision = head.record_revision;
         head.next_step_id = replacement.step_id;
         head.record_revision = RecordRevision(head.record_revision.0 + 1);
-        validate_step_binding(&head, replacement)?;
-        let seq = self.ledger.allocate_seq(&tx)?;
+        validate_step_binding(head, replacement)?;
+        let seq = self.ledger.allocate_seq(tx)?;
         let commit_ref = CommitRef::new(self.ledger.ledger_id(), seq);
-        update_step(&tx, retired, previous.record_revision, seq.0)?;
+        update_step(tx, retired, previous.record_revision, seq.0)?;
         // A duplicate replacement ID fails the entire transaction, including
         // retirement, so the head can never point at a missing/retired step.
-        insert_step(&tx, replacement, seq.0)?;
+        insert_step(tx, replacement, seq.0)?;
         let changed = tx.execute(
             "UPDATE subject_branch_heads SET next_step_id=?1, record_revision=?2, data=?3, updated_commit_seq=?4
              WHERE agent_id=?5 AND branch_id=?6 AND record_revision=?7 AND next_step_id=?8",
             params![replacement.step_id.to_string(), head.record_revision.0 as i64,
-                serde_json::to_string(&head)?, seq.0 as i64, head.agent_id.to_string(),
-                head.branch_id.0.to_string(), expected_head.record_revision.0 as i64,
+                serde_json::to_string(head)?, seq.0 as i64, head.agent_id.to_string(),
+                head.branch_id.0.to_string(), expected_revision.0 as i64,
                 previous.step_id.to_string()],
         ).map_err(storage_error)?;
         if changed != 1 {
             return Err(ShenkoError::conflict("stale branch head"));
         }
-        self.record_subject_commit(&tx, commit_ref, 3)?;
-        tx.commit().map_err(storage_error)?;
+        self.record_subject_commit(tx, commit_ref, 3)?;
         Ok(self.subject_receipt(
             commit_ref,
             vec![
@@ -1164,7 +1245,8 @@ impl Store {
             return Err(ShenkoError::conflict("S1 requires current recorded result"));
         }
         self.verify_step_objects(step)?;
-        if !self.recorded_model_outcome(step)?.is_complete() {
+        let outcome = self.recorded_model_outcome(step)?;
+        if !outcome.is_complete() {
             return Err(ShenkoError::conflict("S1 requires a complete model result"));
         }
         let decision_ref = step
@@ -1174,7 +1256,7 @@ impl Store {
         let decision: shenko_types::subject::StepDecision =
             serde_json::from_slice(&self.cas.read_object(&decision_ref.digest)?)?;
         if !crate::channel::ADMITTED_DECISION_SCHEMA_VERSIONS.contains(&decision.schema_version)
-            || decision.output.schema_version != crate::channel::OUTPUT_SCHEMA_VERSION
+            || decision.output.schema_version != crate::channel::output_schema_for(&decision.input_plan_ref)
             || decision.output.step_id != step.step_id
             || Some(&decision.output.raw_ref) != step.model_result_ref.as_ref()
             || decision.step_id != step.step_id
@@ -1183,6 +1265,9 @@ impl Store {
             || decision.model_result_ref != step.model_result_ref
         {
             return Err(ShenkoError::conflict("decision/step/successor mismatch"));
+        }
+        if decision.output.schema_version == 6 {
+            self.validate_native_controls(tx, &decision, &outcome)?;
         }
         self.validate_decision_controls(tx, &head, step, &decision)?;
         Ok((head, previous, decision))
@@ -1371,10 +1456,6 @@ impl Store {
             tx, &head, &step, &decision.event_dispositions, seq.0,
         )?;
         self.enqueue_subject_intents(tx, &head, &step, &decision, commit_ref, false)?;
-        // The raw tool call facts of the committed intents are written in the
-        // SAME transaction as the intent rows themselves, so a rolled back S1
-        // leaves neither behind.
-        self.append_committed_intent_facts(tx, &head, &step, &decision)?;
         // The model result is a whole unit of the durable stream journal,
         // bound to its request/attempt identity and committed with the step:
         // a reconnecting UI or recovering consumer reads it back instead of
@@ -1404,6 +1485,7 @@ impl Store {
         // step. It is settled, never left ready and never left blocked.
         self.settle_semantic_wait_intent(tx, &wait_receipt, seq.0)?;
         self.settle_obligation_intents(tx, &obligation_receipts, seq.0)?;
+        self.append_committed_intent_facts(tx, &head, &step, &decision)?;
         // INSERT 的全局 step_id 主键使后继身份冲突导致整笔回滚。
         insert_step(tx, &successor, seq.0)?;
         head.committed_step_no = step.step_no;
@@ -1494,12 +1576,7 @@ impl Store {
         }
         let evidence: shenko_types::subject::SubjectRetryEvidence =
             serde_json::from_slice(&bytes)?;
-        Ok(evidence.request_id == original_request_id
-            && matches!(
-                &evidence.fact,
-                shenko_types::subject::InferenceRetryFact::OperatorReconciled { reason }
-                    if !reason.trim().is_empty()
-            ))
+        Ok(evidence.reconciled(Some(original_request_id)))
     }
 
     /// Validate the authored S1 controls before the decision is durable:
@@ -1794,7 +1871,9 @@ impl Store {
             return Err(ShenkoError::ObjectClosureIncomplete { missing_count: 1 });
         }
         let outcome: shenko_types::subject::SubjectModelOutcome = serde_json::from_slice(&bytes)?;
-        if outcome.schema_version != 2
+        if !matches!(outcome.schema_version, 2 | 3)
+            || (outcome.schema_version == 3) != step.input_plan_ref.as_ref().is_some_and(|plan| plan.codec.name == "subject_step_input" && plan.codec.major >= 17)
+            || (outcome.schema_version == 2 && !outcome.tool_calls.is_empty())
             || Some(outcome.request_id) != step.active_request_id
             || Some(&outcome.result_ref) != step.model_result_ref.as_ref()
         {
@@ -1816,13 +1895,8 @@ impl Store {
         .into_iter()
         .flatten()
         {
-            let bytes = self.cas.read_object(&object.digest)?;
-            if object.locator.is_empty()
-                || bytes.len() as u64 != object.bytes
-                || shenko_types::object::Digest::blake3(&bytes) != object.digest
-            {
-                return Err(ShenkoError::ObjectClosureIncomplete { missing_count: 1 });
-            }
+            if object.locator.is_empty() { return Err(ShenkoError::ObjectClosureIncomplete { missing_count: 1 }); }
+            self.cas.verified_object_path(object)?;
         }
         Ok(())
     }
@@ -1916,6 +1990,55 @@ impl Store {
                 ShenkoError::storage("committed disposition has no authoritative step commit")
             }),
         }
+    }
+
+    /// The nearest deferral recorded on this lineage for each named event:
+    /// the step that deferred it and the reason it gave. A deferred event
+    /// comes back looking exactly like new input; this is what lets the
+    /// subject be told it has seen it before.
+    pub fn prior_deferrals(
+        &self,
+        agent_id: EntityId,
+        event_ids: &[EntityId],
+    ) -> Result<Vec<PriorDeferral>, ShenkoError> {
+        let conn = self.ledger.conn.lock();
+        let mut stmt = conn
+            .prepare_cached(
+                "WITH RECURSIVE lineage(branch_id, depth) AS (
+                 SELECT h.branch_id, 0 FROM subject_branch_heads h WHERE h.agent_id=?1
+                 UNION ALL
+                 SELECT f.parent_branch_id, l.depth + 1
+                 FROM subject_branch_forks f
+                 JOIN lineage l ON f.branch_id = l.branch_id
+                 WHERE l.depth < 64
+             )
+             SELECT json_extract(s.data,'$.step_no'), json_extract(d.disposition,'$.reason')
+             FROM subject_event_dispositions d
+             JOIN lineage l ON l.branch_id=d.branch_id
+             JOIN subject_steps s ON s.step_id=d.step_id
+             WHERE d.event_id=?2
+               AND (d.disposition='\"deferred\"'
+                    OR json_extract(d.disposition,'$.disposition')='deferred')
+             ORDER BY l.depth ASC LIMIT 1",
+            )
+            .map_err(storage_error)?;
+        let mut found = Vec::new();
+        for event_id in event_ids {
+            let row = stmt
+                .query_row(params![agent_id.to_string(), event_id.to_string()], |row| {
+                    Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<String>>(1)?))
+                })
+                .optional()
+                .map_err(storage_error)?;
+            if let Some((step_no, reason)) = row {
+                found.push(PriorDeferral {
+                    event_id: *event_id,
+                    step_no: step_no.and_then(|n| u64::try_from(n).ok()),
+                    reason,
+                });
+            }
+        }
+        Ok(found)
     }
 
     pub fn get_step(
@@ -2095,7 +2218,7 @@ pub fn configure_sqlite(conn: &Connection) -> Result<()> {
 /// 15 adds a frozen child-provider routing table. Older plans have no table
 /// semantics and continue only through their original provider binding.
 pub(crate) fn admitted_input_plan_schema(version: Option<u64>) -> bool {
-    matches!(version, Some(12..=16))
+    matches!(version, Some(12..=18))
 }
 
 pub(crate) fn storage_error(error: impl std::fmt::Display) -> ShenkoError {

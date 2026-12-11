@@ -30,6 +30,11 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         -- event alone; the primary key leads with branch_id.
         CREATE INDEX IF NOT EXISTS idx_subject_event_dispositions_event
             ON subject_event_dispositions(event_id);
+        -- The pending-input page seeks live deferrals per lineage branch.
+        CREATE INDEX IF NOT EXISTS idx_subject_event_dispositions_deferred
+            ON subject_event_dispositions(branch_id, event_id)
+            WHERE (disposition='\"deferred\"' OR CASE WHEN json_valid(disposition)
+                THEN json_extract(disposition,'$.disposition') END='deferred');
     ",
     )?;
 
@@ -59,8 +64,10 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::context_windows::CONTEXT_WINDOWS_SCHEMA)?;
     ensure_column(conn, "context_window_scopes", "profile_digest", "TEXT")?;
     // Local per-request context preparation accounting. Additive and separate
-    // from immutable S0/S1 records; reopen reads the same bounded retry count.
+    // from immutable S0/S1 records; reopen reads the last admitted capacity.
     conn.execute_batch(crate::context_recompaction::CONTEXT_RECOMPACTION_SCHEMA)?;
+    ensure_column(conn, "subject_context_recompactions", "history_cap", "INTEGER")?;
+    ensure_column(conn, "subject_context_recompactions", "source_window", "TEXT")?;
     // Additive human-readable task title column preserving all existing task rows.
     ensure_column(conn, "tasks", "title", "TEXT")?;
     // Branch-journaled working notes: additive revision log.
@@ -132,6 +139,13 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     // policies, decisions, the single-writer pacer and attempt ledger. All
     // writes happen inside the shared IMMEDIATE mutation line.
     conn.execute_batch(crate::quota::QUOTA_SCHEMA)?;
+    // Local, rebuildable period evidence: the provider-terminal end of an
+    // attempt (mirrored from its JSON for indexed reads) and the fixed-period
+    // ends providers announced. Additive; the migration rewrites no row. It
+    // records which attempts predate end recording; the store later gives
+    // them only the ends their durable provider-terminal evidence proves.
+    ensure_column(conn, "quota_attempts", "ended_by_ns", "INTEGER")?;
+    conn.execute_batch(crate::quota::QUOTA_PERIOD_SCHEMA)?;
     // Durable browser input submission bindings. Additive,
     // never rewrites the original event or its admission fact.
     conn.execute_batch(crate::web_input::WEB_INPUT_SCHEMA)?;
@@ -1042,6 +1056,9 @@ CREATE TABLE IF NOT EXISTS inbox_events (
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_agent ON inbox_events(agent_id, consumed, created_at);
+-- 同一主体的有效渠道原件按隐式 rowid 排列，实时订阅只读末行。
+CREATE INDEX IF NOT EXISTS idx_channel_inbox_arrivals ON inbox_events(agent_id)
+    WHERE kind IN ('message','media_priority') AND json_type(data,'$.payload.reply_target')='object';
 "#;
 
 /// Memory-v2 tables: durable intent queue and supporting indexes.

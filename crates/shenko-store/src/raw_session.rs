@@ -296,16 +296,31 @@ pub(super) const PENDING_INBOX_ELIGIBLE: &str = "WITH RECURSIVE
                  JOIN lineage l ON f.branch_id = l.branch_id
                  WHERE l.depth < 64
              ),
+             -- Only three kinds of original can be on the page: unconsumed
+             -- ones, a retiring batch handed back in ?3, and ones whose
+             -- nearest lineage disposition is a deferral. Seek exactly those,
+             -- then resolve each one's nearest disposition, instead of
+             -- joining the whole inbox to every disposition on every pass.
+             candidates(event_id) AS (
+                 SELECT i.event_id FROM inbox_events i INDEXED BY idx_inbox_agent
+                 WHERE i.agent_id=?1 AND i.consumed=0
+                 UNION
+                 SELECT value FROM json_each(?3)
+                 UNION
+                 SELECT d.event_id FROM lineage l
+                 JOIN subject_event_dispositions d ON d.branch_id=l.branch_id
+                 WHERE (d.disposition='\"deferred\"' OR CASE WHEN json_valid(d.disposition)
+                     THEN json_extract(d.disposition,'$.disposition') END='deferred')
+             ),
              effective_disp AS (
-                 SELECT d.event_id, d.disposition, d.commit_seq
-                 FROM subject_event_dispositions d
-                 JOIN lineage l ON l.branch_id = d.branch_id
-                 WHERE l.depth = (
-                     SELECT MIN(l2.depth)
-                     FROM subject_event_dispositions d2
-                     JOIN lineage l2 ON l2.branch_id = d2.branch_id
-                     WHERE d2.event_id = d.event_id
-                 )
+                 SELECT c.event_id,
+                     (SELECT d.disposition FROM lineage l
+                      JOIN subject_event_dispositions d ON d.branch_id=l.branch_id AND d.event_id=c.event_id
+                      ORDER BY l.depth LIMIT 1) AS disposition,
+                     (SELECT d.commit_seq FROM lineage l
+                      JOIN subject_event_dispositions d ON d.branch_id=l.branch_id AND d.event_id=c.event_id
+                      ORDER BY l.depth LIMIT 1) AS commit_seq
+                 FROM candidates c
              ),
              attention AS (
                  SELECT state,sources,review_after,phase,tasks,penetration FROM subject_attention_policies
@@ -316,7 +331,7 @@ pub(super) const PENDING_INBOX_ELIGIBLE: &str = "WITH RECURSIVE
                                    OR (i.kind='system_event' AND i.source IN ('subject-attention','model-child')))
                              AND d.disposition IS NULL
                              THEN 0 ELSE 1 END AS priority
-                 FROM inbox_events i LEFT JOIN effective_disp d ON d.event_id=i.event_id
+                 FROM effective_disp d CROSS JOIN inbox_events i ON i.event_id=d.event_id
              WHERE i.agent_id=?1
                AND (i.kind<>'system_event' OR i.source<>'commit-authority')
                AND NOT (i.kind='system_event' AND i.source='model-child' AND EXISTS (
@@ -412,6 +427,43 @@ pub fn control_rejection_feedback(rejection: &ControlOutputRejection) -> String 
         "运行时控制协议拒绝：{} {}。此结果的全部动作均未接纳，输入事件仍待处理。{}",
         rejection.error.code, rejection.error.details, continuation,
     )
+}
+
+/// 由原 S0 和终局重建 R0 纠错尾部，准备方与事务校验方共享这份投影。
+pub fn control_correction_messages(
+    outcome: &shenko_types::subject::SubjectModelOutcome, visible: &str,
+    native_tools: bool, native_reasoning: bool, rejection: &ControlOutputRejection,
+) -> Vec<serde_json::Value> {
+    use serde_json::{Value, json};
+    let feedback = control_rejection_feedback(rejection);
+    let reasoning = native_reasoning.then(|| outcome.chat_reasoning_for_result(visible)).flatten();
+    let mut parts = Vec::new();
+    if let Some(text) = &reasoning { parts.push(json!({"type":"thinking","text":text})); }
+    if reasoning.is_none() || !visible.is_empty() && visible.trim().is_empty() {
+        parts.push(json!({"type":"text","text":visible}));
+    }
+    let mut results = Vec::new();
+    if native_tools && !outcome.tool_calls.is_empty() {
+        let mut ids = std::collections::HashSet::new();
+        if outcome.tool_calls.iter().all(|call| !call.id.trim().is_empty() && ids.insert(&call.id) && !call.name.is_empty()) {
+            for call in &outcome.tool_calls {
+                let args = serde_json::from_str::<Value>(&call.arguments).unwrap_or_else(|_| Value::String(call.arguments.clone()));
+                parts.push(json!({"type":"tool_call","id":call.id,"name":call.name,"arguments":args}));
+                results.push(json!({"role":"tool","parts":[{"type":"tool_result","tool_call_id":call.id,
+                    "tool_name":call.name,"content":feedback,"is_error":true}]}));
+            }
+        } else {
+            // 缺失或重复的原始身份无法配对。把原始序列作为已拒绝的事实交回，禁止构造替代 ID。
+            results.push(json!({"role":"user","parts":[{"type":"text","text":json!({
+                "rejected_provider_calls":outcome.tool_calls,"reason":feedback}).to_string()}]}));
+        }
+    }
+    if results.is_empty() {
+        results.push(json!({"role":"user","parts":[{"type":"text","text":feedback}]}));
+    }
+    let mut messages = vec![json!({"role":"assistant","parts":parts})];
+    messages.extend(results);
+    messages
 }
 
 /// The conversation role of a raw fact.
@@ -861,7 +913,34 @@ impl Store {
         ).optional().map_err(storage_error)?;
         let Some(branch) = branch else { return Ok(None); };
         let branch = branch.parse().map_err(storage_error)?;
-        for (scope, lower, upper) in crate::subject_branches::history_segments(&conn, branch, 0, i64::MAX)? {
+        Self::first_input_through(&conn, branch, source_event_id, i64::MAX)
+    }
+
+    /// 只读取这次 S0 之前在该分支实际呈现过的原件。读历史不会重新投递它。
+    pub fn input_in_frozen_history(&self, source: &SubjectContextRef, id: EntityId)
+        -> Result<Option<shenko_types::inbox::InboxEvent>, ShenkoError>
+    {
+        Self::input_in_frozen_history_on(&self.ledger.conn.lock(), source, id)
+    }
+
+    pub(crate) fn input_in_frozen_history_on(conn: &rusqlite::Connection, source: &SubjectContextRef, id: EntityId)
+        -> Result<Option<shenko_types::inbox::InboxEvent>, ShenkoError>
+    {
+        let Some(leaf) = source.leaf_seq else { return Ok(None); };
+        let through = i64::try_from(leaf).map_err(storage_error)?;
+        let Some(raw) = Self::first_input_through(conn, source.scope_id, id, through)? else { return Ok(None); };
+        if raw.event_type != "user" { return Ok(None); }
+        #[derive(serde::Deserialize)]
+        struct Original { inbox_event: shenko_types::inbox::InboxEvent }
+        let Original { inbox_event } = serde_json::from_str(&raw.data)?;
+        if inbox_event.event_id != id { return Err(ShenkoError::conflict("历史原件与来源事件不符")); }
+        Ok(Some(inbox_event))
+    }
+
+    fn first_input_through(conn: &rusqlite::Connection, branch: EntityId, source_event_id: EntityId, through: i64)
+        -> Result<Option<StoredSessionEvent>, ShenkoError>
+    {
+        for (scope, lower, upper) in crate::subject_branches::history_segments(conn, branch, 0, through)? {
             let raw_id: Option<String> = conn.query_row(
                 "SELECT raw_event_id FROM subject_raw_inputs
                  WHERE session_id=?1 AND source_event_id=?2 AND seq BETWEEN ?3 AND ?4
@@ -870,7 +949,7 @@ impl Store {
             ).optional().map_err(storage_error)?;
             if let Some(raw_id) = raw_id {
                 let id = raw_id.parse().map_err(storage_error)?;
-                return read_session_event(&conn, id)?.map(Some).ok_or_else(||
+                return read_session_event(conn, id)?.map(Some).ok_or_else(||
                     ShenkoError::conflict("staged input original raw row missing"));
             }
         }
@@ -985,8 +1064,13 @@ impl Store {
         let leaf = crate::subject_branches::history_leaf_conn(tx, context.scope_id)?;
         let leaf = leaf.map(u64::try_from).transpose()
             .map_err(|error| ShenkoError::storage(error.to_string()))?;
-        let window: Option<(String, i64, String)> = tx.query_row(
-            "SELECT window_id, generation, body FROM context_windows WHERE scope_id = ?1
+        // Only the head's model generation is needed here: extract it in SQL
+        // instead of decoding the whole (potentially large) window body.
+        let window: Option<(String, i64, Option<i64>)> = tx.query_row(
+            "SELECT window_id, generation,
+                    CASE WHEN json_type(body,'$.model_generation')='integer'
+                         THEN json_extract(body,'$.model_generation') END
+             FROM context_windows WHERE scope_id = ?1
              ORDER BY generation DESC LIMIT 1",
             params![context.scope_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).optional().map_err(storage_error)?;
@@ -998,9 +1082,8 @@ impl Store {
             input.pointer("/context/profile_digest").cloned()
                 .ok_or_else(|| ShenkoError::conflict("S0 context profile missing"))?
         )?;
-        let window = window.map(|(id, generation, body)| -> Result<(String, i64, u64), ShenkoError> {
-            let body: serde_json::Value = serde_json::from_str(&body)?;
-            let model_generation = body.get("model_generation").and_then(serde_json::Value::as_u64)
+        let window = window.map(|(id, generation, model_generation)| -> Result<(String, i64, u64), ShenkoError> {
+            let model_generation = model_generation.and_then(|value| u64::try_from(value).ok())
                 .ok_or_else(|| ShenkoError::conflict("S0 window model generation missing"))?;
             Ok((id, generation, model_generation))
         }).transpose()?;
@@ -1498,6 +1581,12 @@ impl Store {
         Ok(fact)
     }
 
+    /// 按请求限定的动作身份读取原始调用。阶段输入还必须能从本分支的固定历史前缀看到它。
+    pub fn subject_native_call(&self, branch: EntityId, action: EntityId) -> Result<Option<serde_json::Value>, ShenkoError> {
+        let id = EntityId::derived("shenko.native-call-fact.v1", action.0.as_bytes());
+        self.branch_history_event(branch, id)?.map(|row| serde_json::from_str(&row.data).map_err(ShenkoError::from)).transpose()
+    }
+
     /// Capture a real local-memory or publication receipt in its effect's
     /// transaction. Native-child T2 arrives through its durable inbox result.
     pub(crate) fn append_intent_result_fact(
@@ -1515,11 +1604,24 @@ impl Store {
         let scope: EntityId = scope.parse().map_err(|error| ShenkoError::storage(format!("bad raw scope: {error}")))?;
         let agent: EntityId = agent.parse().map_err(|error| ShenkoError::storage(format!("bad raw agent: {error}")))?;
         ensure_raw_session(tx, scope, agent, &raw_session_data(agent, &BranchId(scope.0)))?;
-        let data = serde_json::json!({
+        let mut data = serde_json::json!({
             "v":1, "text":evidence.to_string(), "call_id":intent_id.to_string(),
             "intent_id":intent_id.to_string(), "source":"subject_intent_receipt",
             "evidence":evidence,
         });
+        let id = EntityId::derived("shenko.native-call-fact.v1", intent_id.0.as_bytes());
+        if let Some(row) = read_session_event(tx, id)? {
+            let call: serde_json::Value = serde_json::from_str(&row.data)?;
+            if row.session_id != scope || row.event_type != "tool_call" || call["intent_id"] != serde_json::json!(intent_id) {
+                return Err(ShenkoError::conflict("receipt differs from its native call"));
+            }
+            for field in ["native_exchange", "call_id", "tool"] { data[field] = call[field].clone(); }
+            data["is_error"] = serde_json::json!(match evidence["kind"].as_str() {
+                Some("memory_receipt") => evidence["outcome"] != "committed",
+                Some("publication_receipt") => evidence.pointer("/operation/outcome").and_then(|v| v.as_str()) != Some("succeeded"),
+                _ => true,
+            });
+        }
         append_identified_fact(tx, scope, fact_id, "tool_result", serde_json::to_string(&data)?)?;
         Ok(())
     }
@@ -1664,6 +1766,46 @@ impl Store {
             head.agent_id,
             &raw_session_data(head.agent_id, &head.branch_id),
         )?;
+        if decision.output.schema_version == 6 {
+            use shenko_types::output::OutputAction;
+            let request = step.active_request_id.ok_or_else(|| ShenkoError::conflict("missing provider request identity"))?;
+            for control in &decision.output.controls {
+                let call = control.tool_call.as_ref().ok_or_else(|| ShenkoError::conflict("missing native tool call"))?;
+                let action = control.action_id;
+                let key = serde_json::json!({"step_id":step.step_id, "request_id":request, "action_id":action});
+                let mut row = serde_json::json!({"v":1,"source":"subject_step", "text":call.arguments,
+                    "step_id":step.step_id, "intent_id":action, "call_id":call.id, "tool":call.name,
+                    "args_ref":step.decision_ref.as_ref().map(|r| r.digest.to_string()), "native_exchange":key});
+                let id = EntityId::derived("shenko.native-call-fact.v1", action.0.as_bytes());
+                append_identified_fact(tx, session_id, id, "tool_call", serde_json::to_string(&row)?)?;
+                let receipt = match &control.action {
+                    OutputAction::Delegate { .. } | OutputAction::DelegateModel { .. } | OutputAction::Reply { .. }
+                    | OutputAction::Remember { .. } => continue,
+                    OutputAction::ToolError { reason } => serde_json::json!({"status":"rejected", "reason":reason}),
+                    OutputAction::Dispose { spec } => serde_json::json!({"commit":step.commit_ref, "disposition":decision.event_dispositions.iter().find(|d| d.event_id == spec.event_id)}),
+                    OutputAction::Identity { .. } => {
+                        let data: String = tx.query_row("SELECT data FROM subject_identity_receipts WHERE step_id=?1", [step.step_id.to_string()], |r| r.get(0)).map_err(storage_error)?;
+                        serde_json::from_str(&data)?
+                    }
+                    OutputAction::SemanticWait { .. } | OutputAction::ObligationTerminal { .. }
+                    | OutputAction::Dialogue { .. } | OutputAction::Policy { .. } | OutputAction::Participation { .. } => {
+                        let (state, reference): (String, Option<String>) = tx.query_row("SELECT state,result_ref FROM subject_intents WHERE intent_id=?1", [action.to_string()], |r| Ok((r.get(0)?, r.get(1)?))).map_err(storage_error)?;
+                        serde_json::json!({"status":state,"receipt":reference.map(|s| serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s)))})
+                    }
+                    _ => serde_json::json!({"status":"decision_committed", "commit":step.commit_ref, "decision_ref":step.decision_ref, "action":control.action}),
+                };
+                row["text"] = receipt.to_string().into();
+                row["evidence"] = receipt;
+                let failed = matches!(control.action, OutputAction::ToolError { .. })
+                    || matches!(row["evidence"]["status"].as_str(), Some("blocked" | "unknown"))
+                    || row.pointer("/evidence/outcome/kind").is_some_and(|v| v == "conflict")
+                    || row.pointer("/evidence/receipt/outcome/outcome").is_some_and(|v| v == "rejected");
+                row["is_error"] = failed.into();
+                let id = EntityId::derived("shenko.native-decision-result.v1", action.0.as_bytes());
+                append_identified_fact(tx, session_id, id, "tool_result", serde_json::to_string(&row)?)?;
+            }
+            return Ok(());
+        }
         // The sealed decision carries the arguments of every committed intent.
         let args_ref = step
             .decision_ref
@@ -1709,5 +1851,36 @@ impl Store {
         // original control is already in the recorded assistant result; S1
         // stores the outcome in the typed wait receipt and intent rows.
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pending_page_plan {
+    /// The pending page seeks its candidates: consumed history and settled
+    /// dispositions are never scanned to find the few live inputs.
+    #[test]
+    fn pending_page_seeks_only_live_candidates() {
+        let dir = std::env::temp_dir().join(format!("shenko-pending-plan-{}", shenko_types::ids::EntityId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        drop(crate::Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap());
+        let conn = rusqlite::Connection::open(dir.join("shenko.db")).unwrap();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}{} SELECT * FROM page", super::PENDING_INBOX_ELIGIBLE, super::PENDING_INBOX_PAGE_SUFFIX))
+            .unwrap();
+        let plan = stmt
+            .query_map(rusqlite::params!["a", "2026-01-01T00:00:00Z", "[]", 8], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let scans: Vec<_> = plan.iter()
+            .filter(|line| line.starts_with("SCAN") && (line.contains(" i") || line.contains(" d"))
+                && !line.contains("idx_subject_event_dispositions_deferred"))
+            .collect();
+        assert!(scans.is_empty(), "pending page scans history: {plan:#?}");
+        // The inbox is only ever reached by its unconsumed prefix or by an
+        // individual candidate's identity.
+        assert!(plan.iter().filter(|line| line.contains("SEARCH i ")).all(|line|
+            line.contains("idx_inbox_agent (agent_id=? AND consumed=?)") || line.contains("(event_id=?)")), "{plan:#?}");
+        assert!(plan.iter().any(|line| line.contains("idx_subject_event_dispositions_deferred")), "{plan:#?}");
     }
 }

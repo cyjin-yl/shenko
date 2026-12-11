@@ -69,10 +69,16 @@ pub(crate) const LEGACY_DECISION_SCHEMA_VERSION: u32 = 7;
 /// The version of the sealed parsed-output record this Store accepts.
 pub const OUTPUT_SCHEMA_VERSION: u32 = 5;
 
+pub(crate) fn output_schema_for(plan: &shenko_types::object::ObjectRef) -> u32 {
+    if plan.codec.name == "subject_step_input" && matches!(plan.codec.major, 17 | 18) { 6 } else { OUTPUT_SCHEMA_VERSION }
+}
+
 /// The contract of the generic channel publication operation.
 ///
 /// It is channel-agnostic on purpose: the platform action, its parameters and
 /// its acceptance predicate live in the plugin's operation contract.
+pub(crate) const PARTICIPATION_CONTRACT: &str = "subject.participation/v1";
+
 pub const CHANNEL_PUBLISH_CONTRACT: &str = "shenko.channel/publish/2";
 
 /// The channel fact kinds the runtime records.
@@ -287,13 +293,24 @@ impl Store {
             .collect()
     }
 
+    /// 当前分支继承的参与约定。祖先只读到建立分支时已经提交的步骤。
+    pub fn listening_conversations(&self, agent: EntityId, branch: EntityId) -> Result<Vec<shenko_types::subject::PolicyIntent>> {
+        listening_conversations(&self.ledger.conn.lock(), agent, branch)
+    }
+
     /// The committed publications the channel runtime may dispatch.
+    /// A legacy `ready` row that already owns an operation is not dispatchable;
+    /// it stays out of this index for operation reconciliation instead.
     pub fn ready_publications(&self, limit: usize) -> Result<Vec<PublicationIntent>> {
         let conn = self.ledger.conn.lock();
         let mut statement = conn.prepare("SELECT i.payload FROM subject_intents i
             JOIN subject_steps s ON s.step_id=i.step_id
             JOIN subject_branch_heads h ON h.agent_id=i.agent_id AND h.branch_id=s.branch_id
-            WHERE i.kind='publication' AND i.state='ready' ORDER BY i.created_seq,i.intent_id LIMIT ?1")?;
+            WHERE i.kind='publication' AND i.state='ready'
+              AND NOT EXISTS (
+                  SELECT 1 FROM operations o WHERE o.operation_id=i.intent_id
+              )
+            ORDER BY i.created_seq,i.intent_id LIMIT ?1")?;
         let rows = statement.query_map([i64::try_from(limit)?], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter().map(|data| Ok(serde_json::from_str(&data)?)).collect()
@@ -645,6 +662,19 @@ impl Store {
                 ),
             });
         }
+        let listening = listening_conversations(tx, task.agent_id, EntityId(head.branch_id.0))?;
+        if !listening.is_empty() {
+            let payload: String = tx.query_row("SELECT payload FROM subject_intents WHERE intent_id=?1", [intent_id.to_string()], |row| row.get(0))?;
+            let publication: PublicationIntent = serde_json::from_str(&payload)?;
+            let t = &publication.target;
+            for policy in listening {
+                if let shenko_types::subject::PolicyKind::Participation { spec, target } = policy.kind
+                    && target.channel == t.channel && (t.account.is_empty() || target.account == t.account)
+                    && target.tenant == t.tenant && target.kind == t.kind && target.id == t.id {
+                    return Ok(PublicationAdmission::Undispatchable { kind: "listening", reason: format!("此会话的停发约定仍有效，来源事件 {}，决定 {}", spec.event_id, policy.intent_id) });
+                }
+            }
+        }
         Ok(PublicationAdmission::Arm {
             task,
             authoring_step,
@@ -711,20 +741,37 @@ impl Store {
         Ok(())
     }
 
-    /// Refuse a publication that no installed channel serves.
+    /// 没有已安装通道能够承接的 publication 的持久证据。
+    /// Store 结算与模型行为验收共用此函数，避免评测文字与主体读取的事实漂移。
+    pub fn publication_refusal_evidence(reason: &str) -> serde_json::Value {
+        serde_json::json!({
+            "kind": "publication_refused",
+            "reason": reason,
+            "dispatched": false,
+            "effect_status": "none",
+        })
+    }
+
+    /// 主体为被拒绝 publication 读取的完整 tool-result fact。
+    /// 内层 detail 同时是封存的 outcome 对象。
+    pub fn publication_refusal_fact(detail: &serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "kind": "publication_refused",
+            "dispatched": false,
+            "detail": detail,
+        })
+    }
+
+    /// 拒绝没有已安装通道承接的 publication。
     ///
-    /// Nothing was dispatched: the effect is `none` and the failure is
-    /// durable. The intent stays visible as blocked instead of spinning in
-    /// the ready index, and the runtime keeps running.
+    /// 此路径确认没有派发：效果为 `none`，失败持久化。intent 保持 blocked
+    /// 可见，不再于 ready 索引里空转，运行时继续执行。legacy/恢复出来的
+    /// `ready` 行若已经拥有 operation，则 strict 调用返回错误并保留原状：
+    /// 在完成对账前，其外部效果仍为 Unknown，与 T1 admission 的判断一致。
     pub fn refuse_publication(&self, intent_id: EntityId, reason: &str) -> Result<()> {
         self.refuse_publication_detail(
             intent_id,
-            serde_json::json!({
-                "kind": "publication_refused",
-                "reason": reason,
-                "dispatched": false,
-                "effect_status": "none",
-            }),
+            Self::publication_refusal_evidence(reason),
             true,
         )?;
         Ok(())
@@ -744,6 +791,32 @@ impl Store {
         detail: serde_json::Value,
         strict: bool,
     ) -> Result<bool> {
+        let revision = {
+            let conn = self.ledger.conn.lock();
+            let row: Option<(String, u64, bool)> = conn.query_row(
+                "SELECT state,revision,EXISTS(
+                     SELECT 1 FROM operations WHERE operation_id=subject_intents.intent_id
+                 ) FROM subject_intents WHERE intent_id=?1 AND kind='publication'",
+                [intent_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).optional()?;
+            let Some((state, revision, owns_operation)) = row else { ensure!(!strict, "publication missing"); return Ok(false); };
+            if state != "ready" { ensure!(!strict, "publication is not ready: {state}"); return Ok(false); }
+            // `ready + operation` 是 legacy/恢复形态，不能证明消息没有发出。
+            // 在对账前保留原状，不写入错误的 `dispatched=false` 结论；strict
+            // 调用必须显式失败，不能把“未拒绝”误报成“已拒绝”。
+            if owns_operation {
+                ensure!(
+                    !strict,
+                    "publication already owns an operation; reconcile before refusing it as never dispatched"
+                );
+                return Ok(false);
+            }
+            let task = crate::child::read_task(&conn, intent_id)?.context("publication task missing")?;
+            let head_data: String = conn.query_row("SELECT data FROM subject_branch_heads WHERE agent_id=?1",
+                [task.agent_id.to_string()], |row| row.get(0))?;
+            let head: shenko_types::subject::SubjectBranchHead = serde_json::from_str(&head_data)?;
+            if !crate::child::task_in_current_branch(&conn, &task, &head)? { return Ok(false); }
+            revision
+        };
         let object = self
             .cas
             .seal_object(
@@ -754,20 +827,6 @@ impl Store {
                 1,
             )?
             .object;
-        let revision = {
-            let conn = self.ledger.conn.lock();
-            let row: Option<(String, u64)> = conn.query_row(
-                "SELECT state,revision FROM subject_intents WHERE intent_id=?1 AND kind='publication'",
-                [intent_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
-            let Some((state, revision)) = row else { ensure!(!strict, "publication missing"); return Ok(false); };
-            if state != "ready" { ensure!(!strict, "publication is not ready: {state}"); return Ok(false); }
-            let task = crate::child::read_task(&conn, intent_id)?.context("publication task missing")?;
-            let head_data: String = conn.query_row("SELECT data FROM subject_branch_heads WHERE agent_id=?1",
-                [task.agent_id.to_string()], |row| row.get(0))?;
-            let head: shenko_types::subject::SubjectBranchHead = serde_json::from_str(&head_data)?;
-            if !crate::child::task_in_current_branch(&conn, &task, &head)? { return Ok(false); }
-            revision
-        };
         let (head, mut position) = self.task_admission_position(intent_id,
             format!("publication/{intent_id}/refuse/{revision}"))?;
         if position.expected_tasks.first().is_some_and(|task| task.is_terminal()) {
@@ -783,15 +842,31 @@ impl Store {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 authority.check(&tx, self.capabilities.incarnation, None)?;
                 self.check_dispatch_owner(&tx)?;
-                let state: Option<String> = tx
+                let Some((state, owns_operation)) = tx
                     .query_row(
-                        "SELECT state FROM subject_intents WHERE intent_id=?1 AND kind='publication'",
+                        "SELECT state,EXISTS(
+                         SELECT 1 FROM operations WHERE operation_id=subject_intents.intent_id
+                         ) FROM subject_intents WHERE intent_id=?1 AND kind='publication'",
                         [intent_id.to_string()],
-                        |row| row.get(0),
+                        |row| Ok((row.get::<_, Option<String>>(0)?, row.get(1)?)),
                     )
-                    .optional()?;
+                    .optional()?
+                else {
+                    ensure!(!strict, "publication missing");
+                    tx.commit()?;
+                    return Ok(false);
+                };
                 if state.as_deref() != Some("ready") {
                     ensure!(!strict, "publication is not ready: {state:?}");
+                    tx.commit()?;
+                    return Ok(false);
+                }
+                // 写事务内再次检查：legacy/恢复 operation 可能在初读后出现。
+                if owns_operation {
+                    ensure!(
+                        !strict,
+                        "publication already owns an operation; reconcile before refusing it as never dispatched"
+                    );
                     tx.commit()?;
                     return Ok(false);
                 }
@@ -809,6 +884,15 @@ impl Store {
                         seq.0 as i64,
                         object.locator.clone(),
                     ],
+                )?;
+                // The subject reads the reason in its own history: without
+                // this fact a refused reply showed only as an unexplained
+                // status, and the reason lived only in the operator's view.
+                self.append_intent_result_fact(
+                    &tx,
+                    intent_id,
+                    EntityId::new(),
+                    &Self::publication_refusal_fact(&detail),
                 )?;
                 let task: Option<String> = tx
                     .query_row(
@@ -840,6 +924,9 @@ impl Store {
                         )?;
                     }
                 }
+                self.append_intent_result_fact(&tx, intent_id,
+                    EntityId::derived("shenko.publication-refused.v1", intent_id.0.as_bytes()),
+                    &serde_json::json!({"kind":"publication_never_dispatched","dispatched":false,"effect_status":"none","receipt":object}))?;
                 authority.record_admission(&tx, commit)?;
                 self.intent_log(&tx, commit)?;
                 tx.commit()?;
@@ -1206,7 +1293,7 @@ impl Store {
                         let receipt: Option<(String, String)> = tx.query_row(
                             "SELECT receipt_id,data FROM evidence_receipts WHERE operation_id=?1
                             ORDER BY updated_commit_seq DESC LIMIT 1", [&id],
-                           |row| Ok((row.get(0)?, row.get(1)?)),
+                            |row| Ok((row.get(0)?, row.get(1)?)),
                         ).optional()?;
                         if let Some((receipt_id, receipt)) = receipt {
                             self.append_intent_result_fact(
@@ -1215,7 +1302,7 @@ impl Store {
                                 receipt_id.parse()?,
                                 &serde_json::json!({"kind":"publication_receipt", "operation":operation,
                                     "receipt":serde_json::from_str::<serde_json::Value>(&receipt)?}),
-                    )?;
+                            )?;
                         }
                     }
                 }
@@ -1233,6 +1320,29 @@ impl Store {
             },
         )
     }
+}
+
+/// 按分支可见的已提交决定恢复每个会话的参与状态。
+fn listening_conversations(conn: &rusqlite::Connection, agent: EntityId, branch: EntityId) -> Result<Vec<shenko_types::subject::PolicyIntent>> {
+    use shenko_types::{output::ParticipationState, subject::{PolicyIntent, PolicyKind}};
+    let mut latest = std::collections::BTreeMap::new();
+    let mut query = conn.prepare_cached("SELECT i.payload FROM subject_intents i JOIN subject_steps s ON s.step_id=i.step_id
+        WHERE i.agent_id=?1 AND i.contract='subject.participation/v1' AND i.state='settled' AND s.branch_id=?2 AND s.step_no<=?3
+        ORDER BY i.created_seq,i.intent_id")?;
+    for segment in crate::subject_branches::branch_lineage(conn, branch)? {
+        let max = segment.max_step_no.map(i64::try_from).transpose()?.unwrap_or(i64::MAX);
+        let rows = query.query_map(params![agent.to_string(), segment.branch_id.to_string(), max], |row| row.get::<_,String>(0))?;
+        for payload in rows {
+            let policy: PolicyIntent = serde_json::from_str(&payload?)?;
+            let PolicyKind::Participation { spec, target } = &policy.kind else { anyhow::bail!("invalid participation intent"); };
+            let key = (target.channel.clone(), target.account.clone(), target.tenant.clone(), target.kind.clone(), target.id.clone());
+            match spec.state {
+                ParticipationState::Listen => { latest.insert(key, policy); }
+                ParticipationState::Speak => { latest.remove(&key); }
+            }
+        }
+    }
+    Ok(latest.into_values().collect())
 }
 
 /// Child completion is not cancellation. Preserve its original task revision

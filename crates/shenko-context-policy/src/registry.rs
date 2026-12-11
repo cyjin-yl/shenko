@@ -360,7 +360,7 @@ impl PolicyRegistry {
     /// must be recomputed. Both are input-identity bounds, never a backend
     /// cache-hit measurement — `kv_accounting` says which.
     pub fn current_cost(&self) -> Result<CostReport, StorageError> {
-        Ok(self.ledger.current()?.cost)
+        Ok(self.ledger.current()?.cost.clone())
     }
 
     /// Whether a window switch is waiting to be adopted.
@@ -659,8 +659,8 @@ impl PolicyRegistry {
     ) -> Result<(PreparedWindow, Vec<Attempt>), PrepareError> {
         let items = raw_items(history)?;
         let items = &items[..];
-        let current: u32 =
-            self.ledger.current()?.effective_entries(history)?.iter().map(WindowEntry::tokens).sum();
+        let head = self.ledger.current()?;
+        let current: u32 = self.ledger.effective_entries(&head, history)?.iter().map(WindowEntry::tokens).sum();
         let ceiling = current - (current as f32 * MIN_GAIN_RATIO) as u32;
         let mut attempts = Vec::new();
         for (policy, manifest, epoch) in self.candidates() {

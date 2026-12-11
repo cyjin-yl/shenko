@@ -126,6 +126,7 @@ impl EncounterChannel {
                 thread: false,
                 guild_channel: false,
                 rich_text: false,
+                message_reference: false,
                 attachments: false,
                 edit: false,
                 retract: false,
@@ -326,7 +327,7 @@ impl ChannelPlugin for EncounterChannel {
         None
     }
 
-    fn describe(&self, target: &PublicationTarget) -> Result<ChannelDispatch, ChannelError> {
+    fn describe(&self, target: &PublicationTarget, _content: &str) -> Result<ChannelDispatch, ChannelError> {
         Err(ChannelError::UnsupportedTarget {
             channel: target.channel.clone(),
             kind: target.kind.clone(),
@@ -441,7 +442,7 @@ mod tests {
         assert_eq!(channel.resolve_reply(ENCOUNTER_REPLY_KIND, &peer), None);
         let publication =
             PublicationTarget::new(ENCOUNTER_CHANNEL_ID, ENCOUNTER_REPLY_KIND, &peer, &account);
-        let refused = channel.describe(&publication).unwrap_err();
+        let refused = channel.describe(&publication, "hi").unwrap_err();
         assert!(matches!(refused, ChannelError::UnsupportedTarget { .. }));
         let dispatch = ChannelDispatch {
             channel: ENCOUNTER_CHANNEL_ID.into(),

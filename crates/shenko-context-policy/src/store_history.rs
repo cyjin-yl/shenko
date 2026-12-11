@@ -16,7 +16,7 @@
 //! the real memory receipt or task/operation/T2 records of this branch.
 //! A referenced operation that is missing, unparsable or unreadable as a
 //! record reads as Unknown, never as the event's own claim.
-use std::{collections::{BTreeMap, HashMap}, sync::Arc};
+use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, sync::Arc};
 use parking_lot::Mutex;
 
 use serde::Deserialize;
@@ -26,7 +26,10 @@ use shenko_store::{
 use shenko_types::ids::EntityId;
 use shenko_types::object::ObjectRef;
 
-use crate::history::{CallStatus, HistoryItem, HistorySource, ItemKind, ItemRef, StorageError};
+use crate::history::{
+    CallBaseline, CallComparison, CallStatus, HistoryItem, HistorySource, ItemKind, ItemRef, NativeExchange,
+    NativeToolFact, StorageError, restore_spans,
+};
 use crate::notes::{
     MAX_NOTE_BYTES, NoteRevision, NoteSource, NotesError, NotesJournal, ReminderJournal,
     RolloverJournal,
@@ -46,6 +49,10 @@ struct Payload {
     args_ref: Option<String>,
     operation_id: Option<String>,
     intent_id: Option<String>,
+    native_exchange: Option<NativeExchange>,
+    request_id: Option<EntityId>,
+    evidence: Option<serde_json::Value>,
+    is_error: Option<bool>,
 }
 
 /// Highest session event payload version this reader interprets.
@@ -68,8 +75,124 @@ struct ProjectionIndex {
     revision: Option<u64>,
     calls: BTreeMap<u64, IndexedCall>,
     by_binding: HashMap<String, Vec<u64>>,
+    /// Every call/result seq per call identity, ascending.
+    by_call: HashMap<String, Vec<u64>>,
+    first_call: HashMap<String, u64>,
+    /// Disjoint seq components (start -> end) of the multi-event call units
+    /// through `leaf`: a call and its last result plus everything between,
+    /// merged with every overlapping unit, exactly as `units` partitions.
+    spans: BTreeMap<u64, u64>,
+    /// Identities whose status was refreshed since the last restore check.
+    touched: HashSet<String>,
+    restore: Option<RestoreState>,
     #[cfg(test)]
     call_rows_scanned: usize,
+    #[cfg(test)]
+    restore_ids_evaluated: usize,
+}
+
+/// The identities requiring restore against one committed window, as of
+/// `through`. Committed windows are immutable, so only refreshed identities
+/// and later occurrences can move an identity into or out of the set.
+struct RestoreState {
+    window: (EntityId, u64, usize),
+    through: u64,
+    changed: BTreeSet<String>,
+}
+
+impl ProjectionIndex {
+    /// Record one call/result occurrence. Occurrences arrive in seq order,
+    /// so a result always extends its identity's unit to the latest result.
+    fn index_occurrence(&mut self, item: &HistoryItem) {
+        let seq = item.at.seq;
+        match &item.kind {
+            ItemKind::ToolCall { call_id, .. } => {
+                self.first_call.entry(call_id.clone()).or_insert(seq);
+                self.by_call.entry(call_id.clone()).or_default().push(seq);
+            }
+            ItemKind::ToolResult { call_id, .. } => {
+                if let Some(first) = self.first_call.get(call_id).copied().filter(|first| *first < seq) {
+                    self.insert_span(first, seq);
+                }
+                self.by_call.entry(call_id.clone()).or_default().push(seq);
+            }
+            _ => {}
+        }
+    }
+
+    fn insert_span(&mut self, from: u64, to: u64) {
+        let (mut start, mut end) = (from, to);
+        let overlapping: Vec<u64> = self.spans.range(..=to).rev()
+            .take_while(|(_, span_end)| **span_end >= from).map(|(span_start, _)| *span_start).collect();
+        for key in overlapping {
+            if let Some(span_end) = self.spans.remove(&key) {
+                start = start.min(key);
+                end = end.max(span_end);
+            }
+        }
+        self.spans.insert(start, end);
+    }
+
+    /// Restore spans through `index.leaf`, reusing the previous comparison
+    /// against the same committed window: only refreshed identities and
+    /// occurrences after the previous boundary are compared again.
+    fn restore_spans(&mut self, through: u64, baseline: CallBaseline<'_>) -> Vec<(u64, u64)> {
+        let states = baseline.states();
+        let key = (baseline.window(), baseline.generation(), states.len());
+        let changed = match self.restore.take() {
+            Some(state) if state.window == key && state.through <= through => {
+                let mut ids: BTreeSet<String> = std::mem::take(&mut self.touched).into_iter().collect();
+                let later = (state.through < through).then(|| self.calls.range(state.through + 1..=through));
+                ids.extend(later.into_iter().flatten().filter_map(|(_, call)|
+                    match &call.item.kind {
+                        ItemKind::ToolCall { call_id, .. } | ItemKind::ToolResult { call_id, .. } => Some(call_id.clone()),
+                        _ => None,
+                    }));
+                let mut changed = state.changed;
+                for id in ids {
+                    if self.requires_restore(&id, through, states) { changed.insert(id); } else { changed.remove(&id); }
+                }
+                changed
+            }
+            _ => {
+                self.touched.clear();
+                let ids: Vec<String> = self.by_call.keys().cloned().collect();
+                ids.into_iter().filter(|id| self.requires_restore(id, through, states)).collect()
+            }
+        };
+        let mut spans = BTreeSet::new();
+        for id in &changed {
+            for seq in self.by_call.get(id).into_iter().flatten().take_while(|seq| **seq <= through) {
+                spans.insert(self.span_of(*seq));
+            }
+        }
+        self.restore = Some(RestoreState { window: key, through, changed });
+        spans.into_iter().collect()
+    }
+
+    fn span_of(&self, seq: u64) -> (u64, u64) {
+        self.spans.range(..=seq).next_back().filter(|(_, end)| **end >= seq)
+            .map_or((seq, seq), |(start, end)| (*start, *end))
+    }
+
+    fn requires_restore(&mut self, call_id: &str, through: u64, baseline: &crate::history::CallStates) -> bool {
+        #[cfg(test)]
+        { self.restore_ids_evaluated += 1; }
+        let base = baseline.get(call_id).map(Vec::as_slice);
+        let mut comparison = CallComparison::default();
+        let mut observed = false;
+        for seq in self.by_call.get(call_id).into_iter().flatten().take_while(|seq| **seq <= through) {
+            let Some(call) = self.calls.get(seq) else { continue };
+            let (status, is_call) = match &call.item.kind {
+                ItemKind::ToolCall { status, .. } => (*status, true),
+                ItemKind::ToolResult { status, .. } => (*status, false),
+                _ => continue,
+            };
+            comparison.observe(base, *seq, status, is_call);
+            observed = true;
+        }
+        observed && comparison.requires_restore(base)
+    }
 }
 
 struct IndexedCall {
@@ -102,7 +225,99 @@ impl StoreHistory {
         self
     }
 
+    /// Bring the shared call index up to `through` and refresh the statuses
+    /// whose bindings changed since the last read. A failed read can leave a
+    /// page half-indexed (occurrences and unit components past `leaf`), so
+    /// the whole index is dropped and the next read rebuilds it from rows.
+    fn advance(&self, index: &mut ProjectionIndex, through: u64) -> Result<(), StorageError> {
+        let result = self.advance_from_rows(index, through);
+        if result.is_err() {
+            *index = ProjectionIndex::default();
+        }
+        result
+    }
+
+    fn advance_from_rows(&self, index: &mut ProjectionIndex, through: u64) -> Result<(), StorageError> {
+        let binding = (Arc::as_ptr(&self.store) as usize, self.session_id);
+        if index.binding != Some(binding) {
+            *index = ProjectionIndex { binding: Some(binding), ..Default::default() };
+        }
+        // Capture the watermark BEFORE reads. Changes racing these reads are
+        // revisited on the next projection, never hidden by advancing after it.
+        let (revision, changed) = self.store.context_execution_changes(index.revision).map_err(storage)?;
+        if index.revision.is_some_and(|old| old > revision) {
+            *index = ProjectionIndex { binding: Some(binding), ..Default::default() };
+        }
+        for binding in changed {
+            let sequences = index.by_binding.get(&binding).cloned().unwrap_or_default();
+            for seq in sequences {
+                if let Some(call) = index.calls.get_mut(&seq) {
+                    let current = self.call_status(call.scope, &call.payload)?;
+                    match &mut call.item.kind {
+                        ItemKind::ToolCall { call_id, status, .. } | ItemKind::ToolResult { call_id, status } => {
+                            *status = current;
+                            let call_id = call_id.clone();
+                            index.touched.insert(call_id);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut from = index.leaf.map_or(0, |leaf| leaf.saturating_add(1));
+        // SQLite selects call/result rows over original ancestral segments.
+        // Fixed bounds and a global row limit avoid loading ordinary bodies.
+        while from <= through {
+            let page = self.store.branch_history_call_page(self.session_id,
+                i64::try_from(from).map_err(storage)?, i64::try_from(through).map_err(storage)?, 512)
+                .map_err(storage)?;
+            for event in page.events {
+                #[cfg(test)]
+                { index.call_rows_scanned += 1; }
+                let mut payload = serde_json::from_str::<Payload>(&event.data).unwrap_or_default();
+                let scope = event.session_id;
+                let mut item = self.item(event)?;
+                if !matches!(item.kind, ItemKind::ToolCall { .. } | ItemKind::ToolResult { .. }) { continue; }
+                payload.text = String::new();
+                payload.evidence = None;
+                item.text = String::new();
+                item.tokens = 0;
+                if let Some(binding) = payload.intent_id.as_ref().or(payload.operation_id.as_ref()) {
+                    index.by_binding.entry(binding.clone()).or_default().push(item.at.seq);
+                }
+                index.index_occurrence(&item);
+                index.calls.insert(item.at.seq, IndexedCall { scope, payload, item });
+            }
+            match page.next_from {
+                Some(next) => {
+                    from = u64::try_from(next).map_err(storage)?;
+                    index.leaf = Some(from - 1);
+                }
+                None => {
+                    index.leaf = Some(through);
+                    break;
+                }
+            }
+        }
+        index.revision = Some(revision);
+        Ok(())
+    }
+
+
     fn call_status(&self, scope: EntityId, payload: &Payload) -> Result<CallStatus, StorageError> {
+        if let Some(exchange) = &payload.native_exchange {
+            // S1 同事务生成的决定回执有独立身份。分支视图在 fork 处截断。
+            let id = EntityId::derived("shenko.native-decision-result.v1", exchange.action_id.0.as_bytes());
+            if let Some(receipt) = self.store.branch_history_event(self.session_id, id).map_err(storage)? {
+                let result: Payload = serde_json::from_str(&receipt.data).map_err(storage)?;
+                if receipt.session_id == scope && receipt.event_type == "tool_result" && result.native_exchange.as_ref() == Some(exchange)
+                    && result.call_id == payload.call_id && result.tool == payload.tool && result.intent_id == payload.intent_id
+                    && let (Some(evidence), Some(failed)) = (result.evidence, result.is_error) {
+                    if matches!(evidence["status"].as_str(), Some("unknown" | "blocked")) { return Ok(CallStatus::Unknown); }
+                    return Ok(CallStatus::Executed { ok: !failed });
+                }
+            }
+        }
         Ok(match payload.intent_id.as_deref() {
             Some(id) => match id.parse::<EntityId>() {
                 Ok(id) => self.store.subject_call_evidence(scope, id).map_err(storage)?
@@ -129,6 +344,7 @@ impl StoreHistory {
         // raw data verbatim under a versioned Other kind.
         if let Some(v) = payload.v.filter(|v| *v > PAYLOAD_VERSION) {
             return Ok(HistoryItem {
+                native_tool: None, assistant_request: None,
                 at: ItemRef { seq, event_id: event.event_id },
                 kind: ItemKind::Other { event_type: format!("{}@v{v}", event.event_type), role: event.role },
                 tokens: (self.count)(&event.data),
@@ -136,7 +352,22 @@ impl StoreHistory {
             });
         }
         let call_status = self.call_status(event.session_id, &payload)?;
-        let kind = match (event.event_type.as_str(), payload.call_id) {
+        let native_tool = if let Some(exchange) = payload.native_exchange {
+            let id = payload.call_id.as_deref().ok_or_else(|| storage("native call lacks provider id"))?;
+            let name = payload.tool.as_deref().ok_or_else(|| storage("native call lacks tool name"))?;
+            let call = shenko_types::output::ProviderToolCall { id: id.into(), name: name.into(), arguments: String::new() };
+            let is_call = event.event_type == "tool_call";
+            if id.trim().is_empty() || exchange.action_id != call.action_id(exchange.request_id)
+                || payload.intent_id.as_deref().and_then(|s| s.parse().ok()) != Some(exchange.action_id)
+                || (is_call && event.event_id != EntityId::derived("shenko.native-call-fact.v1", exchange.action_id.0.as_bytes()))
+                || (!is_call && (event.event_type != "tool_result" || payload.is_error.is_none() || payload.evidence.is_none())) {
+                return Err(storage("native history fact differs from its call identity"));
+            }
+            Some(NativeToolFact { exchange, provider_id: call.id, name: call.name, is_error: payload.is_error })
+        } else { None };
+        let assistant_request = (event.event_type == "assistant").then_some(payload.request_id).flatten();
+        let pair_id = native_tool.as_ref().map(|fact| fact.exchange.action_id.to_string()).or(payload.call_id);
+        let kind = match (event.event_type.as_str(), pair_id) {
             ("system", _) => ItemKind::System,
             ("user", _) => ItemKind::User,
             ("assistant", _) => ItemKind::Assistant { cancelled: false },
@@ -150,7 +381,11 @@ impl StoreHistory {
             ("tool_result", Some(call_id)) => ItemKind::ToolResult { call_id, status: call_status },
             (other, _) => ItemKind::Other { event_type: other.to_owned(), role: event.role },
         };
-        let text = if matches!(kind, ItemKind::Other { .. }) { event.data } else { payload.text };
+        let text = match (&kind, &native_tool, payload.evidence) {
+            (ItemKind::Other { .. }, _, _) => event.data,
+            (ItemKind::ToolResult { .. }, Some(_), Some(receipt)) => receipt.to_string(),
+            _ => payload.text,
+        };
         let (kind, text) = if self.native_reasoning && matches!(kind, ItemKind::Assistant { cancelled: false })
             && let Some(reasoning) = self.store.historical_reasoning_only(
                 self.session_id, event.event_id, seq, &text,
@@ -162,6 +397,7 @@ impl StoreHistory {
         };
         let tokens = (self.count)(&text);
         Ok(HistoryItem {
+            native_tool, assistant_request,
             at: ItemRef { seq, event_id: event.event_id },
             kind,
             text,
@@ -171,6 +407,12 @@ impl StoreHistory {
 }
 
 fn subject_status(id: EntityId, facts: &shenko_store::intents::SubjectCallEvidence) -> CallStatus {
+    // A refused publication was blocked while still `ready`: it never armed,
+    // so nothing was sent. Calling that Unknown told the subject "maybe sent"
+    // about a reply that certainly was not.
+    if facts.kind == "publication" && facts.dispatch_state == "blocked" {
+        return CallStatus::Executed { ok: false };
+    }
     if matches!(facts.dispatch_state.as_str(), "unknown" | "blocked") {
         return CallStatus::Unknown;
     }
@@ -231,63 +473,22 @@ impl HistorySource for StoreHistory {
 
     fn call_items(&self, through: u64) -> Result<Vec<HistoryItem>, StorageError> {
         let mut index = self.cache.inner.lock();
-        let binding = (Arc::as_ptr(&self.store) as usize, self.session_id);
-        if index.binding != Some(binding) {
-            *index = ProjectionIndex { binding: Some(binding), ..Default::default() };
-        }
-        // Capture the watermark BEFORE reads. Changes racing these reads are
-        // revisited on the next projection, never hidden by advancing after it.
-        let (revision, changed) = self.store.context_execution_changes(index.revision).map_err(storage)?;
-        if index.revision.is_some_and(|old| old > revision) {
-            *index = ProjectionIndex { binding: Some(binding), ..Default::default() };
-        }
-        for binding in changed {
-            let sequences = index.by_binding.get(&binding).cloned().unwrap_or_default();
-            for seq in sequences {
-                if let Some(call) = index.calls.get_mut(&seq) {
-                    let current = self.call_status(call.scope, &call.payload)?;
-                    match &mut call.item.kind {
-                        ItemKind::ToolCall { status, .. } | ItemKind::ToolResult { status, .. } => *status = current,
-                        _ => {}
-                    }
-                }
-            }
-        }
-        let mut from = index.leaf.map_or(0, |leaf| leaf.saturating_add(1));
-        // SQLite selects call/result rows over original ancestral segments.
-        // Fixed bounds and a global row limit avoid loading ordinary bodies.
-        while from <= through {
-            let page = self.store.branch_history_call_page(self.session_id,
-                i64::try_from(from).map_err(storage)?, i64::try_from(through).map_err(storage)?, 512)
-                .map_err(storage)?;
-            for event in page.events {
-                #[cfg(test)]
-                { index.call_rows_scanned += 1; }
-                let mut payload = serde_json::from_str::<Payload>(&event.data).unwrap_or_default();
-                let scope = event.session_id;
-                let mut item = self.item(event)?;
-                if !matches!(item.kind, ItemKind::ToolCall { .. } | ItemKind::ToolResult { .. }) { continue; }
-                payload.text.clear();
-                item.text.clear();
-                item.tokens = 0;
-                if let Some(binding) = payload.intent_id.as_ref().or(payload.operation_id.as_ref()) {
-                    index.by_binding.entry(binding.clone()).or_default().push(item.at.seq);
-                }
-                index.calls.insert(item.at.seq, IndexedCall { scope, payload, item });
-            }
-            match page.next_from {
-                Some(next) => {
-                    from = u64::try_from(next).map_err(storage)?;
-                    index.leaf = Some(from - 1);
-                }
-                None => {
-                    index.leaf = Some(through);
-                    break;
-                }
-            }
-        }
-        index.revision = Some(revision);
+        self.advance(&mut index, through)?;
         Ok(index.calls.range(..=through).map(|(_, call)| call.item.clone()).collect())
+    }
+
+    fn call_restore_spans(&self, through: u64, baseline: CallBaseline<'_>)
+        -> Result<Vec<(u64, u64)>, StorageError> {
+        let mut index = self.cache.inner.lock();
+        self.advance(&mut index, through)?;
+        if index.leaf != Some(through) {
+            // Another reader advanced the shared index past this boundary, so
+            // its unit components may include later results. Stay exact.
+            let items: Vec<_> = index.calls.range(..=through).map(|(_, call)| call.item.clone()).collect();
+            drop(index);
+            return Ok(restore_spans(&items, baseline.states()));
+        }
+        Ok(index.restore_spans(through, baseline))
     }
 
     fn leaf_seq(&self) -> Result<Option<u64>, StorageError> {
@@ -344,25 +545,9 @@ impl WindowMetaPage {
     pub fn from_stored(page: StoredWindowPage) -> Result<Self, StorageError> {
         let mut windows = Vec::with_capacity(page.windows.len());
         for stored in page.windows {
-            let window: CommittedWindow =
-                serde_json::from_str(&stored.body).map_err(storage)?;
-            if window.id != stored.window_id {
-                return Err(storage(format!(
-                    "window row {} holds body of {}",
-                    stored.window_id, window.id
-                )));
-            }
             // The metadata page decodes the same committed bodies, so it
-            // applies the same admission: a newer format is refused instead
-            // of being reported as a window this reader cannot represent,
-            // and a mixed notebook never reaches a reader.
-            if window.body_version > WINDOW_BODY_VERSION {
-                return Err(storage(format!(
-                    "window row {} holds body version {}, this reader understands up to {}",
-                    stored.window_id, window.body_version, WINDOW_BODY_VERSION
-                )));
-            }
-            crate::window::validate_entries(&window.entries)?;
+            // applies the same admission as the live reader.
+            let window = decode_body(stored.window_id, &stored.body)?;
             windows.push(CommittedWindowMeta {
                 window,
                 derivatives: stored
@@ -384,17 +569,35 @@ impl WindowMetaPage {
     }
 }
 
+/// Decode one committed body with the live reader's admission: a newer
+/// format is refused instead of being guessed at, a mixed notebook never
+/// reaches a reader, and a call-state delta must name a source to fold over.
+fn decode_body(window_id: EntityId, body: &str) -> Result<CommittedWindow, StorageError> {
+    let window: CommittedWindow = serde_json::from_str(body).map_err(storage)?;
+    if window.id != window_id {
+        return Err(storage(format!("window row {window_id} holds body of {}", window.id)));
+    }
+    if window.body_version > WINDOW_BODY_VERSION {
+        return Err(storage(format!(
+            "window row {window_id} holds body version {}, this reader understands up to {}",
+            window.body_version, WINDOW_BODY_VERSION
+        )));
+    }
+    crate::window::validate_entries(&window.entries)?;
+    crate::window::validate_call_states(&window)?;
+    Ok(window)
+}
+
 impl StoreWindowLog {
     pub fn new(store: Arc<Store>, scope_id: EntityId) -> Self {
         Self { store, scope_id }
     }
 
     fn encode(window: &CommittedWindow) -> Result<StoredContextWindow, StorageError> {
-        let body = CommittedWindow { derivatives: Vec::new(), ..window.clone() };
         Ok(StoredContextWindow {
             window_id: window.id,
             generation: i64::try_from(window.generation).map_err(storage)?,
-            body: serde_json::to_string(&body).map_err(storage)?,
+            body: crate::window::encode_body(window)?,
             derivatives: window
                 .derivatives
                 .iter()
@@ -408,17 +611,7 @@ impl StoreWindowLog {
     }
 
     fn decode(stored: StoredContextWindow) -> Result<CommittedWindow, StorageError> {
-        let mut window: CommittedWindow = serde_json::from_str(&stored.body).map_err(storage)?;
-        if window.id != stored.window_id {
-            return Err(storage(format!("window row {} holds body of {}", stored.window_id, window.id)));
-        }
-        if window.body_version > WINDOW_BODY_VERSION {
-            return Err(storage(format!(
-                "window row {} holds body version {}, this reader understands up to {}",
-                stored.window_id, window.body_version, WINDOW_BODY_VERSION
-            )));
-        }
-        crate::window::validate_entries(&window.entries)?;
+        let mut window = decode_body(stored.window_id, &stored.body)?;
         window.derivatives = stored
             .derivatives
             .into_iter()
@@ -450,6 +643,10 @@ impl WindowLog for StoreWindowLog {
         self.scope_id
     }
 
+    fn head_id(&self) -> Result<Option<EntityId>, StorageError> {
+        self.store.context_window_head_id(self.scope_id).map_err(storage)
+    }
+
     fn head(&self) -> Result<CommittedWindow, StorageError> {
         if let Some(head) = self.store.context_window_head(self.scope_id).map_err(storage)? {
             return Self::decode(head);
@@ -473,6 +670,15 @@ impl WindowLog for StoreWindowLog {
             .map(Self::decode)
             .transpose()?
             .ok_or_else(|| storage("genesis window missing after append"))
+    }
+
+    /// One body row: no archive count and no derivatives, which a
+    /// call-state fold never needs.
+    fn older(&self, before: u64) -> Result<Option<(CommittedWindow, usize)>, StorageError> {
+        self.store.context_window_body_before(self.scope_id, i64::try_from(before).map_err(storage)?)
+            .map_err(storage)?
+            .map(|(window_id, body)| Ok((decode_body(window_id, &body)?, body.len())))
+            .transpose()
     }
 
     fn all(&self) -> Result<Vec<CommittedWindow>, StorageError> {
@@ -1011,6 +1217,120 @@ mod meta_page_tests {
     use super::*;
     use crate::WindowEntry;
 
+    /// The ledger decodes a durable head once per identity: repeated reads
+    /// share it, and a head another writer appended is read afresh.
+    #[test]
+    fn ledger_reuses_a_decoded_head_until_the_log_head_changes() {
+        let dir = std::env::temp_dir().join(format!("shenko-head-cache-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap());
+        let scope = EntityId::new();
+        let ledger = crate::WindowLedger::new(Arc::new(StoreWindowLog::new(Arc::clone(&store), scope)));
+        let genesis = ledger.current().unwrap();
+        assert!(Arc::ptr_eq(&genesis, &ledger.current().unwrap()));
+
+        let other = StoreWindowLog::new(store, scope);
+        let mut next = CommittedWindow::genesis();
+        next.generation = genesis.generation + 1;
+        next.base = Some(WindowBase {
+            source_window: genesis.id, leaf_seq: 0,
+            model_generation: genesis.model_generation, policy_epoch: 0,
+        });
+        assert_eq!(other.append(genesis.id, 0, &next).unwrap(), WindowAppend::Appended);
+        let head = ledger.current().unwrap();
+        assert_eq!(head.id, next.id);
+        assert!(Arc::ptr_eq(&head, &ledger.current().unwrap()));
+    }
+
+    /// A persisted version 4 body is a complete baseline as stored; a
+    /// version 5 delta over it folds to the baseline its commit observed
+    /// without reading anything older (here an undecodable body), and a
+    /// delta whose source is not its predecessor fails closed.
+    #[test]
+    fn v4_bodies_fold_as_complete_and_deltas_fail_closed() {
+        use crate::{CostReport, MemoryHistory, PolicyManifest, PreparedWindow, WindowLedger};
+        let dir = std::env::temp_dir().join(format!("shenko-delta-fold-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap());
+        let scope = EntityId::new();
+        let log = Arc::new(StoreWindowLog::new(Arc::clone(&store), scope));
+        let genesis = log.head().unwrap();
+        let history = MemoryHistory::new();
+        let settled = CallStatus::Executed { ok: true };
+        for index in 0..100 {
+            history.append(ItemKind::ToolCall { call_id: format!("call-{index}"), tool: "native".into(),
+                args_ref: "args".into(), status: settled }, "call", 1);
+            history.append(ItemKind::ToolResult { call_id: format!("call-{index}"), status: settled }, "result", 1);
+        }
+        let observed = |leaf: u64| {
+            let mut states = crate::history::CallStates::new();
+            for item in history.call_items(leaf).unwrap() {
+                if let ItemKind::ToolCall { call_id, status, .. } | ItemKind::ToolResult { call_id, status } = item.kind {
+                    states.entry(call_id).or_default().push((item.at.seq, status));
+                }
+            }
+            states
+        };
+        // A body older than the checkpoint that no reader can decode.
+        let unreadable = EntityId::new();
+        assert_eq!(store.append_context_window(scope, Some(genesis.id), Some(0), &StoredContextWindow {
+            window_id: unreadable, generation: 1, body: "{\"truncated\"".into(), derivatives: Vec::new() }).unwrap(),
+            ContextWindowAppend::Appended);
+        // The shape a version 4 writer persisted: no delta marker at all.
+        let v4 = EntityId::new();
+        let body = serde_json::json!({
+            "id": v4, "generation": 2, "body_version": 4,
+            "base": {"source_window": unreadable, "leaf_seq": 199, "model_generation": 0, "policy_epoch": 0},
+            "policy_id": "fixture", "policy_version": "1",
+            "entries": [{"Pointer": {"from": 0, "to": 199, "note": "archived", "tokens": 1}}],
+            "call_states": observed(199), "derivatives": [], "covers_through": 199,
+            "model_generation": 0, "cost": CostReport::default(),
+        }).to_string();
+        assert!(!body.contains("call_states_delta"));
+        assert_eq!(store.append_context_window(scope, Some(unreadable), Some(0), &StoredContextWindow {
+            window_id: v4, generation: 2, body, derivatives: Vec::new() }).unwrap(), ContextWindowAppend::Appended);
+        let stored = log.head().unwrap();
+        assert!(stored.body_version == 4 && !stored.call_states_delta);
+        assert_eq!(stored.call_states, observed(199));
+
+        history.set_call_status("call-5", CallStatus::Unknown);
+        history.append(ItemKind::ToolCall { call_id: "late".into(), tool: "native".into(),
+            args_ref: "args".into(), status: CallStatus::Pending }, "call", 1);
+        let ledger = WindowLedger::new(log.clone());
+        let delta = ledger.commit(PreparedWindow {
+            base: WindowBase { source_window: v4, leaf_seq: 200, model_generation: 0, policy_epoch: 0 },
+            policy: PolicyManifest { id: "fixture".into(), version: "1".into(), ..PolicyManifest::default() },
+            entries: vec![WindowEntry::Pointer { from: 0, to: 200, note: "archived".into(), tokens: 1 }],
+            carried_calls: vec![], derivatives: vec![], cost: CostReport::default(),
+        }, &history).unwrap();
+        assert!(delta.call_states_delta && delta.body_version == WINDOW_BODY_VERSION);
+        assert_eq!(delta.call_states.keys().map(String::as_str).collect::<Vec<_>>(), vec!["call-5", "late"]);
+        // A reopened ledger folds the stored delta over the untouched v4 body
+        // and stops there, never decoding the body below it.
+        let cold = WindowLedger::new(Arc::new(StoreWindowLog::new(Arc::clone(&store), scope)));
+        let head = cold.current().unwrap();
+        assert_eq!(*head, delta);
+        let complete = CommittedWindow { call_states: observed(200), call_states_delta: false, ..delta.clone() };
+        assert_eq!(cold.project(&head, &history).unwrap(), WindowLedger::default().project(&complete, &history).unwrap());
+
+        // A delta whose recorded source is not the window before it.
+        let mut orphan = CommittedWindow::genesis();
+        orphan.generation = delta.generation + 1;
+        orphan.base = Some(WindowBase { source_window: EntityId::new(), leaf_seq: 200, model_generation: 0, policy_epoch: 0 });
+        orphan.entries = vec![WindowEntry::Pointer { from: 0, to: 200, note: "archived".into(), tokens: 1 }];
+        orphan.call_states_delta = true;
+        assert_eq!(log.append(delta.id, 0, &orphan).unwrap(), WindowAppend::Appended);
+        let error = WindowLedger::new(log.clone()).project(&log.head().unwrap(), &history).unwrap_err();
+        assert!(error.0.contains("folds its call states over"), "{error}");
+        // A delta that names no source at all is refused when decoded.
+        let mut sourceless = CommittedWindow::genesis();
+        sourceless.generation = orphan.generation + 1;
+        sourceless.call_states_delta = true;
+        assert_eq!(log.append(orphan.id, 0, &sourceless).unwrap(), WindowAppend::Appended);
+        assert!(log.head().unwrap_err().0.contains("without a version 5 base"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn meta_page_bounds_cost_and_preserves_identity_without_payloads() {
         let dir = std::env::temp_dir().join(format!("shenko-meta-page-{}", EntityId::new()));
@@ -1161,6 +1481,13 @@ mod projection_index_tests {
             "inherited metadata retains the original evidence scope");
         history.call_items(1).unwrap();
         assert_eq!(cache.inner.lock().call_rows_scanned, 1, "a second projection must not reread calls");
+        let (window, empty) = (EntityId::new(), crate::history::CallStates::new());
+        assert_eq!(history.call_restore_spans(1, CallBaseline::new(window, 1, &empty)).unwrap(), vec![(0, 0)],
+            "an unresolved call is restored");
+        let evaluated = cache.inner.lock().restore_ids_evaluated;
+        history.call_restore_spans(1, CallBaseline::new(window, 1, &empty)).unwrap();
+        assert_eq!(cache.inner.lock().restore_ids_evaluated, evaluated,
+            "an unchanged boundary against the same window compares nothing again");
         operation.record_revision = RecordRevision(1);
         operation.state = OperationState::Resolved;
         operation.outcome = Some(OperationOutcome::Succeeded);
@@ -1171,6 +1498,9 @@ mod projection_index_tests {
         assert!(matches!(history.call_items(1).unwrap()[0].kind,
             ItemKind::ToolCall { status: CallStatus::Executed { ok: true }, .. }));
         assert_eq!(cache.inner.lock().call_rows_scanned, 1, "changed execution must use the binding index");
+        assert_eq!(history.call_restore_spans(1, CallBaseline::new(window, 1, &empty)).unwrap(), vec![(0, 0)]);
+        assert_eq!(cache.inner.lock().restore_ids_evaluated, evaluated + 1,
+            "a refreshed binding compares only its own call again");
         let mut tail = WriteBatch::new();
         tail.session_event_upserts.push(RawSessionEvent { event_id: EntityId::new(), session_id: scope,
             seq: 2, event_type: "user".into(), role: "user".into(), data: "new tail".into() });
@@ -1206,5 +1536,68 @@ mod projection_index_tests {
             ItemKind::ToolCall { status: CallStatus::Executed { ok: true }, .. }));
         drop(history);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn incremental_restore_spans_match_the_exact_unit_partition() {
+        use crate::history::{CallStates, restore_spans, units};
+        // A deterministic stream with orphan results, results before their
+        // calls, duplicate identities, interleaved units, late results and
+        // status refreshes of earlier occurrences, compared at every step.
+        let statuses = [CallStatus::Pending, CallStatus::Executed { ok: true },
+            CallStatus::Executed { ok: false }, CallStatus::Cancelled, CallStatus::Unknown];
+        let mut seed = 0x2545_f491_u64;
+        let mut next = |bound: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % bound
+        };
+        let mut index = ProjectionIndex::default();
+        let mut items: Vec<HistoryItem> = Vec::new();
+        let (mut window, mut generation, mut baseline) = (EntityId::new(), 0, CallStates::new());
+        for seq in 0..600_u64 {
+            // Mostly settled facts, so a missed refresh or a missed later
+            // occurrence changes the answer instead of hiding in an
+            // unresolved unit.
+            let status = if next(10) == 0 { statuses[next(5) as usize] } else { CallStatus::Executed { ok: true } };
+            let call_id = format!("call-{}", next(60));
+            let kind = if next(2) == 0 {
+                ItemKind::ToolCall { call_id, tool: "fixture".into(), args_ref: "args".into(), status }
+            } else {
+                ItemKind::ToolResult { call_id, status }
+            };
+            let item = HistoryItem { native_tool: None, assistant_request: None,
+                at: ItemRef { seq, event_id: EntityId::new() }, kind, text: String::new(), tokens: 0 };
+            index.index_occurrence(&item);
+            index.calls.insert(seq, IndexedCall { scope: window, payload: Payload::default(), item: item.clone() });
+            index.leaf = Some(seq);
+            items.push(item);
+            if next(4) == 0 {
+                let (target, refreshed) = (next(seq + 1), statuses[next(5) as usize]);
+                for kind in [&mut index.calls.get_mut(&target).unwrap().item.kind, &mut items[target as usize].kind] {
+                    if let ItemKind::ToolCall { call_id, status, .. } | ItemKind::ToolResult { call_id, status } = kind {
+                        *status = refreshed;
+                        index.touched.insert(call_id.clone());
+                    }
+                }
+            }
+            if seq % 50 == 49 {
+                // A newly committed window carries the facts it observed.
+                (window, generation, baseline) = (EntityId::new(), generation + 1, CallStates::new());
+                for item in &items {
+                    if let ItemKind::ToolCall { call_id, status, .. } | ItemKind::ToolResult { call_id, status } = &item.kind {
+                        baseline.entry(call_id.clone()).or_default().push((item.at.seq, *status));
+                    }
+                }
+            }
+            for unit in units(&items) {
+                let span = (items[unit.start].at.seq, items[unit.end - 1].at.seq);
+                assert!(items[unit].iter().all(|item| index.span_of(item.at.seq) == span), "unit {span:?} at {seq}");
+            }
+            assert_eq!(index.restore_spans(seq, CallBaseline::new(window, generation, &baseline)),
+                restore_spans(&items, &baseline), "restore spans at {seq}");
+        }
+        let evaluated = index.restore_ids_evaluated;
+        index.restore_spans(599, CallBaseline::new(window, generation, &baseline));
+        assert_eq!(index.restore_ids_evaluated, evaluated, "a steady head compares nothing again");
     }
 }

@@ -15,7 +15,15 @@ use tokio::sync::oneshot;
 
 // External Node writers have no local change notification. Skip missed ticks
 // and keep a single original blocking worker, never overlapping archive batches.
+// This is only how often due sources are checked; each has its own cadence.
 const OBSERVATION_REFRESH: Duration = Duration::from_millis(250);
+// The catalogue summary reads every installed unit and every retained version
+// under the shared Node mutex that installation, admission and the compat
+// watchers also take. Four full reads a second (345,600 a day, growing with
+// retained versions) bought nothing: an installation summary five seconds old
+// is still current for a passive reading, and the subject sees its own
+// installs through their results.
+const INSTALLATION_REFRESH: Duration = Duration::from_secs(5);
 // The clock archives every reading (`HostClockSource`), so it is read on its
 // own cadence: 1,440 archived readings a day instead of 345,600. A reading up
 // to a minute old still dates input that waited hours.
@@ -68,7 +76,7 @@ impl ShippedSourceRegistrations {
     fn new(catalog: Arc<CognitionCatalog>) -> Self {
         let sources = vec![
             ShippedSource::new(INSTALLATION_UNITS, |catalog, binding| Ok(Arc::new(
-                InstallationFactsSource::new(Arc::clone(catalog.node()), binding)?)), OBSERVATION_REFRESH),
+                InstallationFactsSource::new(Arc::clone(catalog.node()), binding)?)), INSTALLATION_REFRESH),
             ShippedSource::new(HOST_CLOCK, |catalog, binding| Ok(Arc::new(
                 HostClockSource::new(Arc::clone(catalog.node()), binding)?)), CLOCK_REFRESH),
         ];

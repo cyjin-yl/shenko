@@ -2075,7 +2075,8 @@
       "implementation_refs": [
         "crates/shenko-subject/src/output.rs#SUBJECT_DELEGABLE_KINDS",
         "crates/shenko-subject/src/output.rs#subject_delegable_kind",
-        "crates/shenko-subject/src/child.rs#NativeChildService::subject_installed_prompt_sections",
+        "crates/shenko-subject/src/child.rs#NativeChildService::offered_tools",
+        "crates/shenko-subject/src/loop_runner.rs#stable_system_prompt",
         "crates/shenko-subject/src/loop_runner.rs#stable_system_prompt_with_frame",
         "crates/shenko-subject/src/output.rs#delegation_boundary_tests",
         "crates/shenko-subject/src/output.rs#delegation_boundary_tests::subject_can_directly_delegate_only_named_reads_and_policies",
@@ -2085,8 +2086,8 @@
         "crates/shenko-subject/src/output.rs:209 SUBJECT_DELEGABLE_KINDS — host-enforced allowlist of 10 bounded reads/policies (memory.query, history.query, errors.read, self.knowledge.query, cognition.unit.read/list/evidence, node.capabilities.query, message.filter, config.manage)",
         "crates/shenko-subject/src/output.rs:450 parser rejects any other [delegate:kind:version] with 'native definition is not subject-delegable; delegate a model child instead'",
         "crates/shenko-subject/src/loop_runner.rs:2631 the same allowlist is re-checked on the S1 admission path",
-        "crates/shenko-subject/src/child.rs:778 subject_installed_prompt_sections advertises only allowlisted definitions to the subject; finite children keep the full registry",
-        "crates/shenko-subject/src/context_projection.rs:1192 the subject's InferencePayload carries tools: Vec::new() — no native tool-calling surface at all",
+        "crates/shenko-subject/src/child.rs offered_tools advertises only allowlisted definitions to the subject as native tools; finite children keep the full registry",
+        "crates/shenko-subject/src/context_projection.rs the subject's InferencePayload carries the catalogued native tools, filtered by the same allowlist — no execution definition is ever offered",
         "test crates/shenko-subject/src/output.rs:527 subject_cannot_directly_delegate_execution_kinds (wasi.exec, workspace.write, repl.run, ssh.exec, browser.page, host.printf all refused)",
         "test crates/shenko-subject/src/output.rs:537 subject_can_directly_delegate_only_named_reads_and_policies",
         "receipt docs/evidence/subject-delegation-boundary-20261204.json (2 boundary tests + 1 prompt test + 9 loop_runner cases, exit 0; limits: deterministic tests do not prove real-model behaviour)"
@@ -2122,16 +2123,16 @@
         "crates/shenko-store/src/store.rs#Store::commit_step_and_advance_head",
         "crates/shenko-store/src/raw_session.rs#Store::append_subject_raw_fact",
         "crates/shenko-subject/src/output.rs#subject_delegable_kind",
-        "crates/shenko-subject/src/child.rs#NativeChildService::subject_installed_prompt_sections",
+        "crates/shenko-subject/src/child.rs#NativeChildService::offered_tools",
         "crates/shenko-subject/src/child.rs#subject_prompt_tests",
         "crates/shenko-store/src/raw_session.rs#Store::try_append_subject_raw_fact",
         "crates/shenko-subject/src/output.rs#delegation_boundary_tests::subject_cannot_directly_delegate_execution_kinds"
       ],
       "audit_evidence_refs": [
         "same host allowlist as R051 blocks every execution definition: crates/shenko-subject/src/output.rs:209 + :450 (wasi.exec/workspace.write/repl.run/ssh.exec/browser.page/host.printf are not subject-delegable)",
-        "crates/shenko-subject/src/context_projection.rs:1192 tools: Vec::new() — the subject has no generic tool caller to bypass the allowlist with",
+        "crates/shenko-subject/src/context_projection.rs the subject's payload carries only the catalogued native tools; offered_tools applies the same allowlist, so no generic caller reaches an execution definition",
         "runtime persistence is separate and still works: crates/shenko-store/src/store.rs:1042 commit_step_and_advance_head and crates/shenko-store/src/raw_session.rs:1279 try_append_subject_raw_fact (host writes session events, decisions, child handles and cursors)",
-        "crates/shenko-subject/src/child.rs:778 subject_installed_prompt_sections — children keep file/shell/SSH/REPL capabilities, the subject does not",
+        "crates/shenko-subject/src/child.rs offered_tools — children keep file/shell/SSH/REPL capabilities, the subject does not",
         "test crates/shenko-subject/src/output.rs:527 subject_cannot_directly_delegate_execution_kinds",
         "test crates/shenko-subject/src/child.rs subject_prompt_tests (recorded green in docs/evidence/subject-delegation-boundary-20261204.json)"
       ],
@@ -2164,14 +2165,14 @@
         "crates/shenko-store/tests/identity_profile.rs#identity_revisions_persist_and_reject_duplicate_successor",
         "crates/shenko-subject/src/loop_runner.rs#SUBJECT_CONTRACT",
         "crates/shenko-subject/src/loop_runner.rs#stable_system_prompt_with_frame",
-        "crates/shenko-subject/src/loop_runner.rs#system_prompt_suffix",
+        "crates/shenko-subject/src/loop_runner.rs#append_step_context",
         "crates/shenko-subject/src/recovery_tests.rs#identity_revision_applies_at_step_boundary_behind_fixed_contract",
         "crates/shenko-subject/src/recovery_tests.rs#native_identity_replacement_is_bound_to_sealed_request::<OtherPolicy as IdentityPolicy>::revision",
         "crates/shenko-types/src/identity.rs#IdentityIntent",
         "crates/shenko-types/src/identity.rs#IdentityOutcome::revision"
       ],
       "audit_evidence_refs": [
-        "crates/shenko-subject/src/loop_runner.rs:1531 stable_system_prompt — order is role contract (SUBJECT_CONTRACT at :1519) -> installed native definitions -> persona; per-step material goes to system_prompt_suffix so the stable prefix stays reusable",
+        "crates/shenko-subject/src/loop_runner.rs:1531 stable_system_prompt — order is role contract (SUBJECT_CONTRACT at :1519) -> installed native definitions -> persona; per-step material goes to append_step_context so the stable prefix stays reusable",
         "crates/shenko-identity/src/lib.rs:75 persona_section — appended as '## 你自己（身份 revision N）' and states the edits take effect from the next turn and do not change the contract above",
         "crates/shenko-types/src/identity.rs:46 IdentityProfile — versioned (revision increases by exactly one per change); IdentityIntent at :61 carries expected_revision + provider_revision",
         "crates/shenko-subject/src/loop_runner.rs:1860 state.identity = store.latest_identity(...) only when the step is Planned (S0 boundary); crates/shenko-store/src/store.rs:1205 apply_step_commit_tx re-reads the identity inside the S1 transaction and rejects an intent whose frozen identity_provider_revision / identity.revision no longer matches",
@@ -2303,7 +2304,7 @@
       "evidence_level": "none",
       "implementation_refs": [
         "bin/shenko/src/runtime_channels.rs#prepare_channel_envelope",
-        "crates/shenko-subject/tests/channel_boundary.rs#opaque_reply_ids_reach_the_channel_without_reclassifying_root_literals",
+        "crates/shenko-subject/tests/channel_boundary.rs#opaque_reply_ids_reach_the_channel",
         "crates/shenko-subject/tests/channel_boundary.rs#staging_binds_labels_to_the_owning_channel",
         "crates/shenko-types/src/channel.rs#AttachmentLocator",
         "crates/shenko-types/src/channel.rs#ChannelActor",
@@ -2340,7 +2341,7 @@
       "evidence_level": "none",
       "implementation_refs": [
         "bin/shenko/src/runtime_channels.rs#install",
-        "crates/shenko-subject/tests/channel_boundary.rs#contract_text_comes_from_the_registry",
+        "crates/shenko-subject/tests/channel_boundary.rs#canonical_prompt_is_the_channel_independent_native_tool_contract",
         "crates/shenko-subject/tests/channel_boundary.rs#registry_rejects_duplicate_and_invalid_descriptors",
         "crates/shenko-types/src/channel.rs#ChannelPlugin",
         "crates/shenko-types/src/channel.rs#ChannelRegistry",
@@ -2359,7 +2360,7 @@
         "independent implementations: crates/shenko-channel-napcat (NapCatChannel), crates/shenko-channel-adapters (ilink, feishu, qq_official, discord), crates/shenko-encounter (receive-only)",
         "bin/shenko/src/runtime_channels.rs:36 install registers napcat + adapters + encounter into one registry and publishes each channel's real capability table to self-knowledge",
         "test crates/shenko-types/src/channel.rs:1850 an_installed_generation_shadows_compiled_plugins_and_closes_registration; :1897 a_displaced_generation_refuses_execution_and_capabilities; :1985 prepared_attachment_is_single_shot_and_requires_a_generation",
-        "test crates/shenko-subject/tests/channel_boundary.rs:394 registry_rejects_duplicate_and_invalid_descriptors; :342 contract_text_comes_from_the_registry"
+        "test crates/shenko-subject/tests/channel_boundary.rs:394 registry_rejects_duplicate_and_invalid_descriptors; :342 canonical_prompt_is_the_channel_independent_native_tool_contract"
       ],
       "evidence_refs": [],
       "blockers": [],
@@ -3113,7 +3114,7 @@
       ],
       "evidence_level": "model",
       "implementation_refs": [
-        "crates/shenko-subject/tests/local_model_behavior.rs#local_model_follows_the_shipped_control_protocol",
+        "crates/shenko-subject/tests/local_model_behavior.rs#local_model_follows_the_shipped_native_tool_protocol",
         "crates/shenko-exec-host/tests/awareness_efficacy.rs#awareness_units_earn_their_place_in_the_sandbox",
         "crates/shenko-subject/src/output.rs#parse_output",
         "crates/shenko-subject/src/loop_runner.rs#run_subject_loop",
@@ -3121,7 +3122,7 @@
         "bin/shenko/src/main.rs#main"
       ],
       "audit_evidence_refs": [
-        "crates/shenko-subject/tests/local_model_behavior.rs:291 local_model_follows_the_shipped_control_protocol; crates/shenko-exec-host/tests/awareness_efficacy.rs:202 awareness_units_earn_their_place_in_the_sandbox",
+        "crates/shenko-subject/tests/local_model_behavior.rs:364 local_model_follows_the_shipped_native_tool_protocol; crates/shenko-exec-host/tests/awareness_efficacy.rs:202 awareness_units_earn_their_place_in_the_sandbox",
         "docs/evidence/local-model-and-awareness-20261027.json (served swift-qwen3.8-27b-nvfp4; control protocol passes at 0.85; capability-gap 12/18 vs 8/18; network-change 5/24 vs 4/24; both units accepted:false; status development_run_not_holdout; full_cases_passed empty)",
         "production code the measurement changed: crates/shenko-subject/src/output.rs parse_output, crates/shenko-subject/src/loop_runner.rs run_subject_loop, crates/shenko-awareness-core/src/cognition.rs CognitionPackage, bin/shenko/src/main.rs",
         "per-dimension mechanisms: knowledge/intuition units with provenance (crates/shenko-memory/src/knowledge.rs Git knowledge, cognition units), capability-query fallback (crates/shenko-exec-host/src/node_capabilities_task.rs:322; self://runtime/capabilities), typed few-parameter native tools plus REPL delegation, state maintenance (crates/shenko-context-policy strategies, compact/rollover plugins, stable-prefix disclosure)",
@@ -5201,7 +5202,7 @@
         "docs/requirements/design-provenance.md §41.17 fixes the Pi Durable anchors DUR-P1..P7 with exact spec line ranges and states which parts are Shenko extensions",
         "docs/specs/subject-runtime.md:609 §41.5 gives typed SubjectBranchHead/SubjectStep/StepDecision records, a transition table with preconditions, the local durable commit point and out-of-transaction recovery for each transition",
         "docs/specs/web-interface.md:862 §41.18 gives WebInputSubmission/WebInputView types, dedup rules, placement values and withdrawal races",
-        "docs/specs/quota-resources.md:297 §42.3 and §42.5 give QuotaSnapshot/QuotaWindow/Measurement/QuotaForecast/QuotaPolicy/QuotaAdmission shapes and the replayable planning baseline",
+        "docs/specs/quota-resources.md:299 §42.3 and §42.5 give QuotaSnapshot/QuotaWindow/Measurement/QuotaForecast/QuotaPolicy/QuotaAdmission shapes and the replayable planning baseline",
         "docs/specs/plugins.md:617 §44.5-§44.6 give BootstrapRecord/SubjectLaunchReceipt/BootstrapView, the atomic launch transaction and the error contract",
         "docs/specs/cognition-units.md:979 §45.10.2 gives InstallableUnit/DependencySpec/ResolvedDependency with the two independent dependency axes",
         "docs/requirements/requirements.json carries 165 requirements with spec_locations and behaviour ids; acceptance case tables exist per chapter",
@@ -5606,7 +5607,7 @@
       ],
       "audit_evidence_refs": [
         "crates/shenko-awareness-core/src/cognition.rs:309 CognitionPackage, :405 parse_cognition_entry, :490 seed_packages, :816 CognitionCatalog with refresh/units/versions and capability_unit resolution",
-        "eight independent seed units under crates/shenko-awareness-core/seed-awareness (general-principles, subject-frame, subject-attention, idle-perception, atoms/foundation-cognition, network-change, subject-child-frame, capability-gap); no umbrella awareness plugin",
+        "nine independent seed units under crates/shenko-awareness-core/seed-awareness (general-principles, subject-frame, subject-attention, idle-perception, atoms/foundation-cognition, network-change, subject-child-frame, capability-gap, participation); no umbrella awareness plugin",
         "crates/shenko-subject/src/context_projection.rs:2118-2140 discloses enabled installed units as a bounded per-step suffix in the sealed system prompt",
         "crates/shenko-exec-host/src/cognition_task.rs:1104 cognition.unit.write lets the subject distil a unit with derived_from provenance and enabled:false; :733 learning_record produces a LearningRecord whose source_kind covers inbox_event, cas_object, tool_result, session_event and external_text and keeps an unverified source a candidate",
         "crates/shenko-exec-host/src/cognition_judge.rs:105 CognitionJudgeHandler adopts a unit only on verified evidence; tests crates/shenko-exec-host/src/cognition_judge/tests.rs:375 subject_authored_candidate_is_self_tested_and_adopted_without_rewriting_it, :547 a_closed_trial_without_a_measured_sample_never_adopts_the_unit",
@@ -6478,13 +6479,12 @@
         "crates/shenko-channel-napcat/src/outbound.rs#tests",
         "crates/shenko-channel-napcat/src/outbound.rs#tests::code_fences_lose_the_fence_and_keep_the_content",
         "crates/shenko-channel-napcat/src/outbound.rs#tests::markdown_markers_do_not_reach_the_user",
-        "crates/shenko-subject/src/output.rs#delegation_boundary_tests::parse",
-        "crates/shenko-subject/src/output.rs#reply_grammar"
+        "crates/shenko-subject/src/output.rs#delegation_boundary_tests::parse"
       ],
       "audit_evidence_refs": [
         "crates/shenko-channel-napcat/src/outbound.rs:61 build_outbound, :168 downgrade_markdown, :210 strip_inline_markdown; production send path crates/shenko-channel-napcat/src/channel.rs:614",
         "crates/shenko-channel-adapters/src/qq_official/outbound.rs:104 build_outbound (+:57 mention_markup, :86 wire_body); production dispatch crates/shenko-channel-adapters/src/qq_official/plugin.rs:611-620",
-        "kernel reply verb unchanged: crates/shenko-subject/src/output.rs:60 [reply:{kind}:{id}] and :333 parse; reply_grammar built from plugin kinds()/prompt_names()",
+        "channel-owned native tool declarations and sealed reply targets: crates/shenko-subject/src/native_output.rs; crates/shenko-channel-napcat/src/channel.rs; docs/specs/channels.md#spec-57-16",
         "inline syntax disclosed to the subject through capability notes: crates/shenko-channel-napcat/src/channel.rs:254",
         "crates/shenko-channel-adapters/src/feishu/plugin.rs:491 post_content(&content,&media) -> crates/shenko-channel-adapters/src/feishu/media.rs:26-30 one literal text block (no @/quote translation, no Markdown downgrade)",
         "crates/shenko-channel-adapters/src/ilink/plugin.rs:341-347 api.send_text(..., &content) - body sent verbatim",
@@ -6901,7 +6901,7 @@
       "evidence_level": "none",
       "implementation_refs": [
         "crates/shenko-subject/src/output.rs#OUTPUT_CONTRACT_SUFFIX",
-        "crates/shenko-subject/src/loop_runner.rs#system_prompt_suffix",
+        "crates/shenko-subject/src/loop_runner.rs#append_step_context",
         "crates/shenko-subject/src/loop_runner.rs#execute_step",
         "crates/shenko-store/src/intents.rs#Store::unbound_subject_intents",
         "crates/shenko-subject/src/authored_controls.rs#parse_policy",
@@ -6909,9 +6909,9 @@
         "crates/shenko-subject/src/recovery_tests.rs#state"
       ],
       "audit_evidence_refs": [
-        "crates/shenko-subject/src/loop_runner.rs:1563-1605 system_prompt_suffix lists store.unbound_subject_intents(agent, 8) in the next step's material",
+        "crates/shenko-subject/src/loop_runner.rs append_step_context lists store.unbound_subject_intents(agent, 8) in the next step's material",
         "crates/shenko-store/src/intents.rs:900 unbound_subject_intents; :445 blocked reason is now \"capability not installed: this installation has no dispatcher for the frozen contract; the subject may install it or carry the intent forward\"",
-        "crates/shenko-subject/src/authored_controls.rs:164 parse_policy ([policy] control line); crates/shenko-subject/src/output.rs:43 documents it",
+        "crates/shenko-subject/src/authored_controls.rs:164 parse_policy ([policy] control line); crates/shenko-subject/src/output.rs:43 documents it; crates/shenko-subject/src/native_output.rs the policy tool decodes the same PolicySpec",
         "tests: crates/shenko-subject/src/recovery_tests.rs:5412 a_policy_request_is_unbound_and_visible_not_blocked (durable intent, blocked state retained, reason names the missing capability, the next step's material names the gap)"
       ],
       "evidence_refs": [],
@@ -7287,9 +7287,145 @@
       "blockers": [],
       "satisfied": false,
       "note": "本章追加的义务，尚无绑定其验收条件的执行回执。"
+    },
+    {
+      "requirement_id": "R173",
+      "behaviors": [
+        "B71"
+      ],
+      "specification_state": "specified",
+      "implementation_state": "implemented",
+      "evidence_state": [],
+      "acceptance_case_ids": [
+        "S59-01"
+      ],
+      "evidence_level": "none",
+      "implementation_refs": [
+        "crates/shenko-subject/src/native_output.rs#parse",
+        "crates/shenko-subject/src/native_history.rs#NativeMessages::collect",
+        "crates/shenko-store/src/native_tools.rs#Store::validate_native_controls",
+        "crates/shenko-types/src/tool.rs#OfferedTool"
+      ],
+      "audit_evidence_refs": [
+        "crates/shenko-subject/src/recovery_tests.rs native_output_end_binds_visible_text_to_the_complete_raw_result, native_duplicate_obligation_terminal_opens_a_recoverable_correction, native_duplicate_identity_is_rejected_before_s1_and_can_be_corrected",
+        "crates/shenko-store/src/native_tools.rs validates the sealed offered-tool declarations, raw response, typed arguments and resulting intents before S1"
+      ],
+      "audit_gap": "Named native/failure/recovery cases are bound; full acceptance evidence is not yet recorded.",
+      "evidence_refs": [],
+      "blockers": [],
+      "satisfied": false,
+      "note": "Native tool protocol implementation and scoped regressions exist; this row does not claim full product acceptance."
+    },
+    {
+      "requirement_id": "R174",
+      "behaviors": [
+        "B72"
+      ],
+      "specification_state": "specified",
+      "implementation_state": "implemented",
+      "evidence_state": [],
+      "acceptance_case_ids": [
+        "S59-02"
+      ],
+      "evidence_level": "none",
+      "implementation_refs": [
+        "crates/shenko-store/src/control_recovery.rs#Store::recover_control_admission",
+        "crates/shenko-subject/src/child.rs#NativeChildService::frozen_handler",
+        "crates/shenko-types/src/task.rs#ImplementationRef::same_implementation"
+      ],
+      "audit_evidence_refs": [
+        "crates/shenko-store/tests/store_roundtrip.rs chosen_s1_recovers_with_typed_and_legacy_root_predecessors",
+        "crates/shenko-subject/src/recovery_tests.rs frozen_generic_task_survives_same_implementation_reregistration, frozen_generic_task_survives_store_and_registry_restart",
+        "crates/shenko-subject/src/request_recovery_tests.rs runtime_reconciled_retry_rebinds_s0_across_local_timeout_and_max_tokens_upgrade"
+      ],
+      "audit_gap": "Scoped recovery regressions exist; a complete multi-cut acceptance receipt is not yet recorded.",
+      "evidence_refs": [],
+      "blockers": [],
+      "satisfied": false,
+      "note": "Recovery keeps original attempt and Unknown debt while same plugin/artifact implementations survive registry epoch changes."
+    },
+    {
+      "requirement_id": "R175",
+      "behaviors": [
+        "B73"
+      ],
+      "specification_state": "specified",
+      "implementation_state": "implemented",
+      "evidence_state": [],
+      "acceptance_case_ids": [
+        "S60-01"
+      ],
+      "evidence_level": "none",
+      "implementation_refs": [
+        "crates/shenko-channel-napcat/src/channel.rs#NapCatChannel::verify_reference",
+        "crates/shenko-exec-host/src/contact_task.rs#NapCatContactsHandler::authorize_conversation"
+      ],
+      "audit_evidence_refs": [
+        "crates/shenko-channel-napcat/src/channel.rs tests::reply_reference_is_checked_against_the_original_before_send",
+        "crates/shenko-exec-host/src/contact_task.rs tests::conversation_grants_come_from_originals_and_do_not_cross_audiences"
+      ],
+      "audit_gap": "Loopback authorization and original-message checks exist; real QQ account round-trip evidence remains separate.",
+      "evidence_refs": [],
+      "blockers": [],
+      "satisfied": false,
+      "note": "Cross-conversation reads stay within verified inbound grants and sends re-check the original at T1."
+    },
+    {
+      "requirement_id": "R176",
+      "behaviors": [
+        "B74"
+      ],
+      "specification_state": "specified",
+      "implementation_state": "implemented",
+      "evidence_state": [],
+      "acceptance_case_ids": [
+        "S61-01"
+      ],
+      "evidence_level": "none",
+      "implementation_refs": [
+        "crates/shenko-ui/src/endpoints.rs#Endpoints::open",
+        "crates/shenko-broker/src/model_catalog.rs#discover",
+        "crates/shenko-ui/web/src/inference-endpoints.tsx#InferenceEndpoints"
+      ],
+      "audit_evidence_refs": [
+        "crates/shenko-ui/src/endpoints.rs tests::endpoint_keys_use_the_private_data_dir_without_home_or_xdg",
+        "crates/shenko-ui/src/endpoints.rs stores endpoint keys under data_dir/bootstrap/endpoint-keys with private permissions and atomic publication"
+      ],
+      "audit_gap": "No-HOME/XDG reopen is covered; complete API authorization and hostile-filesystem acceptance evidence is not yet recorded.",
+      "evidence_refs": [],
+      "blockers": [],
+      "satisfied": false,
+      "note": "Endpoint credentials are node-private and the browser only handles non-secret display state."
+    },
+    {
+      "requirement_id": "R177",
+      "behaviors": [
+        "B75"
+      ],
+      "specification_state": "specified",
+      "implementation_state": "implemented",
+      "evidence_state": [],
+      "acceptance_case_ids": [
+        "S61-02"
+      ],
+      "evidence_level": "none",
+      "implementation_refs": [
+        "crates/shenko-ui/web/src/timeline-reducer.ts#TimelineReducer::handleTimelinePart",
+        "crates/shenko-ui/web/src/conversation-data.ts#useConversations",
+        "crates/shenko-store/src/output_parts.rs#Store::live_output_replay_start"
+      ],
+      "audit_evidence_refs": [
+        "crates/shenko-ui/web/tests/wave-ab-regressions.test.mjs absorbed stream chunks stay idempotent through stream and committed replay",
+        "crates/shenko-store/tests/store_roundtrip.rs live_replay_skips_previous_step_parts_until_the_current_step_has_output"
+      ],
+      "audit_gap": "Direct reducer and replay-cursor regressions exist; a full browser reconnect journey is not yet recorded.",
+      "evidence_refs": [],
+      "blockers": [],
+      "satisfied": false,
+      "note": "Replay is idempotent by durable identity and failed reads wait for a new committed event or reconnect."
     }
   ],
-  "count": 172,
+  "count": 177,
   "acceptance_binding_scope": "Each case exercises at least one clause of the named requirement. A binding records scope. Execution, evidence class and full satisfaction are assessed separately.",
   "implementation_audit_ref": "docs/requirements/requirements-audit-20261205.json",
   "source_contract_trace": {
@@ -14827,7 +14963,7 @@
         "docs/specs/subject-runtime.md#spec-57-1",
         "docs/specs/subject-runtime.md#spec-6"
       ],
-      "crates/shenko-subject/src/loop_runner.rs#system_prompt_suffix": [
+      "crates/shenko-subject/src/loop_runner.rs#append_step_context": [
         "docs/specs/subject-runtime.md#spec-57-8"
       ],
       "crates/shenko-subject/src/model_child.rs#ModelChildHandler::call_nested_child": [
@@ -14956,7 +15092,7 @@
         "docs/specs/nodes.md#spec-22-1",
         "docs/specs/subject-runtime.md#spec-5-1"
       ],
-      "crates/shenko-subject/tests/local_model_behavior.rs#local_model_follows_the_shipped_control_protocol": [
+      "crates/shenko-subject/tests/local_model_behavior.rs#local_model_follows_the_shipped_native_tool_protocol": [
         "docs/specs/nodes.md#spec-22-1",
         "docs/specs/subject-runtime.md#spec-5-1"
       ],
@@ -17226,6 +17362,48 @@
       ],
       "scripts/layerfs-companion.mjs#send": [
         "docs/specs/durable-state.md#spec-10-2-1"
+      ],
+      "crates/shenko-broker/src/model_catalog.rs#discover": [
+        "docs/specs/web-interface.md#spec-61-1"
+      ],
+      "crates/shenko-store/src/input_disposition.rs#pending_disposition_sql": [
+        "docs/specs/subject-runtime.md#spec-59-2"
+      ],
+      "crates/shenko-store/src/native_tools.rs#Store::validate_native_controls": [
+        "docs/specs/subject-runtime.md#spec-59-1"
+      ],
+      "crates/shenko-store/src/trajectory/historical_prompt.rs#sections": [
+        "docs/specs/web-interface.md#spec-61-2"
+      ],
+      "crates/shenko-subject/src/native_history.rs#NativeMessages::collect": [
+        "docs/specs/subject-runtime.md#spec-59-1"
+      ],
+      "crates/shenko-subject/src/native_output.rs#parse": [
+        "docs/specs/subject-runtime.md#spec-59-1"
+      ],
+      "crates/shenko-types/src/tool.rs#OfferedTool": [
+        "docs/specs/subject-runtime.md#spec-59-1"
+      ],
+      "crates/shenko-ui/src/endpoints.rs#Endpoints::open": [
+        "docs/specs/web-interface.md#spec-61-1"
+      ],
+      "crates/shenko-ui/web/src/inference-endpoints.tsx#InferenceEndpoints": [
+        "docs/specs/web-interface.md#spec-61-1"
+      ],
+      "crates/shenko-ui/web/src/timeline-history.ts#readTimelineHistory": [
+        "docs/specs/web-interface.md#spec-61-2"
+      ],
+      "crates/shenko-channel-napcat/src/channel.rs#NapCatChannel::verify_reference": [
+        "docs/specs/channels.md#spec-60-1"
+      ],
+      "crates/shenko-exec-host/src/contact_task.rs#NapCatContactsHandler::authorize_conversation": [
+        "docs/specs/channels.md#spec-60-1"
+      ],
+      "crates/shenko-ui/web/src/timeline-reducer.ts#TimelineReducer::handleTimelinePart": [
+        "docs/specs/web-interface.md#spec-61-2"
+      ],
+      "crates/shenko-ui/web/src/conversation-data.ts#useConversations": [
+        "docs/specs/web-interface.md#spec-61-2"
       ]
     },
     "citation_migration": [
@@ -42111,7 +42289,7 @@
       },
       "878034d3af9c55cd75e616bc47dfb8219164222596894b5aa274e3e227f67453": {
         "symbol_refs": [
-          "crates/shenko-subject/src/loop_runner.rs#system_prompt_suffix"
+          "crates/shenko-subject/src/loop_runner.rs#append_step_context"
         ],
         "binding_scope": "enclosing_declaration",
         "citation_locations": {}
@@ -43265,7 +43443,7 @@
           "crates/shenko-subject/tests/local_model_behavior.rs#REPLY_ACCOUNT",
           "crates/shenko-subject/tests/local_model_behavior.rs#Scenario",
           "crates/shenko-subject/tests/local_model_behavior.rs#idle_keeps_thinking",
-          "crates/shenko-subject/tests/local_model_behavior.rs#local_model_follows_the_shipped_control_protocol",
+          "crates/shenko-subject/tests/local_model_behavior.rs#local_model_follows_the_shipped_native_tool_protocol",
           "crates/shenko-subject/tests/local_model_behavior.rs#messages_for",
           "crates/shenko-subject/tests/local_model_behavior.rs#private_message",
           "crates/shenko-subject/tests/local_model_behavior.rs#raw_object",

@@ -127,7 +127,7 @@ fn a_group_target_is_refused_because_the_protocol_has_no_group_send() {
         "room-1".to_string(),
         plugin.account_scope(),
     );
-    let error = plugin.describe(&target).expect_err("no group send exists");
+    let error = plugin.describe(&target, "").expect_err("no group send exists");
     assert!(
         matches!(error, ChannelError::UnsupportedTarget { .. }),
         "the refusal names the unsupported target: {error:?}"
@@ -144,7 +144,7 @@ fn a_target_of_another_account_is_refused() {
         "ilink:other-bot",
     );
     let error = plugin
-        .describe(&target)
+        .describe(&target, "")
         .expect_err("another account's conversation is not this connector's");
     assert!(
         matches!(error, ChannelError::UnsupportedTarget { .. }),
@@ -156,7 +156,7 @@ fn a_target_of_another_account_is_refused() {
 fn a_reply_without_the_conversations_own_context_token_is_refused() {
     let plugin = plugin();
     let error = plugin
-        .describe(&direct_target(&plugin, "wxid_user"))
+        .describe(&direct_target(&plugin, "wxid_user"), "")
         .expect_err("no inbound context was ever seen for this conversation");
     assert!(
         matches!(error, ChannelError::UnresolvedReply { .. }),
@@ -177,7 +177,7 @@ fn a_reply_carries_the_context_token_the_inbound_message_provided() {
         },
     );
     let dispatch = plugin
-        .describe(&direct_target(&plugin, "wxid_user"))
+        .describe(&direct_target(&plugin, "wxid_user"), "")
         .expect("the remembered context describes the send");
     assert!(matches!(dispatch.action, ChannelAction::Send));
     assert_eq!(dispatch.platform_action, ACTION_SEND_DIRECT);
@@ -203,7 +203,7 @@ fn a_context_outside_the_reply_window_is_not_described() {
         },
     );
     let error = plugin
-        .describe(&direct_target(&plugin, "wxid_user"))
+        .describe(&direct_target(&plugin, "wxid_user"), "")
         .expect_err("the reply window closed");
     assert!(
         matches!(error, ChannelError::UnresolvedReply { .. }),
