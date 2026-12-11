@@ -141,8 +141,9 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::quota::QUOTA_SCHEMA)?;
     // Local, rebuildable period evidence: the provider-terminal end of an
     // attempt (mirrored from its JSON for indexed reads) and the fixed-period
-    // ends providers announced. Additive; no existing row is rewritten or
-    // backfilled, so attempts recorded earlier keep no end.
+    // ends providers announced. Additive; the migration rewrites no row. It
+    // records which attempts predate end recording; the store later gives
+    // them only the ends their durable provider-terminal evidence proves.
     ensure_column(conn, "quota_attempts", "ended_by_ns", "INTEGER")?;
     conn.execute_batch(crate::quota::QUOTA_PERIOD_SCHEMA)?;
     // Durable browser input submission bindings. Additive,

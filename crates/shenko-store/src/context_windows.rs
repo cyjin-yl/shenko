@@ -321,6 +321,22 @@ impl Store {
     }
 
     /// Only the current window and its derivatives, verified like `all`.
+    /// Identity of the scope's newest window, without its body or
+    /// derivative bytes. Committed windows are immutable, so a reader that
+    /// already holds this window can keep using it.
+    pub fn context_window_head_id(&self, scope_id: EntityId) -> Result<Option<EntityId>, ShenkoError> {
+        let conn = self.ledger.conn.lock();
+        conn.query_row(
+            "SELECT window_id FROM context_windows WHERE scope_id = ?1 ORDER BY generation DESC LIMIT 1",
+            params![scope_id.to_string()],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(storage)?
+        .map(|id| id.parse().map_err(|_| storage("invalid context window id")))
+        .transpose()
+    }
+
     pub fn context_window_head(&self, scope_id: EntityId) -> Result<Option<StoredContextWindow>, ShenkoError> {
         let conn = self.ledger.conn.lock();
         conn.query_row(

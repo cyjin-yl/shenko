@@ -210,7 +210,7 @@ fn a_store_free_request_survives_refusal_until_a_window_commits() {
         Err(shenko_context_policy::PublishError::StaleSource { .. })
     ));
     assert!(!registry.rollover_pending(), "late refusal cannot revive an answered request");
-    assert_eq!(registry.ledger().current().unwrap(), committed);
+    assert_eq!(*registry.ledger().current().unwrap(), committed);
 }
 
 #[test]
