@@ -896,6 +896,9 @@ pub async fn watch_installed_wasi_plugins(
         let mut active = active;
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // The projection reads every retained unit version. Re-run it only
+        // after the Node file changed, or after a failed pass.
+        let mut reconciled_at = None;
         loop {
             tokio::select! {
                 biased;
@@ -903,13 +906,25 @@ pub async fn watch_installed_wasi_plugins(
                 _ = shutdown.cancelled() => break,
                 _ = tick.tick() => {}
             }
-            if let Err(error) =
-                reconcile_installed_wasi_plugins(&supervisor, &store, &node, &mut active).await
-            {
-                tracing::error!(
-                    %error,
-                    "installed WASI reconciliation failed; retaining ownership for retry"
-                );
+            let token = match node.lock().change_token() {
+                Ok(token) => token,
+                Err(error) => {
+                    tracing::warn!(%error, "installed WASI watcher could not read the Node change token; retrying");
+                    continue;
+                }
+            };
+            if reconciled_at == Some(token) {
+                continue;
+            }
+            match reconcile_installed_wasi_plugins(&supervisor, &store, &node, &mut active).await {
+                Ok(_) => reconciled_at = Some(token),
+                Err(error) => {
+                    reconciled_at = None;
+                    tracing::error!(
+                        %error,
+                        "installed WASI reconciliation failed; retaining ownership for retry"
+                    );
+                }
             }
         }
         let mut first_error = None;
