@@ -80,6 +80,10 @@ impl FingerprintStamp {
 /// Distinct option sets remembered at once (the report plus a few peers).
 const FINGERPRINT_MEMO_SLOTS: usize = 8;
 
+/// Rows, derivatives, local subject, commit high water and allocated export
+/// order of one snapshot read.
+type SnapshotRead = (Vec<CognitionRow>, Vec<CognitionDerivative>, Option<EntityId>, LedgerSeq, Option<u64>);
+
 pub(crate) struct FingerprintMemo {
     stamp: FingerprintStamp,
     computed_at: std::time::Instant,
@@ -554,13 +558,7 @@ impl Store {
         tx: &rusqlite::Transaction<'_>,
         allocate_order: bool,
         local_boundary_preserved: bool,
-    ) -> Result<(
-        Vec<CognitionRow>,
-        Vec<CognitionDerivative>,
-        Option<EntityId>,
-        LedgerSeq,
-        Option<u64>,
-    )> {
+    ) -> Result<SnapshotRead> {
         // The subject boundary request is local controller state, not part of
         // this archive schema. A paused head without its request would strand
         // a peer receiver and must never be acknowledged as a complete
@@ -600,13 +598,13 @@ impl Store {
             if !local_boundary_preserved && is_local_control_class(spec.name) {
                 continue;
             }
-            rows.extend(read_table(&tx, spec)?);
+            rows.extend(read_table(tx, spec)?);
         }
-        let derivatives = read_derivatives(&tx)?;
+        let derivatives = read_derivatives(tx)?;
         // Replicated genesis rows stay history; the export is labeled by the
         // subject this installation actually owns, never an arbitrary row.
         let agent_id: Option<EntityId> =
-            crate::store::read_local_subject_id(&tx, self.ledger.ledger_id())?;
+            crate::store::read_local_subject_id(tx, self.ledger.ledger_id())?;
         let high_water: i64 = tx
             .query_row("SELECT COALESCE(MAX(seq),0) FROM commit_log", [], |row| {
                 row.get(0)
