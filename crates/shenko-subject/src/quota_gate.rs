@@ -359,7 +359,9 @@ fn compute_quota_decision(
                 continue;
             };
             let options = source.options();
-            let attempts = store.quota_attempts(&provider_id, &scope)?;
+            // Attempts, period floors and the ledger head in one read, so
+            // the forecast's head names exactly the attempts it counted.
+            let inputs = store.quota_forecast_inputs(&snapshot, options.clock_uncertainty)?;
             let assumptions: std::collections::HashMap<
                 String,
                 shenko_quota::WindowAssumptions,
@@ -379,7 +381,7 @@ fn compute_quota_decision(
             let forecast = strategies
                 .forecast(shenko_quota::ForecastRequest {
                     snapshot: &snapshot,
-                    attempts: &attempts,
+                    inputs: &inputs,
                     assumptions: &assumptions,
                     now,
                     options,
@@ -815,10 +817,25 @@ if let Err(error) = store.record_quota_snapshot(&snapshot) {
     warn!(%error, "quota snapshot rejected; response evidence not recorded");
 } }
 
-/// A terminal result settles what the provider actually reported for the
-/// request's bound attempt rows. Windows that cannot be measured keep
+/// The input the `api:*` rate-limit windows charge. They are read from the
+/// Anthropic rate-limit headers, whose input limit counts uncached input:
+/// `input_tokens` plus cache writes, which the provider reports apart from
+/// it. A response that does not report cache writes leaves the input
+/// unmeasured, so the window keeps its estimate instead of a smaller guess.
+/// Cache reads are not charged here; the next header reading reflects them
+/// for any model that does count them.
+fn uncached_input_tokens(usage: &shenko_broker::request::TokenUsage) -> Option<u64> {
+    usage.input_tokens.zip(usage.cache_write_tokens)
+        .map(|(input, cache_write)| input.saturating_add(cache_write))
+}
+
+/// A provider-terminal result records, for every bound attempt row of the
+/// send in one transaction, that the provider finished it, and settles what
+/// the provider actually reported. Windows that cannot be measured keep
 /// billing unknown — a partially measured token cost is never settled to a
-/// guessed total.
+/// guessed total — but still carry the end, so a later fixed period can
+/// prove the attempt was billed before it. Any other termination records
+/// nothing: the provider may still bill it.
 pub(crate) fn settle_quota_terminal(store: &shenko_store::store::Store,
 result: &shenko_broker::request::InferenceResult,
 request_id: EntityId,
@@ -826,6 +843,9 @@ send_id: EntityId,) {
 if result.termination.kind != shenko_broker::request::TerminationKind::ProviderTerminal {
     return;
 }
+// Taken after the terminal result arrived: every consumption of the send
+// happened at or before it.
+let ended_by = chrono::Utc::now();
 let Some(reservation) = armed_quota_reservation(store, request_id, send_id) else {
     return;
 };
@@ -833,31 +853,25 @@ let usage = result
     .response
     .as_ref()
     .and_then(|response| response.usage.as_ref());
-for bound in &reservation.attempts {
-    let measured: Option<u64> = match bound.window.window_key.as_str() {
-        "api:requests" => Some(1),
-        "api:input-tokens" => usage.and_then(|u| u.input_tokens),
-        "api:output-tokens" => usage.and_then(|u| u.output_tokens),
-        "api:tokens" => usage.and_then(|u| {
-            u.input_tokens.zip(u.output_tokens).map(|(input, output)| {
-                input.saturating_add(output)
-            })
-        }),
-        _ => None,
-    };
-    let Some(measured) = measured else { continue };
-    let Some(cost) = shenko_quota::Range::point(measured as f64) else {
-        continue;
-    };
-    if let Err(error) = store.settle_quota_attempt(
-        reservation.admission.request_id,
-        &bound.window,
-        bound.ledger_commit.seq,
-        cost,
-        shenko_quota::AttemptBilling::Settled,
-    ) {
-        warn!(%error, "quota attempt settle rejected");
-    }
+let measured: Vec<(shenko_quota::WindowRef, shenko_quota::Range)> = reservation.attempts.iter()
+    .filter_map(|bound| {
+        let measured: Option<u64> = match bound.window.window_key.as_str() {
+            "api:requests" => Some(1),
+            "api:input-tokens" => usage.and_then(uncached_input_tokens),
+            "api:output-tokens" => usage.and_then(|u| u.output_tokens),
+            "api:tokens" => usage.and_then(|u| {
+                uncached_input_tokens(u).zip(u.output_tokens).map(|(input, output)| {
+                    input.saturating_add(output)
+                })
+            }),
+            _ => None,
+        };
+        measured.and_then(|measured| shenko_quota::Range::point(measured as f64))
+            .map(|cost| (bound.window.clone(), cost))
+    })
+    .collect();
+if let Err(error) = store.record_quota_send_terminal(send_id, ended_by, &measured) {
+    warn!(%error, "quota send terminal evidence rejected");
 } }
 
 #[cfg(test)]

@@ -43,7 +43,7 @@ fn snapshot(remaining: f64, observed_at: DateTime<Utc>) -> QuotaSnapshot {
 }
 
 fn options() -> ForecastOptions {
-    ForecastOptions { ttl: Duration::minutes(5), stale: StaleUse::Refuse }
+    ForecastOptions { ttl: Duration::minutes(5), stale: StaleUse::Refuse, ..ForecastOptions::default() }
 }
 
 /// One cloud profile costing one percentage point of the fixed-period window.
@@ -89,7 +89,7 @@ fn available(policy: &QuotaPolicy) -> HashMap<String, BackendState> {
 }
 
 fn reading(remaining: f64) -> QuotaForecast {
-    forecast(&snapshot(remaining, now()), &[], &HashMap::new(), now(), options())
+    forecast(&snapshot(remaining, now()), &ForecastInputs::default(), &HashMap::new(), now(), options())
 }
 
 fn decided(policy: &QuotaPolicy, forecast: &QuotaForecast) -> PolicyDecision {
@@ -342,6 +342,7 @@ fn legacy_rows_round_trip_byte_identically() {
         "emergency_reserve_by_window",
         "uncertainty_margin",
         "admission_pacing",
+        "clock_uncertainty",
     ] {
         assert!(!policy_json.contains(absent), "{absent} must not appear on a default policy");
     }
@@ -377,7 +378,9 @@ fn legacy_rows_round_trip_byte_identically() {
     assert_eq!(reparsed.confidence, Confidence::Unknown);
     assert_eq!(serde_json::to_value(&reparsed).unwrap(), forecast_value);
     let forecast_text = serde_json::to_string(&reparsed).unwrap();
-    for absent in ["cost_model_version", "horizon", "confidence"] {
+    for absent in ["cost_model_version", "horizon", "confidence", "local_ledger_commit", "period_floor",
+        "clock_uncertainty"]
+    {
         assert!(!forecast_text.contains(absent));
     }
 
@@ -390,7 +393,21 @@ fn legacy_rows_round_trip_byte_identically() {
     assert!(reparsed.scenarios.is_empty());
     assert_eq!(serde_json::to_value(&reparsed).unwrap(), decision_value);
     let decision_text = serde_json::to_string(&reparsed).unwrap();
-    for absent in ["strategy", "round_estimates", "scenarios"] {
+    for absent in ["strategy", "round_estimates", "scenarios", "local_ledger_commit"] {
         assert!(!decision_text.contains(absent));
     }
+    // Every legacy constraint keeps its attempt list key, even when empty.
+    assert!(decision_text.contains("\"accounted_attempts\":[]"));
+
+    // An attempt row written before provider-terminal evidence existed reads
+    // as having no end and writes back the same bytes.
+    let legacy_attempt = serde_json::json!({
+        "request_id": EntityId::new(), "provider_id": "anthropic", "account_scope_ref": "sub",
+        "window_key": "five_hour", "unit": "percent",
+        "ledger_commit": shenko_types::commit::CommitRef::new(EntityId::new(), shenko_types::ids::LedgerSeq(4)),
+        "cost": Range::point(2.0).unwrap(), "billing": "unknown",
+    });
+    let reparsed: LocalAttempt = serde_json::from_value(legacy_attempt.clone()).unwrap();
+    assert!(reparsed.ended.is_none());
+    assert_eq!(serde_json::to_value(&reparsed).unwrap(), legacy_attempt);
 }
