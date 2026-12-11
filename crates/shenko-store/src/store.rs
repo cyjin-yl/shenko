@@ -66,11 +66,11 @@ pub struct Store {
     /// The last cognition fingerprint and what it covered. Process-local:
     /// a new handle recomputes once.
     pub(crate) cognition_fingerprint_memo: Mutex<Option<crate::cognition::FingerprintMemo>>,
-    /// Model outcome digests already found to carry no chat-only reasoning.
-    /// A history read classifies every assistant item; the outcome object
-    /// (with the raw provider response) is content-addressed, so a negative
-    /// verdict never changes and need not be re-read and re-parsed.
-    pub(crate) reasoning_absent: Mutex<std::collections::HashSet<shenko_types::object::Digest>>,
+    /// Chat-only reasoning verdicts by model outcome digest. A history read
+    /// classifies every assistant item; the outcome object (with the raw
+    /// provider response) is content-addressed, so its verdict never changes
+    /// and need not be re-read and re-parsed.
+    pub(crate) reasoning_memo: Mutex<crate::raw_session::ReasoningMemo>,
 }
 
 /// Acquire before any enclosing installation/Node/SQLite reservation, and
@@ -255,7 +255,7 @@ impl Store {
             semantic_wait_clock: Mutex::new(WaitClock::new()),
             error_journal_dropped: AtomicU64::new(0),
             cognition_fingerprint_memo: Mutex::new(None),
-            reasoning_absent: Mutex::new(std::collections::HashSet::new()),
+            reasoning_memo: Mutex::new(Default::default()),
         };
         // Explicit migration of the sealed publication targets. It never
         // aborts the open: a record that cannot be converted stays

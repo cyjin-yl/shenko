@@ -29,8 +29,52 @@ use shenko_types::subject::{
 use crate::session_events::{COLUMNS, StoredSessionEvent, parse_row, row};
 use crate::store::{Store, checked_head, checked_head_mode, read_step, storage_error, validate_step_binding};
 
-/// Bound on the negative reasoning memo (about 1.6 MB of digests); cleared when full.
-const REASONING_ABSENT_MEMO: usize = 16_384;
+/// Bounds on the reasoning memo: verdict count and retained reasoning text.
+/// The memo is cleared when either is exceeded.
+const REASONING_MEMO_ENTRIES: usize = 16_384;
+const REASONING_MEMO_TEXT_BYTES: usize = 8 << 20;
+
+/// What an outcome digest's chat-only reasoning resolves to.
+#[derive(Clone)]
+enum ReasoningVerdict {
+    Absent,
+    /// The reasoning equals the sealed result text, which the reader passes.
+    Sealed,
+    /// The sealed text was blank; the extracted reasoning is kept.
+    Extracted(std::sync::Arc<str>),
+}
+
+#[derive(Default)]
+pub(crate) struct ReasoningMemo {
+    verdicts: std::collections::HashMap<shenko_types::object::Digest, ReasoningVerdict>,
+    text_bytes: usize,
+}
+
+impl ReasoningMemo {
+    fn get(&self, digest: &shenko_types::object::Digest, text: &str) -> Option<Option<String>> {
+        Some(match self.verdicts.get(digest)? {
+            ReasoningVerdict::Absent => None,
+            ReasoningVerdict::Sealed => Some(text.to_owned()),
+            ReasoningVerdict::Extracted(reasoning) => Some(reasoning.to_string()),
+        })
+    }
+
+    fn insert(&mut self, digest: shenko_types::object::Digest, text: &str, reasoning: Option<&str>) {
+        let verdict = match reasoning {
+            None => ReasoningVerdict::Absent,
+            Some(reasoning) if reasoning == text => ReasoningVerdict::Sealed,
+            Some(reasoning) => ReasoningVerdict::Extracted(reasoning.into()),
+        };
+        let bytes = match &verdict { ReasoningVerdict::Extracted(reasoning) => reasoning.len(), _ => 0 };
+        if self.verdicts.len() >= REASONING_MEMO_ENTRIES || self.text_bytes + bytes > REASONING_MEMO_TEXT_BYTES {
+            self.verdicts.clear();
+            self.text_bytes = 0;
+        }
+        if bytes <= REASONING_MEMO_TEXT_BYTES && self.verdicts.insert(digest, verdict).is_none() {
+            self.text_bytes += bytes;
+        }
+    }
+}
 
 /// One read-only input projection for both durable selection and volatile
 /// native-result wakes. Its time comes from the original T2 task fact, never
@@ -1665,13 +1709,9 @@ impl Store {
         // The outcome binds the result digest checked above, so its digest
         // alone decides the verdict.
         let outcome_digest = &fact.model_outcome_ref.digest;
-        if self.reasoning_absent.lock().contains(outcome_digest) { return Ok(None); }
+        if let Some(reasoning) = self.reasoning_memo.lock().get(outcome_digest, text) { return Ok(reasoning); }
         let reasoning = self.recorded_model_outcome(&step)?.chat_reasoning_for_result(text);
-        if reasoning.is_none() {
-            let mut absent = self.reasoning_absent.lock();
-            if absent.len() >= REASONING_ABSENT_MEMO { absent.clear(); }
-            absent.insert(outcome_digest.clone());
-        }
+        self.reasoning_memo.lock().insert(outcome_digest.clone(), text, reasoning.as_deref());
         Ok(reasoning)
     }
 
