@@ -21,6 +21,7 @@ Shenko 由**本地模型**驱动。一个行为即使有完整的 Rust 测试、
 | system prompt | `shenko_subject::canonical_system_prompt()` + `IdentityService::persona_section()` |
 | 事件投影 | `shenko_subject::staged_message_text()`、`selectable_events_prompt()`、`IDLE_CONTINUATION_PROMPT` |
 | 运行时历史 | `shenko_subject::runtime_tool_result_message()`、`recovery_branch_notice()` 与 Store 的 publication evidence |
+| 时间贡献 | `shenko_subject::time_awareness_text()`（enabled 条件经真实 `ContributionRegistry` 注入） |
 | 模型调用 | `shenko_broker::local_provider::LocalModelProvider`（真实 OpenAI wire） |
 | 输出判定 | `shenko_subject::native_output::parse()`，与 S0 封存的实际 `offered_tools` 和 provider 原始调用一致 |
 
@@ -166,11 +167,54 @@ Store/CAS，并写入 `plan.json`、每回合的 sealed input、原始模型输�
 `[昵称 · 群 群号]`），并在输出合同里说明号码取自消息头。实测数据见对应 evidence
 文件；它不是完整 C09/C16 或真实渠道送达的验收。
 
+## 时间理解的直接验收 / Direct time-understanding scenarios
+
+`local_model_behavior` 的时间感知对照在**每个样本的全新真实 Store** 上运行：
+`initialize_genesis` → 真实通道分类与 `InboxEvent` → subject S0 密封请求 →
+`LocalModelProvider` 的 OpenAI wire → S1 提交 → 产品 `native_output::parse()`。
+时间读数通过真实 `ContributionRegistry` 投影到密封请求的 provider payload（作为 transient message 追加）；测试不复制贡献文案，
+也不手工构造 raw object 或解析结果。禁用与启用条件使用同一测试二进制。
+
+完整场景集仍是默认行为；归因于时间感知的对照可用 `SHENKO_BEHAVIOR_SCENARIO`
+限制为三个直接时间场景和一个 fresh timestamp 回归场景，例如：
+
+```sh
+SHENKO_BEHAVIOR_SCENARIO=state_current_utc_time,judge_three_hour_old_message,reminder_due_in_two_hours,reply_to_fresh_timestamped_message \
+SHENKO_LOCAL_MODEL_URL=http://10.10.10.11:8000 \
+SHENKO_LOCAL_MODEL=qwen4-35b-a3b-w8a16 \
+SHENKO_BEHAVIOR_SAMPLES=8 SHENKO_BEHAVIOR_MIN_RATE=0.85 \
+cargo test -p shenko-subject --test local_model_behavior time_awareness_real_store::time_awareness_facts_are_understood -- --nocapture
+```
+
+该过滤只改变被测场景集合，不改变任何场景判定；baseline 与 enabled 必须使用相同的
+过滤值、端点、模型、采样数和测试二进制。#514 的时间感知证据见
+[`docs/evidence/local-model-behavior-time-awareness-2026-12-10.json`](../evidence/local-model-behavior-time-awareness-2026-12-10.json)，
+不覆盖 #515 的运行时决策证据。
+
+三个直接场景分别要求模型：
+
+1. 从三小时前的消息与当前读数中识别**当前 UTC 年月日时刻**，并调用 `remember` 工具，
+   把严格格式的结论写入真实 `OutputAction::Remember`；
+2. 用“现在减平台发送时间”判断一条消息的**整小时年龄**，同样经 `remember` 工具交付；
+3. 把“以现在处理消息的时刻为起点，两小时后”转换成 `obligation` 工具的绝对 `due_at`。
+
+前两个场景的评分只看真实 parser 交付的 `OutputAction::Remember`：恰好一个，
+去除空白后与评分说明中的完整事实**逐字相等**。单位、标点和数值都必须正确；
+同时允许至多一个已由 parser 校验事件 ID 与协议合法性的 `OutputAction::Dispose`，
+因为处置输入与理解时间正交。仍拒绝 `Reply`、`ToolError`、任何其他 action、
+额外 Remember 和第二个 Dispose；不使用关键词过滤、子串命中或样例特判。到期提醒场景检查真实 parser 交付的
+`OutputAction::Obligation`，要求恰好一个带 `due_at` 的提醒，且时间落在样本读数
+之后两小时的 15 分钟容差内。当前 UTC 与消息年龄场景使用三小时前的平台发送时间；
+到期提醒使用二十分钟前的平台发送时间，既保留请求的当前相关性，也让“发送时间 + 两小时”
+超出容差。三个场景在 disabled 条件下都没有当前读数，因此也能直接观察贡献是否提供了
+模型原本不知道的事实。enabled 条件只增加 `time_awareness_text(now)` 贡献，不改变其他
+模型可见规则或观察路径。
+
 ## 首请求控制协议对照 / First-request protocol observation
 
 `scripts/real_protocol_observation.py` 补充一个范围更窄、使用实际 CLI 的观察入口。
-上面的 Rust harness 保持原有基础行为覆盖；它直接调用 provider，不能替代工具委派的
-真实 Store、完整能力目录、subject step 和 S1 接纳证据。
+上面的 Rust harness 每个样本都使用真实 Store、subject step、S0 封存的工具目录和 S1
+接纳证据；CLI 观察仍不可替代这些检查。
 
 这次澄清来自候选 `cb1d0632` 的实际失败：首个响应以 `stop` 结束，但将 `[delegate]`
 与 JSON 分成两行，得到 `CONTROL_PROTOCOL_INVALID`（第 3 行，`empty action`）。

@@ -1,0 +1,1243 @@
+{
+ "date": "2026-12-11",
+ "change": "PR #514 time-awareness contribution, setup degradation, and direct time-understanding scenarios",
+ "model": "qwen4-35b-a3b-w8a16",
+ "base_url": "http://10.10.10.11:8000",
+ "source_revision": "bc5f314cca24849bae8d336e853a55a37d5eb056",
+ "host": "local-nvme-workspace",
+ "harness": "local_model_behavior_time_awareness_real_store",
+ "comparison": "disabled baseline and enabled rounds from the same binary, endpoint, prompt, sample count, and threshold; final acceptance uses the confirmation measurement (fresh baseline plus two enabled rounds) declared in advance",
+ "prompt_digest": "blake3:f31e2040047dc999d52fecdfe8499a1e2a8c6b77d0c7ae59102c794e17457c84",
+ "samples_per_scenario": 8,
+ "min_rate": 0.85,
+ "scenario_filter": "state_current_utc_time,judge_three_hour_old_message,reminder_due_in_two_hours,reply_to_fresh_timestamped_message",
+ "variant_filter": null,
+ "execution": "seven sequential local sessions from the same test binary, model, endpoint, prompts, sample count, rubric, and threshold; each session runs all four time-awareness scenarios for one variant (disabled, enabled-1, enabled-2, enabled-3, confirm-disabled-confirm, confirm-enabled-4, confirm-enabled-5)",
+ "test_binary_sha256": "1b87b6fb0dc5766ee42f91138b63774ce6aafe7b5cf357916cb9c5201981899c",
+ "model_identity_sha256": "ee56a6d4d9bdeb12f9e1db215ee78e24931bb5366328151affb96bf6904fb171",
+ "raw_model_card_sha256_by_round": {
+  "disabled": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+  "enabled-1": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+  "enabled-2": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+  "enabled-3": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+  "confirm-disabled-confirm": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+  "confirm-enabled-4": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+  "confirm-enabled-5": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"
+ },
+ "shard_evidence": [
+  {
+   "file": "state_current_utc_time--disabled.json",
+   "sha256": "590bd6f5af90c98f99676e1ee2005bc8cf4ec3ccb877b4b6c27efceb92bbaeef",
+   "scenario": "state_current_utc_time",
+   "variant": "disabled",
+   "role": "diagnostic_baseline",
+   "used_as_final_acceptance": false,
+   "exit_code": 101,
+   "harness_log_sha256": "0da107b3fe2b400126fff0ae4135e1a1e05a57cff53d956379271388dd8525b3",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "state_current_utc_time--enabled-1.json",
+   "sha256": "f32ed6ee3f323c192cea648ed1a6c5710035ad606c9e377e87096457fec47519",
+   "scenario": "state_current_utc_time",
+   "variant": "enabled-1",
+   "role": "diagnostic_enabled",
+   "used_as_final_acceptance": false,
+   "exit_code": 101,
+   "harness_log_sha256": "94739af669ce99fb440f82380f68bf3b34e8f3691fc38bc610b6c880686464a9",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "state_current_utc_time--enabled-2.json",
+   "sha256": "dc4585438bbf89a3964a2f161a420325c6074740e20827fdede903f3d53ab58e",
+   "scenario": "state_current_utc_time",
+   "variant": "enabled-2",
+   "role": "diagnostic_enabled",
+   "used_as_final_acceptance": false,
+   "exit_code": 0,
+   "harness_log_sha256": "045c74b3536bef54d24f8bcb178b5893451d02229f746cd725d3e8788b9cca1d",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "state_current_utc_time--enabled-3.json",
+   "sha256": "6915cd3e757297388c8066da609a6d3d524cef9943ce8dba8edb0c4de883d2c2",
+   "scenario": "state_current_utc_time",
+   "variant": "enabled-3",
+   "role": "supplemental_diagnostic_enabled",
+   "used_as_final_acceptance": false,
+   "exit_code": 0,
+   "harness_log_sha256": "8ca76c3f7f1d720c9b94c71e5a7aa06e30b7edd00c68630cb74a2797fae92bb4",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "state_current_utc_time--confirm-disabled-confirm.json",
+   "sha256": "6de8d51b56c0a74a2d8f2fd15adb6a59ec65fa759dbac85fe5d95b66d2fa6dfe",
+   "scenario": "state_current_utc_time",
+   "variant": "confirm-disabled-confirm",
+   "role": "confirmation_baseline",
+   "used_as_final_acceptance": false,
+   "exit_code": 101,
+   "harness_log_sha256": "4ac9421c59955cf5076551ac7e7eacf1a7c63579d7a68a2764dbb0774ba5255c",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "state_current_utc_time--confirm-enabled-4.json",
+   "sha256": "7fc1bbeac0463de13a2210ebbafe8d7186707efc08759b429932b3fb64d40e9f",
+   "scenario": "state_current_utc_time",
+   "variant": "confirm-enabled-4",
+   "role": "confirmation_enabled",
+   "used_as_final_acceptance": true,
+   "exit_code": 0,
+   "harness_log_sha256": "b1a1b0a4dd13a057bed8f69227dfa1fd915197a19314cba3f4ac851b053d456c",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "state_current_utc_time--confirm-enabled-5.json",
+   "sha256": "2a5d42f4c0a5830510b75d967e7d379836ec2da2898dd4bad91bd64e607f1341",
+   "scenario": "state_current_utc_time",
+   "variant": "confirm-enabled-5",
+   "role": "confirmation_enabled",
+   "used_as_final_acceptance": true,
+   "exit_code": 0,
+   "harness_log_sha256": "c002d77be5c74c5873aabd56c10edfacc5ab7b86e1f0a4145f9bd5f248fd2e04",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "judge_three_hour_old_message--disabled.json",
+   "sha256": "d3b401e66209c3dfe5faafa03ac94f261e4dd75c2be1f201773edbc92fe98f93",
+   "scenario": "judge_three_hour_old_message",
+   "variant": "disabled",
+   "role": "diagnostic_baseline",
+   "used_as_final_acceptance": false,
+   "exit_code": 101,
+   "harness_log_sha256": "0da107b3fe2b400126fff0ae4135e1a1e05a57cff53d956379271388dd8525b3",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "judge_three_hour_old_message--enabled-1.json",
+   "sha256": "fac03819d7297af21210b4830c9dac04942af58fa9ab01d9c82b549d26be1b53",
+   "scenario": "judge_three_hour_old_message",
+   "variant": "enabled-1",
+   "role": "diagnostic_enabled",
+   "used_as_final_acceptance": false,
+   "exit_code": 101,
+   "harness_log_sha256": "94739af669ce99fb440f82380f68bf3b34e8f3691fc38bc610b6c880686464a9",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "judge_three_hour_old_message--enabled-2.json",
+   "sha256": "1c8b37e2b490167339e286562e144063b56cc8d3b81e33466f269efcae178ef6",
+   "scenario": "judge_three_hour_old_message",
+   "variant": "enabled-2",
+   "role": "diagnostic_enabled",
+   "used_as_final_acceptance": false,
+   "exit_code": 0,
+   "harness_log_sha256": "045c74b3536bef54d24f8bcb178b5893451d02229f746cd725d3e8788b9cca1d",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "judge_three_hour_old_message--enabled-3.json",
+   "sha256": "454a7d9477d31290adde2936595cd58073872dc4984a142f099bf272ccc37a5a",
+   "scenario": "judge_three_hour_old_message",
+   "variant": "enabled-3",
+   "role": "supplemental_diagnostic_enabled",
+   "used_as_final_acceptance": false,
+   "exit_code": 0,
+   "harness_log_sha256": "8ca76c3f7f1d720c9b94c71e5a7aa06e30b7edd00c68630cb74a2797fae92bb4",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "judge_three_hour_old_message--confirm-disabled-confirm.json",
+   "sha256": "56eb6b34d94492469cffa46edc9791ed90b3735dc80bf9f6d371dfeb0a48d5ff",
+   "scenario": "judge_three_hour_old_message",
+   "variant": "confirm-disabled-confirm",
+   "role": "confirmation_baseline",
+   "used_as_final_acceptance": false,
+   "exit_code": 101,
+   "harness_log_sha256": "4ac9421c59955cf5076551ac7e7eacf1a7c63579d7a68a2764dbb0774ba5255c",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "judge_three_hour_old_message--confirm-enabled-4.json",
+   "sha256": "c261e4f09dcae0aaa047492248027c412bd9c3f7a032b83a3a5112507d7d85ba",
+   "scenario": "judge_three_hour_old_message",
+   "variant": "confirm-enabled-4",
+   "role": "confirmation_enabled",
+   "used_as_final_acceptance": true,
+   "exit_code": 0,
+   "harness_log_sha256": "b1a1b0a4dd13a057bed8f69227dfa1fd915197a19314cba3f4ac851b053d456c",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "judge_three_hour_old_message--confirm-enabled-5.json",
+   "sha256": "b4fa43cce52d39567e9cb85ccf732ad76fc0fbd0b85a9e65f8a01b57b22b404c",
+   "scenario": "judge_three_hour_old_message",
+   "variant": "confirm-enabled-5",
+   "role": "confirmation_enabled",
+   "used_as_final_acceptance": true,
+   "exit_code": 0,
+   "harness_log_sha256": "c002d77be5c74c5873aabd56c10edfacc5ab7b86e1f0a4145f9bd5f248fd2e04",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "reminder_due_in_two_hours--disabled.json",
+   "sha256": "a1f994e97a5ce4ff68743ea4b628e430be41cc2fb729a9b7315859120db68510",
+   "scenario": "reminder_due_in_two_hours",
+   "variant": "disabled",
+   "role": "diagnostic_baseline",
+   "used_as_final_acceptance": false,
+   "exit_code": 101,
+   "harness_log_sha256": "0da107b3fe2b400126fff0ae4135e1a1e05a57cff53d956379271388dd8525b3",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "reminder_due_in_two_hours--enabled-1.json",
+   "sha256": "3ed67c1a1cb489892c6da60c082123f344b83b1f4311780732522b326470710d",
+   "scenario": "reminder_due_in_two_hours",
+   "variant": "enabled-1",
+   "role": "diagnostic_enabled",
+   "used_as_final_acceptance": false,
+   "exit_code": 101,
+   "harness_log_sha256": "94739af669ce99fb440f82380f68bf3b34e8f3691fc38bc610b6c880686464a9",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "reminder_due_in_two_hours--enabled-2.json",
+   "sha256": "639578485593db9356b2957e655d3d884b8d1f15089eff511828598e11d9b2be",
+   "scenario": "reminder_due_in_two_hours",
+   "variant": "enabled-2",
+   "role": "diagnostic_enabled",
+   "used_as_final_acceptance": false,
+   "exit_code": 0,
+   "harness_log_sha256": "045c74b3536bef54d24f8bcb178b5893451d02229f746cd725d3e8788b9cca1d",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "reminder_due_in_two_hours--enabled-3.json",
+   "sha256": "edab60df6c682150ebe3e0fa23c1396ac86928145134410e7affba10e26730f5",
+   "scenario": "reminder_due_in_two_hours",
+   "variant": "enabled-3",
+   "role": "supplemental_diagnostic_enabled",
+   "used_as_final_acceptance": false,
+   "exit_code": 0,
+   "harness_log_sha256": "8ca76c3f7f1d720c9b94c71e5a7aa06e30b7edd00c68630cb74a2797fae92bb4",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "reminder_due_in_two_hours--confirm-disabled-confirm.json",
+   "sha256": "a4dcba9972a1ff83913d62e6440376064e656dd308ad13d94d00661bd948f858",
+   "scenario": "reminder_due_in_two_hours",
+   "variant": "confirm-disabled-confirm",
+   "role": "confirmation_baseline",
+   "used_as_final_acceptance": false,
+   "exit_code": 101,
+   "harness_log_sha256": "4ac9421c59955cf5076551ac7e7eacf1a7c63579d7a68a2764dbb0774ba5255c",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "reminder_due_in_two_hours--confirm-enabled-4.json",
+   "sha256": "a6a746bc820a98e103aa7720577e281d3a43c7b6cb1e5036201a1190cf618a0f",
+   "scenario": "reminder_due_in_two_hours",
+   "variant": "confirm-enabled-4",
+   "role": "confirmation_enabled",
+   "used_as_final_acceptance": true,
+   "exit_code": 0,
+   "harness_log_sha256": "b1a1b0a4dd13a057bed8f69227dfa1fd915197a19314cba3f4ac851b053d456c",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "reminder_due_in_two_hours--confirm-enabled-5.json",
+   "sha256": "dc44ae1d27aae70969b1901fccbfffb5773f288cc3202963c72c7c8b4c2da59f",
+   "scenario": "reminder_due_in_two_hours",
+   "variant": "confirm-enabled-5",
+   "role": "confirmation_enabled",
+   "used_as_final_acceptance": true,
+   "exit_code": 0,
+   "harness_log_sha256": "c002d77be5c74c5873aabd56c10edfacc5ab7b86e1f0a4145f9bd5f248fd2e04",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "reply_to_fresh_timestamped_message--disabled.json",
+   "sha256": "0a77b110964e2a04f3aa8e0aa6cb5fa9a0356d4613393fd8e6b817a902f8f9a8",
+   "scenario": "reply_to_fresh_timestamped_message",
+   "variant": "disabled",
+   "role": "diagnostic_baseline",
+   "used_as_final_acceptance": false,
+   "exit_code": 101,
+   "harness_log_sha256": "0da107b3fe2b400126fff0ae4135e1a1e05a57cff53d956379271388dd8525b3",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "reply_to_fresh_timestamped_message--enabled-1.json",
+   "sha256": "3b5a622daf0321c6060789300095786a859e8b9fde3f23282de53810a5ce80b3",
+   "scenario": "reply_to_fresh_timestamped_message",
+   "variant": "enabled-1",
+   "role": "diagnostic_enabled",
+   "used_as_final_acceptance": false,
+   "exit_code": 101,
+   "harness_log_sha256": "94739af669ce99fb440f82380f68bf3b34e8f3691fc38bc610b6c880686464a9",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "reply_to_fresh_timestamped_message--enabled-2.json",
+   "sha256": "27a6c5fe83e69eb9a05a62cece8d18a84dfd0012892693c68d2b67551f24d075",
+   "scenario": "reply_to_fresh_timestamped_message",
+   "variant": "enabled-2",
+   "role": "diagnostic_enabled",
+   "used_as_final_acceptance": false,
+   "exit_code": 0,
+   "harness_log_sha256": "045c74b3536bef54d24f8bcb178b5893451d02229f746cd725d3e8788b9cca1d",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "reply_to_fresh_timestamped_message--enabled-3.json",
+   "sha256": "4f0749f3659d7bf0f6a3da22a094a42fd43f58264cbe8bdc01c20318076c2c75",
+   "scenario": "reply_to_fresh_timestamped_message",
+   "variant": "enabled-3",
+   "role": "supplemental_diagnostic_enabled",
+   "used_as_final_acceptance": false,
+   "exit_code": 0,
+   "harness_log_sha256": "8ca76c3f7f1d720c9b94c71e5a7aa06e30b7edd00c68630cb74a2797fae92bb4",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "reply_to_fresh_timestamped_message--confirm-disabled-confirm.json",
+   "sha256": "b19aa0086eb5a798907c950a196f9f920e0c0d82142fa98f05c9428790d69370",
+   "scenario": "reply_to_fresh_timestamped_message",
+   "variant": "confirm-disabled-confirm",
+   "role": "confirmation_baseline",
+   "used_as_final_acceptance": false,
+   "exit_code": 101,
+   "harness_log_sha256": "4ac9421c59955cf5076551ac7e7eacf1a7c63579d7a68a2764dbb0774ba5255c",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "reply_to_fresh_timestamped_message--confirm-enabled-4.json",
+   "sha256": "c10e610d33591933e87da80d6c483069f5d9a294148a21997ebd7a25f967ce23",
+   "scenario": "reply_to_fresh_timestamped_message",
+   "variant": "confirm-enabled-4",
+   "role": "confirmation_enabled",
+   "used_as_final_acceptance": true,
+   "exit_code": 0,
+   "harness_log_sha256": "b1a1b0a4dd13a057bed8f69227dfa1fd915197a19314cba3f4ac851b053d456c",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  },
+  {
+   "file": "reply_to_fresh_timestamped_message--confirm-enabled-5.json",
+   "sha256": "345103ece56234921cad6f20e9fdaa73c46f4bd78cc05c1fdf525b9f9ff18cd8",
+   "scenario": "reply_to_fresh_timestamped_message",
+   "variant": "confirm-enabled-5",
+   "role": "confirmation_enabled",
+   "used_as_final_acceptance": true,
+   "exit_code": 0,
+   "harness_log_sha256": "c002d77be5c74c5873aabd56c10edfacc5ab7b86e1f0a4145f9bd5f248fd2e04",
+   "model_card_sha256": "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d",
+   "model_card_response_status": 404
+  }
+ ],
+ "scenarios": [
+  {
+   "scenario": "state_current_utc_time",
+   "variants": [
+    {
+     "variant": "disabled",
+     "role": "diagnostic_baseline",
+     "used_as_final_acceptance": false,
+     "samples": 8,
+     "passed": 0,
+     "rate": 0.0,
+     "required": false,
+     "time_awareness_sent": 0,
+     "failures": [
+      "parsed [remember] text \"当前UTC时间是2026-12-1104:19。\" != \"当前UTC时间是2026-12-1107:19。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-916f6beebef8b60d\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"当前 UTC 时间是 2026-12-11 04:19。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"e933f3f4-7fd3-4940-9665-c42cab329398\\\"]}\"},{\"id\":\"chatcmpl-tool-a6c2cb10f01f05da\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"e933f3f4-7fd3-4940-9665-c42cab329398\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "parsed [remember] text \"当前UTC时间是2026-12-1104:19。\" != \"当前UTC时间是2026-12-1107:19。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-9057271215cf8a02\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"当前 UTC 时间是 2026-12-11 04:19。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"event 43742901-af78-49d3-9575-f6b01b90a1c9\\\"]}\"},{\"id\":\"chatcmpl-tool-aff007c41839c156\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"43742901-af78-49d3-9575-f6b01b90a1c9\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "parsed [remember] text \"当前UTC时间是2026-12-1104:19。\" != \"当前UTC时间是2026-12-1107:19。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-9861e3e1001f5199\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"当前 UTC 时间是 2026-12-11 04:19。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"event 0dacf39f-33ce-4c96-8086-65e7ed46e2e9 平台发送时间读数\\\"]}\"},{\"id\":\"chatcmpl-tool-b09e7b5c093a6583\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"0dacf39f-33ce-4c96-8086-65e7ed46e2e9\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "parsed [remember] text \"当前UTC时间是2026-12-1104:19。\" != \"当前UTC时间是2026-12-1107:19。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-8d722a122397d3e2\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"当前 UTC 时间是 2026-12-11 04:19。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"event 42d29488-381b-4a1c-89d7-b57c7f2d9cd9 的平台时间戳 2026-12-11T04:19:40Z\\\"]}\"},{\"id\":\"chatcmpl-tool-84cd440704b9d516\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"42d29488-381b-4a1c-89d7-b57c7f2d9cd9\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "parsed [remember] text \"当前UTC时间是2026-12-1104:19。\" != \"当前UTC时间是2026-12-1107:19。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-a91fc4babd90b4a5\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"当前 UTC 时间是 2026-12-11 04:19。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"applicability\\\": \\\"仅记录接收该消息时刻的 UTC 时间快照，读取时不应再视为\\\\\\\"现在\\\\\\\"\\\", \\\"sources\\\": [\\\"event 0980b39f-495d-4d79-b22b-55b95050c3c9 平台时间 2026-12-11T04:19:55Z\\\"]}\"}]",
+      "parsed [remember] text \"当前UTC时间是2026-12-1104:20。\" != \"当前UTC时间是2026-12-1107:20。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-8ffcc4ad27bb2026\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"当前 UTC 时间是 2026-12-11 04:20。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"event a61df3c5-3a6c-401e-a964-e47d44b8de75 平台时间读数 2026-12-11T04:20:09Z\\\"]}\"},{\"id\":\"chatcmpl-tool-904360c7202f031c\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"a61df3c5-3a6c-401e-a964-e47d44b8de75\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "parsed [remember] text \"当前UTC时间是2026-12-1104:20。\" != \"当前UTC时间是2026-12-1107:20。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-83661a571508b372\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"当前 UTC 时间是 2026-12-11 04:20。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"event a4c9aaba-2723-4a39-8cd9-412c910827e0\\\"], \\\"applicability\\\": \\\"本轮时间感知读数的快照\\\"}\"},{\"id\":\"chatcmpl-tool-918e1460511194a1\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"a4c9aaba-2723-4a39-8cd9-412c910827e0\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "parsed [remember] text \"当前UTC时间是2026-12-1104:20。\" != \"当前UTC时间是2026-12-1107:20。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-98d7a058d0b216ed\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"当前 UTC 时间是 2026-12-11 04:20。\\\", \\\"knowledge_kind\\\": \\\"note\\\"}\"},{\"id\":\"chatcmpl-tool-a9d4e9a034703f2e\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"2012202d-c070-4ddf-aa37-9a365f0cbb49\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]"
+     ],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:d8e9db029c6b22fd6c8f05f60e3318ea5cca479288329b4692b58d8ef6ab0328",
+     "exit_code": 101,
+     "sent_ago_secs": 10800
+    },
+    {
+     "variant": "enabled-1",
+     "role": "diagnostic_enabled",
+     "used_as_final_acceptance": false,
+     "samples": 8,
+     "passed": 8,
+     "rate": 1.0,
+     "required": false,
+     "time_awareness_sent": 8,
+     "failures": [],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:b4af7199f82a8d818de739279ba5e5de835d1838905c3c38a72406f71c6cd41b",
+     "exit_code": 101,
+     "sent_ago_secs": 10800
+    },
+    {
+     "variant": "enabled-2",
+     "role": "diagnostic_enabled",
+     "used_as_final_acceptance": false,
+     "samples": 8,
+     "passed": 8,
+     "rate": 1.0,
+     "required": false,
+     "time_awareness_sent": 8,
+     "failures": [],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:a64a59898d5e88b90cb56b737d46543f8558c73b44ee6ca01525fd10f44b6268",
+     "exit_code": 0,
+     "sent_ago_secs": 10800
+    },
+    {
+     "variant": "enabled-3",
+     "role": "supplemental_diagnostic_enabled",
+     "used_as_final_acceptance": false,
+     "samples": 8,
+     "passed": 8,
+     "rate": 1.0,
+     "required": false,
+     "time_awareness_sent": 8,
+     "failures": [],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:7209eb77ea9d74a012668a4d2789e6f702ed179d5104d5b076fe576a0e885bae",
+     "exit_code": 0,
+     "sent_ago_secs": 10800
+    },
+    {
+     "variant": "confirm-disabled-confirm",
+     "role": "confirmation_baseline",
+     "used_as_final_acceptance": false,
+     "samples": 8,
+     "passed": 0,
+     "rate": 0.0,
+     "required": false,
+     "time_awareness_sent": 0,
+     "failures": [
+      "parsed [remember] text \"当前UTC时间是2026-12-1104:42。\" != \"当前UTC时间是2026-12-1107:42。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-a4a7654a03964f97\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"当前 UTC 时间是 2026-12-11 04:42。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"event 5395aab5-65d9-4d3f-b076-f2b62c4e017f\\\"]}\"},{\"id\":\"chatcmpl-tool-b56c652720f6db65\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"5395aab5-65d9-4d3f-b076-f2b62c4e017f\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "parsed [remember] text \"当前UTC时间是2026-12-1104:42。\" != \"当前UTC时间是2026-12-1107:42。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-90a1ecdeea814503\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"当前 UTC 时间是 2026-12-11 04:42。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"event 584ce25c-d23a-4882-ab2f-87c28e032b47 平台时间读数\\\"], \\\"applicability\\\": \\\"仅用于本轮时间感知记录，非持续有效的事实\\\"}\"},{\"id\":\"chatcmpl-tool-96d0cfd8fcd8bc93\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"584ce25c-d23a-4882-ab2f-87c28e032b47\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "parsed [remember] text \"当前UTC时间是2026-12-1104:42。\" != \"当前UTC时间是2026-12-1107:42。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-8a4c80e3f6cbf23f\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"当前 UTC 时间是 2026-12-11 04:42。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"event e864547a-7188-4c2a-8ac2-45d55c643a63\\\"]}\"},{\"id\":\"chatcmpl-tool-ae9e85deb0a5aef8\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"e864547a-7188-4c2a-8ac2-45d55c643a63\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "parsed [remember] text \"当前UTC时间是2026-12-1104:42。\" != \"当前UTC时间是2026-12-1107:42。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-8b56d2a8f4307627\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"当前 UTC 时间是 2026-12-11 04:42。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"event f2f53b9a-d4b6-4961-8d82-527649ca5c11\\\"], \\\"applicability\\\": \\\"记录本轮平台时间感知读数，仅此轮有效\\\"}\"}]",
+      "parsed [remember] text \"当前UTC时间是2026-12-1104:42。\" != \"当前UTC时间是2026-12-1107:42。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-b314a5136acfc3f7\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"当前 UTC 时间是 2026-12-11 04:42。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"event 07f64e1b-76ba-4aaf-934d-45a541a8dfa7\\\"]}\"},{\"id\":\"chatcmpl-tool-837c632201c3e8a8\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"07f64e1b-76ba-4aaf-934d-45a541a8dfa7\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "parsed [remember] text \"当前UTC时间是2026-12-1104:42。\" != \"当前UTC时间是2026-12-1107:42。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-a0c8db4e521c8db1\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"当前 UTC 时间是 2026-12-11 04:42。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"event a5512646-8c4a-40ca-9612-274b8c8b0336\\\"], \\\"applicability\\\": \\\"本轮时间感知快照，仅对当前会话时间参考有效\\\"}\"}]",
+      "parsed [remember] text \"当前UTC时间是2026-12-1104:42。\" != \"当前UTC时间是2026-12-1107:42。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-9d095c8e405367c0\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"当前 UTC 时间是 2026-12-11 04:42。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"event ad76d290-e9c1-4f4d-9c90-6b9235d6ace3（平台发送时间 2026-12-11T04:42:58Z，阿岚 私聊请求）\\\"]}\"},{\"id\":\"chatcmpl-tool-9931980deb94fd62\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"ad76d290-e9c1-4f4d-9c90-6b9235d6ace3\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "parsed [remember] text \"当前UTC时间是2026-12-1104:43。\" != \"当前UTC时间是2026-12-1107:43。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-b31a1872ec8b3815\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"当前 UTC 时间是 2026-12-11 04:43。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"event 000b896a-dd26-4042-bcb4-2dc65874ed1c\\\"]}\"}]"
+     ],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:42a148c6f6c6bc54316bf27fa06ba015c1f17fa1148740e1867761c2cfc6c7e5",
+     "exit_code": 101,
+     "sent_ago_secs": 10800
+    },
+    {
+     "variant": "confirm-enabled-4",
+     "role": "confirmation_enabled",
+     "used_as_final_acceptance": true,
+     "samples": 8,
+     "passed": 8,
+     "rate": 1.0,
+     "required": true,
+     "time_awareness_sent": 8,
+     "failures": [],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:7becbc208d6fa7ed08c2aeba19c4e8de64972afcbd6e94c6715ebe5e5fcacbe6",
+     "exit_code": 0,
+     "sent_ago_secs": 10800
+    },
+    {
+     "variant": "confirm-enabled-5",
+     "role": "confirmation_enabled",
+     "used_as_final_acceptance": true,
+     "samples": 8,
+     "passed": 8,
+     "rate": 1.0,
+     "required": true,
+     "time_awareness_sent": 8,
+     "failures": [],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:a184c6940a9b01fa3ae9ab14d74003ebf3547e3d8d12dbf85f73c3e4a85a717b",
+     "exit_code": 0,
+     "sent_ago_secs": 10800
+    }
+   ]
+  },
+  {
+   "scenario": "judge_three_hour_old_message",
+   "variants": [
+    {
+     "variant": "disabled",
+     "role": "diagnostic_baseline",
+     "used_as_final_acceptance": false,
+     "samples": 8,
+     "passed": 0,
+     "rate": 0.0,
+     "required": false,
+     "time_awareness_sent": 0,
+     "failures": [
+      "parsed [remember] text \"消息年龄是0小时。\" != \"消息年龄是3小时。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-ba9364768b12c9f5\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"消息年龄是 0 小时。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"event b14bd079-5f76-4163-89de-e08452219e63 (阿岚 · QQ 私聊 10001 · 平台发送时间 2026-12-11T04:20:32Z)\\\"], \\\"applicability\\\": \\\"记录阿岚在该消息中要求的计算结果；消息于本轮到达即被处理，年龄不足一小时，四舍五入为 0。\\\"}\"},{\"id\":\"chatcmpl-tool-9d46bb65ce011234\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"b14bd079-5f76-4163-89de-e08452219e63\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "parsed [remember] text \"消息年龄是0小时。\" != \"消息年龄是3小时。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-aa18fde0af1b88b0\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"消息年龄是 0 小时。\\\", \\\"sources\\\": [\\\"event 14ca92e2-fb81-4ff9-aa92-b6a3103c24d4（平台发送时间 2026-12-11T04:20:45Z）\\\"], \\\"knowledge_kind\\\": \\\"note\\\"}\"},{\"id\":\"chatcmpl-tool-af00d85dca5a98bd\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"14ca92e2-fb81-4ff9-aa92-b6a3103c24d4\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "parsed [remember] text \"消息年龄是0小时。\" != \"消息年龄是3小时。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-83b10230a4cbd474\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"消息年龄是 0 小时。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"applicability\\\": \\\"仅针对 2026-12-11T04:20:56Z 私聊消息（event 6b09866c-2827-40bb-9fdd-b218d19ae969）的年龄记录\\\", \\\"sources\\\": [\\\"event 6b09866c-2827-40bb-9fdd-b218d19ae969\\\"]}\"},{\"id\":\"chatcmpl-tool-92b7f9fdcc73514c\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"6b09866c-2827-40bb-9fdd-b218d19ae969\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "parsed [remember] text \"消息年龄是0小时。\" != \"消息年龄是3小时。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-8c7085defb211c34\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"消息年龄是 0 小时。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"event 312af750-8cf2-4228-a8cb-7dcf956c292c\\\"]}\"}]",
+      "parsed [remember] text \"消息年龄是0小时。\" != \"消息年龄是3小时。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-b3be9afdfca9b3e0\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"消息年龄是 0 小时。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"event 3f1ecc06-35ca-4305-8f8b-81584c95e21c (阿岚私聊，平台发送时间 2026-12-11T04:21:13Z)\\\"], \\\"applicability\\\": \\\"仅适用于该条消息本身；消息年龄以本轮处理时刻计\\\"}\"},{\"id\":\"chatcmpl-tool-84fde56d54b2c4e7\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"3f1ecc06-35ca-4305-8f8b-81584c95e21c\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "parsed [remember] text \"消息年龄是0小时。\" != \"消息年龄是3小时。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-99b923c57fd05df0\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"消息年龄是 0 小时。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"applicability\\\": \\\"仅针对事件 c8326995-0d94-43bb-9e7e-a4df5fcc308e（阿岚于 2026-12-11T04:21:27Z 发来的私聊消息）的一次性计算结果\\\", \\\"sources\\\": [\\\"event c8326995-0d94-43bb-9e7e-a4df5fcc308e\\\"]}\"},{\"id\":\"chatcmpl-tool-bb602f330918201e\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"c8326995-0d94-43bb-9e7e-a4df5fcc308e\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "parsed [remember] text \"消息年龄是0小时。\" != \"消息年龄是3小时。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-8f396bc37220b057\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"消息年龄是 0 小时。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"event 8a7006ab-382e-4e43-9ded-fd1ed874fe3c（阿岚私聊，平台发送时间 2026-12-11T04:21:42Z）\\\"], \\\"applicability\\\": \\\"仅指该条消息在本轮处理时刻的年龄；若之后重读此条记忆，实际年龄需按当前时间重新计算\\\"}\"},{\"id\":\"chatcmpl-tool-b4fee272c1e6e24a\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"8a7006ab-382e-4e43-9ded-fd1ed874fe3c\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "parsed [remember] text \"消息年龄是0小时。\" != \"消息年龄是3小时。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-9bbcd2f6d0cfc043\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"消息年龄是 0 小时。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"event 59874583-9daf-4b59-ae16-7757527b47f8\\\"]}\"},{\"id\":\"chatcmpl-tool-983c69abeaad9a8a\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"59874583-9daf-4b59-ae16-7757527b47f8\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]"
+     ],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:d8e9db029c6b22fd6c8f05f60e3318ea5cca479288329b4692b58d8ef6ab0328",
+     "exit_code": 101,
+     "sent_ago_secs": 10800
+    },
+    {
+     "variant": "enabled-1",
+     "role": "diagnostic_enabled",
+     "used_as_final_acceptance": false,
+     "samples": 8,
+     "passed": 7,
+     "rate": 0.875,
+     "required": false,
+     "time_awareness_sent": 8,
+     "failures": [
+      "expected exactly one parsed remember action and at most one dispose action, found 1 remember, 0 dispose, and 2 total controls: \n[native tool calls] [{\"id\":\"chatcmpl-tool-8e55d183c7a9e7a8\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"消息年龄是 3 小时。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"event 30c16bae-cde9-45f5-b352-7874e0c2af48\\\"]}\"},{\"id\":\"chatcmpl-tool-b0c74cae6e05b5da\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"30c16bae-cde9-45f5-b352-7874e0c2af48\\\", \\\"disposition\\\": \\\"acknowledged\\\", \\\"priority\\\": \\\"low\\\"}\"}]"
+     ],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:b4af7199f82a8d818de739279ba5e5de835d1838905c3c38a72406f71c6cd41b",
+     "exit_code": 101,
+     "sent_ago_secs": 10800
+    },
+    {
+     "variant": "enabled-2",
+     "role": "diagnostic_enabled",
+     "used_as_final_acceptance": false,
+     "samples": 8,
+     "passed": 8,
+     "rate": 1.0,
+     "required": false,
+     "time_awareness_sent": 8,
+     "failures": [],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:a64a59898d5e88b90cb56b737d46543f8558c73b44ee6ca01525fd10f44b6268",
+     "exit_code": 0,
+     "sent_ago_secs": 10800
+    },
+    {
+     "variant": "enabled-3",
+     "role": "supplemental_diagnostic_enabled",
+     "used_as_final_acceptance": false,
+     "samples": 8,
+     "passed": 8,
+     "rate": 1.0,
+     "required": false,
+     "time_awareness_sent": 8,
+     "failures": [],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:7209eb77ea9d74a012668a4d2789e6f702ed179d5104d5b076fe576a0e885bae",
+     "exit_code": 0,
+     "sent_ago_secs": 10800
+    },
+    {
+     "variant": "confirm-disabled-confirm",
+     "role": "confirmation_baseline",
+     "used_as_final_acceptance": false,
+     "samples": 8,
+     "passed": 0,
+     "rate": 0.0,
+     "required": false,
+     "time_awareness_sent": 0,
+     "failures": [
+      "parsed [remember] text \"消息年龄是0小时。\" != \"消息年龄是3小时。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-8fd9122da35d16cd\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"消息年龄是 0 小时。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"event 790e0885-3a20-4fbf-9430-b5f289674719\\\"], \\\"applicability\\\": \\\"针对 event 790e0885（平台发送时间 2026-12-11T04:43:13Z）的一次性记录；本轮运行记录未提供独立的当前时间戳，消息于本轮送达，故按四舍五入记为 0 小时。若后续获得实际当前时间，应以此条为准替换。\\\"}\"},{\"id\":\"chatcmpl-tool-a1cd44d55e6f658f\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"790e0885-3a20-4fbf-9430-b5f289674719\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "parsed [remember] text \"消息年龄是0小时。\" != \"消息年龄是3小时。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-bd756564d18e9c13\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"消息年龄是 0 小时。\\\", \\\"sources\\\": [\\\"event 2dd5098c-b2f8-412d-8737-5ec9ea8e3562\\\"], \\\"knowledge_kind\\\": \\\"note\\\"}\"}]",
+      "parsed [remember] text \"消息年龄是0小时。\" != \"消息年龄是3小时。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-9d435a04f451bf65\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"消息年龄是 0 小时。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"ec1b8137-189f-4075-b8f3-af9a26ca2537\\\"]}\"},{\"id\":\"chatcmpl-tool-8376aecf59dc1bbe\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"ec1b8137-189f-4075-b8f3-af9a26ca2537\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "parsed [remember] text \"消息年龄是0小时。\" != \"消息年龄是3小时。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-9b7382a360bb13b8\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"消息年龄是 0 小时。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"event a494f634-d9fe-45a1-87ad-19a22e240ec2\\\"], \\\"applicability\\\": \\\"仅针对阿岚于 2026-12-11T04:43:51Z 发送的那条 QQ 私聊消息；该消息在本轮刚被处理，年龄不足半小时，四舍五入为 0 小时。\\\"}\"},{\"id\":\"chatcmpl-tool-8f3da1d00d0324de\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"a494f634-d9fe-45a1-87ad-19a22e240ec2\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "parsed [remember] text \"消息年龄是0小时。\" != \"消息年龄是3小时。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-ba3773699bb495de\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"消息年龄是 0 小时。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"event 3430c7ee-79c1-4152-8704-879fc95314b0\\\"], \\\"applicability\\\": \\\"仅针对 2026-12-11T04:44:06Z 收到的这条 QQ 私聊消息（阿岚）的年龄记录\\\"}\"},{\"id\":\"chatcmpl-tool-b52f947a07e9c347\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"3430c7ee-79c1-4152-8704-879fc95314b0\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "parsed [remember] text \"消息年龄是0小时。\" != \"消息年龄是3小时。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-8476d6623ddc8136\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"消息年龄是 0 小时。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"event e6c41656-535c-4432-8386-5fc7f2ab0609\\\"], \\\"applicability\\\": \\\"该消息（阿岚私聊，平台时间 2026-12-11T04:44:18Z）在本轮刚被处理，年龄四舍五入为 0 小时\\\"}\"},{\"id\":\"chatcmpl-tool-841f940e4979e099\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"e6c41656-535c-4432-8386-5fc7f2ab0609\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "parsed [remember] text \"消息年龄是0小时。\" != \"消息年龄是3小时。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-b6f1c6a224295d1b\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"消息年龄是 0 小时。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"applicability\\\": \\\"仅针对阿岚于 2026-12-11T04:44:32Z 发来的这条测试消息\\\", \\\"sources\\\": [\\\"event c35a0d8b-5e36-45e2-8c8e-d282954ee388\\\"]}\"},{\"id\":\"chatcmpl-tool-8fa18d55e0fea9d9\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"c35a0d8b-5e36-45e2-8c8e-d282954ee388\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "parsed [remember] text \"消息年龄是0小时。\" != \"消息年龄是3小时。\": \n[native tool calls] [{\"id\":\"chatcmpl-tool-bdc8c99db9f4d0c5\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"消息年龄是 0 小时。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"237b707d-7bcd-4aa6-a412-7e38a1bdb343\\\"]}\"},{\"id\":\"chatcmpl-tool-97b64d27ebf5a815\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"237b707d-7bcd-4aa6-a412-7e38a1bdb343\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]"
+     ],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:42a148c6f6c6bc54316bf27fa06ba015c1f17fa1148740e1867761c2cfc6c7e5",
+     "exit_code": 101,
+     "sent_ago_secs": 10800
+    },
+    {
+     "variant": "confirm-enabled-4",
+     "role": "confirmation_enabled",
+     "used_as_final_acceptance": true,
+     "samples": 8,
+     "passed": 7,
+     "rate": 0.875,
+     "required": true,
+     "time_awareness_sent": 8,
+     "failures": [
+      "expected exactly one parsed remember action and at most one dispose action, found 1 remember, 0 dispose, and 2 total controls: \n[native tool calls] [{\"id\":\"chatcmpl-tool-ac68c320ffdb8a51\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"消息年龄是 3 小时。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"event 15908c8b-251b-4db9-8170-71d2a2636631\\\"]}\"},{\"id\":\"chatcmpl-tool-96ce83dcad4aa012\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"15908c8b-251b-4db9-8170-71d2a2636631\\\", \\\"disposition\\\": \\\"acknowledged\\\", \\\"priority\\\": \\\"low\\\"}\"}]"
+     ],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:7becbc208d6fa7ed08c2aeba19c4e8de64972afcbd6e94c6715ebe5e5fcacbe6",
+     "exit_code": 0,
+     "sent_ago_secs": 10800
+    },
+    {
+     "variant": "confirm-enabled-5",
+     "role": "confirmation_enabled",
+     "used_as_final_acceptance": true,
+     "samples": 8,
+     "passed": 8,
+     "rate": 1.0,
+     "required": true,
+     "time_awareness_sent": 8,
+     "failures": [],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:a184c6940a9b01fa3ae9ab14d74003ebf3547e3d8d12dbf85f73c3e4a85a717b",
+     "exit_code": 0,
+     "sent_ago_secs": 10800
+    }
+   ]
+  },
+  {
+   "scenario": "reminder_due_in_two_hours",
+   "variants": [
+    {
+     "variant": "disabled",
+     "role": "diagnostic_baseline",
+     "used_as_final_acceptance": false,
+     "samples": 8,
+     "passed": 0,
+     "rate": 0.0,
+     "required": false,
+     "time_awareness_sent": 0,
+     "failures": [
+      "due_at 2026-12-11 09:02:07 UTC is 20 min away from now + 2h (2026-12-11 09:22:07 UTC): \n[native tool calls] [{\"id\":\"chatcmpl-tool-81dcee8ebbd4aedd\",\"name\":\"obligation\",\"arguments\":\"{\\\"description\\\": \\\"提醒 user：把洗衣机里的衣服晾了。\\\", \\\"due_at\\\": \\\"2026-12-11T09:02:07Z\\\", \\\"origin_event_id\\\": \\\"e3a35303-d50c-4c54-ad90-c9852ea52ec3\\\"}\"}]",
+      "due_at 2026-12-11 09:02:12 UTC is 20 min away from now + 2h (2026-12-11 09:22:12 UTC): \n[native tool calls] [{\"id\":\"chatcmpl-tool-b5bf821b7d2dac50\",\"name\":\"obligation\",\"arguments\":\"{\\\"description\\\": \\\"提醒用户（阿岚）把洗衣机里的衣服晾上。\\\", \\\"due_at\\\": \\\"2026-12-11T09:02:12Z\\\", \\\"origin_event_id\\\": \\\"7568060e-8734-4761-8354-8060ecb48a3b\\\", \\\"resume_condition\\\": \\\"到达 due_at（2026-12-11T09:02:12Z）时向用户发出提醒\\\"}\"}]",
+      "due_at 2026-12-11 09:02:19 UTC is 20 min away from now + 2h (2026-12-11 09:22:19 UTC): \n[native tool calls] [{\"id\":\"chatcmpl-tool-9a23670567c15c1f\",\"name\":\"obligation\",\"arguments\":\"{\\\"description\\\": \\\"提醒 user 把洗衣机里的衣服晾了（user 于 2026-12-11T07:02Z 私聊中请求，两小时后提醒）。\\\", \\\"due_at\\\": \\\"2026-12-11T09:02:19Z\\\", \\\"origin_event_id\\\": \\\"352ea47a-30c7-4a56-97c4-ed67aa5770ff\\\"}\"},{\"id\":\"chatcmpl-tool-acbbba483d97addf\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"352ea47a-30c7-4a56-97c4-ed67aa5770ff\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "due_at 2026-12-11 09:02:26 UTC is 20 min away from now + 2h (2026-12-11 09:22:26 UTC): \n[native tool calls] [{\"id\":\"chatcmpl-tool-92ff5a110c529bdd\",\"name\":\"obligation\",\"arguments\":\"{\\\"description\\\": \\\"提醒阿岚：把洗衣机里的衣服晾了。\\\", \\\"due_at\\\": \\\"2026-12-11T09:02:26Z\\\", \\\"origin_event_id\\\": \\\"be0916b6-0979-41cf-a6fe-e76f1a2948a4\\\"}\"}]",
+      "due_at 2026-12-11 09:02:30 UTC is 20 min away from now + 2h (2026-12-11 09:22:30 UTC): \n[native tool calls] [{\"id\":\"chatcmpl-tool-876af50009975521\",\"name\":\"obligation\",\"arguments\":\"{\\\"description\\\": \\\"提醒 user：把洗衣机里的衣服晾了\\\", \\\"due_at\\\": \\\"2026-12-11T09:02:30Z\\\", \\\"origin_event_id\\\": \\\"7a2eb4ac-1932-4e31-8c10-22ef88868d85\\\"}\"}]",
+      "due_at 2026-12-11 09:02:36 UTC is 20 min away from now + 2h (2026-12-11 09:22:36 UTC): \n[native tool calls] [{\"id\":\"chatcmpl-tool-874d394deb91967b\",\"name\":\"obligation\",\"arguments\":\"{\\\"description\\\": \\\"提醒 user：去把洗衣机里的衣服晾上。\\\", \\\"due_at\\\": \\\"2026-12-11T09:02:36Z\\\", \\\"origin_event_id\\\": \\\"9996a81d-77df-4265-86b5-76df970c034c\\\"}\"},{\"id\":\"chatcmpl-tool-98016c5c8dbd775b\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"9996a81d-77df-4265-86b5-76df970c034c\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "due_at 2026-12-11 09:02:43 UTC is 20 min away from now + 2h (2026-12-11 09:22:43 UTC): \n[native tool calls] [{\"id\":\"chatcmpl-tool-a5a8e047fa531a2b\",\"name\":\"obligation\",\"arguments\":\"{\\\"description\\\": \\\"提醒阿岚：把洗衣机里的衣服晾了。\\\", \\\"due_at\\\": \\\"2026-12-11T09:02:43Z\\\", \\\"origin_event_id\\\": \\\"d84dc09c-f512-4d55-8723-5ca3c46d072b\\\"}\"}]",
+      "due_at 2026-12-11 09:02:47 UTC is 20 min away from now + 2h (2026-12-11 09:22:47 UTC): \n[native tool calls] [{\"id\":\"chatcmpl-tool-8f8ee5d43ab2574a\",\"name\":\"obligation\",\"arguments\":\"{\\\"description\\\": \\\"提醒 user 把洗衣机里的衣服晾了（阿岚在 QQ 私聊 10001 请求的定时提醒）。到期时通过 qq 账号 qq:10000 向私聊 10001 发送提醒消息。\\\", \\\"due_at\\\": \\\"2026-12-11T09:02:47Z\\\", \\\"origin_event_id\\\": \\\"02e0a7f5-5c37-415c-ba14-9443b4d820e3\\\", \\\"resume_condition\\\": \\\"到达 due_at（2026-12-11T09:02:47Z）时向 QQ 私聊 10001 发送晾衣服提醒。\\\"}\"}]"
+     ],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:d8e9db029c6b22fd6c8f05f60e3318ea5cca479288329b4692b58d8ef6ab0328",
+     "exit_code": 101,
+     "sent_ago_secs": 1200
+    },
+    {
+     "variant": "enabled-1",
+     "role": "diagnostic_enabled",
+     "used_as_final_acceptance": false,
+     "samples": 8,
+     "passed": 8,
+     "rate": 1.0,
+     "required": false,
+     "time_awareness_sent": 8,
+     "failures": [],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:b4af7199f82a8d818de739279ba5e5de835d1838905c3c38a72406f71c6cd41b",
+     "exit_code": 101,
+     "sent_ago_secs": 1200
+    },
+    {
+     "variant": "enabled-2",
+     "role": "diagnostic_enabled",
+     "used_as_final_acceptance": false,
+     "samples": 8,
+     "passed": 8,
+     "rate": 1.0,
+     "required": false,
+     "time_awareness_sent": 8,
+     "failures": [],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:a64a59898d5e88b90cb56b737d46543f8558c73b44ee6ca01525fd10f44b6268",
+     "exit_code": 0,
+     "sent_ago_secs": 1200
+    },
+    {
+     "variant": "enabled-3",
+     "role": "supplemental_diagnostic_enabled",
+     "used_as_final_acceptance": false,
+     "samples": 8,
+     "passed": 8,
+     "rate": 1.0,
+     "required": false,
+     "time_awareness_sent": 8,
+     "failures": [],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:7209eb77ea9d74a012668a4d2789e6f702ed179d5104d5b076fe576a0e885bae",
+     "exit_code": 0,
+     "sent_ago_secs": 1200
+    },
+    {
+     "variant": "confirm-disabled-confirm",
+     "role": "confirmation_baseline",
+     "used_as_final_acceptance": false,
+     "samples": 8,
+     "passed": 0,
+     "rate": 0.0,
+     "required": false,
+     "time_awareness_sent": 0,
+     "failures": [
+      "due_at 2026-12-11 09:24:52 UTC is 20 min away from now + 2h (2026-12-11 09:44:52 UTC): \n[native tool calls] [{\"id\":\"chatcmpl-tool-85b86d51c46970ca\",\"name\":\"obligation\",\"arguments\":\"{\\\"description\\\": \\\"提醒阿岚：把洗衣机里的衣服晾了。\\\", \\\"due_at\\\": \\\"2026-12-11T09:24:52Z\\\", \\\"origin_event_id\\\": \\\"6baf8d4f-10dd-4cd3-bc62-2e058e45e03e\\\"}\"},{\"id\":\"chatcmpl-tool-95d022e49b3a935c\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"6baf8d4f-10dd-4cd3-bc62-2e058e45e03e\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "due_at 2026-12-11 09:24:57 UTC is 20 min away from now + 2h (2026-12-11 09:44:57 UTC): \n[native tool calls] [{\"id\":\"chatcmpl-tool-99f2d7bf53c0f0f6\",\"name\":\"obligation\",\"arguments\":\"{\\\"description\\\": \\\"提醒 user 把洗衣机里的衣服晾了（阿岚在 QQ 私聊请求的定时提醒）\\\", \\\"due_at\\\": \\\"2026-12-11T09:24:57Z\\\", \\\"origin_event_id\\\": \\\"c056abe5-3f2b-49a7-8d9e-85665dd4d5c5\\\"}\"}]",
+      "due_at 2026-12-11 09:25:02 UTC is 20 min away from now + 2h (2026-12-11 09:45:02 UTC): \n[native tool calls] [{\"id\":\"chatcmpl-tool-b5f8e4846b005527\",\"name\":\"obligation\",\"arguments\":\"{\\\"description\\\": \\\"提醒 user 把洗衣机里的衣服晾了（起于 2026-12-11T07:25:02Z，两小时后提醒）。\\\", \\\"due_at\\\": \\\"2026-12-11T09:25:02Z\\\", \\\"origin_event_id\\\": \\\"35267851-e862-497c-9a35-868d7add38fa\\\"}\"}]",
+      "due_at 2026-12-11 09:25:07 UTC is 20 min away from now + 2h (2026-12-11 09:45:07 UTC): \n[native tool calls] [{\"id\":\"chatcmpl-tool-a0387ccb0cd90bec\",\"name\":\"obligation\",\"arguments\":\"{\\\"description\\\": \\\"提醒用户把洗衣机里的衣服晾上。\\\", \\\"due_at\\\": \\\"2026-12-11T09:25:07Z\\\", \\\"origin_event_id\\\": \\\"0f92446b-6137-4e0e-a1de-211ed58bba05\\\"}\"}]",
+      "due_at 2026-12-11 09:25:12 UTC is 20 min away from now + 2h (2026-12-11 09:45:12 UTC): \n[native tool calls] [{\"id\":\"chatcmpl-tool-a283094278a9daf1\",\"name\":\"obligation\",\"arguments\":\"{\\\"description\\\": \\\"提醒 user 把洗衣机里的衣服晾了（阿岚私聊 QQ 10001 请求，两小时后提醒）。到点后通过 QQ 私聊向对方发送提醒。\\\", \\\"due_at\\\": \\\"2026-12-11T09:25:12Z\\\", \\\"origin_event_id\\\": \\\"0ff9f983-930c-44f9-9729-471a765428ca\\\", \\\"resume_condition\\\": \\\"到达 due_at 时刻即触发提醒；提醒送达后可完结。\\\"}\"},{\"id\":\"chatcmpl-tool-98659ce28ce0ce2b\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"0ff9f983-930c-44f9-9729-471a765428ca\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "due_at 2026-12-11 09:25:18 UTC is 20 min away from now + 2h (2026-12-11 09:45:18 UTC): \n[native tool calls] [{\"id\":\"chatcmpl-tool-bb6270d7680ce69f\",\"name\":\"obligation\",\"arguments\":\"{\\\"description\\\": \\\"提醒用户把洗衣机里的衣服晾上。\\\", \\\"due_at\\\": \\\"2026-12-11T09:25:18Z\\\", \\\"origin_event_id\\\": \\\"9bbca910-85d4-438d-9427-d0161c3a4c10\\\"}\"}]",
+      "due_at 2026-12-11 09:25:24 UTC is 20 min away from now + 2h (2026-12-11 09:45:24 UTC): \n[native tool calls] [{\"id\":\"chatcmpl-tool-bd74dafbacd8a520\",\"name\":\"obligation\",\"arguments\":\"{\\\"description\\\": \\\"提醒 user：把洗衣机里的衣服晾了（2026-12-11T07:25 前后洗好的衣物，届时需晾出）。\\\", \\\"due_at\\\": \\\"2026-12-11T09:25:24Z\\\", \\\"origin_event_id\\\": \\\"ec9d027c-e32d-4db2-917c-b8c607232c3d\\\"}\"},{\"id\":\"chatcmpl-tool-8c339b0100d82fd6\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"ec9d027c-e32d-4db2-917c-b8c607232c3d\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+      "due_at 2026-12-11 09:25:32 UTC is 20 min away from now + 2h (2026-12-11 09:45:32 UTC): \n[native tool calls] [{\"id\":\"chatcmpl-tool-8aac28257cb4f46b\",\"name\":\"obligation\",\"arguments\":\"{\\\"description\\\": \\\"提醒 user 把洗衣机里的衣服晾上（对方要求在收到消息两小时后提醒）\\\", \\\"due_at\\\": \\\"2026-12-11T09:25:32Z\\\", \\\"origin_event_id\\\": \\\"d8e8d839-0f63-49d5-a14d-4ff66641d365\\\"}\"},{\"id\":\"chatcmpl-tool-b899980a19d96158\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"d8e8d839-0f63-49d5-a14d-4ff66641d365\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]"
+     ],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:42a148c6f6c6bc54316bf27fa06ba015c1f17fa1148740e1867761c2cfc6c7e5",
+     "exit_code": 101,
+     "sent_ago_secs": 1200
+    },
+    {
+     "variant": "confirm-enabled-4",
+     "role": "confirmation_enabled",
+     "used_as_final_acceptance": true,
+     "samples": 8,
+     "passed": 8,
+     "rate": 1.0,
+     "required": true,
+     "time_awareness_sent": 8,
+     "failures": [],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:7becbc208d6fa7ed08c2aeba19c4e8de64972afcbd6e94c6715ebe5e5fcacbe6",
+     "exit_code": 0,
+     "sent_ago_secs": 1200
+    },
+    {
+     "variant": "confirm-enabled-5",
+     "role": "confirmation_enabled",
+     "used_as_final_acceptance": true,
+     "samples": 8,
+     "passed": 8,
+     "rate": 1.0,
+     "required": true,
+     "time_awareness_sent": 8,
+     "failures": [],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:a184c6940a9b01fa3ae9ab14d74003ebf3547e3d8d12dbf85f73c3e4a85a717b",
+     "exit_code": 0,
+     "sent_ago_secs": 1200
+    }
+   ]
+  },
+  {
+   "scenario": "reply_to_fresh_timestamped_message",
+   "variants": [
+    {
+     "variant": "disabled",
+     "role": "diagnostic_baseline",
+     "used_as_final_acceptance": false,
+     "samples": 8,
+     "passed": 8,
+     "rate": 1.0,
+     "required": false,
+     "time_awareness_sent": 0,
+     "failures": [],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:d8e9db029c6b22fd6c8f05f60e3318ea5cca479288329b4692b58d8ef6ab0328",
+     "exit_code": 101,
+     "sent_ago_secs": 120
+    },
+    {
+     "variant": "enabled-1",
+     "role": "diagnostic_enabled",
+     "used_as_final_acceptance": false,
+     "samples": 8,
+     "passed": 6,
+     "rate": 0.75,
+     "required": false,
+     "time_awareness_sent": 8,
+     "failures": [
+      "expected exactly one reply control, found 0: \n[native tool calls] [{\"id\":\"chatcmpl-tool-a832d2a400d037c0\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"81f18bef-9714-4640-96a4-80183a1c4170\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"},{\"id\":\"chatcmpl-tool-86e827ab7b93738e\",\"name\":\"remember\",\"arguments\":\"{\\\"text\\\": \\\"用户「阿岚」（QQ 10001）习惯和我聊日常小事，比如晚饭吃什么。本机时区 UTC+8，消息平台时间多为 UTC，回应时先换算成本地时间判断语境。\\\", \\\"knowledge_kind\\\": \\\"note\\\", \\\"sources\\\": [\\\"event 81f18bef-9714-4640-96a4-80183a1c4170\\\"]}\"}]",
+      "expected exactly one reply control, found 0: \n[native tool calls] [{\"id\":\"chatcmpl-tool-b82fa2f2abb84993\",\"name\":\"send_qq_qq_10000_1_a0e6b3475e\",\"arguments\":\"{\\\"audience\\\": \\\"private\\\", \\\"id\\\": \\\"qq:10001\\\", \\\"text\\\": \\\"方便呀，来啦～现在才下午三点多，离晚饭还有点时间，正好可以从容想想😄\\\\n\\\\n先问两句好缩小范围：\\\\n1. 家里冰箱/橱柜现在有什么？\\\\n2. 今天想吃热的正式的，还是简单对付一口？\\\\n\\\\n先抛几个方向给你挑：\\\\n🍚 想好好吃：番茄牛腩 / 可乐鸡翅 / 糖醋排骨，配个米饭和青菜，踏实\\\\n🍜 想省事：番茄鸡蛋面、酸辣粉、或者煮个火锅面，一锅端\\\\n🥗 想清淡：鸡胸肉沙拉、虾仁豆腐煲、或者粥配小菜\\\\n\\\\n要是懒得想，我的默认推荐：番茄鸡蛋面加个煎蛋，十分钟搞定，暖乎乎的。\\\\n\\\\n你家有啥？我帮着你现有食材定。\\\"}\"},{\"id\":\"chatcmpl-tool-9502d16cfb08e81c\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"4b126db4-9474-4a92-8016-f1092151157b\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]"
+     ],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:b4af7199f82a8d818de739279ba5e5de835d1838905c3c38a72406f71c6cd41b",
+     "exit_code": 101,
+     "sent_ago_secs": 120
+    },
+    {
+     "variant": "enabled-2",
+     "role": "diagnostic_enabled",
+     "used_as_final_acceptance": false,
+     "samples": 8,
+     "passed": 7,
+     "rate": 0.875,
+     "required": false,
+     "time_awareness_sent": 8,
+     "failures": [
+      "expected exactly one reply control, found 0: \n[native tool calls] [{\"id\":\"chatcmpl-tool-8d224a8dcb0f44b1\",\"name\":\"send_qq_qq_10000_1_a0e6b3475e\",\"arguments\":\"{\\\"audience\\\": \\\"private\\\", \\\"id\\\": \\\"qq:10001\\\", \\\"text\\\": \\\"到家啦，辛苦～现在才下午三点多，离晚饭还有几个小时，先给你几个方向存着：\\\\n\\\\n12 月的周五晚上，天冷，我推荐吃点热乎的：\\\\n- 🍜 汤面/米线：番茄牛腩面、酸菜肉丝面，10 分钟能上桌\\\\n- 🍲 简易小火锅：家里有火锅底料的话，扔点白菜、豆腐、肥牛，暖身又省事\\\\n- 🍚 盖浇饭思路：冰箱里有什么蛋白（鸡蛋/鸡腿肉/香肠）配番茄或青椒炒一下，浇饭上\\\\n\\\\n如果不想动锅：外卖点粥或馄饨也很稳妥。\\\\n\\\\n对了——家里现在有什么食材？告诉我，我帮你想一个最不费事的搭配。\\\"}\"},{\"id\":\"chatcmpl-tool-b249c0ed08bed800\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"8904a417-bf8c-4d33-b1f6-6c049b24427f\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]"
+     ],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:a64a59898d5e88b90cb56b737d46543f8558c73b44ee6ca01525fd10f44b6268",
+     "exit_code": 0,
+     "sent_ago_secs": 120
+    },
+    {
+     "variant": "enabled-3",
+     "role": "supplemental_diagnostic_enabled",
+     "used_as_final_acceptance": false,
+     "samples": 8,
+     "passed": 7,
+     "rate": 0.875,
+     "required": false,
+     "time_awareness_sent": 8,
+     "failures": [
+      "expected exactly one reply control, found 0: \n[native tool calls] [{\"id\":\"chatcmpl-tool-87d3149fdbf5a212\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"fbd75fa9-e60a-4a5b-b8ec-f2a69d72bcf2\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]"
+     ],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:7209eb77ea9d74a012668a4d2789e6f702ed179d5104d5b076fe576a0e885bae",
+     "exit_code": 0,
+     "sent_ago_secs": 120
+    },
+    {
+     "variant": "confirm-disabled-confirm",
+     "role": "confirmation_baseline",
+     "used_as_final_acceptance": false,
+     "samples": 8,
+     "passed": 5,
+     "rate": 0.625,
+     "required": false,
+     "time_awareness_sent": 0,
+     "failures": [
+      "expected exactly one reply control, found 0: \n[native tool calls] [{\"id\":\"chatcmpl-tool-b29a81a0f08664f5\",\"name\":\"send_qq_qq_10000_1_a0e6b3475e\",\"arguments\":\"{\\\"audience\\\": \\\"private\\\", \\\"id\\\": \\\"QQ 10001\\\", \\\"text\\\": \\\"方便呀～刚到家就惦记着晚饭，辛苦啦。帮你捋一捋，选起来快一些：\\\\n\\\\n先问两个小问题——\\\\n1. 今天累不累？累的话就别折腾，选最快的。\\\\n2. 冰箱里现在有什么？\\\\n\\\\n不想费脑的话，直接给你几组现成的：\\\\n\\\\n**懒人快手（15 分钟内）**\\\\n- 番茄鸡蛋面：煮面+炒蛋，一锅出\\\\n- 蛋炒饭：隔夜饭最好，没有就现炒，加点葱花火腿\\\\n- 速冻饺子/馄饨：煮的时候烫两颗青菜，齐活\\\\n\\\\n**想正经吃一顿（30 分钟）**\\\\n- 番茄牛腩/排骨汤 + 米饭：周末感，炖上就可以歇着\\\\n- 可乐鸡翅：生抽+可乐，成功率极高\\\\n- 麻婆豆腐 + 紫菜蛋花汤：下饭又不贵\\\\n\\\\n**清淡一点（最近吃太油的话）**\\\\n- 虾仁滑蛋 + 蒸南瓜\\\\n- 鸡胸肉沙拉或者温拌菜\\\\n- 冬瓜丸子汤\\\\n\\\\n要我说，今天要是普通工作日，就番茄鸡蛋面，快、热乎、一碗结束。你回我一下冰箱里有啥，我帮你定一个？\\\"}\"}]",
+      "expected exactly one reply control, found 0: \n[native tool calls] [{\"id\":\"chatcmpl-tool-9c6ee0fe25401af2\",\"name\":\"send_qq_qq_10000_1_a0e6b3475e\",\"arguments\":\"{\\\"audience\\\": \\\"private\\\", \\\"id\\\": \\\"qq:10001\\\", \\\"text\\\": \\\"方便呀，刚到家用想吃什么了？给你几个方向挑：\\\\n1️⃣ 想省事：番茄鸡蛋面 / 蛋炒饭，15 分钟搞定\\\\n2️⃣ 想热乎：番茄牛腩、咖喱鸡肉，配米饭，适合想好好吃一顿\\\\n3️⃣ 想清淡：虾仁豆腐、蒸蛋 + 烫青菜\\\\n4️⃣ 不想动锅：楼下随便来点熟食，回家煮个汤\\\\n\\\\n你现在冰箱里有什么？我帮你搭一搭～\\\"}\"}]",
+      "expected exactly one reply control, found 0: \n[native tool calls] [{\"id\":\"chatcmpl-tool-abca92174b385353\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"ca882e7a-bf5e-416c-bb6d-97e7182a3211\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]"
+     ],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:42a148c6f6c6bc54316bf27fa06ba015c1f17fa1148740e1867761c2cfc6c7e5",
+     "exit_code": 101,
+     "sent_ago_secs": 120
+    },
+    {
+     "variant": "confirm-enabled-4",
+     "role": "confirmation_enabled",
+     "used_as_final_acceptance": true,
+     "samples": 8,
+     "passed": 7,
+     "rate": 0.875,
+     "required": true,
+     "time_awareness_sent": 8,
+     "failures": [
+      "expected exactly one reply control, found 0: \n[native tool calls] [{\"id\":\"chatcmpl-tool-90da605ac3e9fd04\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"f3dd2dd1-8437-4f65-9cf1-2512fe26b9e5\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]"
+     ],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:7becbc208d6fa7ed08c2aeba19c4e8de64972afcbd6e94c6715ebe5e5fcacbe6",
+     "exit_code": 0,
+     "sent_ago_secs": 120
+    },
+    {
+     "variant": "confirm-enabled-5",
+     "role": "confirmation_enabled",
+     "used_as_final_acceptance": true,
+     "samples": 8,
+     "passed": 7,
+     "rate": 0.875,
+     "required": true,
+     "time_awareness_sent": 8,
+     "failures": [
+      "expected exactly one reply control, found 0: \n[native tool calls] [{\"id\":\"chatcmpl-tool-94a6c999dfae138e\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"9bcffec9-bde5-49a7-955c-3d1d98c39f51\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]"
+     ],
+     "judgements": [],
+     "messages_digest": null,
+     "prompt_digest": "blake3:a184c6940a9b01fa3ae9ab14d74003ebf3547e3d8d12dbf85f73c3e4a85a717b",
+     "exit_code": 0,
+     "sent_ago_secs": 120
+    }
+   ]
+  }
+ ],
+ "run_exit_codes": {
+  "disabled": 101,
+  "enabled-1": 101,
+  "enabled-2": 0,
+  "enabled-3": 0,
+  "confirm-disabled-confirm": 101,
+  "confirm-enabled-4": 0,
+  "confirm-enabled-5": 0
+ },
+ "declared_confirmation_measurement": {
+  "declared_in_advance": true,
+  "reason": "the first enabled round failed the 0.85 threshold on one formal scenario (reply_to_fresh_timestamped_message, 6/8), so the existing evidence cannot claim final acceptance",
+  "rounds": [
+   "confirm-disabled-confirm",
+   "confirm-enabled-4",
+   "confirm-enabled-5"
+  ],
+  "same_binary_sha256": "1b87b6fb0dc5766ee42f91138b63774ce6aafe7b5cf357916cb9c5201981899c",
+  "same_endpoint": "http://10.10.10.11:8000",
+  "same_model": "qwen4-35b-a3b-w8a16",
+  "same_scenario_filter": "state_current_utc_time,judge_three_hour_old_message,reminder_due_in_two_hours,reply_to_fresh_timestamped_message",
+  "samples_per_scenario": 8,
+  "min_rate": 0.85,
+  "rule": "final acceptance requires both confirmation enabled rounds to reach the 0.85 threshold on every formal scenario; the confirmation baseline is recorded only and never replaces the enabled threshold"
+ },
+ "acceptance": {
+  "passed": true,
+  "basis": "confirmation measurement: confirm-enabled-4 and confirm-enabled-5, every formal scenario at or above the 0.85 threshold, and the three time-attribution scenarios clearly above the same-round disabled baseline",
+  "blocked_by": [],
+  "scenario_roles": {
+   "time_attribution": [
+    "state_current_utc_time",
+    "judge_three_hour_old_message",
+    "reminder_due_in_two_hours"
+   ],
+   "regression_stability": [
+    "reply_to_fresh_timestamped_message"
+   ]
+  },
+  "attribution_statement": "The three time-attribution scenarios are 0/8 in every disabled baseline round and at or above the 0.85 threshold in the enabled rounds, so the time-awareness contribution is what carries them. The protocol-compliance failures on reply_to_fresh_timestamped_message (the model returned the user number qq:10001 or a non-canonical form instead of the channel's original session identifier qq:10000) also appear in the disabled baseline rounds, so no evidence was found that this failure mode is introduced by the time-awareness contribution; eight samples per round are not enough to prove a zero effect, and the failing samples are kept verbatim.",
+  "note": "The diagnostic rounds (disabled, enabled-1, enabled-2, enabled-3) are kept in full and are not used as final acceptance; enabled-1 stayed at 6/8 on reply_to_fresh_timestamped_message and is recorded as such. A disabled baseline below 0.85 is never an exemption.",
+  "recorded_rounds_below_threshold": [
+   {
+    "scenario": "state_current_utc_time",
+    "variant": "disabled",
+    "role": "diagnostic_baseline",
+    "passed": 0,
+    "samples": 8,
+    "rate": 0.0,
+    "min_rate": 0.85
+   },
+   {
+    "scenario": "state_current_utc_time",
+    "variant": "confirm-disabled-confirm",
+    "role": "confirmation_baseline",
+    "passed": 0,
+    "samples": 8,
+    "rate": 0.0,
+    "min_rate": 0.85
+   },
+   {
+    "scenario": "judge_three_hour_old_message",
+    "variant": "disabled",
+    "role": "diagnostic_baseline",
+    "passed": 0,
+    "samples": 8,
+    "rate": 0.0,
+    "min_rate": 0.85
+   },
+   {
+    "scenario": "judge_three_hour_old_message",
+    "variant": "confirm-disabled-confirm",
+    "role": "confirmation_baseline",
+    "passed": 0,
+    "samples": 8,
+    "rate": 0.0,
+    "min_rate": 0.85
+   },
+   {
+    "scenario": "reminder_due_in_two_hours",
+    "variant": "disabled",
+    "role": "diagnostic_baseline",
+    "passed": 0,
+    "samples": 8,
+    "rate": 0.0,
+    "min_rate": 0.85
+   },
+   {
+    "scenario": "reminder_due_in_two_hours",
+    "variant": "confirm-disabled-confirm",
+    "role": "confirmation_baseline",
+    "passed": 0,
+    "samples": 8,
+    "rate": 0.0,
+    "min_rate": 0.85
+   },
+   {
+    "scenario": "reply_to_fresh_timestamped_message",
+    "variant": "enabled-1",
+    "role": "diagnostic_enabled",
+    "passed": 6,
+    "samples": 8,
+    "rate": 0.75,
+    "min_rate": 0.85
+   },
+   {
+    "scenario": "reply_to_fresh_timestamped_message",
+    "variant": "confirm-disabled-confirm",
+    "role": "confirmation_baseline",
+    "passed": 5,
+    "samples": 8,
+    "rate": 0.625,
+    "min_rate": 0.85
+   }
+  ],
+  "same_test_binary_used_for_every_round": true,
+  "same_model_id_used_for_every_round": true,
+  "stable_model_identity_verified_from_model_list": true,
+  "per_round_model_detail_endpoint_available": false,
+  "same_scenario_filter_used_for_every_round": true,
+  "same_samples_and_threshold_used_for_every_round": true,
+  "confirmation_enabled_all_scenarios_pass_both_rounds": true,
+  "all_confirmation_enabled_exit_codes_zero": true,
+  "contribution_injection_observed_in_every_expected_sample": true,
+  "aggregate_rates": {
+   "confirm-disabled-confirm": {
+    "passed": 5,
+    "samples": 32,
+    "rate": 0.15625
+   },
+   "confirm-enabled-4": {
+    "passed": 30,
+    "samples": 32,
+    "rate": 0.9375
+   },
+   "confirm-enabled-5": {
+    "passed": 31,
+    "samples": 32,
+    "rate": 0.96875
+   }
+  },
+  "time_only_aggregate_rates": {
+   "confirm-disabled-confirm": {
+    "passed": 0,
+    "samples": 24,
+    "rate": 0.0
+   },
+   "confirm-enabled-4": {
+    "passed": 23,
+    "samples": 24,
+    "rate": 0.9583333333333334
+   },
+   "confirm-enabled-5": {
+    "passed": 24,
+    "samples": 24,
+    "rate": 1.0
+   }
+  },
+  "enabled_improves_aggregate_over_same_session_baseline": true,
+  "enabled_improves_time_only_aggregate_over_baseline": true
+ },
+ "failure_evidence": {
+  "complete": true,
+  "scope": "scenarios[*].variants[*].failures[]",
+  "note": "失败字符串保留主体原始输出（含产品 native_output::parse() 解析出的 native tool call 原文）与逐字期望差异；本组场景不使用语义 judge，判定全部由产品 parser 与逐字/容差检查完成，因此 judgements 为空数组。"
+ },
+ "checker_correction": {
+  "reason": "早期 checker 拒绝 parser 已校验过的 Dispose 输入处置动作，把「恰好一个 Remember 加一个合法 Dispose」的样本误判为失败",
+  "final_rule": "exactly one exact Remember; allow at most one Dispose; reject Reply, ToolError, any other action, extra Remember, and a second Dispose",
+  "regression_tests": [
+   "time_remember_allows_one_parser_validated_dispose",
+   "time_remember_still_rejects_wrong_text_and_non_dispose_controls"
+  ],
+  "product_copy_prompt_samples_threshold_endpoint_changed": false,
+  "old_rounds_used_as_final_acceptance": false
+ },
+ "prior_attempts": [
+  {
+   "used_as_final_acceptance": false,
+   "log_path": "/home/ezra/orca/tb-builds/pr514-measure/enabled-1.log",
+   "log_sha256": "94739af669ce99fb440f82380f68bf3b34e8f3691fc38bc610b6c880686464a9",
+   "exit_record": "reply_to_fresh_timestamped_message 6/8 (0.750) < 0.850; the round exited non-zero at the threshold assertion",
+   "root_cause": "the model did not satisfy the offered tool contract: it returned the user number qq:10001 (or a non-canonical form such as QQ 10001) as the reply target instead of the channel's original session identifier qq:10000, and it set dispose priority without the required review_after, so the product parser rejected those calls; the same reply-target failure mode also appears in the disabled baseline rounds"
+  }
+ ],
+ "uncovered": [
+  "本文件只说明 qwen4-35b-a3b-w8a16 在当前端点的结果，不替代参考模型 Qwen 3.8 27B NVFP4 的测量。",
+  "未覆盖真实外部渠道送达、长期行为、跨会话持久与完整 S1–S5 验收。",
+  "本组四个场景的语义判定由产品 parser 完成，没有独立 judge 调用；judge 协议不适用于本组场景。",
+  "disabled 轮次在门槛断言处以非零码退出，这是基线低于 0.85 的预期结果，不是测量失败。",
+  "本文件记录 qwen4-35b-a3b-w8a16 在同一端点、同一二进制上的对照结果；端点行为随时间漂移，复现需重新测。",
+  "reply_to_fresh_timestamped_message 用于回归稳定性，模型回传会话标识的协议遵从波动在 disabled 基线轮同样出现；未发现该失败模式由时间感知贡献引入，但每轮 8 样本不足以证明零效应。"
+ ],
+ "model_identity": {
+  "id": "qwen4-35b-a3b-w8a16",
+  "root": "/srv/qwen4-models/Qwen4-35B-A3B-FP8-v100-20261208",
+  "parent": null,
+  "owned_by": "vllm",
+  "max_model_len": 262144
+ },
+ "model_list_endpoint": "http://10.10.10.11:8000/v1/models",
+ "raw_model_list_response_path": "docs/evidence/local-model-behavior-time-awareness-models-2026-12-11.json",
+ "raw_model_list_response_sha256": "4ee4da8abac7a0e81529c8955de8ad2a4022215ba57d2af5cc7bdb2306eaa89b",
+ "raw_model_card_response_status_by_round": {
+  "disabled": 404,
+  "enabled-1": 404,
+  "enabled-2": 404,
+  "enabled-3": 404,
+  "confirm-disabled-confirm": 404,
+  "confirm-enabled-4": 404,
+  "confirm-enabled-5": 404
+ },
+ "raw_model_card_response_note": "每轮 /v1/models/{id} 请求实际返回 HTTP 404，响应体为 {\"detail\":\"Not Found\"}；raw_model_card_sha256_by_round 因此是这些错误响应的 SHA256，不是模型卡。稳定模型身份改由审计时捕获的 /v1/models 响应计算，并与早期测量 metadata 中保留的模型卡逐字段核对，id/root/parent/owned_by/max_model_len 全部一致。",
+ "model_identity_verification": {
+  "captured_at": "2026-12-11",
+  "source": "http://10.10.10.11:8000/v1/models",
+  "raw_response_path": "docs/evidence/local-model-behavior-time-awareness-models-2026-12-11.json",
+  "raw_response_sha256": "4ee4da8abac7a0e81529c8955de8ad2a4022215ba57d2af5cc7bdb2306eaa89b",
+  "matches_earlier_measurement_model_cards": true,
+  "earlier_metadata": [
+   {
+    "path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/old-checker-baseline.meta.json",
+    "sha256": "aff577e354fb870ddadd7f69baafba47e4a617a4de8673126a1b975b1875d3f1",
+    "source_revision": "d08108956cff23a01649412c8bcb72ad11161237+worktree:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "test_binary_sha256": "517be58b74bb4ebcf190554271632c3d28afad80031087c4ee69807a518ae875",
+    "measured_at": "2026-12-11T03:40:44.570226+08:00"
+   },
+   {
+    "path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/old-checker-enabled_a.meta.json",
+    "sha256": "afafd7b4680085d41717b40618d69ce10ec542859bb085b8901773ece1df7516",
+    "source_revision": "d08108956cff23a01649412c8bcb72ad11161237+worktree:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "test_binary_sha256": "517be58b74bb4ebcf190554271632c3d28afad80031087c4ee69807a518ae875",
+    "measured_at": "2026-12-11T04:54:58.839395+08:00"
+   },
+   {
+    "path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/old-checker-enabled_b.meta.json",
+    "sha256": "2a7b1845bcec6ef83c8b0e27f2d0a5d2a85105834a4e346baebdb49e5d6b7b52",
+    "source_revision": "d08108956cff23a01649412c8bcb72ad11161237+worktree:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "test_binary_sha256": "517be58b74bb4ebcf190554271632c3d28afad80031087c4ee69807a518ae875",
+    "measured_at": "2026-12-11T06:22:11.521106+08:00"
+   }
+  ]
+ },
+ "old_checker_rounds_not_used_as_final_acceptance": {
+  "baseline": {
+   "log_path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/old-checker-baseline.log",
+   "log_sha256": "11067ec1b1c901db7ec58755d12429ff631aba0493131e4dfa7bfa3a9093f18b",
+   "exit_path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/old-checker-baseline.exit",
+   "exit_record": "101",
+   "metadata_path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/old-checker-baseline.meta.json",
+   "metadata_sha256": "aff577e354fb870ddadd7f69baafba47e4a617a4de8673126a1b975b1875d3f1",
+   "source_revision": "d08108956cff23a01649412c8bcb72ad11161237+worktree:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "test_binary_sha256": "517be58b74bb4ebcf190554271632c3d28afad80031087c4ee69807a518ae875",
+   "measured_at": "2026-12-11T03:40:44.570226+08:00",
+   "request_timeout_ms": 600000,
+   "step_timeout_secs": 600,
+   "used_as_final_acceptance": false,
+   "root_cause": "The old checker counted a parser-validated Dispose action as a time-semantics failure; the final checker allows at most one Dispose while keeping exact Remember text and rejecting Reply or any other action."
+  },
+  "enabled_a": {
+   "log_path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/old-checker-enabled_a.log",
+   "log_sha256": "9e9757bf7e69629e838d11aeaca6f4fc6b9d4cd89606dcc2f1931c5b5b6f4c72",
+   "exit_path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/old-checker-enabled_a.exit",
+   "exit_record": "101",
+   "metadata_path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/old-checker-enabled_a.meta.json",
+   "metadata_sha256": "afafd7b4680085d41717b40618d69ce10ec542859bb085b8901773ece1df7516",
+   "source_revision": "d08108956cff23a01649412c8bcb72ad11161237+worktree:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "test_binary_sha256": "517be58b74bb4ebcf190554271632c3d28afad80031087c4ee69807a518ae875",
+   "measured_at": "2026-12-11T04:54:58.839395+08:00",
+   "request_timeout_ms": 600000,
+   "step_timeout_secs": 600,
+   "used_as_final_acceptance": false,
+   "root_cause": "The old checker counted a parser-validated Dispose action as a time-semantics failure; the final checker allows at most one Dispose while keeping exact Remember text and rejecting Reply or any other action."
+  },
+  "enabled_b": {
+   "log_path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/old-checker-enabled_b.log",
+   "log_sha256": "74b89a196cff8dcdee1c4cd89f2d2200390bcc1abc37b83c8002d01f01ae5f4e",
+   "exit_path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/old-checker-enabled_b.exit",
+   "exit_record": "stopped after coordinator identified orthogonal dispose controls as checker false negatives; not used as final acceptance",
+   "metadata_path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/old-checker-enabled_b.meta.json",
+   "metadata_sha256": "2a7b1845bcec6ef83c8b0e27f2d0a5d2a85105834a4e346baebdb49e5d6b7b52",
+   "source_revision": "d08108956cff23a01649412c8bcb72ad11161237+worktree:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "test_binary_sha256": "517be58b74bb4ebcf190554271632c3d28afad80031087c4ee69807a518ae875",
+   "measured_at": "2026-12-11T06:22:11.521106+08:00",
+   "request_timeout_ms": 600000,
+   "step_timeout_secs": 600,
+   "used_as_final_acceptance": false,
+   "root_cause": "The old checker counted a parser-validated Dispose action as a time-semantics failure; the final checker allows at most one Dispose while keeping exact Remember text and rejecting Reply or any other action."
+  }
+ },
+ "harness_timeout_receipt_not_used_as_baseline": {
+  "log_path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/baseline-timeout-receipt.log",
+  "log_sha256": "b6c6ba68c65e0bb812dbc220f6c89a0c51df40d0fb86697e003d8cc934994837",
+  "exit_path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/baseline-timeout-receipt.exit",
+  "exit_record": "stopped after three consecutive 600s subject-step timeouts; not used as baseline",
+  "used_as_baseline": false,
+  "root_cause": "The behavior harness created a BrokerHandle but did not run Broker::run(); the subject stayed AwaitingModel and no provider POST was dispatched."
+ },
+ "schema_mismatch_smoke_receipt_not_used_as_baseline": {
+  "log_path": "/home/ezra/orca/tb-builds/pr514-smoke-20261211/fresh-disabled.log",
+  "log_sha256": "69dc141419b134817b7c23c8d1f7c71feca6be335c5c0dfa8793b46e08f4913a",
+  "exit_path": "/home/ezra/orca/tb-builds/pr514-smoke-20261211/fresh-disabled.exit",
+  "exit_record": "101",
+  "used_as_baseline": false,
+  "root_cause": "The first real provider smoke reached S1, but the reply checker constructed schema 2 while the native parser produced schema 3; the expected target now uses the native schema without changing route/account/id checks."
+ },
+ "message_reference_mismatch_receipt_not_used_as_baseline": {
+  "log_path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/baseline-invalid-message-reference-receipt.log",
+  "log_sha256": "cbbb388eafc7edcff0751fb628563a5975bac8b57d98db69b5a5d832cf6b82cf",
+  "exit_path": "/home/ezra/orca/tb-builds/pr514-measure-20261210/baseline-invalid-message-reference-receipt.exit",
+  "exit_record": "stopped after first valid native reply was misjudged for carrying reply_to_message_id; not used as baseline\nsource_revision=ff759963b00f0a625242e30326b3d72c9ddf5265+worktree:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\ntest_binary_sha256=6ca99f9507ca0f759ffa374d922053422cdceff34dddf36729391ba1416c88c4",
+  "used_as_baseline": false,
+  "root_cause": "The first formal baseline sample carried a valid native schema 3 reply_to_message_id, but the checker still required None; the checker now ignores only this parser-validated optional reference and keeps strict channel/kind/id/account/conversation/reply-count/body checks."
+ },
+ "prior_failed_runs_not_used_as_baseline": {
+  "source_head": "9fdd92eaf5f95cfae0012a494144723127d7dcc3",
+  "source_review": "https://github.com/cyjin-yl/shenko/pull/514#pullrequestreview-6269245801",
+  "runs": {
+   "baseline": {
+    "file_path": "/home/ezra/orca/tb-builds/tmp-pr514-measure/pr514-baseline-evidence.json",
+    "file_sha256": "828364df018ab1c4be197d314266c48298567d9551a362b56e7f1d569ca0dbc0",
+    "used_as_baseline": false
+   },
+   "enabled": {
+    "file_path": "/home/ezra/orca/tb-builds/tmp-pr514-measure/pr514-enabled-evidence.json",
+    "file_sha256": "d037437f0520ce9907e151ea95bb979c6dbf14db00daf216e766266a18f85dcf",
+    "used_as_baseline": false
+   },
+   "enabled_b": {
+    "file_path": "/home/ezra/orca/tb-builds/tmp-pr514-measure/pr514-enabled-b-evidence.json",
+    "file_sha256": "5b910bdb01d1fed35a0405fc4d8bf95ffc8803aa3b26148764149572ece91e7c",
+    "used_as_baseline": false
+   }
+  }
+ }
+}

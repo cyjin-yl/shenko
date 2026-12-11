@@ -4702,6 +4702,7 @@ dependencies = [
  "tokio-tungstenite 0.26.2",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "uuid",
  "windows-sys 0.61.2",
  "x11rb",

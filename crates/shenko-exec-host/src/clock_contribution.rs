@@ -169,8 +169,18 @@ impl ClockContributionRuntime {
         if state.closed {
             return Ok(());
         }
-        let (head, _) = self.store.load_subject(self.agent_id)?;
-        self.publish_for(&mut state, scope_wide(EntityId(head.branch_id.0)))
+        let result = (|| {
+            let (head, _) = self.store.load_subject(self.agent_id)?;
+            self.publish_for(&mut state, scope_wide(EntityId(head.branch_id.0)))
+        })();
+        if let Err(error) = &result {
+            tracing::warn!(
+                agent_id = %self.agent_id,
+                error = %format!("{error:#}"),
+                "time awareness contribution was not published for subject"
+            );
+        }
+        result
     }
 
     fn publish_for(
@@ -200,11 +210,9 @@ impl ClockContributionRuntime {
             tokio::select! { biased;
                 _ = self.stop.cancelled() => return,
                 _ = tick.tick() => {
-                    // A failed refresh only lets the last reading expire;
-                    // the subject then sees no time rather than a wrong one.
-                    if let Err(error) = self.publish_current() {
-                        tracing::warn!(error = %format!("{error:#}"), "time awareness contribution was not refreshed");
-                    }
+                    // publish_current records the failure and lets the last
+                    // reading expire; no stale time is presented as current.
+                    let _ = self.publish_current();
                 }
             }
         }
@@ -267,7 +275,13 @@ impl Plugin for ClockContributionPlugin {
             registry.unregister(registration);
             return Err(std::io::Error::other(error));
         }
-        runtime.publish_current().map_err(std::io::Error::other)?;
+        // This is an optional perception producer. A missing/corrupt subject
+        // or a failed CAS write must not abort inference installation: leave
+        // this round without a time contribution and keep the refresh worker
+        // alive so a later successful read can recover it.
+        if let Err(error) = runtime.publish_current() {
+            tracing::debug!(error = %format!("{error:#}"), "time awareness contribution starts without a reading");
+        }
         let runner = runtime.clone();
         let mut state = runtime.state.lock();
         if state.closed {
@@ -372,5 +386,66 @@ mod tests {
             runtime.registry.collect(&new, now_ms).contributions.len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn plugin_setup_survives_a_failed_subject_read_and_logs_the_degradation() {
+        use std::io::Write as _;
+
+        let root =
+            std::env::temp_dir().join(format!("shenko-time-awareness-setup-{}", EntityId::new()));
+        std::fs::create_dir_all(&root).unwrap();
+        let _root = TempRoot(root.clone());
+        let store = Arc::new(Store::open(root.join("store.db"), root.join("cas")).unwrap());
+        let agent_id = EntityId::new();
+        let ctx = Context::new();
+        let registry = Arc::new(ContributionRegistry::new());
+        let _service = ctx.provide(registry.clone()).unwrap();
+        let config = ClockContributionPlugin
+            .prepare(ClockContributionConfig { store, agent_id })
+            .unwrap();
+        let logs = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || TestLogWriter(writer.clone()))
+            .without_time()
+            .with_ansi(false)
+            .finish();
+        // No subject was initialized: load_subject fails inside apply. The
+        // optional producer must still install successfully and publish nothing.
+        {
+            let _default = tracing::subscriber::set_default(subscriber);
+            ClockContributionPlugin.apply(ctx, &config).await.unwrap();
+        }
+        let plan = registry.collect(
+            &scope_wide(EntityId::new()),
+            chrono::Utc::now().timestamp_millis(),
+        );
+        assert!(
+            plan.contributions.is_empty(),
+            "a failed reading must not be published"
+        );
+        let mut logs = logs.lock();
+        logs.flush().unwrap();
+        let logs = String::from_utf8_lossy(&logs);
+        assert!(
+            logs.contains("time awareness contribution was not published"),
+            "{logs}"
+        );
+        assert!(logs.contains("subject"), "{logs}");
+    }
+
+    #[derive(Clone)]
+    struct TestLogWriter(Arc<parking_lot::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for TestLogWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 }
