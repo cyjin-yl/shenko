@@ -290,6 +290,7 @@ fn record_cloud_quota(store: &Store) -> Result<()> {
         observation_sources: vec![SourceObservationPolicy {
             source_kind: SourceKind::ApiHeaders, contract: None,
             ttl: chrono::Duration::minutes(5), stale: StaleUse::Refuse,
+            clock_uncertainty: chrono::Duration::zero(),
         }],
         objective: PolicyObjective::Balanced, target_utilization_range: None, planning_horizon: None,
         emergency_reserve_by_window: vec![], uncertainty_margin: None,

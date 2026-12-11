@@ -20,11 +20,16 @@ pub struct SourceObservationPolicy {
     pub ttl: Duration,
     /// What a reading that is no longer fresh may still plan.
     pub stale: crate::forecast::StaleUse,
+    /// The largest assumed offset between the local clock and this source's
+    /// clock, applied to every period-boundary comparison. Zero is omitted.
+    #[serde(default, skip_serializing_if = "crate::forecast::is_zero_duration")]
+    pub clock_uncertainty: Duration,
 }
 
 impl SourceObservationPolicy {
     pub fn options(&self) -> crate::forecast::ForecastOptions {
-        crate::forecast::ForecastOptions { ttl: self.ttl, stale: self.stale }
+        crate::forecast::ForecastOptions { ttl: self.ttl, stale: self.stale,
+            clock_uncertainty: self.clock_uncertainty }
     }
 
     /// Whether this admission covers a reading of the given contract.
@@ -462,7 +467,14 @@ pub struct WindowConstraint {
     /// Period pacing for this window; buckets and unknowns have no rate.
     pub rate_per_hour: Option<f64>,
     pub next_change: Option<DateTime<Utc>>,
+    /// Attempts the window's forecast listed. Always serialized, so recorded
+    /// decisions keep their bytes.
     pub accounted_attempts: Vec<AccountedAttempt>,
+    /// The forecast's local ledger head: every armed attempt of that ledger at
+    /// or before it is already counted in `available`. Legacy constraints
+    /// have none and rely on `accounted_attempts` alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_ledger_commit: Option<CommitRef>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -757,6 +769,7 @@ fn bound(policy: &QuotaPolicy, forecasts: &[QuotaForecast], window: &WindowRef, 
         window: window.clone(), unit: cost.unit.clone(), available: Some(available), next_change,
         rate_per_hour,
         accounted_attempts: w.accounted_attempts.clone(),
+        local_ledger_commit: forecast.local_ledger_commit,
     };
     // A last-known reading may still be used for planning, but it cannot
     // establish that the provider is currently exhausted.
@@ -871,7 +884,8 @@ fn assess(costs: &[WindowCost], forecasts: &[QuotaForecast], policy: &QuotaPolic
             Bound::Unknown => {
                 a.unknown.push(window.clone());
                 a.constraints.push(WindowConstraint { window: window.clone(), unit: cost.unit.clone(),
-                    available: None, rate_per_hour: None, next_change: None, accounted_attempts: Vec::new() });
+                    available: None, rate_per_hour: None, next_change: None, accounted_attempts: Vec::new(),
+                    local_ledger_commit: None });
             }
         }
     }
@@ -953,7 +967,7 @@ pub(crate) fn validate(policy: &QuotaPolicy, now: DateTime<Utc>) -> Result<DateT
     }
     let mut names = HashSet::new();
     for (index, source) in policy.observation_sources.iter().enumerate() {
-        if source.ttl <= Duration::zero()
+        if source.ttl <= Duration::zero() || source.clock_uncertainty < Duration::zero()
             || policy.observation_sources.iter().take(index).any(|earlier| {
                 earlier.source_kind == source.source_kind && earlier.contract == source.contract
             })

@@ -11,8 +11,11 @@
 //! arming transaction, so a bound attempt is always identified by the exact
 //! account/window/unit/request plus its real CommitRef. Armed or unknown
 //! reservations stay charged until same-ledger provider coverage proves the
-//! cost; only `NeverDispatched` evidence releases a reservation, and the
-//! pacer rejects such evidence once an armed binding exists.
+//! cost, or until a provider-announced fixed-period end that follows the
+//! attempt's provider-terminal end proves it belongs to an earlier period;
+//! no row is deleted for that. Only `NeverDispatched` evidence releases a
+//! reservation, and the pacer rejects such evidence once an armed binding
+//! exists.
 use crate::store::{storage_error, Store};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use shenko_quota::{
@@ -148,6 +151,27 @@ CREATE TABLE IF NOT EXISTS quota_events (
 );
 CREATE INDEX IF NOT EXISTS idx_quota_events_scope ON quota_events(account_scope_ref, commit_seq);
 "#;
+
+/// Local period evidence, applied after `quota_attempts.ended_by_ns` exists.
+/// Both are derived from recorded facts and stay on this node: replicated
+/// attempts carry their end in the JSON only, and a replicated snapshot
+/// announces no period end here. Missing evidence only keeps cost charged.
+pub(crate) const QUOTA_PERIOD_SCHEMA: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_quota_attempts_window
+    ON quota_attempts(provider_id, account_scope_ref, window_key, ended_by_ns);
+CREATE TABLE IF NOT EXISTS quota_period_ends (
+    provider_id TEXT NOT NULL,
+    account_scope_ref TEXT NOT NULL,
+    source_contract_ref TEXT NOT NULL,
+    window_key TEXT NOT NULL,
+    resets_at_ns INTEGER NOT NULL,
+    PRIMARY KEY (provider_id, account_scope_ref, source_contract_ref, window_key, resets_at_ns)
+);
+"#;
+
+fn instant_ns(at: chrono::DateTime<chrono::Utc>) -> Result<i64, ShenkoError> {
+    at.timestamp_nanos_opt().ok_or_else(|| conflict("quota instant is outside the representable range"))
+}
 
 /// The pacer write produced by `admit_quota_send`: the typed admission
 /// outcome plus the ledger position of the durable record, when the call
@@ -391,6 +415,18 @@ impl Store {
                         snapshot.account_scope_ref, data, seq.0 as i64],
                 )
                 .map_err(storage_error)?;
+                // The fixed-period ends this working provider reading
+                // announces. A later reading of a following period may count
+                // its own cost from one of them once it has passed.
+                for (window_key, resets_at) in shenko_quota::announced_period_ends(snapshot) {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO quota_period_ends(provider_id,account_scope_ref,source_contract_ref,window_key,resets_at_ns)
+                         VALUES(?1,?2,?3,?4,?5)",
+                        params![snapshot.provider_id, snapshot.account_scope_ref,
+                            snapshot.source_contract_ref, window_key, instant_ns(resets_at)?],
+                    )
+                    .map_err(storage_error)?;
+                }
                 // The previous reading of the same source, used only to see
                 // whether a window started a new period.
                 let previous: Option<String> = tx
@@ -703,6 +739,7 @@ impl Store {
                 if digest != decision.policy_digest {
                     return Err(conflict("decision is not bound to the recorded policy"));
                 }
+                let mut heads = Vec::new();
                 for forecast_id in &decision.based_on_forecasts {
                     let forecast_data: Option<String> = tx
                         .query_row(
@@ -716,6 +753,8 @@ impl Store {
                         return Err(conflict("decision cites an unrecorded forecast"));
                     };
                     let cited: QuotaForecast = serde_json::from_str(&forecast_data)?;
+                    heads.push((cited.provider_id.clone(), cited.account_scope_ref.clone(),
+                        cited.local_ledger_commit));
                     // The forecast chain must have been produced under this
                     // policy's own source admission: the base snapshot must
                     // be recorded, come from a source this policy admits,
@@ -748,6 +787,15 @@ impl Store {
                             "decision relies on a source the policy does not admit under its own options",
                         ));
                     }
+                }
+                // A ledger head lets admission skip armed attempts the
+                // forecast already counted, so only a cited forecast of the
+                // same account can supply it.
+                if decision.constraints.iter().any(|constraint| constraint.local_ledger_commit.is_some_and(|head|
+                    !heads.iter().any(|(provider, scope, cited)| provider == &constraint.window.provider_id
+                        && scope == &constraint.window.account_scope_ref && *cited == Some(head))))
+                {
+                    return Err(conflict("decision constraint names a ledger head no cited forecast recorded"));
                 }
                 let existing: Option<(String, i64)> = tx
                     .query_row(
@@ -1197,7 +1245,110 @@ impl Store {
         quota_request_sends(&conn, request_id)
     }
 
-    /// Every recorded attempt in one provider/account scope, commit order.
+    /// Whether any attempt was ever recorded in one provider/account scope.
+    pub fn has_quota_attempts(
+        &self,
+        provider_id: &str,
+        account_scope_ref: &str,
+    ) -> Result<bool, ShenkoError> {
+        let conn = self.ledger.conn.lock();
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM quota_attempts WHERE provider_id=?1 AND account_scope_ref=?2)",
+            params![provider_id, account_scope_ref],
+            |r| r.get(0),
+        )
+        .map_err(storage_error)
+    }
+
+    /// The ledger facts one forecast of `snapshot` is computed from, read in
+    /// one consistent read: per window, the latest announced period end of
+    /// the same source contract that had passed (by `clock_uncertainty`) at
+    /// the reading, the attempts that may still charge the window, and the
+    /// local ledger head they were read at.
+    ///
+    /// Only attempts whose recorded provider-terminal end lies before the
+    /// window's floor are left out; the forecast applies the same rule to
+    /// everything returned, so this read only narrows, never decides.
+    pub fn quota_forecast_inputs(
+        &self,
+        snapshot: &QuotaSnapshot,
+        clock_uncertainty: chrono::Duration,
+    ) -> Result<shenko_quota::ForecastInputs, ShenkoError> {
+        if clock_uncertainty < chrono::Duration::zero() {
+            return Err(conflict("quota clock uncertainty is negative"));
+        }
+        let passed = snapshot.observed_at.checked_sub_signed(clock_uncertainty)
+            .ok_or_else(|| conflict("quota reading time minus clock uncertainty is out of range"))?;
+        let passed_ns = instant_ns(passed)?;
+        let mut conn = self.ledger.conn.lock();
+        let tx = conn.transaction().map_err(storage_error)?;
+        let head: i64 = tx
+            .query_row("SELECT COALESCE(MAX(seq),0) FROM commit_log", [], |r| r.get(0))
+            .map_err(storage_error)?;
+        let head = u64::try_from(head).map_err(|error| ShenkoError::storage(error.to_string()))?;
+        let mut inputs = shenko_quota::ForecastInputs {
+            attempts: Vec::new(),
+            period_floors: HashMap::new(),
+            local_ledger_commit: Some(CommitRef::new(self.ledger.ledger_id(), LedgerSeq(head))),
+        };
+        let mut keys = std::collections::BTreeSet::new();
+        for window in &snapshot.windows {
+            if !keys.insert(window.window_key.as_str()) {
+                continue;
+            }
+            let floor = match window.resets_at {
+                Some(ends) if shenko_quota::period_floor_applies(snapshot, window) => {
+                    let floor: Option<i64> = tx
+                        .query_row(
+                            "SELECT max(resets_at_ns) FROM quota_period_ends
+                             WHERE provider_id=?1 AND account_scope_ref=?2 AND source_contract_ref=?3
+                               AND window_key=?4 AND resets_at_ns<=?5 AND resets_at_ns<?6",
+                            params![snapshot.provider_id, snapshot.account_scope_ref,
+                                snapshot.source_contract_ref, window.window_key, passed_ns, instant_ns(ends)?],
+                            |r| r.get(0),
+                        )
+                        .map_err(storage_error)?;
+                    floor.map(chrono::DateTime::from_timestamp_nanos)
+                }
+                _ => None,
+            };
+            // An attempt ended at or before this instant is billed before the
+            // floor; every other attempt, and every attempt without a
+            // recorded end here, is read.
+            let before_floor = floor
+                .map(|floor| floor.checked_sub_signed(clock_uncertainty)
+                    .and_then(|at| at.checked_sub_signed(shenko_quota::PERIOD_END_RESOLUTION))
+                    .ok_or_else(|| conflict("quota period floor is out of range"))
+                    .and_then(instant_ns))
+                .transpose()?;
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT data FROM quota_attempts
+                     WHERE provider_id=?1 AND account_scope_ref=?2 AND window_key=?3
+                       AND (?4 IS NULL OR ended_by_ns IS NULL OR ended_by_ns>?4)
+                     ORDER BY commit_seq",
+                )
+                .map_err(storage_error)?;
+            let rows = stmt
+                .query_map(
+                    params![snapshot.provider_id, snapshot.account_scope_ref, window.window_key, before_floor],
+                    |r| r.get::<_, String>(0),
+                )
+                .map_err(storage_error)?;
+            for row in rows {
+                inputs.attempts.push(serde_json::from_str(&row.map_err(storage_error)?)?);
+            }
+            if let Some(floor) = floor {
+                inputs.period_floors.insert(window.window_key.clone(), floor);
+            }
+        }
+        drop(tx);
+        Ok(inputs)
+    }
+
+    /// Every recorded attempt in one provider/account scope, commit order:
+    /// the complete history, for inspection and reconciliation. Forecasts
+    /// read [`Self::quota_forecast_inputs`] instead.
     pub fn quota_attempts(
         &self,
         provider_id: &str,
@@ -1543,6 +1694,7 @@ impl Store {
                             ledger_commit: commit,
                             cost: cost.amount,
                             billing: AttemptBilling::Unknown,
+                            ended: None,
                         })
                         .collect();
                     let armed = mark_armed(&mut pacer, admission, &attempts)
@@ -1604,51 +1756,80 @@ impl Store {
         )
     }
 
-    /// Settle one recorded attempt's cost interval and billing state. The row
-    /// is matched on its exact request, full scoped window identity and
-    /// commit; a stale or rewritten row is a conflict, never overwritten.
-    pub fn settle_quota_attempt(
+    /// Record provider-terminal evidence for every armed attempt row of one
+    /// wire send in one transaction: each row gets its end `{ended_by, commit}`
+    /// and, for a window in `measured`, the provider-reported cost with
+    /// billing `Settled`. Windows that cannot be measured keep billing
+    /// unknown but still get their end. The first recorded end is final: a
+    /// replay of the same measurements changes nothing, and a different
+    /// measurement of an ended row is a conflict. Rows are matched on their
+    /// exact request, scoped window and commit; a stale row is a conflict.
+    pub fn record_quota_send_terminal(
         &self,
-        request_id: EntityId,
-        window: &WindowRef,
-        seq: LedgerSeq,
-        cost: Range,
-        billing: AttemptBilling,
+        send_id: EntityId,
+        ended_by: chrono::DateTime<chrono::Utc>,
+        measured: &[(WindowRef, Range)],
     ) -> Result<CommitReceipt, ShenkoError> {
-        if Range::new(cost.lower, cost.upper).is_none() {
+        if measured.iter().any(|(_, cost)| Range::new(cost.lower, cost.upper).is_none()) {
             return Err(conflict("attempt cost is not a valid range"));
         }
+        let ended_by_ns = instant_ns(ended_by)?;
         self.ledger.with_mutation(
             || {
                 let mut conn = self.ledger.conn.lock();
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(storage_error)?;
-                let old: Option<String> = tx
-                    .query_row(
-                        "SELECT data FROM quota_attempts WHERE request_id=?1 AND provider_id=?2 AND account_scope_ref=?3 AND window_key=?4 AND commit_seq=?5",
-                        params![request_id.to_string(), window.provider_id,
-                            window.account_scope_ref, window.window_key, seq.0 as i64],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(storage_error)?;
-                let Some(old) = old else {
-                    return Err(ShenkoError::not_found("quota attempt row"));
+                let pacer = read_pacer(&tx)?;
+                let Some(reservation) = pacer.reservation(&send_id).filter(|reservation|
+                    reservation.dispatch == Some(DispatchEvidence::ArmedOrUnknown))
+                else {
+                    return Err(conflict("quota send has no armed reservation"));
                 };
-                let mut attempt: LocalAttempt = serde_json::from_str(&old)?;
-                if attempt.request_id != request_id
-                    || attempt.provider_id != window.provider_id
-                    || attempt.account_scope_ref != window.account_scope_ref
-                    || attempt.window_key != window.window_key
-                    || attempt.ledger_commit != CommitRef::new(self.ledger.ledger_id(), seq)
-                {
-                    return Err(conflict("quota attempt identity mismatch"));
+                if measured.iter().any(|(window, _)| !reservation.attempts.iter().any(|bound| &bound.window == window)) {
+                    return Err(conflict("measured quota window is not bound to the send"));
                 }
-                if attempt.cost == cost && attempt.billing == billing {
-                    // Original E1 can be revisited after a crash between
-                    // receipt and billing settlement. An identical settlement
-                    // neither charges again nor rewrites a historical attempt.
+                let request_id = reservation.admission.request_id;
+                let mut rows = Vec::with_capacity(reservation.attempts.len());
+                for bound in &reservation.attempts {
+                    let window = &bound.window;
+                    if bound.ledger_commit.ledger_id != self.ledger.ledger_id() {
+                        return Err(conflict("armed attempt is bound to another ledger"));
+                    }
+                    let old: Option<String> = tx
+                        .query_row(
+                            "SELECT data FROM quota_attempts WHERE request_id=?1 AND provider_id=?2 AND account_scope_ref=?3 AND window_key=?4 AND commit_seq=?5",
+                            params![request_id.to_string(), window.provider_id,
+                                window.account_scope_ref, window.window_key, bound.ledger_commit.seq.0 as i64],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(storage_error)?;
+                    let Some(old) = old else {
+                        return Err(ShenkoError::not_found("quota attempt row"));
+                    };
+                    let attempt: LocalAttempt = serde_json::from_str(&old)?;
+                    if attempt.request_id != request_id
+                        || attempt.provider_id != window.provider_id
+                        || attempt.account_scope_ref != window.account_scope_ref
+                        || attempt.window_key != window.window_key
+                        || attempt.ledger_commit != bound.ledger_commit
+                    {
+                        return Err(conflict("quota attempt identity mismatch"));
+                    }
+                    let cost = measured.iter().find(|(measured, _)| measured == window).map(|(_, cost)| *cost);
+                    if attempt.ended.is_some() {
+                        // Original evidence can be revisited after a crash
+                        // or replay. The same facts neither charge again
+                        // nor move the recorded end.
+                        if cost.is_some_and(|cost| attempt.billing != AttemptBilling::Settled || attempt.cost != cost) {
+                            return Err(conflict("quota attempt already ended with a different measurement"));
+                        }
+                        continue;
+                    }
+                    rows.push((window, old, attempt, cost));
+                }
+                if rows.is_empty() {
                     let observed_seq: i64 = tx.query_row(
                         "SELECT COALESCE(max(seq),0) FROM commit_log", [], |row| row.get(0),
                     ).map_err(storage_error)?;
@@ -1657,20 +1838,25 @@ impl Store {
                         CommitRef::new(self.ledger.ledger_id(), LedgerSeq(observed_seq as u64)), vec![],
                     ));
                 }
-                attempt.cost = cost;
-                attempt.billing = billing;
                 let commit_seq = self.ledger.allocate_seq(&tx)?;
                 let commit = CommitRef::new(self.ledger.ledger_id(), commit_seq);
-                let changed = tx
-                    .execute(
-                        "UPDATE quota_attempts SET data=?6 WHERE request_id=?1 AND provider_id=?2 AND account_scope_ref=?3 AND window_key=?4 AND commit_seq=?5 AND data=?7",
-                        params![request_id.to_string(), window.provider_id,
-                            window.account_scope_ref, window.window_key, seq.0 as i64,
-                            serde_json::to_string(&attempt)?, old],
-                    )
-                    .map_err(storage_error)?;
-                if changed != 1 {
-                    return Err(conflict("stale quota attempt row"));
+                for (window, old, mut attempt, cost) in rows {
+                    if let Some(cost) = cost {
+                        attempt.cost = cost;
+                        attempt.billing = AttemptBilling::Settled;
+                    }
+                    attempt.ended = Some(shenko_quota::AttemptEnded { by: ended_by, commit });
+                    let changed = tx
+                        .execute(
+                            "UPDATE quota_attempts SET data=?6, ended_by_ns=?8 WHERE request_id=?1 AND provider_id=?2 AND account_scope_ref=?3 AND window_key=?4 AND commit_seq=?5 AND data=?7",
+                            params![request_id.to_string(), window.provider_id,
+                                window.account_scope_ref, window.window_key, attempt.ledger_commit.seq.0 as i64,
+                                serde_json::to_string(&attempt)?, old, ended_by_ns],
+                        )
+                        .map_err(storage_error)?;
+                    if changed != 1 {
+                        return Err(conflict("stale quota attempt row"));
+                    }
                 }
                 self.record_subject_commit(&tx, commit, 1)?;
                 tx.commit().map_err(storage_error)?;
