@@ -1320,7 +1320,10 @@ fn context_window_json(meta: &shenko_context_policy::CommittedWindowMeta) -> Val
         "covers_through": window.covers_through,
         "entry_kinds": Value::Object(counts),
         "notes": notes,
+        // With `call_states_delta` the map lists only the calls that changed
+        // against the source window; without it, the complete baseline.
         "call_states": window.call_states,
+        "call_states_delta": window.call_states_delta,
         "derivatives": meta
             .derivatives
             .iter()
@@ -1574,6 +1577,7 @@ mod context_tests {
         assert_eq!(report["notes"], json!([{"revision": 3, "source": "tool"}]));
         assert!(!report.to_string().contains("working state"));
         assert_eq!(report["cost"], json!(window.cost));
+        assert_eq!(report["call_states_delta"], false, "a genesis body carries its complete baseline");
         assert_eq!(report["derivatives"][0]["bytes"], 3);
         assert_eq!(report["derivatives"][0]["blake3"], meta.derivatives[0].blake3);
         assert!(report["derivatives"][0].get("payload").is_none());

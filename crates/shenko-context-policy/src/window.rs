@@ -10,7 +10,9 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use shenko_types::ids::EntityId;
 
-use crate::history::{CallBaseline, CallStatus, HistoryItem, HistorySource, ItemKind, ItemRef, StorageError};
+use crate::history::{
+    CallBaseline, CallStates, CallStatus, HistoryItem, HistorySource, ItemKind, ItemRef, StorageError,
+};
 use crate::notes::NoteSource;
 use crate::policy::{
     CostReport, Derivative, PreparedWindow, WINDOW_BODY_VERSION, WindowBase, WindowEntry,
@@ -33,8 +35,17 @@ pub struct CommittedWindow {
     pub entries: Vec<WindowEntry>,
     /// Raw seq/status facts at commit. Missing old-window baselines restore
     /// affected raw units instead of presenting stale execution outcomes.
+    /// With `call_states_delta` this holds only the identities whose lists
+    /// differ from the source window's effective baseline; read the
+    /// effective baseline through [`WindowLedger`], never from this field.
     #[serde(default)]
-    pub call_states: BTreeMap<String, Vec<(u64, CallStatus)>>,
+    pub call_states: CallStates,
+    /// `false` (every body before version 5, genesis, rebind roots and
+    /// checkpoints): `call_states` is the complete baseline. `true`: each
+    /// listed identity's list replaces that identity's list in the effective
+    /// baseline of `base.source_window`; unlisted identities keep it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub call_states_delta: bool,
     pub derivatives: Vec<Derivative>,
     /// Raw events after this seq are appended verbatim when materialized.
     pub covers_through: Option<u64>,
@@ -91,7 +102,14 @@ fn identities<'a>(
 }
 
 impl CommittedWindow {
-    pub(crate) fn effective_entries(&self, history: &dyn HistorySource) -> Result<Vec<WindowEntry>, StorageError> {
+    /// `baseline` must be this window's effective call baseline, as
+    /// [`WindowLedger`] resolves it.
+    pub(crate) fn effective_entries(&self, history: &dyn HistorySource, baseline: CallBaseline<'_>)
+        -> Result<Vec<WindowEntry>, StorageError> {
+        if baseline.window() != self.id {
+            return Err(StorageError(format!(
+                "window {} was given the call baseline of {}", self.id, baseline.window())));
+        }
         let entries = self.materialize(history)?;
         // A verbatim window already resolves current execution status when
         // each visible event is read; only lossy ranges need rehydration.
@@ -103,8 +121,7 @@ impl CommittedWindow {
         // overlap a lossy range. Numeric endpoints keep all ordinary and
         // interleaved events inside the indivisible unit.
         let restore_ranges: Vec<(u64, u64)> = match history.leaf_seq()? {
-            Some(leaf) => history.call_restore_spans(leaf,
-                CallBaseline::new(self.id, self.generation, &self.call_states))?,
+            Some(leaf) => history.call_restore_spans(leaf, baseline)?,
             None => Vec::new(),
         }.into_iter().filter(|(from, to)| lossy.iter().any(|(start, end)| from <= end && to >= start))
             .collect();
@@ -138,6 +155,7 @@ impl CommittedWindow {
             policy_version: None,
             entries: Vec::new(),
             call_states: BTreeMap::new(),
+            call_states_delta: false,
             derivatives: Vec::new(),
             covers_through: None,
             model_generation: 0,
@@ -196,7 +214,25 @@ pub(crate) fn validate_entries(entries: &[WindowEntry]) -> Result<(), StorageErr
     Ok(())
 }
 
-fn call_states(items: &[HistoryItem]) -> BTreeMap<String, Vec<(u64, CallStatus)>> {
+/// The committed body as the durable log stores it: every field except
+/// derivative payloads, which are stored and verified beside it.
+pub(crate) fn encode_body(window: &CommittedWindow) -> Result<String, StorageError> {
+    let body = CommittedWindow { derivatives: Vec::new(), ..window.clone() };
+    serde_json::to_string(&body).map_err(|error| StorageError(error.to_string()))
+}
+
+/// A body that folds over its source names that source, and only a body
+/// format that knows the marker can carry it.
+pub(crate) fn validate_call_states(window: &CommittedWindow) -> Result<(), StorageError> {
+    if window.call_states_delta && (window.base.is_none() || window.body_version < 5) {
+        return Err(StorageError(format!(
+            "window {} carries a call-state delta without a version 5 base to fold over", window.id
+        )));
+    }
+    Ok(())
+}
+
+fn call_states(items: &[HistoryItem]) -> CallStates {
     let mut states = BTreeMap::new();
     for item in items {
         match &item.kind {
@@ -247,6 +283,19 @@ pub trait WindowLog: Send + Sync {
     }
     /// Every committed window, oldest first; none is ever discarded.
     fn all(&self) -> Result<Vec<CommittedWindow>, StorageError>;
+    /// The committed window with the highest generation below `before`, with
+    /// the byte length of its stored body (every field but derivative
+    /// payloads), or `None` when there is none. The ledger folds delta call
+    /// states through this one window at a time, so nothing older than the
+    /// nearest complete body is read or decoded. The default reads the whole
+    /// chain; a durable log should read the one row.
+    fn older(&self, before: u64) -> Result<Option<(CommittedWindow, usize)>, StorageError> {
+        let Some(window) = self.all()?.into_iter().rev().find(|window| window.generation < before) else {
+            return Ok(None);
+        };
+        let len = encode_body(&window)?.len();
+        Ok(Some((window, len)))
+    }
     /// Atomically append while both the source head and model generation match.
     fn append(
         &self,
@@ -351,6 +400,37 @@ impl WindowLog for MemoryWindowLog {
     }
 }
 
+/// The effective call baseline of a delta window, folded over its source
+/// chain, with the figures the checkpoint rule reads.
+struct FoldedBaseline {
+    window: EntityId,
+    states: CallStates,
+    /// Serialized length of the nearest complete body's `call_states`.
+    complete_len: usize,
+    /// Stored body bytes of every delta window since that complete body,
+    /// this one included.
+    chain_bytes: usize,
+}
+
+/// A window's effective call baseline: its own complete map, or a fold.
+enum Baseline<'w> {
+    Complete(&'w CallStates),
+    Folded(Arc<FoldedBaseline>),
+}
+
+impl Baseline<'_> {
+    fn states(&self) -> &CallStates {
+        match self {
+            Self::Complete(states) => states,
+            Self::Folded(folded) => &folded.states,
+        }
+    }
+}
+
+fn encoded_len(states: &CallStates) -> Result<usize, StorageError> {
+    serde_json::to_vec(states).map(|bytes| bytes.len()).map_err(|error| StorageError(error.to_string()))
+}
+
 pub struct WindowLedger {
     log: Arc<dyn WindowLog>,
     /// Serializes this process's validate-then-append; the log's
@@ -360,6 +440,9 @@ pub struct WindowLedger {
     /// and their identities unique, so it stays valid while the log's head
     /// identity is unchanged; every read still asks the log for that identity.
     head: Mutex<Option<Arc<CommittedWindow>>>,
+    /// The last delta window this ledger folded, by identity. A committed
+    /// window and its source chain never change, so the fold stays valid.
+    folded: Mutex<Option<Arc<FoldedBaseline>>>,
 }
 
 impl Default for WindowLedger {
@@ -370,7 +453,107 @@ impl Default for WindowLedger {
 
 impl WindowLedger {
     pub fn new(log: Arc<dyn WindowLog>) -> Self {
-        Self { log, commit: Mutex::new(()), head: Mutex::new(None) }
+        Self { log, commit: Mutex::new(()), head: Mutex::new(None), folded: Mutex::new(None) }
+    }
+
+    /// What the model sees for `window` now, with its call states resolved
+    /// against the effective baseline of this chain.
+    pub fn project(&self, window: &CommittedWindow, history: &dyn HistorySource)
+        -> Result<Vec<Projected>, StorageError> {
+        let baseline = self.baseline(window)?;
+        window.project(history, CallBaseline::new(window.id, window.generation, baseline.states()))
+    }
+
+    pub(crate) fn effective_entries(&self, window: &CommittedWindow, history: &dyn HistorySource)
+        -> Result<Vec<WindowEntry>, StorageError> {
+        let baseline = self.baseline(window)?;
+        window.effective_entries(history, CallBaseline::new(window.id, window.generation, baseline.states()))
+    }
+
+    /// The complete call baseline `window` stands for. A complete body is
+    /// its own baseline. A delta body folds over its source chain back to
+    /// the nearest complete body; a missing or mismatched predecessor is a
+    /// storage error, never an empty baseline (which would restore every
+    /// unit) or a guessed one (which could hide a changed call).
+    fn baseline<'w>(&self, window: &'w CommittedWindow) -> Result<Baseline<'w>, StorageError> {
+        if !window.call_states_delta {
+            return Ok(Baseline::Complete(&window.call_states));
+        }
+        let cached = self.folded.lock().clone();
+        if let Some(folded) = cached.as_ref().filter(|folded| folded.window == window.id) {
+            return Ok(Baseline::Folded(Arc::clone(folded)));
+        }
+        let missing = |what: String| StorageError(format!(
+            "window {} folds its call states over {what}; its baseline cannot be read", window.id));
+        let mut expected = window.base.as_ref().map(|base| base.source_window)
+            .ok_or_else(|| missing("no source window".into()))?;
+        let mut chain_bytes = encode_body(window)?.len();
+        let mut before = window.generation;
+        // Delta maps newest first, applied oldest first over the base.
+        let mut deltas: Vec<CallStates> = Vec::new();
+        let (mut states, complete_len) = loop {
+            if let Some(folded) = cached.as_ref().filter(|folded| folded.window == expected) {
+                chain_bytes += folded.chain_bytes;
+                break (folded.states.clone(), folded.complete_len);
+            }
+            // One window per step: the walk stops at the nearest complete
+            // body, and nothing older is read or decoded.
+            let Some((mut older, len)) = self.log.older(before)? else {
+                return Err(missing(format!("{expected}, which is not in the chain")));
+            };
+            if older.id != expected {
+                return Err(missing(format!("{expected}, but generation {} holds {}", older.generation, older.id)));
+            }
+            before = older.generation;
+            if !older.call_states_delta {
+                let complete_len = encoded_len(&older.call_states)?;
+                break (std::mem::take(&mut older.call_states), complete_len);
+            }
+            chain_bytes += len;
+            expected = older.base.as_ref().map(|base| base.source_window)
+                .ok_or_else(|| missing(format!("{}, a delta without a source", older.id)))?;
+            deltas.push(std::mem::take(&mut older.call_states));
+        };
+        for delta in deltas.into_iter().rev() {
+            states.extend(delta);
+        }
+        states.extend(window.call_states.iter().map(|(id, list)| (id.clone(), list.clone())));
+        let folded = Arc::new(FoldedBaseline { window: window.id, states, complete_len, chain_bytes });
+        *self.folded.lock() = Some(Arc::clone(&folded));
+        Ok(Baseline::Folded(folded))
+    }
+
+    /// Store `window`'s complete `call_states` as a delta against its
+    /// source's effective baseline when that is exact and the chain is still
+    /// short; otherwise keep the complete body as a checkpoint. A delta is
+    /// written only while the delta bodies since the last complete body,
+    /// this one included, stay below that body's `call_states` bytes, so a
+    /// cold fold reads at most about twice one complete baseline.
+    fn represent(window: &mut CommittedWindow, source: &Baseline<'_>)
+        -> Result<Option<FoldedBaseline>, StorageError> {
+        let src = source.states();
+        // A delta can replace lists but cannot remove an identity. Raw
+        // history is append-only, so this only guards the representation.
+        if src.keys().any(|id| !window.call_states.contains_key(id)) {
+            return Ok(None);
+        }
+        let (complete_len, chain_bytes) = match source {
+            Baseline::Complete(states) => (encoded_len(states)?, 0),
+            Baseline::Folded(folded) => (folded.complete_len, folded.chain_bytes),
+        };
+        let delta: CallStates = window.call_states.iter()
+            .filter(|(id, list)| src.get(*id) != Some(*list))
+            .map(|(id, list)| (id.clone(), list.clone()))
+            .collect();
+        let states = std::mem::replace(&mut window.call_states, delta);
+        window.call_states_delta = true;
+        let chain_bytes = chain_bytes + encode_body(window)?.len();
+        if chain_bytes >= complete_len {
+            window.call_states = states;
+            window.call_states_delta = false;
+            return Ok(None);
+        }
+        Ok(Some(FoldedBaseline { window: window.id, states, complete_len, chain_bytes }))
     }
 
     /// The committed head. The request path reads it several times per
@@ -445,8 +628,12 @@ impl WindowLedger {
             return Err(CommitError::LeafAhead { prepared: prepared.base.leaf_seq, leaf });
         }
 
+        // The complete baseline at the worker-observed leaf, exactly as
+        // before delta bodies; only its stored representation changes below.
         let call_states = call_states(&history.call_items(prepared.base.leaf_seq)?);
-        let previous = current.effective_entries(history)?;
+        let source = self.baseline(&current)?;
+        let previous = current.effective_entries(history,
+            CallBaseline::new(current.id, current.generation, source.states()))?;
         let mut window = CommittedWindow {
             id: EntityId::new(),
             generation: current.generation + 1,
@@ -456,6 +643,7 @@ impl WindowLedger {
             policy_version: Some(prepared.policy.version),
             entries: prepared.entries,
             call_states,
+            call_states_delta: false,
             derivatives: prepared.derivatives,
             covers_through: Some(prepared.base.leaf_seq),
             model_generation: prepared.base.model_generation,
@@ -464,7 +652,8 @@ impl WindowLedger {
         // A window that mixes two notebook revisions is not a window of this
         // branch: refuse it before it becomes a committed input.
         validate_entries(&window.entries)?;
-        let next = window.effective_entries(history)?;
+        let next = window.effective_entries(history,
+            CallBaseline::new(window.id, window.generation, &window.call_states))?;
         // Reusable only when the binding is unchanged and the final input of
         // each leading entry is identical, derivative bytes included.
         let crossed_model_generation = current.base.as_ref()
@@ -488,8 +677,15 @@ impl WindowLedger {
         if window.cost.kv_accounting.is_empty() {
             window.cost.kv_accounting = KV_ACCOUNTING.to_string();
         }
+        // Every other field is final: the body measured here is the body stored.
+        let folded = Self::represent(&mut window, &source)?;
         match self.log.append(current.id, window.model_generation, &window)? {
-            WindowAppend::Appended => Ok(window),
+            WindowAppend::Appended => {
+                if let Some(folded) = folded {
+                    *self.folded.lock() = Some(Arc::new(folded));
+                }
+                Ok(window)
+            }
             WindowAppend::SourceChanged => {
                 let current = self.log.head()?.id;
                 Err(CommitError::StaleSource { prepared: prepared.base.source_window, current })
@@ -535,7 +731,7 @@ fn covered_raw_events(entries: &[WindowEntry]) -> u64 {
 /// The durable fact is the call-state baseline the window committed with;
 /// this count is derived from it, so it never becomes a second truth about
 /// which calls are open.
-fn open_calls(states: &BTreeMap<String, Vec<(u64, CallStatus)>>) -> u32 {
+fn open_calls(states: &CallStates) -> u32 {
     states
         .values()
         .filter_map(|entries| entries.last().map(|(_, status)| *status))
@@ -564,8 +760,11 @@ impl CommittedWindow {
     /// Resolve the materialized window into what the model actually sees.
     /// A raw event or frame that cannot be resolved fails the projection:
     /// a context silently missing part of the record is not a valid input.
-    pub fn project(&self, history: &dyn HistorySource) -> Result<Vec<Projected>, StorageError> {
-        let entries = self.effective_entries(history)?;
+    /// Callers outside this crate project through [`WindowLedger::project`],
+    /// which resolves the effective call baseline.
+    pub(crate) fn project(&self, history: &dyn HistorySource, baseline: CallBaseline<'_>)
+        -> Result<Vec<Projected>, StorageError> {
+        let entries = self.effective_entries(history, baseline)?;
         entries.into_iter().map(|entry| match entry {
                 WindowEntry::Verbatim { at, .. } => history
                     .read_event(at.event_id)?
@@ -757,6 +956,122 @@ mod tests {
         }
     }
 
+    /// Committed bodies carry only the calls that changed since their source
+    /// window until the delta bytes reach one complete baseline; every fold
+    /// equals the complete map the commit observed, and projection is the
+    /// projection of that complete body.
+    #[test]
+    fn delta_bodies_fold_to_the_observed_baseline_and_checkpoint() {
+        struct CountingLog { inner: MemoryWindowLog, reads: Mutex<Vec<u64>> }
+        impl WindowLog for CountingLog {
+            fn scope_id(&self) -> EntityId { self.inner.scope_id() }
+            fn head(&self) -> Result<CommittedWindow, StorageError> { self.inner.head() }
+            fn all(&self) -> Result<Vec<CommittedWindow>, StorageError> { self.inner.all() }
+            fn older(&self, before: u64) -> Result<Option<(CommittedWindow, usize)>, StorageError> {
+                let older = self.inner.older(before)?;
+                self.reads.lock().extend(older.as_ref().map(|(window, _)| window.generation));
+                Ok(older)
+            }
+            fn append(&self, expected: EntityId, generation: u64, window: &CommittedWindow)
+                -> Result<WindowAppend, StorageError> { self.inner.append(expected, generation, window) }
+            fn model_generation(&self) -> Result<u64, StorageError> { self.inner.model_generation() }
+            fn model_profile(&self) -> Result<Option<(u64, String)>, StorageError> { self.inner.model_profile() }
+            fn rebind_model(&self, generation: u64, profile: &str) -> Result<(), StorageError> {
+                self.inner.rebind_model(generation, profile)
+            }
+            fn max_policy_epoch(&self) -> Result<u64, StorageError> { self.inner.max_policy_epoch() }
+        }
+        let settled = CallStatus::Executed { ok: true };
+        let history = MemoryHistory::new();
+        let call = |id: &str, status| history.append(ItemKind::ToolCall {
+            call_id: id.into(), tool: "native".into(), args_ref: "args".into(), status,
+        }, "call", 3);
+        let result = |id: &str, status| history.append(ItemKind::ToolResult { call_id: id.into(), status }, "result", 3);
+        for index in 0..120 {
+            call(&format!("settled-{index}"), settled);
+            result(&format!("settled-{index}"), settled);
+        }
+        let log = Arc::new(CountingLog { inner: MemoryWindowLog::default(), reads: Mutex::new(Vec::new()) });
+        let ledger = WindowLedger::new(log.clone());
+        let commit = |ledger: &WindowLedger, leaf: u64| {
+            let source = ledger.current().unwrap();
+            ledger.commit(PreparedWindow {
+                base: WindowBase { source_window: source.id, leaf_seq: leaf,
+                    model_generation: ledger.model_generation().unwrap(), policy_epoch: 0 },
+                policy: PolicyManifest { id: "fixture".into(), version: "1".into(), ..PolicyManifest::default() },
+                entries: vec![WindowEntry::Pointer { from: 0, to: leaf, note: "archived".into(), tokens: 1 }],
+                carried_calls: vec![], derivatives: vec![], cost: CostReport::default(),
+            }, &history).unwrap()
+        };
+        let observed = |leaf: u64| call_states(&history.call_items(leaf).unwrap());
+        let leaf = || history.leaf_seq().unwrap().unwrap();
+
+        // Genesis is an empty complete baseline: the first cut is complete.
+        let first = commit(&ledger, leaf());
+        assert!(!first.call_states_delta);
+        assert_eq!(first.call_states, observed(leaf()));
+        let complete_len = encoded_len(&first.call_states).unwrap();
+
+        // A refreshed status, a new call and an unresolved call land; a call
+        // after the prepared leaf is not part of what the worker observed.
+        history.set_call_status("settled-3", CallStatus::Unknown);
+        call("fresh", settled);
+        result("fresh", settled);
+        call("open", CallStatus::Pending);
+        let prepared_leaf = leaf();
+        call("after-preparation", settled);
+        let second = commit(&ledger, prepared_leaf);
+        assert!(second.call_states_delta);
+        assert_eq!(second.call_states.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["fresh", "open", "settled-3"], "only identities whose lists changed are stored");
+        assert_eq!(ledger.baseline(&second).unwrap().states(), &observed(prepared_leaf));
+        assert_eq!(second.cost.open_calls, open_calls(&observed(prepared_leaf)));
+
+        // Projection over the fold is the projection of the complete body.
+        history.set_call_status("settled-7", CallStatus::Unknown);
+        let complete = CommittedWindow { call_states: observed(prepared_leaf), call_states_delta: false, ..second.clone() };
+        let projected = ledger.project(&second, &history).unwrap();
+        assert!(projected.iter().any(|item| matches!(item, Projected::Event(_))), "the changed unit is restored");
+        assert_eq!(projected, WindowLedger::default().project(&complete, &history).unwrap());
+        history.set_call_status("settled-7", settled);
+
+        // Deltas continue while their bytes stay below one complete baseline,
+        // then a complete checkpoint is written.
+        let mut chain = encode_body(&second).unwrap().len();
+        let mut deltas = vec![second];
+        let checkpoint = loop {
+            assert!(deltas.len() < 64, "a checkpoint is written within one baseline of delta bytes");
+            call(&format!("round-{}", deltas.len()), settled);
+            let window = commit(&ledger, leaf());
+            assert_eq!(ledger.baseline(&window).unwrap().states(), &observed(leaf()));
+            if !window.call_states_delta { break window; }
+            chain += encode_body(&window).unwrap().len();
+            assert!(chain < complete_len, "a delta never carries the chain past one complete baseline");
+            deltas.push(window);
+        };
+        assert!(deltas.len() > 2, "{} deltas before the checkpoint", deltas.len());
+        assert_eq!(checkpoint.call_states, observed(leaf()));
+
+        // A fresh ledger folds later deltas reading back exactly to the
+        // checkpoint: one body per step, none older than it.
+        for round in 0..2 {
+            call(&format!("after-checkpoint-{round}"), settled);
+            commit(&ledger, leaf());
+        }
+        let head = ledger.current().unwrap();
+        assert!(head.call_states_delta);
+        log.reads.lock().clear();
+        let cold = WindowLedger::new(log.clone());
+        assert_eq!(cold.baseline(&head).unwrap().states(), &observed(leaf()));
+        assert_eq!(log.reads.lock().as_slice(), &[head.generation - 1, checkpoint.generation]);
+
+        // A model rebind root is an empty complete baseline again.
+        ledger.rebind_model(1, "rebound").unwrap();
+        let rebound = commit(&ledger, leaf());
+        assert!(!rebound.call_states_delta);
+        assert_eq!(rebound.call_states, observed(leaf()));
+    }
+
     #[test]
     fn late_window_transitions_preserve_ranges_provenance_and_fail_closed() {
         struct ObservedHistory {
@@ -822,7 +1137,9 @@ mod tests {
         history.history.append(ItemKind::Other { event_type: "future@v2".into(), role: "system".into() },
             "opaque original payload", 59);
         let original_window = window.clone();
-        let original = window.project(&history).unwrap();
+        // A complete hand-built window is its own baseline; no chain is read.
+        let ledger = WindowLedger::default();
+        let original = ledger.project(&window, &history).unwrap();
         assert_eq!(history.reads.lock().as_slice(), &[(4104, 4105)]);
         assert!(matches!(&original[3], Projected::Frame { from: 4098, to: 4101, bytes, .. }
             if bytes.as_ref() == b"retained-frame"));
@@ -834,7 +1151,7 @@ mod tests {
             history.history.set_call_status("late-a", a);
             history.history.set_call_status("late-b", b);
             history.reads.lock().clear();
-            let projected = window.project(&history).unwrap();
+            let projected = ledger.project(&window, &history).unwrap();
             let mut expected = original[..2].to_vec();
             expected.extend(history.history.read_range(4096, 4101).unwrap().into_iter().map(Projected::Event));
             expected.extend_from_slice(&original[4..]);
@@ -842,12 +1159,12 @@ mod tests {
             assert_eq!(history.reads.lock().as_slice(), &[(4104, 4105), (4096, 4101)]);
         }
         history.missing = Some(4097);
-        let error = window.project(&history).unwrap_err();
+        let error = ledger.project(&window, &history).unwrap_err();
         assert!(error.0.contains("raw range 4096..=4101 is incomplete"));
         history.missing = None;
         history.history.set_call_status("late-a", settled);
         history.history.set_call_status("late-b", settled);
-        assert_eq!(window.project(&history).unwrap(), original);
+        assert_eq!(ledger.project(&window, &history).unwrap(), original);
         assert_eq!(window, original_window, "projection never rewrites committed provenance");
         // A newly appended result for a retained call changes its ordered
         // metadata even when execution status is unchanged. Its complete unit
@@ -858,12 +1175,12 @@ mod tests {
         history.reads.lock().clear();
         let mut extended = original[..2].to_vec();
         extended.extend(history.history.read_range(4096, 4106).unwrap().into_iter().map(Projected::Event));
-        assert_eq!(window.project(&history).unwrap(), extended);
+        assert_eq!(ledger.project(&window, &history).unwrap(), extended);
         assert_eq!(history.reads.lock().as_slice(), &[(4104, 4106), (4096, 4106)]);
         assert_eq!(window, original_window);
         let mut malformed = window.clone();
         malformed.entries[2] = WindowEntry::Text { from: 4098, to: 4096, text: "invalid".into(), tokens: 1 };
-        assert!(malformed.project(&history).unwrap_err().0.contains("invalid lossy range"));
+        assert!(ledger.project(&malformed, &history).unwrap_err().0.contains("invalid lossy range"));
     }
 
     #[test]
@@ -897,15 +1214,15 @@ mod tests {
             carried_calls: vec![], derivatives: vec![], cost: CostReport::default(),
         };
         let window = ledger.commit(prepared, &history).unwrap();
-        assert!(window.project(&history).unwrap().iter().all(|item| matches!(item, Projected::Note { .. })));
+        assert!(ledger.project(&window, &history).unwrap().iter().all(|item| matches!(item, Projected::Note { .. })));
         history.set_call_status(call_id, CallStatus::Unknown);
-        let projected = window.project(&history).unwrap();
+        let projected = ledger.project(&window, &history).unwrap();
         assert_eq!(projected.len(), 3);
         assert!(projected.iter().all(|item| matches!(item, Projected::Event(_))));
         assert!(projected.iter().any(|item| matches!(item,
             Projected::Event(event) if matches!(&event.kind, ItemKind::User))));
         history.set_call_status(call_id, CallStatus::Executed { ok: true });
-        assert!(window.project(&history).unwrap().iter().all(|item| matches!(item, Projected::Note { .. })));
+        assert!(ledger.project(&window, &history).unwrap().iter().all(|item| matches!(item, Projected::Note { .. })));
     }
 
     #[test]
@@ -995,11 +1312,11 @@ mod tests {
                 _ => None,
             }).collect()
         };
-        assert_eq!(notes(&window.project(&history).unwrap()), vec![(2, "keep the failing case in mind".into())]);
+        assert_eq!(notes(&ledger.project(&window, &history).unwrap()), vec![(2, "keep the failing case in mind".into())]);
         // The covered call changed, so its raw unit is restored — the note is
         // working state about the branch and must survive that restoration.
         history.set_call_status(call_id, CallStatus::Unknown);
-        let restored = window.project(&history).unwrap();
+        let restored = ledger.project(&window, &history).unwrap();
         assert_eq!(notes(&restored), vec![(2, "keep the failing case in mind".into())]);
         let seqs: Vec<u64> = restored.iter().filter_map(|item| match item {
             Projected::Event(event) => Some(event.at.seq),
@@ -1043,7 +1360,7 @@ mod tests {
         };
         let window = ledger.commit(prepared, &history).unwrap();
         history.set_call_status(call_id, CallStatus::Unknown);
-        let projected = window.project(&history).unwrap();
+        let projected = ledger.project(&window, &history).unwrap();
         let seqs = projected.iter().map(|item| match item {
             Projected::Event(event) => event.at.seq,
             _ => panic!("overlapping lossy group was not restored"),
