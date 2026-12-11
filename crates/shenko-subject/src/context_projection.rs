@@ -5,7 +5,7 @@ use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use shenko_broker::request::{InferenceMessage, InferencePart, InferencePayload, ProviderCapabilities};
 use shenko_context_policy::{
-    Attempt, CONTRACT_VERSION, CallStatus, CommittedWindow, HistoryItem, HistorySource, ItemKind, ItemRef, ModelCaps,
+    Attempt, CONTRACT_VERSION, CallBaseline, CallStatus, CommittedWindow, HistoryItem, HistorySource, ItemKind, ItemRef, ModelCaps,
     Projected, StorageError, StoreHistory, VisionCaps, estimate_tokens,
 };
 use shenko_kernel::hooks::HookSnapshot;
@@ -440,6 +440,14 @@ impl HistorySource for BoundedHistory<'_> {
     fn call_items(&self, through: u64) -> Result<Vec<HistoryItem>, StorageError> {
         match self.leaf {
             Some(leaf) => self.history.call_items(through.min(leaf)),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn call_restore_spans(&self, through: u64, baseline: CallBaseline<'_>)
+        -> Result<Vec<(u64, u64)>, StorageError> {
+        match self.leaf {
+            Some(leaf) => self.history.call_restore_spans(through.min(leaf), baseline),
             None => Ok(Vec::new()),
         }
     }
