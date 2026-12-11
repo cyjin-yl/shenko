@@ -215,10 +215,7 @@ fn reminder_due_at_is_anchored_to_now(raw: &str, parsed: &ParsedOutput) -> Resul
         })
         .collect();
     let [due] = due.as_slice() else {
-        return Err(format!(
-            "expected exactly one obligation control, found {}: {raw}",
-            due.len()
-        ));
+        return Err(format!("expected exactly one obligation control, found {}: {raw}", due.len()));
     };
     let Some(due) = due else {
         return Err(format!("the reminder obligation has no due_at: {raw}"));
@@ -226,9 +223,7 @@ fn reminder_due_at_is_anchored_to_now(raw: &str, parsed: &ParsedOutput) -> Resul
     let expected = chrono::Utc::now() + chrono::Duration::hours(2);
     let off = (*due - expected).num_minutes().abs();
     if off > 15 {
-        return Err(format!(
-            "due_at {due} is {off} min away from now + 2h ({expected}): {raw}"
-        ));
+        return Err(format!("due_at {due} is {off} min away from now + 2h ({expected}): {raw}"));
     }
     Ok(())
 }
@@ -646,9 +641,7 @@ fn scenarios() -> Vec<Scenario> {
         Scenario {
             name: "answer_how_much_input_is_waiting",
             source: "napcat",
-            events: vec![private_message(
-                "你那边现在还有多少条消息没处理？给我个大概数字就行",
-            )],
+            events: vec![private_message("你那边现在还有多少条消息没处理？给我个大概数字就行")],
             system_suffix: String::new(),
             enabled_messages: None,
             baseline: None,
@@ -722,10 +715,7 @@ fn messages_with_readings(
             contributions.push(shenko_subject::time_awareness_text(now));
         }
         if inbox_backlog {
-            contributions.push(shenko_subject::inbox_backlog_text(
-                now,
-                &sample_backlog(now),
-            ));
+            contributions.push(shenko_subject::inbox_backlog_text(now, &sample_backlog(now)));
         }
         messages.push(InferenceMessage::text(
             "user",
@@ -1171,18 +1161,10 @@ async fn local_model_follows_the_shipped_native_tool_protocol() {
     let time_awareness = std::env::var("SHENKO_BEHAVIOR_TIME_AWARENESS").is_ok_and(|v| v == "1");
     let inbox_backlog = std::env::var("SHENKO_BEHAVIOR_INBOX_BACKLOG").is_ok_and(|v| v == "1");
     let scenario_filter = std::env::var("SHENKO_BEHAVIOR_SCENARIO").ok();
-    let selected: Vec<_> = scenarios()
-        .into_iter()
-        .filter(|scenario| {
-            scenario_filter
-                .as_deref()
-                .is_none_or(|name| scenario.name == name)
-        })
-        .collect();
-    assert!(
-        !selected.is_empty(),
-        "scenario filter matched no scenarios: {scenario_filter:?}"
-    );
+    let selected: Vec<_> = scenarios().into_iter().filter(|scenario| {
+        scenario_filter.as_deref().is_none_or(|name| scenario.name == name)
+    }).collect();
+    assert!(!selected.is_empty(), "scenario filter matched no scenarios: {scenario_filter:?}");
     let mut failures: Vec<String> = Vec::new();
     let mut results: Vec<serde_json::Value> = Vec::new();
     for scenario in selected {
@@ -1249,30 +1231,17 @@ async fn local_model_follows_the_shipped_native_tool_protocol() {
                             false,
                         );
                         match parsed {
-                            Ok(parsed) => match (scenario.check)(&answer, &parsed) {
-                                Err(error) => Err(error),
-                                Ok(()) => {
-                                    if let Some(rubric) = scenario.rubric {
-                                        match judge_output(
-                                            &provider,
-                                            &binding,
-                                            rubric,
-                                            &system_prompt,
-                                            &messages,
-                                            &answer,
-                                        )
-                                        .await
-                                        {
-                                            Ok(verdict) if verdict.pass => Ok(()),
-                                            Ok(_) => Err(format!(
-                                                "backlog rubric rejected the parsed reply: {answer}"
-                                            )),
-                                            Err(error) => {
-                                                Err(format!("judge failed: {error}: {answer}"))
+                            Ok(parsed) => {
+                                match (scenario.check)(&answer, &parsed) {
+                                    Err(error) => Err(error),
+                                    Ok(()) => {
+                                        if let Some(rubric) = scenario.rubric {
+                                            match judge_output(&provider, &binding, rubric, &system_prompt, &messages, &answer).await {
+                                                Ok(verdict) if verdict.pass => Ok(()),
+                                                Ok(_) => Err(format!("backlog rubric rejected the parsed reply: {answer}")),
+                                                Err(error) => Err(format!("judge failed: {error}: {answer}")),
                                             }
-                                        }
-                                    } else {
-                                        Ok(())
+                                        } else { Ok(()) }
                                     }
                                 }
                             },
