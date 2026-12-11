@@ -317,7 +317,6 @@ impl Store {
                 self.validate_obligation_rows(&manifest.rows)?;
                 check_import_order_conn(&tx, manifest)?;
                 validate_subject_boundaries(&tx, manifest)?;
-                validate_window_delta_sources(&tx, &manifest.rows)?;
                 // One admission decision governs both head archival and the
                 // complete activation unit. A parallel branch's newer selector
                 // revision cannot grant authority over the retained local head.
@@ -626,6 +625,9 @@ impl Store {
                         unchanged += 1;
                     }
                 }
+                // Rows are reconciled now: a delta window is checked against
+                // the predecessor actually stored, not the one it was sent with.
+                validate_window_delta_sources(&tx, &manifest.rows)?;
                 // Staged inputs can reach prepare_context without traversing
                 // inbox_events again. Recheck the ACTUAL reconciled store,
                 // not only the incoming manifest: if a media conflict rolled
@@ -747,39 +749,48 @@ fn check_import_order_conn(
     Ok(())
 }
 
-/// The pause record is local controller state and is not in archive schema
-/// 2/3. A peer cannot manufacture that authority merely by importing a head.
-/// Likewise a divergent peer's step must not be applied independently of a
-/// retained paused head, even if the step still matches the peer baseline.
 /// A delta window body only means something over its source window's
-/// effective call baseline. Publishing one whose source is neither stored
-/// here nor imported with it would leave a chain whose fold fails closed at
-/// the first projection, so the whole import is refused instead.
-pub(super) fn validate_window_delta_sources(conn: &rusqlite::Connection, rows: &[CognitionRow]) -> Result<()> {
-    let imported: HashSet<&str> = rows.iter()
-        .filter(|row| row.table == "context_windows").map(|row| row.key.as_str()).collect();
+/// effective call baseline, and the fold reads that source as the row one
+/// generation older in the same scope. Run on the reconciled store inside the
+/// import transaction: an imported source that lost a uniqueness conflict to a
+/// local window leaves the delta over the wrong predecessor, so every imported
+/// delta that is now stored must sit directly on its named source, or the whole
+/// import is refused and rolled back.
+fn validate_window_delta_sources(conn: &rusqlite::Connection, rows: &[CognitionRow]) -> Result<()> {
     for row in rows.iter().filter(|row| row.table == "context_windows") {
         // Only a body that can carry the marker is parsed.
-        let Some(body) = row.value("body").filter(|body| body.contains("\"call_states_delta\"")) else { continue };
-        let body: serde_json::Value = serde_json::from_str(body)
+        let Some(imported) = row.value("body").filter(|body| body.contains("\"call_states_delta\"")) else { continue };
+        let body: serde_json::Value = serde_json::from_str(imported)
             .with_context(|| format!("imported context window {} body is not JSON", row.key))?;
         if body.get("call_states_delta").and_then(serde_json::Value::as_bool) != Some(true) {
             continue;
         }
         let source = body.pointer("/base/source_window").and_then(serde_json::Value::as_str)
             .with_context(|| format!("imported delta context window {} names no source window", row.key))?;
-        if imported.contains(source) {
+        let stored: Option<(String, i64, String)> = conn.query_row(
+            "SELECT scope_id, generation, body FROM context_windows WHERE window_id=?1", [row.key.as_str()],
+            |stored| Ok((stored.get(0)?, stored.get(1)?, stored.get(2)?)),
+        ).optional().map_err(db)?;
+        // A row that kept its local value was not published by this import.
+        let Some((scope, generation, stored_body)) = stored else { continue };
+        if stored_body != imported {
             continue;
         }
-        let present: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM context_windows WHERE window_id=?1)", [source], |row| row.get(0),
-        ).map_err(db)?;
-        ensure!(present, "imported context window {} folds its call states over {source}, which is neither \
-            stored here nor imported with it; nothing published", row.key);
+        let predecessor: Option<String> = conn.query_row(
+            "SELECT window_id FROM context_windows WHERE scope_id=?1 AND generation=?2",
+            params![scope, generation - 1], |stored| stored.get(0),
+        ).optional().map_err(db)?;
+        ensure!(predecessor.as_deref() == Some(source), "imported context window {} folds its call states over \
+            {source}, but generation {} of its scope is {}; nothing published", row.key, generation - 1,
+            predecessor.as_deref().unwrap_or("absent"));
     }
     Ok(())
 }
 
+/// The pause record is local controller state and is not in archive schema
+/// 2/3. A peer cannot manufacture that authority merely by importing a head.
+/// Likewise a divergent peer's step must not be applied independently of a
+/// retained paused head, even if the step still matches the peer baseline.
 fn validate_subject_boundaries(
     conn: &rusqlite::Connection,
     manifest: &CognitionManifest,

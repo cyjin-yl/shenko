@@ -672,14 +672,14 @@ impl WindowLog for StoreWindowLog {
             .ok_or_else(|| storage("genesis window missing after append"))
     }
 
-    /// One bounded metadata page: bodies without derivative payloads, which
-    /// a call-state fold never needs.
+    /// One bounded page of bodies: no archive count and no derivatives,
+    /// which a call-state fold never needs.
     fn older(&self, before: u64, limit: usize) -> Result<Vec<(CommittedWindow, usize)>, StorageError> {
-        let page = self.store.context_window_meta_page(self.scope_id,
-            Some(i64::try_from(before).map_err(storage)?), i64::try_from(limit).map_err(storage)?)
-            .map_err(storage)?;
-        page.windows.into_iter()
-            .map(|stored| Ok((decode_body(stored.window_id, &stored.body)?, stored.body.len())))
+        self.store.context_window_bodies_before(self.scope_id,
+            i64::try_from(before).map_err(storage)?, i64::try_from(limit).map_err(storage)?)
+            .map_err(storage)?
+            .into_iter()
+            .map(|(window_id, body)| Ok((decode_body(window_id, &body)?, body.len())))
             .collect()
     }
 
