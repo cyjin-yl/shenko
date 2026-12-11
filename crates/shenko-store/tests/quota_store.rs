@@ -911,5 +911,24 @@ fn each_fixed_period_counts_only_its_own_attempts() {
     let conn = rusqlite::Connection::open(dir.join("quota.db")).unwrap();
     let ends: i64 = conn.query_row("SELECT count(*) FROM quota_period_ends", [], |r| r.get(0)).unwrap();
     assert_eq!(ends, 3);
+    // A boundary the ledger cannot store exactly gives that window no floor
+    // instead of rejecting the whole reading.
+    let at = start + five_hours * 2 + chrono::Duration::hours(2);
+    let statusline = shenko_quota::from_statusline(
+        &ObservationContext {
+            provider_id: "anthropic".into(),
+            account_scope_ref: "sub".into(),
+            source_version: None,
+            attribution: Attribution::Exclusive,
+            observed_at: at,
+        },
+        &format!(r#"{{"rate_limits":{{"five_hour":{{"used_percentage":10,"resets_at":{}}},"seven_day":{{"used_percentage":10,"resets_at":32503680000}}}}}}"#,
+            (start + five_hours * 3).timestamp()),
+        true,
+    );
+    store.record_quota_snapshot(&statusline).unwrap();
+    let inputs = store.quota_forecast_inputs(&statusline, PERIOD_CLOCK_UNCERTAINTY).unwrap();
+    assert_eq!(inputs.period_floors.get("five_hour"), Some(&(start + five_hours * 2)));
+    assert!(!inputs.period_floors.contains_key("seven_day"));
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -346,9 +346,12 @@ pub fn forecast_material(forecast: &QuotaForecast) -> String {
 /// Whether a fixed-period reading may count its own cost from a period
 /// floor: only a working provider reading of a fixed or calendar period.
 /// Rolling windows, token buckets and unknown kinds have no boundary that
-/// divides consumption into periods.
+/// divides consumption into periods. A boundary the ledger cannot store
+/// exactly (outside the nanosecond range) gives no floor: the window keeps
+/// every attempt instead of failing the whole reading.
 pub fn period_floor_applies(snapshot: &QuotaSnapshot, window: &QuotaWindow) -> bool {
     matches!(window.kind, WindowKind::Fixed | WindowKind::Calendar)
+        && window.resets_at.is_none_or(|at| at.timestamp_nanos_opt().is_some())
         && snapshot.observation_status == ObservationStatus::Available
         && matches!(snapshot.source_kind,
             SourceKind::ApiHeaders | SourceKind::AdminApi | SourceKind::CliStatusline | SourceKind::CliUi)
