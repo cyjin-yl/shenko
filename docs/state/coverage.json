@@ -35675,7 +35675,7 @@
         "occurrences": 1
       }
     ],
-    "citation_migration_content_sha256": "20bece72d99e8256b1f99fb0f71024437b32cf72cd4d711c68f2fbfe40bae33a",
+    "citation_migration_content_sha256": "b995b13422ec87945a09270f48896db9669a914fd2d00958f71e5e744bdb9d48",
     "current_bindings": {
       "229be3a0228de4c8e2b81bdaec16e030e098c2c62f2fd686cdf7495e201d57ea": {
         "symbol_refs": [
@@ -48492,7 +48492,7 @@
           "crates/shenko-mobile/src/handlers.rs": 1
         }
       },
-      "42b3e4e72b4a5a8fa0cc5aeb7c37a187187a931750073921210289d7396bb1e7": {
+      "bc39311d0f14fafb2b789a3c8f636e251a1c1372c5f00a25011f8741e2010496": {
         "symbol_refs": [
           "crates/shenko-subject/tests/local_model_behavior.rs#REPLY_ACCOUNT",
           "crates/shenko-subject/tests/local_model_behavior.rs#Scenario",
