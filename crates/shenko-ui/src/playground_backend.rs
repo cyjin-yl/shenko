@@ -712,6 +712,16 @@ fn changes(before: &Snapshot, after: &Snapshot) -> (usize, Vec<Value>) {
     (count, preview)
 }
 
+/// Which instance an exchange runs against, and how to launch it when it is
+/// not running.
+struct ServiceLaunch<'a> {
+    instance_id: EntityId,
+    artifact_id: EntityId,
+    artifact_revision: u64,
+    manifest_digest: &'a Digest,
+    descriptor: &'a HostProcessDescriptor,
+}
+
 /// One live host-process service instance, owned by the controller.
 struct RunningService {
     instance_id: EntityId,
@@ -803,15 +813,17 @@ impl ArtifactServiceController {
         }))?;
         ensure!(request_line.len() <= MAX_INPUT, "service request exceeds 64KiB");
         request_line.push(b'\n');
-        self.exchange(instance_id, input.artifact_id, input.artifact_revision, &input.binding.module_digest,
-            &descriptor, &request_line, cancellation)
+        let launch = ServiceLaunch {
+            instance_id, artifact_id: input.artifact_id, artifact_revision: input.artifact_revision,
+            manifest_digest: &input.binding.module_digest, descriptor: &descriptor,
+        };
+        self.exchange(launch, &request_line, cancellation)
     }
 
     /// Run one exchange against the owned instance, launching it first when
     /// it is not running.
-    #[allow(clippy::too_many_arguments)]
-    fn exchange(&self, instance_id: EntityId, artifact_id: EntityId, artifact_revision: u64, manifest_digest: &Digest,
-        descriptor: &HostProcessDescriptor, request_line: &[u8], cancellation: &WasiCancellation) -> Result<Value> {
+    fn exchange(&self, launch: ServiceLaunch<'_>, request_line: &[u8], cancellation: &WasiCancellation) -> Result<Value> {
+        let ServiceLaunch { instance_id, artifact_id, artifact_revision, manifest_digest, descriptor } = launch;
         let entry = {
             let mut services = self.services.write();
             ensure!(!self.admission_closed.load(std::sync::atomic::Ordering::Acquire),
@@ -1523,6 +1535,10 @@ mod service_lock_tests {
         }
     }
 
+    fn launch<'a>(instance_id: EntityId, digest: &'a Digest, descriptor: &'a HostProcessDescriptor) -> ServiceLaunch<'a> {
+        ServiceLaunch { instance_id, artifact_id: EntityId::new(), artifact_revision: 1, manifest_digest: digest, descriptor }
+    }
+
     #[test]
     fn a_silent_service_blocks_neither_other_services_nor_the_handoff() {
         let root = std::env::temp_dir().join(format!("shenko-services-{}", EntityId::new()));
@@ -1531,8 +1547,10 @@ mod service_lock_tests {
         let controller = Arc::new(ArtifactServiceController::new(store, root.join("playground")));
         let silent = EntityId::new();
         let owner = Arc::clone(&controller);
-        let hung = std::thread::spawn(move || owner.exchange(silent, EntityId::new(), 1, &Digest::blake3(b"silent"),
-            &shell("cat > /dev/null"), b"{}\n", &WasiCancellation::default()));
+        let hung = std::thread::spawn(move || {
+            let (digest, descriptor) = (Digest::blake3(b"silent"), shell("cat > /dev/null"));
+            owner.exchange(launch(silent, &digest, &descriptor), b"{}\n", &WasiCancellation::default())
+        });
         let deadline = Instant::now() + Duration::from_secs(10);
         while !controller.services.read().contains_key(&silent) {
             assert!(Instant::now() < deadline, "silent service never launched");
@@ -1542,8 +1560,10 @@ mod service_lock_tests {
         // Another artifact's action completes while the silent one waits.
         let (sent, answer) = std::sync::mpsc::channel();
         let other = Arc::clone(&controller);
-        std::thread::spawn(move || sent.send(other.exchange(EntityId::new(), EntityId::new(), 1, &Digest::blake3(b"echo"),
-            &shell("read line; echo '{\"ok\":true}'; cat > /dev/null"), b"{}\n", &WasiCancellation::default())));
+        std::thread::spawn(move || {
+            let (digest, descriptor) = (Digest::blake3(b"echo"), shell("read line; echo '{\"ok\":true}'; cat > /dev/null"));
+            sent.send(other.exchange(launch(EntityId::new(), &digest, &descriptor), b"{}\n", &WasiCancellation::default()))
+        });
         let answer = answer.recv_timeout(Duration::from_secs(10)).expect("blocked behind the silent service");
         assert_eq!(answer.unwrap(), json!({"ok": true}));
         // The handoff interrupts the silent exchange and stops both services.
