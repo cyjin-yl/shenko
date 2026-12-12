@@ -723,6 +723,7 @@ pub fn map_api_error(channel: &str, error: FeishuError) -> ChannelError {
         FeishuError::Unknown(detail) => ChannelError::Unknown {
             channel: channel.to_string(),
             detail,
+            response: None,
         },
         FeishuError::Incomplete(detail) => ChannelError::Transport {
             channel: channel.to_string(),

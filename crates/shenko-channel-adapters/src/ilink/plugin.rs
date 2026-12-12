@@ -453,6 +453,7 @@ pub fn map_api_error(channel: &str, error: ILinkError) -> ChannelError {
         ILinkError::Unknown(detail) => ChannelError::Unknown {
             channel: channel.to_string(),
             detail,
+            response: None,
         },
         ILinkError::Incomplete(detail) => ChannelError::Transport {
             channel: channel.to_string(),

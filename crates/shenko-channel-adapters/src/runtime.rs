@@ -207,7 +207,7 @@ impl Adapters {
         let mut feishu = None;
 
         if let Some(config) = deps.qq.clone() {
-            let http = PlatformHttp::new()?;
+            let http = PlatformHttp::single_attempt(Duration::from_secs(60))?;
             let account = config.account_scope();
             let health = HealthState::new(ChannelHealth::new(
                 QQ_OFFICIAL_CHANNEL_ID,

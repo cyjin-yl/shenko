@@ -119,7 +119,11 @@ pub(crate) fn spawn(
                         // effect is unknown; reconciliation
                         // settles it and never blind-resends.
                         let detail = error.to_string();
-                        reply_store.record_publication_unknown(&armed, &detail)?;
+                        let response = match error {
+                            shenko_types::channel::ChannelError::Unknown { response, .. } => response,
+                            _ => None,
+                        };
+                        reply_store.record_publication_unknown(&armed, &detail, response)?;
                         "unknown"
                     }
                     Err(error) => {
