@@ -460,6 +460,14 @@ async fn interactive_input_precedes_background_backlog_and_survives_a_blocked_su
     let (_dir, store, agent) = fixture();
     let subject = state(Arc::clone(&store), agent).unwrap();
     let inbox = Arc::clone(&subject.inbox);
+    let blocked = super::run_subject_loop_retaining_inbox(
+        subject, tokio_util::sync::CancellationToken::new(), || false,
+    ).await.unwrap_err();
+    assert!(shenko_types::authority::is_model_evidence_fenced(&blocked));
+    assert!(!inbox.sender().is_closed());
+    assert!(store.recent_runtime_errors(agent, 10).unwrap().is_empty());
+    let mut subject = state(Arc::clone(&store), agent).unwrap();
+    subject.inbox = Arc::clone(&inbox);
     let mut background = Vec::new();
     for index in 0..70 {
         let event = shenko_types::inbox::InboxEvent {
@@ -487,6 +495,7 @@ async fn interactive_input_precedes_background_backlog_and_survives_a_blocked_su
         super::run_subject_loop_retaining_inbox(
             subject,
             tokio_util::sync::CancellationToken::new(),
+            || true,
         ),
     )
     .await

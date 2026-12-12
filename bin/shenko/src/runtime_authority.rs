@@ -18,7 +18,7 @@ use shenko_store::Store;
 use shenko_types::{
     authority::{
         CommitAdmission, CommitAuthorityGrant, CommitAuthorityGuard, CommitAuthorityProvider,
-        CommitAuthorityStamp, authority_fenced,
+        CommitAuthorityStamp, authority_fenced, model_evidence_fenced,
     },
     error::ShenkoError,
     ids::{BranchId, EntityId},
@@ -137,8 +137,10 @@ impl RuntimeAuthority {
 
     fn require_model_eligibility(&self) -> Result<(), ShenkoError> {
         if !self.model_is_eligible() {
-            self.request_recovery("the configured binding lost fresh model usability evidence");
-            return Err(authority_fenced("model usability evidence is absent or expired"));
+            // The gate only withholds new work: a live runtime parks and
+            // rechecks eligibility instead of tearing the runtime down.
+            return Err(model_evidence_fenced(
+                "model usability evidence is absent or expired"));
         }
         Ok(())
     }
@@ -502,7 +504,6 @@ impl RuntimeAuthority {
         // A stamp-less guard permits only the Store's separately checked
         // canonical materialization, never a fresh mutation or external send.
         if replay_requested && !self.model_is_eligible() {
-            self.request_recovery("the configured binding lost fresh model usability evidence");
             return Ok(Box::new(ReservedAuthority {
                 _reservation: reservation,
                 stamp: None,

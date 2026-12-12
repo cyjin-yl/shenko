@@ -25,6 +25,72 @@ fn broker() -> (Broker, shenko_broker::broker::BrokerHandle) {
     .unwrap()
 }
 
+/// Exercise both the pre-commit refusal and Store's post-commit replay fence
+/// through the actual broker. Neither may put bytes on the provider wire.
+#[tokio::test]
+async fn dispatch_gate_releases_only_the_proven_unsent_request() -> anyhow::Result<()> {
+    use shenko_types::{authority::*, error::ShenkoError};
+    struct Source(CommitAuthorityStamp, bool);
+    impl CommitAuthorityGuard for Source {
+        fn stamp(&self) -> Option<&CommitAuthorityStamp> { Some(&self.0) }
+    }
+    impl CommitAuthorityProvider for Source {
+        fn source_id(&self) -> &str { &self.0.source_id }
+        fn prepare(&self, admission: &CommitAdmission) -> Result<Option<CommitAuthorityGrant>, ShenkoError> {
+            if !admission.conflict_key.ends_with("/dispatch") { return Ok(None); }
+            if !self.1 { return Err(model_evidence_fenced("expired at the dispatch boundary")); }
+            Ok(Some(CommitAuthorityGrant { admission: admission.clone(), grant_id: "original".into(),
+                replayed: true, proof: serde_json::json!({}) }))
+        }
+        fn acquire(&self, _: Option<&CommitAuthorityGrant>) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+            Ok(Box::new(Self(self.0.clone(), self.1)))
+        }
+    }
+    for historical in [false, true] {
+        let (_dir, store, agent) = fixture();
+        let head = store.load_subject(agent)?.0;
+        store.attach_commit_authority(Arc::new(Source(CommitAuthorityStamp {
+            source_id: "dispatch fixture".into(), holder_id: EntityId::new(), subject_id: agent,
+            branch_id: head.branch_id.clone(), revision: Digest::blake3(b"fixture"),
+        }, historical)))?;
+        store.activate_runtime_authority(&head)?;
+        let (broker, handle) = broker();
+        let worker = tokio::spawn(broker.run());
+        let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+        let attempt = arm(&mut subject).await;
+        let input = super::super::frozen_input(&store, &subject.step)?;
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        let sink = Arc::new(crate::subject_receipt::SubjectReceiptSink {
+            store: store.clone(), agent_id: agent, step_id: attempt.step_id, request_id: attempt.request_id,
+            input_plan_ref: attempt.input_plan_ref, payload_digest: attempt.payload_digest,
+            provider_binding_digest: attempt.provider_binding_digest, binding: handle.binding().clone(),
+            payload: input.payload.clone(),
+        });
+        handle.submit_recorded(InferenceRequest { request_id: attempt.request_id, agent_id: agent,
+            conversation_id: agent, provider_binding: handle.binding().clone(), priority: InferencePriority::Subject,
+            epoch: subject.head.controller_epoch, payload: input.payload, result_tx }, sink)?;
+        let result = tokio::time::timeout(Duration::from_secs(5), result_rx).await??;
+        assert_eq!(shenko_broker::inference_usability(&result), shenko_broker::BindingUsability::Unknown);
+        assert_eq!(handle.active_count(), u64::from(historical));
+        assert_eq!(store.subject_request_attempt(attempt.request_id)?.unwrap().state, SubjectRequestState::Terminal);
+        if historical {
+            assert_eq!(result.status, InferenceStatus::Failed);
+            assert_eq!(result.termination.kind, TerminationKind::Unknown);
+        } else {
+            assert_eq!(result.status, InferenceStatus::Cancelled);
+            assert_eq!(result.termination.kind, TerminationKind::NeverDispatched);
+            execute_step(1, &[], &mut subject, &CancellationToken::new()).await?;
+            let proof: SubjectRetryEvidence = serde_json::from_slice(&store.cas.read_object(
+                &subject.step.retry_reason_ref.as_ref().unwrap().digest)?)?;
+            assert!(matches!(proof.fact, InferenceRetryFact::NeverDispatched));
+            assert!(store.reconcile_subject_dispatch_debt(agent, "not lost").is_err());
+        }
+        handle.request_stop();
+        worker.await?;
+    }
+    Ok(())
+}
+
 async fn arm(subject: &mut SubjectLoopState) -> SubjectRequestAttempt {
     let cancel = CancellationToken::new();
     cancel.cancel();

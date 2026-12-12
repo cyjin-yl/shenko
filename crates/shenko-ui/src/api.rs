@@ -2065,8 +2065,26 @@ mod file_boundary_tests {
             .await;
             ensure!(status == StatusCode::CONFLICT && conflict["ok"] == false);
 
-            // 3. Stage a real RetryPending(DispatchLost) step and reconcile via POST handler.
-            let (_head, mut step) = store.load_subject(agent)?;
+            // 3. Only existing lost-dispatch debt is operator-reconcilable.
+            use shenko_types::{authority::*, error::ShenkoError};
+            struct Gate(std::sync::atomic::AtomicBool);
+            impl CommitAuthorityGuard for Gate {
+                fn stamp(&self) -> Option<&CommitAuthorityStamp> { None }
+            }
+            impl CommitAuthorityProvider for Gate {
+                fn source_id(&self) -> &str { "reconcile fixture" }
+                fn prepare(&self, _: &CommitAdmission) -> Result<Option<CommitAuthorityGrant>, ShenkoError> {
+                    Err(model_evidence_fenced("offline"))
+                }
+                fn acquire(&self, _: Option<&CommitAuthorityGrant>) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+                    if self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        return Err(model_evidence_fenced("offline"));
+                    }
+                    Ok(Box::new(Self(Default::default())))
+                }
+            }
+            store.attach_commit_authority(Arc::new(Gate(Default::default())))?;
+            let (head, mut step) = store.load_subject(agent)?;
             let original_req = EntityId::new();
             let plan_ref = store
                 .cas
@@ -2086,14 +2104,28 @@ mod file_boundary_tests {
             step.input_plan_ref = Some(plan_ref);
             step.context_revision = Some(step.step_no);
             step.active_request_id = Some(original_req);
-            step.retry_reason_ref = Some(dl_ref);
-            {
+            step.retry_reason_ref = Some(store.cas.seal_object(&serde_json::to_vec(&SubjectRetryEvidence {
+                request_id: original_req, fact: InferenceRetryFact::NeverDispatched,
+            })?, "application/json", "retry_evidence", "subject_retry_evidence", 1)?.object);
+            let stage = |step: &shenko_types::subject::SubjectStep| -> anyhow::Result<()> {
                 let conn = rusqlite::Connection::open(dir.join("shenko.db"))?;
                 conn.execute(
                     "UPDATE subject_steps SET state = 'retry_pending', data = ?1 WHERE step_id = ?2",
                     rusqlite::params![serde_json::to_string(&step)?, step.step_id.to_string()],
                 )?;
-            }
+                Ok(())
+            };
+            stage(&step)?;
+            let (status, Json(not_lost)) = subject_reconcile_handler(State(state.clone()),
+                owner_headers.clone(), axum::body::Bytes::new()).await;
+            ensure!(status == StatusCode::CONFLICT && not_lost["code"] == "NOT_RECONCILABLE");
+            step.retry_reason_ref = Some(dl_ref);
+            stage(&step)?;
+            ensure!(is_model_evidence_fenced(&store.reconcile_interrupted_inference(&head, &step, EntityId::new()).unwrap_err()));
+            let dispatcher = std::thread::spawn({
+                let store = store.clone();
+                move || store.settle_subject_memory()
+            });
 
             let (status, Json(ok_body)) = subject_reconcile_handler(
                 State(state.clone()),
@@ -2110,7 +2142,10 @@ mod file_boundary_tests {
                 "unexpected reconcile response: {status} {ok_body}"
             );
 
+            ensure!(dispatcher.join().unwrap().unwrap_err().downcast_ref::<ShenkoError>().is_some_and(is_model_evidence_fenced));
             let (_, updated) = store.load_subject(agent)?;
+            ensure!(is_model_evidence_fenced(&store.upsert_step(&updated, &head, updated.record_revision).unwrap_err()));
+            ensure!(store.subject_request_attempts_for_step(agent, updated.step_id)?.is_empty());
             let evidence: SubjectRetryEvidence = serde_json::from_slice(
                 &store
                     .cas

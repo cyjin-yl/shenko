@@ -135,6 +135,9 @@ fn minority_agreement_survives_reopen_and_supersession_fences_original_branch() 
     // The metadata endpoint may stay healthy while generation is forbidden.
     // Persist/restore preserves that distinction across runtime recreation.
     let mut generation = evidence.clone();
+    let mut oversized = evidence.clone();
+    oversized.valid_until = now + chrono::Duration::hours(24) + chrono::Duration::seconds(1);
+    assert!(health.observe(profile.clone(), ModelUsabilityOutcome::Available, oversized).is_err());
     generation.source = ModelUsabilitySource::Inference { request_id: EntityId::new() };
     generation.observed_at = now + chrono::Duration::seconds(1);
     let mut newer_metadata = evidence.clone();

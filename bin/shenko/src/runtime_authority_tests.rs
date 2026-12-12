@@ -153,7 +153,7 @@ fn pending(store: &Store, agent: EntityId, owner: Option<EntityId>) -> Result<(T
 /// it does not replace authority with a mock. BeforeNativeArmOrder reproduces
 /// a sibling claim after the arm's Store preparation but before its choice.
 #[derive(Clone, Copy)]
-enum PausePoint { BeforeNativeArmOrder(EntityId), AfterOrder, AfterAcquire }
+enum PausePoint { BeforeNativeArmOrder(EntityId), BeforeSubjectArmOrder, AfterOrder, AfterAcquire }
 struct PauseAuthority {
     inner: Arc<RuntimeAuthority>,
     point: PausePoint,
@@ -175,6 +175,11 @@ impl CommitAuthorityProvider for PauseAuthority {
     fn prepare(&self, admission: &CommitAdmission) -> Result<Option<CommitAuthorityGrant>, ShenkoError> {
         if let PausePoint::BeforeNativeArmOrder(task) = self.point
             && admission.conflict_key.starts_with(&format!("task/{task}/operation/"))
+        {
+            self.pause()?;
+        }
+        if matches!(self.point, PausePoint::BeforeSubjectArmOrder)
+            && admission.conflict_key.contains("/request-after/")
         {
             self.pause()?;
         }
@@ -730,6 +735,9 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
     assert!(revoked.stamp().is_none());
     drop(revoked);
     assert!(runtime.recovery_required().is_some());
+    assert!(requires_reconstruction(&runtime.finish_result(Ok(())).unwrap_err()));
+    assert!(!requires_reconstruction(&runtime.finish_result(Err(observation_failure(
+        anyhow::anyhow!("heartbeat failed")))).unwrap_err()));
     let successor = fixture.open()?;
     let global = self::runtime(&fixture.0, &successor)?;
     let selected = crate::node_sync::open_node(&fixture.0, &successor)?.reserve_authority()?;
@@ -775,15 +783,39 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
         }, successor.clone(), &CancellationToken::new(), None))?;
     let runtime_id = EntityId::new();
     assert!(!health.is_eligible(runtime_id));
-    global.bind_model_health(health, runtime_id);
+    let recovery = runtime.recovery_required().unwrap().0;
+    runtime.bind_model_health(health.clone(), runtime_id);
+    assert!(runtime.acquire(None).is_err());
+    assert_eq!(runtime.recovery_required().unwrap().0, recovery);
+    global.bind_model_health(health.clone(), runtime_id);
     release.send(())?;
     let error = committing.join().map_err(|_| anyhow::anyhow!("canonical writer panicked"))?
         .err().context("fresh S1 unexpectedly applied without model eligibility")?;
     assert!(shenko_types::authority::is_authority_fenced(&error));
+    use shenko_types::error::{ErrorScope, RetryStrategy};
+    let ShenkoError::Protocol(protocol) = &error else { panic!("expected fenced protocol error") };
+    assert_eq!(protocol.code, "runtime_authority_fenced");
+    assert_eq!(protocol.retry, RetryStrategy::AfterReconcile);
+    assert!(!matches!(protocol.scope, ErrorScope::Writer | ErrorScope::Request));
+    assert_eq!(protocol.details["gate"], "model_eligibility");
+    let ShenkoError::Protocol(real) = authority_fenced("model") else { panic!("expected authority fence") };
+    assert_eq!(real.scope, ErrorScope::Writer);
+    assert_eq!(real.details, serde_json::json!({"reason":"model"}));
     assert_eq!(successor.load_subject(agent)?.0.next_step_id, expected.next_step_id);
     assert!(!successor.control_admission_applied_here(&grant.admission)?);
     assert!(global.prepare(&grant.admission).is_err());
     assert!(global.acquire(None).is_err());
+    assert!(global.recovery_required().is_none() && !global.cancel.is_cancelled());
+    assert!(successor.ledger.writer_is_open());
+    let (blocked, event) = pending(&successor, agent, None)?;
+    let before = successor.current_commit_seq()?;
+    let denied = successor.admit_native_task(&blocked, &event).unwrap_err();
+    assert!(denied.downcast_ref::<ShenkoError>().is_some_and(shenko_types::authority::is_model_evidence_fenced));
+    let mut batch = shenko_types::store::WriteBatch::new();
+    batch.task_upserts.push(blocked);
+    assert!(shenko_types::authority::is_authority_fenced(&successor.ledger.commit(batch).unwrap_err()));
+    assert!(successor.ledger.writer_is_open());
+    assert_eq!(successor.current_commit_seq()?, before);
 
     // A replay request still reserves the real Node and verifies the exact
     // stored descriptor. Neither a forged certificate identity nor another
@@ -794,7 +826,16 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
     forged.grant_id.push_str("-forged");
     let error = global.acquire(Some(&forged)).err().context("forged grant accepted")?;
     assert!(!shenko_types::authority::is_authority_fenced(&error));
-    assert!(successor.recover_control_admission(&forged, &objects, false).is_err());
+    // A forged grant is a real acquisition failure. Exercise recovery on
+    // its own pre-activation Store, as at startup. Sending it through the
+    // live writer would correctly ask that writer to reconstruct.
+    {
+        let verifying = fixture.open()?;
+        let verifier = RuntimeAuthority::attach(&fixture.0, &verifying, CancellationToken::new())?;
+        verifier.bind_model_health(health.clone(), runtime_id);
+        assert!(verifying.recover_control_admission(&forged, &objects, false).is_err());
+        assert!(verifier.recovery_required().is_none() && !verifier.cancel.is_cancelled());
+    }
     assert!(!successor.control_admission_applied_here(&grant.admission)?);
     let mut foreign = replay.clone();
     foreign.admission.branch_id = BranchId(EntityId::new().0);
@@ -810,7 +851,127 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
     assert!(successor.control_admission_applied_here(&replay.admission)?);
     assert_eq!(successor.recover_control_admission(&replay, &objects, false)?,
         shenko_store::ControlRecoveryOutcome::Applied);
-    assert!(successor.start_subject_dispatcher().is_err());
-    assert_eq!(crate::node_sync::open_node(&fixture.0, &successor)?.committed_admissions(0)?.len(), grants.len());
+    assert!(global.recovery_required().is_none() && !global.cancel.is_cancelled());
+    // Startup waits with UI running, then registers this incarnation before settlement.
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    rt.block_on(async {
+        let plugins = shenko_kernel::Supervisor::new(shenko_types::ids::RuntimeGeneration::default());
+        plugins.spawn(shenko_subject::NativeChildPlugin, (successor.clone(), Default::default())).await?;
+        let native = plugins.context().try_service::<shenko_subject::NativeChildService>()?;
+        let live = Arc::new(shenko_ui::ws::LiveStatus::new());
+        let stop = global.cancel.child_token();
+        let subject = crate::runtime_subject::supervise(
+            || panic!("a stamp-less projection cannot start a subject"), successor.clone(), agent,
+            Arc::new(shenko_context_policy::PolicyRegistry::with_ledger(Default::default())),
+            live.clone(), stop.clone(), crate::runtime_subject::ModelGate::new(health.clone(), runtime_id));
+        tokio::pin!(subject);
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut subject).await.is_err());
+        stop.cancel();
+        subject.await?;
+        live.set_subject_blocked(None);
+        let mut gate = crate::runtime_subject::ModelGate::new(health.clone(), runtime_id);
+        let prepare = crate::runtime_consumers::RuntimeConsumers::prepare(
+            &successor, &native, agent, &live, &mut gate, &global.cancel);
+        tokio::pin!(prepare);
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut prepare).await.is_err());
+        assert!(live.subject_blocked().is_some());
+        assert_eq!(crate::node_sync::open_node(&fixture.0, &successor)?.committed_admissions(0)?.len(), grants.len());
+        health.retain(shenko_broker::BindingUsability::Available, shenko_node::ModelUsabilitySource::CapabilityProbe,
+            chrono::Utc::now(), &"local recovery fixture")?;
+        // This includes a full native recovery quorum, not just the wakeup.
+        tokio::time::timeout(Duration::from_secs(30), prepare).await
+            .context("dispatcher ownership and native recovery did not finish")??;
+        successor.settle_subject_memory()?;
+        assert!(live.subject_blocked().is_none() && !global.cancel.is_cancelled());
+        plugins.stop().await?;
+        anyhow::Ok(())
+    })?;
+    // After reopening, the earlier native claim does require startup recovery.
+    let resumed = crate::node_sync::open_node(&fixture.0, &successor)?.committed_admissions(0)?;
+    assert_eq!(resumed.len(), grants.len() + 1);
+    assert!(resumed[grants.len()].admission.conflict_key.starts_with("native-recovery/"));
+    let replay_denied = global.prepare(&grant.admission).unwrap_err();
+    assert!(shenko_types::authority::is_authority_fenced(&replay_denied));
+    assert!(!shenko_types::authority::is_model_evidence_fenced(&replay_denied));
+    assert!(global.cancel.is_cancelled() && global.recovery_required().is_some());
     Ok(())
+}
+
+#[test]
+fn model_gate_resumes_sealed_preparing_without_an_inbox_wake() -> Result<()> {
+    let (fixture, store, agent) = Fixture::seeded()?;
+    let authority = runtime(&fixture.0, &store)?;
+    let (entered, release) = pausing(&store, authority.clone(), PausePoint::BeforeSubjectArmOrder)?;
+    let (head, original) = store.load_subject(agent)?;
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?.block_on(async {
+        let stub = crate::notice_ingress_tests::StubModel::start(Default::default()).await?;
+        let (broker, handle) = shenko_broker::broker::Broker::with_local_provider(
+            shenko_broker::local_provider::LocalModelProvider::new(stub.url(), "notice-ingress-stub".into()), 1)?;
+        let worker = tokio::spawn(broker.run());
+        let health = crate::runtime_model_health::initial_probe(&shenko_seed::ModelProfile {
+            provider: None, model: None, configured: false, capacity: shenko_seed::ModelCapacity::Blocked,
+        }, store.clone(), &authority.cancel, None).await?;
+        let admit = || health.retain(shenko_broker::BindingUsability::Available,
+            shenko_node::ModelUsabilitySource::CapabilityProbe, chrono::Utc::now(), &"fixture metadata");
+        admit()?;
+        let runtime_id = EntityId::new();
+        authority.bind_model_health(health.clone(), runtime_id);
+        let policies = Arc::new(shenko_context_policy::PolicyRegistry::with_ledger(
+            shenko_context_policy::WindowLedger::new(Arc::new(shenko_context_policy::StoreWindowLog::new(
+                store.clone(), EntityId(head.branch_id.0))))));
+        let ctx = cordis_core::Context::new();
+        let _identity = ctx.provide(Arc::new(shenko_identity::IdentityService::new(
+            Arc::new(shenko_identity::DefaultIdentityPolicy)))).unwrap();
+        let _policies = ctx.provide(policies.clone()).unwrap();
+        let inbox = Arc::new(shenko_subject::inbox::Inbox::new(8));
+        let hooks = Arc::new(shenko_kernel::hooks::HookRegistry::new());
+        let live = Arc::new(shenko_ui::ws::LiveStatus::new());
+        let stop = authority.cancel.child_token();
+        let subject_store = store.clone();
+        let binding = handle.clone();
+        let subject = tokio::spawn(crate::runtime_subject::supervise(move || {
+            Ok(shenko_subject::loop_runner::SubjectLoopState::new(agent, inbox.clone(), subject_store.clone(),
+                ctx.clone(), shenko_channel_napcat::qq_test_registry())?
+                .with_broker(binding.clone()).with_hooks(hooks.clone()))
+        }, store.clone(), agent, policies, live.clone(), stop.clone(),
+            crate::runtime_subject::ModelGate::new(health.clone(), runtime_id)));
+        entered.recv_timeout(Duration::from_secs(30)).with_context(||
+            format!("did not reach first arm: {:?}", live.subject_blocked()))?;
+        *health.eligibility().write() = Default::default();
+        release.send(())?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while live.subject_blocked().is_none() { tokio::task::yield_now().await; }
+        }).await?;
+        let (blocked_head, frozen) = store.load_subject(agent)?;
+        assert_eq!(blocked_head.next_step_id, original.step_id);
+        assert_eq!(frozen.state, SubjectStepState::Preparing);
+        assert!(frozen.active_request_id.is_none() && frozen.active_attempt_id.is_none());
+        assert!(frozen.model_result_ref.is_none() && frozen.model_outcome_ref.is_none() && frozen.decision_ref.is_none());
+        let plan = frozen.input_plan_ref.context("missing S0")?;
+        assert_eq!(plan.codec.major, 17);
+        let input: serde_json::Value = serde_json::from_slice(&store.cas.read_object(&plan.digest)?)?;
+        assert!(store.subject_request_attempts_for_step(agent, original.step_id)?.is_empty());
+        assert!(stub.bodies().is_empty());
+        // No message, controller restart, or operator reconciliation.
+        admit()?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while store.load_subject(agent)?.0.next_step_id == original.step_id {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            anyhow::Ok(())
+        }).await.with_context(|| format!("sealed step did not commit: {:?}", live.subject_blocked()))??;
+        stop.cancel();
+        subject.await??;
+        handle.request_stop();
+        worker.await?;
+        assert!(!stub.bodies().is_empty());
+        stub.finish().await;
+        let attempts = store.subject_request_attempts_for_step(agent, original.step_id)?;
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].input_plan_ref, plan);
+        assert_eq!(serde_json::json!(attempts[0].request_id), input["request_id"]);
+        assert_eq!(attempts[0].state, SubjectRequestState::Terminal);
+        assert!(authority.recovery_required().is_none() && !authority.cancel.is_cancelled());
+        Ok(())
+    })
 }

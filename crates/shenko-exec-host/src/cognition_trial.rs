@@ -1048,7 +1048,7 @@ pub async fn run_prepared_sandbox<R: SandboxRuntime>(
             .map_err(|_| anyhow!("the sandbox inbox closed"))?;
         subject_task = Some(tokio::spawn(run_subject_loop(state, subject_stopping.clone())));
         dispatcher_task = Some(tokio::spawn(run_committed_dispatcher(Arc::clone(store),
-            Arc::clone(&native), agent, Some(inbox.sender()), subject_stopping.clone(), dispatcher_cancel.clone())));
+            Arc::clone(&native), agent, Some(inbox.sender()), subject_stopping.clone(), dispatcher_cancel.clone(), || true)));
         let mut cursor = (0, None);
         loop {
             for (seq, step, decision) in store.committed_decisions_after(agent, cursor.0, cursor.1, 64)? {

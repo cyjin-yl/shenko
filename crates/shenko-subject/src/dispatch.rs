@@ -7,6 +7,12 @@ use shenko_types::inbox::{InboxEvent, InboxEventKind, SELF_WAKE_KIND, SUBJECT_WA
 use shenko_types::subject::PendingObligation;
 use std::{collections::HashSet, sync::Arc};
 
+pub(crate) fn deferred_by_model_gate(error: &anyhow::Error) -> bool {
+    !error.is::<crate::child::NativeClaimNeedsRecovery>()
+        && error.downcast_ref::<shenko_types::error::ShenkoError>()
+            .is_some_and(shenko_types::authority::is_model_evidence_fenced)
+}
+
 pub async fn run_committed_dispatcher(
     store: Arc<Store>,
     native: Arc<NativeChildService>,
@@ -14,6 +20,7 @@ pub async fn run_committed_dispatcher(
     task_result_tx: Option<tokio::sync::mpsc::Sender<InboxEvent>>,
     subject_stopping: tokio_util::sync::CancellationToken,
     cancel: tokio_util::sync::CancellationToken,
+    model_eligible: impl Fn() -> bool + Send,
 ) -> anyhow::Result<()> {
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
     let mut delivered = HashSet::new();
@@ -34,6 +41,12 @@ pub async fn run_committed_dispatcher(
             // do not begin another control/publication settlement pass here.
             _=subject_stopping.cancelled()=>return Ok(()),
             _=tick.tick()=>{
+                // Skip the entire pass, including native reclaim and wake
+                // admission. Keep both stop tokens live during the backoff.
+                if !model_eligible() {
+                    tick.reset_after(std::time::Duration::from_secs(5));
+                    continue;
+                }
                 // One dispatcher pass. A fresh preparation displaced by
                 // ordinary progress is re-read on a later tick; real failures
                 // remain durable runtime facts and propagate.
@@ -149,6 +162,10 @@ pub async fn run_committed_dispatcher(
                     // be Running without a managed owner. Its failed park
                     // requires lifecycle recovery, including when anyhow also
                     // retains a fresh-drift or shutdown cause deeper inside.
+                    if deferred_by_model_gate(&error) {
+                        tick.reset_after(std::time::Duration::from_secs(5));
+                        continue;
+                    }
                     let claim_needs_recovery = error.is::<crate::child::NativeClaimNeedsRecovery>();
                     // Capture saw a newer same-authority row BEFORE ordering
                     // this action. End this pass and re-read durable work on

@@ -10,7 +10,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::{Deserialize, Serialize};
 use shenko_types::{
     authority::{CommitAdmission, CommitAuthorityGrant, CommitAuthorityGuard,
-        CommitAuthorityProvider, CommitAuthorityStamp, authority_fenced},
+        CommitAuthorityProvider, CommitAuthorityStamp, authority_fenced,
+        is_model_evidence_fenced},
     commit::CommitRef,
     error::ShenkoError,
     ids::{ControllerEpoch, EntityId, RuntimeGeneration},
@@ -134,19 +135,28 @@ impl AuthorityRuntime {
         if grant.as_ref().is_some_and(|grant| grant.admission != admission) {
             return Err(authority_fenced("authority returned a grant for another immutable action"));
         }
-        let permit = crate::timing::measure("authority.installation_wait", || ledger.acquire_installation(grant.as_ref().is_none_or(|grant| !grant.replayed)))
-            .inspect_err(|_| {
-                if let Some(grant) = &grant { provider.action_unmaterialized(grant); }
-            })?;
-        let acquired = crate::timing::measure("authority.acquire", || match permit {
-            Some(permit) => provider.acquire_installed(grant.as_ref(), permit),
-            None => provider.acquire(grant.as_ref()),
-        });
-        let guard = acquired.inspect_err(|_| {
-            if let Some(grant) = &grant { provider.action_unmaterialized(grant); }
-        })?;
+        let guard = acquire_ordered(ledger, provider.as_ref(), grant.as_ref())?;
         Ok(AuthorityReservation { guard: Some(guard), provider: Some(provider), recorded: AtomicBool::new(false), admission: Some(admission), grant, expected_tasks: Vec::new(), expected_steps: Vec::new(), recovery: false, permit: None, _publication: publication })
     }
+}
+
+/// A failed acquisition never constructs a reservation, so Drop cannot
+/// report the same grant again. Once acquired, even a later expiry cannot
+/// excuse dropping a real chosen action without its applied marker.
+fn acquire_ordered(
+    ledger: &crate::ledger::Ledger, provider: &dyn CommitAuthorityProvider,
+    grant: Option<&CommitAuthorityGrant>,
+) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+    crate::timing::measure("authority.installation_wait", || {
+        ledger.acquire_installation(grant.is_none_or(|grant| !grant.replayed))
+    }).and_then(|permit| crate::timing::measure("authority.acquire", || match permit {
+        Some(permit) => provider.acquire_installed(grant, permit),
+        None => provider.acquire(grant),
+    })).inspect_err(|error| {
+        if let Some(grant) = grant && !is_model_evidence_fenced(error) {
+            provider.action_unmaterialized(grant);
+        }
+    })
 }
 
 impl AuthorityReservation {
@@ -597,14 +607,7 @@ impl Store {
         let publication = self.ledger.acquire_cas_publication()?;
         let provider = self.ledger.authority.provider.read().clone()
             .ok_or_else(|| authority_fenced("original admission recovery requires its actual authority source"))?;
-        let permit = self.ledger.acquire_installation(false)?;
-        let acquired = match permit {
-            Some(permit) => provider.acquire_installed(Some(&grant), permit),
-            None => provider.acquire(Some(&grant)),
-        };
-        let guard = acquired.inspect_err(|_| {
-            provider.action_unmaterialized(&grant);
-        })?;
+        let guard = acquire_ordered(&self.ledger, provider.as_ref(), Some(&grant))?;
         Ok(AuthorityReservation { guard: Some(guard), provider: Some(provider), recorded: AtomicBool::new(false), admission: Some(grant.admission.clone()),
             grant: Some(grant), expected_tasks, expected_steps, recovery: true, permit: None, _publication: publication })
     }

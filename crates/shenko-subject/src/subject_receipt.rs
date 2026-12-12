@@ -49,6 +49,12 @@ impl InferenceReceiptSink for SubjectReceiptSink {
             SubjectRequestState::Armed => match self.store.mark_subject_request_dispatched(self.request_id)
             {
                 Ok(_) => Ok(DispatchFence::Send),
+                // Only this pre-commit refusal proves our send did not start.
+                // A historical grant can return the same code AFTER commit.
+                Err(error) if shenko_types::authority::is_model_evidence_fenced(&error)
+                    && self.store.subject_request_attempt(self.request_id)?
+                        .is_some_and(|current| current.state == SubjectRequestState::Armed) =>
+                    Ok(DispatchFence::Fenced),
                 // Another writer already crossed the boundary. The request may
                 // be in flight: the outcome stays unknown, never never-sent.
                 Err(_) => Ok(DispatchFence::Unknown),

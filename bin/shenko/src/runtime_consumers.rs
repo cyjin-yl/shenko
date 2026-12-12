@@ -4,29 +4,90 @@ use std::{path::Path, sync::Arc};
 use anyhow::Result;
 
 use crate::{node_sync, runtime_host::HostStop};
+use crate::runtime_subject::ModelGate;
+use tokio_util::sync::CancellationToken;
+
+pub(crate) struct ConsumerControl<'a> {
+    pub(crate) runtime: &'a CancellationToken,
+    pub(crate) consumers: &'a CancellationToken,
+    pub(crate) host: &'a HostStop,
+    pub(crate) gate: &'a ModelGate,
+}
 
 pub(crate) struct RuntimeConsumers {
-    pub(crate) cancel: tokio_util::sync::CancellationToken,
+    cancel: CancellationToken,
     dispatcher_task: tokio::task::JoinHandle<Result<()>>,
     replication_task: tokio::task::JoinHandle<()>,
     _stop_on_exit: tokio_util::sync::DropGuard,
 }
 
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn consumers_join_both_writers_after_the_diagnostic_deadlines() {
+    let cancel = CancellationToken::new();
+    let dispatcher_stop = cancel.clone();
+    let replication_stop = cancel.clone();
+    let consumers = RuntimeConsumers {
+        cancel: cancel.clone(),
+        _stop_on_exit: cancel.drop_guard(),
+        dispatcher_task: tokio::spawn(async move {
+            dispatcher_stop.cancelled().await;
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            anyhow::bail!("dispatcher writer stopped")
+        }),
+        replication_task: tokio::spawn(async move {
+            replication_stop.cancelled().await;
+            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+        }),
+    };
+    let started = tokio::time::Instant::now();
+    assert!(consumers.stop().await.unwrap_err().to_string().contains("dispatcher writer stopped"));
+    assert!(started.elapsed() >= std::time::Duration::from_secs(6));
+}
+
 impl RuntimeConsumers {
+    /// Complete ownership transfer before either dispatcher or the subject
+    /// can run. An expiry during the pass leaves the UI and ingress alive.
+    pub(crate) async fn prepare(
+        store: &Arc<shenko_store::Store>, native: &Arc<shenko_subject::NativeChildService>,
+        agent: shenko_types::ids::EntityId, live: &shenko_ui::ws::LiveStatus,
+        gate: &mut ModelGate, cancel: &CancellationToken,
+    ) -> Result<()> {
+        loop {
+            gate.wait_until_eligible(store, agent, live, cancel).await?;
+            if cancel.is_cancelled() { return Ok(()); }
+            let store = Arc::clone(store);
+            let native = Arc::clone(native);
+            let result = tokio::task::spawn_blocking(move || -> Result<()> {
+                store.start_subject_dispatcher()?;
+                store.settle_subject_memory()?;
+                store.reconcile_subject_publications()?;
+                native.recover()?;
+                Ok(())
+            }).await?;
+            if !result.as_ref().is_err_and(|error| error.downcast_ref::<shenko_types::error::ShenkoError>()
+                .is_some_and(shenko_types::authority::is_model_evidence_fenced)) {
+                return result;
+            }
+        }
+    }
+
     pub(crate) fn spawn(
         store: &Arc<shenko_store::Store>,
         native_child: &Arc<shenko_subject::NativeChildService>,
         agent_id: shenko_types::ids::EntityId,
         dispatch_results: Option<tokio::sync::mpsc::Sender<shenko_types::inbox::InboxEvent>>,
         data_dir: &Path,
-        cancel: &tokio_util::sync::CancellationToken,
-        host_stop: &HostStop,
+        control: ConsumerControl<'_>,
     ) -> Option<Self> {
         // Only transfer task ownership under the host admission guard. This
         // closure performs no synchronous Store/Node work; those operations
         // belong to the spawned futures. A stopped host admits neither task.
-        host_stop.start_if_running(|| {
-            let consumer_cancel = tokio_util::sync::CancellationToken::new();
+        let ConsumerControl { runtime: cancel, consumers, host, gate } = control;
+        host.start_if_running(|| {
+            let consumer_cancel = consumers.clone();
+            let health = gate.health.clone();
+            let runtime = gate.runtime;
             let dispatch_store = Arc::clone(store);
             let dispatch_native = Arc::clone(native_child);
             let dispatch_stop = consumer_cancel.clone();
@@ -40,6 +101,7 @@ impl RuntimeConsumers {
                     dispatch_results,
                     dispatch_subject_stopping,
                     dispatch_stop,
+                    move || health.is_eligible(runtime),
                 ).await;
                 if result.is_err() { failure_cancel.cancel(); }
                 result

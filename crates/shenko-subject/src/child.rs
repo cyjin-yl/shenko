@@ -2341,6 +2341,14 @@ mod subject_prompt_tests {
         task::ImplementationRef,
     };
 
+    #[test]
+    fn an_unowned_native_claim_must_not_park_on_the_model_gate() {
+        let error = anyhow::Error::new(shenko_types::authority::model_evidence_fenced("expired"));
+        assert!(crate::dispatch::deferred_by_model_gate(&error));
+        let unowned = error.context(NativeClaimNeedsRecovery(EntityId::new()));
+        assert!(!crate::dispatch::deferred_by_model_gate(&unowned));
+    }
+
     struct FakeHandler {
         kind: &'static str,
     }
