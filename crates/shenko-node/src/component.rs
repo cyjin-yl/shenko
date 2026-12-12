@@ -114,6 +114,19 @@ pub struct ModelEligibility {
 }
 
 impl ModelEligibility {
+    /// Public diagnostics without the observation body or binding identifiers.
+    pub fn evidence_facts_at(&self, now: chrono::DateTime<chrono::Utc>) -> serde_json::Value {
+        serde_json::json!({
+            "evidence_present": self.evidence.is_some(),
+            "evidence_fresh": self.evidence.as_ref().is_some_and(|e| e.is_fresh_at(now)),
+            "generation_failures": self.generation_failures,
+            "generation_blocked": self.generation_blocked,
+            "half_open_until": self.half_open_until,
+            "next_recovery_probe_after": self.next_recovery_probe_after,
+            "retry_after": self.retry_after,
+        })
+    }
+
     pub fn observe(
         &mut self, profile_digest: Digest, outcome: ModelUsabilityOutcome,
         evidence: ModelUsabilityEvidence,

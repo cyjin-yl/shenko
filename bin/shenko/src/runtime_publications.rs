@@ -11,6 +11,7 @@ pub(crate) fn spawn(
     agent_id: shenko_types::ids::EntityId,
     consumer_cancel: &tokio_util::sync::CancellationToken,
     cancel: &tokio_util::sync::CancellationToken,
+    gate: &crate::runtime_subject::ModelGate,
 ) {
     // Outbound publications across every registered channel: the
     // model emits an explicit target so we never guess who to
@@ -27,6 +28,8 @@ pub(crate) fn spawn(
     let reply_agent = agent_id;
     let cancel_replies = consumer_cancel.clone();
     let reply_failure = cancel.clone();
+    let health = gate.health.clone();
+    let runtime = gate.runtime;
     tokio::spawn(async move {
         let result: Result<()> = async {
         let mut tick=tokio::time::interval(std::time::Duration::from_millis(250));
@@ -35,7 +38,12 @@ pub(crate) fn spawn(
                 _ = cancel_replies.cancelled() => break,
                 _ = tick.tick() => {}
             }
+            if !health.is_eligible(runtime) {
+                tick.reset_after(std::time::Duration::from_secs(5));
+                continue;
+            }
             // The ready index owns the work.
+            let pass: Result<()> = async {
             for publication in reply_store.ready_publications(32)? {
                 let intent_id = publication.intent_id;
                 let target = &publication.target;
@@ -154,6 +162,15 @@ pub(crate) fn spawn(
                         "kind": publication.target.kind,
                     }),
                 })?;
+            }
+            Ok(())
+            }.await;
+            if let Err(error) = pass {
+                if !error.downcast_ref::<shenko_types::error::ShenkoError>()
+                    .is_some_and(shenko_types::authority::is_model_evidence_fenced) {
+                    return Err(error);
+                }
+                tick.reset_after(std::time::Duration::from_secs(5));
             }
         }
         Ok(())

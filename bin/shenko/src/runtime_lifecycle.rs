@@ -10,6 +10,7 @@ use crate::{Command, cli_dispatch, runtime_authority};
 pub(crate) struct RuntimeState {
     pub(crate) host_stop: crate::runtime_host::HostStop,
     pub(crate) active_authority: Option<Arc<runtime_authority::RuntimeAuthority>>,
+    pub(crate) consumers: Option<crate::runtime_consumers::RuntimeConsumers>,
     pub(crate) authority_heartbeat: Option<tokio::task::JoinHandle<Result<()>>>,
     pub(crate) model_health_monitor: Option<tokio::task::JoinHandle<()>>,
     pub(crate) hook_pump: Option<tokio::task::JoinHandle<()>>,
@@ -62,6 +63,12 @@ pub(crate) async fn run(
     *startup_pause_applied = state.startup_pause_applied;
     *incarnation_started = state.incarnation_started;
     if let Some(children) = &state.native_child { children.request_stop(); }
+    // Also owns replication during startup, including every early UI,
+    // cancellation, preparation and role-observation error exit.
+    let result = match state.consumers.take() {
+        Some(consumers) => crate::runtime_host::with_cleanup(result, consumers.stop().await, "durable consumers"),
+        None => result,
+    };
     // The decision loop may leave AwaitingModel on shutdown. Its broker still
     // owns the actual local provider future and original durable receipt; join
     // that owner before plugins and the Store can disappear.

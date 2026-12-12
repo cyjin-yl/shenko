@@ -1199,7 +1199,7 @@ pub async fn run_subject_loop(
     state: SubjectLoopState,
     cancel: tokio_util::sync::CancellationToken,
 ) -> Result<(), ShenkoError> {
-    run_subject_loop_owned(state, cancel, false).await
+    run_subject_loop_owned(state, cancel, false, || true).await
 }
 
 /// A resident runtime owns ingress independently of a failed model instance.
@@ -1208,14 +1208,16 @@ pub async fn run_subject_loop(
 pub async fn run_subject_loop_retaining_inbox(
     state: SubjectLoopState,
     cancel: tokio_util::sync::CancellationToken,
+    model_eligible: impl Fn() -> bool + Send,
 ) -> Result<(), ShenkoError> {
-    run_subject_loop_owned(state, cancel, true).await
+    run_subject_loop_owned(state, cancel, true, model_eligible).await
 }
 
 async fn run_subject_loop_owned(
     mut state: SubjectLoopState,
     cancel: tokio_util::sync::CancellationToken,
     retain_inbox: bool,
+    model_eligible: impl Fn() -> bool + Send,
 ) -> Result<(), ShenkoError> {
     info!(agent_id=%state.agent_id, "subject loop started");
     // Admitted inputs this process could not decode. They stay durable and
@@ -1239,6 +1241,11 @@ async fn run_subject_loop_owned(
             break Ok(());
         }
 
+        // Resnapshot retries can otherwise spin indefinitely before Store
+        // admission. Leave the original step and inbox with the supervisor.
+        if !model_eligible() {
+            break Err(shenko_types::authority::model_evidence_fenced("no fresh model usability evidence"));
+        }
         if state.head.mode == SubjectMode::Paused {
             tokio::select! {
                 _ = cancel.cancelled() => break Ok(()),
@@ -1424,6 +1431,9 @@ async fn run_subject_loop_owned(
         let retry_seal_at_entry = state.step.retry_reason_ref.clone();
         let executed_step_id = state.step.step_id;
         let outcome = execute_step_with_hooks(seq, &events, &mut state, &cancel, hooks_ref.as_ref()).await;
+        if !model_eligible() {
+            break outcome.map(|_| ());
+        }
         // The DURABLE step state decides continuation, not the error text. A
         // retry-pending step whose sealed evidence permits another attempt is
         // a real resource wait: the same serial step is re-attempted under a
@@ -1537,7 +1547,11 @@ async fn run_subject_loop_owned(
     // Every error that stops the loop is a durable runtime fact the subject
     // can later read through errors.read. The journal write is
     // fail-soft: it never masks or replaces the original error.
-    if let Err(error) = &result {
+    // The resident supervisor owns one combined model outage fact, including
+    // Cancelled/NeverDispatched which surfaces here as an untyped error.
+    if let Err(error) = &result && (model_eligible() || retry_state_error.is_some()
+        || matches!(error, ShenkoError::Storage(_) | ShenkoError::Io(_) | ShenkoError::RuntimeAdmissionClosed { .. })
+        || matches!(error, ShenkoError::Protocol(p) if p.scope == shenko_types::error::ErrorScope::Writer)) {
         journal_subject_loop_error(&state, error, retry_state_error.as_ref());
     }
     // Keeping Arc<Inbox> in main must not leave a dead consumer accepting input.
@@ -2566,8 +2580,10 @@ async fn execute_step_with_hooks(
         // reused, so a spent, rejected or unknown request can never be
         // re-sent under its own name. The first attempt of a step uses the
         // identity sealed in S0.
-        let request_id = match step.state {
-            SubjectStepState::RetryPending => EntityId::new(),
+        let deferred = store.deferred_subject_arm(&step);
+        let request_id = match (step.state, deferred) {
+            (SubjectStepState::RetryPending, Some((request, _))) => request,
+            (SubjectStepState::RetryPending, None) => EntityId::new(),
             _ => step.active_request_id.unwrap_or(input.request_id),
         };
         // The send boundary in three reported parts: the admission that lets
@@ -2610,6 +2626,7 @@ async fn execute_step_with_hooks(
             attempt_id: store
                 .subject_request_attempt(request_id)?
                 .map(|attempt| attempt.attempt_id)
+                .or_else(|| deferred.map(|(_, attempt)| attempt))
                 .unwrap_or_else(EntityId::new),
             agent_id: state.agent_id,
             step_id,

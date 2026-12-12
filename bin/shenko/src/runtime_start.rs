@@ -183,8 +183,10 @@ pub(crate) async fn start(
         },
     };
     state.active_authority = Some(authority_runtime.clone());
-    authority_runtime.bind_model_health(Arc::clone(&model_health), runtime_instance);
+    // Take over the selected writer before enabling its new-work gate. No
+    // consumer exists yet and activation still validates the real Node stamp.
     authority_runtime.activate()?;
+    authority_runtime.bind_model_health(Arc::clone(&model_health), runtime_instance);
     if let Some(request_id) = pause_at_start {
         let boundary = store.pause_subject_at_start(agent_id, request_id)?;
         state.startup_pause_applied = true;
@@ -192,10 +194,6 @@ pub(crate) async fn start(
             "startup paused at a durable subject boundary; use runtime resume to continue");
     }
     let subject_inbox = Arc::new(shenko_subject::inbox::Inbox::new(1024));
-    // Establish recovery consumers BEFORE ResultRecorded can take fast S1.
-    store.start_subject_dispatcher()?;
-    store.settle_subject_memory()?;
-    store.reconcile_subject_publications()?;
     // Typed continuous-media services first: one durable revision
     // admission + the bound subject inbox event, plus the live runtime
     // behind the reserved slots (realtime sessions against configured
@@ -257,7 +255,6 @@ pub(crate) async fn start(
     let self_knowledge = installed.self_knowledge.clone();
     let handoff_participants = Arc::clone(&installed.handoff_participants);
     // Recovery belongs to the live runtime, never to capability discovery.
-    native_child.recover()?;
     installed.artifact_services.recover_on_boot()?;
     let _update_control = update_control::spawn_control(
         data_dir.clone(),
@@ -287,16 +284,8 @@ pub(crate) async fn start(
     let cognition = runtime_cognition::install(
         supervisor, &store, &data_dir, &native_child, &self_knowledge,
     ).await?;
-    let Some(consumers) = RuntimeConsumers::spawn(
-        &store, &native_child, agent_id,
-        model_profile.configured.then(|| subject_inbox.sender()),
-        &data_dir, &cancel, &host_stop,
-    ) else {
-        host_stop.wait().await?;
-        authority_runtime.request_shutdown();
-        return Ok(());
-    };
-    let consumer_cancel = &consumers.cancel;
+    let consumer_cancel = &tokio_util::sync::CancellationToken::new();
+    let _stop_consumers_on_exit = consumer_cancel.clone().drop_guard();
 
     let inference = runtime_inference::install(runtime_inference::InferenceInstall {
         supervisor,
@@ -324,15 +313,7 @@ pub(crate) async fn start(
             Ok(Some(services)) => services,
             stopped => {
                 cancel.cancel();
-                let result = stopped.map(|_| ());
-                return match consumers.stop().await {
-                    Ok(()) => result,
-                    Err(cleanup) => match result {
-                        Ok(()) => Err(cleanup),
-                        Err(error) => Err(error
-                            .context(format!("startup consumers also failed to stop: {cleanup}"))),
-                    },
-                };
+                return stopped.map(|_| ());
             }
         };
     // The hook graph is the runtime's own service: the subject and
@@ -348,9 +329,6 @@ pub(crate) async fn start(
         subject_inbox: &subject_inbox, self_knowledge: Some(&self_knowledge),
         consumer_cancel, config: channels,
     }).await?;
-    runtime_publications::spawn(
-        &channel_services.registry, &store, agent_id, consumer_cancel, &cancel,
-    );
 
     // Built after any connector-scoped handler install so the sealed
     // tool contract advertises exactly the installed definitions.
@@ -399,7 +377,13 @@ pub(crate) async fn start(
     let connector_failure = cancel.clone();
     let connector_stop = consumer_cancel.clone();
     tokio::spawn(async move { connector_stop.cancelled().await; connector_failure.cancel(); });
-    node_sync::observe(&data_dir, &store, runtime_instance, primary_fence.as_ref())?;
+    let Some(consumers) = RuntimeConsumers::start_replication(
+        state, &store, &data_dir, consumer_cancel, runtime_instance, agent_id,
+    )? else {
+        host_stop.wait().await?;
+        authority_runtime.request_shutdown();
+        return Ok(());
+    };
 
     // The configuration service installed with the native definitions:
     // discover/read/preview/apply over the durable config tables, the
@@ -438,6 +422,40 @@ pub(crate) async fn start(
     // Supervise the actual subject task, including panics. Stop claiming
     // availability before waiting for the current durable boundary.
     let live = ui.ws_state().live;
+    // Poll the same listener throughout startup recovery and live operation.
+    // A stop must join any in-flight blocking recovery before releasing Store.
+    let ui = ui.run();
+    tokio::pin!(ui);
+    let mut gate = crate::runtime_subject::ModelGate::new(model_health, runtime_instance);
+    {
+        let prepare = RuntimeConsumers::prepare(&store, &native_child, agent_id, &live, &mut gate, &cancel);
+        tokio::pin!(prepare);
+        let stopped = tokio::select! { biased;
+            _result = host_stop.wait() => {
+                if _result.is_ok() { authority_runtime.request_shutdown(); }
+                Some(_result)
+            }
+            _ = cancel.cancelled() => Some(Err(anyhow::anyhow!("runtime stopped during dispatcher recovery"))),
+            _result = &mut ui => Some(_result),
+            _result = &mut prepare => { _result?; None }
+        };
+        if let Some(result) = stopped {
+            cancel.cancel();
+            prepare.await?;
+            return result;
+        }
+    }
+    if !consumers.start_dispatcher(&store, &native_child, agent_id,
+        model_profile.configured.then(|| subject_inbox.sender()), crate::runtime_consumers::ConsumerControl {
+            runtime: &cancel, host: &host_stop, gate: &gate,
+        }) {
+        host_stop.wait().await?;
+        authority_runtime.request_shutdown();
+        return Ok(());
+    };
+    runtime_publications::spawn(
+        &channel_services.registry, &store, agent_id, consumer_cancel, &cancel, &gate,
+    );
     let subject_live = Arc::clone(&live);
     let cancel_subject = cancel.clone();
     let subject_store = Arc::clone(&store);
@@ -446,7 +464,7 @@ pub(crate) async fn start(
         let task = tokio::spawn(async move {
             let _subject_driver = subject_driver;
             crate::runtime_subject::supervise(make_subject, subject_store, agent_id,
-                context_registry, subject_live, cancel_subject).await
+                context_registry, subject_live, cancel_subject, gate).await
         });
         // The host stop latch and this ownership transfer share one admission
         // boundary. A stop during installation cannot certify prior recovery.
@@ -454,9 +472,12 @@ pub(crate) async fn start(
         task
     });
     let started = subject_task.is_some();
-    if started { info!("subject loop started"); }
+    let observation = if started {
+        info!("subject loop started");
+        node_sync::observe(&data_dir, &store, runtime_instance, primary_fence.as_ref())
+    } else { Ok(()) };
     let mut subject_finished = false;
-    let runtime_result: Result<()> = tokio::select! {
+    let runtime_result: Result<()> = if observation.is_err() { observation } else { tokio::select! {
         _result = async {
             match &mut subject_task {
                 Some(task) => task.await,
@@ -470,7 +491,7 @@ pub(crate) async fn start(
                 Ok(Ok(())) => Err(anyhow::anyhow!("subject stopped unexpectedly")),
             }
         }
-        _result = ui.run(), if started => _result,
+        _result = &mut ui, if started => _result,
         _result = host_stop.wait() => {
             match _result {
                 Ok(()) => {
@@ -482,7 +503,7 @@ pub(crate) async fn start(
             }
         }
         _ = cancel.cancelled() => Err(anyhow::anyhow!("runtime stopped after connector failure; reopen for recovery")),
-    };
+    } };
     live.set_wired(false);
     // Signal expected delivery shutdown before closing the receiver.
     // Durable consumers retain their separate settlement lifetime.
@@ -516,9 +537,8 @@ pub(crate) async fn start(
     }
     // S1 has settled or left a durable unresolved step. Do not drop the
     // consumers first. Their unfinished work remains queryable on reopen.
-    consumers.stop().await?;
     runtime_result?;
-    info!("subject and durable consumers settled; joining runtime services");
+    info!("subject settled; joining durable consumers and runtime services");
     Ok(())
 }
 

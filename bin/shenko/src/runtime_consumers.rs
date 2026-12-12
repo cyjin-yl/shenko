@@ -4,32 +4,82 @@ use std::{path::Path, sync::Arc};
 use anyhow::Result;
 
 use crate::{node_sync, runtime_host::HostStop};
+use crate::runtime_subject::ModelGate;
+use tokio_util::sync::CancellationToken;
+
+pub(crate) struct ConsumerControl<'a> {
+    pub(crate) runtime: &'a CancellationToken,
+    pub(crate) host: &'a HostStop,
+    pub(crate) gate: &'a ModelGate,
+}
 
 pub(crate) struct RuntimeConsumers {
-    pub(crate) cancel: tokio_util::sync::CancellationToken,
-    dispatcher_task: tokio::task::JoinHandle<Result<()>>,
+    cancel: CancellationToken,
+    dispatcher_task: Option<tokio::task::JoinHandle<Result<()>>>,
     replication_task: tokio::task::JoinHandle<()>,
     _stop_on_exit: tokio_util::sync::DropGuard,
 }
 
 impl RuntimeConsumers {
-    pub(crate) fn spawn(
+    /// Complete ownership transfer before either dispatcher or the subject
+    /// can run. An expiry during the pass leaves the UI and ingress alive.
+    pub(crate) async fn prepare(
+        store: &Arc<shenko_store::Store>, native: &Arc<shenko_subject::NativeChildService>,
+        agent: shenko_types::ids::EntityId, live: &shenko_ui::ws::LiveStatus,
+        gate: &mut ModelGate, cancel: &CancellationToken,
+    ) -> Result<()> {
+        loop {
+            gate.wait_until_eligible(store, agent, live, cancel).await?;
+            if cancel.is_cancelled() { return Ok(()); }
+            let store = Arc::clone(store);
+            let native = Arc::clone(native);
+            let result = tokio::task::spawn_blocking(move || -> Result<()> {
+                store.start_subject_dispatcher()?;
+                store.settle_subject_memory()?;
+                store.reconcile_subject_publications()?;
+                native.recover()?;
+                Ok(())
+            }).await?;
+            if !result.as_ref().is_err_and(|error| error.downcast_ref::<shenko_types::error::ShenkoError>()
+                .is_some_and(shenko_types::authority::is_model_evidence_fenced)) {
+                return result;
+            }
+        }
+    }
+
+    pub(crate) fn start_replication<'a>(
+        state: &'a mut crate::runtime_lifecycle::RuntimeState,
+        store: &Arc<shenko_store::Store>, data_dir: &Path, cancel: &CancellationToken,
+        runtime: shenko_types::ids::EntityId, agent: shenko_types::ids::EntityId,
+    ) -> Result<Option<&'a mut Self>> {
+        let Some(consumers) = state.host_stop.start_if_running(|| Self {
+            cancel: cancel.clone(), dispatcher_task: None,
+            replication_task: node_sync::spawn_runtime(store.clone(), data_dir.to_path_buf(), cancel.clone()),
+            _stop_on_exit: cancel.clone().drop_guard(),
+        }) else { return Ok(None) };
+        // Lifecycle takes ownership before any fallible observation.
+        state.consumers = Some(consumers);
+        node_sync::open_node(data_dir, store)?.observe_runtime_roles(runtime,
+            vec![shenko_node::NodeRole::Replica], Some(agent),
+            "replication started; dispatcher recovery and subject startup pending".into(), None)?;
+        Ok(state.consumers.as_mut())
+    }
+
+    pub(crate) fn start_dispatcher(
+        &mut self,
         store: &Arc<shenko_store::Store>,
         native_child: &Arc<shenko_subject::NativeChildService>,
         agent_id: shenko_types::ids::EntityId,
         dispatch_results: Option<tokio::sync::mpsc::Sender<shenko_types::inbox::InboxEvent>>,
-        data_dir: &Path,
-        cancel: &tokio_util::sync::CancellationToken,
-        host_stop: &HostStop,
-    ) -> Option<Self> {
-        // Only transfer task ownership under the host admission guard. This
-        // closure performs no synchronous Store/Node work; those operations
-        // belong to the spawned futures. A stopped host admits neither task.
-        host_stop.start_if_running(|| {
-            let consumer_cancel = tokio_util::sync::CancellationToken::new();
+        control: ConsumerControl<'_>,
+    ) -> bool {
+        let ConsumerControl { runtime: cancel, host, gate } = control;
+        host.start_if_running(|| {
+            let health = gate.health.clone();
+            let runtime = gate.runtime;
             let dispatch_store = Arc::clone(store);
             let dispatch_native = Arc::clone(native_child);
-            let dispatch_stop = consumer_cancel.clone();
+            let dispatch_stop = self.cancel.clone();
             let dispatch_subject_stopping = cancel.clone();
             let failure_cancel = cancel.clone();
             let dispatcher_task = tokio::spawn(async move {
@@ -40,30 +90,29 @@ impl RuntimeConsumers {
                     dispatch_results,
                     dispatch_subject_stopping,
                     dispatch_stop,
+                    move || health.is_eligible(runtime),
                 ).await;
                 if result.is_err() { failure_cancel.cancel(); }
                 result
             });
-            let _consumer_stop_on_exit = consumer_cancel.clone().drop_guard();
-            let replication_task = node_sync::spawn_runtime(
-                Arc::clone(store), data_dir.to_path_buf(), consumer_cancel.clone(),
-            );
-            Self { cancel: consumer_cancel, dispatcher_task, replication_task, _stop_on_exit: _consumer_stop_on_exit }
-        })
+            self.dispatcher_task = Some(dispatcher_task);
+        }).is_some()
     }
 
     pub(crate) async fn stop(self) -> Result<()> {
-        let Self { cancel: consumer_cancel, mut dispatcher_task, mut replication_task, _stop_on_exit } = self;
+        let Self { cancel: consumer_cancel, dispatcher_task, mut replication_task, _stop_on_exit } = self;
         consumer_cancel.cancel();
         // A diagnostic deadline does not end either writer. Keep the actual
         // handles and join both even when the other consumer returned an error.
-        let dispatcher = match tokio::time::timeout(std::time::Duration::from_secs(2), &mut dispatcher_task).await {
-            Ok(joined) => joined,
-            Err(_) => {
-                tracing::warn!("dispatcher stop pending after 2s; waiting for its actual writer to finish");
-                dispatcher_task.await
-            }
-        }.map_err(anyhow::Error::from).and_then(std::convert::identity);
+        let dispatcher = if let Some(mut dispatcher_task) = dispatcher_task {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), &mut dispatcher_task).await {
+                Ok(joined) => joined,
+                Err(_) => {
+                    tracing::warn!("dispatcher stop pending after 2s; waiting for its actual writer to finish");
+                    dispatcher_task.await
+                }
+            }.map_err(anyhow::Error::from).and_then(std::convert::identity)
+        } else { Ok(()) };
         let replication = match tokio::time::timeout(std::time::Duration::from_secs(2), &mut replication_task).await {
             Ok(joined) => joined,
             Err(_) => {

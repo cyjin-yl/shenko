@@ -646,7 +646,15 @@ impl Store {
         let mut next = step;
         next.retry_reason_ref = Some(evidence_ref);
         next.record_revision = RecordRevision(expected_revision.0 + 1);
-        self.upsert_step(&next, head, expected_revision)?;
+        if matches!(new_evidence.fact, shenko_types::subject::InferenceRetryFact::OperatorReconciled { .. }) {
+            let authority = self.reserve_operator_reconciliation()?;
+            authority.with_mutation(&self.ledger,
+                || self.try_upsert_step(&next, head, expected_revision, None, None, &authority),
+                |e| matches!(e, ShenkoError::Storage(_)),
+            )?;
+        } else {
+            self.upsert_step(&next, head, expected_revision)?;
+        }
         Ok(next)
     }
 
@@ -710,8 +718,7 @@ impl Store {
             return Err(ShenkoError::conflict("retry requires a new identity and conclusive evidence for the original request"));
         }
         let authority = self.reserve_admission(expected_head, crate::authority::AdmissionPosition {
-            key: format!("step/{}/request-after/{}", step.step_id,
-                previous.active_request_id.unwrap_or_else(EntityId::nil)),
+            key: crate::authority::request_position(&previous), arm_request_id: Some(attempt.request_id),
             aliases: vec![format!("step/{}/revision/{}", step.step_id, previous.record_revision.0)],
             attempt_id: Some(attempt.attempt_id), expected_steps: vec![previous], ..Default::default()
         },

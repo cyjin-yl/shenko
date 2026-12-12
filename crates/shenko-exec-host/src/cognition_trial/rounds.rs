@@ -526,6 +526,7 @@ pub async fn run_sandbox_rounds<R: SandboxRuntime>(
             Some(inbox.sender()),
             subject_stopping.clone(),
             dispatcher_cancel.clone(),
+            || true,
         )));
 
         let mut cursor: (u64, Option<EntityId>) = (0, None);
