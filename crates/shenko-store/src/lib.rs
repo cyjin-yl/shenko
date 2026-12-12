@@ -6,7 +6,9 @@ pub mod store;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 pub mod authority;
-mod timing;
+/// Wall-time observations of Store work and of the subject phases that drive
+/// it. Diagnostics only: bounded, non-durable, and free when disabled.
+pub mod timing;
 mod control_recovery;
 mod control_transition;
 mod dispatch_transition;
