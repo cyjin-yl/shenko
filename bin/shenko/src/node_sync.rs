@@ -438,6 +438,22 @@ fn write_transfer<W: Write>(
     Ok(receipt)
 }
 
+fn write_peer_transfer(
+    writer: impl Write,
+    header: &[u8],
+    export: &CognitionExport,
+    store: &Store,
+    peer: EntityId,
+    pass: &ReplicationPass,
+) -> Result<CognitionReceipt> {
+    pass.check()?;
+    let sent = write_transfer(writer, header, export)?;
+    // The exchange holds the effect lock until this writer joins. Finish
+    // recording the flushed send even on cancellation. ACK admission is separate.
+    store.note_cognition_export(peer, &sent)?;
+    Ok(sent)
+}
+
 fn receive<R: Read>(
     reader: R,
     data_dir: &Path,
@@ -1731,15 +1747,11 @@ fn push_all(
                 );
             }
             let export = store.export_cognition_with_gate(&peer_options, gate)?;
-            let (sent, response) = pass.effect(|| exchange(peer, "receive", cancel, |writer| {
-                pass.check()?;
-                let sent = write_transfer(writer, header, &export)?;
-                // The exchange still holds the retirement fence. A flushed
-                // archive is an export even if the peer's reply is lost.
-                pass.check()?;
-                store.note_cognition_export(peer.node_id, &sent)?;
-                Ok(sent)
-            }))?;
+            let (sent, response) = pass.effect(|| {
+                exchange(peer, "receive", cancel, |writer| {
+                    write_peer_transfer(writer, header, &export, store, peer.node_id, pass)
+                })
+            })?;
             let received: Receipt =
                 serde_json::from_slice(&response).context("decode peer verification receipt")?;
             pass.effect(|| confirm(store, &mut node, peer, &received, &sent, units))?;

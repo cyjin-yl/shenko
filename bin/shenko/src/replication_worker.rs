@@ -125,6 +125,75 @@ mod tests {
     use crate::{node_sync, runtime_host::RuntimeHost};
     use shenko_types::ids::EntityId;
 
+    #[test]
+    fn flushed_export_survives_cancellation_before_bookkeeping() -> Result<()> {
+        use std::io::{self, Write};
+
+        // write_transfer owns this writer until its final flush succeeds.
+        // Cancel at return, after both archive and framing have been flushed.
+        struct CancelAfterFlush<'a> {
+            bytes: &'a mut Vec<u8>,
+            cancel: &'a CancellationToken,
+            flushed: bool,
+        }
+        impl Write for CancelAfterFlush<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.flushed = false;
+                self.bytes.write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.bytes.flush()?;
+                self.flushed = true;
+                Ok(())
+            }
+        }
+        impl Drop for CancelAfterFlush<'_> {
+            fn drop(&mut self) {
+                if self.flushed {
+                    self.cancel.cancel();
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("shenko-flushed-{}", EntityId::new()));
+        std::fs::create_dir(&dir)?;
+        let open = || Store::open(dir.join("shenko.db"), dir.join("cas"));
+        let store = open()?;
+        let options = node_sync::cognition_report_options(&dir);
+        let (header, _) = node_sync::header(&mut node_sync::open_node(&dir, &store)?)?;
+        let export = store.export_cognition(&options)?;
+        let peer = EntityId::new();
+        let pass = ReplicationPass::default();
+        let mut bytes = Vec::new();
+        let writer = CancelAfterFlush {
+            bytes: &mut bytes,
+            cancel: &pass.cancel,
+            flushed: false,
+        };
+        let sent = pass.effect(|| {
+            node_sync::write_peer_transfer(writer, &header, &export, &store, peer, &pass)
+        });
+        assert!(pass.cancel.is_cancelled() && !bytes.is_empty());
+        let mut next = Vec::new();
+        assert!(
+            node_sync::write_peer_transfer(&mut next, &header, &export, &store, peer, &pass).is_err()
+        );
+        assert!(next.is_empty());
+        drop(store);
+        let states = open()?.cognition_peer_statuses(&options)?;
+        let state = states
+            .iter()
+            .find(|state| state.peer_id == peer)
+            .context("flushed transfer missing after cancellation and reopen")?;
+        let receipt = sent?;
+        assert_eq!(state.exported_fingerprint.as_ref(), Some(&receipt.fingerprint));
+        assert_eq!(state.exported_high_water, Some(receipt.high_water));
+        assert!(state.unverified_transfer && !state.verified_recoverable);
+        assert!(state.acked_fingerprint.is_none() && state.acked_high_water.is_none());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn late_reader_cannot_publish_or_record_export_after_replacement() -> Result<()> {
         let mut host = RuntimeHost::new(false)?;
