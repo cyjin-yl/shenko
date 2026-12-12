@@ -1670,14 +1670,14 @@ fn push_all(
     // each traversal of it gets a fresh budget window, so one gate serves the
     // whole pass. On-demand CLI sync keeps the historical unbounded behavior.
     let cancelled = || cancel.is_cancelled();
-    let gate = budgeted
+    let owned_gate = budgeted
         .then(|| {
             shenko_store::roots::ClosureGate::new(
                 Some(&cancelled as &dyn Fn() -> bool),
                 Some(closure_budget()),
             )
         })
-        .as_ref();
+    let gate = owned_gate.as_ref();
     // The runtime producer: this loop is what `shenko start` runs every tick
     // and what `shenko sync push` runs on demand, so the report a peer reads is
     // always one this installation actually computed from its Store.
