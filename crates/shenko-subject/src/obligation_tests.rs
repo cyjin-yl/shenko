@@ -1163,6 +1163,53 @@ async fn obligation_dispatcher_rejects_invalid_settlement_lineage() -> anyhow::R
 }
 
 #[tokio::test]
+async fn obligation_dispatcher_rejects_detached_first_step() -> anyhow::Result<()> {
+    assert_detached_settlement_rejected(
+        "UPDATE subject_steps SET data=json_set(data,'$.expected_parent_commit',json_extract(data,'$.commit_ref'))
+         WHERE step_id=(SELECT step_id FROM subject_intents WHERE contract='subject/obligation-terminal/1')",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn obligation_dispatcher_rejects_detached_creation_position() -> anyhow::Result<()> {
+    // Both positions are within the frozen prefix. Only step 1 created the obligation.
+    assert_detached_settlement_rejected(
+        "UPDATE subject_steps SET data=json_set(data,'$.step_no',2)
+         WHERE step_id=(SELECT step_id FROM subject_obligations)",
+    )
+    .await
+}
+
+async fn assert_detached_settlement_rejected(corrupt: &str) -> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    let mut parent = state(store.clone(), agent)?;
+    commit_output(
+        &store,
+        &mut parent,
+        1,
+        &[],
+        r#"[obligation] {"description":"check the result"}"#,
+    )
+    .await;
+    commit_output(&store, &mut parent, 2, &[], "ordinary step").await;
+    let id = store.open_subject_obligations(agent)?[0].obligation_id;
+    store.fork_subject_branch(&parent.head, BranchId::new(), "recovery")?;
+    let mut child = state(store.clone(), agent)?;
+    commit_output(&store, &mut child, 1, &[], &terminal(id, "completed")).await;
+    store.start_subject_dispatcher()?;
+    let receipts = terminal_receipts(&store);
+    assert_eq!(receipts.len(), 1);
+    let conn = rusqlite::Connection::open(dir.join("store.db"))?;
+    assert_eq!(conn.execute(corrupt, [])?, 1);
+    let before = store.current_commit_seq()?;
+    assert!(store.start_subject_dispatcher().is_err(), "accepted detached settlement");
+    assert_eq!(store.current_commit_seq()?, before);
+    assert_eq!(terminal_receipts(&store), receipts);
+    Ok(())
+}
+
+#[tokio::test]
 async fn obligation_incomplete_archives_publish_no_files_facts_or_baselines() {
     for defect in [
         "missing_result",

@@ -1011,9 +1011,8 @@ impl Store {
                 .context("obligation creation step is absent")?;
             let creator: SubjectStep = serde_json::from_str(creator_row.value("data").context("creation step body missing")?)?;
             let decision_ref: ObjectRef = serde_json::from_str(row.value("decision_ref").context("creation decision missing")?)?;
-            ensure!(creator.state == SubjectStepState::Committed
-                && creator.step_id.to_string() == creator_row.key
-                && creator.commit_ref.context("creation commit missing")?.seq.0.to_string() == row.value("created_seq").unwrap_or_default(),
+            validate_obligation_step(creator_row, &creator)?;
+            ensure!(creator.commit_ref.context("creation commit missing")?.seq.0.to_string() == row.value("created_seq").unwrap_or_default(),
                 "obligation creation provenance differs from its committed step");
             let original = self.obligation_object_bytes(&decision_ref)?;
             let decision: StepDecision = if creator.decision_ref.as_ref() == Some(&decision_ref) {
@@ -1063,6 +1062,8 @@ impl Store {
         } else {
             HashMap::new()
         };
+        // Many settlements can share a frozen prefix in this transaction.
+        let mut checked_forks = HashSet::new();
         let mut applied: HashMap<String, (ObligationTerminalState, BranchId, u64)> = HashMap::new();
         let mut rejected = Vec::new();
         let mut bound_intents = HashSet::new();
@@ -1105,6 +1106,7 @@ impl Store {
             }
             let requests = obligation_requests(&decision)?;
             if requests.is_empty() { continue; }
+            validate_obligation_step(step_row, &step)?;
             // Which decision schemas this build still admits is decided in
             // one place (`ADMITTED_DECISION_SCHEMA_VERSIONS`): a reader that
             // pins one version silently refuses every obligation the subject
@@ -1116,7 +1118,6 @@ impl Store {
             ensure!(crate::channel::ADMITTED_DECISION_SCHEMA_VERSIONS.contains(&decision.schema_version)
                 && decision.output.schema_version == crate::channel::output_schema_for(&decision.input_plan_ref)
                 && decision.step_id == step.step_id && decision.output.step_id == step.step_id
-                && step.step_id.to_string() == step_row.key
                 && decision.output.raw_ref == step.model_result_ref.clone().context("terminal step result missing")?
                 && decision.model_result_ref == step.model_result_ref
                 && Some(&decision.input_plan_ref) == step.input_plan_ref.as_ref(),
@@ -1130,7 +1131,8 @@ impl Store {
                 let target = change.obligation_id.to_string();
                 let projection = projections.get(target.as_str()).context("terminal policy has no obligation projection")?;
                 let (body, creator) = bodies.get(target.as_str()).context("terminal target has no creation body")?;
-                ensure!(lineage_precedes(&forks, (&creator.branch_id, creator.step_no), (&step.branch_id, step.step_no))?,
+                ensure!(lineage_precedes(&forks, &steps, &mut checked_forks,
+                    (&creator.branch_id, creator.step_no), (&step.branch_id, step.step_no))?,
                     "terminal target is not an earlier obligation of this subject");
                 let snapshot = sealed.iter().find(|item| item.obligation_id == change.obligation_id)
                     .context("terminal target is absent from its actual S0")?;
@@ -1174,7 +1176,8 @@ impl Store {
         for (id, state, branch, step_no) in rejected {
             let (applied_state, applied_branch, applied_step) = applied.get(&id)
                 .context("rejected terminal request lacks the earlier applied terminal fact")?;
-            ensure!(*applied_state == state && lineage_precedes(&forks, (applied_branch, *applied_step), (&branch, step_no))?,
+            ensure!(*applied_state == state && lineage_precedes(&forks, &steps, &mut checked_forks,
+                (applied_branch, *applied_step), (&branch, step_no))?,
                 "rejected terminal request lacks the earlier applied terminal fact");
         }
         for intent in intents.values().filter(|intent| intent.value("contract") == Some(OBLIGATION_TERMINAL_CONTRACT)
@@ -1198,11 +1201,22 @@ impl Store {
     }
 }
 
+fn validate_obligation_step(row: &crate::cognition_archive::CognitionRow, step: &SubjectStep) -> anyhow::Result<()> {
+    crate::subject_branches::validate_step_identity(row, step)?;
+    anyhow::ensure!(step.state == shenko_types::subject::SubjectStepState::Committed
+        && row.value("state") == Some("committed")
+        && row.value("step_no").and_then(|value| value.parse::<u64>().ok()) == Some(step.step_no),
+        "obligation step position or committed state differs from its row");
+    Ok(())
+}
+
 /// Whether `earlier` lies before `later` on `later`'s branch lineage: on the
 /// same branch at a lower step, or on an ancestor branch at or before the
 /// step that branch was forked at.
 fn lineage_precedes(
     forks: &std::collections::HashMap<EntityId, crate::subject_branches::SubjectBranchFork>,
+    steps: &std::collections::HashMap<&str, &crate::cognition_archive::CognitionRow>,
+    checked_forks: &mut HashSet<EntityId>,
     earlier: (&BranchId, u64),
     later: (&BranchId, u64),
 ) -> anyhow::Result<bool> {
@@ -1212,6 +1226,9 @@ fn lineage_precedes(
     let mut visited = HashSet::new();
     while let Some(fork) = forks.get(&branch) {
         anyhow::ensure!(visited.insert(branch), "cyclic subject branch ancestry");
+        if checked_forks.insert(branch) {
+            fork.validate_steps(steps)?;
+        }
         branch = EntityId(fork.parent_head.branch_id.0);
         if branch == target { return Ok(earlier.1 <= fork.parent_head.committed_step_no); }
     }
