@@ -1669,7 +1669,7 @@ fn push_all(
     // wall-clock budget caps a runaway one. The gate is created per pass but
     // each traversal of it gets a fresh budget window, so one gate serves the
     // whole pass. On-demand CLI sync keeps the historical unbounded behavior.
-    let cancelled = |_| cancel.is_cancelled();
+    let cancelled = || cancel.is_cancelled();
     let gate = budgeted
         .then(|| {
             shenko_store::roots::ClosureGate::new(
