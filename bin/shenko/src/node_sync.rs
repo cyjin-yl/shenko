@@ -1733,9 +1733,13 @@ fn push_all(
             let export = store.export_cognition_with_gate(&peer_options, gate)?;
             let (sent, response) = pass.effect(|| exchange(peer, "receive", cancel, |writer| {
                 pass.check()?;
-                write_transfer(writer, header, &export)
+                let sent = write_transfer(writer, header, &export)?;
+                // The exchange still holds the retirement fence. A flushed
+                // archive is an export even if the peer's reply is lost.
+                pass.check()?;
+                store.note_cognition_export(peer.node_id, &sent)?;
+                Ok(sent)
             }))?;
-            pass.effect(|| store.note_cognition_export(peer.node_id, &sent))?;
             let received: Receipt =
                 serde_json::from_slice(&response).context("decode peer verification receipt")?;
             pass.effect(|| confirm(store, &mut node, peer, &received, &sent, units))?;
