@@ -188,7 +188,19 @@ impl Store {
     /// incomplete and cannot be claimed recoverable.
     pub fn export_cognition(&self, options: &CognitionSnapshotOptions) -> Result<CognitionExport> {
         let publication = Arc::new(crate::timing::measure("snapshot.cas_publication_wait", || self.ledger.acquire_cas_publication())?);
-        self.export_cognition_owned(options, publication, None)
+        self.export_cognition_owned(options, publication, None, None)
+    }
+
+    /// [`Store::export_cognition`] with an optional cancellation/deadline gate
+    /// on the CAS closure traversal. A gated stop returns `Err` before any
+    /// publication is recorded; the caller keeps its shared CAS lease.
+    pub fn export_cognition_with_gate(
+        &self,
+        options: &CognitionSnapshotOptions,
+        gate: Option<&crate::roots::ClosureGate<'_>>,
+    ) -> Result<CognitionExport> {
+        let publication = Arc::new(crate::timing::measure("snapshot.cas_publication_wait", || self.ledger.acquire_cas_publication())?);
+        self.export_cognition_owned(options, publication, None, gate)
     }
 
     /// The caller acquires publication before its original physical permit.
@@ -197,7 +209,7 @@ impl Store {
         publication: &StorePublication,
         permit: Option<&shenko_types::installation::InstallationPermit>) -> Result<CognitionExport> {
         let publication = publication.retain_cas(&self.cas)?;
-        self.export_cognition_owned(options, publication, permit)
+        self.export_cognition_owned(options, publication, permit, None)
     }
 
     pub(crate) fn export_cognition_for_control(
@@ -207,13 +219,14 @@ impl Store {
         let publication = Arc::new(crate::timing::measure("snapshot.cas_publication_wait", || {
             self.ledger.acquire_cas_publication()
         })?);
-        self.export_cognition_owned_with_roots(options, publication, None)
+        self.export_cognition_owned_with_roots(options, publication, None, None)
     }
 
     fn export_cognition_owned(&self, options: &CognitionSnapshotOptions,
         publication: Arc<crate::roots::CasWriteLease>,
-        permit: Option<&shenko_types::installation::InstallationPermit>) -> Result<CognitionExport> {
-        Ok(self.export_cognition_owned_with_roots(options, publication, permit)?.0)
+        permit: Option<&shenko_types::installation::InstallationPermit>,
+        gate: Option<&crate::roots::ClosureGate<'_>>) -> Result<CognitionExport> {
+        Ok(self.export_cognition_owned_with_roots(options, publication, permit, gate)?.0)
     }
 
     fn export_cognition_owned_with_roots(
@@ -221,8 +234,9 @@ impl Store {
         options: &CognitionSnapshotOptions,
         publication: Arc<crate::roots::CasWriteLease>,
         permit: Option<&shenko_types::installation::InstallationPermit>,
+        gate: Option<&crate::roots::ClosureGate<'_>>,
     ) -> Result<(CognitionExport, Vec<ObjectRef>, Vec<Digest>)> {
-        let collected = self.collect_snapshot(options, true, true, permit)?;
+        let collected = self.collect_snapshot(options, true, true, permit, gate)?;
         let fingerprint = fingerprint_of(&collected);
         let source_snapshot_seq = collected
             .snapshot_seq
@@ -308,7 +322,32 @@ impl Store {
             return Ok((memo.fingerprint.clone(), memo.high_water));
         }
         let computed_at = std::time::Instant::now();
-        let collected = self.collect_snapshot(options, false, false, None)?;
+        let collected = self.collect_snapshot(options, false, false, None, None)?;
+        let fingerprint = fingerprint_of(&collected);
+        let high_water = collected.high_water;
+        *self.cognition_fingerprint_memo.lock() =
+            Some(FingerprintMemo { stamp, computed_at, fingerprint: fingerprint.clone(), high_water });
+        Ok((fingerprint, high_water))
+    }
+
+    /// [`Store::cognition_fingerprint`] with an optional cancellation/deadline
+    /// gate on the CAS closure traversal. A gated stop returns `Err` and
+    /// leaves the fingerprint memo untouched, so the next call recomputes.
+    pub fn cognition_fingerprint_with_gate(
+        &self,
+        options: &CognitionSnapshotOptions,
+        gate: Option<&crate::roots::ClosureGate<'_>>,
+    ) -> Result<(Digest, LedgerSeq)> {
+        let _publication = self.ledger.acquire_cas_publication()?;
+        // Taken before collecting: a change after this point differs next time.
+        let stamp = self.fingerprint_stamp(options)?;
+        if let Some(memo) = self.cognition_fingerprint_memo.lock().as_ref()
+            .filter(|memo| memo.stamp == stamp && memo.computed_at.elapsed() < FINGERPRINT_MEMO_MAX_AGE)
+        {
+            return Ok((memo.fingerprint.clone(), memo.high_water));
+        }
+        let computed_at = std::time::Instant::now();
+        let collected = self.collect_snapshot(options, false, false, None, gate)?;
         let fingerprint = fingerprint_of(&collected);
         let high_water = collected.high_water;
         *self.cognition_fingerprint_memo.lock() =
@@ -343,6 +382,7 @@ impl Store {
         allocate_order: bool,
         archive: bool,
         permit: Option<&shenko_types::installation::InstallationPermit>,
+        gate: Option<&crate::roots::ClosureGate<'_>>,
     ) -> Result<Collected> {
         let (rows, derivatives, agent_id, high_water, snapshot_seq) =
             crate::timing::measure("snapshot.rows", || self.snapshot_rows(allocate_order, options.local_boundary_preserved, permit))?;
@@ -354,7 +394,7 @@ impl Store {
                     row, epoch, historical_commit_seq,
                 ))
             });
-        let (objects, missing) = crate::timing::measure("snapshot.closure", || self.collect_closure(&roots))?;
+        let (objects, missing) = crate::timing::measure("snapshot.closure", || self.collect_closure_gated(&roots, gate))?;
 
         let mut files: Vec<(CognitionFileDescriptor, PathBuf)> = Vec::new();
         let retired_roots = if options.memory_root.is_some() || !options.workspace_roots.is_empty() {

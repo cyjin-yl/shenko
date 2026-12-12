@@ -713,9 +713,11 @@ pub(crate) fn object_closure_with_limits(
     roots: Vec<ObjectRef>,
     max_objects: usize,
     max_bytes: u64,
+    gate: ClosureGate<'_>,
     on_verified: impl FnMut(&ObjectRef, bool),
 ) -> Result<RootObjects> {
     let mut budget = ClosureBudget {
+        gate,
         limits: if max_objects == usize::MAX && max_bytes == u64::MAX { None } else { Some((max_objects, max_bytes)) },
         ..Default::default()
     };
@@ -727,6 +729,7 @@ pub(crate) fn object_closure_with_limits(
         on_verified,
     );
     if let Some(error) = budget.error { bail!(error); }
+    if let Some(stop) = budget.stopped { bail!(stop.message()); }
     Ok(closure)
 }
 
@@ -775,15 +778,17 @@ pub(crate) fn object_closure_increment_with_limits(
 }
 
 #[derive(Default)]
-struct ClosureBudget {
+struct ClosureBudget<'g> {
+    gate: ClosureGate<'g>,
     limits: Option<(usize, u64)>,
     objects: BTreeMap<Digest, u64>,
     typed_objects: BTreeSet<shenko_types::native_evidence::NativeEvidenceObjectIdentity>,
     bytes: u64,
     error: Option<&'static str>,
+    stopped: Option<ClosureStop>,
 }
 
-impl ClosureBudget {
+impl ClosureBudget<'_> {
     fn admit_typed(&mut self, object: &ObjectRef) -> bool {
         let Some((max_objects, _)) = self.limits else { return true; };
         let identity = shenko_types::native_evidence::NativeEvidenceObjectIdentity::from(object);
@@ -823,6 +828,71 @@ impl ClosureBudget {
 
 }
 
+/// Why a closure traversal stopped before exhausting its queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClosureStop {
+    /// The caller's cancellation predicate fired between objects.
+    Cancelled,
+    /// The per-traversal wall-clock budget elapsed.
+    WallClockBudget,
+}
+
+impl ClosureStop {
+    fn message(self) -> &'static str {
+        match self {
+            ClosureStop::Cancelled => "CAS closure cancelled before completion",
+            ClosureStop::WallClockBudget => "CAS closure wall-clock budget exceeded",
+        }
+    }
+}
+
+/// An optional stop condition for a closure traversal, checked between
+/// objects. [`ClosureGate::default`] is the historical unbounded traversal:
+/// no predicate, no budget, identical behavior.
+#[derive(Clone, Copy, Default)]
+pub struct ClosureGate<'g> {
+    cancel: Option<&'g (dyn Fn() -> bool + 'g)>,
+    /// Wall-clock budget for one traversal, measured from when that traversal
+    /// starts; every traversal of the same gate gets a fresh window.
+    budget: Option<Duration>,
+}
+
+impl<'g> ClosureGate<'g> {
+    /// `cancel` is polled between objects; `budget` bounds one traversal's
+    /// wall-clock duration. Both are optional.
+    pub fn new(cancel: Option<&'g (dyn Fn() -> bool + 'g)>, budget: Option<Duration>) -> Self {
+        Self { cancel, budget }
+    }
+
+    fn stopped(&self, started: Instant) -> Option<ClosureStop> {
+        if self.cancel.is_some_and(|cancel| cancel()) {
+            return Some(ClosureStop::Cancelled);
+        }
+        if self.budget.is_some_and(|budget| started.elapsed() >= budget) {
+            return Some(ClosureStop::WallClockBudget);
+        }
+        None
+    }
+}
+
+/// A `Read` adapter folding every byte into an incremental BLAKE3 state and
+/// counting what was read, so a closure can verify an object through one
+/// streaming pass instead of a whole-object allocation.
+struct CountedHashReader<'h> {
+    inner: fs::File,
+    hasher: &'h mut blake3::Hasher,
+    bytes: u64,
+}
+
+impl std::io::Read for CountedHashReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        self.hasher.update(&buf[..read]);
+        self.bytes += read as u64;
+        Ok(read)
+    }
+}
+
 #[derive(Default)]
 struct ClosureVisitOptions<'a> {
     predecessors: Option<&'a BTreeSet<shenko_types::native_evidence::NativeEvidenceObjectIdentity>>,
@@ -838,7 +908,7 @@ struct ClosureVisitOptions<'a> {
 fn object_closure_visit(
     cas: &ContentStore,
     roots: Vec<ObjectRef>,
-    budget: &mut ClosureBudget,
+    budget: &mut ClosureBudget<'_>,
     options: ClosureVisitOptions<'_>,
     mut on_verified: impl FnMut(&ObjectRef, bool),
 ) -> RootObjects {
@@ -853,6 +923,7 @@ fn object_closure_visit(
     let held = |digest: &Digest| bytes_held.is_some_and(|held| held.contains(digest));
     let mut out = RootObjects::default();
     if !exact_aliases && !budget.queue(roots.len()) { return out; }
+    let started = Instant::now();
     // A later declared schema can reveal more roots than an earlier opaque
     // or generic JSON alias. Cache integrity and expansion authority separately.
     let mut verified: HashMap<Digest, (u64, u8)> = HashMap::new();
@@ -860,6 +931,10 @@ fn object_closure_visit(
     let mut seen_bare: HashSet<Digest> = HashSet::new();
     let mut queue: VecDeque<ObjectRef> = roots.into_iter().collect();
     while let Some(object) = queue.pop_front() {
+        if let Some(stop) = budget.gate.stopped(started) {
+            budget.stopped = Some(stop);
+            break;
+        }
         if exact_aliases {
             let identity = shenko_types::native_evidence::NativeEvidenceObjectIdentity::from(&object);
             if predecessors.is_some_and(|base| base.contains(&identity))
@@ -914,14 +989,37 @@ fn object_closure_visit(
             verified.insert(object.digest, (object.bytes, 0));
             continue;
         }
-        let bytes = match cas.read_object(&object.digest) {
-            Ok(bytes) if bytes.len() as u64 == object.bytes
-                && Digest::blake3(&bytes) == object.digest => bytes,
-            _ => {
-                out.missing.insert(object.digest);
-                continue;
+        // Generic JSON is the largest class in most closures. When no caller
+        // retains its bytes, verify integrity and discover references through
+        // one hashing reader: chunked reads with an incremental BLAKE3 state,
+        // never a whole-object allocation.
+        let retaining = bytes_out.as_deref().is_some_and(|_| !held(&object.digest));
+        let mut nested: Vec<ObjectRef> = Vec::new();
+        let mut external: Vec<Digest> = Vec::new();
+        let mut scanned_bytes = None;
+        let integrity = if expansion == 1 && !retaining {
+            let mut hasher = blake3::Hasher::new();
+            let counted = match cas.open_retained_object(&object.digest) {
+                Ok(file) => {
+                    let mut reader = CountedHashReader { inner: file, hasher: &mut hasher, bytes: 0 };
+                    crate::cognition::collect_references_from_json_stream(&mut reader, &mut nested, &mut external);
+                    Some(reader.bytes)
+                }
+                Err(_) => None,
+            };
+            counted.is_some_and(|counted| counted == object.bytes)
+                && Digest(format!("blake3:{}", hasher.finalize().to_hex())) == object.digest
+        } else {
+            match cas.read_object(&object.digest) {
+                Ok(bytes) if bytes.len() as u64 == object.bytes
+                    && Digest::blake3(&bytes) == object.digest => { scanned_bytes = Some(bytes); true }
+                _ => false,
             }
         };
+        if !integrity {
+            out.missing.insert(object.digest);
+            continue;
+        }
         if expansion == 1 {
             // Generic JSON labels permit reference discovery; byte integrity is
             // sufficient when that reading fails. Use the zero-DOM streaming
@@ -932,9 +1030,9 @@ fn object_closure_visit(
             let already_json = if exact_aliases { entry.1 & 1 != 0 } else { entry.1 != 0 };
             entry.1 |= 1;
             if !already_json {
-                let mut nested: Vec<ObjectRef> = Vec::new();
-                let mut external: Vec<Digest> = Vec::new();
-                crate::cognition::collect_references_from_json_slice(&bytes, &mut nested, &mut external);
+                if let Some(bytes) = &scanned_bytes {
+                    crate::cognition::collect_references_from_json_slice(bytes, &mut nested, &mut external);
+                }
                 if dedup_queue {
                     for child in nested {
                         let child_exp = expansion_of(&child);
@@ -969,10 +1067,11 @@ fn object_closure_visit(
                 }
             }
             if let Some(retained) = bytes_out.as_deref_mut().filter(|_| !held(&object.digest)) {
-                retained.entry(object.digest).or_insert(bytes);
+                retained.entry(object.digest).or_insert(scanned_bytes.unwrap_or_default());
             }
             continue;
         }
+        let bytes = scanned_bytes.unwrap_or_default();
         // Declared recovery schemas require decodable content before their
         // closure can be certified.
         let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {

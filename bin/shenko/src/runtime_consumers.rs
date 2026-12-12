@@ -64,11 +64,34 @@ impl RuntimeConsumers {
                 dispatcher_task.await
             }
         }.map_err(anyhow::Error::from).and_then(std::convert::identity);
-        let replication = match tokio::time::timeout(std::time::Duration::from_secs(2), &mut replication_task).await {
-            Ok(joined) => joined,
+        // The replication writer's closure traversal is interruptible at
+        // object boundaries once `consumer_cancel` fired, so this bound is a
+        // backstop for work with no per-object checkpoint (peer exchange,
+        // SQLite bookkeeping), not the normal stop path. Exceeding it does
+        // not kill the blocking worker: teardown proceeds and the worker
+        // drains read-only work at its own checkpoints. Production measured
+        // unbounded teardown waits of 177–641 s behind a cold closure
+        // (2026-12-12); the bound stays far below that. Override with
+        // `SHENKO_REPLICATION_STOP_SECS`.
+        const REPLICATION_STOP_BUDGET_SECS: u64 = 60;
+        let replication_budget = std::env::var("SHENKO_REPLICATION_STOP_SECS")
+            .ok()
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .filter(|secs| *secs > 0)
+            .map(std::time::Duration::from_secs)
+            .unwrap_or(std::time::Duration::from_secs(REPLICATION_STOP_BUDGET_SECS));
+        let replication = match tokio::time::timeout(replication_budget, &mut replication_task).await {
+            Ok(joined) => {
+                tracing::info!("replication writer finished within its {replication_budget:?} stop budget");
+                joined
+            }
             Err(_) => {
-                tracing::warn!("replication stop pending after 2s; waiting for its actual writer to finish");
-                replication_task.await
+                tracing::warn!(
+                    budget_secs = replication_budget.as_secs(),
+                    "replication stop budget elapsed; teardown proceeds while the read-only writer drains on its own"
+                );
+                drop(replication_task);
+                Ok(())
             }
         }.map_err(anyhow::Error::from);
         match (dispatcher, replication) {

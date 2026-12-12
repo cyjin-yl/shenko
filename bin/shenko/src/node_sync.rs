@@ -341,9 +341,10 @@ pub fn publish_cognition_report(
     store: &Store,
     node: &mut Node,
     data_dir: &Path,
+    gate: Option<&shenko_store::roots::ClosureGate<'_>>,
 ) -> Result<CognitionSnapshotReport> {
     let options = cognition_report_options(data_dir);
-    let (fingerprint, high_water) = store.cognition_fingerprint(&options)?;
+    let (fingerprint, high_water) = store.cognition_fingerprint_with_gate(&options, gate)?;
     node.publish_cognition_report(&CognitionObservation {
         fingerprint,
         high_water: high_water.0,
@@ -1534,7 +1535,7 @@ fn reconcile_with_peer(
     // this installation's own observation is published first. Without it a
     // merge would report `unobserved` for a snapshot this installation can
     // actually read from its Store.
-    let cognition = publish_cognition_report(store, &mut node, data_dir);
+    let cognition = publish_cognition_report(store, &mut node, data_dir, None);
     if let Err(error) = &cognition {
         tracing::warn!(error=%error, "cognition report not published; the merge records an unknown local snapshot");
     }
@@ -1564,7 +1565,7 @@ fn rejoin_with_peer(
     let mut node = open_node(data_dir, store)?;
     // Same producer as reconcile: a rejoin states what this installation holds
     // now, not what a previous tick happened to publish.
-    let cognition = publish_cognition_report(store, &mut node, data_dir);
+    let cognition = publish_cognition_report(store, &mut node, data_dir, None);
     if let Err(error) = &cognition {
         tracing::warn!(error=%error, "cognition report not published; the merge records an unknown local snapshot");
     }
@@ -1641,8 +1642,42 @@ fn confirm(
     Ok(())
 }
 
-fn push_all(data_dir: &Path, store: &Store, cancel: &CancellationToken) -> Result<Value> {
+/// Wall-clock cap for one runtime closure traversal. Production measured
+/// single traversals at 385–854 s on a cold 6 GB CAS (2026-12-12, runs
+/// 23/24); the default sits above that spread so a normal pass is never cut
+/// mid-flight, and well below the unbounded teardown wait it replaces.
+/// Override with `SHENKO_REPLICATION_CLOSURE_BUDGET_SECS`.
+fn closure_budget() -> Duration {
+    const DEFAULT_CLOSURE_BUDGET_SECS: u64 = 1800;
+    std::env::var("SHENKO_REPLICATION_CLOSURE_BUDGET_SECS")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(DEFAULT_CLOSURE_BUDGET_SECS))
+}
+
+fn push_all(
+    data_dir: &Path,
+    store: &Store,
+    cancel: &CancellationToken,
+    budgeted: bool,
+) -> Result<Value> {
     let mut node = open_node(data_dir, store)?;
+    // The runtime replication path bounds every closure traversal: the stop
+    // cancellation makes a pass interruptible at object boundaries and the
+    // wall-clock budget caps a runaway one. The gate is created per pass but
+    // each traversal of it gets a fresh budget window, so one gate serves the
+    // whole pass. On-demand CLI sync keeps the historical unbounded behavior.
+    let cancelled = |_| cancel.is_cancelled();
+    let gate = budgeted
+        .then(|| {
+            shenko_store::roots::ClosureGate::new(
+                Some(&cancelled as &dyn Fn() -> bool),
+                Some(closure_budget()),
+            )
+        })
+        .as_ref();
     // The runtime producer: this loop is what `shenko start` runs every tick
     // and what `shenko sync push` runs on demand, so the report a peer reads is
     // always one this installation actually computed from its Store.
@@ -1650,7 +1685,7 @@ fn push_all(data_dir: &Path, store: &Store, cancel: &CancellationToken) -> Resul
     // report: a peer then keeps reading the last real observation it has. An
     // unchanged snapshot publishes nothing new (dedup), so a steady tick
     // is a read, not a new revision.
-    let cognition = publish_cognition_report(store, &mut node, data_dir);
+    let cognition = publish_cognition_report(store, &mut node, data_dir, gate);
     if let Err(error) = &cognition {
         tracing::warn!(error=%error, "cognition report not published; peers keep the last real report");
     }
@@ -1676,7 +1711,7 @@ fn push_all(data_dir: &Path, store: &Store, cancel: &CancellationToken) -> Resul
             let peer_options = options(data_dir, peer.workspaces.clone());
             // The fingerprint equals the one a full export of the same state
             // would carry, so a confirmed peer costs no export.
-            let (fingerprint, _) = store.cognition_fingerprint(&peer_options)?;
+            let (fingerprint, _) = store.cognition_fingerprint_with_gate(&peer_options, gate)?;
             if state.confirmation.as_ref().is_some_and(|c| {
                 c.cognition_fingerprint == fingerprint && &c.units_fingerprint == units
             }) {
@@ -1684,7 +1719,7 @@ fn push_all(data_dir: &Path, store: &Store, cancel: &CancellationToken) -> Resul
                     json!({"peer_id":peer.node_id,"outcome":"already_confirmed","confirmation":state.confirmation}),
                 );
             }
-            let export = store.export_cognition(&peer_options)?;
+            let export = store.export_cognition_with_gate(&peer_options, gate)?;
             let (sent, response) = exchange(peer, "receive", cancel, |writer| {
                 let sent = write_transfer(writer, header, &export)?;
                 store.note_cognition_export(peer.node_id, &sent)?;
@@ -1759,7 +1794,7 @@ pub async fn run(command: SyncCommand, data_dir: PathBuf) -> Result<()> {
             // installation last published, so it is produced from the Store
             // here instead of only by the background replication tick. An
             // unchanged Store keeps the published revision (dedup).
-            let published = publish_cognition_report(&store, &mut node, &data_dir);
+            let published = publish_cognition_report(&store, &mut node, &data_dir, None);
             if let Err(error) = &published {
                 tracing::warn!(error=%error, "cognition report not published; the route keeps the last real report");
             }
@@ -1914,7 +1949,7 @@ pub async fn run(command: SyncCommand, data_dir: PathBuf) -> Result<()> {
         SyncCommand::Push => {
             drop(node);
             let value = tokio::task::spawn_blocking(move || {
-                push_all(&data_dir, &store, &CancellationToken::new())
+                push_all(&data_dir, &store, &CancellationToken::new(), false)
             })
             .await??;
             println!("{value}");
@@ -2053,7 +2088,7 @@ pub fn spawn_runtime(
             let store = Arc::clone(&store);
             let cancel = cancel.clone();
             let started = std::time::Instant::now();
-            let pushed = tokio::task::spawn_blocking(move || push_all(&data_dir, &store, &cancel)).await;
+            let pushed = tokio::task::spawn_blocking(move || push_all(&data_dir, &store, &cancel, true)).await;
             wait = replication_pause(started.elapsed());
             match pushed {
                 Ok(Ok(status)) => {
