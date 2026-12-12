@@ -33,6 +33,11 @@ use shenko_types::operation::{EffectStatus, OperationOutcome, OperationRecord, O
 
 use crate::store::Store;
 
+/// Default bounded docket page sealed into S0. The seal's admission check
+/// re-reads through the same constant so projection and CAS compare the
+/// identical page.
+pub const RECONCILIATION_DOCKET_ITEMS: usize = 8;
+
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS reconciliation_cases(
  case_id TEXT PRIMARY KEY,
@@ -432,8 +437,18 @@ impl Store {
         agent_id: EntityId,
         limit: usize,
     ) -> Result<Vec<ReconciliationDocketEntry>, ShenkoError> {
-        let limit = i64::try_from(limit).map_err(storage)?;
         let conn = self.ledger.conn.lock();
+        Self::open_reconciliation_docket_conn(&conn, agent_id, limit)
+    }
+
+    /// Readable from an open transaction so the S0 seal can re-compare the
+    /// docket without deadlocking on the connection.
+    pub(crate) fn open_reconciliation_docket_conn(
+        conn: &rusqlite::Connection,
+        agent_id: EntityId,
+        limit: usize,
+    ) -> Result<Vec<ReconciliationDocketEntry>, ShenkoError> {
+        let limit = i64::try_from(limit).map_err(storage)?;
         let mut statement = conn
             .prepare(
                 "SELECT c.data, o.data FROM reconciliation_cases c

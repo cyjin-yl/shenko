@@ -808,6 +808,7 @@ fn behavior_source() -> SubjectContextRef {
         window_id: EntityId::new(),
         window_generation: 0,
         model_generation: 0,
+        execution_revision: None,
     }
 }
 
