@@ -59,8 +59,8 @@ async fn installed(http: &TcpListener, gateway: &TcpListener) -> Adapters {
     config.api_base = format!("http://{}", http.local_addr().unwrap());
     config.token_base = config.api_base.clone();
     config.gateway_url = Some(format!("ws://{}", gateway.local_addr().unwrap()));
-    let data_dir = std::env::temp_dir()
-        .join(format!("shenko-qq-{}", shenko_types::ids::EntityId::new()));
+    let data_dir =
+        std::env::temp_dir().join(format!("shenko-qq-{}", shenko_types::ids::EntityId::new()));
     std::fs::create_dir(&data_dir).unwrap();
     let adapters = Adapters::build(AdapterDeps {
         data_dir,
@@ -91,6 +91,7 @@ async fn each_uncertain_dispatch_stops_after_one_request_and_cannot_seed_a_retra
         let retract = plugin.resolve_reply(QQ_OFFICIAL_KIND_RETRACT, "user").unwrap();
         for (content, response) in [
             ("empty", Some((200, ""))),
+            ("malformed", Some((200, "{truncated"))),
             ("refused", Some((200, r#"{"code":"40034005","message":"expired"}"#))),
             ("conflicting codes", Some((200, r#"{"err_code":0,"code":40034005}"#))),
             ("conflicting id", Some((200, r#"{"id":"contradiction","timestamp":"2026-07-21T10:00:00+08:00","err_code":40034005}"#))),
@@ -109,6 +110,9 @@ async fn each_uncertain_dispatch_stops_after_one_request_and_cannot_seed_a_retra
             } else {
                 assert!(matches!(outcome, LiveOutcome::Unknown { .. }), "{response:?}: {outcome:?}");
                 assert!(verdict.is_none());
+                if content == "malformed" {
+                    assert_eq!(raw.unwrap()["raw_text"], "{truncated");
+                }
             }
             assert!(matches!(plugin.describe(&retract, ""), Err(ChannelError::UnresolvedReply { .. })));
         }
@@ -143,6 +147,206 @@ async fn connect(gateway: &TcpListener) -> WebSocketStream<TcpStream> {
 }
 
 #[tokio::test]
+async fn restart_recovers_the_original_reply_window_across_gateway_identity_versions() {
+    timeout(Duration::from_secs(8), async {
+        let http = listener().await;
+        let gateway = listener().await;
+        let initial = installed(&http, &gateway).await;
+        let ledger = &initial.ingress()[0];
+        let dir = ledger.path().unwrap().parent().unwrap().to_owned();
+        let plugin = initial.qq.as_ref().unwrap();
+        let config = Arc::new(plugin.config().clone());
+        let event = |id: &str, group: &str| {
+            json!({"op":0,"t":"GROUP_AT_MESSAGE_CREATE","s":8,
+            "d":{"group_openid":group,"id":id,"author":{"member_openid":"sender"}}})
+        };
+        let original_time = chrono::Utc::now() - chrono::Duration::minutes(10);
+        let mut legacy = event("legacy", "target");
+        legacy["d"]["msg_seq"] = json!(7);
+        let mut old = plugin.classify(QQ_OFFICIAL_SOURCE, &legacy).unwrap();
+        old.source_event_revision = Some("8".into());
+        old.received_at = original_time;
+        let old_id = ledger
+            .record(QQ_OFFICIAL_SOURCE, &old, &legacy)
+            .unwrap()
+            .event_id();
+        ledger.ack(old_id, "original-disposition").unwrap();
+        let mut expired = event("expired", "expired-group");
+        expired["d"]["timestamp"] = json!(chrono::Utc::now() - chrono::Duration::minutes(61));
+        let recent = event("current", "recent-group");
+        for raw in [&expired, &recent] {
+            let mut envelope = plugin.classify(QQ_OFFICIAL_SOURCE, raw).unwrap();
+            envelope.received_at = original_time;
+            ledger.record(QQ_OFFICIAL_SOURCE, &envelope, raw).unwrap();
+        }
+        drop(initial);
+
+        let adapters = Adapters::build(AdapterDeps {
+            data_dir: dir.clone(),
+            qq: Some(config),
+            ..Default::default()
+        })
+        .unwrap();
+        let plugin = adapters.qq.as_ref().unwrap();
+        let cancel = CancellationToken::new();
+        let monitor = adapters.run_ingress(cancel.clone()).await.pop().unwrap();
+        let (mut socket, _) = tokio::join!(
+            connect(&gateway),
+            respond(
+                &http,
+                "POST /app/getAppAccessToken",
+                Some((200, r#"{"access_token":"local-token","expires_in":7200}"#))
+            )
+        );
+        assert_eq!(receive(&mut socket).await["op"], 2);
+        frame(
+            &mut socket,
+            json!({"op":0,"t":"READY","s":1,"d":{"session_id":"new"}}),
+        )
+        .await;
+        for (s, mut raw) in [(2, legacy.clone()), (3, expired), (4, recent)] {
+            raw["s"] = json!(s);
+            raw["d"]["timestamp"] = json!(chrono::Utc::now());
+            frame(&mut socket, raw).await;
+        }
+        while receive(&mut socket).await["d"] != 4 {}
+        for (group, id) in [("target", "legacy"), ("recent-group", "current")] {
+            let target = plugin.resolve_reply(QQ_OFFICIAL_KIND_GROUP, group).unwrap();
+            assert_eq!(
+                plugin.describe(&target, "answer").unwrap().params["msg_id"],
+                id
+            );
+            assert_eq!(plugin.replies().get(group).unwrap().at, original_time);
+        }
+        assert!(plugin.replies().get("expired-group").is_none());
+        let ledger = &adapters.ingress()[0];
+        assert_eq!(ledger.pending_count().unwrap(), 2);
+        let stored = ledger.event(old_id).unwrap().unwrap();
+        assert_eq!(stored.raw, legacy);
+        assert_eq!(
+            stored.disposition_ref.as_deref(),
+            Some("original-disposition")
+        );
+
+        // A different business revision can equal the legacy gateway sequence.
+        legacy["s"] = json!(5);
+        legacy["d"]["msg_seq"] = json!(8);
+        frame(&mut socket, legacy.clone()).await;
+        while receive(&mut socket).await["d"] != 5 {}
+        cancel.cancel();
+        monitor.await.unwrap().unwrap();
+        let pending = ledger.unacked(0, 10).unwrap();
+        assert_eq!(pending.len(), 3);
+        assert_eq!(pending[2].raw, legacy);
+        drop(adapters);
+        std::fs::remove_dir_all(dir).unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn incomplete_send_keeps_the_private_answer_and_handle_without_printing_them() {
+    timeout(Duration::from_secs(5), async {
+        let http = listener().await;
+        let adapters = installed(&http, &listener().await).await;
+        let dir = adapters.ingress()[0]
+            .path()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_owned();
+        let plugin = adapters.qq.as_ref().unwrap();
+        let target = plugin
+            .resolve_reply(QQ_OFFICIAL_KIND_PRIVATE, "user")
+            .unwrap();
+        let dispatch = plugin.describe(&target, "reply").unwrap();
+        let retract = plugin
+            .resolve_reply(QQ_OFFICIAL_KIND_RETRACT, "user")
+            .unwrap();
+        let (sent, _) = tokio::join!(
+            plugin.dispatch(&dispatch, "first"),
+            respond(
+                &http,
+                "POST /v2/users/user/messages",
+                Some((200, r#"{"id":"first","timestamp":"2026-07-21T10:00:00Z"}"#))
+            )
+        );
+        assert!(sent.unwrap().accepted);
+        let (refused, _) = tokio::join!(
+            plugin.dispatch(&dispatch, "refused"),
+            respond(
+                &http,
+                "POST /v2/users/user/messages",
+                Some((200, r#"{"code":40034005}"#))
+            )
+        );
+        assert!(!refused.unwrap().accepted);
+        let stale = plugin.describe(&retract, "").unwrap();
+        assert_eq!(stale.params["message_id"], "first");
+        let body = json!({"id":"private-handle", "trace_id":"private-trace",
+            "data":{"message_audit":{"audit_id":"private-audit"}},"echo":"private-field"});
+        let text = body.to_string();
+        let (result, _) = tokio::join!(
+            plugin.dispatch(&dispatch, "reply"),
+            respond(&http, "POST /v2/users/user/messages", Some((200, &text)))
+        );
+        let error = result.as_ref().unwrap_err();
+        assert!(matches!(
+            plugin.describe(&retract, ""),
+            Err(ChannelError::UnresolvedReply { .. })
+        ));
+        assert!(matches!(
+            plugin.dispatch(&stale, "").await,
+            Err(ChannelError::UnresolvedReply { .. })
+        ));
+        assert!(!format!("{error} {error:?}").contains("private-"));
+        let ChannelError::Unknown {
+            response: Some(response),
+            ..
+        } = error
+        else {
+            panic!("no uncertain response")
+        };
+        assert_eq!(
+            response.provider_message_id.as_deref(),
+            Some("private-handle")
+        );
+        assert_eq!(response.http_status, 200);
+        let (outcome, answer, verdict) = classify_dispatch(dispatch.action, result);
+        assert!(matches!(outcome, LiveOutcome::Unknown { .. }));
+        assert!(verdict.is_none());
+        assert_eq!(answer.as_ref(), Some(&body));
+        let mut document = all_skipped("offline");
+        document.receipts[1].outcome = outcome;
+        document.receipts[1].answer = answer;
+        assert!(
+            !shipped_path_failures(&document)
+                .join(" ")
+                .contains("private-")
+        );
+        let path = dir.join("evidence.json");
+        assert!(write_document(&document, Some(&path), &["private-field"]).is_err());
+        assert!(!path.exists());
+        write_document(&document, Some(&path), &["local-token"]).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["receipts"][1]["answer"], body);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+        drop(adapters);
+        std::fs::remove_dir_all(dir).unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn resume_durably_admits_the_first_gap_event_once_and_replies_to_the_right_group() {
     timeout(Duration::from_secs(10), async {
         let http = listener().await;
@@ -156,26 +360,42 @@ async fn resume_durably_admits_the_first_gap_event_once_and_replies_to_the_right
         assert_eq!(identify["op"], 2);
         assert_ne!(identify["d"]["intents"].as_u64().unwrap() & (1 << 25), 0);
         frame(&mut socket, json!({"op":0,"t":"READY","s":1,"d":{"session_id":"session"}})).await;
-        // No platform identity: ledger refuses this frame. Resume must still start at READY.
+        // Reject a real insert. Neither the cursor nor the reply cache may move.
+        let db = rusqlite::Connection::open(adapters.ingress()[0].path().unwrap()).unwrap();
+        db.execute_batch("CREATE TRIGGER fail_ingress BEFORE INSERT ON adapter_ingress
+            BEGIN SELECT RAISE(ABORT, 'offline write failure'); END;").unwrap();
         let event = |seq, id, group, kind| json!({"op":0,"s":seq,"t":kind,"d":{
             "id":id,"group_openid":group,"author":{"member_openid":"member"},"content":"question"
         }});
-        frame(&mut socket, event(2, "", "target", "GROUP_AT_MESSAGE_CREATE")).await;
+        let first = event(2, "first", "target", "GROUP_AT_MESSAGE_CREATE");
+        frame(&mut socket, first.clone()).await;
         let mut socket = connect(&gateway).await;
         let resume = receive(&mut socket).await;
         assert_eq!(resume["op"], 6);
         assert_eq!(resume["d"]["session_id"], "session");
         assert_eq!(resume["d"]["seq"], 1);
-        let first = event(2, "first", "target", "GROUP_AT_MESSAGE_CREATE");
+        assert_eq!(load_cursor(&cursor_path(&dir, "qq:fixture")).await.seq, Some(1));
+        assert!(adapters.qq.as_ref().unwrap().replies().get("target").is_none());
+        db.execute_batch("DROP TRIGGER fail_ingress").unwrap();
         frame(&mut socket, first.clone()).await;
         frame(&mut socket, event(3, "latest", "target", "GROUP_MESSAGE_CREATE")).await;
-        frame(&mut socket, event(4, "other", "neighbor", "GROUP_MESSAGE_CREATE")).await;
-        frame(&mut socket, event(5, "first", "target", "GROUP_AT_MESSAGE_CREATE")).await;
-        frame(&mut socket, json!({"op":0,"s":6,"t":"RESUMED","d":""})).await;
-        while receive(&mut socket).await["d"] != 6 {}
+        let malformed = event(4, "", "target", "GROUP_AT_MESSAGE_CREATE");
+        frame(&mut socket, malformed.clone()).await;
+        frame(&mut socket, malformed.clone()).await;
+        frame(&mut socket, event(5, "other", "neighbor", "GROUP_MESSAGE_CREATE")).await;
+        frame(&mut socket, event(6, "first", "target", "GROUP_AT_MESSAGE_CREATE")).await;
+        let mut late = event(7, "late", "target", "GROUP_MESSAGE_CREATE");
+        late["d"]["timestamp"] = json!(chrono::Utc::now() - chrono::Duration::minutes(1));
+        frame(&mut socket, late.clone()).await;
+        frame(&mut socket, json!({"op":0,"s":8,"t":"RESUMED","d":""})).await;
+        while receive(&mut socket).await["d"] != 8 {}
         cancel.cancel();
         monitor.await.unwrap().unwrap();
-        assert_eq!(load_cursor(&cursor_path(&dir, "qq:fixture")).await.seq, Some(6));
+        assert_eq!(load_cursor(&cursor_path(&dir, "qq:fixture")).await.seq, Some(8));
+        let (count, body): (i64, String) = db.query_row("SELECT count(*), body FROM adapter_ingress_missing_id", [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), malformed);
+        drop(db);
         let plugin = adapters.qq.as_ref().unwrap();
         let target = plugin.resolve_reply(QQ_OFFICIAL_KIND_GROUP, "target").unwrap();
         let dispatch = plugin.describe(&target, "reply").unwrap();
@@ -197,7 +417,9 @@ async fn resume_durably_admits_the_first_gap_event_once_and_replies_to_the_right
         drop(adapters);
         let ledger = open_ledger(&dir, QQ_OFFICIAL_CHANNEL_ID, "qq:fixture").unwrap();
         let pending = ledger.unacked(0, 10).unwrap();
-        assert_eq!(pending.len(), 3);
+        assert_eq!(pending.len(), 4);
+        assert_eq!(pending[2].envelope.message_id, "other");
+        assert_eq!(pending[3].raw, late);
         assert_eq!(pending[0].raw, first);
         assert_eq!(pending[0].envelope.actor.platform_id, "member");
         assert_eq!(pending[0].envelope.reply_target.as_ref().unwrap().id, "target");

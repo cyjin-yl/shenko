@@ -546,6 +546,23 @@ pub struct ChannelReceipt {
     pub observed_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// A provider answered without settling the effect. The response and possible
+/// handle belong to the sealed evidence, never the printable error.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UnknownChannelResponse {
+    pub http_status: u16,
+    pub provider_message_id: Option<String>,
+    pub raw: Value,
+}
+
+impl std::fmt::Debug for UnknownChannelResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnknownChannelResponse")
+            .field("http_status", &self.http_status)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Why a channel operation could not be completed.
 ///
 /// `Unknown` is the honest answer when the request may have reached the
@@ -559,7 +576,11 @@ pub enum ChannelError {
     #[error("channel {channel} transport failed: {detail}")]
     Transport { channel: String, detail: String },
     #[error("channel {channel} outcome unknown: {detail}")]
-    Unknown { channel: String, detail: String },
+    Unknown {
+        channel: String,
+        detail: String,
+        response: Option<Box<UnknownChannelResponse>>,
+    },
     #[error("channel {channel} refused the request: {detail}")]
     Rejected { channel: String, detail: String },
     /// The action was refused before the platform was contacted because the

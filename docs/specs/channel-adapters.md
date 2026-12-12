@@ -59,6 +59,8 @@ napcat（QQ 私有协议，OneBot）由 ArchChannels 负责，不在本切片。
   账本里。已规范化的信封重放时分类为自身（准入与回放投影一致）。
 - **官方 QQ**：游标是网关 `s` 序号 + `session_id`，逐帧持久化，断线按
   opcode 7/9 决定 resume 还是重新 identify。[恢复连接](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/event-emit/websocket.html)时先补发消息再收到 RESUMED。消息先入账再推进游标，按账号、消息 ID 和平台提供的 `msg_seq` 去重，网关序号不参与消息身份。
+  重投只补缺失的被动回复上下文，沿用账本原消息时间（缺失时用原接收时间），不续期。迟到的旧消息仍入账，不覆盖更新的回复目标。升级时从同会话原帧核对 `msg_seq`，保留旧 `s` 身份与确认记录。两侧都无业务序号时按消息 ID 去重，只有一侧有序号时不能证明相同，分别留存。
+  空消息 ID 的原帧先在本账号入站账本中隔离保存，再推进游标。同一会话的完全相同异常帧只保留一次，不生成可回复的消息。任何写入失败都不能越过该帧。
   接入目标群需要机器人已加入群、可用的 WebSocket 订阅与 `GROUP_AND_C2C_EVENT`（`1 << 25`）。从[群 @ 事件](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_at_message_create.html)取得本应用的 `group_openid` 和被动回复所需的 `d.id`。[全量群消息](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_message_create.html)须另行开启。
 - **iLink**：游标是 provider 的 `get_updates_buf`，每次轮询后原样持久化；
   平台建议的 `longpolling_timeout_ms` 决定下一次长轮询持有；`ret==-14`
@@ -96,6 +98,7 @@ napcat（QQ 私有协议，OneBot）由 ArchChannels 负责，不在本切片。
   `last_event_at`；健康经 `record_channel_fact` 上报。
 - QQ 按[调用指南](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/api-call-guide.html)和具体动作判断。HTTP 200 的[单聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html)、[群聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html)及[频道](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/message/send.html)发送须有非空 `id` 和 RFC3339 `timestamp`，可缺错误码。单独的零码不能证明已发出。[单聊撤回](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages_message_id.delete.html)和[群聊撤回](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages_message_id.delete.html)接受 HTTP 200 空响应、`{}` 或明确零码，也接受 HTTP 204 无包体。
 - QQ 同步响应中明确的非零 `err_code` 或 `code` 表示拒绝。异步审核、缺少动作证据、矛盾或畸形回执、非 2xx、断连均保留为未知，须对账，不能据此重发。受理只证明平台接单。
+  未知结果已有的 HTTP 状态、原响应和可用消息 ID 留在封存回执中供对账，不作为已发送的依据，不向界面或日志输出响应字段。发送结果未知时停止按会话撤回上一条消息，明确拒绝才保留原撤回目标。
 - 回执 `ChannelReceipt` 的受理判据由平台动作决定；**应答丢失
   （`Unknown`/传输超时）与明确拒绝（`Rejected`）严格区分**——拒绝=远端
   未发生，丢失=可能已执行，按 no-blind-replay 对账而非重发（R057）。

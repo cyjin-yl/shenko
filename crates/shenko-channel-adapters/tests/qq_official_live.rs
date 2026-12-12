@@ -295,7 +295,7 @@ struct ProbeParts {
 }
 
 /// One probe's evidence.
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct LiveReceipt {
     schema_version: u32,
     probe: &'static str,
@@ -339,7 +339,7 @@ impl LiveReceipt {
 }
 
 /// The whole run: the credential-free provenance plus the probes.
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct LiveDocument {
     schema_version: u32,
     harness: &'static str,
@@ -434,6 +434,11 @@ fn classify_dispatch(
             };
             (outcome, Some(receipt.raw), Some(verdict))
         }
+        Err(ChannelError::Unknown { detail, response, .. }) => (
+            LiveOutcome::Unknown { detail },
+            response.map(|response| response.raw),
+            None,
+        ),
         Err(error) => (classify_error(&error), None, None),
     }
 }
@@ -479,7 +484,7 @@ fn classify_api_error(error: &QqApiError) -> LiveOutcome {
             code: *code,
             http_status: Some(*status),
         },
-        QqApiError::Unknown(detail) => LiveOutcome::Unknown {
+        QqApiError::Unknown(detail) | QqApiError::UncertainResponse { detail, .. } => LiveOutcome::Unknown {
             detail: detail.clone(),
         },
         QqApiError::Incomplete(detail) => LiveOutcome::Unverified {
@@ -563,17 +568,17 @@ fn bookkeeping_violations(document: &LiveDocument, secrets: &[&str]) -> Vec<Stri
             ));
         }
     }
-    let text = serde_json::to_string(document).unwrap_or_default();
-    for secret in secrets.iter().copied().filter(|secret| !secret.is_empty()) {
-        if text.contains(secret) {
-            violations.push(
-                "the receipt document carries a credential: the app secret and the access token \
-                 are never recorded"
-                    .to_string(),
-            );
-        }
+    if contains_credential(&serde_json::to_string(document).unwrap_or_default(), secrets) {
+        violations.push("the receipt document carries a credential".to_string());
     }
     violations
+}
+
+fn contains_credential(text: &str, secrets: &[&str]) -> bool {
+    secrets.iter().any(|secret| {
+        let quoted = json!(secret).to_string();
+        !secret.is_empty() && text.contains(&quoted[1..quoted.len() - 1])
+    })
 }
 
 /// Whether the plugin's own verdict disagrees with the platform's answer.
@@ -601,10 +606,10 @@ fn shipped_path_failures(document: &LiveDocument) -> Vec<String> {
         match &receipt.outcome {
             LiveOutcome::Refused {
                 code,
-                message,
                 http_status,
+                ..
             } => failures.push(format!(
-                "{}: the platform refused it (http {http_status:?}, err_code {code:?}): {message}",
+                "{}: the platform refused it (http {http_status:?}, err_code {code:?})",
                 receipt.probe
             )),
             LiveOutcome::Unverified { detail, .. } => failures.push(format!(
@@ -814,7 +819,7 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
         }
         Ok(Err(error)) => {
             let outcome = classify_api_error(&error);
-            failure = Some(format!("the platform refused the app ticket: {error}"));
+            failure = Some(format!("the token request ended with {}", outcome.name()));
             receipts.push(LiveReceipt::from_parts(
                 ProbeParts {
                     probe: "token",
@@ -885,7 +890,7 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
             interaction.describe(),
             receipts,
         );
-        let path = write_document(&document, env.receipt.as_deref())?;
+        let path = write_document(&document, env.receipt.as_deref(), &[&env.app_secret])?;
         eprintln!("receipt document: {}", path.display());
         report(&document);
         let mut failures = bookkeeping_violations(&document, &[env.app_secret.as_str()]);
@@ -938,6 +943,7 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
         .unwrap_or_else(|_| {
             Err(ChannelError::Unknown {
                 channel: QQ_OFFICIAL_CHANNEL_ID.to_string(),
+                response: None,
                 detail: format!(
                     "the send did not answer within {}s; the platform may have delivered it",
                     env.timeout.as_secs()
@@ -1147,6 +1153,7 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
                             .unwrap_or_else(|_| {
                                 Err(ChannelError::Unknown {
                                     channel: QQ_OFFICIAL_CHANNEL_ID.to_string(),
+                                    response: None,
                                     detail: format!(
                                         "the retract did not answer within {}s; the platform may \
                                          have applied it",
@@ -1231,7 +1238,7 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
         interaction.describe(),
         receipts,
     );
-    let path = write_document(&document, env.receipt.as_deref())?;
+    let path = write_document(&document, env.receipt.as_deref(), &[&env.app_secret, &token])?;
     eprintln!("receipt document: {}", path.display());
     report(&document);
 
@@ -1267,7 +1274,9 @@ fn stream_request_body(content: &str, interaction: &Interaction, msg_seq: u32) -
 fn write_document(
     document: &LiveDocument,
     configured: Option<&std::path::Path>,
+    secrets: &[&str],
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    use std::io::Write;
     let path = match configured {
         Some(path) => path.to_path_buf(),
         None => std::env::temp_dir().join(format!(
@@ -1276,12 +1285,25 @@ fn write_document(
         )),
     };
     let text = serde_json::to_string_pretty(document)?;
-    std::fs::write(&path, text).map_err(|error| {
-        format!(
-            "cannot write the receipt document {}: {error}",
-            path.display()
-        )
-    })?;
+    if contains_credential(&text, secrets) {
+        return Err("the receipt document carries a credential".into());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(&path)?
+        .write_all(text.as_bytes())
+        .map_err(|error| {
+            format!(
+                "cannot write the receipt document {}: {error}",
+                path.display()
+            )
+        })?;
     Ok(path)
 }
 
@@ -1291,14 +1313,13 @@ fn report(document: &LiveDocument) {
         "official QQ live acceptance: account {} · api {}",
         document.account, document.api_base
     );
-    eprintln!("interaction: {}", document.interaction);
     for receipt in &document.receipts {
         eprintln!(
             "probe {} [{} via {}]: {}",
             receipt.probe,
             receipt.platform_action,
             receipt.adapter_path,
-            serde_json::to_string(&receipt.outcome).unwrap_or_default()
+            receipt.outcome.name()
         );
     }
 }
@@ -1586,10 +1607,7 @@ fn a_refusal_on_the_shipped_path_is_an_acceptance_failure() {
     let failures = shipped_path_failures(&document);
     assert_eq!(failures.len(), 1);
     assert!(failures[0].contains("40034002"), "{failures:?}");
-    assert!(
-        failures[0].contains("invalid openid"),
-        "the platform's own message is reported: {failures:?}"
-    );
+    assert!(!failures[0].contains("invalid openid"));
 }
 
 #[test]

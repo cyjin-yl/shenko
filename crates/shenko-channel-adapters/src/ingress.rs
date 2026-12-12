@@ -512,6 +512,83 @@ impl AdapterIngress {
         })
     }
 
+    /// Preserve a malformed delivery separately from addressable messages.
+    /// Exact replays in the same session do not create new quarantine rows.
+    pub(crate) fn quarantine_missing_id(
+        &self,
+        source: &str,
+        session: &str,
+        frame: &Value,
+    ) -> Result<(), String> {
+        let body = serde_json::to_string(frame).map_err(codec)?;
+        let digest = shenko_types::object::Digest::blake3(body.as_bytes());
+        self.mutate(|tx| {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS adapter_ingress_missing_id (
+                    source TEXT NOT NULL, session TEXT NOT NULL, digest TEXT NOT NULL,
+                    body TEXT NOT NULL, received_at TEXT NOT NULL,
+                    PRIMARY KEY(source, session, digest)
+                )",
+            )
+            .map_err(sql)?;
+            tx.execute(
+                "INSERT INTO adapter_ingress_missing_id VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(source, session, digest) DO NOTHING",
+                params![source, session, digest.0, body, Utc::now().to_rfc3339()],
+            )
+            .map_err(sql)?;
+            Ok(())
+        })
+    }
+
+    /// Connectors migrating their revision key need a lookup independent of
+    /// that key. Index only their own ledger, including already acked rows.
+    pub(crate) fn index_message_ids(&self) -> Result<(), String> {
+        self.mutate(|tx| {
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS adapter_ingress_message_id
+                 ON adapter_ingress(json_extract(body, '$.envelope.message_id'))",
+            )
+            .map_err(sql)
+        })
+    }
+
+    /// Read an original frame and envelope, without changing its identity or disposition.
+    pub(crate) fn original_message(
+        &self,
+        source: &str,
+        message_id: &str,
+        matches: impl Fn(&StoredAdapterEvent) -> bool,
+    ) -> Result<Option<ChannelEnvelope>, String> {
+        let backend = self.backend.lock();
+        if backend.failed {
+            return Err(
+                "adapter ingress ledger handle is invalid; reopen to read back the outcome".into(),
+            );
+        }
+        let mut statement = backend
+            .connection
+            .prepare_cached(
+                "SELECT body FROM adapter_ingress
+             WHERE json_extract(body, '$.envelope.message_id')=?1 AND source=?2 ORDER BY seq",
+            )
+            .map_err(sql)?;
+        let mut rows = statement.query(params![message_id, source]).map_err(sql)?;
+        while let Some(row) = rows.next().map_err(sql)? {
+            let event = serde_json::from_str::<StoredAdapterEvent>(
+                row.get_ref(0)
+                    .map_err(sql)?
+                    .as_str()
+                    .map_err(|err| err.to_string())?,
+            )
+            .map_err(codec)?;
+            if matches(&event) {
+                return Ok(Some(event.envelope));
+            }
+        }
+        Ok(None)
+    }
+
     /// One event, by identity.
     pub fn event(&self, event_id: EntityId) -> Result<Option<StoredAdapterEvent>, String> {
         let connection = self.backend.lock();

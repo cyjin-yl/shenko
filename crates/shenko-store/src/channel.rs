@@ -19,7 +19,7 @@
 use anyhow::{Context as _, Result, ensure};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use shenko_types::channel::{ChannelDispatch, ChannelReceipt};
+use shenko_types::channel::{ChannelDispatch, ChannelReceipt, UnknownChannelResponse};
 use shenko_types::commit::CommitRef;
 use shenko_types::ids::{ControllerEpoch, EntityId, LedgerSeq, RecordRevision, TaskRevision};
 use shenko_types::object::{ArtifactRef, Digest, ObjectRef, SchemaRef, VersionedRef};
@@ -709,7 +709,8 @@ impl Store {
         Ok(())
     }
 
-    /// E1: the transport lost the answer. The external effect is unknown.
+    /// E1: the answer is missing or inconclusive. Preserve any provider
+    /// evidence in the sealed receipt without asserting an observation level.
     ///
     /// The operation stays reconciling. Nothing is resent automatically: the
     /// subject or a delegated worker decides after looking at the platform.
@@ -717,14 +718,26 @@ impl Store {
         &self,
         armed: &ArmedPublication,
         detail: &str,
+        response: Option<Box<UnknownChannelResponse>>,
     ) -> Result<()> {
+        let (provider_message_id, raw) = match response {
+            Some(response) => {
+                let mut raw = serde_json::json!({
+                    "detail": detail,
+                    "http_status": response.http_status,
+                });
+                raw["response"] = response.raw;
+                (response.provider_message_id, raw)
+            }
+            None => (None, serde_json::json!({ "transport_error": detail })),
+        };
         let evidence = self.publication_evidence(
             armed,
             &ChannelReceipt {
                 status: "unknown".to_string(),
                 retcode: -1,
-                provider_message_id: None,
-                raw: serde_json::json!({ "transport_error": detail }),
+                provider_message_id,
+                raw,
                 observed_at: chrono::Utc::now(),
                 accepted: false,
             },

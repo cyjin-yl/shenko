@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use shenko_types::channel::{ChannelAction, ChannelReceipt};
+use shenko_types::channel::{ChannelAction, ChannelReceipt, UnknownChannelResponse};
 
 use crate::common::{
     CachedToken, PlatformAnswer, PlatformHttp, TokenCache, endpoint_provenance, integer_field,
@@ -114,13 +114,14 @@ fn message_receipt(
         MessageVerdict::Accepted { .. } => (true, 0),
         MessageVerdict::Refused(code) => (false, code),
         MessageVerdict::Unknown(reason) => {
-            return Err(QqApiError::Unknown(format!(
-                "{action:?} HTTP {status}: {reason} (err_code {:?}, code {:?}, trace_id {:?}, audit_id {:?})",
-                integer_field(&body, "err_code"),
-                integer_field(&body, "code"),
-                body["trace_id"].as_str(),
-                body["data"]["message_audit"]["audit_id"].as_str()
-            )));
+            return Err(QqApiError::UncertainResponse {
+                detail: format!("{action:?} HTTP {status}: {reason}"),
+                response: Box::new(UnknownChannelResponse {
+                    http_status: status,
+                    provider_message_id: text_field(&body, "id"),
+                    raw: body,
+                }),
+            });
         }
     };
     Ok(ChannelReceipt {
@@ -151,6 +152,12 @@ pub enum QqApiError {
     /// The answer was lost; the request may have been executed.
     #[error("qq official outcome unknown: {0}")]
     Unknown(String),
+    /// The answer arrived but cannot settle this message action.
+    #[error("qq official outcome unknown: {detail}")]
+    UncertainResponse {
+        detail: String,
+        response: Box<UnknownChannelResponse>,
+    },
     /// The platform answered, but the answer did not carry what was promised.
     #[error("qq official answer was incomplete: {0}")]
     Incomplete(String),

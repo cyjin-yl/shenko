@@ -552,6 +552,12 @@ impl ChannelPlugin for QqOfficialChannel {
             }
             match dispatch.action {
                 ChannelAction::Send => {
+                    // Invalidate the implicit retract target before the message
+                    // can leave, even if the caller later cancels this future.
+                    let take_previous = || {
+                        dispatch.conversation.as_deref().and_then(|key| own.lock().remove(key))
+                    };
+                    let previous;
                     // A dispatch that carries attachments sends media, not
                     // text: the platform needs an uploaded `file_info`
                     // before it accepts the message.
@@ -594,6 +600,7 @@ impl ChannelPlugin for QqOfficialChannel {
                             .upload_media(&scope, &bytes, &file_name, file_type)
                             .await
                             .map_err(|error| map_api_error(&dispatch.channel, error))?;
+                        previous = take_previous();
                         api.send_media(
                                 &scope,
                                 &uploaded.file_info,
@@ -615,6 +622,7 @@ impl ChannelPlugin for QqOfficialChannel {
                     // plain text message as before.
                     match dispatch.platform_action.as_str() {
                         ACTION_SEND_PRIVATE => {
+                            previous = take_previous();
                             let openid = dispatch
                                 .params
                                 .get("user_openid")
@@ -637,6 +645,7 @@ impl ChannelPlugin for QqOfficialChannel {
                             .await
                         }
                         ACTION_SEND_GROUP => {
+                            previous = take_previous();
                             let group = dispatch
                                 .params
                                 .get("group_openid")
@@ -659,6 +668,7 @@ impl ChannelPlugin for QqOfficialChannel {
                             .await
                         }
                         ACTION_SEND_CHANNEL => {
+                            previous = None;
                             let channel = dispatch
                                 .params
                                 .get("channel_id")
@@ -683,6 +693,14 @@ impl ChannelPlugin for QqOfficialChannel {
                         }
                     }
                     };
+                    // Only a conclusive refusal proves the previous message
+                    // is still the last one. Unknown ids are evidence only.
+                    if let (Some(key), Some(previous)) = (&dispatch.conversation, previous)
+                        && (matches!(&answer, Ok(receipt) if !receipt.accepted)
+                            || matches!(&answer, Err(QqApiError::Rejected { .. })))
+                    {
+                        own.lock().entry(key.clone()).or_insert(previous);
+                    }
                     let receipt = answer.map_err(|error| map_api_error(&dispatch.channel, error))?;
                     // The bot's own message id is what a later retract
                     // addresses, so it is remembered with the
@@ -725,6 +743,14 @@ impl ChannelPlugin for QqOfficialChannel {
                         .get("message_id")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
+                    if !dispatch.conversation.as_ref().is_some_and(|key| {
+                        own.lock().get(key).is_some_and(|current| current.message_id == message_id)
+                    }) {
+                        return Err(ChannelError::UnresolvedReply {
+                            channel: dispatch.channel.clone(),
+                            id: dispatch.conversation.unwrap_or_default(),
+                        });
+                    }
                     let scope = dispatch
                         .params
                         .get("scope")
@@ -885,6 +911,12 @@ pub fn map_api_error(channel: &str, error: QqApiError) -> ChannelError {
         QqApiError::Unknown(detail) => ChannelError::Unknown {
             channel: channel.to_string(),
             detail,
+            response: None,
+        },
+        QqApiError::UncertainResponse { detail, response } => ChannelError::Unknown {
+            channel: channel.to_string(),
+            detail,
+            response: Some(response),
         },
         QqApiError::Incomplete(detail) => ChannelError::Transport {
             channel: channel.to_string(),

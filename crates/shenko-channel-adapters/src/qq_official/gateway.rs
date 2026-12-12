@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
-use crate::common::{HealthState, ReplyContext, ReplyContextCache, endpoint_provenance};
+use crate::common::{HealthState, ReplyContext, ReplyContextCache, endpoint_provenance, integer_field};
 use crate::ingress::SharedAdapterIngress;
 
 use super::api::QqOfficialApi;
@@ -137,6 +137,7 @@ impl QqGatewaySession {
         &self,
         cancel: CancellationToken,
     ) -> Result<(), GatewayError> {
+        self.ledger.index_message_ids().map_err(GatewayError::Ingress)?;
         let mut cursor = load_cursor(&self.cursor_path).await;
         let mut backoff = Duration::from_secs(1);
         loop {
@@ -243,7 +244,7 @@ impl QqGatewaySession {
                                 cursor.session_id = Some(session_id.to_owned());
                                 cursor.seq = None;
                             } else {
-                                self.handle_dispatch(&frame).await.map_err(GatewayError::Ingress)?;
+                                self.handle_dispatch(&frame, cursor.session_id.as_deref()).await.map_err(GatewayError::Ingress)?;
                             }
                             if let Some(seq) = frame["s"].as_i64() {
                                 cursor.seq = Some(seq);
@@ -337,28 +338,62 @@ impl QqGatewaySession {
     /// account's ingress ledger before the cursor advances. An error here is
     /// returned to `run_once`, which ends the connection without storing the
     /// new sequence: the platform replays the window.
-    async fn handle_dispatch(&self, frame: &Value) -> Result<(), String> {
+    async fn handle_dispatch(&self, frame: &Value, session: Option<&str>) -> Result<(), String> {
         let Some(envelope) = classify(&self.config, frame) else {
             return Ok(());
         };
         self.health.observe_event().await;
-        if !self.ledger.record(QQ_OFFICIAL_SOURCE, &envelope, frame)?.is_new() {
-            // A duplicate must not replace a newer reply target or renew its window.
+        if envelope.message_id.is_empty() {
+            self.ledger.quarantine_missing_id(
+                QQ_OFFICIAL_SOURCE,
+                session.unwrap_or_default(),
+                frame,
+            )?;
+            tracing::warn!("QQ dispatch quarantined without a platform message id");
             return Ok(());
         }
+        // Older ledgers used gateway s as the revision. Compare the original
+        // frame's business sequence, never the old revision or the new s.
+        let sequence = integer_field(&frame["d"], "msg_seq");
+        let original =
+            self.ledger
+                .original_message(QQ_OFFICIAL_SOURCE, &envelope.message_id, |event| {
+                    event.envelope.account == envelope.account
+                        && event.envelope.conversation == envelope.conversation
+                        && integer_field(&event.raw["d"], "msg_seq") == sequence
+                })?;
+        let (envelope, replay) = match original {
+            Some(original) => (original, true),
+            None => {
+                let recorded = self.ledger.record(QQ_OFFICIAL_SOURCE, &envelope, frame)?;
+                if recorded.is_new() {
+                    (envelope, false)
+                } else {
+                    let stored = self
+                        .ledger
+                        .event(recorded.event_id())?
+                        .ok_or("recorded QQ event missing")?;
+                    if stored.envelope.conversation != envelope.conversation {
+                        return Err(
+                            "QQ message identity conflicts with another conversation".into()
+                        );
+                    }
+                    (stored.envelope, true)
+                }
+            }
+        };
         if let Some(target) = &envelope.reply_target {
             let conversation = target.conversation.as_ref().unwrap_or(&target.id);
-            if !conversation.is_empty() {
-                self.replies.record(
-                    conversation,
-                    ReplyContext {
-                        message_id: envelope.message_id.clone(),
-                        context_token: None,
-                        thread_id: None,
-                        at: envelope.occurred_at.unwrap_or(envelope.received_at),
-                    },
-                );
-            }
+            self.replies.record_ordered(
+                conversation,
+                ReplyContext {
+                    message_id: envelope.message_id,
+                    context_token: None,
+                    thread_id: None,
+                    at: envelope.occurred_at.unwrap_or(envelope.received_at),
+                },
+                replay,
+            );
         }
         Ok(())
     }
