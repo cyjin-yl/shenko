@@ -511,16 +511,16 @@ impl Store {
         let mut obligations = Vec::new();
         let mut seen = HashSet::new();
         for id in preferred.iter().take((limit / 4).max(1)) {
-            if let Some((owner, body, state)) = read_obligation(&conn, *id)?
+            if let Some((owner, body, state)) = read_obligation(conn, *id)?
                 && owner == agent_id && state == "open" && seen.insert(*id) {
                 obligations.push(body);
             }
         }
-        let mut rows = obligation_rows(&conn,
+        let mut rows = obligation_rows(conn,
             "WHERE agent_id=?1 AND state='open' ORDER BY created_seq,obligation_id LIMIT ?2 OFFSET ?3",
             params![agent_id.to_string(), limit as i64, rotation_start])?;
         if rows.len() < limit && rotation_start > 0 {
-            rows.extend(obligation_rows(&conn,
+            rows.extend(obligation_rows(conn,
                 "WHERE agent_id=?1 AND state='open' ORDER BY created_seq,obligation_id LIMIT ?2",
                 params![agent_id.to_string(), (limit - rows.len()) as i64])?);
         }

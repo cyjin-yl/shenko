@@ -462,7 +462,11 @@ pub struct SubjectContextRef {
     /// transaction. `None` marks a plan sealed by a binary without watermarks;
     /// those keep the legacy global commit-log equation. Not canonical fact:
     /// it stays out of transition inputs and replication projections.
-    #[serde(default)]
+    // Omitted when absent so plans sealed by watermark-less binaries
+    // re-serialize byte-stably: the correction path compares raw
+    // `/context/source` JSON (context_correction.rs) and a trailing
+    // `null` would read as a changed seal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_revision: Option<u64>,
 }
 
