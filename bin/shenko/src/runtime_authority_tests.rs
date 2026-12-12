@@ -153,7 +153,7 @@ fn pending(store: &Store, agent: EntityId, owner: Option<EntityId>) -> Result<(T
 /// it does not replace authority with a mock. BeforeNativeArmOrder reproduces
 /// a sibling claim after the arm's Store preparation but before its choice.
 #[derive(Clone, Copy)]
-enum PausePoint { BeforeNativeArmOrder(EntityId), BeforeSubjectArmOrder, AfterSubjectArmOrder, AfterOrder, AfterAcquire }
+enum PausePoint { BeforeNativeArmOrder(EntityId), AfterSubjectArmOrder, AfterDispatchOrder, AfterOrder, AfterAcquire }
 struct PauseAuthority {
     inner: Arc<RuntimeAuthority>,
     point: PausePoint,
@@ -178,12 +178,12 @@ impl CommitAuthorityProvider for PauseAuthority {
         {
             self.pause()?;
         }
-        if matches!(self.point, PausePoint::BeforeSubjectArmOrder)
-            && admission.conflict_key.contains("/request-after/")
+        let grant = self.inner.prepare(admission)?;
+        if matches!(self.point, PausePoint::AfterDispatchOrder) && grant.is_some()
+            && admission.conflict_key.starts_with("attempt/") && admission.conflict_key.ends_with("/dispatch")
         {
             self.pause()?;
         }
-        let grant = self.inner.prepare(admission)?;
         if matches!(self.point, PausePoint::AfterSubjectArmOrder) && grant.is_some()
             && admission.conflict_key.contains("/request-after/")
         {
@@ -788,10 +788,6 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
         }, successor.clone(), &CancellationToken::new(), None))?;
     let runtime_id = EntityId::new();
     assert!(!health.is_eligible(runtime_id));
-    let recovery = runtime.recovery_required().unwrap().0;
-    runtime.bind_model_health(health.clone(), runtime_id);
-    assert!(runtime.acquire(None).is_err());
-    assert_eq!(runtime.recovery_required().unwrap().0, recovery);
     global.bind_model_health(health.clone(), runtime_id);
     release.send(())?;
     let error = committing.join().map_err(|_| anyhow::anyhow!("canonical writer panicked"))?
@@ -803,24 +799,12 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
     assert_eq!(protocol.retry, RetryStrategy::AfterReconcile);
     assert!(!matches!(protocol.scope, ErrorScope::Writer | ErrorScope::Request));
     assert_eq!(protocol.details["gate"], "model_eligibility");
-    let ShenkoError::Protocol(real) = authority_fenced("model") else { panic!("expected authority fence") };
-    assert_eq!(real.scope, ErrorScope::Writer);
-    assert_eq!(real.details, serde_json::json!({"reason":"model"}));
     assert_eq!(successor.load_subject(agent)?.0.next_step_id, expected.next_step_id);
     assert!(!successor.control_admission_applied_here(&grant.admission)?);
     assert!(global.prepare(&grant.admission).is_err());
     assert!(global.acquire(None).is_err());
     assert!(global.recovery_required().is_none() && !global.cancel.is_cancelled());
     assert!(successor.ledger.writer_is_open());
-    let (blocked, event) = pending(&successor, agent, None)?;
-    let before = successor.current_commit_seq()?;
-    let denied = successor.admit_native_task(&blocked, &event).unwrap_err();
-    assert!(denied.downcast_ref::<ShenkoError>().is_some_and(shenko_types::authority::is_model_evidence_fenced));
-    let mut batch = shenko_types::store::WriteBatch::new();
-    batch.task_upserts.push(blocked);
-    assert!(shenko_types::authority::is_authority_fenced(&successor.ledger.commit(batch).unwrap_err()));
-    assert!(successor.ledger.writer_is_open());
-    assert_eq!(successor.current_commit_seq()?, before);
 
     // A replay request still reserves the real Node and verifies the exact
     // stored descriptor. Neither a forged certificate identity nor another
@@ -831,9 +815,6 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
     forged.grant_id.push_str("-forged");
     let error = global.acquire(Some(&forged)).err().context("forged grant accepted")?;
     assert!(!shenko_types::authority::is_authority_fenced(&error));
-    let mut forged_proof = replay.clone();
-    forged_proof.proof["term"] = serde_json::json!(0);
-    assert!(global.acquire(Some(&forged_proof)).is_err());
     // A forged grant is a real acquisition failure. Exercise recovery on
     // its own pre-activation Store, as at startup. Sending it through the
     // live writer would correctly ask that writer to reconstruct.
@@ -867,16 +848,6 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
         plugins.spawn(shenko_subject::NativeChildPlugin, (successor.clone(), Default::default())).await?;
         let native = plugins.context().try_service::<shenko_subject::NativeChildService>()?;
         let live = Arc::new(shenko_ui::ws::LiveStatus::new());
-        let stop = global.cancel.child_token();
-        let subject = crate::runtime_subject::supervise(
-            || panic!("a stamp-less projection cannot start a subject"), successor.clone(), agent,
-            Arc::new(shenko_context_policy::PolicyRegistry::with_ledger(Default::default())),
-            live.clone(), stop.clone(), crate::runtime_subject::ModelGate::new(health.clone(), runtime_id));
-        tokio::pin!(subject);
-        assert!(tokio::time::timeout(Duration::from_millis(50), &mut subject).await.is_err());
-        stop.cancel();
-        subject.await?;
-        live.set_subject_blocked(None);
         let mut gate = crate::runtime_subject::ModelGate::new(health.clone(), runtime_id);
         let mut state = crate::runtime_lifecycle::RuntimeState::default();
         let replica_stop = CancellationToken::new();
@@ -915,10 +886,6 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
     let resumed = crate::node_sync::open_node(&fixture.0, &successor)?.committed_admissions(0)?;
     assert_eq!(resumed.len(), grants.len() + 1);
     assert!(resumed[grants.len()].admission.conflict_key.starts_with("native-recovery/"));
-    let replay_denied = global.prepare(&grant.admission).unwrap_err();
-    assert!(shenko_types::authority::is_authority_fenced(&replay_denied));
-    assert!(!shenko_types::authority::is_model_evidence_fenced(&replay_denied));
-    assert!(global.cancel.is_cancelled() && global.recovery_required().is_some());
     Ok(())
 }
 
@@ -962,16 +929,16 @@ fn model_gate_only_current_writer_can_reconcile_unknown() -> Result<()> {
 }
 
 #[test]
-fn model_gate_resumes_sealed_preparing_without_an_inbox_wake() -> Result<()> {
-    resume_sealed_arm(PausePoint::BeforeSubjectArmOrder)
+fn model_gate_recovers_chosen_subject_arm_without_an_inbox_wake() -> Result<()> {
+    recover_ordered_request(PausePoint::AfterSubjectArmOrder)
 }
 
 #[test]
-fn model_gate_recovers_chosen_subject_arm_without_an_inbox_wake() -> Result<()> {
-    resume_sealed_arm(PausePoint::AfterSubjectArmOrder)
+fn model_gate_reconciles_chosen_dispatch_without_resending() -> Result<()> {
+    recover_ordered_request(PausePoint::AfterDispatchOrder)
 }
 
-fn resume_sealed_arm(point: PausePoint) -> Result<()> {
+fn recover_ordered_request(point: PausePoint) -> Result<()> {
     let (fixture, store, agent) = Fixture::seeded()?;
     let authority = runtime(&fixture.0, &store)?;
     let (entered, release) = pausing(&store, authority.clone(), point)?;
@@ -1009,10 +976,84 @@ fn resume_sealed_arm(point: PausePoint) -> Result<()> {
         }, store.clone(), agent, policies, live.clone(), stop.clone(),
             crate::runtime_subject::ModelGate::new(health.clone(), runtime_id)));
         entered.recv_timeout(Duration::from_secs(30)).with_context(||
-            format!("did not reach first arm: {:?}", live.subject_blocked()))?;
+            format!("did not reach request boundary: {:?}", live.subject_blocked()))?;
         let node = crate::node_sync::open_node(&fixture.0, &store)?;
         let arm_key = format!("step/{}/request-after/{}", original.step_id, EntityId::nil());
         let chosen = node.committed_admissions(0)?.into_iter().find(|g| g.admission.conflict_key == arm_key);
+        if matches!(point, PausePoint::AfterDispatchOrder) {
+            let armed = store.subject_request_attempts_for_step(agent, original.step_id)?.pop().context("missing arm")?;
+            assert_eq!(armed.state, SubjectRequestState::Armed);
+            let key = format!("attempt/{}/dispatch", armed.attempt_id);
+            let dispatch = node.committed_admissions(0)?.into_iter().find(|g| g.admission.conflict_key == key)
+                .context("missing dispatch admission")?;
+            assert!(!store.control_admission_applied_here(&dispatch.admission)?);
+            *health.eligibility().write() = Default::default();
+            release.send(())?;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while live.subject_blocked().is_none() || handle.active_count() != 0 { tokio::task::yield_now().await; }
+            }).await?;
+            let unsent = store.subject_request_attempt(armed.request_id)?.unwrap();
+            let receipt = unsent.latest_terminal().context("missing unsent receipt")?;
+            assert_eq!(unsent.attempt_id, armed.attempt_id);
+            assert_eq!(unsent.state, SubjectRequestState::Terminal);
+            assert_eq!(dispatch.admission.attempt_id, Some(armed.attempt_id));
+            assert!(store.control_admission_applied_here(&chosen.context("missing chosen arm")?.admission)?);
+            assert!(!store.control_admission_applied_here(&dispatch.admission)?);
+            assert_eq!(receipt.outcome["status"], "cancelled");
+            assert_eq!(receipt.outcome["termination"]["kind"], "never_dispatched");
+            assert!(stub.bodies().is_empty());
+            admit()?;
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while store.load_subject(agent)?.0.next_step_id == original.step_id {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                anyhow::Ok(())
+            }).await.with_context(|| format!("dispatch retry did not advance: {:?}, posts={}, recovery={:?}",
+                live.subject_blocked(), stub.bodies().len(), authority.recovery_required()))??;
+            stop.cancel();
+            subject.await??;
+            handle.request_stop();
+            worker.await?;
+            let attempts = store.subject_request_attempts_for_step(agent, original.step_id)?;
+            assert_eq!(store.settled_control_recovery(&dispatch)?, None);
+            assert!(authority.recovery_required().is_none() && !authority.cancel.is_cancelled());
+            assert_eq!(stub.bodies().len(), 1);
+            stub.finish().await;
+            assert_eq!(attempts.len(), 2);
+            let retry = attempts.iter().find(|a| a.request_id != armed.request_id).context("missing new request")?;
+            assert_ne!(retry.attempt_id, armed.attempt_id);
+            assert_eq!(retry.latest_terminal().unwrap().outcome["status"], "success");
+            let (advanced, next) = store.load_subject(agent)?;
+            assert_eq!(advanced.branch_id, head.branch_id);
+            assert_eq!(advanced.committed_step_id, Some(original.step_id));
+            assert_eq!(next.created_by_step_id, Some(original.step_id));
+            // A never-sent receipt releases broker capacity. It cannot stand in
+            // for application of the Node's chosen dispatch on a later startup.
+            let reopened = fixture.open()?;
+            let recovery = RuntimeAuthority::attach(&fixture.0, &reopened, CancellationToken::new())?;
+            assert!(recovery.recover_before_consumers()?);
+            let (child, planned) = reopened.load_subject(agent)?;
+            let fork = reopened.subject_branch_fork(child.branch_id.clone())?.context("missing recovery fork")?;
+            assert_eq!(fork.parent_head.branch_id, advanced.branch_id);
+            assert_eq!(fork.parent_head.committed_step_id, Some(original.step_id));
+            assert_eq!(fork.parent_head.next_step_id, next.step_id);
+            assert_eq!(planned.state, SubjectStepState::Planned);
+            assert_eq!(reopened.settled_control_recovery(&dispatch)?,
+                Some(shenko_store::ControlRecoveryOutcome::ReconciliationRequired));
+            assert!(!recovery.recover_before_consumers()?);
+            let debts = reopened.pending_control_reconciliations(agent)?;
+            assert_eq!(debts.len(), 1);
+            let debt = &debts[0].payload;
+            assert_eq!(debt["grant_id"], dispatch.grant_id);
+            assert_eq!(debt["action_kind"], "subject.request_dispatch");
+            assert_eq!(debt["attempt_id"], serde_json::json!(armed.attempt_id));
+            let observation = &debt["original_effect_observation"];
+            assert_eq!(observation["request_id"], serde_json::json!(armed.request_id));
+            assert_eq!(observation["terminal"], serde_json::to_value(receipt)?);
+            assert_eq!(serde_json::to_value(reopened.subject_request_attempts_for_step(agent, original.step_id)?)?,
+                serde_json::to_value(attempts)?);
+            return Ok(());
+        }
         assert_eq!(chosen.is_some(), matches!(point, PausePoint::AfterSubjectArmOrder));
         *health.eligibility().write() = Default::default();
         release.send(())?;

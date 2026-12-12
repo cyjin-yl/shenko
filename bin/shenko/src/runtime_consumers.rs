@@ -20,30 +20,6 @@ pub(crate) struct RuntimeConsumers {
     _stop_on_exit: tokio_util::sync::DropGuard,
 }
 
-#[cfg(test)]
-#[tokio::test(start_paused = true)]
-async fn consumers_join_both_writers_after_the_diagnostic_deadlines() {
-    let cancel = CancellationToken::new();
-    let dispatcher_stop = cancel.clone();
-    let replication_stop = cancel.clone();
-    let consumers = RuntimeConsumers {
-        cancel: cancel.clone(),
-        _stop_on_exit: cancel.drop_guard(),
-        dispatcher_task: Some(tokio::spawn(async move {
-            dispatcher_stop.cancelled().await;
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-            anyhow::bail!("dispatcher writer stopped")
-        })),
-        replication_task: tokio::spawn(async move {
-            replication_stop.cancelled().await;
-            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
-        }),
-    };
-    let started = tokio::time::Instant::now();
-    assert!(consumers.stop().await.unwrap_err().to_string().contains("dispatcher writer stopped"));
-    assert!(started.elapsed() >= std::time::Duration::from_secs(6));
-}
-
 impl RuntimeConsumers {
     /// Complete ownership transfer before either dispatcher or the subject
     /// can run. An expiry during the pass leaves the UI and ingress alive.

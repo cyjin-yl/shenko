@@ -98,7 +98,6 @@ pub struct NativeT2AuthorityState {
     pub last: String,
     pub lose_reply: bool,
     pub fail_before_choose: bool,
-    pub unmaterialized: usize,
     /// Interleave after the retained choice, immediately before materializing
     /// it. Release the fixture lock before entering the real Store or SQLite.
     pub before_materialize: Option<Box<dyn FnOnce() -> Result<()> + Send>>,
@@ -111,9 +110,6 @@ pub struct NativeT2Authority {
 }
 
 impl shenko_types::authority::CommitAuthorityProvider for NativeT2Authority {
-    fn action_unmaterialized(&self, _: &shenko_types::authority::CommitAuthorityGrant) {
-        self.state.lock().unmaterialized += 1;
-    }
     fn source_id(&self) -> &str {
         self.source
     }
@@ -184,8 +180,7 @@ impl shenko_types::authority::CommitAuthorityProvider for NativeT2Authority {
         let interleave = grant.and_then(|_| state.before_materialize.take());
         drop(state);
         if let Some(interleave) = interleave {
-            interleave().map_err(|error| error.downcast::<shenko_types::error::ShenkoError>()
-                .unwrap_or_else(|error| shenko_types::error::ShenkoError::other(error.to_string())))?;
+            interleave().map_err(|error| shenko_types::error::ShenkoError::other(error.to_string()))?;
         }
         Ok(Box::new(CanonicalGuard(self.stamp.clone())))
     }

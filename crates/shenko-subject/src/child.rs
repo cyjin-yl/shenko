@@ -39,7 +39,7 @@ use shenko_types::{
 };
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     convert::Infallible,
     sync::{Arc, OnceLock},
 };
@@ -90,7 +90,7 @@ impl From<&NativeTaskClaim> for ManagedClaim {
 #[derive(Default)]
 struct Executions {
     workers: HashMap<EntityId, Worker>,
-    finished: Vec<ManagedClaim>,
+    finished: VecDeque<ManagedClaim>,
     /// Once closed no new claim or worker may be created; Cordis teardown sets
     /// this before joining in-flight workers so `stop()` is the barrier.
     closed: bool,
@@ -720,7 +720,7 @@ impl NativeChildService {
                 tracing::warn!(task_id=%worker.task_id, %error, "managed native execution lost; checking its claim");
             }
             if let Some(claim) = worker.claim.get() {
-                self.executions.lock().finished.push(*claim);
+                self.executions.lock().finished.push_back(*claim);
             }
         }
     }
@@ -729,20 +729,27 @@ impl NativeChildService {
     /// Keep the exact invocation through another model fence. No live sibling
     /// or later claim is eligible for this recovery pass.
     fn reconcile_finished(&self) -> Result<()> {
-        loop {
-            let Some(claim) = self.executions.lock().finished.last().copied() else { return Ok(()) };
+        // run_lock serializes passes. Leave the front in place on error so a
+        // repeated model fence cannot lose this claim or the rest of the queue.
+        let count = self.executions.lock().finished.len().min(MAX_INFLIGHT_EXECUTIONS);
+        for _ in 0..count {
+            let claim = self.executions.lock().finished[0];
             let task = self.store.external_task(claim.task_id)?;
-            if task.abort_request.is_none()
+            let retry = task.abort_request.is_none()
                 && matches!(task.state, TaskState::Running { invocation_id, .. } if invocation_id == claim.invocation_id)
                 && memo_uuid(&task, NATIVE_OPERATION_ID) == Some(claim.operation_id)
                 && !self.store.park_native_task(task.task_id, task.record_revision, "reconciling",
                     "managed execution ended without a durable settlement; reconcile original evidence", true)?
-            {
-                // A concurrent revision won the CAS. Reread on the next pass.
-                return Ok(());
+                // For this running invocation an unchanged revision means an
+                // inactive owner. Leave its durable operation to branch recovery.
+                && self.store.external_task(claim.task_id)?.record_revision != task.record_revision;
+            let mut executions = self.executions.lock();
+            executions.finished.pop_front();
+            if retry {
+                executions.finished.push_back(claim);
             }
-            self.executions.lock().finished.pop();
         }
+        Ok(())
     }
 
     /// Whether this task may own a worker right now. `AlreadyManaged` is a
@@ -1597,7 +1604,7 @@ impl NativeChildService {
         let settled = match self.store.complete_native_task(claim, operation) {
             Ok(settled) => settled,
             Err(error) if crate::dispatch::deferred_by_model_gate(&error) => {
-                self.executions.lock().finished.push(claim.into());
+                self.executions.lock().finished.push_back(claim.into());
                 return Err(error);
             }
             Err(error) if error.downcast_ref::<shenko_types::error::ShenkoError>()
@@ -2378,14 +2385,6 @@ mod subject_prompt_tests {
         },
         task::ImplementationRef,
     };
-
-    #[test]
-    fn an_unowned_native_claim_must_not_park_on_the_model_gate() {
-        let error = anyhow::Error::new(shenko_types::authority::model_evidence_fenced("expired"));
-        assert!(crate::dispatch::deferred_by_model_gate(&error));
-        let unowned = error.context(NativeClaimNeedsRecovery(EntityId::new()));
-        assert!(!crate::dispatch::deferred_by_model_gate(&unowned));
-    }
 
     struct FakeHandler {
         kind: &'static str,

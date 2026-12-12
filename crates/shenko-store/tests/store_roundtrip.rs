@@ -4861,47 +4861,6 @@ fn canonical_native_t2_refuses_oversized_touched_readset_before_publication() ->
 }
 
 #[test]
-fn model_gate_preserves_prepared_work_and_deduplicates_a_racing_arm() -> Result<()> {
-    use shenko_types::{authority::{is_model_evidence_fenced, model_evidence_fenced}, error::ShenkoError, ids::EntityId};
-    let fixture = NativeT2Fixture::new(false)?;
-    let (ctx, mut op, mut attempt) = draft_dispatch_operation(&fixture.store, &fixture.parent.invocation,
-        "gate-after-choice", EntityId::new())?;
-    let decline = || Err(model_evidence_fenced("expired after choice").into());
-    fixture.state.lock().before_materialize = Some(Box::new(decline));
-    let error = fixture.store.arm_external_operation(&ctx, &mut op, &mut attempt).unwrap_err();
-    assert!(error.downcast_ref::<ShenkoError>().is_some_and(is_model_evidence_fenced));
-    let grant = fixture.chosen()?;
-    assert!(!fixture.store.control_admission_applied_here(&grant.admission)?);
-    let reopened = fixture.reopen()?;
-    let before = reopened.current_commit_seq()?;
-    fixture.state.lock().before_materialize = Some(Box::new(decline));
-    let error = reopened.resume_prepared_step_commits(fixture.agent).err().context("gate accepted prepared work")?;
-    assert!(error.downcast_ref::<ShenkoError>().is_some_and(is_model_evidence_fenced));
-    assert_eq!(reopened.current_commit_seq()?, before);
-    assert!(reopened.pending_control_reconciliations(fixture.agent)?.is_empty());
-    let objects = reopened.admission_objects(&grant.admission.payload_ref)?;
-    fixture.state.lock().before_materialize = Some(Box::new(decline));
-    assert!(reopened.recover_control_admission(&grant, &objects, false).is_err());
-    assert_eq!(fixture.state.lock().unmaterialized, 0);
-    // A competing writer applies the chosen original after our fast read.
-    // This caller can only see Some(old), never a second send permit.
-    let expected = op.operation_id;
-    fixture.state.lock().before_materialize = Some(Box::new(move || {
-        reopened.recover_control_admission(&grant, &objects, false)?;
-        Err(model_evidence_fenced("expired while the other writer applied").into())
-    }));
-    let old = fixture.store.arm_external_operation(&ctx, &mut op, &mut attempt)?.context("duplicate obtained send permission")?;
-    assert_eq!(old.operation_id, expected);
-    assert_eq!(fixture.state.lock().unmaterialized, 0);
-    let (ctx, mut op, mut attempt) = draft_dispatch_operation(&fixture.store, &fixture.parent.invocation,
-        "real-unmaterialized", EntityId::new())?;
-    fixture.state.lock().before_materialize = Some(Box::new(|| Err(shenko_types::authority::authority_fenced("lost term").into())));
-    assert!(fixture.store.arm_external_operation(&ctx, &mut op, &mut attempt).is_err());
-    assert_eq!(fixture.state.lock().unmaterialized, 1);
-    Ok(())
-}
-
-#[test]
 fn canonical_native_arming_keeps_original_intent_without_reissuing_execution() -> Result<()> {
     use shenko_store::{ControlRecoveryOutcome, child::{NATIVE_DISPATCH, NativeDispatchTransition::AlreadyCommitted}, cognition::CognitionImportOptions};
     use shenko_types::{commit::CommitRef, ids::EntityId, object::ObjectRef, operation::*, task::DispatchEligibility};

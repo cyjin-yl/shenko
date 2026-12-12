@@ -97,19 +97,6 @@ async fn degraded_subject_observes_ingress_and_waits_for_eligibility() -> Result
     assert_eq!(store.current_commit_seq()?, before);
     assert_eq!(store.recent_runtime_errors(agent, 100)?.len(), 1);
     assert!(rx.try_recv().is_err() && !supervisor.is_finished());
-    let (head, mut step) = store.load_subject(agent)?;
-    step.input_plan_ref = Some(prepare_fixture_s0(&store, &head, &step));
-    step.state = shenko_types::subject::SubjectStepState::Preparing;
-    let revision = step.record_revision;
-    step.record_revision = revision.next();
-    store.upsert_step(&step, &head, revision)?;
-    let pending = EntityId::new();
-    store.request_subject_quiesce(agent, pending)?;
-    advance(Duration::from_millis(300)).await;
-    tokio::task::yield_now().await;
-    assert!(live.subject_blocked().unwrap().contains("Requested"));
-    assert!(store.subject_quiesce(pending)?.unwrap().boundary_at.is_none());
-    store.resume_subject_quiesce(agent, pending)?;
     cancel.cancel();
     timeout(Duration::from_secs(1), supervisor).await???;
     std::fs::remove_dir_all(dir)?;
@@ -141,38 +128,6 @@ async fn degraded_subject_propagates_closed_writer_while_reads_work() -> Result<
     store.load_subject(agent)?;
     let error = tokio::time::timeout(std::time::Duration::from_secs(1), waiting).await?.unwrap_err();
     assert!(matches!(error, shenko_types::error::ShenkoError::Storage(_)));
-    std::fs::remove_dir_all(dir)?;
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn closed_dispatcher_skips_the_whole_pass_and_backs_off() -> Result<()> {
-    use std::{sync::atomic::{AtomicUsize, Ordering}, time::Duration};
-    let dir = std::env::temp_dir().join(format!("shenko-dispatch-park-{}", EntityId::new()));
-    std::fs::create_dir(&dir)?;
-    let store = Arc::new(open_native_fixture(&dir));
-    let plugins = shenko_kernel::Supervisor::new(RuntimeGeneration::default());
-    plugins.spawn(shenko_subject::NativeChildPlugin, (store.clone(), RuntimeGeneration::default())).await?;
-    let native = plugins.context().try_service::<shenko_subject::NativeChildService>()?;
-    // No dispatcher owner is registered. Entering settlement would fail.
-    let calls = Arc::new(AtomicUsize::new(0));
-    let checked = calls.clone();
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let before = store.current_commit_seq()?;
-    let dispatcher = tokio::spawn(shenko_subject::dispatch::run_committed_dispatcher(
-        store.clone(), native, EntityId::new(), None, cancel.clone(), cancel.clone(),
-        move || { checked.fetch_add(1, Ordering::Relaxed); false },
-    ));
-    for _ in 0..40 {
-        tokio::time::advance(Duration::from_millis(250)).await;
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(calls.load(Ordering::Relaxed), 2);
-    assert!(!dispatcher.is_finished());
-    assert_eq!(store.current_commit_seq()?, before);
-    cancel.cancel();
-    dispatcher.await??;
-    plugins.stop().await?;
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }

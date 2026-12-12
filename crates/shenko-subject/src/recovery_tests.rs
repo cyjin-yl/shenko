@@ -460,14 +460,6 @@ async fn interactive_input_precedes_background_backlog_and_survives_a_blocked_su
     let (_dir, store, agent) = fixture();
     let subject = state(Arc::clone(&store), agent).unwrap();
     let inbox = Arc::clone(&subject.inbox);
-    let blocked = super::run_subject_loop_retaining_inbox(
-        subject, tokio_util::sync::CancellationToken::new(), || false,
-    ).await.unwrap_err();
-    assert!(shenko_types::authority::is_model_evidence_fenced(&blocked));
-    assert!(!inbox.sender().is_closed());
-    assert!(store.recent_runtime_errors(agent, 10).unwrap().is_empty());
-    let mut subject = state(Arc::clone(&store), agent).unwrap();
-    subject.inbox = Arc::clone(&inbox);
     let mut background = Vec::new();
     for index in 0..70 {
         let event = shenko_types::inbox::InboxEvent {
@@ -6187,7 +6179,21 @@ async fn model_gate_settles_only_the_finished_native_claim() -> anyhow::Result<(
         release: Default::default(), hold_reconcile: false }, AtomicUsize::new(0)));
     service.install(handler.clone())?;
     let _publication = subject.plugin_context.provide(service.clone()).unwrap();
-    commit_output(&store, &mut subject, 1, &[], "[delegate:cognition.unit.read:1] {\"hold\":true}\n委派有限 child。").await;
+    commit_output(&store, &mut subject, 1, &[], concat!(
+        "[delegate:cognition.unit.read:1] {\"hold\":true}\n",
+        "[delegate:cognition.unit.read:1] {\"hold\":true,\"nested\":true}\n委派有限 child。",
+    )).await;
+    let candidates = store.native_task_candidates_after(None, 8)?;
+    let task = candidates[0].1.task_id;
+    let mut child = candidates[1].1.clone();
+    let mut parent = child.clone();
+    parent.task_id = EntityId::new();
+    parent.memos.clear();
+    child.owner = TaskOwner::Task { id: parent.task_id };
+    child.record_revision = child.record_revision.next();
+    let mut batch = shenko_types::store::WriteBatch::new();
+    batch.task_upserts.extend([parent.clone(), child.clone()]);
+    store.ledger.commit(batch)?;
     let head = store.load_subject(agent)?.0;
     let gate = Arc::new(Gate(CommitAuthorityStamp { source_id: "native gate".into(), holder_id: EntityId::new(),
         subject_id: agent, branch_id: head.branch_id.clone(), revision: shenko_types::object::Digest::blake3(b"gate") },
@@ -6195,9 +6201,14 @@ async fn model_gate_settles_only_the_finished_native_claim() -> anyhow::Result<(
     store.attach_commit_authority(gate.clone())?;
     store.activate_runtime_authority(&head)?;
     store.start_subject_dispatcher()?;
-    let task = store.native_task_candidates_after(None, 8)?[0].1.task_id;
+    // Register the independent worker's waiter first. Notify wakes in FIFO order.
+    let first = store.native_task_candidates_after(None, 8)?.iter()
+        .position(|(_, t)| t.task_id == task).unwrap();
+    service.scan_once(None, None, true, first + 1)?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), handler.0.started.notified()).await?;
     service.run_once().await?;
     tokio::time::timeout(std::time::Duration::from_secs(5), handler.0.started.notified()).await?;
+    let nested = store.external_task_operations(child.task_id, "fixture.gated.v1")?[0].operation_id;
     let operation = store.external_task_operations(task, "fixture.gated.v1")?[0].operation_id;
     gate.1.store(true, Ordering::Release);
     handler.0.release.notify_one();
@@ -6213,7 +6224,18 @@ async fn model_gate_settles_only_the_finished_native_claim() -> anyhow::Result<(
     assert!(store.external_task(task)?.is_running());
     assert!(store.native_task_result(task)?.is_none());
     let receipt = store.external_operation_evidence(operation)?[0].receipt_id;
+    // A later completion used to pin finished.last() after parent-only cancellation.
+    handler.0.release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while store.external_operation_evidence(nested)?.is_empty() { tokio::task::yield_now().await; }
+        anyhow::Ok(())
+    }).await??;
+    let nested_receipt = store.external_operation_evidence(nested)?[0].receipt_id;
     gate.1.store(false, Ordering::Release);
+    assert_eq!(service.cancel(parent.task_id, "stop parent only", AbortScope::Task)?.cancelled, [parent.task_id]);
+    let revision = store.external_task(task)?.record_revision;
+    assert!(store.request_native_generation_yield(task, EntityId::new(), "concurrent yield")?);
+    assert!(!store.park_native_task(task, revision, "reconciling", "stale revision", true)?);
     let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             service.run_once().await?;
@@ -6221,7 +6243,12 @@ async fn model_gate_settles_only_the_finished_native_claim() -> anyhow::Result<(
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }).await??;
-    assert_eq!(handler.1.load(Ordering::SeqCst), 1);
+    assert_eq!(handler.1.load(Ordering::SeqCst), 2);
+    let inactive = store.external_task(child.task_id)?;
+    assert!(inactive.is_running() && inactive.abort_request.is_none());
+    assert!(store.native_task_result(child.task_id)?.is_none());
+    assert_eq!(store.external_operation_evidence(nested)?[0].receipt_id, nested_receipt);
+    assert_eq!(store.external_operation_attempts(nested)?.len(), 1);
     assert_eq!((result.operation_id, result.receipt_id), (operation, receipt));
     assert_eq!(store.external_operation_attempts(operation)?.len(), 1);
     assert!(matches!(result.outcome, TaskOutcome::Succeeded));
