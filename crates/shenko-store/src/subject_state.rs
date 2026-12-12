@@ -1058,14 +1058,11 @@ impl Store {
         // A recovery fork continues the same subject. An obligation created
         // before the fork stays the subject's own, and S1 settles it on the
         // child; "earlier" is therefore a position on the step's lineage.
-        let mut forks: HashMap<String, (String, u64)> = HashMap::new();
-        for row in rows.iter().filter(|row| row.table == "subject_branch_forks") {
-            let fork: crate::subject_branches::SubjectBranchFork =
-                serde_json::from_str(row.value("data").context("fork receipt missing")?)?;
-            ensure!(fork.branch_id.0.to_string() == row.key, "fork receipt names another branch");
-            forks.insert(row.key.clone(),
-                (fork.parent_head.branch_id.0.to_string(), fork.parent_head.committed_step_no));
-        }
+        let forks = if rows.iter().any(|row| row.table == "subject_branch_forks") {
+            crate::subject_branches::validate_branch_ancestry(rows)?.forks
+        } else {
+            HashMap::new()
+        };
         let mut applied: HashMap<String, (ObligationTerminalState, BranchId, u64)> = HashMap::new();
         let mut rejected = Vec::new();
         let mut bound_intents = HashSet::new();
@@ -1203,21 +1200,20 @@ impl Store {
 
 /// Whether `earlier` lies before `later` on `later`'s branch lineage: on the
 /// same branch at a lower step, or on an ancestor branch at or before the
-/// step that branch was forked at. `forks` maps a child branch to its parent
-/// and the parent's committed step at the fork, as `branch_lineage` reads them.
+/// step that branch was forked at.
 fn lineage_precedes(
-    forks: &std::collections::HashMap<String, (String, u64)>,
+    forks: &std::collections::HashMap<EntityId, crate::subject_branches::SubjectBranchFork>,
     earlier: (&BranchId, u64),
     later: (&BranchId, u64),
 ) -> anyhow::Result<bool> {
-    let target = earlier.0.0.to_string();
-    let mut branch = later.0.0.to_string();
+    let target = EntityId(earlier.0.0);
+    let mut branch = EntityId(later.0.0);
     if branch == target { return Ok(earlier.1 < later.1); }
     let mut visited = HashSet::new();
-    while let Some((parent, forked_at)) = forks.get(&branch) {
-        anyhow::ensure!(visited.insert(branch.clone()), "cyclic subject branch ancestry");
-        if *parent == target { return Ok(earlier.1 <= *forked_at); }
-        branch = parent.clone();
+    while let Some(fork) = forks.get(&branch) {
+        anyhow::ensure!(visited.insert(branch), "cyclic subject branch ancestry");
+        branch = EntityId(fork.parent_head.branch_id.0);
+        if branch == target { return Ok(earlier.1 <= fork.parent_head.committed_step_no); }
     }
     Ok(false)
 }

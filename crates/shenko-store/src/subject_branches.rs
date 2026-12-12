@@ -5,7 +5,7 @@
 //! ownership. A child reads a frozen parent prefix; it never rewrites those
 //! originals as if they happened on the child. Neither ancestry nor imported
 //! head snapshots confer controller or dispatcher authority.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -615,24 +615,27 @@ impl Store {
     }
 }
 
-/// Verify a recovery closure before any imported projection is published.
-/// A fork's source prefix and note are required facts, not best-effort hints.
-pub(crate) fn validate_branch_rows(rows: &[crate::cognition_archive::CognitionRow]) -> anyhow::Result<()> {
+pub(crate) struct BranchAncestry {
+    pub(crate) forks: HashMap<EntityId, SubjectBranchFork>,
+    heads: Vec<SubjectBranchHead>,
+    current_heads: HashSet<(EntityId, EntityId, u64)>,
+}
+
+/// Dispatcher recovery needs the same authenticated fork bounds as archive
+/// admission, without loading the entire raw event and notebook history.
+pub(crate) fn validate_branch_ancestry(rows: &[crate::cognition_archive::CognitionRow]) -> anyhow::Result<BranchAncestry> {
     use anyhow::{Context, ensure};
-    use std::collections::HashMap;
     let mut forks = HashMap::new();
     let mut heads = Vec::new();
     let mut snapshots = HashMap::new();
-    let mut steps = HashMap::new();
-    let mut links = HashMap::new();
     let mut current_heads = HashSet::new();
-    let mut events: HashMap<EntityId, Vec<StoredSessionEvent>> = HashMap::new();
     for row in rows {
         match row.table.as_str() {
             "subject_branch_forks" => {
                 let fork: SubjectBranchFork = serde_json::from_str(row.value("data").context("fork data missing")?)?;
                 ensure!(matches!(fork.schema_version, 1 | 2)
-                    && row.value("branch_id") == Some(fork.branch_id.0.to_string().as_str())
+                    && row.key == fork.branch_id.0.to_string()
+                    && row.value("branch_id") == Some(row.key.as_str())
                     && row.value("agent_id") == Some(fork.agent_id.to_string().as_str())
                     && row.value("parent_branch_id") == Some(fork.parent_head.branch_id.0.to_string().as_str())
                     && fork.agent_id == fork.parent_head.agent_id
@@ -657,6 +660,41 @@ pub(crate) fn validate_branch_rows(rows: &[crate::cognition_archive::CognitionRo
                 }
                 heads.push(head);
             }
+            _ => {}
+        }
+    }
+    for head in &heads {
+        if let Some(origin) = &head.branch_origin {
+            let fork = forks.get(&EntityId(head.branch_id.0)).context("subject head omitted its fork receipt")?;
+            let bytes = serde_json::to_vec(fork)?;
+            ensure!(origin.digest == Digest::blake3(&bytes) && origin.bytes == bytes.len() as u64
+                && fork.agent_id == head.agent_id && fork.root_task_id == head.subject_root_task_id
+                && fork.parent_head.genesis_ref == head.genesis_ref,
+                "subject head origin differs from its fork receipt");
+        } else {
+            ensure!(!forks.contains_key(&EntityId(head.branch_id.0)), "fork head omitted its origin reference");
+        }
+    }
+    for (branch, fork) in &forks {
+        let parent = serde_json::to_string(&fork.parent_head)?;
+        ensure!(fork.parent_snapshot_id == Digest::blake3(parent.as_bytes())
+            && snapshots.get(&fork.parent_snapshot_id.0).copied() == Some(parent.as_str()),
+            "fork omitted its exact parent head snapshot");
+        ensure!(heads.iter().any(|head| EntityId(head.branch_id.0) == *branch), "fork child head missing");
+    }
+    Ok(BranchAncestry { forks, heads, current_heads })
+}
+
+/// Verify a recovery closure before any imported projection is published.
+/// A fork's source prefix and note are required facts, not best-effort hints.
+pub(crate) fn validate_branch_rows(rows: &[crate::cognition_archive::CognitionRow]) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    let BranchAncestry { forks, heads, current_heads } = validate_branch_ancestry(rows)?;
+    let mut steps = HashMap::new();
+    let mut links = HashMap::new();
+    let mut events: HashMap<EntityId, Vec<StoredSessionEvent>> = HashMap::new();
+    for row in rows {
+        match row.table.as_str() {
             "subject_steps" => {
                 let step: SubjectStep = serde_json::from_str(row.value("data").context("subject step data missing")?)?;
                 ensure!(row.value("step_id") == Some(step.step_id.to_string().as_str())
@@ -725,23 +763,8 @@ pub(crate) fn validate_branch_rows(rows: &[crate::cognition_archive::CognitionRo
         } else {
             ensure!(head.committed_step_no == 0, "subject head omitted its committed step identity");
         }
-        if let Some(origin) = &head.branch_origin {
-            let fork = forks.get(&EntityId(head.branch_id.0)).context("subject head omitted its fork receipt")?;
-            let bytes = serde_json::to_vec(fork)?;
-            ensure!(origin.digest == Digest::blake3(&bytes) && origin.bytes == bytes.len() as u64
-                && fork.agent_id == head.agent_id && fork.root_task_id == head.subject_root_task_id
-                && fork.parent_head.genesis_ref == head.genesis_ref,
-                "subject head origin differs from its fork receipt");
-        } else {
-            ensure!(!forks.contains_key(&EntityId(head.branch_id.0)), "fork head omitted its origin reference");
-        }
     }
     for (branch, fork) in &forks {
-        let parent = serde_json::to_string(&fork.parent_head)?;
-        ensure!(fork.parent_snapshot_id == Digest::blake3(parent.as_bytes())
-            && snapshots.get(&fork.parent_snapshot_id.0).copied() == Some(parent.as_str()),
-            "fork omitted its exact parent head snapshot");
-        ensure!(heads.iter().any(|head| EntityId(head.branch_id.0) == *branch), "fork child head missing");
         ensure!(rows.iter().any(|row| row.table == "tasks" && row.value("task_id") == Some(fork.root_task_id.to_string().as_str())),
             "fork root task missing");
         let first = rows.iter().find(|row| row.table == "subject_steps" && row.value("step_id") == Some(fork.first_step_id.to_string().as_str()))
