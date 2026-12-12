@@ -261,6 +261,15 @@ pub struct ObligationFrontier {
     pub obligations: Vec<PendingObligation>,
 }
 
+impl ObligationFrontier {
+    /// Bind the bounded page before the prompt budget removes any tail items.
+    pub fn digest(&self) -> Result<shenko_types::object::Digest, ShenkoError> {
+        Ok(shenko_types::object::Digest::blake3(&serde_json::to_vec(&(
+            self.total_open, self.rotation_start, &self.obligations,
+        ))?))
+    }
+}
+
 /// Default bounded page for the obligation frontier sealed into S0. The seal's
 /// admission check re-reads through the same constant so projection and CAS
 /// compare the identical page.
@@ -340,7 +349,7 @@ impl Store {
         let revision: u64 = conn.query_row(
             "SELECT revision FROM context_execution_clock WHERE singleton=1", [], |row| row.get(0),
         ).map_err(storage)?;
-        let Some(since) = since else {
+        let Some(since) = since.filter(|since| *since != revision) else {
             return Ok((revision, Vec::new()));
         };
         if since > revision {

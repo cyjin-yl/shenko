@@ -1607,18 +1607,18 @@ async fn late_history_change_rejects_s0_seal_without_advancing_step() {
         late_id
     );
 
-    // An execution-only commit can change a call's outcome without changing
-    // the raw leaf. It must invalidate the projected request just the same.
+    // A log-only commit between projection and admission must not starve S0.
     let step = sealed_preparing_step(&mut subject, &[], false);
     let scope = EntityId(subject.head.branch_id.0);
     let leaf = store.session_leaf_seq(scope).unwrap();
     let revision = store.context_execution_changes(None).unwrap().0;
+    let source = super::frozen_input(&store, &step).unwrap().context.source;
+    assert_eq!(source.execution_revision, Some(revision));
+    assert_eq!(source.source_commit_seq, store.current_commit_seq().unwrap());
     store
         .commit(shenko_types::store::WriteBatch::new())
         .unwrap();
-    // The empty batch moves the global commit log but NOT the execution
-    // clock, and the seal carries the clock watermark: an unrelated write no
-    // longer invalidates the projection. The stale-source seal is admitted.
+    assert!(store.current_commit_seq().unwrap() > source.source_commit_seq);
     assert_eq!(store.context_execution_changes(None).unwrap().0, revision);
     store
         .upsert_step(&step, &subject.head, RecordRevision(0))
@@ -2459,8 +2459,7 @@ fn execution_commit_during_projection_is_rejected() {
     struct MutatingHistory {
         inner: shenko_context_policy::StoreHistory,
         store: Arc<Store>,
-        mutation: OperationRecord,
-        fired: std::sync::atomic::AtomicBool,
+        mutation: std::sync::Mutex<Option<shenko_types::store::WriteBatch>>,
     }
     impl shenko_context_policy::HistorySource for MutatingHistory {
         fn read_range(
@@ -2469,12 +2468,7 @@ fn execution_commit_during_projection_is_rejected() {
             to: u64,
         ) -> Result<Vec<shenko_context_policy::HistoryItem>, shenko_context_policy::StorageError>
         {
-            if !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                // A real execution-facts write for the call the history
-                // references: the call resolves mid-projection. This moves
-                // the execution clock, not just the commit log.
-                let mut batch = shenko_types::store::WriteBatch::new();
-                batch.operation_upserts.push(self.mutation.clone());
+            if let Some(batch) = self.mutation.lock().unwrap().take() {
                 self.store.commit(batch).unwrap();
             }
             self.inner.read_range(from, to)
@@ -2515,18 +2509,8 @@ fn execution_commit_during_projection_is_rejected() {
         )
         .unwrap();
     let mut batch = shenko_types::store::WriteBatch::new();
-    batch.operation_upserts.push(
-        fixture_operation_record(
-            &store,
-            call,
-            RecordRevision(0),
-            shenko_types::operation::OperationState::InFlight,
-            None,
-            shenko_types::operation::EffectStatus::Unknown,
-            head.committed_at,
-        )
-        .unwrap(),
-    );
+    let mut operation = fixture_operation_record(&store, call, head.committed_at).unwrap();
+    batch.operation_upserts.push(operation.clone());
     store.commit(batch).unwrap();
     let before = store.current_commit_seq().unwrap();
     let revision = store.context_execution_changes(None).unwrap().0;
@@ -2537,20 +2521,10 @@ fn execution_commit_during_projection_is_rejected() {
             Arc::new(shenko_context_policy::estimate_tokens),
         ),
         store: store.clone(),
-        mutation: fixture_operation_record(
-            &store,
-            call,
-            RecordRevision(1),
-            shenko_types::operation::OperationState::Resolved,
-            Some(shenko_types::operation::OperationOutcome::Succeeded),
-            shenko_types::operation::EffectStatus::Complete,
-            head.committed_at,
-        )
-        .unwrap(),
-        fired: std::sync::atomic::AtomicBool::new(false),
+        mutation: std::sync::Mutex::new(Some(shenko_types::store::WriteBatch::new())),
     };
     let window = shenko_context_policy::CommittedWindow::genesis();
-    let error = crate::context_projection::project_payload_stable(
+    let project = || crate::context_projection::project_payload_stable(
         &store,
         scope,
         (&window, &shenko_context_policy::WindowLedger::default()),
@@ -2565,21 +2539,78 @@ fn execution_commit_during_projection_is_rejected() {
             native_history_reasoning: false,
             native_history_tools: false,
         },
-    )
-    .err()
-    .expect("an execution-facts mutation during projection must invalidate the projection");
+    );
+    project().expect("a concurrent log-only commit must not invalidate the projection");
+    assert_eq!(store.current_commit_seq().unwrap(), before + 1);
+    assert_eq!(store.context_execution_changes(None).unwrap().0, revision);
+
+    let mut subject = state(store.clone(), agent).unwrap();
+    let step = sealed_preparing_step(&mut subject, &[], false);
+    let input = super::frozen_input(&store, &step).unwrap();
+    assert!(input.context.unfinished_call_ids.contains(&call.to_string()));
+    let before = store.current_commit_seq().unwrap();
+    let mut batch = shenko_types::store::WriteBatch::new();
+    operation.record_revision = RecordRevision(1);
+    operation.state = shenko_types::operation::OperationState::Resolved;
+    operation.outcome = Some(shenko_types::operation::OperationOutcome::Succeeded);
+    operation.effect_status = shenko_types::operation::EffectStatus::Complete;
+    batch.operation_upserts.push(operation);
+    *history.mutation.lock().unwrap() = Some(batch);
+    let error = project().err().expect("the referenced call resolved mid-projection");
     assert!(matches!(error, ShenkoError::ResnapshotRequired { .. }));
     // The mutation really landed: both the log and the clock advanced.
     assert_eq!(store.current_commit_seq().unwrap(), before + 1);
-    assert_eq!(
-        store.context_execution_changes(None).unwrap().0,
-        revision + 1
-    );
+    let (current, changed) = store.context_execution_changes(Some(revision)).unwrap();
+    assert_eq!(current, revision + 1);
+    assert!(changed.contains(&call.to_string()));
+    // The same write also landed between the earlier projection and its CAS.
+    assert!(matches!(store.upsert_step(&step, &head, RecordRevision(0)),
+        Err(ShenkoError::ResnapshotRequired { reason }) if reason.contains("execution facts")));
+    assert_eq!(store.load_subject(agent).unwrap().1.state, SubjectStepState::Planned);
 }
 
-/// Mandatory-1 regression guard: a raw fact landing between projection and
-/// CAS must surface as the retryable ResnapshotRequired, never the old
-/// terminal conflict that broke the subject loop out of its retry path.
+#[test]
+fn staged_append_reprojects_both_inputs_on_the_same_planned_step() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let (first, second) = (message("first"), message("second"));
+    let stale = sealed_preparing_step(&mut subject, std::slice::from_ref(&first), false);
+    store.stage_subject_inputs(&subject.head, &subject.step, &[shenko_store::SubjectHistoryInput {
+        event_id: second.event_id,
+        event_type: "user".into(),
+        data: serde_json::json!({"v":1, "text":"second", "inbox_event":&second}),
+    }])?;
+    assert!(matches!(store.upsert_step(&stale, &subject.head, RecordRevision(0)),
+        Err(ShenkoError::ResnapshotRequired { .. })));
+    let fresh = sealed_preparing_step(&mut subject, &[], false);
+    store.upsert_step(&fresh, &subject.head, RecordRevision(0))?;
+    let (_, admitted) = store.load_subject(agent)?;
+    assert_eq!(admitted.step_id, stale.step_id);
+    assert_eq!(super::frozen_input(&store, &admitted)?.events, [first, second]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn s0_rejects_settlement_of_the_last_shown_obligation() -> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    commit_output(&store, &mut subject, 1, &[],
+        r#"[obligation] {"description":"check the result","resume_condition":"when ready"}"#).await;
+    let stale = sealed_preparing_step(&mut subject, &[], false);
+    let shown = super::frozen_input(&store, &stale)?.obligations;
+    assert_eq!(shown.len(), 1);
+    // Peer settlement updates the obligation independently of the execution clock.
+    let conn = rusqlite::Connection::open(dir.join("store.db"))?;
+    assert_eq!(conn.execute("UPDATE subject_obligations SET state='completed' WHERE obligation_id=?1",
+        [shown[0].obligation_id.to_string()])?, 1);
+    assert!(matches!(store.upsert_step(&stale, &subject.head, RecordRevision(0)),
+        Err(ShenkoError::ResnapshotRequired { reason }) if reason.contains("obligation frontier")));
+    let fresh = sealed_preparing_step(&mut subject, &[], false);
+    store.upsert_step(&fresh, &subject.head, RecordRevision(0))?;
+    assert!(super::frozen_input(&store, &fresh)?.obligations.is_empty());
+    Ok(())
+}
+
 #[test]
 fn leaf_append_between_projection_and_seal_stays_retryable() {
     let (_dir, store, agent) = fixture();
@@ -2590,7 +2621,7 @@ fn leaf_append_between_projection_and_seal_stays_retryable() {
             &subject.head,
             EntityId::new(),
             "user",
-        &serde_json::json!({"v":1,"text":"landed between projection and seal"}),
+            &serde_json::json!({"v":1,"text":"landed between projection and seal"}),
         )
         .unwrap();
     // The leaf-mismatch branch of the admission check must stay retryable:
@@ -2663,6 +2694,7 @@ fn legacy_plan_without_watermark_keeps_the_global_equation() {
     let step = sealed_preparing_step(&mut subject, &[], false);
     // Downgrade the sealed plan to the legacy shape: no execution watermark.
     let mut legacy = serde_json::to_value(super::frozen_input(&store, &step).unwrap()).unwrap();
+    legacy["context"].as_object_mut().unwrap().remove("obligation_frontier_digest");
     legacy["context"]["source"]
         .as_object_mut()
         .unwrap()
@@ -2699,10 +2731,6 @@ fn legacy_plan_without_watermark_keeps_the_global_equation() {
 fn fixture_operation_record(
     store: &Store,
     operation_id: EntityId,
-    revision: RecordRevision,
-    state: shenko_types::operation::OperationState,
-    outcome: Option<shenko_types::operation::OperationOutcome>,
-    effect_status: shenko_types::operation::EffectStatus,
     prepared_commit: CommitRef,
 ) -> anyhow::Result<OperationRecord> {
     let object = store
@@ -2725,7 +2753,7 @@ fn fixture_operation_record(
     Ok(OperationRecord {
         record_schema_version: 1,
         operation_id,
-        record_revision: revision,
+        record_revision: RecordRevision(0),
         task_id: EntityId::new(),
         logical_key: "fixture-call".into(),
         operation_name: "fixture".into(),
@@ -2743,10 +2771,10 @@ fn fixture_operation_record(
         acceptance_predicate_ref: object.clone(),
         retry_contract_ref: object,
         checkpoint_scope_ref: None,
-        state,
-        outcome,
+        state: shenko_types::operation::OperationState::InFlight,
+        outcome: None,
         outcome_conflict: false,
-        effect_status,
+        effect_status: shenko_types::operation::EffectStatus::Unknown,
         retry_of: None,
         compensates: None,
         possible_duplicate_of: Vec::new(),
@@ -3704,6 +3732,8 @@ fn correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail()
         let mut step = sealed_preparing_step(&mut subject, &[], false);
         let parent = super::frozen_input(&store, &step)?;
         let mut legacy_parent = serde_json::to_value(&parent)?;
+        legacy_parent["context"].as_object_mut().unwrap().remove("obligation_frontier_digest");
+        legacy_parent["context"]["source"].as_object_mut().unwrap().remove("execution_revision");
         legacy_parent["context"]["payload_layout"].as_object_mut().unwrap().remove("fresh_input_tokens");
         legacy_parent["context"]["capabilities"]["max_context_tokens"] = serde_json::json!(legacy_limit);
         let legacy_bytes = serde_json::to_vec(&legacy_parent)?;
@@ -3797,6 +3827,7 @@ fn correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail()
             original.step_id, corrected_step.context_revision.context("corrected revision")?)? == 1);
         let corrected = super::frozen_input(&store, &corrected_step)?;
         let observation = corrected.context.correction_observation.as_ref().context("correction provenance")?;
+        anyhow::ensure!(serde_json::to_value(&observation.parent_source)? == legacy_parent["context"]["source"]);
         let current = observation.new_execution_projection.as_ref().context("new policy observation")?;
         anyhow::ensure!(observation.parent_input_ref == legacy_ref && observation.parent_source == parent.context.source);
         anyhow::ensure!(current.scope_id == parent.context.source.scope_id

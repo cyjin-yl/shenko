@@ -179,6 +179,8 @@ pub(super) struct FrozenCorrectionObservation {
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct FrozenContextInput {
     pub source: SubjectContextRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obligation_frontier_digest: Option<Digest>,
     pub profile_digest: Digest,
     pub capabilities: Option<Arc<ProviderCapabilities>>,
     pub observed_input_tokens: Option<u32>,
@@ -1571,12 +1573,9 @@ pub(super) fn project_payload_stable(
     fresh_ids: &[EntityId],
     options: PayloadProjectionOptions<'_>,
 ) -> Result<StableProjection, ShenkoError> {
-    // The revision is acquired BEFORE any execution-status read. Equality
-    // after projection is what permits this exact revision to enter the seal.
+    // Preserve the global sequence as provenance. Only execution movement
+    // invalidates the projection here and at admission.
     let source_commit_seq = store.current_commit_seq()?;
-    // Admission watermark: also acquired BEFORE any execution-status read.
-    // Unlike the provenance sequence above, this is what gates admission;
-    // the seal's CAS transaction re-checks it against the live clock.
     let (execution_revision, _) = store.context_execution_changes(None)?;
     let ProjectedPayload {
         payload,
@@ -2424,6 +2423,7 @@ fn prepare_context_inner(
     let mut frontier = state.store.subject_obligation_frontier(state.agent_id, state.step.step_no,
         &shenko_store::subject_state::obligation_references(&recovered),
         shenko_store::subject_state::OBLIGATION_FRONTIER_ITEMS)?;
+    let obligation_frontier_digest = frontier.digest()?;
     // The once-per-window reminder is READ here and answered by the commit of
     // the request that carries it. Reading it twice is idempotent.
     state.pending_reminder = state.context_registry.pending_rollover_reminder();
@@ -2646,6 +2646,7 @@ fn prepare_context_inner(
                 leaf_seq: history.leaf, input_raw_event_ids,
                 window_id: window.id, window_generation: window.generation, model_generation,
                 execution_revision: Some(execution_revision) },
+            obligation_frontier_digest: Some(obligation_frontier_digest),
             profile_digest, capabilities: state.context_model_capabilities().clone(),
             observed_input_tokens,
             estimated_input_tokens,

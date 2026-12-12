@@ -1041,8 +1041,7 @@ impl Store {
         Ok(())
     }
 
-    /// Global mutation boundary used by S0 to detect execution-ledger changes
-    /// even when they do not append a raw session event.
+    /// Global ledger provenance for S0 and the legacy admission boundary.
     pub fn current_commit_seq(&self) -> Result<u64, ShenkoError> {
         let conn = self.ledger.conn.lock();
         let seq: i64 = conn.query_row("SELECT COALESCE(MAX(seq),0) FROM commit_log", [], |row| row.get(0))
@@ -1060,12 +1059,11 @@ impl Store {
     ) -> Result<(), ShenkoError> {
         let object = step.input_plan_ref.as_ref()
             .ok_or_else(|| ShenkoError::conflict("S0 input plan missing"))?;
-        // Only identity, wait, binding, context source/profile and events are
-        // checked here; the sealed payload is skipped, not materialized.
-        let input = crate::sealed_json::select_fields(&self.cas.read_object(&object.digest)?, &[
+        // Skip the potentially large sealed provider payload.
+        let mut input = crate::sealed_json::select_fields(&self.cas.read_object(&object.digest)?, &[
             "schema_version", "step_id", "step_no", "semantic_wait", "provider_binding",
             "context/source", "context/profile_digest", "events", "attention",
-            "reconciliation_docket", "obligations",
+            "reconciliation_docket", "obligations", "context/obligation_frontier_digest",
         ])?;
         if !crate::store::admitted_input_plan_schema(
             input.get("schema_version").and_then(serde_json::Value::as_u64),
@@ -1106,10 +1104,10 @@ impl Store {
         // global commit-log equation, which is never looser.
         match context.execution_revision {
             Some(revision) => {
-                let (_, changed) = self.context_execution_changes_tx(tx, Some(revision))?;
-                if !changed.is_empty() {
+                let (current, _) = self.context_execution_changes_tx(tx, Some(revision))?;
+                if current != revision {
                     return Err(ShenkoError::ResnapshotRequired {
-                        reason: format!("S0 execution facts changed since seal ({} bindings)", changed.len()),
+                        reason: format!("S0 execution facts changed since projection ({revision} to {current})"),
                     });
                 }
             }
@@ -1124,33 +1122,32 @@ impl Store {
                 }
             }
         }
-        if context.scope_id != EntityId(head.branch_id.0)
-            || context.input_raw_event_ids != staged_event_ids(tx, step.step_id)?
-        {
+        if context.scope_id != EntityId(head.branch_id.0) {
+            return Err(ShenkoError::conflict("S0 staged input scope changed"));
+        }
+        let staged = staged_event_ids(tx, step.step_id)?;
+        if !staged.starts_with(&context.input_raw_event_ids) {
             return Err(ShenkoError::conflict("S0 staged input scope/set changed"));
+        }
+        if staged.len() > context.input_raw_event_ids.len() {
+            return Err(ShenkoError::ResnapshotRequired {
+                reason: "S0 staged inputs appended during projection".into(),
+            });
         }
         let records = staged_inputs(tx, step.step_id)?;
         let originals = records.iter().map(|record| {
-            let data: serde_json::Value = serde_json::from_str(&record.data)?;
-            data.get("inbox_event").cloned()
+            let mut data: serde_json::Value = serde_json::from_str(&record.data)?;
+            data.get_mut("inbox_event").map(serde_json::Value::take)
                 .ok_or_else(|| ShenkoError::conflict("staged original inbox event missing"))
         }).collect::<Result<Vec<_>, ShenkoError>>()?;
         if input.get("events").and_then(serde_json::Value::as_array) != Some(&originals) {
             return Err(ShenkoError::conflict("S0 original inbox facts changed"));
         }
-        // The attention decision, reconciliation docket and obligation
-        // frontier are sealed with the step; re-read them inside this
-        // transaction so a change between projection and CAS is a typed
-        // reproject rather than a silently stale admission. Legacy plans
-        // (execution_revision None) keep the equation above and skip these
-        // reads. Upgrade slot: replace these per-field re-reads with a digest
-        // of the execution state actually read (see RecordingHistory.moved);
-        // do not build a second invalidation criterion.
+        // These reads precede projection and can move independently of the
+        // execution clock. Compare them in the same transaction as the CAS.
         if context.execution_revision.is_some() {
             let current_attention = Self::current_subject_attention_conn(tx, head.agent_id)?;
-            if serde_json::to_value(&current_attention)?
-                != input.get("attention").cloned().unwrap_or(serde_json::Value::Null)
-            {
+            if serde_json::to_value(&current_attention)? != input["attention"] {
                 return Err(ShenkoError::ResnapshotRequired {
                     reason: "S0 attention decision changed during projection".into(),
                 });
@@ -1158,42 +1155,25 @@ impl Store {
             let current_docket = Self::open_reconciliation_docket_conn(
                 tx, head.agent_id, crate::reconcile::RECONCILIATION_DOCKET_ITEMS,
             )?;
-            if serde_json::to_value(&current_docket)?
-                != input.get("reconciliation_docket").cloned().unwrap_or(serde_json::Value::Null)
-            {
+            if serde_json::to_value(&current_docket)? != input["reconciliation_docket"] {
                 return Err(ShenkoError::ResnapshotRequired {
                     reason: "S0 reconciliation docket changed during projection".into(),
                 });
             }
-            let events: Vec<shenko_types::inbox::InboxEvent> = originals.iter()
-                .map(|event| serde_json::from_value::<shenko_types::inbox::InboxEvent>(event.clone())
-                    .map_err(ShenkoError::from))
+            let events = originals.into_iter().map(serde_json::from_value)
                 .collect::<Result<Vec<_>, _>>()?;
             let current_frontier = Self::subject_obligation_frontier_conn(
                 tx, head.agent_id, step.step_no,
                 &crate::subject_state::obligation_references(&events),
                 crate::subject_state::OBLIGATION_FRONTIER_ITEMS,
             )?;
-            // The sealed list is the budget-truncated page the model saw,
-            // and bodies are immutable facts S1 settles against; the live
-            // page may legitimately be longer (budget truncation) or
-            // shorter (settled since the seal). Admission therefore only
-            // requires the sealed identities to be the leading prefix of
-            // the live identities: a mid-page insertion or rotation means
-            // the frontier moved underneath the seal, and S1 would meet
-            // its "not shown in S0" conflict on a body the model never
-            // saw. Tail membership and bodies stay S1 settlement facts.
-            let sealed_ids: Vec<String> = input.get("obligations")
-                .and_then(serde_json::Value::as_array)
-                .map(|items| items.iter().filter_map(|item| {
-                    item.get("obligation_id").and_then(serde_json::Value::as_str).map(str::to_owned)
-                }).collect())
-                .unwrap_or_default();
-            let live_ids: Vec<String> = current_frontier.obligations.iter()
-                .map(|obligation| obligation.obligation_id.to_string())
-                .collect();
-            let overlap = sealed_ids.len().min(live_ids.len());
-            if sealed_ids[..overlap] != live_ids[..overlap] {
+            // The budget may shorten only the displayed page. A settlement
+            // that shortens the live page must invalidate even its last item.
+            let shown: Vec<shenko_types::subject::PendingObligation> =
+                serde_json::from_value(input["obligations"].take())?;
+            if !current_frontier.obligations.starts_with(&shown)
+                || input["context"]["obligation_frontier_digest"] != current_frontier.digest()?.0
+            {
                 return Err(ShenkoError::ResnapshotRequired {
                     reason: "S0 obligation frontier changed during projection".into(),
                 });
