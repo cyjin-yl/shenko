@@ -84,7 +84,8 @@ impl Store {
     pub(crate) fn validate_obligation_recovery(&self, conn: &rusqlite::Connection) -> Result<()> {
         let mut rows = Vec::new();
         for spec in TABLES.iter().filter(|spec| matches!(spec.name,
-            "subject_obligations" | "subject_steps" | "subject_branch_heads" | "subject_head_history" | "subject_intents" | "subject_intent_steps"
+            "subject_obligations" | "subject_steps" | "subject_branch_heads" | "subject_head_history"
+                | "subject_branch_forks" | "subject_intents" | "subject_intent_steps"
                 | "channel_record_migrations" | "inbox_events"))
         {
             rows.extend(read_table(conn, spec)?);
