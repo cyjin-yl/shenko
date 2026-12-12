@@ -5,7 +5,7 @@
 //! ownership. A child reads a frozen parent prefix; it never rewrites those
 //! originals as if they happened on the child. Neither ancestry nor imported
 //! head snapshots confer controller or dispatcher authority.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,7 @@ use shenko_types::{
     task::TaskRecord,
 };
 
-use crate::{Store, StoredSessionEvent, store::{checked_head, read_step, storage_error, validate_step_binding}};
+use crate::{Store, StoredSessionEvent, cognition_archive::CognitionRow, store::{checked_head, read_step, storage_error, validate_step_binding}};
 
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS subject_head_history (
@@ -615,24 +615,27 @@ impl Store {
     }
 }
 
-/// Verify a recovery closure before any imported projection is published.
-/// A fork's source prefix and note are required facts, not best-effort hints.
-pub(crate) fn validate_branch_rows(rows: &[crate::cognition_archive::CognitionRow]) -> anyhow::Result<()> {
+pub(crate) struct BranchAncestry {
+    pub(crate) forks: HashMap<EntityId, SubjectBranchFork>,
+    heads: Vec<SubjectBranchHead>,
+    current_heads: HashSet<(EntityId, EntityId, u64)>,
+}
+
+/// Dispatcher recovery needs the same authenticated fork bounds as archive
+/// admission, without loading the entire raw event and notebook history.
+pub(crate) fn validate_branch_ancestry(rows: &[crate::cognition_archive::CognitionRow]) -> anyhow::Result<BranchAncestry> {
     use anyhow::{Context, ensure};
-    use std::collections::HashMap;
     let mut forks = HashMap::new();
     let mut heads = Vec::new();
     let mut snapshots = HashMap::new();
-    let mut steps = HashMap::new();
-    let mut links = HashMap::new();
     let mut current_heads = HashSet::new();
-    let mut events: HashMap<EntityId, Vec<StoredSessionEvent>> = HashMap::new();
     for row in rows {
         match row.table.as_str() {
             "subject_branch_forks" => {
                 let fork: SubjectBranchFork = serde_json::from_str(row.value("data").context("fork data missing")?)?;
                 ensure!(matches!(fork.schema_version, 1 | 2)
-                    && row.value("branch_id") == Some(fork.branch_id.0.to_string().as_str())
+                    && row.key == fork.branch_id.0.to_string()
+                    && row.value("branch_id") == Some(row.key.as_str())
                     && row.value("agent_id") == Some(fork.agent_id.to_string().as_str())
                     && row.value("parent_branch_id") == Some(fork.parent_head.branch_id.0.to_string().as_str())
                     && fork.agent_id == fork.parent_head.agent_id
@@ -657,10 +660,99 @@ pub(crate) fn validate_branch_rows(rows: &[crate::cognition_archive::CognitionRo
                 }
                 heads.push(head);
             }
+            _ => {}
+        }
+    }
+    for head in &heads {
+        if let Some(origin) = &head.branch_origin {
+            let fork = forks.get(&EntityId(head.branch_id.0)).context("subject head omitted its fork receipt")?;
+            let bytes = serde_json::to_vec(fork)?;
+            ensure!(origin.digest == Digest::blake3(&bytes) && origin.bytes == bytes.len() as u64
+                && fork.agent_id == head.agent_id && fork.root_task_id == head.subject_root_task_id
+                && fork.parent_head.genesis_ref == head.genesis_ref,
+                "subject head origin differs from its fork receipt");
+        } else {
+            ensure!(!forks.contains_key(&EntityId(head.branch_id.0)), "fork head omitted its origin reference");
+        }
+    }
+    for (branch, fork) in &forks {
+        let parent = serde_json::to_string(&fork.parent_head)?;
+        ensure!(fork.parent_snapshot_id == Digest::blake3(parent.as_bytes())
+            && snapshots.get(&fork.parent_snapshot_id.0).copied() == Some(parent.as_str()),
+            "fork omitted its exact parent head snapshot");
+        ensure!(heads.iter().any(|head| EntityId(head.branch_id.0) == *branch), "fork child head missing");
+    }
+    Ok(BranchAncestry { forks, heads, current_heads })
+}
+
+pub(crate) fn validate_step_identity(row: &CognitionRow, step: &SubjectStep) -> anyhow::Result<()> {
+    anyhow::ensure!(row.key == step.step_id.to_string()
+        && row.value("step_id") == Some(row.key.as_str())
+        && row.value("branch_id") == Some(step.branch_id.0.to_string().as_str()),
+        "subject step identity mismatch");
+    Ok(())
+}
+
+fn branch_step(row: &CognitionRow) -> anyhow::Result<SubjectStep> {
+    use anyhow::Context;
+    let step = serde_json::from_str(row.value("data").context("subject step data missing")?)?;
+    validate_step_identity(row, &step)?;
+    Ok(step)
+}
+
+fn validate_head_steps(
+    head: &SubjectBranchHead,
+    successor: &SubjectStep,
+    committed: Option<&SubjectStep>,
+) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    ensure!(successor.step_id == head.next_step_id && successor.branch_id == head.branch_id
+        && successor.step_no == head.committed_step_no.checked_add(1).context("subject step number exhausted")?
+        && successor.expected_parent_commit == head.committed_at,
+        "subject head successor has another branch, position or parent");
+    if let Some(committed_id) = head.committed_step_id {
+        let committed = committed.context("subject head's committed step is missing")?;
+        ensure!(committed.step_id == committed_id && committed.branch_id == head.branch_id
+            && committed.step_no == head.committed_step_no && committed.state == SubjectStepState::Committed
+            && committed.commit_ref == Some(head.committed_at),
+            "subject head committed step has another decision binding");
+    } else {
+        ensure!(head.committed_step_no == 0, "subject head omitted its committed step identity");
+    }
+    Ok(())
+}
+
+impl SubjectBranchFork {
+    fn validate_first_step(&self, first: &SubjectStep) -> anyhow::Result<()> {
+        anyhow::ensure!(first.step_id == self.first_step_id && first.branch_id == self.branch_id
+            && first.step_no == 1 && first.expected_parent_commit == self.created_commit,
+            "fork first step has another parent");
+        Ok(())
+    }
+
+    /// Only decode the steps used by this hop. Unrelated legacy steps may be unreadable.
+    pub(crate) fn validate_steps(&self, steps: &HashMap<&str, &CognitionRow>) -> anyhow::Result<()> {
+        use anyhow::Context;
+        let load = |id: EntityId| branch_step(steps.get(id.to_string().as_str()).context("fork step missing")?);
+        let head = &self.parent_head;
+        let committed = head.committed_step_id.map(load).transpose()?;
+        validate_head_steps(head, &load(head.next_step_id)?, committed.as_ref())?;
+        self.validate_first_step(&load(self.first_step_id)?)
+    }
+}
+
+/// Verify a recovery closure before any imported projection is published.
+/// A fork's source prefix and note are required facts, not best-effort hints.
+pub(crate) fn validate_branch_rows(rows: &[crate::cognition_archive::CognitionRow]) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    let BranchAncestry { forks, heads, current_heads } = validate_branch_ancestry(rows)?;
+    let mut steps = HashMap::new();
+    let mut links = HashMap::new();
+    let mut events: HashMap<EntityId, Vec<StoredSessionEvent>> = HashMap::new();
+    for row in rows {
+        match row.table.as_str() {
             "subject_steps" => {
-                let step: SubjectStep = serde_json::from_str(row.value("data").context("subject step data missing")?)?;
-                ensure!(row.value("step_id") == Some(step.step_id.to_string().as_str())
-                    && row.value("branch_id") == Some(step.branch_id.0.to_string().as_str()), "subject step identity mismatch");
+                let step = branch_step(row)?;
                 ensure!(steps.insert(step.step_id, step).is_none(), "duplicate subject step identity");
             }
             "subject_raw_inputs" => {
@@ -708,47 +800,17 @@ pub(crate) fn validate_branch_rows(rows: &[crate::cognition_archive::CognitionRo
     }
     for head in &heads {
         let successor = steps.get(&head.next_step_id).context("subject head's registered successor is missing")?;
-        ensure!(successor.branch_id == head.branch_id
-            && successor.step_no == head.committed_step_no.checked_add(1).context("subject step number exhausted")?
-            && successor.expected_parent_commit == head.committed_at,
-            "subject head successor has another branch, position or parent");
+        validate_head_steps(head, successor, head.committed_step_id.and_then(|id| steps.get(&id)))?;
         if current_heads.contains(&(head.agent_id, head.next_step_id, head.record_revision.0)) {
             ensure!(successor.controller_epoch == head.controller_epoch
                 && successor.software_generation == head.software_generation,
                 "current subject successor has another epoch or generation");
         }
-        if let Some(committed_id) = head.committed_step_id {
-            let committed = steps.get(&committed_id).context("subject head's committed step is missing")?;
-            ensure!(committed.branch_id == head.branch_id && committed.step_no == head.committed_step_no
-                && committed.state == SubjectStepState::Committed && committed.commit_ref == Some(head.committed_at),
-                "subject head committed step has another decision binding");
-        } else {
-            ensure!(head.committed_step_no == 0, "subject head omitted its committed step identity");
-        }
-        if let Some(origin) = &head.branch_origin {
-            let fork = forks.get(&EntityId(head.branch_id.0)).context("subject head omitted its fork receipt")?;
-            let bytes = serde_json::to_vec(fork)?;
-            ensure!(origin.digest == Digest::blake3(&bytes) && origin.bytes == bytes.len() as u64
-                && fork.agent_id == head.agent_id && fork.root_task_id == head.subject_root_task_id
-                && fork.parent_head.genesis_ref == head.genesis_ref,
-                "subject head origin differs from its fork receipt");
-        } else {
-            ensure!(!forks.contains_key(&EntityId(head.branch_id.0)), "fork head omitted its origin reference");
-        }
     }
     for (branch, fork) in &forks {
-        let parent = serde_json::to_string(&fork.parent_head)?;
-        ensure!(fork.parent_snapshot_id == Digest::blake3(parent.as_bytes())
-            && snapshots.get(&fork.parent_snapshot_id.0).copied() == Some(parent.as_str()),
-            "fork omitted its exact parent head snapshot");
-        ensure!(heads.iter().any(|head| EntityId(head.branch_id.0) == *branch), "fork child head missing");
         ensure!(rows.iter().any(|row| row.table == "tasks" && row.value("task_id") == Some(fork.root_task_id.to_string().as_str())),
             "fork root task missing");
-        let first = rows.iter().find(|row| row.table == "subject_steps" && row.value("step_id") == Some(fork.first_step_id.to_string().as_str()))
-            .context("fork first step missing")?;
-        let first: SubjectStep = serde_json::from_str(first.value("data").context("fork first step data missing")?)?;
-        ensure!(first.branch_id == fork.branch_id && first.step_no == 1 && first.expected_parent_commit == fork.created_commit,
-            "fork first step has another parent");
+        fork.validate_first_step(steps.get(&fork.first_step_id).context("fork first step missing")?)?;
         if let Some(leaf) = fork.parent_history_leaf {
             ensure!(events.get(branch).is_none_or(|raw| raw.iter().all(|event| event.seq > leaf)),
                 "child raw event overlaps inherited history");
