@@ -366,29 +366,17 @@ async fn obligation_s1_rejects_spoofed_unsealed_foreign_and_duplicate_changes() 
         )
         .await;
         let obligation = store.open_subject_obligations(agent).unwrap().remove(0);
+        seal(&mut subject).await;
         if defect == "body" {
-            let mut preparing = sealed_preparing_step(&mut subject, &[], false);
-            let mut input = runner::frozen_input(&store, &preparing).unwrap();
-            input.obligations[0].description = "forged snapshot body".into();
-            preparing.input_plan_ref = Some(
-                store
-                    .cas
-                    .seal_object(
-                        &serde_json::to_vec(&input).unwrap(),
-                        "application/json",
-                        "input_plans",
-                        "subject_step_input",
-                        input.schema_version,
-                    )
-                    .unwrap()
-                    .object,
-            );
-            store
-                .upsert_step(&preparing, &subject.head, RecordRevision(0))
+            // Corrupt the live body after admission so S1 must compare it
+            // with the immutable body the request actually saw.
+            rusqlite::Connection::open(dir.join("store.db"))
+                .unwrap()
+                .execute(
+                    "UPDATE subject_obligations SET description='forged body' WHERE obligation_id=?1",
+                    [obligation.obligation_id.to_string()],
+                )
                 .unwrap();
-            subject.step = preparing;
-        } else {
-            seal(&mut subject).await;
         }
         if defect == "foreign" {
             rusqlite::Connection::open(dir.join("store.db"))
@@ -554,33 +542,20 @@ async fn obligation_late_sealed_request_rejects_without_discarding_other_actions
         &terminal(obligation.obligation_id, "completed"),
     )
     .await;
-    // Supply the retained open body as the actual next S0, using the same
-    // renderer and Store seal admission. This isolates stale settlement;
-    // it does not claim a physical concurrent-writer execution.
-    let mut preparing = sealed_preparing_step(&mut subject, &[], false);
-    let mut input = runner::frozen_input(&store, &preparing).unwrap();
-    input.obligations = vec![obligation.clone()];
-    input.payload.system_prompt = runner::build_system_prompt(&subject, &[], &input.obligations);
-    if let Some(layout) = &mut input.context.payload_layout {
-        layout.system_prefix_bytes = input.payload.system_prompt.len() as u64;
-    }
-    preparing.input_plan_ref = Some(
-        store
-            .cas
-            .seal_object(
-                &serde_json::to_vec(&input).unwrap(),
-                "application/json",
-                "input_plans",
-                "subject_step_input",
-                input.schema_version,
-            )
-            .unwrap()
-            .object,
-    );
-    store
-        .upsert_step(&preparing, &subject.head, RecordRevision(0))
-        .unwrap();
-    subject.step = preparing;
+    // Simulate a lagging projection catching up after S0. Keep the real
+    // completion receipt and creation facts for the archive check below.
+    let conn = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+    let set_state = |from: &str, to: &str| {
+        assert_eq!(conn.execute(
+            "UPDATE subject_obligations SET state=?1 WHERE obligation_id=?2 AND state=?3",
+            rusqlite::params![to, obligation.obligation_id.to_string(), from],
+        ).unwrap(), 1);
+    };
+    set_state("completed", "open");
+    seal(&mut subject).await;
+    assert_eq!(runner::frozen_input(&store, &subject.step).unwrap().obligations,
+        std::slice::from_ref(&obligation));
+    set_state("open", "completed");
     record_result(
         &store,
         &mut subject,
