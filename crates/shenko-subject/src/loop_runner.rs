@@ -2222,7 +2222,9 @@ async fn execute_step_with_hooks(
         // shown, and the sealed docket is what S1 checks the acceptance
         // against. The read is bounded; nothing here resends or resolves an
         // effect.
-        let reconciliation_docket = store.open_reconciliation_docket(state.agent_id, 8)?;
+        let reconciliation_docket = store.open_reconciliation_docket(
+            state.agent_id, shenko_store::reconcile::RECONCILIATION_DOCKET_ITEMS,
+        )?;
         state.reconciliation_docket = reconciliation_docket.clone();
         let prepared = match prepare_context_with_hooks(state, events, hooks_ref).await {
             Ok(Some(prepared)) => prepared,

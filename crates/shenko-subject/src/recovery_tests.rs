@@ -1612,21 +1612,27 @@ async fn late_history_change_rejects_s0_seal_without_advancing_step() {
     let step = sealed_preparing_step(&mut subject, &[], false);
     let scope = EntityId(subject.head.branch_id.0);
     let leaf = store.session_leaf_seq(scope).unwrap();
+    let revision = store.context_execution_changes(None).unwrap().0;
     store
         .commit(shenko_types::store::WriteBatch::new())
         .unwrap();
-    let error = store
+    // The empty batch moves the global commit log but NOT the execution
+    // clock, and the seal carries the clock watermark: an unrelated write no
+    // longer invalidates the projection. The stale-source seal is admitted.
+    assert_eq!(store.context_execution_changes(None).unwrap().0, revision);
+    store
         .upsert_step(&step, &subject.head, RecordRevision(0))
-        .unwrap_err();
-    assert!(matches!(error, ShenkoError::ResnapshotRequired { .. }));
+        .unwrap();
     assert_eq!(store.session_leaf_seq(scope).unwrap(), leaf);
     let (_, current) = store.load_subject(agent).unwrap();
-    assert_eq!(current.state, SubjectStepState::Planned);
+    assert_eq!(current.state, SubjectStepState::Preparing);
 
-    // A fresh S0 can now seal the same step with the late fact intact and no
-    // model admission. Reprojection is not replay of an already sent request.
+    // The sealed step now resumes: cancel stops dispatch before any model
+    // admission, and the seal - made after the late fact arrived - carries
+    // it. Reprojection is not replay of an already sent request.
     let cancel = tokio_util::sync::CancellationToken::new();
     cancel.cancel();
+    let mut subject = state(store.clone(), agent).unwrap();
     execute_step(1, &[], &mut subject, &cancel).await.unwrap();
     assert_eq!(subject.step.state, SubjectStepState::Preparing);
     assert_eq!(subject.step.active_request_id, None);
@@ -2453,6 +2459,7 @@ fn execution_commit_during_projection_is_rejected() {
     struct MutatingHistory {
         inner: shenko_context_policy::StoreHistory,
         store: Arc<Store>,
+        mutation: OperationRecord,
         fired: std::sync::atomic::AtomicBool,
     }
     impl shenko_context_policy::HistorySource for MutatingHistory {
@@ -2463,9 +2470,12 @@ fn execution_commit_during_projection_is_rejected() {
         ) -> Result<Vec<shenko_context_policy::HistoryItem>, shenko_context_policy::StorageError>
         {
             if !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                self.store
-                    .commit(shenko_types::store::WriteBatch::new())
-                    .unwrap();
+                // A real execution-facts write for the call the history
+                // references: the call resolves mid-projection. This moves
+                // the execution clock, not just the commit log.
+                let mut batch = shenko_types::store::WriteBatch::new();
+                batch.operation_upserts.push(self.mutation.clone());
+                self.store.commit(batch).unwrap();
             }
             self.inner.read_range(from, to)
         }
@@ -2491,7 +2501,35 @@ fn execution_commit_during_projection_is_rejected() {
             &serde_json::json!({"v":1,"text":"source"}),
         )
         .unwrap();
+    // The history references this call; it starts unresolved.
+    let call = EntityId::new();
+    store
+        .append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "tool_call",
+            &serde_json::json!({
+                "v":1,"text":"fixture call","call_id":call,
+                "operation_id":call,"tool":"fixture","args_ref":"fixture",
+            }),
+        )
+        .unwrap();
+    let mut batch = shenko_types::store::WriteBatch::new();
+    batch.operation_upserts.push(
+        fixture_operation_record(
+            &store,
+            call,
+            RecordRevision(0),
+            shenko_types::operation::OperationState::InFlight,
+            None,
+            shenko_types::operation::EffectStatus::Unknown,
+            head.committed_at,
+        )
+        .unwrap(),
+    );
+    store.commit(batch).unwrap();
     let before = store.current_commit_seq().unwrap();
+    let revision = store.context_execution_changes(None).unwrap().0;
     let history = MutatingHistory {
         inner: shenko_context_policy::StoreHistory::new(
             store.clone(),
@@ -2499,6 +2537,16 @@ fn execution_commit_during_projection_is_rejected() {
             Arc::new(shenko_context_policy::estimate_tokens),
         ),
         store: store.clone(),
+        mutation: fixture_operation_record(
+            &store,
+            call,
+            RecordRevision(1),
+            shenko_types::operation::OperationState::Resolved,
+            Some(shenko_types::operation::OperationOutcome::Succeeded),
+            shenko_types::operation::EffectStatus::Complete,
+            head.committed_at,
+        )
+        .unwrap(),
         fired: std::sync::atomic::AtomicBool::new(false),
     };
     let window = shenko_context_policy::CommittedWindow::genesis();
@@ -2519,9 +2567,192 @@ fn execution_commit_during_projection_is_rejected() {
         },
     )
     .err()
-    .expect("a mutation during execution reads must invalidate the projection");
+    .expect("an execution-facts mutation during projection must invalidate the projection");
     assert!(matches!(error, ShenkoError::ResnapshotRequired { .. }));
+    // The mutation really landed: both the log and the clock advanced.
     assert_eq!(store.current_commit_seq().unwrap(), before + 1);
+    assert_eq!(
+        store.context_execution_changes(None).unwrap().0,
+        revision + 1
+    );
+}
+
+/// Mandatory-1 regression guard: a raw fact landing between projection and
+/// CAS must surface as the retryable ResnapshotRequired, never the old
+/// terminal conflict that broke the subject loop out of its retry path.
+#[test]
+fn leaf_append_between_projection_and_seal_stays_retryable() {
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent).unwrap();
+    let step = sealed_preparing_step(&mut subject, &[], false);
+    store
+        .append_subject_raw_fact(
+            &subject.head,
+            EntityId::new(),
+            "user",
+        &serde_json::json!({"v":1,"text":"landed between projection and seal"}),
+        )
+        .unwrap();
+    // The leaf-mismatch branch of the admission check must stay retryable:
+    // a plain conflict here reaches loop_runner's break Err and exits the
+    // subject loop instead of letting it reproject.
+    let error = store
+        .upsert_step(&step, &subject.head, RecordRevision(0))
+        .unwrap_err();
+    assert!(matches!(error, ShenkoError::ResnapshotRequired { .. }));
+    // The loop's next pass reprojects instead of exiting: a fresh seal of
+    // the same step is admitted, late facts intact.
+    let fresh = sealed_preparing_step(&mut subject, &[], false);
+    store
+        .upsert_step(&fresh, &subject.head, RecordRevision(0))
+        .unwrap();
+    let (_, current) = store.load_subject(agent).unwrap();
+    assert_eq!(current.state, SubjectStepState::Preparing);
+    let input = super::frozen_input(&store, &current).unwrap();
+    assert!(
+        serde_json::to_string(&input.payload)
+            .unwrap()
+            .contains("landed between projection and seal")
+    );
+}
+
+/// The seal's watermark above the live clock is a rollback (for example the
+/// database was restored from an older copy): the tx read fails closed and
+/// the seal is rejected instead of trusted to describe facts that no longer
+/// exist.
+#[test]
+fn sealed_watermark_above_the_live_clock_fails_closed() {
+    let (dir, store, agent) = fixture();
+    // Move the clock the way an execution write would, then seal at that
+    // revision.
+    let conn = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+    conn.execute(
+        "UPDATE context_execution_clock SET revision=3 WHERE singleton=1",
+        [],
+    )
+    .unwrap();
+    let mut subject = state(store.clone(), agent).unwrap();
+    let step = sealed_preparing_step(&mut subject, &[], false);
+    let sealed = super::frozen_input(&store, &step).unwrap();
+    assert_eq!(sealed.context.source.execution_revision, Some(3));
+    // The database was restored from an older copy: the live clock is below
+    // the sealed watermark.
+    conn.execute(
+        "UPDATE context_execution_clock SET revision=1 WHERE singleton=1",
+        [],
+    )
+    .unwrap();
+    let error = store
+        .upsert_step(&step, &subject.head, RecordRevision(0))
+        .unwrap_err();
+    let ShenkoError::ResnapshotRequired { reason } = error else {
+        panic!("rollback must fail closed: {error:?}");
+    };
+    assert!(reason.contains("rolled back"), "unexpected reason: {reason}");
+    let (_, current) = store.load_subject(agent).unwrap();
+    assert_eq!(current.state, SubjectStepState::Planned);
+}
+
+/// A plan sealed by an older binary carries no watermark: the legacy global
+/// commit-log equation still gates its admission, and a log advance - even
+/// one that touches no execution fact - rejects it.
+#[test]
+fn legacy_plan_without_watermark_keeps_the_global_equation() {
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent).unwrap();
+    let step = sealed_preparing_step(&mut subject, &[], false);
+    // Downgrade the sealed plan to the legacy shape: no execution watermark.
+    let mut legacy = serde_json::to_value(super::frozen_input(&store, &step).unwrap()).unwrap();
+    legacy["context"]["source"]
+        .as_object_mut()
+        .unwrap()
+        .remove("execution_revision");
+    let mut legacy_step = step.clone();
+    legacy_step.input_plan_ref = Some(super::seal_step_object(
+        &store,
+        step.step_no,
+        &serde_json::to_vec(&legacy).unwrap(),
+        "application/json",
+        "input_plans",
+        "subject_step_input",
+        14,
+    )
+    .unwrap());
+    // The log advances without touching any execution fact.
+    store
+        .commit(shenko_types::store::WriteBatch::new())
+        .unwrap();
+    let error = store
+        .upsert_step(&legacy_step, &subject.head, RecordRevision(0))
+        .unwrap_err();
+    let ShenkoError::ResnapshotRequired { reason } = error else {
+        panic!("legacy plan must keep the global equation: {error:?}");
+    };
+    assert!(reason.contains("source commit"), "unexpected reason: {reason}");
+    let (_, current) = store.load_subject(agent).unwrap();
+    assert_eq!(current.state, SubjectStepState::Planned);
+}
+
+/// A fully-formed execution-ledger record for `operation_id`. The operations
+/// table is one of the five the context clock indexes, so committing this is
+/// how a test moves the watermark a real call resolution would.
+fn fixture_operation_record(
+    store: &Store,
+    operation_id: EntityId,
+    revision: RecordRevision,
+    state: shenko_types::operation::OperationState,
+    outcome: Option<shenko_types::operation::OperationOutcome>,
+    effect_status: shenko_types::operation::EffectStatus,
+    prepared_commit: CommitRef,
+) -> anyhow::Result<OperationRecord> {
+    let object = store
+        .cas
+        .seal_object(b"fixture call evidence", "text/plain", "fixture", "text", 1)?
+        .object;
+    let contract = shenko_types::operation::OperationContractRef {
+        plugin_id: EntityId::new(),
+        artifact_digest: object.digest.clone(),
+        contract_digest: object.digest.clone(),
+        receipt_reader_ref: shenko_types::object::VersionRef {
+            artifact: shenko_types::object::ArtifactRef {
+                digest: object.digest.clone(),
+                locator: object.locator.clone(),
+            },
+            symbol: "fixture".into(),
+            schema: object.codec.clone(),
+        },
+    };
+    Ok(OperationRecord {
+        record_schema_version: 1,
+        operation_id,
+        record_revision: revision,
+        task_id: EntityId::new(),
+        logical_key: "fixture-call".into(),
+        operation_name: "fixture".into(),
+        input_schema_version: 1,
+        output_schema_version: 1,
+        input_digest: object.digest.clone(),
+        final_input_ref: object.clone(),
+        contract_ref: contract,
+        resource_bindings_ref: object.clone(),
+        authority_ref: shenko_types::operation::AuthorityRef {
+            delegation_id: EntityId::new(),
+            delegation_revision: RecordRevision(0),
+            decision_ref: EntityId::new(),
+        },
+        acceptance_predicate_ref: object.clone(),
+        retry_contract_ref: object,
+        checkpoint_scope_ref: None,
+        state,
+        outcome,
+        outcome_conflict: false,
+        effect_status,
+        retry_of: None,
+        compensates: None,
+        possible_duplicate_of: Vec::new(),
+        prepared_commit,
+        evidence_through: None,
+    })
 }
 
 #[tokio::test]

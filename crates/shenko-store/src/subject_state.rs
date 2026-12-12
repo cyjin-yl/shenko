@@ -19,6 +19,7 @@ use shenko_types::error::ShenkoError;
 use shenko_types::ids::{BranchId, EntityId};
 use shenko_types::inbox::{DND_ENDED_KIND, INTERRUPTION_PAGE_SIZE, SUBJECT_ATTENTION_SOURCE, InboxEvent, InboxEventKind};
 use shenko_types::subject::{AttentionPolicy, AttentionState, PendingObligation, StepDecision, SubjectBranchHead, SubjectStep, PolicyKind, ObligationTerminalChange, ObligationTerminalOutcome, ObligationTerminalReceipt, ObligationTerminalState};
+use shenko_types::task::TaskResult;
 use shenko_types::{commit::CommitRef, output::OutputAction};
 use std::collections::HashSet;
 
@@ -260,6 +261,30 @@ pub struct ObligationFrontier {
     pub obligations: Vec<PendingObligation>,
 }
 
+/// Default bounded page for the obligation frontier sealed into S0. The seal's
+/// admission check re-reads through the same constant so projection and CAS
+/// compare the identical page.
+pub const OBLIGATION_FRONTIER_ITEMS: usize = 12;
+
+/// Structured references only affect presentation of already-owned facts.
+/// They neither execute an action nor grant authority. Native task results
+/// have already been authenticated against T2 by stage_input above.
+pub fn obligation_references(events: &[InboxEvent]) -> Vec<EntityId> {
+    let mut ids = Vec::new();
+    for event in events {
+        let id = match (&event.kind, event.source.as_str()) {
+            (InboxEventKind::SelfWake, shenko_types::inbox::SUBJECT_WAKE_SOURCE) =>
+                event.payload.get("obligation_id").cloned(),
+            (InboxEventKind::TaskResult, "native-child") => serde_json::from_value::<TaskResult>(event.payload.clone()).ok()
+                .and_then(|result| result.result).and_then(|result| result.get("obligation_id").cloned()),
+            _ => None,
+        };
+        if let Some(id) = id.and_then(|id| serde_json::from_value::<EntityId>(id).ok())
+            && !ids.contains(&id) { ids.push(id); }
+    }
+    ids
+}
+
 type ObligationRow = (ObligationCursor, PendingObligation);
 
 fn obligation_rows(conn: &rusqlite::Connection, suffix: &str, params: impl rusqlite::Params)
@@ -291,12 +316,41 @@ impl Store {
         since: Option<u64>,
     ) -> Result<(u64, Vec<String>), ShenkoError> {
         let conn = self.ledger.conn.lock();
+        Self::execution_changes(&conn, since, false)
+    }
+
+    /// Admission-grade watermark read for the seal's CAS transaction, where
+    /// locking the connection directly would deadlock. Unlike the cache read,
+    /// a sealed watermark ABOVE the live clock fails closed: the execution
+    /// facts regressed (for example the database was restored from an older
+    /// copy), so the seal cannot be trusted to describe current facts.
+    pub fn context_execution_changes_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        since: Option<u64>,
+    ) -> Result<(u64, Vec<String>), ShenkoError> {
+        Self::execution_changes(tx, since, true)
+    }
+
+    fn execution_changes(
+        conn: &rusqlite::Connection,
+        since: Option<u64>,
+        fail_closed_on_rollback: bool,
+    ) -> Result<(u64, Vec<String>), ShenkoError> {
         let revision: u64 = conn.query_row(
             "SELECT revision FROM context_execution_clock WHERE singleton=1", [], |row| row.get(0),
         ).map_err(storage)?;
-        let Some(since) = since.filter(|since| *since <= revision) else {
+        let Some(since) = since else {
             return Ok((revision, Vec::new()));
         };
+        if since > revision {
+            if fail_closed_on_rollback {
+                return Err(ShenkoError::ResnapshotRequired {
+                    reason: format!("execution clock rolled back below sealed watermark {since} (current {revision})"),
+                });
+            }
+            return Ok((revision, Vec::new()));
+        }
         let mut statement = conn.prepare(
             "SELECT binding_id FROM context_execution_revisions WHERE revision>?1 AND revision<=?2 ORDER BY revision,binding_id"
         ).map_err(storage)?;
@@ -439,8 +493,18 @@ impl Store {
     /// Every body stays intact in storage and available through keyset reads.
     pub fn subject_obligation_frontier(&self, agent_id: EntityId, turn: u64,
         preferred: &[EntityId], limit: usize) -> Result<ObligationFrontier, ShenkoError> {
-        let limit = limit.clamp(1, 50);
         let conn = self.ledger.conn.lock();
+        Self::subject_obligation_frontier_conn(&conn, agent_id, turn, preferred, limit)
+    }
+
+    /// Readable from an open transaction so the S0 seal can re-compare the
+    /// frontier without deadlocking on the connection.
+    pub(crate) fn subject_obligation_frontier_conn(
+        conn: &rusqlite::Connection,
+        agent_id: EntityId,
+        turn: u64,
+        preferred: &[EntityId], limit: usize) -> Result<ObligationFrontier, ShenkoError> {
+        let limit = limit.clamp(1, 50);
         let total_open: u64 = conn.query_row("SELECT COUNT(*) FROM subject_obligations WHERE agent_id=?1 AND state='open'",
             [agent_id.to_string()], |row| row.get(0)).map_err(storage)?;
         let rotation_start = if total_open == 0 { 0 } else { turn % total_open };
@@ -474,6 +538,15 @@ impl Store {
         agent_id: EntityId,
     ) -> Result<Option<AttentionPolicy>, ShenkoError> {
         let conn = self.ledger.conn.lock();
+        Self::current_subject_attention_conn(&conn, agent_id)
+    }
+
+    /// Readable from an open transaction so the S0 seal can re-compare the
+    /// attention decision without deadlocking on the connection.
+    pub(crate) fn current_subject_attention_conn(
+        conn: &rusqlite::Connection,
+        agent_id: EntityId,
+    ) -> Result<Option<AttentionPolicy>, ShenkoError> {
         let row: Option<CurrentAttentionRow> = conn
             .query_row(
                 "SELECT intent_id,step_id,state,sources,review_after,reason,phase,tasks,penetration

@@ -1441,6 +1441,9 @@ pub(super) struct StableProjection {
     payload: InferencePayload,
     unfinished_call_ids: Vec<String>,
     source_commit_seq: u64,
+    /// Execution-clock revision captured before projection; the admission
+    /// watermark sealed into SubjectContextRef.
+    execution_revision: u64,
     payload_layout: FrozenPayloadLayout,
 }
 
@@ -1456,6 +1459,10 @@ pub(super) fn project_payload_stable(
     // The revision is acquired BEFORE any execution-status read. Equality
     // after projection is what permits this exact revision to enter the seal.
     let source_commit_seq = store.current_commit_seq()?;
+    // Admission watermark: also acquired BEFORE any execution-status read.
+    // Unlike the provenance sequence above, this is what gates admission;
+    // the seal's CAS transaction re-checks it against the live clock.
+    let (execution_revision, _) = store.context_execution_changes(None)?;
     let ProjectedPayload {
         payload,
         unfinished_call_ids,
@@ -1469,7 +1476,7 @@ pub(super) fn project_payload_stable(
         fresh_ids,
         options,
     )?;
-    if store.current_commit_seq()? != source_commit_seq {
+    if store.context_execution_changes(None)?.0 != execution_revision {
         return Err(ShenkoError::ResnapshotRequired {
             reason: "execution facts changed during projection".into(),
         });
@@ -1478,6 +1485,7 @@ pub(super) fn project_payload_stable(
         payload,
         unfinished_call_ids,
         source_commit_seq,
+        execution_revision,
         payload_layout,
     })
 }
@@ -2133,27 +2141,10 @@ pub(super) fn prepare_corrected_context(
     Ok(Some((payload, context)))
 }
 
-const OBLIGATION_FRONTIER_ITEMS: usize = 12;
 const OBLIGATION_FRONTIER_BYTES: usize = 8 * 1024;
 
-/// Structured references only affect presentation of already-owned facts.
-/// They neither execute an action nor grant authority. Native task results
-/// have already been authenticated against T2 by stage_input above.
-fn obligation_references(events: &[InboxEvent]) -> Vec<EntityId> {
-    let mut ids = Vec::new();
-    for event in events {
-        let id = match (&event.kind, event.source.as_str()) {
-            (InboxEventKind::SelfWake, shenko_types::inbox::SUBJECT_WAKE_SOURCE) =>
-                event.payload.get("obligation_id").cloned(),
-            (InboxEventKind::TaskResult, "native-child") => TaskResult::deserialize(&event.payload).ok()
-                .and_then(|result| result.result).and_then(|result| result.get("obligation_id").cloned()),
-            _ => None,
-        };
-        if let Some(id) = id.and_then(|id| serde_json::from_value::<EntityId>(id).ok())
-            && !ids.contains(&id) { ids.push(id); }
-    }
-    ids
-}
+// The frontier page size and reference extraction live in the store, so the
+// S0 seal's CAS transaction re-reads through the exact same criterion.
 
 /// The seal retains each selected original body. The model receives bounded
 /// previews with exact identities/digests and can retrieve the whole record;
@@ -2289,7 +2280,8 @@ fn prepare_context_inner(
     // applicable it adds no text at all.
     let attitude_application = crate::attitude_application::prepare(state, state.step.step_no)?;
     let mut frontier = state.store.subject_obligation_frontier(state.agent_id, state.step.step_no,
-        &obligation_references(&recovered), OBLIGATION_FRONTIER_ITEMS)?;
+        &shenko_store::subject_state::obligation_references(&recovered),
+        shenko_store::subject_state::OBLIGATION_FRONTIER_ITEMS)?;
     // The once-per-window reminder is READ here and answered by the commit of
     // the request that carries it. Reading it twice is idempotent.
     state.pending_reminder = state.context_registry.pending_rollover_reminder();
@@ -2432,9 +2424,10 @@ fn prepare_context_inner(
     let mut adopted = switched && window.policy_id.is_some();
     let mut trigger_at_entry = None;
     let (payload, estimated_input_tokens, selected_budget_input_tokens,
-        budget_provenance, unfinished_call_ids, source_commit_seq, payload_layout) = loop {
+        budget_provenance, unfinished_call_ids, source_commit_seq, execution_revision,
+        payload_layout) = loop {
         let StableProjection { mut payload, unfinished_call_ids,
-            source_commit_seq, mut payload_layout, .. } = project_payload_stable(
+            source_commit_seq, execution_revision, mut payload_layout } = project_payload_stable(
             &state.store, scope_id, (&window, registry.ledger()), &history, stable.text.clone(), &input_raw_event_ids,
             PayloadProjectionOptions { caps: caps.as_ref(), max_tokens, idle_text: recovered.is_empty().then_some(idle_text.as_str()), message_timestamps: true, native_history_reasoning, native_history_tools: true },
         )?;
@@ -2496,7 +2489,7 @@ fn prepare_context_inner(
         let mut sections = stable.sections;
         sections.append(&mut payload_layout.system_sections);
         payload_layout.system_sections = sections;
-        break (payload, Some(final_estimate), budget, provenance, unfinished_call_ids, source_commit_seq, payload_layout);
+        break (payload, Some(final_estimate), budget, provenance, unfinished_call_ids, source_commit_seq, execution_revision, payload_layout);
     };
     Ok(Some(PreparedContextInput {
         offered_tools,
@@ -2509,7 +2502,8 @@ fn prepare_context_inner(
         context: FrozenContextInput {
             source: SubjectContextRef { scope_id, source_commit_seq,
                 leaf_seq: history.leaf, input_raw_event_ids,
-                window_id: window.id, window_generation: window.generation, model_generation },
+                window_id: window.id, window_generation: window.generation, model_generation,
+                execution_revision: Some(execution_revision) },
             profile_digest, capabilities: state.context_model_capabilities().clone(),
             observed_input_tokens,
             estimated_input_tokens,
