@@ -14,6 +14,7 @@ use shenko_types::cognitive_root::{
 use shenko_types::object::{Digest, ObjectRef, SchemaRef};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use crate::cas::ContentStore;
@@ -74,7 +75,7 @@ impl CasReadPin {
         }
         let file = options.open(&path)?;
         let pin = Self { file, path };
-        lock(&pin.file, LeaseMode::Shared, u64::MAX)?;
+        lock(&pin.file, LeaseMode::Shared, u64::MAX, None)?;
         serde_json::to_writer(&pin.file, &ReadPinRecord { schema_version: 1, pin_id, objects })?;
         ensure!(pin.file.metadata()?.len() <= MAX_READ_PIN_BYTES, "reader pin exceeds its metadata bound");
         Ok(pin)
@@ -269,9 +270,13 @@ pub struct CasWriteLease {
 impl CasWriteLease {
     /// Take the shared lease. A writer waits for it: reclamation is finite.
     pub fn acquire(cas_base: &Path) -> Result<Self> {
+        Self::acquire_gated(cas_base, None)
+    }
+
+    pub(crate) fn acquire_gated(cas_base: &Path, gate: Option<&ClosureGate<'_>>) -> Result<Self> {
         let identity = shenko_types::installation::InstallationDomain::open(&cas_base.canonicalize()?)?;
         let file = lease_file(cas_base)?;
-        lock(&file, LeaseMode::Shared, u64::MAX)?;
+        lock(&file, LeaseMode::Shared, u64::MAX, gate)?;
         let lease = Self { _file: file, identity };
         lease.validate_cas(cas_base)?;
         Ok(lease)
@@ -340,7 +345,7 @@ impl CasWriteFence {
     /// instead of waiting inside a task.
     pub fn acquire(cas_base: &Path, wait_ms: u64) -> Result<Self> {
         let file = lease_file(cas_base)?;
-        lock(&file, LeaseMode::Exclusive, wait_ms)?;
+        lock(&file, LeaseMode::Exclusive, wait_ms, None)?;
         Ok(Self { _file: file })
     }
 }
@@ -382,8 +387,8 @@ enum LeaseMode {
 ///
 /// `wait_ms == u64::MAX` uses the platform's blocking operation. Finite fences
 /// use nonblocking operations and preserve the collector's refusal deadline.
-fn lock(file: &fs::File, mode: LeaseMode, wait_ms: u64) -> Result<()> {
-    if wait_ms == u64::MAX {
+fn lock(file: &fs::File, mode: LeaseMode, wait_ms: u64, gate: Option<&ClosureGate<'_>>) -> Result<()> {
+    if wait_ms == u64::MAX && gate.is_none_or(|gate| gate.cancel.is_none()) {
         loop {
             let result = match mode {
                 LeaseMode::Shared => file.lock_shared(),
@@ -396,8 +401,9 @@ fn lock(file: &fs::File, mode: LeaseMode, wait_ms: u64) -> Result<()> {
             }
         }
     }
-    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let started = Instant::now();
     loop {
+        if let Some(gate) = gate { gate.check_cancelled()?; }
         let result = match mode {
             LeaseMode::Shared => file.try_lock_shared(),
             LeaseMode::Exclusive => file.try_lock(),
@@ -411,7 +417,7 @@ fn lock(file: &fs::File, mode: LeaseMode, wait_ms: u64) -> Result<()> {
                 bail!("CAS_ROOT_LEASE_UNAVAILABLE: content store write lease: {error}");
             }
         }
-        if Instant::now() >= deadline {
+        if started.elapsed() >= Duration::from_millis(wait_ms) {
             bail!(
                 "CAS_ROOT_OWNER_BUSY: a writer holds the content store's write lease; reclamation must not race it"
             );
@@ -831,7 +837,7 @@ impl ClosureBudget<'_> {
 /// Why a closure traversal stopped before exhausting its queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClosureStop {
-    /// The caller's cancellation predicate fired between objects.
+    /// The caller's cancellation predicate fired during traversal.
     Cancelled,
     /// The per-traversal wall-clock budget elapsed.
     WallClockBudget,
@@ -846,22 +852,39 @@ impl ClosureStop {
     }
 }
 
-/// An optional stop condition for a closure traversal, checked between
-/// objects. [`ClosureGate::default`] is the historical unbounded traversal:
+/// An optional stop condition checked between objects and streaming reads.
+/// [`ClosureGate::default`] is the historical unbounded traversal:
 /// no predicate, no budget, identical behavior.
 #[derive(Clone, Copy, Default)]
 pub struct ClosureGate<'g> {
     cancel: Option<&'g (dyn Fn() -> bool + 'g)>,
+    order_fence: Option<&'g parking_lot::Mutex<()>>,
     /// Wall-clock budget for one traversal, measured from when that traversal
     /// starts; every traversal of the same gate gets a fresh window.
     budget: Option<Duration>,
 }
 
 impl<'g> ClosureGate<'g> {
-    /// `cancel` is polled between objects; `budget` bounds one traversal's
+    /// `cancel` is polled during traversal; `budget` bounds one traversal's
     /// wall-clock duration. Both are optional.
     pub fn new(cancel: Option<&'g (dyn Fn() -> bool + 'g)>, budget: Option<Duration>) -> Self {
-        Self { cancel, budget }
+        Self { cancel, budget, order_fence: None }
+    }
+
+    /// Serialize durable order allocation with a runtime's retirement fence.
+    /// The lease ends with the SQL transaction, before the long CAS traversal.
+    pub fn with_order_fence(mut self, fence: &'g parking_lot::Mutex<()>) -> Self {
+        self.order_fence = Some(fence);
+        self
+    }
+
+    pub(crate) fn reserve_order(&self) -> Option<parking_lot::MutexGuard<'_, ()>> {
+        self.order_fence.map(|fence| fence.lock())
+    }
+
+    pub(crate) fn check_cancelled(&self) -> Result<()> {
+        if self.cancel.is_some_and(|cancel| cancel()) { bail!(ClosureStop::Cancelled.message()); }
+        Ok(())
     }
 
     fn stopped(&self, started: Instant) -> Option<ClosureStop> {
@@ -875,22 +898,55 @@ impl<'g> ClosureGate<'g> {
     }
 }
 
-/// A `Read` adapter folding every byte into an incremental BLAKE3 state and
-/// counting what was read, so a closure can verify an object through one
-/// streaming pass instead of a whole-object allocation.
-struct CountedHashReader<'h> {
-    inner: fs::File,
-    hasher: &'h mut blake3::Hasher,
+// Hash below the parser's buffer. Serde asks for single bytes and may stop
+// at the first syntax error. Only a complete, successful read proves custody.
+struct ClosureReader<'g> {
+    file: fs::File,
+    hash: blake3::Hasher,
     bytes: u64,
+    gate: ClosureGate<'g>,
+    started: Instant,
+    stopped: Option<ClosureStop>,
+    failed: bool,
 }
 
-impl std::io::Read for CountedHashReader<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let read = self.inner.read(buf)?;
-        self.hasher.update(&buf[..read]);
-        self.bytes += read as u64;
-        Ok(read)
+impl Read for ClosureReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(stop) = self.gate.stopped(self.started) {
+            self.stopped = Some(stop);
+            return Err(io::Error::other(stop.message()));
+        }
+        let n = self.file.read(buf).inspect_err(|error| {
+            self.failed |= error.kind() != io::ErrorKind::Interrupted;
+        })?;
+        self.hash.update(&buf[..n]);
+        self.bytes += n as u64;
+        Ok(n)
     }
+}
+
+fn stream_object(
+    cas: &ContentStore, object: &ObjectRef, budget: &mut ClosureBudget<'_>, started: Instant,
+    scan: Option<(&mut Vec<ObjectRef>, &mut Vec<Digest>)>,
+) -> bool {
+    let Ok(file) = cas.open_retained_object(&object.digest) else { return false; };
+    let mut reader = ClosureReader {
+        file, hash: blake3::Hasher::new(), bytes: 0, gate: budget.gate, started,
+        stopped: None, failed: false,
+    };
+    if let Some((nested, external)) = scan {
+        let capacity = object.bytes.clamp(1, 64 * 1024) as usize;
+        // Read-ahead has already been hashed, so drain only the underlying
+        // unread suffix. A syntax error rolls back references, never bytes.
+        crate::cognition::collect_references_from_json_stream(
+            BufReader::with_capacity(capacity, &mut reader), nested, external,
+        );
+    }
+    let complete = !reader.failed && reader.stopped.is_none()
+        && io::copy(&mut reader, &mut io::sink()).is_ok();
+    budget.stopped = reader.stopped;
+    complete && reader.bytes == object.bytes
+        && object.digest.0.strip_prefix("blake3:") == Some(reader.hash.finalize().to_hex().as_str())
 }
 
 #[derive(Default)]
@@ -979,7 +1035,13 @@ fn object_closure_visit(
             } else {
                 // Opaque artifacts may be large: verify through the existing
                 // streaming reader instead of allocating their full contents.
-                if cas.verified_object_path(&object).is_err() {
+                let valid = if budget.gate.cancel.is_none() && budget.gate.budget.is_none() {
+                    cas.verified_object_path(&object).is_ok()
+                } else {
+                    stream_object(cas, &object, budget, started, None)
+                };
+                if !valid {
+                    if budget.stopped.is_some() { break; }
                     out.missing.insert(object.digest);
                     continue;
                 }
@@ -989,37 +1051,26 @@ fn object_closure_visit(
             verified.insert(object.digest, (object.bytes, 0));
             continue;
         }
-        // Generic JSON is the largest class in most closures. When no caller
-        // retains its bytes, verify integrity and discover references through
-        // one hashing reader: chunked reads with an incremental BLAKE3 state,
-        // never a whole-object allocation.
-        let retaining = bytes_out.as_deref().is_some_and(|_| !held(&object.digest));
-        let mut nested: Vec<ObjectRef> = Vec::new();
-        let mut external: Vec<Digest> = Vec::new();
-        let mut scanned_bytes = None;
-        let integrity = if expansion == 1 && !retaining {
-            let mut hasher = blake3::Hasher::new();
-            let counted = match cas.open_retained_object(&object.digest) {
-                Ok(file) => {
-                    let mut reader = CountedHashReader { inner: file, hasher: &mut hasher, bytes: 0 };
-                    crate::cognition::collect_references_from_json_stream(&mut reader, &mut nested, &mut external);
-                    Some(reader.bytes)
-                }
-                Err(_) => None,
-            };
-            counted.is_some_and(|counted| counted == object.bytes)
-                && Digest(format!("blake3:{}", hasher.finalize().to_hex())) == object.digest
+        let retaining = bytes_out.is_some() && !held(&object.digest);
+        let mut nested = Vec::new();
+        let mut external = Vec::new();
+        let bytes = if expansion == 1 && !retaining {
+            if !stream_object(cas, &object, budget, started, Some((&mut nested, &mut external))) {
+                if budget.stopped.is_some() { break; }
+                out.missing.insert(object.digest);
+                continue;
+            }
+            Vec::new()
         } else {
             match cas.read_object(&object.digest) {
                 Ok(bytes) if bytes.len() as u64 == object.bytes
-                    && Digest::blake3(&bytes) == object.digest => { scanned_bytes = Some(bytes); true }
-                _ => false,
+                    && Digest::blake3(&bytes) == object.digest => bytes,
+                _ => {
+                    out.missing.insert(object.digest);
+                    continue;
+                }
             }
         };
-        if !integrity {
-            out.missing.insert(object.digest);
-            continue;
-        }
         if expansion == 1 {
             // Generic JSON labels permit reference discovery; byte integrity is
             // sufficient when that reading fails. Use the zero-DOM streaming
@@ -1030,8 +1081,8 @@ fn object_closure_visit(
             let already_json = if exact_aliases { entry.1 & 1 != 0 } else { entry.1 != 0 };
             entry.1 |= 1;
             if !already_json {
-                if let Some(bytes) = &scanned_bytes {
-                    crate::cognition::collect_references_from_json_slice(bytes, &mut nested, &mut external);
+                if retaining {
+                    crate::cognition::collect_references_from_json_slice(&bytes, &mut nested, &mut external);
                 }
                 if dedup_queue {
                     for child in nested {
@@ -1067,11 +1118,10 @@ fn object_closure_visit(
                 }
             }
             if let Some(retained) = bytes_out.as_deref_mut().filter(|_| !held(&object.digest)) {
-                retained.entry(object.digest).or_insert(scanned_bytes.unwrap_or_default());
+                retained.entry(object.digest).or_insert(bytes);
             }
             continue;
         }
-        let bytes = scanned_bytes.unwrap_or_default();
         // Declared recovery schemas require decodable content before their
         // closure can be certified.
         let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
@@ -1138,6 +1188,8 @@ fn object_closure_visit(
             queue.extend(json_object_references(&json));
         }
     }
+    // A final slow object (or an empty queue) must not escape the deadline.
+    if budget.stopped.is_none() { budget.stopped = budget.gate.stopped(started); }
     if let Some(dest) = verified_out {
         *dest = verified;
     }

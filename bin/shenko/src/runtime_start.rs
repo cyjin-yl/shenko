@@ -343,11 +343,17 @@ pub(crate) async fn start(
     // Outbound path: subject model output → UI timeline.
     let (outbox_tx, _outbox_rx) =
         tokio::sync::broadcast::channel::<shenko_subject::outbox::OutboxMessage>(64);
-    let channel_services = runtime_channels::install(runtime_channels::ChannelInstall {
+    let channel_services = match runtime_channels::install(runtime_channels::ChannelInstall {
         supervisor, store: &store, data_dir: &data_dir, agent_id,
         subject_inbox: &subject_inbox, self_knowledge: Some(&self_knowledge),
         consumer_cancel, config: channels,
-    }).await?;
+    }).await {
+        Ok(services) => services,
+        Err(error) => {
+            cancel.cancel();
+            return crate::runtime_host::with_cleanup(Err(error), consumers.stop().await, "startup consumers");
+        }
+    };
     runtime_publications::spawn(
         &channel_services.registry, &store, agent_id, consumer_cancel, &cancel,
     );
@@ -399,7 +405,10 @@ pub(crate) async fn start(
     let connector_failure = cancel.clone();
     let connector_stop = consumer_cancel.clone();
     tokio::spawn(async move { connector_stop.cancelled().await; connector_failure.cancel(); });
-    node_sync::observe(&data_dir, &store, runtime_instance, primary_fence.as_ref())?;
+    if let Err(error) = node_sync::observe(&data_dir, &store, runtime_instance, primary_fence.as_ref()) {
+        cancel.cancel();
+        return crate::runtime_host::with_cleanup(Err(error), consumers.stop().await, "startup consumers");
+    }
 
     // The configuration service installed with the native definitions:
     // discover/read/preview/apply over the durable config tables, the
@@ -490,6 +499,9 @@ pub(crate) async fn start(
     native_child.request_stop();
     if let Some(inference) = &state.inference { inference.request_stop(); }
     subject_inbox.close().await;
+    // Every settle path below awaits consumer teardown. Reserve the host's
+    // ownership transfer for timeouts and unwinding, even on subject errors.
+    let mut settle_error: Option<anyhow::Error> = None;
     if !subject_finished && let Some(mut subject_task) = subject_task {
         // The loop leaves its wait without abandoning the broker's receipt.
         // A slow local hook/worker remains owned: timeout is only diagnostic.
@@ -499,9 +511,9 @@ pub(crate) async fn start(
             Ok(Ok(Ok(()))) => {},
             Ok(Ok(Err(error))) => {
                 consumer_cancel.cancel();
-                return Err(error.into());
+                settle_error = Some(error.into());
             },
-            Ok(Err(error)) => return Err(error.into()),
+            Ok(Err(error)) => settle_error = Some(error.into()),
             Err(_) => {
                 consumer_cancel.cancel();
                 match store.load_subject(agent_id) {
@@ -510,14 +522,21 @@ pub(crate) async fn start(
                     Err(error) => tracing::warn!(%error,
                         "subject shutdown still pending after 15s and durable state could not be read; retaining actual worker ownership"),
                 }
-                subject_task.await??;
+                match subject_task.await {
+                    Ok(Ok(())) => {},
+                    Ok(Err(error)) => settle_error = Some(error.into()),
+                    Err(error) => settle_error = Some(error.into()),
+                }
             }
         }
     }
     // S1 has settled or left a durable unresolved step. Do not drop the
     // consumers first. Their unfinished work remains queryable on reopen.
-    consumers.stop().await?;
-    runtime_result?;
+    let result = match settle_error {
+        Some(error) => Err(error),
+        None => runtime_result,
+    };
+    consumers.finish(result).await?;
     info!("subject and durable consumers settled; joining runtime services");
     Ok(())
 }
@@ -556,15 +575,15 @@ async fn run_deterministic_ui(
         subject_inbox: &subject_inbox, self_knowledge: None,
         consumer_cancel: &cancel, config: channels,
     }).await?;
-    let Some(replication) = host_stop.start_if_running(|| {
-        node_sync::spawn_runtime(Arc::clone(&store), data_dir.clone(), cancel.clone())
-    }) else {
-        return host_stop.wait().await;
-    };
     node_sync::open_node(&data_dir, &store)?.observe_runtime_roles(
         runtime_instance, vec![shenko_node::NodeRole::Recovery, shenko_node::NodeRole::Replica],
         Some(agent_id), "deterministic recovery and replication; no thought or effect dispatcher started".into(), None,
     )?;
+    let Some(replication) = host_stop.start_if_running(|| {
+        node_sync::spawn_runtime(Arc::clone(&store), data_dir.clone(), &cancel, &host_stop)
+    }) else {
+        return host_stop.wait().await;
+    };
     let config = Arc::new(shenko_ui::config_service::ConfigService::new(Arc::clone(&store)));
     config.register(endpoints.clone());
     let ui = shenko_ui::server::UiServer::new(port)
@@ -600,8 +619,7 @@ async fn run_deterministic_ui(
     cancel.cancel();
     live.set_wired(false);
     subject_inbox.close().await;
-    replication.await?;
-    result
+    crate::runtime_host::with_cleanup(result, replication.stop().await, "replication teardown")
 }
 
 /// The nodes this node syncs with, read without taking the node's writer

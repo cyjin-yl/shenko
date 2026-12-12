@@ -31,6 +31,10 @@ mod component_runtime;
 pub use component_runtime::{RuntimeSelection, establish_runtime, confirm_component_authority};
 #[path = "native_evidence_sync.rs"]
 mod native_evidence_sync;
+#[path = "replication_worker.rs"]
+mod replication_worker;
+pub(crate) use replication_worker::{ReplicationWorker, spawn_runtime};
+use replication_worker::ReplicationPass;
 
 const MAGIC: &[u8] = b"shenko-node-sync/2\n";
 const MAX_HEADER: u64 = 64 * 1024 * 1024;
@@ -341,11 +345,16 @@ pub fn publish_cognition_report(
     store: &Store,
     node: &mut Node,
     data_dir: &Path,
-    gate: Option<&shenko_store::roots::ClosureGate<'_>>,
 ) -> Result<CognitionSnapshotReport> {
+    node.publish_cognition_report(&cognition_observation(store, data_dir, None)?)
+}
+
+fn cognition_observation(
+    store: &Store, data_dir: &Path, gate: Option<&shenko_store::roots::ClosureGate<'_>>,
+) -> Result<CognitionObservation> {
     let options = cognition_report_options(data_dir);
     let (fingerprint, high_water) = store.cognition_fingerprint_with_gate(&options, gate)?;
-    node.publish_cognition_report(&CognitionObservation {
+    Ok(CognitionObservation {
         fingerprint,
         high_water: high_water.0,
         scope: observation_scope(&options),
@@ -1535,7 +1544,7 @@ fn reconcile_with_peer(
     // this installation's own observation is published first. Without it a
     // merge would report `unobserved` for a snapshot this installation can
     // actually read from its Store.
-    let cognition = publish_cognition_report(store, &mut node, data_dir, None);
+    let cognition = publish_cognition_report(store, &mut node, data_dir);
     if let Err(error) = &cognition {
         tracing::warn!(error=%error, "cognition report not published; the merge records an unknown local snapshot");
     }
@@ -1565,7 +1574,7 @@ fn rejoin_with_peer(
     let mut node = open_node(data_dir, store)?;
     // Same producer as reconcile: a rejoin states what this installation holds
     // now, not what a previous tick happened to publish.
-    let cognition = publish_cognition_report(store, &mut node, data_dir, None);
+    let cognition = publish_cognition_report(store, &mut node, data_dir);
     if let Err(error) = &cognition {
         tracing::warn!(error=%error, "cognition report not published; the merge records an unknown local snapshot");
     }
@@ -1660,21 +1669,19 @@ fn closure_budget() -> Duration {
 fn push_all(
     data_dir: &Path,
     store: &Store,
-    cancel: &CancellationToken,
-    budgeted: bool,
+    pass: &ReplicationPass,
 ) -> Result<Value> {
-    let mut node = open_node(data_dir, store)?;
+    let cancel = &pass.cancel;
+    let mut node = pass.effect(|| open_node(data_dir, store))?;
     // The runtime replication path bounds every closure traversal: the stop
     // cancellation makes a pass interruptible at object boundaries and the
     // wall-clock budget caps a runaway one. The gate is created per pass but
     // each traversal of it gets a fresh budget window, so one gate serves the
     // whole pass. On-demand CLI sync keeps the historical unbounded behavior.
     let cancelled = || cancel.is_cancelled();
-    let owned_gate = budgeted.then(|| {
-        shenko_store::roots::ClosureGate::new(
-            Some(&cancelled as &dyn Fn() -> bool),
-            Some(closure_budget()),
-        )
+    let owned_gate = pass.budget.map(|budget| {
+        shenko_store::roots::ClosureGate::new(Some(&cancelled), Some(budget))
+            .with_order_fence(&pass.effect)
     });
     let gate = owned_gate.as_ref();
     // The runtime producer: this loop is what `shenko start` runs every tick
@@ -1684,7 +1691,9 @@ fn push_all(
     // report: a peer then keeps reading the last real observation it has. An
     // unchanged snapshot publishes nothing new (dedup), so a steady tick
     // is a read, not a new revision.
-    let cognition = publish_cognition_report(store, &mut node, data_dir, gate);
+    let cognition = cognition_observation(store, data_dir, gate)
+        .and_then(|observation| pass.effect(|| node.publish_cognition_report(&observation)));
+    pass.check()?;
     if let Err(error) = &cognition {
         tracing::warn!(error=%error, "cognition report not published; peers keep the last real report");
     }
@@ -1694,8 +1703,10 @@ fn push_all(
         report_cognition_publication(&mut status, &cognition);
         return Ok(status);
     }
-    let transfer = stage_declared_recovery_sources(data_dir, store, &node)
-        .and_then(|()| header(&mut node));
+    let transfer = pass.effect(|| {
+        stage_declared_recovery_sources(data_dir, store, &node)?;
+        header(&mut node)
+    });
     let mut results = Vec::with_capacity(peers.len());
     for state in peers {
         if cancel.is_cancelled() {
@@ -1704,7 +1715,8 @@ fn push_all(
         let peer = &state.peer;
         // Independent E1 intake must still run when ordinary task-closure
         // import refuses a parked/live predecessor or package export fails.
-        let evidence = native_evidence_sync::pull(store, &mut node, peer, cancel);
+        let evidence = pass.effect(|| native_evidence_sync::pull(store, &mut node, peer, cancel));
+        pass.check()?;
         let result: Result<Value> = (|| {
             let (header, units) = transfer.as_ref().map_err(|error| anyhow::anyhow!("{error:#}"))?;
             let peer_options = options(data_dir, peer.workspaces.clone());
@@ -1719,16 +1731,17 @@ fn push_all(
                 );
             }
             let export = store.export_cognition_with_gate(&peer_options, gate)?;
-            let (sent, response) = exchange(peer, "receive", cancel, |writer| {
-                let sent = write_transfer(writer, header, &export)?;
-                store.note_cognition_export(peer.node_id, &sent)?;
-                Ok(sent)
-            })?;
+            let (sent, response) = pass.effect(|| exchange(peer, "receive", cancel, |writer| {
+                pass.check()?;
+                write_transfer(writer, header, &export)
+            }))?;
+            pass.effect(|| store.note_cognition_export(peer.node_id, &sent))?;
             let received: Receipt =
                 serde_json::from_slice(&response).context("decode peer verification receipt")?;
-            confirm(store, &mut node, peer, &received, &sent, units)?;
+            pass.effect(|| confirm(store, &mut node, peer, &received, &sent, units))?;
             Ok(json!({"peer_id":peer.node_id,"outcome":"verified","receipt":received}))
         })();
+        pass.check()?;
         match result {
             Ok(mut value) => {
                 value["cognition_outcome"] = value["outcome"].clone();
@@ -1741,7 +1754,7 @@ fn push_all(
                         value["native_evidence"] = serde_json::to_value(report)?;
                     }
                     Err(error) => {
-                        node.fail_sync_peer(peer, format!("native E1: {error:#}"))?;
+                        pass.effect(|| node.fail_sync_peer(peer, format!("native E1: {error:#}")))?;
                         value["outcome"] = "unconfirmed".into();
                         value["native_evidence_error"] = format!("{error:#}").into();
                         value["native_evidence_debt_retained"] = true.into();
@@ -1750,7 +1763,7 @@ fn push_all(
                 results.push(value);
             }
             Err(error) => {
-                node.fail_sync_peer(peer, format!("{error:#}"))?;
+                pass.effect(|| node.fail_sync_peer(peer, format!("{error:#}")))?;
                 results.push(json!({"peer_id":peer.node_id,"outcome":"unconfirmed","error":format!("{error:#}"),"replication_debt_retained":true,
                     "native_evidence": evidence.as_ref().ok(), "native_evidence_error": evidence.as_ref().err().map(|error| format!("{error:#}"))}));
             }
@@ -1793,7 +1806,7 @@ pub async fn run(command: SyncCommand, data_dir: PathBuf) -> Result<()> {
             // installation last published, so it is produced from the Store
             // here instead of only by the background replication tick. An
             // unchanged Store keeps the published revision (dedup).
-            let published = publish_cognition_report(&store, &mut node, &data_dir, None);
+            let published = publish_cognition_report(&store, &mut node, &data_dir);
             if let Err(error) = &published {
                 tracing::warn!(error=%error, "cognition report not published; the route keeps the last real report");
             }
@@ -1948,7 +1961,7 @@ pub async fn run(command: SyncCommand, data_dir: PathBuf) -> Result<()> {
         SyncCommand::Push => {
             drop(node);
             let value = tokio::task::spawn_blocking(move || {
-                push_all(&data_dir, &store, &CancellationToken::new(), false)
+                push_all(&data_dir, &store, &ReplicationPass::default())
             })
             .await??;
             println!("{value}");
@@ -2072,42 +2085,6 @@ pub async fn run(command: SyncCommand, data_dir: PathBuf) -> Result<()> {
         }
     }
     Ok(())
-}
-
-pub fn spawn_runtime(
-    store: Arc<Store>,
-    data_dir: PathBuf,
-    cancel: CancellationToken,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut wait = Duration::ZERO;
-        loop {
-            tokio::select! { _ = cancel.cancelled() => break, _ = tokio::time::sleep(wait) => {} }
-            let data_dir = data_dir.clone();
-            let store = Arc::clone(&store);
-            let cancel = cancel.clone();
-            let started = std::time::Instant::now();
-            let pushed = tokio::task::spawn_blocking(move || push_all(&data_dir, &store, &cancel, true)).await;
-            wait = replication_pause(started.elapsed());
-            match pushed {
-                Ok(Ok(status)) => {
-                    if status["peers"]
-                        .as_array()
-                        .is_some_and(|p| p.iter().any(|v| v["outcome"] == "unconfirmed"))
-                    {
-                        tracing::warn!(status=%status,"replication debt retained; offline subject remains available");
-                    }
-                }
-                Ok(Err(error)) => {
-                    tracing::error!(error=%error,"replication snapshot unavailable; no recoverability claim")
-                }
-                Err(error) => {
-                    tracing::error!(error=%error,"replication worker panicked; no ACK fabricated");
-                    break;
-                }
-            }
-        }
-    })
 }
 
 /// The pause after one replication pass. Passes start at most every 15 s, and

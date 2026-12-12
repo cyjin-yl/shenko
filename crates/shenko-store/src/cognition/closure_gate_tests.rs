@@ -1,10 +1,7 @@
 //! Cancellation and budget behavior of the gated closure traversal.
 //!
-//! The gate is checked only between objects, so a cancelled pass leaves
-//! exactly the read-only state a completed pass would have produced: CAS
-//! objects were sealed before the pass started, the traversal itself
-//! writes nothing. These tests pin that contract plus the wall-clock
-//! budget, which must stop deterministically without any fixed sleep.
+//! Closure reads do not write CAS. Export order is reserved before those
+//! reads and is never reused, even if no receipt can be produced.
 use std::collections::BTreeSet;
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,13 +10,13 @@ use anyhow::Result;
 use shenko_types::ids::EntityId;
 use shenko_types::object::ObjectRef;
 use shenko_types::store::{RawSession, RawSessionEvent, WriteBatch};
-use crate::roots::ClosureGate;
+use crate::roots::{CasWriteFence, ClosureGate};
 use crate::store::Store;
 
 fn fixture(name: &str) -> Result<Store> {
     let root = std::env::temp_dir().join(format!("shenko-closure-gate-{name}-{}", EntityId::new()));
     fs::create_dir(&root)?;
-    Ok(Store::open(root.join("store.db"), root.join("cas"))?)
+    Store::open(root.join("store.db"), root.join("cas"))
 }
 
 fn seal_seeds(store: &Store, count: usize) -> Result<Vec<ObjectRef>> {
@@ -60,12 +57,11 @@ fn commit_session(store: &Store, roots: &[ObjectRef]) -> Result<()> {
 fn gated_closure_cancels_between_objects_without_dirty_state() -> Result<()> {
     let store = fixture("cancel")?;
     let roots = seal_seeds(&store, 3)?;
-    // Three roots produce exactly three gate checks (one per queue pop);
-    // the predicate fires on the third, so roots one and two are verified.
+    // Interrupt a single object during its read, before the queue advances.
     let checks = AtomicUsize::new(0);
     let cancel = || checks.fetch_add(1, Ordering::SeqCst) >= 2;
     let firing = ClosureGate::new(Some(&cancel as &dyn Fn() -> bool), None);
-    let error = store.collect_closure_gated(&roots, Some(&firing)).unwrap_err();
+    let error = store.collect_closure_gated(&roots[..1], Some(&firing)).unwrap_err();
     assert!(error.to_string().contains("cancelled"), "{error:#}");
 
     // A gate that never fires returns the identical result through the
@@ -76,8 +72,7 @@ fn gated_closure_cancels_between_objects_without_dirty_state() -> Result<()> {
     assert!(gated_missing.is_empty());
     assert_eq!(gated.len(), 3);
 
-    // The ungated pass (the replication writer's actual call) completes
-    // after a cancelled pass with the same object set.
+    // The ungated pass completes with the same object set after a stop.
     let (plain, plain_missing) = store.collect_closure(&roots)?;
     assert!(plain_missing.is_empty());
     let gated_digests: BTreeSet<_> = gated.iter().map(|entry| entry.digest.clone()).collect();
@@ -94,31 +89,57 @@ fn gated_export_and_fingerprint_cancellation_leaves_next_pass_consistent() -> Re
     let store = fixture("export")?;
     let roots = seal_seeds(&store, 3)?;
     commit_session(&store, &roots)?;
-    let always = || true;
-    let fired = ClosureGate::new(Some(&always as &dyn Fn() -> bool), None);
+    let order = || store.ledger.conn.lock().query_row(
+        "SELECT COALESCE(MAX(sequence),0) FROM cognition_export_order", [], |row| row.get::<_, u64>(0),
+    );
+    let before = order()?;
+    let high_water = store.current_commit_seq()?;
+    // Cancel only after the consistent snapshot's reservation commits.
+    let committed = || store.ledger.conn.try_lock().is_some_and(|conn| {
+        conn.query_row("SELECT COALESCE(MAX(sequence),0) FROM cognition_export_order", [],
+            |row| row.get::<_, u64>(0)).unwrap() > before
+    });
+    let fired = ClosureGate::new(Some(&committed), None);
     let error = store
         .export_cognition_with_gate(&Default::default(), Some(&fired))
         .err()
         .expect("gated export should stop");
     assert!(error.to_string().contains("cancelled"), "{error:#}");
+    assert_eq!(order()?, before + 1);
+    drop(CasWriteFence::acquire(store.cas.base(), 0)?);
+    let expired = ClosureGate::new(None, Some(Duration::ZERO));
     let error = store
-        .cognition_fingerprint_with_gate(&Default::default(), Some(&fired))
+        .cognition_fingerprint_with_gate(&Default::default(), Some(&expired))
         .unwrap_err();
-    assert!(error.to_string().contains("cancelled"), "{error:#}");
+    assert!(error.to_string().contains("budget"), "{error:#}");
+    assert!(store.cognition_fingerprint_memo.lock().is_none());
+    assert_eq!(order()?, before + 1);
+    assert_eq!(store.current_commit_seq()?, high_water);
+    drop(CasWriteFence::acquire(store.cas.base(), 0)?);
+    for root in &roots { store.cas.verified_object_path(root)?; }
 
-    // The cancelled computations wrote nothing: the next plain export
-    // succeeds, and two consecutive exports agree on the fingerprint.
-    let export = store.export_cognition(&Default::default())?;
-    assert!(export.manifest.blocking_gaps().is_empty());
+    // A partial archive has neither a completed transfer nor an ACK.
+    let (fingerprint, _) = store.cognition_fingerprint(&Default::default())?;
+    let mut prefix = [0; 32];
+    assert!(store.write_cognition_archive(&Default::default(), Some(EntityId::new()), &mut prefix[..]).is_err());
+    assert_ne!(prefix, [0; 32]);
+    assert_eq!(order()?, before + 2);
+    drop(CasWriteFence::acquire(store.cas.base(), 0)?);
+    assert_eq!(store.ledger.conn.lock().query_row("SELECT COUNT(*) FROM cognition_peers", [],
+        |row| row.get::<_, u64>(0))?, 0);
     let again = store.export_cognition(&Default::default())?;
-    assert_eq!(export.manifest.fingerprint, again.manifest.fingerprint);
-    // The cancelled fingerprint did not poison the memo: a never-firing
-    // gated fingerprint recomputes and matches the plain fingerprint.
+    assert!(again.manifest.blocking_gaps().is_empty());
+    assert_eq!(again.manifest.source_snapshot_seq, before + 3);
+    assert_eq!(fingerprint, again.manifest.fingerprint);
+    assert!(again.write_archive(std::io::sink())?.complete);
+    // Even a warm memo cannot bypass cancellation.
     let never = ClosureGate::new(None, None);
     let (gated_fingerprint, _) =
         store.cognition_fingerprint_with_gate(&Default::default(), Some(&never))?;
     let (plain_fingerprint, _) = store.cognition_fingerprint(&Default::default())?;
     assert_eq!(gated_fingerprint, plain_fingerprint);
+    assert_eq!(gated_fingerprint, fingerprint);
+    assert!(store.cognition_fingerprint_with_gate(&Default::default(), Some(&fired)).is_err());
     Ok(())
 }
 
@@ -145,27 +166,26 @@ fn gated_closure_wall_clock_budget_stops_deterministically() -> Result<()> {
 #[test]
 fn closure_streams_nested_reference_discovery_and_length_check() -> Result<()> {
     let store = fixture("nested")?;
-    let child = store
-        .cas
-        .seal_object(b"{\"child\":true}", "application/json", "test", "json", 1)?
-        .object;
-    let parent_bytes = serde_json::to_vec(&serde_json::json!({"objects": [child]}))?;
-    let parent = store
-        .cas
-        .seal_object(&parent_bytes, "application/json", "test", "json", 1)?
-        .object;
-    // The streaming path must discover the nested reference exactly like
-    // the DOM scanner did, without retaining the parent's full bytes.
-    let (objects, missing) = store.collect_closure(&[parent.clone()])?;
-    assert!(missing.is_empty(), "{missing:?}");
-    let digests: BTreeSet<_> = objects.iter().map(|entry| entry.digest.clone()).collect();
-    assert!(digests.contains(&parent.digest), "{digests:?}");
-    assert!(digests.contains(&child.digest), "{digests:?}");
-    // Truncating the child on disk makes it missing through the streaming
-    // length check, never through an out-of-memory full read.
-    let path = store.cas.verified_object_path(&child)?;
-    fs::write(&path, b"{}")?;
-    let (_, missing) = store.collect_closure(&[parent])?;
-    assert!(missing.contains(&child.digest), "{missing:?}");
+    let child = store.cas.seal_object(b"seed", "application/json", "test", "json", 1)?.object;
+    let mut bytes = serde_json::to_vec(&serde_json::json!({"objects": [child]}))?;
+    let parent = store.cas.seal_object(&bytes, "application/json", "test", "json", 1)?.object;
+    let (objects, missing) = store.collect_closure(std::slice::from_ref(&parent))?;
+    assert!(missing.is_empty());
+    assert!(objects.iter().any(|entry| entry.digest == child.digest));
+
+    // A complete reference followed by junk rolls back discovery. Verify
+    // the unparsed suffix beyond read-ahead, including same-size corruption.
+    bytes.extend_from_slice(b"!invalid");
+    bytes.resize(160 * 1024, b'x');
+    let history = store.cas.seal_object(&bytes, "application/json", "test", "json", 1)?.object;
+    let (objects, missing) = store.collect_closure(std::slice::from_ref(&history))?;
+    assert!(missing.is_empty());
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].digest, history.digest);
+    *bytes.last_mut().unwrap() = b'y';
+    fs::write(store.cas.verified_object_path(&history)?, bytes)?;
+    fs::write(store.cas.verified_object_path(&child)?, b"{}")?;
+    let (_, missing) = store.collect_closure(&[parent, history.clone()])?;
+    assert!(missing.contains(&history.digest) && missing.contains(&child.digest));
     Ok(())
 }

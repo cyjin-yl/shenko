@@ -47,7 +47,7 @@ mod node_cognition_report {
         // No installation observed this Store's snapshot yet.
         assert!(node.cognition_report().unwrap().is_none());
 
-        let report = node_sync::publish_cognition_report(&store, &mut node, &dir, None).unwrap();
+        let report = node_sync::publish_cognition_report(&store, &mut node, &dir).unwrap();
 
         // The report is the Store's own snapshot over the installation's own
         // recovery scope: recomputing it independently yields the same digest and
@@ -69,7 +69,7 @@ mod node_cognition_report {
 
         // A second tick that observes the same Store content is the same revision,
         // not a new one: unchanged bytes never open a new version.
-        let again = node_sync::publish_cognition_report(&store, &mut node, &dir, None).unwrap();
+        let again = node_sync::publish_cognition_report(&store, &mut node, &dir).unwrap();
         assert_eq!(again, report);
 
         // The peer route serves exactly this report…
@@ -102,7 +102,7 @@ mod node_cognition_report {
         let (peer_dir, peer_store) = cognition_report_fixture("cognition-report-peer");
         let mut peer_node = node_sync::open_node(&peer_dir, &peer_store).unwrap();
         let peer_report =
-            node_sync::publish_cognition_report(&peer_store, &mut peer_node, &peer_dir, None).unwrap();
+            node_sync::publish_cognition_report(&peer_store, &mut peer_node, &peer_dir).unwrap();
 
         // The merge carries the peer's report — fingerprint, watermark, revision and
         // coverage — and states how the two snapshots relate. Two independent
