@@ -66,7 +66,7 @@ pub(crate) async fn run(
     // Also owns replication during startup, including every early UI,
     // cancellation, preparation and role-observation error exit.
     let result = match state.consumers.take() {
-        Some(consumers) => crate::runtime_host::with_cleanup(result, consumers.stop().await, "durable consumers"),
+        Some(consumers) => consumers.stop(result).await,
         None => result,
     };
     // The decision loop may leave AwaitingModel on shutdown. Its broker still

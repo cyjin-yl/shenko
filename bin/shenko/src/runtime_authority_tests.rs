@@ -854,7 +854,9 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
         let observer = crate::node_sync::open_node(&fixture.0, &successor)?;
         let generation = observer.cognition_report()?.map_or(0, |report| report.generation);
         crate::runtime_consumers::RuntimeConsumers::start_replication(&mut state,
-            &successor, &fixture.0, &replica_stop, runtime_id, agent)?.context("replica not admitted")?;
+            &successor, &fixture.0, &global.cancel,
+            crate::runtime_consumers::ReplicationMode::Selected { consumer_cancel: &replica_stop },
+            runtime_id, agent)?.context("replica not admitted")?;
         let prepare = crate::runtime_consumers::RuntimeConsumers::prepare(
             &successor, &native, agent, &live, &mut gate, &global.cancel);
         tokio::pin!(prepare);
@@ -869,7 +871,7 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
         assert_eq!(observer.role_status()?["last_runtime_observation"]["roles"],
             serde_json::json!([shenko_node::NodeRole::Replica]));
         assert!(!health.is_eligible(runtime_id));
-        state.consumers.take().unwrap().stop().await?;
+        state.consumers.take().unwrap().stop(Ok(())).await?;
         assert!(replica_stop.is_cancelled());
         assert_eq!(crate::node_sync::open_node(&fixture.0, &successor)?.committed_admissions(0)?.len(), grants.len());
         health.retain(shenko_broker::BindingUsability::Available, shenko_node::ModelUsabilitySource::CapabilityProbe,

@@ -1030,8 +1030,10 @@ async fn native_printf_result_survives_real_process_reopen() {
     let before_admission = serde_json::to_value(store.external_task(settling_task).unwrap()).unwrap();
     let mut state = crate::runtime_lifecycle::RuntimeState { host_stop, ..Default::default() };
     let rejected = crate::runtime_consumers::RuntimeConsumers::start_replication(
-        &mut state, &store, &dir, &startup_cancel, EntityId::new(), agent).unwrap().is_none();
-    if let Some(consumers) = state.consumers.take() { consumers.stop().await.unwrap(); }
+        &mut state, &store, &dir, &startup_cancel,
+        crate::runtime_consumers::ReplicationMode::Selected { consumer_cancel: &tokio_util::sync::CancellationToken::new() },
+        EntityId::new(), agent).unwrap().is_none();
+    if let Some(consumers) = state.consumers.take() { consumers.stop(Ok(())).await.unwrap(); }
     assert!(rejected, "a stopped host started its native/replication consumers");
     assert!(!startup_cancel.is_cancelled(), "host stop was inferred from a runtime failure token");
     assert_eq!(serde_json::to_value(store.external_task(settling_task).unwrap()).unwrap(), before_admission);

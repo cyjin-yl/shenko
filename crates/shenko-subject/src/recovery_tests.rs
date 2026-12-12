@@ -6201,6 +6201,10 @@ async fn model_gate_settles_only_the_finished_native_claim() -> anyhow::Result<(
     store.attach_commit_authority(gate.clone())?;
     store.activate_runtime_authority(&head)?;
     store.start_subject_dispatcher()?;
+    // This owner has no native definition. Park it before either claim so
+    // scanning it cannot change the child's frozen ancestry during arm.
+    assert!(store.park_native_task(parent.task_id, parent.record_revision,
+        "definition_unavailable", "parent has no native definition", false)?);
     // Register the independent worker's waiter first. Notify wakes in FIFO order.
     let first = store.native_task_candidates_after(None, 8)?.iter()
         .position(|(_, t)| t.task_id == task).unwrap();

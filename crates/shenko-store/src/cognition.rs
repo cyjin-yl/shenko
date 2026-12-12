@@ -78,8 +78,8 @@ pub(crate) use snapshot::FingerprintMemo;
 mod tasks;
 
 pub(crate) use closure::{
-    collect_object_references, collect_references_from_json_slice, declared_text_object_roots,
-    is_json_reference, raw_codec,
+    collect_object_references, collect_references_from_json_slice,
+    collect_references_from_json_stream, declared_text_object_roots, is_json_reference, raw_codec,
 };
 pub(crate) use rows::archive_rows;
 
@@ -424,6 +424,9 @@ fn storage_failure(error: &anyhow::Error) -> bool {
 
 #[cfg(test)]
 mod archive_admission_tests;
+
+#[cfg(test)]
+mod closure_gate_tests;
 
 #[cfg(test)]
 mod obligation_merge_tests;

@@ -13,10 +13,15 @@ pub(crate) struct ConsumerControl<'a> {
     pub(crate) gate: &'a ModelGate,
 }
 
+pub(crate) enum ReplicationMode<'a> {
+    RecoveryOnly,
+    Selected { consumer_cancel: &'a CancellationToken },
+}
+
 pub(crate) struct RuntimeConsumers {
     cancel: CancellationToken,
     dispatcher_task: Option<tokio::task::JoinHandle<Result<()>>>,
-    replication_task: tokio::task::JoinHandle<()>,
+    replication_task: node_sync::ReplicationWorker,
     _stop_on_exit: tokio_util::sync::DropGuard,
 }
 
@@ -49,19 +54,31 @@ impl RuntimeConsumers {
 
     pub(crate) fn start_replication<'a>(
         state: &'a mut crate::runtime_lifecycle::RuntimeState,
-        store: &Arc<shenko_store::Store>, data_dir: &Path, cancel: &CancellationToken,
+        store: &Arc<shenko_store::Store>, data_dir: &Path,
+        runtime_cancel: &CancellationToken, mode: ReplicationMode<'_>,
         runtime: shenko_types::ids::EntityId, agent: shenko_types::ids::EntityId,
     ) -> Result<Option<&'a mut Self>> {
+        use shenko_node::NodeRole;
+        let (consumer_cancel, roles, reason) = match mode {
+            ReplicationMode::RecoveryOnly => (runtime_cancel, &[NodeRole::Recovery, NodeRole::Replica][..],
+                "deterministic recovery and replication; no thought or effect dispatcher started"),
+            ReplicationMode::Selected { consumer_cancel } => (consumer_cancel, &[NodeRole::Replica][..],
+                "replication started; dispatcher recovery and subject startup pending"),
+        };
         let Some(consumers) = state.host_stop.start_if_running(|| Self {
-            cancel: cancel.clone(), dispatcher_task: None,
-            replication_task: node_sync::spawn_runtime(store.clone(), data_dir.to_path_buf(), cancel.clone()),
-            _stop_on_exit: cancel.clone().drop_guard(),
+            cancel: consumer_cancel.clone(), dispatcher_task: None,
+            // Stop replication as soon as the runtime stops, even while the
+            // subject and dispatcher still own their settlement work.
+            replication_task: node_sync::spawn_runtime(
+                Arc::clone(store), data_dir.to_path_buf(), runtime_cancel, &state.host_stop,
+            ),
+            _stop_on_exit: consumer_cancel.clone().drop_guard(),
         }) else { return Ok(None) };
         // Lifecycle takes ownership before any fallible observation.
         state.consumers = Some(consumers);
-        node_sync::open_node(data_dir, store)?.observe_runtime_roles(runtime,
-            vec![shenko_node::NodeRole::Replica], Some(agent),
-            "replication started; dispatcher recovery and subject startup pending".into(), None)?;
+        node_sync::open_node(data_dir, store)?.observe_runtime_roles(
+            runtime, roles.to_vec(), Some(agent), reason.into(), None,
+        )?;
         Ok(state.consumers.as_mut())
     }
 
@@ -99,12 +116,13 @@ impl RuntimeConsumers {
         }).is_some()
     }
 
-    pub(crate) async fn stop(self) -> Result<()> {
-        let Self { cancel: consumer_cancel, dispatcher_task, mut replication_task, _stop_on_exit } = self;
+    pub(crate) async fn stop(self, result: Result<()>) -> Result<()> {
+        let Self { cancel: consumer_cancel, dispatcher_task, replication_task, _stop_on_exit } = self;
         consumer_cancel.cancel();
-        // A diagnostic deadline does not end either writer. Keep the actual
-        // handles and join both even when the other consumer returned an error.
-        let dispatcher = if let Some(mut dispatcher_task) = dispatcher_task {
+        // Start the replication deadline immediately, even if a dispatcher
+        // still owns a durable operation that must finish on this runtime.
+        let dispatcher = async {
+            let Some(mut dispatcher_task) = dispatcher_task else { return Ok(()) };
             match tokio::time::timeout(std::time::Duration::from_secs(2), &mut dispatcher_task).await {
                 Ok(joined) => joined,
                 Err(_) => {
@@ -112,17 +130,50 @@ impl RuntimeConsumers {
                     dispatcher_task.await
                 }
             }.map_err(anyhow::Error::from).and_then(std::convert::identity)
-        } else { Ok(()) };
-        let replication = match tokio::time::timeout(std::time::Duration::from_secs(2), &mut replication_task).await {
-            Ok(joined) => joined,
-            Err(_) => {
-                tracing::warn!("replication stop pending after 2s; waiting for its actual writer to finish");
-                replication_task.await
-            }
-        }.map_err(anyhow::Error::from);
-        match (dispatcher, replication) {
-            (Ok(()), result) | (result, Ok(())) => result,
-            (Err(error), Err(cleanup)) => Err(error.context(format!("replication teardown also failed: {cleanup:#}"))),
-        }
+        };
+        let (dispatcher, replication) = tokio::join!(dispatcher, replication_task.stop());
+        let cleanup = crate::runtime_host::with_cleanup(dispatcher, replication, "replication teardown");
+        crate::runtime_host::with_cleanup(result, cleanup, "consumer teardown")
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn subject_failure_still_joins_the_replication_writer() -> Result<()> {
+    let mut host = crate::runtime_host::RuntimeHost::new(false)?;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let dir = std::env::temp_dir().join(format!("shenko-consumer-{}", shenko_types::ids::EntityId::new()));
+    std::fs::create_dir(&dir)?;
+    let store = Arc::new(shenko_store::Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+    let owner = Arc::downgrade(&store);
+    let dispatch_stop = cancel.clone();
+    let (stopped, replication_stopped) = tokio::sync::oneshot::channel();
+    // Only polling replication.stop() can wake this writer. A serial join
+    // would leave the dispatcher waiting for the writer it precedes.
+    let replication_task = node_sync::ReplicationWorker::start(
+        &CancellationToken::new(), &host.stop, move |pass| {
+            let _store = store;
+            while pass.check().is_ok() { std::thread::park(); }
+            stopped.send(()).unwrap();
+            panic!("replication failure during shutdown");
+        },
+    );
+    let consumers = RuntimeConsumers {
+        dispatcher_task: Some(tokio::spawn(async move {
+            dispatch_stop.cancelled().await;
+            tokio::time::timeout(std::time::Duration::from_secs(5), replication_stopped).await??;
+            anyhow::bail!("dispatcher failed")
+        })),
+        replication_task,
+        _stop_on_exit: cancel.clone().drop_guard(),
+        cancel,
+    };
+    let failure = consumers.stop(Err(anyhow::anyhow!("subject failed"))).await.unwrap_err();
+    assert_eq!(failure.root_cause().to_string(), "subject failed");
+    let errors = format!("{failure:#}");
+    assert!(errors.contains("dispatcher failed"), "{errors}");
+    assert!(errors.contains("replication writer panicked"), "{errors}");
+    assert!(owner.upgrade().is_none());
+    std::fs::remove_dir_all(dir)?;
+    host.finish(Ok(()))
 }

@@ -1,7 +1,7 @@
 //! Process-owned stop observation and real ownership of retired runtimes.
 use std::{
     future::Future,
-    sync::mpsc,
+    sync::{Arc, mpsc},
     task::Poll,
     thread,
     time::Duration,
@@ -22,16 +22,35 @@ struct StopState {
 #[derive(Clone)]
 pub(crate) struct HostStop {
     state: watch::Sender<StopState>,
+    retired_replication: Arc<parking_lot::Mutex<Vec<thread::JoinHandle<()>>>>,
 }
 
 impl Default for HostStop {
     fn default() -> Self {
         let (state, _) = watch::channel(StopState::default());
-        Self { state }
+        Self { state, retired_replication: Default::default() }
     }
 }
 
 impl HostStop {
+    // A cancelled reader can outlive the UI deadline. Its actual thread is
+    // still owned by this installation, independently of the Tokio runtime.
+    pub(crate) fn retain_replication(&self, worker: thread::JoinHandle<()>, writing: bool) {
+        self.retired_replication.lock().push(worker);
+        if writing {
+            self.failed("replication stopped during an admitted effect; replacement refused until the writer exits".into());
+        }
+    }
+
+    fn reap_replication(&self, finish: bool) -> Result<()> {
+        let mut workers = self.retired_replication.lock();
+        let mut result = Ok(());
+        for worker in workers.extract_if(.., |worker| finish || worker.is_finished()) {
+            if worker.join().is_err() { result = Err(anyhow::anyhow!("retired replication writer panicked")); }
+        }
+        result
+    }
+
     pub(crate) fn is_stopping(&self) -> bool {
         let state = self.state.borrow();
         state.requested || state.observation_failure.is_some()
@@ -227,6 +246,7 @@ impl RuntimeHost {
     }
 
     pub(crate) fn retire(&mut self, runtime: tokio::runtime::Runtime) -> Result<()> {
+        self.stop.reap_replication(false)?;
         let mut retiring = RetiredRuntime::start(runtime)?;
         if matches!(retiring.complete.recv_timeout(Duration::from_secs(2)), Err(mpsc::RecvTimeoutError::Timeout)) {
             self.retired.push(retiring);
@@ -247,7 +267,7 @@ impl RuntimeHost {
     }
 
     fn cleanup(&mut self) -> Result<()> {
-        let mut result = Ok(());
+        let mut result = self.stop.reap_replication(true);
         for mut runtime in self.retired.drain(..) {
             result = with_cleanup(result, runtime.join(), "retired runtime teardown");
         }
@@ -268,7 +288,8 @@ impl Drop for RuntimeHost {
     fn drop(&mut self) {
         // Also covers Runtime construction errors and unwinding: this owner is
         // declared after the installation guard, so no worker can outlive it.
-        if (self.observer.is_some() || !self.retired.is_empty()) && let Err(error) = self.cleanup() {
+        let pending = !self.stop.retired_replication.lock().is_empty();
+        if (self.observer.is_some() || !self.retired.is_empty() || pending) && let Err(error) = self.cleanup() {
             tracing::error!(%error, "owned host teardown failed");
         }
     }

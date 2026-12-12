@@ -314,6 +314,7 @@ pub(super) fn pull(
                     })?,
                 NativeEvidenceAvailability::Gap { .. } => Vec::new(),
             };
+            ensure!(!cancel.is_cancelled(), "native E1 transfer cancelled; retained delivery remains pending");
             match store.receive_native_evidence(retained.delivery_id, &objects)? {
                 NativeEvidenceDeliveryOutcome::Applied { .. } => report.applied += 1,
                 NativeEvidenceDeliveryOutcome::AlreadyApplied { .. } => report.already_applied += 1,

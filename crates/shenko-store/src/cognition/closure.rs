@@ -94,6 +94,19 @@ impl Store {
         self.collect_closure_bounded(roots, usize::MAX, u64::MAX)
     }
 
+    /// The verified CAS closure with an optional cancellation/deadline gate.
+    /// Without a gate the traversal is identical to the unbounded historical
+    /// one; with one it stops between objects and returns an error. This layer
+    /// only reads CAS and assembles descriptors, so a stop leaves nothing
+    /// behind: no partial closure is retained by anyone.
+    pub(crate) fn collect_closure_gated(
+        &self,
+        roots: &[ObjectRef],
+        gate: Option<&crate::roots::ClosureGate<'_>>,
+    ) -> Result<(Vec<CognitionObjectDescriptor>, Vec<Digest>)> {
+        self.collect_closure_inner(roots, usize::MAX, u64::MAX, None, gate)
+    }
+
     /// Single-pass verified CAS closure that also retains each verified
     /// object's bytes for admission transport, avoiding a second full disk
     /// read and BLAKE3 pass over the closure. Objects in `held` are verified
@@ -140,13 +153,13 @@ impl Store {
         max_objects: usize,
         max_bytes: u64,
     ) -> Result<(Vec<CognitionObjectDescriptor>, Vec<Digest>)> {
-        self.collect_closure_inner(roots, max_objects, max_bytes, None)
+        self.collect_closure_inner(roots, max_objects, max_bytes, None, None)
     }
 
     pub(crate) fn collect_closure_in_inventory(
         &self, roots: &[ObjectRef], inventory: &BTreeSet<Digest>,
     ) -> Result<(Vec<CognitionObjectDescriptor>, Vec<Digest>)> {
-        self.collect_closure_inner(roots, usize::MAX, u64::MAX, Some(inventory))
+        self.collect_closure_inner(roots, usize::MAX, u64::MAX, Some(inventory), None)
     }
 
     /// Verify closure in `inventory` and return the verified `(bytes, expansion)`
@@ -176,6 +189,7 @@ impl Store {
     fn collect_closure_inner(
         &self, roots: &[ObjectRef], max_objects: usize, max_bytes: u64,
         inventory: Option<&BTreeSet<Digest>>,
+        gate: Option<&crate::roots::ClosureGate<'_>>,
     ) -> Result<(Vec<CognitionObjectDescriptor>, Vec<Digest>)> {
         // One schema-aware traversal verifies required bare-digest children
         // as well as complete ObjectRefs. Retain the strongest declaration
@@ -188,7 +202,8 @@ impl Store {
             Some(inventory) => crate::roots::object_closure_with_inventory(
                 &self.cas, roots.to_vec(), inventory, verified),
             None => crate::roots::object_closure_with_limits(
-                &self.cas, roots.to_vec(), max_objects, max_bytes, verified)?,
+                &self.cas, roots.to_vec(), max_objects, max_bytes,
+                gate.copied().unwrap_or_default(), verified)?,
         };
         Ok((objects.into_values().map(|(_, object)| object).collect(),
             closure.missing.into_iter().collect()))
@@ -333,9 +348,24 @@ pub(crate) fn collect_references_from_json_slice(
     if !has_digest_marker(bytes) {
         return true;
     }
+    scan_references(serde_json::Deserializer::from_slice(bytes), roots, external)
+}
+
+pub(crate) fn collect_references_from_json_stream(
+    reader: impl std::io::BufRead,
+    roots: &mut Vec<ObjectRef>,
+    external: &mut Vec<Digest>,
+) -> bool {
+    scan_references(serde_json::Deserializer::from_reader(reader), roots, external)
+}
+
+fn scan_references<'de>(
+    mut de: serde_json::Deserializer<impl serde_json::de::Read<'de>>,
+    roots: &mut Vec<ObjectRef>,
+    external: &mut Vec<Digest>,
+) -> bool {
     let roots_start = roots.len();
     let ext_start = external.len();
-    let mut de = serde_json::Deserializer::from_slice(bytes);
     let ok = RefScanSeed { roots, external }.deserialize(&mut de).is_ok() && de.end().is_ok();
     if !ok {
         roots.truncate(roots_start);
@@ -352,15 +382,7 @@ pub(crate) fn collect_references_from_json_str(
     if !has_digest_marker(text.as_bytes()) {
         return true;
     }
-    let roots_start = roots.len();
-    let ext_start = external.len();
-    let mut de = serde_json::Deserializer::from_str(text);
-    let ok = RefScanSeed { roots, external }.deserialize(&mut de).is_ok() && de.end().is_ok();
-    if !ok {
-        roots.truncate(roots_start);
-        external.truncate(ext_start);
-    }
-    ok
+    scan_references(serde_json::Deserializer::from_str(text), roots, external)
 }
 
 enum FieldKey {
@@ -866,14 +888,20 @@ mod tests {
             let mut dom_ext = Vec::new();
             collect_references(&dom, &mut dom_roots, &mut dom_ext);
 
-            let mut stream_roots = Vec::new();
-            let mut stream_ext = Vec::new();
-            assert!(collect_references_from_json_slice(sample.as_bytes(), &mut stream_roots, &mut stream_ext));
+            let mut slice_roots = Vec::new();
+            let mut slice_ext = Vec::new();
+            assert!(collect_references_from_json_slice(sample.as_bytes(), &mut slice_roots, &mut slice_ext));
 
-            assert_eq!(stream_roots, dom_roots, "roots mismatch for {sample}");
+            assert_eq!(slice_roots, dom_roots, "roots mismatch for {sample}");
             let dom_ext_set: BTreeSet<_> = dom_ext.into_iter().collect();
-            let stream_ext_set: BTreeSet<_> = stream_ext.into_iter().collect();
-            assert_eq!(stream_ext_set, dom_ext_set, "external mismatch for {sample}");
+            let slice_ext_set: BTreeSet<_> = slice_ext.into_iter().collect();
+            assert_eq!(slice_ext_set, dom_ext_set, "external mismatch for {sample}");
+            let mut streamed = Vec::new();
+            let mut external = Vec::new();
+            let reader = std::io::BufReader::with_capacity(7, sample.as_bytes());
+            assert!(collect_references_from_json_stream(reader, &mut streamed, &mut external));
+            assert_eq!(streamed, dom_roots, "stream roots mismatch for {sample}");
+            assert_eq!(external.into_iter().collect::<BTreeSet<_>>(), dom_ext_set);
         }
 
         // Malformed JSON containing a valid digest earlier must roll back completely.
@@ -881,6 +909,8 @@ mod tests {
         let mut roots = Vec::new();
         let mut ext = Vec::new();
         assert!(!collect_references_from_json_slice(malformed.as_bytes(), &mut roots, &mut ext));
+        assert!(roots.is_empty() && ext.is_empty());
+        assert!(!collect_references_from_json_stream(malformed.as_bytes(), &mut roots, &mut ext));
         assert!(roots.is_empty() && ext.is_empty());
     }
 }
