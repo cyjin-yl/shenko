@@ -2448,6 +2448,60 @@ fn publication_state(store: &Store, intent_id: shenko_types::ids::EntityId) -> S
 }
 
 #[test]
+fn unknown_publication_retains_private_response_after_reopen_without_rearming() -> Result<()> {
+    use shenko_types::channel::{ChannelReceipt, UnknownChannelResponse};
+    use shenko_types::operation::{EffectStatus, OperationState};
+
+    let (dir, store, agent) = initialized_subject();
+    store.start_subject_dispatcher()?;
+    let intent = publication_intent();
+    let id = intent.intent_id;
+    commit_publication_step(&store, agent, &intent)?;
+    let armed = store.arm_publication(id, &publication_dispatch())?.unwrap();
+    let raw =
+        serde_json::json!({"id":"private-id", "trace_id":"private-trace", "timestamp":"invalid"});
+    store.record_publication_unknown(
+        &armed,
+        "incomplete answer",
+        Some(Box::new(UnknownChannelResponse {
+            http_status: 200,
+            provider_message_id: Some("private-id".into()),
+            raw: raw.clone(),
+        })),
+    )?;
+    drop(store);
+
+    let store = Store::open(dir.join("head.db"), dir.join("cas"))?;
+    store.start_subject_dispatcher()?;
+    store.reconcile_subject_publications()?;
+    let operation = store.external_operation(id)?;
+    assert_eq!(operation.state, OperationState::Reconciling);
+    assert_eq!(operation.effect_status, EffectStatus::Unknown);
+    assert_eq!(operation.outcome, None);
+    assert!(
+        store
+            .arm_publication(id, &publication_dispatch())?
+            .is_none()
+    );
+    assert_eq!(store.external_operation_attempts(id)?.len(), 1);
+    let evidence = store.external_operation_evidence(id)?;
+    assert_eq!(evidence.len(), 1);
+    assert_eq!(evidence[0].attempt_id, Some(armed.attempt_id));
+    assert!(evidence[0].observation_level.is_none());
+    let receipt: ChannelReceipt =
+        serde_json::from_slice(&store.cas.read_object(&evidence[0].raw_ref.digest)?)?;
+    assert_eq!(receipt.status, "unknown");
+    assert!(!receipt.accepted);
+    assert_eq!(receipt.provider_message_id.as_deref(), Some("private-id"));
+    assert_eq!(receipt.raw["http_status"], 200);
+    assert_eq!(receipt.raw["response"], raw);
+    let visible = store.channel_conversation_messages(agent, 10)?;
+    assert!(visible.iter().any(|m| m.message_id == id.to_string()));
+    assert!(!serde_json::to_string(&visible)?.contains("private-"));
+    Ok(())
+}
+
+#[test]
 fn publication_t1_claims_and_arms_in_one_commit() -> Result<()> {
     use shenko_types::ids::*;
     use shenko_types::operation::{AttemptDispatchStage, OperationState};

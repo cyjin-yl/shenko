@@ -17,8 +17,8 @@
 
 诚实的平台差异（是平台事实，不是偏好）：
 
-- **官方 QQ**：OpenAPI v2 + WebSocket 网关（`v2/events`，OPCODE 13 intents）。
-  有 edit、retract、频道内 typing。服务群（`group_openid`）、单聊
+- **官方 QQ**：OpenAPI v2 + WebSocket 网关（Identify 的 `intents`）。
+  支持发送和单聊、群聊撤回。服务群（`group_openid`）、单聊
   （`user_openid`）、频道（`channel_id`）三类受众，全部使用按应用下发的
   OpenID——数值 QQ 号对官方机器人不可得，适配器绝不假装可得。
 - **微信 iLink**：`getupdates` 长轮询入站 + 每会话 `context_token`；媒体走
@@ -33,7 +33,7 @@ napcat（QQ 私有协议，OneBot）由 ArchChannels 负责，不在本切片。
 
 ## 授权与续期（[§16](channel-adapters.md#spec-16)）
 
-- **官方 QQ**：`app_id`+`client_secret` 换 `access_token`，按平台
+- **官方 QQ**：`app_id`+`app_secret` 换 `access_token`，按平台
   `expires_in` 缓存并提前 300s 续期；令牌只进 `Authorization` 头，不进
   URL/日志/工件。WebSocket 网关用同一令牌 identify。
 - **iLink**：无 app ticket。人扫二维码（`get_bot_qrcode?bot_type=3`），
@@ -47,7 +47,7 @@ napcat（QQ 私有协议，OneBot）由 ArchChannels 负责，不在本切片。
   `app_secret` 换 `tenant_access_token`（开放 API）与 `app_access_token`
   （事件分发 WS），各自缓存、提前 300s 续期；secret 只进令牌端点。
 
-三个平台的凭证都**本地保存**；账号 scope 分别是 `qq-official:<app_id>`、
+三个平台的凭证都**本地保存**；账号 scope 分别是 `qq:<app_id>`、
 `ilink:<ilink_bot_id>`、`feishu:<app_id>`。管理员身份是 owner 显式设置
 的本地事实（`admin_openids`/`admin_user_ids`/`admin_open_ids`），不从群
 角色、app ticket 或亲密度推导（[§16](channel-adapters.md#spec-16)，R035）。
@@ -58,7 +58,10 @@ napcat（QQ 私有协议，OneBot）由 ArchChannels 负责，不在本切片。
   帧分类为规范化信封；不归本适配器的事件返回 `None`，原始帧留在入站
   账本里。已规范化的信封重放时分类为自身（准入与回放投影一致）。
 - **官方 QQ**：游标是网关 `s` 序号 + `session_id`，逐帧持久化，断线按
-  opcode 7/9 决定 resume 还是重新 identify。
+  opcode 7/9 决定 resume 还是重新 identify。[恢复连接](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/event-emit/websocket.html)时先补发消息再收到 RESUMED。消息先入账再推进游标，按账号、消息 ID 和平台提供的 `msg_seq` 去重，网关序号不参与消息身份。
+  重投只补缺失的被动回复上下文，沿用账本原消息时间（缺失时用原接收时间），不续期。迟到的旧消息仍入账，不覆盖更新的回复目标。升级时从同会话原帧核对 `msg_seq`，保留旧 `s` 身份与确认记录。两侧都无业务序号时按消息 ID 去重，只有一侧有序号时不能证明相同，分别留存。
+  空消息 ID 的原帧先在本账号入站账本中隔离保存，再推进游标。同一会话的完全相同异常帧只保留一次，不生成可回复的消息。任何写入失败都不能越过该帧。
+  接入目标群需要机器人已加入群、可用的 WebSocket 订阅与 `GROUP_AND_C2C_EVENT`（`1 << 25`）。从[群 @ 事件](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_at_message_create.html)取得本应用的 `group_openid` 和被动回复所需的 `d.id`。[全量群消息](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_message_create.html)须另行开启。
 - **iLink**：游标是 provider 的 `get_updates_buf`，每次轮询后原样持久化；
   平台建议的 `longpolling_timeout_ms` 决定下一次长轮询持有；`ret==-14`
   账号停一小时。
@@ -77,11 +80,11 @@ napcat（QQ 私有协议，OneBot）由 ArchChannels 负责，不在本切片。
 `context_token`、飞书话题的根消息）——上下文来自 monitor 每会话记忆，
 绝不自造。`dispatch(dispatch, content) -> Receipt` 做真实调用：
 
-- **发送**：QQ `v2/users|groups|channels/…/messages`（`err_code==0` 受理）；
+- **发送**：QQ `/v2/users/…/messages`、`/v2/groups/…/messages`、`/channels/…/messages`（见下方动作判据）；
   iLink `sendmessage`（`ret==0`）；飞书 `im/v1/messages`（`code==0`）。
-- **编辑**：QQ `PATCH messages/{id}`；飞书 `PATCH messages/{id}`；**iLink 无**。
+- **编辑**：飞书 `PATCH messages/{id}`；**QQ 和 iLink 无**。
 - **撤回**：QQ `DELETE messages/{id}`；飞书 `DELETE messages/{id}`；**iLink 无**。
-- **typing**：QQ 频道端点；飞书 `typing` 端点；**iLink 无**。
+- **typing**：QQ 插件未声明此动作；飞书 `typing` 端点；**iLink 无**。
 - **附件**：QQ 先传媒体得 `file_info` 再随消息发送；iLink 先 AES-128-ECB
   加密上传 CDN（MD5+`getUploadUrl`+`x-encrypted-param`）再把加密媒体引用
   放进 `image/video/file/voice_item`；飞书先 `drive/v1/medias/upload_all`
@@ -93,7 +96,10 @@ napcat（QQ 私有协议，OneBot）由 ArchChannels 负责，不在本切片。
   false），差异写进 `notes`，不夸大。
 - `HealthState` 在 connecting/ready/degraded/stopped 间迁移，记录
   `last_event_at`；健康经 `record_channel_fact` 上报。
-- 回执 `ChannelReceipt` 的受理判据是平台自有错误码；**应答丢失
+- QQ 按[调用指南](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/api-call-guide.html)和具体动作判断。HTTP 200 的[单聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html)、[群聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html)及[频道](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/message/send.html)发送须有非空 `id` 和 RFC3339 `timestamp`，可缺错误码。单独的零码不能证明已发出。[单聊撤回](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages_message_id.delete.html)和[群聊撤回](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages_message_id.delete.html)接受 HTTP 200 空响应、`{}` 或明确零码，也接受 HTTP 204 无包体。
+- QQ 同步响应中明确的非零 `err_code` 或 `code` 表示拒绝。异步审核、缺少动作证据、矛盾或畸形回执、非 2xx、断连均保留为未知，须对账，不能据此重发。受理只证明平台接单。
+  未知结果已有的 HTTP 状态、原响应和可用消息 ID 留在封存回执中供对账，不作为已发送的依据，不向界面或日志输出响应字段。发送结果未知时停止按会话撤回上一条消息，明确拒绝才保留原撤回目标。
+- 回执 `ChannelReceipt` 的受理判据由平台动作决定；**应答丢失
   （`Unknown`/传输超时）与明确拒绝（`Rejected`）严格区分**——拒绝=远端
   未发生，丢失=可能已执行，按 no-blind-replay 对账而非重发（R057）。
   契约摘要（`contract_digest`+`acceptance_predicate`）把这条边界钉死。

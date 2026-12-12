@@ -718,6 +718,7 @@ impl ChannelPlugin for NapCatChannel {
                 Err(SendError::Unknown(detail)) => Err(ChannelError::Unknown {
                     channel: dispatch.channel.clone(),
                     detail,
+                    response: None,
                 }),
             }
         })
