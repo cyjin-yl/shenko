@@ -220,6 +220,7 @@ impl PlatformAnswer {
 #[derive(Clone)]
 pub struct PlatformHttp {
     client: reqwest::Client,
+    single_attempt: bool,
 }
 
 impl PlatformHttp {
@@ -230,14 +231,29 @@ impl PlatformHttp {
 
     /// Build a client with an explicit overall request timeout.
     pub fn with_timeout(timeout: Duration) -> Result<Self, String> {
+        Self::build(timeout, false)
+    }
+
+    /// For effects that cannot be replayed even through a 307/308 redirect.
+    pub fn single_attempt(timeout: Duration) -> Result<Self, String> {
+        Self::build(timeout, true)
+    }
+
+    fn build(timeout: Duration, single_attempt: bool) -> Result<Self, String> {
         let connect = timeout.min(Duration::from_secs(10));
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .connect_timeout(connect)
             .timeout(timeout)
-            .user_agent("shenko-channel-adapters/1")
+            .user_agent("shenko-channel-adapters/1");
+        if single_attempt {
+            builder = builder
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never());
+        }
+        let client = builder
             .build()
             .map_err(|error| format!("http client build failed: {error}"))?;
-        Ok(Self { client })
+        Ok(Self { client, single_attempt })
     }
 
     /// The underlying client, for multipart uploads.
@@ -371,7 +387,21 @@ impl PlatformHttp {
                 };
             }
         };
-        let body = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+        let body = match serde_json::from_slice::<Value>(&bytes) {
+            // A bodyless DELETE can be conclusive. Keep undecodable replies
+            // and literal null distinct from an empty body for reconciliation.
+            Err(_) | Ok(Value::Null) if self.single_attempt && !bytes.is_empty() => {
+                use base64::Engine;
+                match std::str::from_utf8(&bytes) {
+                    Ok(text) => serde_json::json!({"raw_text": text}),
+                    Err(_) => serde_json::json!({
+                        "raw_base64": base64::engine::general_purpose::STANDARD.encode(&bytes)
+                    }),
+                }
+            }
+            Ok(body) => body,
+            Err(_) => Value::Null,
+        };
         if (200..300).contains(&status) {
             return PlatformAnswer::Answered { status, body };
         }
@@ -499,10 +529,41 @@ impl ReplyContextCache {
 
     /// Remember the last inbound context of one conversation.
     pub fn record(&self, conversation: &str, context: ReplyContext) {
-        if conversation.is_empty() {
+        self.insert_locked(&mut self.inner.lock(), conversation, context);
+    }
+
+    /// A replay can fill a missing slot only. A newly admitted message can
+    /// replace a live slot unless its platform timestamp is older.
+    pub(crate) fn record_ordered(&self, conversation: &str, context: ReplyContext, replay: bool) {
+        let now = Utc::now();
+        if (now - context.at)
+            .to_std()
+            .is_ok_and(|age| age > self.window)
+        {
             return;
         }
         let mut guard = self.inner.lock();
+        if guard.get(conversation).is_some_and(|current| {
+            current.at > context.at
+                || (replay
+                    && !(now - current.at)
+                        .to_std()
+                        .is_ok_and(|age| age > self.window))
+        }) {
+            return;
+        }
+        self.insert_locked(&mut guard, conversation, context);
+    }
+
+    fn insert_locked(
+        &self,
+        guard: &mut HashMap<String, ReplyContext>,
+        conversation: &str,
+        context: ReplyContext,
+    ) {
+        if conversation.is_empty() {
+            return;
+        }
         guard.insert(conversation.to_string(), context);
         while guard.len() > self.capacity {
             let oldest = guard

@@ -82,6 +82,7 @@ fn parse(
         window_id: EntityId::new(),
         window_generation: 0,
         model_generation: 0,
+        execution_revision: None,
     };
     let parsed = parse_native(
         EntityId::new(),

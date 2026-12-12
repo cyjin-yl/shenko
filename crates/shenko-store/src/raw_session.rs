@@ -457,6 +457,17 @@ pub struct SubjectContextRef {
     pub window_id: EntityId,
     pub window_generation: u64,
     pub model_generation: u64,
+    /// Execution-clock revision captured when the stable projection started.
+    /// Admission compares it against the live clock inside the seal
+    /// transaction. `None` marks a plan sealed by a binary without watermarks;
+    /// those keep the legacy global commit-log equation. Not canonical fact:
+    /// it stays out of transition inputs and replication projections.
+    // Omitted when absent so plans sealed by watermark-less binaries
+    // re-serialize byte-stably: the correction path compares raw
+    // `/context/source` JSON (context_correction.rs) and a trailing
+    // `null` would read as a changed seal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_revision: Option<u64>,
 }
 
 /// The canonical runtime feedback for a rejected control result.
@@ -1030,8 +1041,7 @@ impl Store {
         Ok(())
     }
 
-    /// Global mutation boundary used by S0 to detect execution-ledger changes
-    /// even when they do not append a raw session event.
+    /// Global ledger provenance for S0 and the legacy admission boundary.
     pub fn current_commit_seq(&self) -> Result<u64, ShenkoError> {
         let conn = self.ledger.conn.lock();
         let seq: i64 = conn.query_row("SELECT COALESCE(MAX(seq),0) FROM commit_log", [], |row| row.get(0))
@@ -1049,11 +1059,11 @@ impl Store {
     ) -> Result<(), ShenkoError> {
         let object = step.input_plan_ref.as_ref()
             .ok_or_else(|| ShenkoError::conflict("S0 input plan missing"))?;
-        // Only identity, wait, binding, context source/profile and events are
-        // checked here; the sealed payload is skipped, not materialized.
-        let input = crate::sealed_json::select_fields(&self.cas.read_object(&object.digest)?, &[
+        // Skip the potentially large sealed provider payload.
+        let mut input = crate::sealed_json::select_fields(&self.cas.read_object(&object.digest)?, &[
             "schema_version", "step_id", "step_no", "semantic_wait", "provider_binding",
-            "context/source", "context/profile_digest", "events",
+            "context/source", "context/profile_digest", "events", "attention",
+            "reconciliation_docket", "obligations", "context/obligation_frontier_digest",
         ])?;
         if !crate::store::admitted_input_plan_schema(
             input.get("schema_version").and_then(serde_json::Value::as_u64),
@@ -1086,27 +1096,88 @@ impl Store {
             input.pointer("/context/source").cloned()
                 .ok_or_else(|| ShenkoError::conflict("S0 context source missing"))?
         )?;
-        let source_commit_seq: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(seq),0) FROM commit_log", [], |row| row.get(0),
-        ).map_err(storage_error)?;
-        if u64::try_from(source_commit_seq).ok() != Some(context.source_commit_seq) {
-            return Err(ShenkoError::ResnapshotRequired {
-                reason: "S0 execution evidence/source commit changed".into(),
-            });
+        // Admission watermark: plans sealed by this binary carry the
+        // execution-clock revision their projection started from. Any binding
+        // changed since then is stale execution evidence; a sealed revision
+        // above the live clock is a rollback and fails closed inside the tx
+        // read. Plans from older binaries carry None and keep the legacy
+        // global commit-log equation, which is never looser.
+        match context.execution_revision {
+            Some(revision) => {
+                let (current, _) = self.context_execution_changes_tx(tx, Some(revision))?;
+                if current != revision {
+                    return Err(ShenkoError::ResnapshotRequired {
+                        reason: format!("S0 execution facts changed since projection ({revision} to {current})"),
+                    });
+                }
+            }
+            None => {
+                let source_commit_seq: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(seq),0) FROM commit_log", [], |row| row.get(0),
+                ).map_err(storage_error)?;
+                if u64::try_from(source_commit_seq).ok() != Some(context.source_commit_seq) {
+                    return Err(ShenkoError::ResnapshotRequired {
+                        reason: "S0 execution evidence/source commit changed".into(),
+                    });
+                }
+            }
         }
-        if context.scope_id != EntityId(head.branch_id.0)
-            || context.input_raw_event_ids != staged_event_ids(tx, step.step_id)?
-        {
+        if context.scope_id != EntityId(head.branch_id.0) {
+            return Err(ShenkoError::conflict("S0 staged input scope changed"));
+        }
+        let staged = staged_event_ids(tx, step.step_id)?;
+        if !staged.starts_with(&context.input_raw_event_ids) {
             return Err(ShenkoError::conflict("S0 staged input scope/set changed"));
+        }
+        if staged.len() > context.input_raw_event_ids.len() {
+            return Err(ShenkoError::ResnapshotRequired {
+                reason: "S0 staged inputs appended during projection".into(),
+            });
         }
         let records = staged_inputs(tx, step.step_id)?;
         let originals = records.iter().map(|record| {
-            let data: serde_json::Value = serde_json::from_str(&record.data)?;
-            data.get("inbox_event").cloned()
+            let mut data: serde_json::Value = serde_json::from_str(&record.data)?;
+            data.get_mut("inbox_event").map(serde_json::Value::take)
                 .ok_or_else(|| ShenkoError::conflict("staged original inbox event missing"))
         }).collect::<Result<Vec<_>, ShenkoError>>()?;
         if input.get("events").and_then(serde_json::Value::as_array) != Some(&originals) {
             return Err(ShenkoError::conflict("S0 original inbox facts changed"));
+        }
+        // These reads precede projection and can move independently of the
+        // execution clock. Compare them in the same transaction as the CAS.
+        if context.execution_revision.is_some() {
+            let current_attention = Self::current_subject_attention_conn(tx, head.agent_id)?;
+            if serde_json::to_value(&current_attention)? != input["attention"] {
+                return Err(ShenkoError::ResnapshotRequired {
+                    reason: "S0 attention decision changed during projection".into(),
+                });
+            }
+            let current_docket = Self::open_reconciliation_docket_conn(
+                tx, head.agent_id, crate::reconcile::RECONCILIATION_DOCKET_ITEMS,
+            )?;
+            if serde_json::to_value(&current_docket)? != input["reconciliation_docket"] {
+                return Err(ShenkoError::ResnapshotRequired {
+                    reason: "S0 reconciliation docket changed during projection".into(),
+                });
+            }
+            let events = originals.into_iter().map(serde_json::from_value)
+                .collect::<Result<Vec<_>, _>>()?;
+            let current_frontier = Self::subject_obligation_frontier_conn(
+                tx, head.agent_id, step.step_no,
+                &crate::subject_state::obligation_references(&events),
+                crate::subject_state::OBLIGATION_FRONTIER_ITEMS,
+            )?;
+            // The budget may shorten only the displayed page. A settlement
+            // that shortens the live page must invalidate even its last item.
+            let shown: Vec<shenko_types::subject::PendingObligation> =
+                serde_json::from_value(input["obligations"].take())?;
+            if !current_frontier.obligations.starts_with(&shown)
+                || input["context"]["obligation_frontier_digest"] != current_frontier.digest()?.0
+            {
+                return Err(ShenkoError::ResnapshotRequired {
+                    reason: "S0 obligation frontier changed during projection".into(),
+                });
+            }
         }
         let leaf = crate::subject_branches::history_leaf_conn(tx, context.scope_id)?;
         let leaf = leaf.map(u64::try_from).transpose()
@@ -1142,7 +1213,13 @@ impl Store {
             || u64::try_from(generation).ok() != Some(context.model_generation)
             || stored_profile.as_deref() != Some(profile.0.as_str())
         {
-            return Err(ShenkoError::conflict("S0 history/window/model generation changed"));
+            // Retryable: history/window/model generation moved between
+            // projection and CAS (a bare leaf append lands here). That is a
+            // stale source, not a corrupt seal; a conflict would exit the
+            // subject loop instead of letting it reproject.
+            return Err(ShenkoError::ResnapshotRequired {
+                reason: "S0 history/window/model generation changed".into(),
+            });
         }
         Ok(())
     }

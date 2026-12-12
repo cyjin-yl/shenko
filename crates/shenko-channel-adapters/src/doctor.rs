@@ -427,7 +427,9 @@ fn classify_qq_error(error: QqApiError, secrets: &[String]) -> (DoctorStatus, St
                 secrets,
             ),
         ),
-        QqApiError::Unknown(detail) => (DoctorStatus::Unknown, scrub_secrets(&detail, secrets)),
+        QqApiError::Unknown(detail) | QqApiError::UncertainResponse { detail, .. } => {
+            (DoctorStatus::Unknown, scrub_secrets(&detail, secrets))
+        }
         QqApiError::Incomplete(detail) => {
             (DoctorStatus::Incomplete, scrub_secrets(&detail, secrets))
         }
