@@ -17,9 +17,8 @@
 //!   the receipt document is scanned at the end to prove that neither the app
 //!   secret nor the access token entered it. The configuration's own debug
 //!   line is asserted to redact the secret.
-//! * A probe is `accepted` only when the platform's own answer says so
-//!   (`err_code == 0`). A 2xx answer without that field is `unverified`, never
-//!   acceptance; a refusal keeps the platform's status, code and message.
+//! * Sends require a message id and timestamp. DELETE can succeed without
+//!   a body. A refusal keeps the platform's status, code and message.
 //! * A lost answer is `unknown`: the request may have reached the platform. It
 //!   is never reported as delivered, and it is never followed by a blind
 //!   retry.
@@ -68,8 +67,8 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use shenko_channel_adapters::common::{endpoint_provenance, integer_field, text_field};
-use shenko_channel_adapters::qq_official::api::{QqApiError, QqOfficialApi};
+use shenko_channel_adapters::common::{endpoint_provenance, text_field};
+use shenko_channel_adapters::qq_official::api::{MessageVerdict, QqApiError, QqOfficialApi, message_verdict};
 use shenko_channel_adapters::qq_official::config::{
     DEFAULT_API_BASE, DEFAULT_TOKEN_BASE, QqOfficialConfig,
 };
@@ -82,6 +81,9 @@ use shenko_channel_adapters::{
     HealthState, PlatformAnswer, PlatformHttp, ReplyContext, ReplyContextCache,
 };
 use shenko_types::channel::{ChannelAction, ChannelError, ChannelPlugin, ChannelReceipt};
+
+#[path = "qq_official_live/offline.rs"]
+mod offline;
 
 /// The bot AppID. Required for a live run.
 const ENV_APP_ID: &str = "SHENKO_QQ_OFFICIAL_APP_ID";
@@ -121,11 +123,9 @@ const ENVIRONMENT: [&str; 10] = [
 ];
 
 /// The receipt document format.
-const RECEIPT_SCHEMA_VERSION: u32 = 1;
+const RECEIPT_SCHEMA_VERSION: u32 = 2;
 /// The default deadline of one platform call.
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
-/// The plugin's own acceptance predicate, recorded with every receipt.
-const ACCEPTANCE_PREDICATE: &str = "qq_official_err_code_zero";
 /// Every probe is recorded exactly once, with its skip reason when it did not
 /// run.
 const PROBES: [&str; 5] = [
@@ -228,9 +228,10 @@ impl LiveGate {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "outcome")]
 enum LiveOutcome {
-    /// The platform answered and its own acceptance field is zero.
+    /// The action's success evidence is present. No invented platform code.
     Accepted {
-        code: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<i64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         http_status: Option<u16>,
     },
@@ -287,8 +288,8 @@ struct ProbeParts {
     /// not produce.
     adapter_path: &'static str,
     endpoint: String,
-    /// `platform_body` when this harness read the platform's own
-    /// err_code/code, `client_typed` when only the shipped client's typed
+    /// `platform_response` for status and body (possibly empty),
+    /// `client_typed` when only the shipped client's typed
     /// answer was exposed, `not_attempted` when nothing was sent.
     basis: &'static str,
 }
@@ -381,21 +382,10 @@ fn document_of(
 /// Decide one probe from a raw platform answer.
 fn classify_answer(answer: &PlatformAnswer) -> (LiveOutcome, Option<Value>) {
     match answer {
-        PlatformAnswer::Answered { status, body } => {
-            (classify_body(Some(*status), body), Some(body.clone()))
-        }
-        PlatformAnswer::Rejected {
-            status,
-            code,
-            message,
-            body,
-        } => (
-            LiveOutcome::Refused {
-                message: message.clone(),
-                code: *code,
-                http_status: Some(*status),
-            },
-            (!body.is_null()).then(|| body.clone()),
+        PlatformAnswer::Answered { status, body }
+        | PlatformAnswer::Rejected { status, body, .. } => (
+            classify_body(ChannelAction::Send, *status, body),
+            Some(body.clone()),
         ),
         PlatformAnswer::Unknown { detail } => (
             LiveOutcome::Unknown {
@@ -406,37 +396,26 @@ fn classify_answer(answer: &PlatformAnswer) -> (LiveOutcome, Option<Value>) {
     }
 }
 
-/// Decide one probe from the body alone, when the observation path (the
-/// shipped plugin's receipt) does not expose the HTTP status line.
-fn classify_body(http_status: Option<u16>, body: &Value) -> LiveOutcome {
-    let code = integer_field(body, "err_code").or_else(|| integer_field(body, "code"));
-    match code {
-        Some(0) => LiveOutcome::Accepted {
-            code: 0,
-            http_status,
-        },
-        Some(code) => LiveOutcome::Refused {
+fn classify_body(action: ChannelAction, status: u16, body: &Value) -> LiveOutcome {
+    let http_status = Some(status);
+    match message_verdict(action, status, body) {
+        MessageVerdict::Accepted { code } => LiveOutcome::Accepted { code, http_status },
+        MessageVerdict::Refused(code) => LiveOutcome::Refused {
             message: text_field(body, "message")
                 .or_else(|| text_field(body, "msg"))
                 .unwrap_or_default(),
             code: Some(code),
             http_status,
         },
-        None => LiveOutcome::Unverified {
-            detail: "the platform answer carried no err_code/code, so acceptance is not stated"
-                .to_string(),
-            http_status,
+        MessageVerdict::Unknown(reason) => LiveOutcome::Unknown {
+            detail: format!("{action:?} HTTP {status}: {reason}"),
         },
     }
 }
 
-/// The platform's own code in an answer, if it stated one.
-fn observed_code(answer: &Value) -> Option<i64> {
-    integer_field(answer, "err_code").or_else(|| integer_field(answer, "code"))
-}
-
 /// Decide one probe from one plugin dispatch result.
 fn classify_dispatch(
+    action: ChannelAction,
     dispatch: Result<ChannelReceipt, ChannelError>,
 ) -> (LiveOutcome, Option<Value>, Option<PluginVerdict>) {
     match dispatch {
@@ -447,7 +426,12 @@ fn classify_dispatch(
                 status: receipt.status.clone(),
                 provider_message_id: receipt.provider_message_id.clone(),
             };
-            let outcome = classify_body(None, &receipt.raw);
+            let outcome = match receipt.status.parse() {
+                Ok(status) => classify_body(action, status, &receipt.raw),
+                Err(_) => LiveOutcome::Unknown {
+                    detail: "receipt lacks HTTP status".into(),
+                },
+            };
             (outcome, Some(receipt.raw), Some(verdict))
         }
         Err(error) => (classify_error(&error), None, None),
@@ -531,39 +515,22 @@ fn bookkeeping_violations(document: &LiveDocument, secrets: &[&str]) -> Vec<Stri
     }
     for receipt in &document.receipts {
         match (&receipt.outcome, receipt.answer.as_ref()) {
-            (LiveOutcome::Accepted { code, .. }, Some(answer)) => {
-                let observed = observed_code(answer);
-                if observed != Some(*code) {
-                    violations.push(format!(
-                        "{}: the acceptance claims err_code {code} but the recorded answer \
-                         states {observed:?}",
-                        receipt.probe
-                    ));
+            (LiveOutcome::Accepted { http_status, .. } | LiveOutcome::Refused { http_status, .. }, Some(answer)) => {
+                let action = if receipt.probe == "single_chat_retract" {
+                    ChannelAction::Retract
+                } else {
+                    ChannelAction::Send
+                };
+                if !http_status.is_some_and(|status| classify_body(action, status, answer) == receipt.outcome) {
+                    violations.push(format!("{}: verdict contradicts HTTP response", receipt.probe));
                 }
             }
-            (LiveOutcome::Accepted { .. }, None) => {
-                // The token client admits only `code == 0` with an
-                // `access_token` present and never exposes the body — that body
-                // carries the credential — so its acceptance is recorded as
-                // `client_typed`. Any other acceptance without the platform's
-                // own body is not evidence.
-                if receipt.basis == "platform_body" {
-                    violations.push(format!(
-                        "{}: an acceptance without the platform's answer is not evidence",
-                        receipt.probe
-                    ));
-                }
-            }
-            (LiveOutcome::Refused { code, .. }, Some(answer)) => {
-                if let (Some(claimed), Some(observed)) = (code, observed_code(answer))
-                    && *claimed != observed
-                {
-                    violations.push(format!(
-                        "{}: the refusal claims err_code {claimed} but the recorded answer \
-                         states {observed}",
-                        receipt.probe
-                    ));
-                }
+            (LiveOutcome::Accepted { .. }, None)
+                if receipt.probe != "token" || receipt.basis != "client_typed" => {
+                violations.push(format!(
+                    "{}: an acceptance without the platform's answer is not evidence",
+                    receipt.probe
+                ));
             }
             (LiveOutcome::Skipped { reason }, _) if reason.trim().is_empty() => {
                 violations.push(format!("{}: a skip states why it did not run", receipt.probe));
@@ -611,10 +578,7 @@ fn bookkeeping_violations(document: &LiveDocument, secrets: &[&str]) -> Vec<Stri
 
 /// Whether the plugin's own verdict disagrees with the platform's answer.
 fn verdict_conflict(outcome: &LiveOutcome, verdict: &PluginVerdict) -> Option<String> {
-    let outcome_says_accepted = matches!(
-        outcome,
-        LiveOutcome::Accepted { .. } | LiveOutcome::Unverified { .. }
-    );
+    let outcome_says_accepted = matches!(outcome, LiveOutcome::Accepted { .. });
     if verdict.accepted != outcome_says_accepted {
         return Some(format!(
             "the plugin reported accepted={} while the platform's answer is {}",
@@ -648,7 +612,7 @@ fn shipped_path_failures(document: &LiveDocument) -> Vec<String> {
                 receipt.probe
             )),
             LiveOutcome::Unknown { detail } => failures.push(format!(
-                "{}: the answer was lost ({detail}); reconcile on the platform before retrying",
+                "{}: outcome unknown ({detail}), reconcile on the platform before retrying",
                 receipt.probe
             )),
             LiveOutcome::Accepted { .. } | LiveOutcome::Skipped { .. } => {}
@@ -777,7 +741,7 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
         }
     };
     let started_at = chrono::Utc::now().to_rfc3339();
-    let http = PlatformHttp::new()
+    let http = PlatformHttp::single_attempt(env.timeout)
         .map_err(|error| format!("the platform client did not build: {error}"))?;
     let mut config = QqOfficialConfig::new(env.app_id.clone(), env.app_secret.clone());
     config.api_base = env.api_base.clone();
@@ -841,7 +805,7 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
                 },
                 json!({"grant": "app_access_token", "account": account.clone()}),
                 LiveOutcome::Accepted {
-                    code: 0,
+                    code: None,
                     http_status: None,
                 },
                 None,
@@ -955,10 +919,6 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
         "a single-chat reply is a send"
     );
     assert_eq!(
-        send_dispatch.acceptance_predicate, ACCEPTANCE_PREDICATE,
-        "the plugin states how acceptance is judged"
-    );
-    assert_eq!(
         send_dispatch
             .params
             .get("msg_id")
@@ -969,6 +929,7 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
          active message carries none"
     );
     let (send_outcome, send_answer, send_verdict) = classify_dispatch(
+        send_dispatch.action,
         tokio::time::timeout(
             env.timeout,
             channel.dispatch(&send_dispatch, &send_content),
@@ -992,7 +953,7 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
             adapter_path: "plugin-dispatch",
             endpoint: api_base_provenance.clone(),
             basis: if send_answer.is_some() {
-                "platform_body"
+                "platform_response"
             } else {
                 "client_typed"
             },
@@ -1045,7 +1006,7 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
                 platform_action: "stream_private_message".to_string(),
                 adapter_path: "absent",
                 endpoint: endpoint_provenance(&url),
-                basis: "platform_body",
+                basis: "platform_response",
             },
             body,
             outcome,
@@ -1113,7 +1074,7 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
                 platform_action: "send_private_wakeup".to_string(),
                 adapter_path: "absent",
                 endpoint: endpoint_provenance(&url),
-                basis: "platform_body",
+                basis: "platform_response",
             },
             body,
             outcome,
@@ -1180,6 +1141,7 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
             Some(retract_target) => match channel.describe(&retract_target, "") {
                 Ok(retract_dispatch) => {
                     let (outcome, answer, verdict) = classify_dispatch(
+                        retract_dispatch.action,
                         tokio::time::timeout(env.timeout, channel.dispatch(&retract_dispatch, ""))
                             .await
                             .unwrap_or_else(|_| {
@@ -1200,7 +1162,7 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
                             adapter_path: "plugin-dispatch",
                             endpoint: api_base_provenance.clone(),
                             basis: if answer.is_some() {
-                                "platform_body"
+                                "platform_response"
                             } else {
                                 "client_typed"
                             },
@@ -1365,7 +1327,7 @@ fn probe_receipt(probe: &'static str, outcome: LiveOutcome) -> LiveReceipt {
             platform_action: "fixture".to_string(),
             adapter_path: "absent",
             endpoint: "https://api.bot.qq.com".to_string(),
-            basis: "platform_body",
+            basis: "platform_response",
         },
         json!({"fixture": true}),
         outcome,
@@ -1471,17 +1433,22 @@ fn a_configured_openid_is_enough_for_a_live_run() {
 }
 
 #[test]
-fn the_classifier_reads_the_platform_own_code() {
+fn the_classifier_requires_action_evidence_and_preserves_optional_codes() {
     assert_eq!(
-        classify_body(Some(200), &json!({"err_code": 0, "id": "msg-1"})),
+        classify_body(
+            ChannelAction::Send,
+            200,
+            &json!({"err_code": 0, "id": "msg-1", "timestamp":"2026-07-21T10:30:00+08:00"})
+        ),
         LiveOutcome::Accepted {
-            code: 0,
+            code: Some(0),
             http_status: Some(200)
         }
     );
     assert_eq!(
         classify_body(
-            Some(200),
+            ChannelAction::Send,
+            200,
             &json!({"err_code": 40034002, "message": "invalid openid"})
         ),
         LiveOutcome::Refused {
@@ -1491,19 +1458,19 @@ fn the_classifier_reads_the_platform_own_code() {
         }
     );
     assert_eq!(
-        classify_body(None, &json!({"code": "0"})),
+        classify_body(ChannelAction::Retract, 200, &json!({"code": "0"})),
         LiveOutcome::Accepted {
-            code: 0,
-            http_status: None
+            code: Some(0),
+            http_status: Some(200)
         },
         "the platform may send its code as a string"
     );
     assert!(
         matches!(
-            classify_body(Some(200), &json!({"id": "msg-2"})),
-            LiveOutcome::Unverified { .. }
+            classify_body(ChannelAction::Send, 200, &json!({"id": "msg-2"})),
+            LiveOutcome::Unknown { .. }
         ),
-        "a 2xx answer without the acceptance field is not an acceptance"
+        "a message id without a timestamp is incomplete"
     );
 }
 
@@ -1526,14 +1493,7 @@ fn a_lost_answer_is_never_an_acceptance() {
         message: "token invalid".to_string(),
         body: json!({"code": 11244}),
     });
-    assert_eq!(
-        outcome,
-        LiveOutcome::Refused {
-            message: "token invalid".to_string(),
-            code: Some(11244),
-            http_status: Some(401)
-        }
-    );
+    assert!(matches!(outcome, LiveOutcome::Unknown { .. }));
     assert_eq!(answer, Some(json!({"code": 11244})));
 }
 
@@ -1541,7 +1501,7 @@ fn a_lost_answer_is_never_an_acceptance() {
 fn an_acceptance_without_the_platform_answer_is_a_violation() {
     let mut document = all_skipped("not provisioned");
     document.receipts[0].outcome = LiveOutcome::Accepted {
-        code: 0,
+        code: None,
         http_status: None,
     };
     let violations = bookkeeping_violations(&document, &[]);
@@ -1557,7 +1517,7 @@ fn an_acceptance_without_the_platform_answer_is_a_violation() {
 fn a_typed_acceptance_states_its_own_basis() {
     let mut document = all_skipped("not provisioned");
     document.receipts[0].outcome = LiveOutcome::Accepted {
-        code: 0,
+        code: None,
         http_status: None,
     };
     document.receipts[0].basis = "client_typed";

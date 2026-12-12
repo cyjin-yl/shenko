@@ -180,7 +180,9 @@ pub fn classify(config: &QqOfficialConfig, raw: &Value) -> Option<ChannelEnvelop
         conversation,
         thread: None,
         message_id: text_field(&data, "id").unwrap_or_default(),
-        source_event_revision: raw.get("s").and_then(Value::as_i64).map(|s| s.to_string()),
+        // Gateway s orders deliveries within a session. A redelivery may
+        // change it without changing the platform message.
+        source_event_revision: integer_field(&data, "msg_seq").map(|seq| seq.to_string()),
         occurred_at: text_field(&data, "timestamp")
             .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(&timestamp).ok())
             .map(|timestamp| timestamp.with_timezone(&chrono::Utc)),

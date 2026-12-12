@@ -220,6 +220,7 @@ impl PlatformAnswer {
 #[derive(Clone)]
 pub struct PlatformHttp {
     client: reqwest::Client,
+    single_attempt: bool,
 }
 
 impl PlatformHttp {
@@ -230,14 +231,29 @@ impl PlatformHttp {
 
     /// Build a client with an explicit overall request timeout.
     pub fn with_timeout(timeout: Duration) -> Result<Self, String> {
+        Self::build(timeout, false)
+    }
+
+    /// For effects that cannot be replayed even through a 307/308 redirect.
+    pub fn single_attempt(timeout: Duration) -> Result<Self, String> {
+        Self::build(timeout, true)
+    }
+
+    fn build(timeout: Duration, single_attempt: bool) -> Result<Self, String> {
         let connect = timeout.min(Duration::from_secs(10));
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .connect_timeout(connect)
             .timeout(timeout)
-            .user_agent("shenko-channel-adapters/1")
+            .user_agent("shenko-channel-adapters/1");
+        if single_attempt {
+            builder = builder
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never());
+        }
+        let client = builder
             .build()
             .map_err(|error| format!("http client build failed: {error}"))?;
-        Ok(Self { client })
+        Ok(Self { client, single_attempt })
     }
 
     /// The underlying client, for multipart uploads.
@@ -372,6 +388,13 @@ impl PlatformHttp {
             }
         };
         let body = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+        // A bodyless DELETE can be conclusive. A corrupt response or JSON
+        // null must never masquerade as a bodyless success.
+        if self.single_attempt && body.is_null() && !bytes.is_empty() {
+            return PlatformAnswer::Unknown {
+                detail: format!("HTTP {status} carried an invalid or null response"),
+            };
+        }
         if (200..300).contains(&status) {
             return PlatformAnswer::Answered { status, body };
         }

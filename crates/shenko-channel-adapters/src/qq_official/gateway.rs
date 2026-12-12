@@ -72,9 +72,13 @@ pub async fn store_cursor(path: &Path, cursor: &GatewayCursor) -> Result<(), Str
             .await
             .map_err(|error| format!("gateway cursor directory failed: {error}"))?;
     }
-    tokio::fs::write(path, text)
+    let temporary = path.with_extension("json.tmp");
+    tokio::fs::write(&temporary, text)
         .await
-        .map_err(|error| format!("gateway cursor write failed: {error}"))
+        .map_err(|error| format!("gateway cursor write failed: {error}"))?;
+    tokio::fs::rename(temporary, path)
+        .await
+        .map_err(|error| format!("gateway cursor replace failed: {error}"))
 }
 
 /// Why a gateway session stopped.
@@ -198,10 +202,6 @@ impl QqGatewaySession {
             .handshake(&mut socket, &token, cursor)
             .await
             .map_err(|error| GatewayError::Transport(error.to_string()))?;
-        self.health
-            .transition("ready", Some("gateway session established".into()))
-            .await;
-
         let mut heartbeat = tokio::time::interval(heartbeat_interval);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -229,20 +229,29 @@ impl QqGatewaySession {
                     let Message::Text(text) = message else {
                         continue;
                     };
-                    let frame: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                    let frame: Value = serde_json::from_str(&text)
+                        .map_err(|error| GatewayError::Transport(error.to_string()))?;
                     let opcode = frame.get("op").and_then(Value::as_i64).unwrap_or(-1);
                     match opcode {
                         0 => {
-                            if let Some(seq) = frame.get("s").and_then(Value::as_i64) {
+                            // Resume replays events *before* RESUMED. Even the first
+                            // frame must cross the ledger before either cursor moves.
+                            let event = frame["t"].as_str();
+                            if event == Some("READY") {
+                                let session_id = frame["d"]["session_id"].as_str()
+                                    .ok_or_else(|| GatewayError::Transport("READY missing session_id".into()))?;
+                                cursor.session_id = Some(session_id.to_owned());
+                                cursor.seq = None;
+                            } else {
+                                self.handle_dispatch(&frame).await.map_err(GatewayError::Ingress)?;
+                            }
+                            if let Some(seq) = frame["s"].as_i64() {
                                 cursor.seq = Some(seq);
                             }
-                            // The event must be durable before the cursor that
-                            // claims it is advanced: a crash in between then
-                            // replays the window instead of losing the message.
-                            self.handle_dispatch(&frame)
-                                .await
-                                .map_err(GatewayError::Ingress)?;
-                            let _ = store_cursor(&self.cursor_path, cursor).await;
+                            store_cursor(&self.cursor_path, cursor).await.map_err(GatewayError::Ingress)?;
+                            if matches!(event, Some("READY" | "RESUMED")) {
+                                self.health.transition("ready", Some("gateway session established".into())).await;
+                            }
                         }
                         7 => {
                             // The server asks for a reconnect; resume keeps
@@ -253,7 +262,7 @@ impl QqGatewaySession {
                             // The session cannot be resumed; identify again.
                             cursor.session_id = None;
                             cursor.seq = None;
-                            let _ = store_cursor(&self.cursor_path, cursor).await;
+                            store_cursor(&self.cursor_path, cursor).await.map_err(GatewayError::Ingress)?;
                             return Ok(());
                         }
                         _ => {}
@@ -270,7 +279,7 @@ impl QqGatewaySession {
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
         >,
         token: &str,
-        cursor: &mut GatewayCursor,
+        cursor: &GatewayCursor,
     ) -> Result<Duration, String> {
         let hello = socket
             .next()
@@ -280,7 +289,10 @@ impl QqGatewaySession {
         let Message::Text(text) = hello else {
             return Err("gateway did not send a text hello frame".to_string());
         };
-        let frame: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let frame: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+        if frame["op"] != 10 {
+            return Err("gateway did not send Hello".into());
+        }
         let interval = frame
             .get("d")
             .and_then(|data| data.get("heartbeat_interval"))
@@ -316,33 +328,6 @@ impl QqGatewaySession {
             .await
             .map_err(|error| format!("identify failed: {error}"))?;
 
-        // The platform answers the identify with a Ready frame, or with an
-        // Invalid Session frame when the resume was refused.
-        let ready = socket
-            .next()
-            .await
-            .ok_or_else(|| "gateway closed before the ready frame".to_string())?
-            .map_err(|error| format!("gateway ready receive failed: {error}"))?;
-        let Message::Text(text) = ready else {
-            return Err("gateway did not send a text ready frame".to_string());
-        };
-        let frame: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        let opcode = frame.get("op").and_then(Value::as_i64).unwrap_or(-1);
-        if opcode == 9 {
-            cursor.session_id = None;
-            cursor.seq = None;
-            return Err("the platform refused the session".to_string());
-        }
-        if opcode == 0 {
-            if let Some(session_id) = frame
-                .get("d")
-                .and_then(|data| data.get("session_id"))
-                .and_then(Value::as_str)
-            {
-                cursor.session_id = Some(session_id.to_string());
-                let _ = store_cursor(&self.cursor_path, cursor).await;
-            }
-        }
         Ok(interval)
     }
 
@@ -357,7 +342,10 @@ impl QqGatewaySession {
             return Ok(());
         };
         self.health.observe_event().await;
-        self.ledger.record(QQ_OFFICIAL_SOURCE, &envelope, frame)?;
+        if !self.ledger.record(QQ_OFFICIAL_SOURCE, &envelope, frame)?.is_new() {
+            // A duplicate must not replace a newer reply target or renew its window.
+            return Ok(());
+        }
         if let Some(target) = &envelope.reply_target {
             let conversation = target.conversation.as_ref().unwrap_or(&target.id);
             if !conversation.is_empty() {
@@ -367,7 +355,7 @@ impl QqGatewaySession {
                         message_id: envelope.message_id.clone(),
                         context_token: None,
                         thread_id: None,
-                        at: chrono::Utc::now(),
+                        at: envelope.occurred_at.unwrap_or(envelope.received_at),
                     },
                 );
             }
