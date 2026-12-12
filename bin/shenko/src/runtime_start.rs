@@ -560,6 +560,37 @@ struct DeterministicUi {
     file_mounts: Arc<shenko_ui::files::FileMounts>,
 }
 
+async fn start_deterministic_replication(
+    host_stop: &crate::runtime_host::HostStop,
+    cancel: &tokio_util::sync::CancellationToken,
+    store: &Arc<shenko_store::Store>,
+    data_dir: &std::path::Path,
+    runtime_instance: shenko_types::ids::EntityId,
+    agent_id: shenko_types::ids::EntityId,
+) -> Result<Option<node_sync::ReplicationWorker>> {
+    let Some(replication) = host_stop.start_if_running(|| {
+        node_sync::spawn_runtime(Arc::clone(store), data_dir.to_owned(), cancel, host_stop)
+    }) else {
+        return Ok(None);
+    };
+    // Record an admitted worker only, with Node I/O outside the host stop guard.
+    let observed = node_sync::open_node(data_dir, store).and_then(|mut node| {
+        node.observe_runtime_roles(
+            runtime_instance,
+            vec![shenko_node::NodeRole::Recovery, shenko_node::NodeRole::Replica],
+            Some(agent_id),
+            "deterministic recovery and replication; no thought or effect dispatcher started".into(),
+            None,
+        )
+    });
+    if let Err(error) = observed {
+        return crate::runtime_host::with_cleanup(
+            Err(error), replication.stop().await, "replication teardown",
+        ).map(|()| None);
+    }
+    Ok(Some(replication))
+}
+
 async fn run_deterministic_ui(
     supervisor: &shenko_kernel::Supervisor, input: DeterministicUi,
 ) -> Result<()> {
@@ -575,13 +606,9 @@ async fn run_deterministic_ui(
         subject_inbox: &subject_inbox, self_knowledge: None,
         consumer_cancel: &cancel, config: channels,
     }).await?;
-    node_sync::open_node(&data_dir, &store)?.observe_runtime_roles(
-        runtime_instance, vec![shenko_node::NodeRole::Recovery, shenko_node::NodeRole::Replica],
-        Some(agent_id), "deterministic recovery and replication; no thought or effect dispatcher started".into(), None,
-    )?;
-    let Some(replication) = host_stop.start_if_running(|| {
-        node_sync::spawn_runtime(Arc::clone(&store), data_dir.clone(), &cancel, &host_stop)
-    }) else {
+    let Some(replication) = start_deterministic_replication(
+        &host_stop, &cancel, &store, &data_dir, runtime_instance, agent_id,
+    ).await? else {
         return host_stop.wait().await;
     };
     let config = Arc::new(shenko_ui::config_service::ConfigService::new(Arc::clone(&store)));
@@ -639,6 +666,41 @@ fn file_peers(data_dir: &std::path::Path) -> Result<Vec<shenko_ui::files::FilePe
             failure: state.failure.map(|failure| failure.reason),
         })
         .collect())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn deterministic_replication_records_only_admitted_roles() -> Result<()> {
+    use shenko_node::NodeRole;
+    use shenko_types::ids::EntityId;
+
+    let dir = std::env::temp_dir().join(format!("shenko-recovery-roles-{}", EntityId::new()));
+    std::fs::create_dir(&dir)?;
+    let store = Arc::new(shenko_store::Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+    let mut host = crate::runtime_host::RuntimeHost::new(false)?;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let agent = EntityId::new();
+    let admitted = EntityId::new();
+    node_sync::observe_follower(&dir, &store, EntityId::new(), "waiting for authority")?;
+    let worker = start_deterministic_replication(&host.stop, &cancel, &store, &dir, admitted, agent)
+        .await?.ok_or_else(|| anyhow::anyhow!("recovery worker refused before stop"))?;
+    worker.stop().await?;
+    let status = node_sync::open_node(&dir, &store)?.role_status()?;
+    let observed = &status["last_runtime_observation"];
+    assert_eq!(observed["runtime_instance_id"], serde_json::json!(admitted));
+    assert_eq!(observed["subject_id"], serde_json::json!(agent));
+    assert_eq!(observed["roles"], serde_json::json!([NodeRole::Replica, NodeRole::Recovery]));
+
+    host.stop.request();
+    let refused = start_deterministic_replication(
+        &host.stop, &cancel, &store, &dir, EntityId::new(), agent,
+    ).await?;
+    assert!(refused.is_none());
+    host.finish(Ok(()))?;
+    assert_eq!(node_sync::open_node(&dir, &store)?.role_status()?["last_runtime_observation"], *observed);
+    drop(store);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
 }
 
 #[cfg(test)]
