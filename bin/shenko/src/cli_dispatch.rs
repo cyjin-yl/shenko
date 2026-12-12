@@ -133,6 +133,7 @@ pub(crate) async fn dispatch(
                 "capabilities": view.capabilities,
                 "help": view.help,
                 "runtime_changes": changes,
+                "runtime_changes_dropped": supervisor.runtime.dropped_changes(),
                 "hook_dispatches": dispatches
                     .iter()
                     .map(|dispatch| serde_json::json!({

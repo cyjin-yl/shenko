@@ -230,6 +230,12 @@ owns the API; the subject calls it in this order:
    blocking pool (`prepare_and_publish`) and keeps the current window. The
    step's context selection records `Preparing` — it never claims a
    compaction that did not happen.
+5. The preparer keeps its candidate only while every call status it read
+   still holds: after the run it re-reads those statuses through its leaf.
+   Raw history through the leaf is immutable, so ledger writes that touch no
+   observed call (other subjects, channel ingress, this subject's own S0)
+   leave the candidate valid. A changed observed status discards it and the
+   step re-snapshots.
 
 ## Hooks
 
