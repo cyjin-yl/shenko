@@ -244,7 +244,7 @@ impl Installation {
 }
 
 /// A loopback OpenAI-compatible stand-in for the subject's model.
-struct StubModel {
+pub(super) struct StubModel {
     address: std::net::SocketAddr,
     bodies: Arc<Mutex<Vec<Vec<u8>>>>,
     stop: tokio_util::sync::CancellationToken,
@@ -252,7 +252,7 @@ struct StubModel {
 }
 
 impl StubModel {
-    async fn start(known: Arc<Mutex<BTreeSet<EntityId>>>) -> Result<Self> {
+    pub(super) async fn start(known: Arc<Mutex<BTreeSet<EntityId>>>) -> Result<Self> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let bodies = Arc::new(Mutex::new(Vec::new()));
@@ -286,18 +286,18 @@ impl StubModel {
         })
     }
 
-    fn url(&self) -> String {
+    pub(super) fn url(&self) -> String {
         format!("http://{}", self.address)
     }
 
-    fn bodies(&self) -> Vec<Vec<u8>> {
+    pub(super) fn bodies(&self) -> Vec<Vec<u8>> {
         self.bodies
             .lock()
             .map(|bodies| bodies.clone())
             .unwrap_or_default()
     }
 
-    async fn finish(self) {
+    pub(super) async fn finish(self) {
         self.stop.cancel();
         let _ = self.task.await;
     }

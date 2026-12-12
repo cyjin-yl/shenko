@@ -7,7 +7,7 @@ use tracing::info;
 
 use crate::{node_sync, runtime_channels, runtime_cognition, runtime_inference, runtime_publications, update_control, update_runtime};
 use crate::runtime_bootstrap::{adopt_identity, bootstrap_genesis, create_data_directory_async};
-use crate::runtime_consumers::RuntimeConsumers;
+use crate::runtime_consumers::{ReplicationMode, RuntimeConsumers};
 use crate::runtime_lifecycle::{StoreErrorSink, spawn_runtime_hook_pump};
 use crate::runtime_plugins::{install_native_definitions, install_native_ssh, spawn_media_services};
 
@@ -176,15 +176,17 @@ pub(crate) async fn start(
         node_sync::RuntimeSelection::Stopped => return Ok(()),
         node_sync::RuntimeSelection::RecoveryOnly { heartbeat, reason } => {
             state.authority_heartbeat = Some(heartbeat);
-            return run_deterministic_ui(supervisor, DeterministicUi {
+            return run_deterministic_ui(supervisor, state, DeterministicUi {
                 port, store, data_dir, agent_id, runtime_instance, model_profile, endpoints,
-                model_health, cancel, host_stop, owner: owner_state, channels, reason, file_mounts,
+                model_health, cancel, owner: owner_state, channels, reason, file_mounts,
             }).await;
         },
     };
     state.active_authority = Some(authority_runtime.clone());
-    authority_runtime.bind_model_health(Arc::clone(&model_health), runtime_instance);
+    // Take over the selected writer before enabling its new-work gate. No
+    // consumer exists yet and activation still validates the real Node stamp.
     authority_runtime.activate()?;
+    authority_runtime.bind_model_health(Arc::clone(&model_health), runtime_instance);
     if let Some(request_id) = pause_at_start {
         let boundary = store.pause_subject_at_start(agent_id, request_id)?;
         state.startup_pause_applied = true;
@@ -192,10 +194,6 @@ pub(crate) async fn start(
             "startup paused at a durable subject boundary; use runtime resume to continue");
     }
     let subject_inbox = Arc::new(shenko_subject::inbox::Inbox::new(1024));
-    // Establish recovery consumers BEFORE ResultRecorded can take fast S1.
-    store.start_subject_dispatcher()?;
-    store.settle_subject_memory()?;
-    store.reconcile_subject_publications()?;
     // Typed continuous-media services first: one durable revision
     // admission + the bound subject inbox event, plus the live runtime
     // behind the reserved slots (realtime sessions against configured
@@ -257,7 +255,6 @@ pub(crate) async fn start(
     let self_knowledge = installed.self_knowledge.clone();
     let handoff_participants = Arc::clone(&installed.handoff_participants);
     // Recovery belongs to the live runtime, never to capability discovery.
-    native_child.recover()?;
     installed.artifact_services.recover_on_boot()?;
     let _update_control = update_control::spawn_control(
         data_dir.clone(),
@@ -287,16 +284,8 @@ pub(crate) async fn start(
     let cognition = runtime_cognition::install(
         supervisor, &store, &data_dir, &native_child, &self_knowledge,
     ).await?;
-    let Some(consumers) = RuntimeConsumers::spawn(
-        &store, &native_child, agent_id,
-        model_profile.configured.then(|| subject_inbox.sender()),
-        &data_dir, &cancel, &host_stop,
-    ) else {
-        host_stop.wait().await?;
-        authority_runtime.request_shutdown();
-        return Ok(());
-    };
-    let consumer_cancel = &consumers.cancel;
+    let consumer_cancel = &tokio_util::sync::CancellationToken::new();
+    let _stop_consumers_on_exit = consumer_cancel.clone().drop_guard();
 
     let inference = runtime_inference::install(runtime_inference::InferenceInstall {
         supervisor,
@@ -324,15 +313,7 @@ pub(crate) async fn start(
             Ok(Some(services)) => services,
             stopped => {
                 cancel.cancel();
-                let result = stopped.map(|_| ());
-                return match consumers.stop().await {
-                    Ok(()) => result,
-                    Err(cleanup) => match result {
-                        Ok(()) => Err(cleanup),
-                        Err(error) => Err(error
-                            .context(format!("startup consumers also failed to stop: {cleanup}"))),
-                    },
-                };
+                return stopped.map(|_| ());
             }
         };
     // The hook graph is the runtime's own service: the subject and
@@ -343,20 +324,11 @@ pub(crate) async fn start(
     // Outbound path: subject model output → UI timeline.
     let (outbox_tx, _outbox_rx) =
         tokio::sync::broadcast::channel::<shenko_subject::outbox::OutboxMessage>(64);
-    let channel_services = match runtime_channels::install(runtime_channels::ChannelInstall {
+    let channel_services = runtime_channels::install(runtime_channels::ChannelInstall {
         supervisor, store: &store, data_dir: &data_dir, agent_id,
         subject_inbox: &subject_inbox, self_knowledge: Some(&self_knowledge),
         consumer_cancel, config: channels,
-    }).await {
-        Ok(services) => services,
-        Err(error) => {
-            cancel.cancel();
-            return crate::runtime_host::with_cleanup(Err(error), consumers.stop().await, "startup consumers");
-        }
-    };
-    runtime_publications::spawn(
-        &channel_services.registry, &store, agent_id, consumer_cancel, &cancel,
-    );
+    }).await?;
 
     // Built after any connector-scoped handler install so the sealed
     // tool contract advertises exactly the installed definitions.
@@ -405,10 +377,13 @@ pub(crate) async fn start(
     let connector_failure = cancel.clone();
     let connector_stop = consumer_cancel.clone();
     tokio::spawn(async move { connector_stop.cancelled().await; connector_failure.cancel(); });
-    if let Err(error) = node_sync::observe(&data_dir, &store, runtime_instance, primary_fence.as_ref()) {
-        cancel.cancel();
-        return crate::runtime_host::with_cleanup(Err(error), consumers.stop().await, "startup consumers");
-    }
+    let Some(consumers) = RuntimeConsumers::start_replication(
+        state, &store, &data_dir, &cancel, ReplicationMode::Selected { consumer_cancel }, runtime_instance, agent_id,
+    )? else {
+        host_stop.wait().await?;
+        authority_runtime.request_shutdown();
+        return Ok(());
+    };
 
     // The configuration service installed with the native definitions:
     // discover/read/preview/apply over the durable config tables, the
@@ -447,6 +422,39 @@ pub(crate) async fn start(
     // Supervise the actual subject task, including panics. Stop claiming
     // availability before waiting for the current durable boundary.
     let live = ui.ws_state().live;
+    // Poll the same listener throughout startup recovery and live operation.
+    // A stop must join any in-flight blocking recovery before releasing Store.
+    let ui = ui.run();
+    tokio::pin!(ui);
+    let mut gate = crate::runtime_subject::ModelGate::new(model_health, runtime_instance);
+    {
+        let prepare = RuntimeConsumers::prepare(&store, &native_child, agent_id, &live, &mut gate, &cancel);
+        tokio::pin!(prepare);
+        let stopped = tokio::select! { biased;
+            _result = host_stop.wait() => {
+                if _result.is_ok() { authority_runtime.request_shutdown(); }
+                Some(_result)
+            }
+            _ = cancel.cancelled() => Some(Err(anyhow::anyhow!("runtime stopped during dispatcher recovery"))),
+            _result = &mut ui => Some(_result),
+            _result = &mut prepare => { _result?; None }
+        };
+        if let Some(result) = stopped {
+            cancel.cancel();
+            return crate::runtime_host::with_cleanup(result, prepare.await, "dispatcher preparation");
+        }
+    }
+    if !consumers.start_dispatcher(&store, &native_child, agent_id,
+        model_profile.configured.then(|| subject_inbox.sender()), crate::runtime_consumers::ConsumerControl {
+            runtime: &cancel, host: &host_stop, gate: &gate,
+        }) {
+        host_stop.wait().await?;
+        authority_runtime.request_shutdown();
+        return Ok(());
+    };
+    runtime_publications::spawn(
+        &channel_services.registry, &store, agent_id, consumer_cancel, &cancel, &gate,
+    );
     let subject_live = Arc::clone(&live);
     let cancel_subject = cancel.clone();
     let subject_store = Arc::clone(&store);
@@ -455,7 +463,7 @@ pub(crate) async fn start(
         let task = tokio::spawn(async move {
             let _subject_driver = subject_driver;
             crate::runtime_subject::supervise(make_subject, subject_store, agent_id,
-                context_registry, subject_live, cancel_subject).await
+                context_registry, subject_live, cancel_subject, gate).await
         });
         // The host stop latch and this ownership transfer share one admission
         // boundary. A stop during installation cannot certify prior recovery.
@@ -463,9 +471,12 @@ pub(crate) async fn start(
         task
     });
     let started = subject_task.is_some();
-    if started { info!("subject loop started"); }
+    let observation = if started {
+        info!("subject loop started");
+        node_sync::observe(&data_dir, &store, runtime_instance, primary_fence.as_ref())
+    } else { Ok(()) };
     let mut subject_finished = false;
-    let runtime_result: Result<()> = tokio::select! {
+    let runtime_result: Result<()> = if observation.is_err() { observation } else { tokio::select! {
         _result = async {
             match &mut subject_task {
                 Some(task) => task.await,
@@ -479,7 +490,7 @@ pub(crate) async fn start(
                 Ok(Ok(())) => Err(anyhow::anyhow!("subject stopped unexpectedly")),
             }
         }
-        _result = ui.run(), if started => _result,
+        _result = &mut ui, if started => _result,
         _result = host_stop.wait() => {
             match _result {
                 Ok(()) => {
@@ -491,7 +502,7 @@ pub(crate) async fn start(
             }
         }
         _ = cancel.cancelled() => Err(anyhow::anyhow!("runtime stopped after connector failure; reopen for recovery")),
-    };
+    } };
     live.set_wired(false);
     // Signal expected delivery shutdown before closing the receiver.
     // Durable consumers retain their separate settlement lifetime.
@@ -499,21 +510,13 @@ pub(crate) async fn start(
     native_child.request_stop();
     if let Some(inference) = &state.inference { inference.request_stop(); }
     subject_inbox.close().await;
-    // Every settle path below awaits consumer teardown. Reserve the host's
-    // ownership transfer for timeouts and unwinding, even on subject errors.
-    let mut settle_error: Option<anyhow::Error> = None;
-    if !subject_finished && let Some(mut subject_task) = subject_task {
+    let result = if !subject_finished && let Some(mut subject_task) = subject_task {
         // The loop leaves its wait without abandoning the broker's receipt.
         // A slow local hook/worker remains owned: timeout is only diagnostic.
-        match tokio::time::timeout(std::time::Duration::from_secs(15), &mut subject_task)
+        let joined = match tokio::time::timeout(std::time::Duration::from_secs(15), &mut subject_task)
             .await
         {
-            Ok(Ok(Ok(()))) => {},
-            Ok(Ok(Err(error))) => {
-                consumer_cancel.cancel();
-                settle_error = Some(error.into());
-            },
-            Ok(Err(error)) => settle_error = Some(error.into()),
+            Ok(joined) => joined,
             Err(_) => {
                 consumer_cancel.cancel();
                 match store.load_subject(agent_id) {
@@ -522,22 +525,17 @@ pub(crate) async fn start(
                     Err(error) => tracing::warn!(%error,
                         "subject shutdown still pending after 15s and durable state could not be read; retaining actual worker ownership"),
                 }
-                match subject_task.await {
-                    Ok(Ok(())) => {},
-                    Ok(Err(error)) => settle_error = Some(error.into()),
-                    Err(error) => settle_error = Some(error.into()),
-                }
+                subject_task.await
             }
-        }
-    }
+        };
+        let settled = joined.map_err(anyhow::Error::from)
+            .and_then(|result| result.map_err(anyhow::Error::from));
+        crate::runtime_host::with_cleanup(runtime_result, settled, "subject settlement")
+    } else { runtime_result };
     // S1 has settled or left a durable unresolved step. Do not drop the
     // consumers first. Their unfinished work remains queryable on reopen.
-    let result = match settle_error {
-        Some(error) => Err(error),
-        None => runtime_result,
-    };
-    consumers.finish(result).await?;
-    info!("subject and durable consumers settled; joining runtime services");
+    result?;
+    info!("subject settled; joining durable consumers and runtime services");
     Ok(())
 }
 
@@ -553,49 +551,18 @@ struct DeterministicUi {
     endpoints: Arc<shenko_ui::endpoints::Endpoints>,
     model_health: Arc<crate::runtime_model_health::RuntimeModelHealth>,
     cancel: tokio_util::sync::CancellationToken,
-    host_stop: crate::runtime_host::HostStop,
     owner: shenko_ui::owner::OwnerState,
     channels: runtime_channels::ChannelConfig,
     reason: String,
     file_mounts: Arc<shenko_ui::files::FileMounts>,
 }
 
-async fn start_deterministic_replication(
-    host_stop: &crate::runtime_host::HostStop,
-    cancel: &tokio_util::sync::CancellationToken,
-    store: &Arc<shenko_store::Store>,
-    data_dir: &std::path::Path,
-    runtime_instance: shenko_types::ids::EntityId,
-    agent_id: shenko_types::ids::EntityId,
-) -> Result<Option<node_sync::ReplicationWorker>> {
-    let Some(replication) = host_stop.start_if_running(|| {
-        node_sync::spawn_runtime(Arc::clone(store), data_dir.to_owned(), cancel, host_stop)
-    }) else {
-        return Ok(None);
-    };
-    // Record an admitted worker only, with Node I/O outside the host stop guard.
-    let observed = node_sync::open_node(data_dir, store).and_then(|mut node| {
-        node.observe_runtime_roles(
-            runtime_instance,
-            vec![shenko_node::NodeRole::Recovery, shenko_node::NodeRole::Replica],
-            Some(agent_id),
-            "deterministic recovery and replication; no thought or effect dispatcher started".into(),
-            None,
-        )
-    });
-    if let Err(error) = observed {
-        return crate::runtime_host::with_cleanup(
-            Err(error), replication.stop().await, "replication teardown",
-        ).map(|()| None);
-    }
-    Ok(Some(replication))
-}
-
 async fn run_deterministic_ui(
-    supervisor: &shenko_kernel::Supervisor, input: DeterministicUi,
+    supervisor: &shenko_kernel::Supervisor, state: &mut crate::runtime_lifecycle::RuntimeState,
+    input: DeterministicUi,
 ) -> Result<()> {
     let DeterministicUi { port, store, data_dir, agent_id, runtime_instance,
-        model_profile, model_health, endpoints, cancel, host_stop, owner, channels, reason, file_mounts } = input;
+        model_profile, model_health, endpoints, cancel, owner, channels, reason, file_mounts } = input;
     let subject_inbox = Arc::new(shenko_subject::inbox::Inbox::new(1024));
     // Channel-owned native definitions use the ordinary lifecycle registry;
     // absence of a dispatch consumer prevents new effect execution here.
@@ -606,11 +573,12 @@ async fn run_deterministic_ui(
         subject_inbox: &subject_inbox, self_knowledge: None,
         consumer_cancel: &cancel, config: channels,
     }).await?;
-    let Some(replication) = start_deterministic_replication(
-        &host_stop, &cancel, &store, &data_dir, runtime_instance, agent_id,
-    ).await? else {
-        return host_stop.wait().await;
+    let Some(_) = RuntimeConsumers::start_replication(
+        state, &store, &data_dir, &cancel, ReplicationMode::RecoveryOnly, runtime_instance, agent_id,
+    )? else {
+        return state.host_stop.wait().await;
     };
+    let host_stop = &state.host_stop;
     let config = Arc::new(shenko_ui::config_service::ConfigService::new(Arc::clone(&store)));
     config.register(endpoints.clone());
     let ui = shenko_ui::server::UiServer::new(port)
@@ -646,7 +614,7 @@ async fn run_deterministic_ui(
     cancel.cancel();
     live.set_wired(false);
     subject_inbox.close().await;
-    crate::runtime_host::with_cleanup(result, replication.stop().await, "replication teardown")
+    result
 }
 
 /// The nodes this node syncs with, read without taking the node's writer
@@ -682,9 +650,12 @@ async fn deterministic_replication_records_only_admitted_roles() -> Result<()> {
     let agent = EntityId::new();
     let admitted = EntityId::new();
     node_sync::observe_follower(&dir, &store, EntityId::new(), "waiting for authority")?;
-    let worker = start_deterministic_replication(&host.stop, &cancel, &store, &dir, admitted, agent)
-        .await?.ok_or_else(|| anyhow::anyhow!("recovery worker refused before stop"))?;
-    worker.stop().await?;
+    let mut state = crate::runtime_lifecycle::RuntimeState { host_stop: host.stop.clone(), ..Default::default() };
+    RuntimeConsumers::start_replication(
+        &mut state, &store, &dir, &cancel, ReplicationMode::RecoveryOnly, admitted, agent,
+    )?.ok_or_else(|| anyhow::anyhow!("recovery worker refused before stop"))?;
+    state.consumers.take().unwrap().stop(Ok(())).await?;
+    assert_eq!(Arc::strong_count(&store), 1);
     let status = node_sync::open_node(&dir, &store)?.role_status()?;
     let observed = &status["last_runtime_observation"];
     assert_eq!(observed["runtime_instance_id"], serde_json::json!(admitted));
@@ -692,10 +663,12 @@ async fn deterministic_replication_records_only_admitted_roles() -> Result<()> {
     assert_eq!(observed["roles"], serde_json::json!([NodeRole::Replica, NodeRole::Recovery]));
 
     host.stop.request();
-    let refused = start_deterministic_replication(
-        &host.stop, &cancel, &store, &dir, EntityId::new(), agent,
-    ).await?;
+    let refused = RuntimeConsumers::start_replication(
+        &mut state, &store, &dir, &tokio_util::sync::CancellationToken::new(),
+        ReplicationMode::RecoveryOnly, EntityId::new(), agent,
+    )?;
     assert!(refused.is_none());
+    assert!(state.consumers.is_none());
     host.finish(Ok(()))?;
     assert_eq!(node_sync::open_node(&dir, &store)?.role_status()?["last_runtime_observation"], *observed);
     drop(store);

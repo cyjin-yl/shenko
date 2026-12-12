@@ -18,7 +18,7 @@ use shenko_store::Store;
 use shenko_types::{
     authority::{
         CommitAdmission, CommitAuthorityGrant, CommitAuthorityGuard, CommitAuthorityProvider,
-        CommitAuthorityStamp, authority_fenced,
+        CommitAuthorityStamp, authority_fenced, model_evidence_fenced,
     },
     error::ShenkoError,
     ids::{BranchId, EntityId},
@@ -137,8 +137,10 @@ impl RuntimeAuthority {
 
     fn require_model_eligibility(&self) -> Result<(), ShenkoError> {
         if !self.model_is_eligible() {
-            self.request_recovery("the configured binding lost fresh model usability evidence");
-            return Err(authority_fenced("model usability evidence is absent or expired"));
+            // The gate only withholds new work: a live runtime parks and
+            // rechecks eligibility instead of tearing the runtime down.
+            return Err(model_evidence_fenced(
+                "model usability evidence is absent or expired"));
         }
         Ok(())
     }
@@ -466,22 +468,28 @@ impl CommitAuthorityProvider for RuntimeAuthority {
         &self,
         grant: Option<&CommitAuthorityGrant>,
     ) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
-        self.acquire_reserved(grant, None)
+        self.acquire_reserved(grant, None, false)
     }
 
     fn acquire_installed(&self, grant: Option<&CommitAuthorityGrant>,
         permit: shenko_types::installation::InstallationPermit,
     ) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
-        self.acquire_reserved(grant, Some(permit))
+        self.acquire_reserved(grant, Some(permit), false)
+    }
+
+    fn acquire_operator_reconciliation(&self, permit: Option<shenko_types::installation::InstallationPermit>)
+        -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+        self.acquire_reserved(None, permit, true)
     }
 }
 
 impl RuntimeAuthority {
     fn acquire_reserved(&self, grant: Option<&CommitAuthorityGrant>,
         permit: Option<shenko_types::installation::InstallationPermit>,
+        operator_reconciliation: bool,
     ) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
         let replay_requested = grant.is_some_and(|grant| grant.replayed);
-        if !replay_requested {
+        if !replay_requested && !operator_reconciliation {
             self.require_model_eligibility()?;
         }
         let path = self.data_dir.join("node");
@@ -502,7 +510,6 @@ impl RuntimeAuthority {
         // A stamp-less guard permits only the Store's separately checked
         // canonical materialization, never a fresh mutation or external send.
         if replay_requested && !self.model_is_eligible() {
-            self.request_recovery("the configured binding lost fresh model usability evidence");
             return Ok(Box::new(ReservedAuthority {
                 _reservation: reservation,
                 stamp: None,

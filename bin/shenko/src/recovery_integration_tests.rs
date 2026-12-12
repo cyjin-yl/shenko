@@ -24,6 +24,114 @@ use shenko_types::{
     task::{AbortScope, NativeTaskDefinition, TaskOutcome, TaskState},
 };
 
+async fn eligible_gate(store: &Arc<shenko_store::Store>) -> Result<crate::runtime_subject::ModelGate> {
+    let health = crate::runtime_model_health::initial_probe(&shenko_seed::ModelProfile {
+        provider: None, model: None, configured: false, capacity: shenko_seed::ModelCapacity::Blocked,
+    }, store.clone(), &tokio_util::sync::CancellationToken::new(), None).await?;
+    health.retain(shenko_broker::BindingUsability::Available, shenko_node::ModelUsabilitySource::CapabilityProbe,
+        chrono::Utc::now(), &"fixture metadata")?;
+    Ok(crate::runtime_subject::ModelGate::new(health, EntityId::new()))
+}
+
+#[tokio::test(start_paused = true)]
+async fn degraded_subject_observes_ingress_and_waits_for_eligibility() -> Result<()> {
+    use shenko_types::{error::ShenkoError, inbox::{InboxEvent, InboxEventKind}};
+    use std::time::Duration;
+    use tokio::time::{advance, timeout};
+    let dir = std::env::temp_dir().join(format!("shenko-model-park-{}", EntityId::new()));
+    std::fs::create_dir(&dir)?;
+    let store = Arc::new(open_native_fixture(&dir));
+    let home = shenko_seed::Bootstrap::new(shenko_seed::SeedConfig {
+        data_dir: dir.clone(), ..Default::default()
+    }).prepare(store.ledger.ledger_id())?;
+    let agent = bootstrap_genesis(&store, None, &home.manifest, &shenko_seed::ModelProfile::from_env())?;
+    let policies = Arc::new(shenko_context_policy::PolicyRegistry::with_ledger(Default::default()));
+    let live = Arc::new(shenko_ui::ws::LiveStatus::new());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let gate = eligible_gate(&store).await?;
+    let health = gate.health.clone();
+    let racing = health.clone();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let original = store.clone();
+    let supervisor = tokio::spawn(crate::runtime_subject::supervise(move || {
+        tx.send(original.pending_inbox_events(agent, 16)?).unwrap();
+        *racing.eligibility().write() = Default::default();
+        Err(ShenkoError::other("model outcome not conclusive"))
+    }, store.clone(), agent, policies, live.clone(), cancel.clone(), gate));
+    rx.recv().await.context("first incarnation")?;
+    let reason = live.subject_blocked().context("model refusal missing")?;
+    assert!(reason.contains("CLI pause/resume") && reason.contains("DispatchLost"));
+    for false_claim in ["已暂停", "正在核对恢复条件", "语义等待"] { assert!(!reason.contains(false_claim)); }
+    let errors = store.recent_runtime_errors(agent, 100)?;
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].message, reason);
+    let facts = &errors[0].extra.as_ref().unwrap()["model_eligibility"];
+    for key in ["evidence_present", "evidence_fresh", "generation_failures", "generation_blocked",
+        "half_open_until", "next_recovery_probe_after", "retry_after"] {
+        assert!(facts.get(key).is_some() && reason.contains(key));
+    }
+    let request = EntityId::new();
+    store.request_subject_quiesce(agent, request)?;
+    advance(Duration::from_millis(300)).await;
+    tokio::task::yield_now().await;
+    assert!(live.subject_blocked().unwrap().contains("Paused"));
+    let (paused, planned) = store.inspect_paused_subject()?.context("missing paused boundary")?;
+    assert_eq!(paused.next_step_id, planned.step_id);
+    assert!(store.subject_quiesce(request)?.unwrap().boundary_at.is_some());
+    store.resume_subject_quiesce(agent, request)?;
+    let incoming = InboxEvent { event_id: EntityId::new(), kind: InboxEventKind::Message,
+        payload: serde_json::json!({"text":"等待证据期间的消息"}), created_at: chrono::Utc::now(), source: "web_ui".into() };
+    store.retain_inbox_event(agent, &incoming)?;
+    let before = store.current_commit_seq()?;
+    for _ in 0..2 {
+        health.retain(shenko_broker::BindingUsability::Available, shenko_node::ModelUsabilitySource::CapabilityProbe,
+            chrono::Utc::now(), &"fixture metadata")?;
+        let pending = timeout(Duration::from_millis(100), rx.recv()).await?.context("notification missed")?;
+        assert!(pending.iter().any(|(id, _)| *id == incoming.event_id));
+    }
+    assert_eq!(store.current_commit_seq()? - before, 2, "only the two probe retains may commit");
+    let before = store.current_commit_seq()?;
+    advance(Duration::from_secs(601)).await;
+    tokio::task::yield_now().await;
+    assert!(live.subject_blocked().unwrap().contains("十分钟复查 1 次"));
+    assert_eq!(store.current_commit_seq()?, before);
+    assert_eq!(store.recent_runtime_errors(agent, 100)?.len(), 1);
+    assert!(rx.try_recv().is_err() && !supervisor.is_finished());
+    cancel.cancel();
+    timeout(Duration::from_secs(1), supervisor).await???;
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn degraded_subject_propagates_closed_writer_while_reads_work() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("shenko-gate-writer-{}", EntityId::new()));
+    std::fs::create_dir(&dir)?;
+    let store = Arc::new(open_native_fixture(&dir));
+    let home = shenko_seed::Bootstrap::new(shenko_seed::SeedConfig {
+        data_dir: dir.clone(), ..Default::default()
+    }).prepare(store.ledger.ledger_id())?;
+    let agent = bootstrap_genesis(&store, None, &home.manifest, &shenko_seed::ModelProfile::from_env())?;
+    let mut gate = eligible_gate(&store).await?;
+    let health = gate.health.clone();
+    *health.eligibility().write() = Default::default();
+    let live = shenko_ui::ws::LiveStatus::new();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let waiting = gate.wait_until_eligible(&store, agent, &live, &stop);
+    tokio::pin!(waiting);
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(10), &mut waiting).await.is_err());
+    rusqlite::Connection::open(dir.join("shenko.db"))?.execute_batch(
+        "CREATE TRIGGER deny_probe BEFORE INSERT ON local_model_health BEGIN SELECT RAISE(ABORT,'write failed'); END;")?;
+    assert!(health.retain(shenko_broker::BindingUsability::Available, shenko_node::ModelUsabilitySource::CapabilityProbe,
+        chrono::Utc::now(), &"unwritable probe").is_err());
+    assert!(!store.ledger.writer_is_open());
+    store.load_subject(agent)?;
+    let error = tokio::time::timeout(std::time::Duration::from_secs(1), waiting).await?.unwrap_err();
+    assert!(matches!(error, shenko_types::error::ShenkoError::Storage(_)));
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_missing_context_policy_waits_for_a_policy_change_on_the_same_planned_step() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("shenko-no-context-policy-{}", EntityId::new()));
@@ -49,7 +157,7 @@ async fn a_missing_context_policy_waits_for_a_policy_change_on_the_same_planned_
         }
         stopping.cancel();
         Err(shenko_types::error::ShenkoError::other("fixture reached the restored installation"))
-    }, Arc::clone(&store), agent, Arc::clone(&policies), Arc::clone(&live), cancel.clone()));
+    }, Arc::clone(&store), agent, Arc::clone(&policies), Arc::clone(&live), cancel.clone(), eligible_gate(&store).await?));
     assert_eq!(attempts.recv().await, Some(policies.configuration_revision()));
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while live.subject_blocked().is_none() { tokio::task::yield_now().await; }
@@ -699,7 +807,7 @@ async fn native_fixture_helper(dir: &std::path::Path) -> Result<()> {
     let agent = store.get_existing_agent_id()?.expect("fixture identity exists");
     let cancel = tokio_util::sync::CancellationToken::new();
     let dispatcher = tokio::spawn(shenko_subject::dispatch::run_committed_dispatcher(
-        store.clone(), native, agent, None, cancel.clone(), cancel.clone(),
+        store.clone(), native, agent, None, cancel.clone(), cancel.clone(), || true,
     ));
     let observed = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while store.ready_native_results(agent, 1)?.is_empty() {
@@ -858,7 +966,7 @@ async fn native_printf_result_survives_real_process_reopen() {
         shenko_subject::dispatch::run_committed_dispatcher(
             store.clone(), native.clone(), agent,
             Some(closed_inbox.sender()),
-            tokio_util::sync::CancellationToken::new(), closed_cancel.clone(),
+            tokio_util::sync::CancellationToken::new(), closed_cancel.clone(), || true,
         ),
     );
     let failed = tokio::time::timeout(
@@ -920,11 +1028,12 @@ async fn native_printf_result_survives_real_process_reopen() {
     host_stop.request();
     let startup_cancel = tokio_util::sync::CancellationToken::new();
     let before_admission = serde_json::to_value(store.external_task(settling_task).unwrap()).unwrap();
-    let denied = crate::runtime_consumers::RuntimeConsumers::spawn(
-        &store, &native, agent, Some(closed_inbox.sender()), &dir, &startup_cancel, &host_stop,
-    );
-    let rejected = denied.is_none();
-    if let Some(consumers) = denied { consumers.stop().await.unwrap(); }
+    let mut state = crate::runtime_lifecycle::RuntimeState { host_stop, ..Default::default() };
+    let rejected = crate::runtime_consumers::RuntimeConsumers::start_replication(
+        &mut state, &store, &dir, &startup_cancel,
+        crate::runtime_consumers::ReplicationMode::Selected { consumer_cancel: &tokio_util::sync::CancellationToken::new() },
+        EntityId::new(), agent).unwrap().is_none();
+    if let Some(consumers) = state.consumers.take() { consumers.stop(Ok(())).await.unwrap(); }
     assert!(rejected, "a stopped host started its native/replication consumers");
     assert!(!startup_cancel.is_cancelled(), "host stop was inferred from a runtime failure token");
     assert_eq!(serde_json::to_value(store.external_task(settling_task).unwrap()).unwrap(), before_admission);
@@ -933,7 +1042,7 @@ async fn native_printf_result_survives_real_process_reopen() {
     let mut settling_dispatcher = tokio::spawn(
         shenko_subject::dispatch::run_committed_dispatcher(
             store.clone(), native.clone(), agent, Some(closed_inbox.sender()),
-            subject_stopping, settling_cancel.clone(),
+            subject_stopping, settling_cancel.clone(), || true,
         ),
     );
     let stopped = tokio::time::timeout(
@@ -962,6 +1071,7 @@ async fn native_printf_result_survives_real_process_reopen() {
         Some(inbox.sender()),
         cancel.clone(),
         cancel.clone(),
+        || true,
     ));
     let events = inbox.recv_batch(2, 2_000).await;
     cancel.cancel();

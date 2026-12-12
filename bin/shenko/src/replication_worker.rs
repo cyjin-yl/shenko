@@ -10,14 +10,14 @@ use tokio_util::sync::CancellationToken;
 use crate::runtime_host::HostStop;
 
 #[derive(Default)]
-pub(super) struct ReplicationPass {
+pub(crate) struct ReplicationPass {
     pub(super) cancel: CancellationToken,
     pub(super) budget: Option<Duration>,
     pub(super) effect: Mutex<()>,
 }
 
 impl ReplicationPass {
-    pub(super) fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         ensure!(!self.cancel.is_cancelled(), "replication cancelled; remote outcome unconfirmed");
         Ok(())
     }
@@ -40,7 +40,7 @@ pub(crate) struct ReplicationWorker {
 }
 
 impl ReplicationWorker {
-    fn start(
+    pub(crate) fn start(
         cancel: &CancellationToken, host: &HostStop,
         run: impl FnOnce(&ReplicationPass) + Send + 'static,
     ) -> Self {
