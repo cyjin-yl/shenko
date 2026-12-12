@@ -1054,6 +1054,162 @@ async fn obligation_created_before_a_recovery_fork_retires_on_the_child() {
 }
 
 #[tokio::test]
+async fn obligation_dispatcher_reopens_legacy_settlement_across_recovery_forks() -> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    commit_output(&store, &mut subject, 1, &[], "parent step").await;
+    commit_output(
+        &store,
+        &mut subject,
+        2,
+        &[],
+        "[obligation] {\"description\":\"retain the original promise\"}",
+    )
+    .await;
+    let id = store.open_subject_obligations(agent)?[0].obligation_id;
+    drop(subject);
+    for _ in 0..3 {
+        let (head, _) = store.load_subject(agent)?;
+        store.fork_subject_branch(&head, BranchId::new(), "recovery")?;
+    }
+
+    // A retained text-protocol S0 on the child sees the creation at the
+    // ancestor's fork point, even though the child's step number restarts.
+    let mut child = state(store.clone(), agent)?;
+    let step = sealed_preparing_step(&mut child, &[], false);
+    let input = runner::frozen_input(&store, &step)?;
+    runner::commit_s0(&mut child, step, &input)?;
+    record_result(&store, &mut child, &terminal(id, "completed"));
+    execute_step(
+        1,
+        &[],
+        &mut child,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await?
+    .expect("child S1 commits");
+    let receipts = terminal_receipts(&store);
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].outcome, ObligationTerminalOutcome::Applied);
+    let projection = obligation_row(&dir, id);
+    drop((child, store));
+
+    for _ in 0..2 {
+        let reopened = Store::open(dir.join("store.db"), dir.join("cas"))?;
+        reopened.start_subject_dispatcher()?;
+        assert_eq!(terminal_receipts(&reopened), receipts);
+        assert_eq!(obligation_row(&dir, id), projection);
+        assert!(reopened.open_subject_obligations(agent)?.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn obligation_dispatcher_rejects_invalid_settlement_lineage() -> anyhow::Result<()> {
+    for (fork, defect) in [
+        (true, "forged fork"),
+        (true, "foreign parent"),
+        (true, "after fork"),
+        (false, "same step"),
+        (false, "future step"),
+    ] {
+        let (dir, store, agent) = fixture();
+        let mut subject = state(store.clone(), agent)?;
+        let created = commit_output(
+            &store,
+            &mut subject,
+            1,
+            &[],
+            r#"[obligation] {"description":"check the result"}"#,
+        )
+        .await;
+        let id = store.open_subject_obligations(agent)?[0].obligation_id;
+        if fork {
+            store.fork_subject_branch(&subject.head, BranchId::new(), "recovery")?;
+            subject = state(store.clone(), agent)?;
+        }
+        let step_no = subject.step.step_no;
+        commit_output(&store, &mut subject, step_no, &[], &terminal(id, "completed")).await;
+        store.start_subject_dispatcher()?;
+        let receipts = terminal_receipts(&store);
+        let conn = rusqlite::Connection::open(dir.join("store.db"))?;
+        let changed = match defect {
+            // Inflate the frozen prefix without changing the child's origin seal.
+            "forged fork" => conn.execute(
+                "UPDATE subject_branch_forks SET data=json_set(data,'$.parent_head.committed_step_no',2)",
+                [],
+            )?,
+            "foreign parent" => conn.execute(
+                "UPDATE subject_branch_forks SET data=json_set(data,'$.parent_head.agent_id',?1)",
+                [EntityId::new().to_string()],
+            )?,
+            _ => {
+                // Corrupt the serialized step read by recovery. The SQL index
+                // itself already forbids duplicate committed positions.
+                let position = if defect == "future step" { 3 } else { 2 };
+                conn.execute(
+                    "UPDATE subject_steps SET data=json_set(data,'$.step_no',?1) WHERE step_id=?2",
+                    rusqlite::params![position, created.to_string()],
+                )?
+            }
+        };
+        assert_eq!(changed, 1, "{defect}");
+        let before = store.current_commit_seq()?;
+        assert!(store.start_subject_dispatcher().is_err(), "{defect}");
+        assert_eq!(store.current_commit_seq()?, before, "{defect}");
+        assert_eq!(terminal_receipts(&store), receipts, "{defect}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn obligation_dispatcher_rejects_detached_first_step() -> anyhow::Result<()> {
+    assert_detached_settlement_rejected(
+        "UPDATE subject_steps SET data=json_set(data,'$.expected_parent_commit',json_extract(data,'$.commit_ref'))
+         WHERE step_id=(SELECT step_id FROM subject_intents WHERE contract='subject/obligation-terminal/1')",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn obligation_dispatcher_rejects_detached_creation_position() -> anyhow::Result<()> {
+    // Both positions are within the frozen prefix. Only step 1 created the obligation.
+    assert_detached_settlement_rejected(
+        "UPDATE subject_steps SET data=json_set(data,'$.step_no',2)
+         WHERE step_id=(SELECT step_id FROM subject_obligations)",
+    )
+    .await
+}
+
+async fn assert_detached_settlement_rejected(corrupt: &str) -> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    let mut parent = state(store.clone(), agent)?;
+    commit_output(
+        &store,
+        &mut parent,
+        1,
+        &[],
+        r#"[obligation] {"description":"check the result"}"#,
+    )
+    .await;
+    commit_output(&store, &mut parent, 2, &[], "ordinary step").await;
+    let id = store.open_subject_obligations(agent)?[0].obligation_id;
+    store.fork_subject_branch(&parent.head, BranchId::new(), "recovery")?;
+    let mut child = state(store.clone(), agent)?;
+    commit_output(&store, &mut child, 1, &[], &terminal(id, "completed")).await;
+    store.start_subject_dispatcher()?;
+    let receipts = terminal_receipts(&store);
+    assert_eq!(receipts.len(), 1);
+    let conn = rusqlite::Connection::open(dir.join("store.db"))?;
+    assert_eq!(conn.execute(corrupt, [])?, 1);
+    let before = store.current_commit_seq()?;
+    assert!(store.start_subject_dispatcher().is_err(), "accepted detached settlement");
+    assert_eq!(store.current_commit_seq()?, before);
+    assert_eq!(terminal_receipts(&store), receipts);
+    Ok(())
+}
+
+#[tokio::test]
 async fn obligation_incomplete_archives_publish_no_files_facts_or_baselines() {
     for defect in [
         "missing_result",
