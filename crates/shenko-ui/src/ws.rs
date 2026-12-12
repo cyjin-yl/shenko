@@ -588,6 +588,11 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
     let mut active_stream_messages = std::collections::HashSet::<InspectStreamIdentity>::new();
     let mut state_poll = tokio::time::interval(std::time::Duration::from_millis(1000));
     state_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // The receivers below are rebuilt on every loop wakeup. Their idle poll
+    // deadlines live here, so a wakeup from another branch does not re-run
+    // the ledger reads before the poll interval has passed.
+    let mut committed_poll_at = tokio::time::Instant::now();
+    let mut stream_poll_at = tokio::time::Instant::now();
     loop {
         tokio::select! {
             msg = rx.recv() => {
@@ -606,7 +611,7 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
                     Err(_) => break,
                 }
             }
-            out = recv_committed(&state, &mut committed_cursor, &mut committed_history, &mut committed_caught_up, &mut outbox_rx) => {
+            out = recv_committed(&state, &mut committed_cursor, &mut committed_history, &mut committed_caught_up, &mut committed_poll_at, &mut outbox_rx) => {
                 match out {
                     Some((out, replayed)) => {
                         active_stream_messages.retain(|origin| origin.message != out.step_id);
@@ -661,7 +666,7 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
                     None => break,
                 }
             }
-            chunk = recv_stream(&state, &mut stream_cursor, &mut stream_history, &mut stream_rx) => {
+            chunk = recv_stream(&state, &mut stream_cursor, &mut stream_history, &mut stream_poll_at, &mut stream_rx) => {
                 match chunk {
                     Some(chunk) => {
                         let origin = InspectStreamIdentity { message: chunk.part.message_id, request: chunk.part.request_id,
@@ -931,6 +936,7 @@ async fn recv_committed(
     cursor: &mut (u64, Option<EntityId>),
     history: &mut std::collections::VecDeque<OutboxMessage>,
     caught_up: &mut bool,
+    poll_at: &mut tokio::time::Instant,
     wake: &mut Option<broadcast::Receiver<OutboxMessage>>,
 ) -> Option<(OutboxMessage, bool)> {
     let Some(store) = &state.store else {
@@ -945,6 +951,7 @@ async fn recv_committed(
             *cursor = (out.replay_seq, Some(out.step_id));
             return Some((out, !*caught_up));
         }
+        tokio::time::sleep_until(*poll_at).await;
         match shenko_subject::outbox::committed_after(store, subject_id, cursor.0, cursor.1, 64) {
             Ok(messages) => history.extend(messages),
             Err(e) => {
@@ -954,7 +961,7 @@ async fn recv_committed(
         }
         if history.is_empty() {
             *caught_up = true;
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            *poll_at = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
         }
     }
 }
@@ -966,6 +973,7 @@ async fn recv_stream(
     state: &WsState,
     cursor: &mut Option<shenko_store::output_parts::OutputPartCursor>,
     history: &mut std::collections::VecDeque<shenko_store::output_parts::StoredOutputPart>,
+    poll_at: &mut tokio::time::Instant,
     wake: &mut Option<broadcast::Receiver<crate::stream::StreamChunkDto>>,
 ) -> Option<shenko_store::output_parts::StoredOutputPart> {
     let Some(sink) = &state.stream else {
@@ -978,17 +986,18 @@ async fn recv_stream(
             }
             return Some(chunk);
         }
+        // An idle cursor waits for a wake or its deadline. A wake that came
+        // while this future was dropped is still queued in the receiver.
+        if tokio::time::Instant::now() < *poll_at {
+            tokio::select! {
+                _ = recv_wake(wake) => {}
+                _ = tokio::time::sleep_until(*poll_at) => {}
+            }
+        }
         match sink.parts_after(cursor.as_ref(), 64) {
             Ok(parts) if !parts.is_empty() => history.extend(parts),
             Ok(_) => {
-                tokio::select! {
-                    msg = recv_wake(wake) => {
-                        match msg {
-                            Some(()) | None => {}
-                        }
-                    }
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(150)) => {}
-                }
+                *poll_at = tokio::time::Instant::now() + std::time::Duration::from_millis(150);
             }
             Err(e) => {
                 tracing::error!(err=%e, "stream part replay failed; no guessed chunks");
@@ -1321,6 +1330,7 @@ mod tests {
             kind: OutputPartKind::PublicText,
         }).collect();
         expected.extend(live_parts.iter().cloned());
+        let mut poll_at = tokio::time::Instant::now();
         for (index, expected_part) in expected.iter().enumerate() {
             if index == 17 {
                 // Broadcasts arrive while an imported page is only partly read.
@@ -1330,7 +1340,7 @@ mod tests {
                 }
             }
             let stored = tokio::time::timeout(Duration::from_secs(2),
-                recv_stream(&state, &mut cursor, &mut history, &mut wake))
+                recv_stream(&state, &mut cursor, &mut history, &mut poll_at, &mut wake))
                 .await.context("stream receiver stalled at a page boundary")?
                 .context("stream receiver closed before the expected output")?;
             assert_eq!(&stored.part, expected_part, "wrong output at row {index}");
@@ -1361,7 +1371,7 @@ mod tests {
             stream_id: EntityId::new(), ..live_parts[0].clone() };
         let waiting = async {
             tokio::time::timeout(Duration::from_secs(2),
-                recv_stream(&state, &mut cursor, &mut history, &mut wake))
+                recv_stream(&state, &mut cursor, &mut history, &mut poll_at, &mut wake))
                 .await.context("live boundary did not resume")?
                 .context("live boundary closed the stream")
         };

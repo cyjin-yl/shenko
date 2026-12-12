@@ -20,7 +20,7 @@ use std::{collections::BTreeMap, fs, io::{BufRead, BufReader, Read, Write}, path
 use anyhow::{Context, Result, anyhow, ensure};
 use async_trait::async_trait;
 use axum::{http::StatusCode, response::{IntoResponse, Response, Json}};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shenko_store::{Store, child::{NATIVE_INPUT, NATIVE_OPERATION_ID, memo_uuid}};
@@ -712,6 +712,16 @@ fn changes(before: &Snapshot, after: &Snapshot) -> (usize, Vec<Value>) {
     (count, preview)
 }
 
+/// Which instance an exchange runs against, and how to launch it when it is
+/// not running.
+struct ServiceLaunch<'a> {
+    instance_id: EntityId,
+    artifact_id: EntityId,
+    artifact_revision: u64,
+    manifest_digest: &'a Digest,
+    descriptor: &'a HostProcessDescriptor,
+}
+
 /// One live host-process service instance, owned by the controller.
 struct RunningService {
     instance_id: EntityId,
@@ -719,6 +729,9 @@ struct RunningService {
     artifact_revision: u64,
     manifest_digest: Digest,
     child: std::process::Child,
+    /// Identity read at launch. The retained `child` keeps its pid from being
+    /// reused, so actions re-check only the start token, not the executable.
+    identity: ProcessIdentity,
     stdin: std::process::ChildStdin,
     stdout: std::sync::Mutex<BufReader<std::process::ChildStdout>>,
     /// A partial/unknown exchange cannot lend its next response to a new call.
@@ -735,7 +748,12 @@ struct RunningService {
 pub struct ArtifactServiceController {
     store: Arc<Store>,
     playground_root: PathBuf,
-    services: RwLock<BTreeMap<EntityId, RunningService>>,
+    /// The map lock is held only to find, launch or remove an instance and
+    /// is never held while waiting for a service. Each service has its own
+    /// lock for its exchange, so a service that never answers blocks only
+    /// actions on that same service. Order: a service lock may be held while
+    /// taking the map lock, never the other way round.
+    services: RwLock<BTreeMap<EntityId, Arc<Mutex<RunningService>>>>,
     quiesced: RwLock<Vec<EntityId>>,
     admission_closed: std::sync::atomic::AtomicBool,
 }
@@ -792,46 +810,95 @@ impl ArtifactServiceController {
         ensure!(descriptor.program == *program && descriptor.argv == *argv && descriptor.env == *env,
             "frozen host-process descriptor diverged from CAS");
         let instance_id = stable_id(&format!("artifact-service/v1:{}:{}", input.artifact_id, input.binding.module_digest));
-        let mut services = self.services.write();
-        ensure!(!self.admission_closed.load(std::sync::atomic::Ordering::Acquire),
-            "artifact service admission closed for handoff");
-        if !services.contains_key(&instance_id) {
-            let launched = launch_service(&self.store, &self.descriptor_dir(input.artifact_id),
-                instance_id, input.artifact_id, input.artifact_revision, &input.binding.module_digest, &descriptor)?;
-            services.insert(instance_id, launched);
-        }
-        let service = services.get_mut(&instance_id).expect("service just ensured");
-        ensure!(!service.uncertain, "original artifact service exchange is unresolved; reconcile before reuse");
-        let identity = process_identity(service.child.id()).context("owned artifact service identity unavailable")?;
         let mut request_line = serde_json::to_vec(&json!({
             "action": input.request.action, "input": request_input,
             "request_id": input.request.request_id, "artifact_id": input.artifact_id,
         }))?;
         ensure!(request_line.len() <= MAX_INPUT, "service request exceeds 64KiB");
         request_line.push(b'\n');
-        let result = service_exchange(service, &request_line, cancellation);
+        let launch = ServiceLaunch {
+            instance_id, artifact_id: input.artifact_id, artifact_revision: input.artifact_revision,
+            manifest_digest: &input.binding.module_digest, descriptor: &descriptor,
+        };
+        self.exchange(launch, &request_line, cancellation)
+    }
+
+    /// Run one exchange against the owned instance, launching it first when
+    /// it is not running.
+    fn exchange(&self, launch: ServiceLaunch<'_>, request_line: &[u8], cancellation: &WasiCancellation) -> Result<Value> {
+        let ServiceLaunch { instance_id, artifact_id, artifact_revision, manifest_digest, descriptor } = launch;
+        let entry = {
+            let mut services = self.services.write();
+            ensure!(!self.admission_closed.load(std::sync::atomic::Ordering::Acquire),
+                "artifact service admission closed for handoff");
+            if !services.contains_key(&instance_id) {
+                let launched = launch_service(&self.store, &self.descriptor_dir(artifact_id),
+                    instance_id, artifact_id, artifact_revision, manifest_digest, descriptor)?;
+                services.insert(instance_id, Arc::new(Mutex::new(launched)));
+            }
+            Arc::clone(services.get(&instance_id).expect("service just ensured"))
+        };
+        // Wait for this service's earlier exchange while staying cancellable:
+        // a blocked wait on a native thread could otherwise never be freed.
+        let mut service = loop {
+            if let Some(service) = entry.try_lock_for(std::time::Duration::from_millis(50)) { break service; }
+            ensure!(!cancellation.is_cancelled(), "artifact service execution is stopping");
+            ensure!(!self.admission_closed.load(std::sync::atomic::Ordering::Acquire),
+                "artifact service admission closed for handoff");
+        };
+        ensure!(!self.admission_closed.load(std::sync::atomic::Ordering::Acquire),
+            "artifact service admission closed for handoff");
+        // A failed exchange or a handoff may have stopped and removed this
+        // instance while we waited.
+        ensure!(self.services.read().get(&instance_id).is_some_and(|current| Arc::ptr_eq(current, &entry)),
+            "artifact service instance was stopped; retry the action");
+        let service = &mut *service;
+        ensure!(!service.uncertain, "original artifact service exchange is unresolved; reconcile before reuse");
+        let identity = service.identity.clone();
+        ensure!(process_start_token(identity.pid).as_deref() == Some(identity.process_start_token.as_str()),
+            "owned artifact service identity unavailable");
+        let result = service_exchange(service, request_line, cancellation, &self.admission_closed);
         if let Err(error) = result {
             service.uncertain = true;
-            // The retained Child owns this group until reaped. Stop it before
-            // releasing the worker; otherwise a late stdout line could become
-            // the next action's invented answer or mutate state after unload.
-            if let Err(stop) = stop_owned_service_group(service, &identity) {
+            // A handoff interrupted the exchange: the quiesce stops this
+            // service itself and must name it in its receipt.
+            if self.admission_closed.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(error);
+            }
+            if let Err(stop) = self.retire_unresolved(instance_id, &entry, service) {
                 return Err(error.context(format!("owned service stop remains unconfirmed: {stop:#}")));
             }
-            if let Some(mut record) = self.store.runtime_instance(instance_id)? {
-                record.state = "stopped".into();
-                self.store.put_runtime_instance(&record)?;
-            }
-            services.remove(&instance_id);
             return Err(error);
         }
         result
     }
+
+    /// Stop an instance whose exchange did not complete, mark its runtime
+    /// record stopped and drop it from the map. The retained Child owns the
+    /// group until reaped; stopping it first keeps a late stdout line from
+    /// becoming the next action's invented answer or mutating state after
+    /// unload.
+    fn retire_unresolved(&self, instance_id: EntityId, entry: &Arc<Mutex<RunningService>>,
+        service: &mut RunningService) -> Result<()> {
+        let identity = service.identity.clone();
+        stop_owned_service_group(service, &identity)?;
+        if let Some(mut record) = self.store.runtime_instance(instance_id)? {
+            record.state = "stopped".into();
+            self.store.put_runtime_instance(&record)?;
+        }
+        let mut services = self.services.write();
+        if services.get(&instance_id).is_some_and(|current| Arc::ptr_eq(current, entry)) {
+            services.remove(&instance_id);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn service_exchange(service: &mut RunningService, request: &[u8], cancellation: &WasiCancellation) -> Result<Value> {
+fn service_exchange(service: &mut RunningService, request: &[u8], cancellation: &WasiCancellation,
+    handoff: &std::sync::atomic::AtomicBool) -> Result<Value> {
     use std::os::fd::AsRawFd;
+    let stopping = || cancellation.is_cancelled() || handoff.load(std::sync::atomic::Ordering::Acquire);
     struct NonBlocking { fd: i32, original: i32 }
     impl NonBlocking {
         fn new(fd: i32) -> Result<Self> {
@@ -850,7 +917,7 @@ fn service_exchange(service: &mut RunningService, request: &[u8], cancellation: 
     let _stdout = NonBlocking::new(reader.get_ref().as_raw_fd())?;
     let mut written = 0;
     while written < request.len() {
-        ensure!(!cancellation.is_cancelled(), "artifact service exchange cancelled; outcome remains unknown");
+        ensure!(!stopping(), "artifact service exchange cancelled; outcome remains unknown");
         match service.stdin.write(&request[written..]) {
             Ok(0) => anyhow::bail!("artifact service closed stdin during request"),
             Ok(count) => written += count,
@@ -862,7 +929,7 @@ fn service_exchange(service: &mut RunningService, request: &[u8], cancellation: 
     service.stdin.flush()?;
     let mut line = Vec::new();
     loop {
-        ensure!(!cancellation.is_cancelled(), "artifact service exchange cancelled; outcome remains unknown");
+        ensure!(!stopping(), "artifact service exchange cancelled; outcome remains unknown");
         let available = match reader.fill_buf() {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -887,7 +954,8 @@ fn service_exchange(service: &mut RunningService, request: &[u8], cancellation: 
 }
 
 #[cfg(not(target_os = "linux"))]
-fn service_exchange(_service: &mut RunningService, _request: &[u8], _cancellation: &WasiCancellation) -> Result<Value> {
+fn service_exchange(_service: &mut RunningService, _request: &[u8], _cancellation: &WasiCancellation,
+    _handoff: &std::sync::atomic::AtomicBool) -> Result<Value> {
     anyhow::bail!("owned service cancellation requires the Linux process-group profile")
 }
 
@@ -936,7 +1004,7 @@ fn launch_service(
         service_contract_ref: seal_json(store, &json!({"protocol": descriptor.protocol}), "artifact-service-contract")?,
         selected_root: root.clone(),
         root_identity: directory_identity(&root),
-        process_identity: Some(identity),
+        process_identity: Some(identity.clone()),
         state: "running".into(),
         started_at_commit: CommitRef::new(EntityId::nil(), LedgerSeq::ZERO),
         updated_commit: CommitRef::new(EntityId::nil(), LedgerSeq::ZERO),
@@ -945,7 +1013,7 @@ fn launch_service(
     Ok(RunningService {
         instance_id, artifact_id, artifact_revision,
         manifest_digest: manifest_digest.clone(),
-        child, stdin,
+        child, identity, stdin,
         stdout: std::sync::Mutex::new(BufReader::new(stdout)),
         uncertain: false,
     })
@@ -955,9 +1023,7 @@ fn launch_service(
 /// of its executable image. All three together tell "the same process" from
 /// "a new process that reused the pid".
 fn process_identity(pid: u32) -> Option<ProcessIdentity> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after_comm = stat.rsplit(") ").next()?;
-    let start_token = after_comm.split_whitespace().nth(19)?.to_string();
+    let start_token = process_start_token(pid)?;
     let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
     let bytes = std::fs::read(exe).ok()?;
     Some(ProcessIdentity {
@@ -965,6 +1031,13 @@ fn process_identity(pid: u32) -> Option<ProcessIdentity> {
         process_start_token: start_token,
         executable_digest: Digest::blake3(&bytes),
     })
+}
+
+/// The kernel start token of a live process (field 22 of /proc/<pid>/stat).
+fn process_start_token(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit(") ").next()?;
+    Some(after_comm.split_whitespace().nth(19)?.to_string())
 }
 
 fn process_alive(identity: &ProcessIdentity) -> bool {
@@ -1052,11 +1125,17 @@ impl ArtifactServiceController {
         self.admission_closed.store(true, std::sync::atomic::Ordering::Release);
         let mut stopped: Vec<ProcessIdentity> = Vec::new();
         {
-            let mut services = self.services.try_write_for(std::time::Duration::from_secs(5))
-                .context("artifact service exchange still active; handoff quiesce unconfirmed")?;
-            let keys: Vec<EntityId> = services.keys().cloned().collect();
-            for instance_id in keys {
-                let service = services.get_mut(&instance_id).context("owned service disappeared")?;
+            // Closing admission interrupts every running exchange within one
+            // poll; each one leaves its service for this loop to stop.
+            let entries: Vec<(EntityId, Arc<Mutex<RunningService>>)> = self.services.read().iter()
+                .map(|(id, entry)| (*id, Arc::clone(entry))).collect();
+            for (instance_id, entry) in entries {
+                let mut service = entry.try_lock_for(std::time::Duration::from_secs(5))
+                    .context("artifact service exchange still active; handoff quiesce unconfirmed")?;
+                if !self.services.read().get(&instance_id).is_some_and(|current| Arc::ptr_eq(current, &entry)) {
+                    continue;
+                }
+                let service = &mut *service;
                 let mut row = self.store.runtime_instance(instance_id)?
                     .context("owned service runtime record missing")?;
                 let identity = row.process_identity.clone().context("owned process identity missing")?;
@@ -1075,7 +1154,7 @@ impl ArtifactServiceController {
                 self.quiesced.write().push(instance_id);
                 row.state = "stopped".into();
                 self.store.put_runtime_instance(&row)?;
-                services.remove(&instance_id);
+                self.services.write().remove(&instance_id);
                 stopped.extend(stopped_group);
             }
         }
@@ -1096,8 +1175,21 @@ impl ArtifactServiceController {
             let artifact_dir = self.descriptor_dir(row.artifact_id);
             let launched = launch_service(&self.store, &artifact_dir, instance_id, row.artifact_id,
                 row.artifact_revision, &row.manifest_digest, &descriptor)?;
-            self.services.write().insert(instance_id, launched);
+            self.services.write().insert(instance_id, Arc::new(Mutex::new(launched)));
             self.quiesced.write().retain(|id| *id != instance_id);
+        }
+        // A failed quiesce may have left an exchange it interrupted (marked
+        // uncertain, still running) unstopped. Retire those before reopening
+        // admission; otherwise every later action on that artifact fails
+        // while its process keeps the state directory.
+        let entries: Vec<(EntityId, Arc<Mutex<RunningService>>)> = self.services.read().iter()
+            .map(|(id, entry)| (*id, Arc::clone(entry))).collect();
+        for (instance_id, entry) in entries {
+            let mut service = entry.try_lock_for(std::time::Duration::from_secs(5))
+                .context("interrupted artifact service exchange still active; resume unconfirmed")?;
+            if service.uncertain {
+                self.retire_unresolved(instance_id, &entry, &mut service)?;
+            }
         }
         self.admission_closed.store(false, std::sync::atomic::Ordering::Release);
         Ok(())
@@ -1463,5 +1555,86 @@ impl TrimAscii for [u8] {
         while start < end && self[start].is_ascii_whitespace() { start += 1; }
         while end > start && self[end - 1].is_ascii_whitespace() { end -= 1; }
         &self[start..end]
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod service_lock_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn shell(script: &str) -> HostProcessDescriptor {
+        HostProcessDescriptor {
+            schema_version: 1, program: "/bin/sh".into(), argv: vec!["-c".into(), script.into()],
+            env: BTreeMap::new(), protocol: "jsonl-1".into(),
+        }
+    }
+
+    fn launch<'a>(instance_id: EntityId, digest: &'a Digest, descriptor: &'a HostProcessDescriptor) -> ServiceLaunch<'a> {
+        ServiceLaunch { instance_id, artifact_id: EntityId::new(), artifact_revision: 1, manifest_digest: digest, descriptor }
+    }
+
+    #[test]
+    fn a_silent_service_blocks_neither_other_services_nor_the_handoff() {
+        let root = std::env::temp_dir().join(format!("shenko-services-{}", EntityId::new()));
+        fs::create_dir_all(&root).unwrap();
+        let store = Arc::new(Store::open(root.join("shenko.db"), root.join("cas")).unwrap());
+        let controller = Arc::new(ArtifactServiceController::new(store, root.join("playground")));
+        let silent = EntityId::new();
+        let owner = Arc::clone(&controller);
+        let hung = std::thread::spawn(move || {
+            let (digest, descriptor) = (Digest::blake3(b"silent"), shell("cat > /dev/null"));
+            owner.exchange(launch(silent, &digest, &descriptor), b"{}\n", &WasiCancellation::default())
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !controller.services.read().contains_key(&silent) {
+            assert!(Instant::now() < deadline, "silent service never launched");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        // Another artifact's action completes while the silent one waits.
+        let (sent, answer) = std::sync::mpsc::channel();
+        let other = Arc::clone(&controller);
+        std::thread::spawn(move || {
+            let (digest, descriptor) = (Digest::blake3(b"echo"), shell("read line; echo '{\"ok\":true}'; cat > /dev/null"));
+            sent.send(other.exchange(launch(EntityId::new(), &digest, &descriptor), b"{}\n", &WasiCancellation::default()))
+        });
+        let answer = answer.recv_timeout(Duration::from_secs(10)).expect("blocked behind the silent service");
+        assert_eq!(answer.unwrap(), json!({"ok": true}));
+        // The handoff interrupts the silent exchange and stops both services.
+        let stopped = controller.quiesce_for_handoff().expect("handoff blocked by the silent service");
+        assert!(hung.join().unwrap().is_err());
+        assert!(controller.services.read().is_empty());
+        assert!(stopped.len() >= 2, "{stopped:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resume_after_a_failed_quiesce_retires_an_interrupted_service() {
+        let root = std::env::temp_dir().join(format!("shenko-services-{}", EntityId::new()));
+        fs::create_dir_all(&root).unwrap();
+        let store = Arc::new(Store::open(root.join("shenko.db"), root.join("cas")).unwrap());
+        let controller = Arc::new(ArtifactServiceController::new(store, root.join("playground")));
+        let silent = EntityId::new();
+        let owner = Arc::clone(&controller);
+        let hung = std::thread::spawn(move || {
+            let (digest, descriptor) = (Digest::blake3(b"silent"), shell("cat > /dev/null"));
+            owner.exchange(launch(silent, &digest, &descriptor), b"{}\n", &WasiCancellation::default())
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !controller.services.read().contains_key(&silent) {
+            assert!(Instant::now() < deadline, "silent service never launched");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pid = controller.store.runtime_instance(silent).unwrap().unwrap().process_identity.unwrap().pid;
+        // A quiesce that closes admission and then fails before reaching this
+        // entry: the interrupted exchange leaves it mapped and uncertain.
+        controller.admission_closed.store(true, std::sync::atomic::Ordering::Release);
+        assert!(hung.join().unwrap().is_err());
+        assert!(controller.services.read()[&silent].lock().uncertain);
+        controller.resume_after_abandoned_activation().unwrap();
+        assert!(controller.services.read().is_empty());
+        assert!(process_start_token(pid).is_none(), "interrupted service still running");
+        let _ = fs::remove_dir_all(&root);
     }
 }
