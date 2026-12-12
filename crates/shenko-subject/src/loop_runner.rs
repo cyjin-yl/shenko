@@ -7,6 +7,8 @@
 //! loop for reconciliation.
 use crate::inbox::Inbox;
 use crate::context_projection::{ContextPreparer, CorrectionInput, FrozenContextInput, estimate_payload_tokens, prepare_context_with_hooks, prepare_corrected_context, wait_for_context_preparer};
+use crate::context_projection::wait_for_context_preparer_bounded;
+use crate::context_projection::PreparerWait;
 use crate::outbox::OutboxMessage;
 use crate::quota_gate::{FrozenQuotaSelection, QuotaGate, QuotaRoute, QuotaRouteOwner, select_quota_route, subject_quota_dispatch_gate, observe_quota_response, settle_quota_terminal};
 use futures::future::{Either, select};
@@ -829,6 +831,14 @@ pub struct SubjectLoopState {
     pub(super) quota_strategies: shenko_quota::QuotaStrategies,
     /// The notebook reminder this step's assembled request carries.
     pub(super) pending_reminder: Option<shenko_context_policy::RolloverReminder>,
+    /// Interval-bounded logging for the subject path: one line per site per
+    /// interval, never one per loop iteration. It survives across steps, so a
+    /// spin cannot outrun its own rate limit.
+    pub(super) log_throttle: crate::observability::SubjectLogThrottle,
+    /// Wall-time bound for waiting on the owned context preparer, plus the
+    /// backoff an expiry applies before the step is re-run.
+    pub(super) context_preparer_watchdog: crate::observability::ContextPreparerWatchdog,
+    pub(super) context_preparer_backoff: std::time::Duration,
 }
 
 impl SubjectLoopState {
@@ -929,6 +939,9 @@ impl SubjectLoopState {
             cognition_projection: None,
             quota_strategies,
             pending_reminder: None,
+            log_throttle: crate::observability::SubjectLogThrottle::from_env(),
+            context_preparer_watchdog: crate::observability::ContextPreparerWatchdog::from_env(),
+            context_preparer_backoff: std::time::Duration::ZERO,
         };
         state.refresh_contributions()?;
         Ok(state)
@@ -1275,6 +1288,7 @@ async fn run_subject_loop_owned(
             // The whole per-step budget is read from the wake channel in one
             // drain, so a burst never leaves the dispatcher blocked on this
             // consumer's bounded buffer.
+            let _wait = shenko_store::timing::Span::new("subject.inbox_wait");
             state
                 .inbox
                 .recv_batch(budget.max_events_per_step, budget.idle_wait_ms)
@@ -2106,6 +2120,15 @@ async fn execute_step_with_hooks(
     cancel: &tokio_util::sync::CancellationToken,
     hooks_ref: Option<&HookSnapshot>,
 ) -> Result<Option<CommitRef>, ShenkoError> {
+    // The whole step is one reported phase. A step that returned without
+    // sealing an S0 was indistinguishable from a step that did nothing; this
+    // bound is what makes "the subject spent five minutes and never dispatched"
+    // visible.
+    let _step = shenko_store::timing::Span::bound("subject.step", shenko_store::timing::Binding {
+        subject_id: Some(state.agent_id),
+        operation_id: Some(state.step.step_id),
+        ..Default::default()
+    });
     state.refresh_contributions()?;
     let store = Arc::clone(&state.store);
     // Pin one graph through all phases of this invocation. A hot swap must not
@@ -2229,13 +2252,26 @@ async fn execute_step_with_hooks(
         let prepared = match prepare_context_with_hooks(state, events, hooks_ref).await {
             Ok(Some(prepared)) => prepared,
             Ok(None) => {
-                wait_for_context_preparer(state, cancel).await;
+                // Bounded: this wait ends and reports instead of blocking
+                // forever behind a blocking worker an abort cannot stop.
+                let _preparer_wait = shenko_store::timing::Span::new("subject.preparer_wait");
+                match wait_for_context_preparer_bounded(state, cancel).await {
+                    // Every outcome leaves the durable Planned step untouched:
+                    // no S0 was sealed and no request was admitted, so the
+                    // outer loop runs this same step again.
+                    PreparerWait::Settled | PreparerWait::Cancelled | PreparerWait::Expired => {}
+                }
                 return Ok(None);
             }
             Err(ShenkoError::ResnapshotRequired { reason }) => {
                 // No S0 seal or model admission exists. The outer loop yields
                 // and rebuilds this same Planned step from durable staging.
-                tracing::debug!(seq, %reason, "S0 source advanced; reprojecting planned step");
+                if let Some(suppressed) =
+                    state.log_throttle.admit(crate::observability::LogSite::ProjectionMoved, std::time::Instant::now())
+                {
+                    info!(seq, %reason, suppressed,
+                        "S0 source advanced; reprojecting the same planned step");
+                }
                 return Ok(None);
             }
             Err(error) => return Err(error),
@@ -2282,7 +2318,12 @@ async fn execute_step_with_hooks(
         match commit_s0(state, step.clone(), &input) {
             Ok(_) => {}
             Err(ShenkoError::ResnapshotRequired { reason }) => {
-                tracing::debug!(seq, %reason, "S0 CAS rejected stale source; reprojecting planned step");
+                if let Some(suppressed) =
+                    state.log_throttle.admit(crate::observability::LogSite::SnapshotMoved, std::time::Instant::now())
+                {
+                    info!(seq, %reason, suppressed,
+                        "S0 CAS rejected a stale source; reprojecting the same planned step");
+                }
                 return Ok(None);
             }
             Err(error) => return Err(error),
@@ -2529,6 +2570,13 @@ async fn execute_step_with_hooks(
             SubjectStepState::RetryPending => EntityId::new(),
             _ => step.active_request_id.unwrap_or(input.request_id),
         };
+        // The send boundary in three reported parts: the admission that lets
+        // a request out, the durable arm that survives a crash, and the hand-off
+        // to the broker. A step that never dispatched was indistinguishable
+        // from a step that never got here.
+        // This one suspends, so it reports through a Span: a Phase may not
+        // cross an await.
+        let _gate = shenko_store::timing::Span::new("subject.quota_dispatch_gate");
         let claimed_send = match subject_quota_dispatch_gate(
             &store,
             broker,
@@ -2544,6 +2592,8 @@ async fn execute_step_with_hooks(
             Ok(QuotaGate::Cancelled) => return Ok(None),
             Err(error) => return Err(error),
         };
+        drop(_gate);
+        let _arm = shenko_store::timing::Phase::new("subject.arm");
         // Arm the attempt BEFORE any wire send. The request identity, the
         // sealed plan and the payload/binding digests commit first, so a
         // crash after the send still finds the original request.
@@ -2614,6 +2664,8 @@ async fn execute_step_with_hooks(
         // The receipt sink owns the durable send boundary and the terminal
         // provider evidence: both commit independently of whether this
         // waiting step is still alive.
+        drop(_arm);
+        let _submit = shenko_store::timing::Phase::new("subject.broker_submit");
         let sink = Arc::new(crate::subject_receipt::SubjectReceiptSink {
             store: Arc::clone(&state.store),
             agent_id: state.agent_id,
@@ -2653,6 +2705,7 @@ async fn execute_step_with_hooks(
             }
             (None, _) => broker.submit_recorded(req, sink.clone()),
         };
+        drop(_submit);
         if let Err(error) = submitted {
             let unsent = error.downcast_ref::<ProtocolError>().is_some_and(|cause| {
                 matches!(cause.code.as_str(), "BROKER_ADMISSION_CLOSED" | "BROKER_HANDOFF_CLOSED")
@@ -2677,6 +2730,7 @@ async fn execute_step_with_hooks(
                 "retry_record_error": recorded.err().map(|error| format!("{error:#}")),
             })).into());
         }
+        let _model_wait = shenko_store::timing::Span::new("subject.model_wait");
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
@@ -3323,7 +3377,14 @@ async fn execute_step_with_hooks(
         shenko_store::channel::DECISION_SCHEMA_VERSION,
     )?);
 
-    match store.commit_step_and_advance_head(&step, &state.head, next_step_id) {
+    // The S1 write is the only point where a step becomes durable progress:
+    // "the subject is working" and "the subject is stuck in front of its own
+    // ledger" look the same without a bound on it.
+    let committed = {
+        let _s1 = shenko_store::timing::Phase::new("subject.s1_commit");
+        store.commit_step_and_advance_head(&step, &state.head, next_step_id)
+    };
+    match committed {
         Ok(receipt) => {
             // 只在提交明确成功后采用内存状态并发布。
             let (head, successor) = store.load_subject(state.agent_id)?;

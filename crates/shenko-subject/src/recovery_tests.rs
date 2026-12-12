@@ -3479,6 +3479,97 @@ fn context_preparer_cancellation_and_owner_drop_prevent_late_publication() -> an
     Ok(())
 }
 
+/// A preparer that never finishes must not become an unbounded wait. The
+/// watchdog ends the wait, reports what it waited for, keeps the worker, and
+/// leaves the durable step exactly as it was, so the outer loop runs the same
+/// Planned step again. An `Expired` outcome also proves nothing cancelled: a
+/// wait that gave up through the subject's cancellation token would return
+/// `Cancelled`, and no recovery or runtime teardown is reachable from here.
+#[tokio::test]
+async fn context_preparer_wait_expires_retries_and_never_seals_the_stalled_step()
+-> anyhow::Result<()> {
+    // `gated_context_subject` builds its own fixture, so the subject's own
+    // store and agent are the only durable truth for this case.
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (mut subject, gate, release) = gated_context_subject(16384, false)?;
+    let store = subject.store.clone();
+    let agent = subject.agent_id;
+    let planned = subject.step.step_id;
+    assert!(crate::context_projection::prepare_context(&mut subject, &[]).unwrap().is_none());
+    // The worker is inside its policy call and will not leave it until released.
+    gate.entered.notified().await;
+    assert!(subject.context_preparer.is_some());
+    subject.context_preparer_watchdog.timeout = std::time::Duration::from_millis(50);
+    subject.context_preparer_watchdog.backoff = std::time::Duration::from_millis(5);
+    let (head, stalled) = store.load_subject(agent).unwrap();
+
+    assert!(matches!(
+        crate::context_projection::wait_for_context_preparer_bounded(&mut subject, &cancel).await,
+        crate::context_projection::PreparerWait::Expired
+    ));
+    let first_backoff = subject.context_preparer_backoff;
+    assert_eq!(first_backoff, std::time::Duration::from_millis(5));
+    assert!(
+        subject.context_preparer.is_some(),
+        "the worker stays owned so a candidate that arrives later is still adoptable"
+    );
+    assert!(matches!(
+        crate::context_projection::wait_for_context_preparer_bounded(&mut subject, &cancel).await,
+        crate::context_projection::PreparerWait::Expired
+    ));
+    assert_eq!(subject.context_preparer_backoff, first_backoff * 2);
+
+    // Waiting has not touched the durable step: no S0 seal, no request, no head
+    // movement, and no revision bump. The gate semantics are unchanged.
+    let (unchanged_head, unchanged_step) = store.load_subject(agent).unwrap();
+    assert_eq!(unchanged_step.step_id, planned);
+    assert_eq!(unchanged_step.state, SubjectStepState::Planned);
+    assert!(unchanged_step.input_plan_ref.is_none());
+    assert!(unchanged_step.active_request_id.is_none());
+    assert_eq!(unchanged_step.record_revision, stalled.record_revision);
+    assert_eq!(unchanged_head.committed_at, head.committed_at);
+    assert_eq!(unchanged_head.next_step_id, planned);
+
+    // The retry is real: once the worker finishes, the same Planned step reaches
+    // S0 and arms its request under the ordinary rules.
+    release.release();
+    assert!(matches!(
+        crate::context_projection::wait_for_context_preparer_bounded(&mut subject, &cancel).await,
+        crate::context_projection::PreparerWait::Settled
+    ));
+    assert_eq!(subject.context_preparer_backoff, std::time::Duration::ZERO);
+    // Only the offline fixture broker refuses, and only after the seal exists.
+    assert!(execute_step(1, &[], &mut subject, &cancel).await.is_err());
+    let (advanced_head, sealed) = store.load_subject(agent).unwrap();
+    assert_eq!(advanced_head.committed_step_no, 0);
+    assert_eq!(sealed.step_id, planned);
+    assert!(sealed.input_plan_ref.is_some());
+    assert!(sealed.active_request_id.is_some());
+    drop(subject);
+    drop(store);
+    Ok(())
+}
+
+/// A cancelled subject still ends the bounded wait and releases the worker,
+/// exactly as the unbounded path always did.
+#[tokio::test]
+async fn bounded_context_preparer_wait_releases_its_worker_on_cancellation()
+-> anyhow::Result<()> {
+    let (mut subject, gate, release) = gated_context_subject(16384, false)?;
+    assert!(crate::context_projection::prepare_context(&mut subject, &[]).unwrap().is_none());
+    gate.entered.notified().await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    assert!(matches!(
+        crate::context_projection::wait_for_context_preparer_bounded(&mut subject, &cancel).await,
+        crate::context_projection::PreparerWait::Cancelled
+    ));
+    assert!(subject.context_preparer.is_none());
+    // Let the blocked worker finish so dropping the runtime joins it.
+    release.release();
+    Ok(())
+}
+
 #[tokio::test]
 async fn cas_seal_failure_returns_error_without_head_advance_or_publication() {
     let (dir, store, agent) = fixture();

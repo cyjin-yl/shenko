@@ -77,7 +77,18 @@ pub(crate) fn spawn(
                 };
                 // T1: claim + arm before the network. None means
                 // another dispatcher owns it — never a second send.
-                let Some(armed) = reply_store.arm_publication(intent_id, &dispatch)? else {
+                // Arming reaches Store admission: Node BEGIN IMMEDIATE busy
+                // waits, the closure walk and voter replication over SSH.
+                // Run it on the blocking pool so it never parks a runtime
+                // worker that other tasks (and the socket readers) need.
+                let armed = {
+                    let store = Arc::clone(&reply_store);
+                    let dispatch = dispatch.clone();
+                    tokio::task::spawn_blocking(move || store.arm_publication(intent_id, &dispatch))
+                        .await
+                        .map_err(|error| anyhow::anyhow!("publication arming task failed: {error}"))??
+                };
+                let Some(armed) = armed else {
                     // Not an error and not a send: either another
                     // writer owns the intent, or T1 committed that this
                     // reply can never be dispatched (cancelled reply,

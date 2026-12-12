@@ -8,6 +8,7 @@ mod authored_controls;
 mod cognition_hooks;
 mod context_projection;
 mod interrupt_policy;
+mod observability;
 pub mod loop_runner;
 pub mod outbox;
 pub mod model_child;
