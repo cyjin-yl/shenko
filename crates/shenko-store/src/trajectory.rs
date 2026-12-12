@@ -1468,7 +1468,10 @@ impl Store {
             }) {
                 Some(evidence) => {
                     let bytes = self.cas.read_object(&evidence.raw_ref.digest)?;
-                    serde_json::from_slice::<ChannelReceipt>(&bytes)?.provider_message_id
+                    // An uncertain receipt can carry an id for reconciliation.
+                    // It cannot prove a matching inbound message is our echo.
+                    let receipt = serde_json::from_slice::<ChannelReceipt>(&bytes)?;
+                    receipt.accepted.then_some(receipt.provider_message_id).flatten()
                 }
                 None => None,
             };

@@ -55,11 +55,11 @@ pub const ACTION_TYPING: &str = "send_typing";
 /// It states the real boundary: the platform answers, a human does not read,
 /// and a lost answer is reconciled instead of repeated.
 pub const QQ_OFFICIAL_SEND_CONTRACT: &[u8] =
-    b"shenko.qq-official/openapi-v2-send/1;no-blind-replay;provider-accepted-not-read";
+    b"shenko.qq-official/openapi-v2-send/2;http-200-id-timestamp;no-blind-replay;provider-accepted-not-read";
 
 /// The contract digest of one official QQ retract.
 pub const QQ_OFFICIAL_RETRACT_CONTRACT: &[u8] =
-    b"shenko.qq-official/openapi-v2-retract/1;retract-window-is-platform-owned";
+    b"shenko.qq-official/openapi-v2-retract/2;http-delete-success;no-blind-replay;retract-window-is-platform-owned";
 
 /// The contract digest of one official QQ typing indicator.
 pub const QQ_OFFICIAL_TYPING_CONTRACT: &[u8] =
@@ -482,7 +482,7 @@ impl ChannelPlugin for QqOfficialChannel {
                 conversation: Some(conversation),
                 attachments: vec![],
                 contract_digest: Digest::blake3(contract),
-                acceptance_predicate: "qq_official_err_code_zero".to_string(),
+                acceptance_predicate: "qq_official_delete_success".to_string(),
                 echo: None,
             });
         }
@@ -528,7 +528,7 @@ impl ChannelPlugin for QqOfficialChannel {
             conversation: Some(conversation),
             attachments: vec![],
             contract_digest: Digest::blake3(QQ_OFFICIAL_SEND_CONTRACT),
-            acceptance_predicate: "qq_official_err_code_zero".to_string(),
+            acceptance_predicate: "qq_official_message_id_timestamp".to_string(),
             echo: None,
         })
     }
@@ -544,11 +544,6 @@ impl ChannelPlugin for QqOfficialChannel {
         let own = Arc::clone(&self.own);
         let own_window = chrono::Duration::seconds(self.config.reply_window_seconds.max(1) as i64);
         Box::pin(async move {
-            // The send path needs the audience and the conversation after the
-            // action was moved out, so they are read first.
-            let send_conversation = dispatch.conversation.clone();
-            let send_action = dispatch.platform_action.clone();
-            let send_params = dispatch.params.clone();
             if dispatch.channel != QQ_OFFICIAL_CHANNEL_ID {
                 return Err(ChannelError::UnsupportedTarget {
                     channel: dispatch.channel.clone(),
@@ -557,10 +552,16 @@ impl ChannelPlugin for QqOfficialChannel {
             }
             match dispatch.action {
                 ChannelAction::Send => {
+                    // Invalidate the implicit retract target before the message
+                    // can leave, even if the caller later cancels this future.
+                    let take_previous = || {
+                        dispatch.conversation.as_deref().and_then(|key| own.lock().remove(key))
+                    };
+                    let previous;
                     // A dispatch that carries attachments sends media, not
                     // text: the platform needs an uploaded `file_info`
                     // before it accepts the message.
-                    if let Some(attachment) = dispatch.attachments.first() {
+                    let answer = if let Some(attachment) = dispatch.attachments.first() {
                         let scope = match dispatch.platform_action.as_str() {
                             ACTION_SEND_GROUP => MediaScope::Group(
                                 dispatch
@@ -599,8 +600,8 @@ impl ChannelPlugin for QqOfficialChannel {
                             .upload_media(&scope, &bytes, &file_name, file_type)
                             .await
                             .map_err(|error| map_api_error(&dispatch.channel, error))?;
-                        let answer = api
-                            .send_media(
+                        previous = take_previous();
+                        api.send_media(
                                 &scope,
                                 &uploaded.file_info,
                                 dispatch.params.get("msg_id").and_then(Value::as_str),
@@ -611,9 +612,7 @@ impl ChannelPlugin for QqOfficialChannel {
                                     .unwrap_or(1) as u32,
                             )
                             .await
-                            .map_err(|error| map_api_error(&dispatch.channel, error))?;
-                        return Ok(receipt_of(dispatch, answer));
-                    }
+                    } else {
                     // The plugin's own surface syntax decides what the wire
                     // carries: a leading mention becomes the platform's
                     // `<@member_openid>` markup, a quoted message becomes a
@@ -621,8 +620,9 @@ impl ChannelPlugin for QqOfficialChannel {
                     // platform's Markdown message type where the platform
                     // renders it. A body without markers is sent as the same
                     // plain text message as before.
-                    let answer = match dispatch.platform_action.as_str() {
+                    match dispatch.platform_action.as_str() {
                         ACTION_SEND_PRIVATE => {
+                            previous = take_previous();
                             let openid = dispatch
                                 .params
                                 .get("user_openid")
@@ -645,6 +645,7 @@ impl ChannelPlugin for QqOfficialChannel {
                             .await
                         }
                         ACTION_SEND_GROUP => {
+                            previous = take_previous();
                             let group = dispatch
                                 .params
                                 .get("group_openid")
@@ -667,6 +668,7 @@ impl ChannelPlugin for QqOfficialChannel {
                             .await
                         }
                         ACTION_SEND_CHANNEL => {
+                            previous = None;
                             let channel = dispatch
                                 .params
                                 .get("channel_id")
@@ -689,34 +691,36 @@ impl ChannelPlugin for QqOfficialChannel {
                                 kind: other.to_string(),
                             });
                         }
+                    }
                     };
-                    let answer = answer.map_err(|error| map_api_error(&dispatch.channel, error))?;
-                    let receipt = receipt_of(dispatch, answer);
+                    // Only a conclusive refusal proves the previous message
+                    // is still the last one. Unknown ids are evidence only.
+                    if let (Some(key), Some(previous)) = (&dispatch.conversation, previous)
+                        && (matches!(&answer, Ok(receipt) if !receipt.accepted)
+                            || matches!(&answer, Err(QqApiError::Rejected { .. })))
+                    {
+                        own.lock().entry(key.clone()).or_insert(previous);
+                    }
+                    let receipt = answer.map_err(|error| map_api_error(&dispatch.channel, error))?;
                     // The bot's own message id is what a later retract
                     // addresses, so it is remembered with the
                     // audience it went to.
                     if let (Some(conversation), Some(message_id)) = (
-                        send_conversation.as_deref(),
+                        dispatch.conversation.as_deref(),
                         receipt.provider_message_id.as_deref(),
                     ) {
-                        let (scope, audience) = match send_action.as_str() {
+                        let (scope, audience) = match dispatch.platform_action.as_str() {
                             ACTION_SEND_GROUP => (
                                 "group",
-                                send_params
+                                dispatch.params
                                     .get("group_openid")
                                     .and_then(Value::as_str)
                                     .unwrap_or_default(),
                             ),
-                            ACTION_SEND_CHANNEL => (
-                                "channel",
-                                send_params
-                                    .get("channel_id")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default(),
-                            ),
+                            ACTION_SEND_CHANNEL => return Ok(receipt),
                             _ => (
                                 "private",
-                                send_params
+                                dispatch.params
                                     .get("user_openid")
                                     .and_then(Value::as_str)
                                     .unwrap_or_default(),
@@ -739,12 +743,20 @@ impl ChannelPlugin for QqOfficialChannel {
                         .get("message_id")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
+                    if !dispatch.conversation.as_ref().is_some_and(|key| {
+                        own.lock().get(key).is_some_and(|current| current.message_id == message_id)
+                    }) {
+                        return Err(ChannelError::UnresolvedReply {
+                            channel: dispatch.channel.clone(),
+                            id: dispatch.conversation.unwrap_or_default(),
+                        });
+                    }
                     let scope = dispatch
                         .params
                         .get("scope")
                         .and_then(Value::as_str)
                         .unwrap_or("private");
-                    let answer = match scope {
+                    match scope {
                         "group" => {
                             let group = dispatch
                                 .params
@@ -761,8 +773,7 @@ impl ChannelPlugin for QqOfficialChannel {
                                 .unwrap_or_default();
                             api.retract_private(openid, message_id).await
                         }
-                    }.map_err(|error| map_api_error(&dispatch.channel, error))?;
-                    Ok(receipt_of(dispatch, answer))
+                    }.map_err(|error| map_api_error(&dispatch.channel, error))
                 }
                 ChannelAction::Edit => {
                     // The official platform has no message-edit endpoint.
@@ -780,9 +791,8 @@ impl ChannelPlugin for QqOfficialChannel {
                         .get("channel_id")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
-                    let answer = api.typing(channel).await
-                        .map_err(|error| map_api_error(&dispatch.channel, error))?;
-                    Ok(receipt_of(dispatch, answer))
+                    api.typing(channel).await
+                        .map_err(|error| map_api_error(&dispatch.channel, error))
                 }
             }
         })
@@ -891,30 +901,6 @@ fn is_expired_statement(detail: &str) -> bool {
     lowered.contains("expired") || lowered.contains("过期")
 }
 
-/// Turn a platform answer into a receipt.
-///
-/// The acceptance verdict is the platform's own error code: the official API
-/// answers `200 OK` with `err_code` inside the body, and only `err_code == 0`
-/// means the platform accepted the request.
-fn receipt_of(dispatch: ChannelDispatch, answer: Value) -> ChannelReceipt {
-    let retcode = answer
-        .get("err_code")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let accepted = retcode == 0;
-    ChannelReceipt {
-        status: if accepted { "ok" } else { "failed" }.to_string(),
-        retcode,
-        accepted,
-        provider_message_id: answer
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        raw: answer,
-        observed_at: chrono::Utc::now(),
-    }
-}
-
 /// Map an API failure onto the channel error vocabulary.
 pub fn map_api_error(channel: &str, error: QqApiError) -> ChannelError {
     match error {
@@ -925,6 +911,12 @@ pub fn map_api_error(channel: &str, error: QqApiError) -> ChannelError {
         QqApiError::Unknown(detail) => ChannelError::Unknown {
             channel: channel.to_string(),
             detail,
+            response: None,
+        },
+        QqApiError::UncertainResponse { detail, response } => ChannelError::Unknown {
+            channel: channel.to_string(),
+            detail,
+            response: Some(response),
         },
         QqApiError::Incomplete(detail) => ChannelError::Transport {
             channel: channel.to_string(),

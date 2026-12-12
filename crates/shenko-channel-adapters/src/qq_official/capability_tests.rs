@@ -231,8 +231,10 @@ async fn send_media_and_guild_channel_endpoints_match_official_paths() {
                 r#"{"code":0,"access_token":"mock-qq-token","expires_in":7200}"#
             } else if path.ends_with("/files") {
                 r#"{"file_info":"fi-123","ttl":3600}"#
+            } else if path.ends_with("/typing") {
+                r#"{"err_code":0}"#
             } else {
-                r#"{"id":"msg-ok","err_code":0}"#
+                r#"{"id":"msg-ok","timestamp":"2026-07-21T10:30:00+08:00"}"#
             };
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
