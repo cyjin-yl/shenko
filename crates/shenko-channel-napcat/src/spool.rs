@@ -239,6 +239,9 @@ impl IngressSpool {
         tx.execute_batch("
             CREATE INDEX IF NOT EXISTS ingress_source ON ingress_events(source_key, seq);
             CREATE INDEX IF NOT EXISTS ingress_delivery ON ingress_events(eligible, consumed, seq);
+            -- Settled gaps stay as the record of lost coverage; reconnects
+            -- only touch the open and reconciling ones.
+            CREATE INDEX IF NOT EXISTS ingress_gap_status ON ingress_gaps(json_extract(body,'$.status'));
             CREATE TABLE IF NOT EXISTS ingress_observations (
                 source_key TEXT NOT NULL, raw_hash TEXT NOT NULL, body TEXT NOT NULL,
                 PRIMARY KEY(source_key, raw_hash)
@@ -591,15 +594,13 @@ impl IngressSpool {
 
     pub fn record_reconnect(&self) -> Result<()> {
         self.mutate(|tx| {
-            for mut gap in read_gaps(tx)? {
-                if gap.status == GapStatus::Open {
-                    gap.reconnected_at = Some(Utc::now());
-                    gap.status = GapStatus::Reconciling;
-                    tx.execute(
-                        "UPDATE ingress_gaps SET body=?1 WHERE gap_id=?2",
-                        params![serde_json::to_string(&gap)?, gap.gap_id.to_string()],
-                    )?;
-                }
+            for mut gap in read_gaps_in(tx, GapStatus::Open)? {
+                gap.reconnected_at = Some(Utc::now());
+                gap.status = GapStatus::Reconciling;
+                tx.execute(
+                    "UPDATE ingress_gaps SET body=?1 WHERE gap_id=?2",
+                    params![serde_json::to_string(&gap)?, gap.gap_id.to_string()],
+                )?;
             }
             Ok(())
         })
@@ -644,11 +645,9 @@ impl IngressSpool {
 
     /// Gaps currently awaiting reconciliation after a reconnect.
     pub fn reconciling_gaps(&self) -> Result<Vec<IngressGap>> {
-        Ok(self
-            .gaps()?
-            .into_iter()
-            .filter(|gap| gap.status == GapStatus::Reconciling)
-            .collect())
+        let backend = self.backend.lock();
+        ensure!(!backend.failed, "接收库 handle 已失效，必须重开");
+        read_gaps_in(&backend.connection, GapStatus::Reconciling)
     }
 
     /// Transition the listed `Reconciling` gaps to their settled status
@@ -668,8 +667,9 @@ impl IngressSpool {
         }
         self.mutate(|tx| {
             let mut updated = 0usize;
-            for mut gap in read_gaps(tx)? {
-                if gap.status == GapStatus::Reconciling && gap_ids.contains(&gap.gap_id) {
+            let gap_ids: std::collections::HashSet<&EntityId> = gap_ids.iter().collect();
+            for mut gap in read_gaps_in(tx, GapStatus::Reconciling)? {
+                if gap_ids.contains(&gap.gap_id) {
                     gap.status = status;
                     tx.execute(
                         "UPDATE ingress_gaps SET body=?1 WHERE gap_id=?2",
@@ -748,6 +748,14 @@ fn save_event(tx: &Transaction<'_>, event: &SpooledEvent) -> Result<()> {
     )?;
     Ok(())
 }
+fn read_gaps_in(connection: &Connection, status: GapStatus) -> Result<Vec<IngressGap>> {
+    let status = serde_json::to_value(status)?;
+    let mut stmt = connection.prepare(
+        "SELECT body FROM ingress_gaps WHERE json_extract(body,'$.status')=?1 ORDER BY rowid")?;
+    let rows = stmt.query_map([status.as_str().context("gap status serializes as text")?], |r| r.get::<_, String>(0))?;
+    rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+}
+
 fn read_gaps(connection: &Connection) -> Result<Vec<IngressGap>> {
     let mut stmt = connection.prepare("SELECT body FROM ingress_gaps ORDER BY rowid")?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -1055,6 +1063,28 @@ mod tests {
         let mut stmt = conn.prepare("SELECT rowid,source_key,raw_hash,body FROM ingress_observations ORDER BY rowid").unwrap();
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
         rows.collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    #[test]
+    fn reconnects_touch_only_active_gaps_and_keep_settled_ones() {
+        let scratch = Scratch::new();
+        let spool = IngressSpool::open(scratch.db(), 9).unwrap();
+        for _ in 0..3 {
+            spool.record_disconnect().unwrap();
+            spool.record_reconnect().unwrap();
+            let reconciling: Vec<EntityId> = spool.reconciling_gaps().unwrap().into_iter().map(|gap| gap.gap_id).collect();
+            assert_eq!(reconciling.len(), 1);
+            assert_eq!(spool.settle_reconciling_gaps(&reconciling, GapStatus::FilledPartially).unwrap(), 1);
+        }
+        spool.record_disconnect().unwrap();
+        let gaps = spool.gaps().unwrap();
+        assert_eq!(gaps.iter().filter(|gap| gap.status == GapStatus::FilledPartially).count(), 3, "settled gaps are kept");
+        assert_eq!(gaps.iter().filter(|gap| gap.status == GapStatus::Open).count(), 1);
+        let backend = spool.backend.lock();
+        let plan: Vec<String> = backend.connection
+            .prepare("EXPLAIN QUERY PLAN SELECT body FROM ingress_gaps WHERE json_extract(body,'$.status')=?1 ORDER BY rowid").unwrap()
+            .query_map(["open"], |row| row.get::<_, String>(3)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert!(plan.iter().any(|step| step.contains("ingress_gap_status")), "{plan:?}");
     }
 
     #[test]

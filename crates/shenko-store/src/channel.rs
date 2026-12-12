@@ -1458,11 +1458,15 @@ fn migrate_decision_objects(store: &Store,
     custody: &crate::roots::CasWriteLease, permit: Option<&shenko_types::installation::InstallationPermit>) -> Result<usize> {
     let steps: Vec<(String, String)> = {
         let conn = store.ledger.conn.lock();
+        // Runs on every Store open. A decision sealed at a schema newer than
+        // the legacy one already carries versioned targets, so only legacy
+        // (or unlabelled) decisions are loaded and read from CAS.
         let mut statement = conn.prepare(
-            "SELECT step_id,data FROM subject_steps WHERE state='committed' ORDER BY step_no",
+            "SELECT step_id,data FROM subject_steps WHERE state='committed'
+              AND COALESCE(json_extract(data,'$.decision_ref.codec.major'),0)<=?1 ORDER BY step_no",
         )?;
         statement
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .query_map([LEGACY_DECISION_SCHEMA_VERSION], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     let mut migrated = 0usize;
@@ -1471,6 +1475,9 @@ fn migrate_decision_objects(store: &Store,
         let Some(decision_ref) = step.decision_ref.clone() else {
             continue;
         };
+        if decision_ref.codec.major > LEGACY_DECISION_SCHEMA_VERSION {
+            continue;
+        }
         let bytes = match store.cas.read_object(&decision_ref.digest) {
             Ok(bytes) => bytes,
             Err(_) => continue,
