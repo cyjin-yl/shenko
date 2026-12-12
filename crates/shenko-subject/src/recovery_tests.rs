@@ -5889,6 +5889,84 @@ impl shenko_kernel::task::NativeTaskHandler for GatedHandler {
 }
 
 #[tokio::test]
+async fn model_gate_settles_only_the_finished_native_claim() -> anyhow::Result<()> {
+    use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
+    use shenko_types::authority::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    struct Gate(CommitAuthorityStamp, AtomicBool);
+    struct Guard(CommitAuthorityStamp);
+    impl CommitAuthorityGuard for Guard {
+        fn stamp(&self) -> Option<&CommitAuthorityStamp> { Some(&self.0) }
+    }
+    impl CommitAuthorityProvider for Gate {
+        fn source_id(&self) -> &str { &self.0.source_id }
+        fn prepare(&self, _: &CommitAdmission) -> Result<Option<CommitAuthorityGrant>, ShenkoError> { Ok(None) }
+        fn acquire(&self, _: Option<&CommitAuthorityGrant>) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+            if self.1.load(Ordering::Acquire) { return Err(model_evidence_fenced("model expired")) }
+            Ok(Box::new(Guard(self.0.clone())))
+        }
+    }
+    struct Counted(GatedHandler, AtomicUsize);
+    #[async_trait::async_trait]
+    impl NativeTaskHandler for Counted {
+        fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> { self.0.descriptor() }
+        async fn execute(&self, invocation: NativeTaskInvocation) -> anyhow::Result<OperationRecord> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.execute(invocation).await
+        }
+        async fn reconcile(&self, task: &TaskRecord, operation: EntityId) -> anyhow::Result<OperationRecord> {
+            self.0.reconcile(task, operation).await
+        }
+    }
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let service = Arc::new(crate::NativeChildService::new(store.clone(), subject.head.software_generation.clone()));
+    let handler = Arc::new(Counted(GatedHandler { store: store.clone(), started: Default::default(),
+        release: Default::default(), hold_reconcile: false }, AtomicUsize::new(0)));
+    service.install(handler.clone())?;
+    let _publication = subject.plugin_context.provide(service.clone()).unwrap();
+    commit_output(&store, &mut subject, 1, &[], "[delegate:cognition.unit.read:1] {\"hold\":true}\n委派有限 child。").await;
+    let head = store.load_subject(agent)?.0;
+    let gate = Arc::new(Gate(CommitAuthorityStamp { source_id: "native gate".into(), holder_id: EntityId::new(),
+        subject_id: agent, branch_id: head.branch_id.clone(), revision: shenko_types::object::Digest::blake3(b"gate") },
+        AtomicBool::new(false)));
+    store.attach_commit_authority(gate.clone())?;
+    store.activate_runtime_authority(&head)?;
+    store.start_subject_dispatcher()?;
+    let task = store.native_task_candidates_after(None, 8)?[0].1.task_id;
+    service.run_once().await?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), handler.0.started.notified()).await?;
+    let operation = store.external_task_operations(task, "fixture.gated.v1")?[0].operation_id;
+    gate.1.store(true, Ordering::Release);
+    handler.0.release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Err(error) = service.run_once().await {
+                assert!(crate::dispatch::deferred_by_model_gate(&error));
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await?;
+    assert!(store.external_task(task)?.is_running());
+    assert!(store.native_task_result(task)?.is_none());
+    let receipt = store.external_operation_evidence(operation)?[0].receipt_id;
+    gate.1.store(false, Ordering::Release);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            service.run_once().await?;
+            if let Some(result) = store.native_task_result(task)? { break anyhow::Ok(result) }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await??;
+    assert_eq!(handler.1.load(Ordering::SeqCst), 1);
+    assert_eq!((result.operation_id, result.receipt_id), (operation, receipt));
+    assert_eq!(store.external_operation_attempts(operation)?.len(), 1);
+    assert!(matches!(result.outcome, TaskOutcome::Succeeded));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_slow_child_never_blocks_a_finished_childs_result_projection() {
     let (_dir, store, agent) = fixture();
     store.start_subject_dispatcher().unwrap();

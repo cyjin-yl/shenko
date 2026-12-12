@@ -647,11 +647,9 @@ impl Store {
         next.retry_reason_ref = Some(evidence_ref);
         next.record_revision = RecordRevision(expected_revision.0 + 1);
         if matches!(new_evidence.fact, shenko_types::subject::InferenceRetryFact::OperatorReconciled { .. }) {
-            // Owner evidence is factual ingress. The same transaction still
-            // verifies the current head, revision and exact DispatchLost debt.
-            // No reservation or executable grant escapes this private path.
-            self.ledger.with_mutation(
-                || self.try_upsert_step(&next, head, expected_revision, None, None, None),
+            let authority = self.reserve_operator_reconciliation()?;
+            authority.with_mutation(&self.ledger,
+                || self.try_upsert_step(&next, head, expected_revision, None, None, &authority),
                 |e| matches!(e, ShenkoError::Storage(_)),
             )?;
         } else {
@@ -669,7 +667,7 @@ impl Store {
     ) -> Result<CommitReceipt, ShenkoError> {
         let authority = self.reserve_authority()?;
         authority.with_mutation(&self.ledger,
-            || self.try_upsert_step(step, expected_head, expected_revision, None, None, Some(&authority)),
+            || self.try_upsert_step(step, expected_head, expected_revision, None, None, &authority),
             |e| matches!(e, ShenkoError::Storage(_)),
         )
     }
@@ -695,7 +693,7 @@ impl Store {
                     expected_revision,
                     Some(claim_send),
                     None,
-                    Some(&authority),
+                    &authority,
                 )
             },
             |e| matches!(e, ShenkoError::Storage(_)),
@@ -720,8 +718,7 @@ impl Store {
             return Err(ShenkoError::conflict("retry requires a new identity and conclusive evidence for the original request"));
         }
         let authority = self.reserve_admission(expected_head, crate::authority::AdmissionPosition {
-            key: format!("step/{}/request-after/{}", step.step_id,
-                previous.active_request_id.unwrap_or_else(EntityId::nil)),
+            key: crate::authority::request_position(&previous), arm_request_id: Some(attempt.request_id),
             aliases: vec![format!("step/{}/revision/{}", step.step_id, previous.record_revision.0)],
             attempt_id: Some(attempt.attempt_id), expected_steps: vec![previous], ..Default::default()
         },
@@ -736,7 +733,7 @@ impl Store {
                     expected_revision,
                     claim_send,
                     Some(attempt),
-                    Some(&authority),
+                    &authority,
                 )
             },
             |e| matches!(e, ShenkoError::Storage(_)),
@@ -750,25 +747,19 @@ impl Store {
         expected_revision: RecordRevision,
         claim_send: Option<EntityId>,
         attempt: Option<&crate::subject_request::SubjectRequestAttempt>,
-        authority: Option<&crate::authority::AuthorityReservation>,
+        authority: &crate::authority::AuthorityReservation,
     ) -> Result<CommitReceipt, ShenkoError> {
         let mut conn = self.ledger.conn.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage_error)?;
-        if let Some(authority) = authority {
-            authority.check(&tx, self.capabilities.incarnation, Some(expected_head.agent_id))?;
-        }
+        authority.check(&tx, self.capabilities.incarnation, Some(expected_head.agent_id))?;
         let head = checked_head(&tx, expected_head)?;
         validate_step_binding(&head, step)?;
         let previous = read_step(&tx, &head.branch_id, step.step_id)?
             .ok_or_else(|| ShenkoError::not_found("registered subject step"))?;
         validate_step_binding(&head, &previous)?;
         use SubjectStepState::*;
-        if authority.is_none() && (previous.state != RetryPending || step.state != RetryPending
-            || attempt.is_some() || claim_send.is_some()) {
-            return Err(ShenkoError::conflict("only operator reconciliation is factual ingress"));
-        }
         let legal = matches!(
             (previous.state, step.state),
             (Planned, Preparing)
@@ -839,10 +830,6 @@ impl Store {
             let next_bytes = self.cas.read_object(&next_obj.digest)?;
             let next_evidence: shenko_types::subject::SubjectRetryEvidence =
                 serde_json::from_slice(&next_bytes)?;
-            if authority.is_none() && !matches!(next_evidence.fact,
-                shenko_types::subject::InferenceRetryFact::OperatorReconciled { .. }) {
-                return Err(ShenkoError::conflict("runtime reconciliation needs current authority"));
-            }
             if next_bytes.len() as u64 != next_obj.bytes || Digest::blake3(&next_bytes) != next_obj.digest
                 || !next_evidence.reconciled(Some(original_request_id)) {
                 return Err(ShenkoError::conflict("reconciliation does not bind the original dispatch"));
@@ -976,10 +963,10 @@ impl Store {
             armed.created_commit = commit_ref;
             self.insert_subject_request_tx(&tx, &armed, seq)?;
         }
-        if let Some(authority) = authority { authority.record_admission(&tx, commit_ref)?; }
+        authority.record_admission(&tx, commit_ref)?;
         self.record_subject_commit(&tx, commit_ref, 2)?;
         tx.commit().map_err(storage_error)?;
-        if let Some(authority) = authority { authority.materialized(); }
+        authority.materialized();
         Ok(self.subject_receipt(
             commit_ref,
             vec![UpdatedEntity {

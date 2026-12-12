@@ -46,9 +46,23 @@ CREATE INDEX IF NOT EXISTS control_materializations_subject_seq ON control_mater
 #[derive(Default)]
 pub(crate) struct AuthorityRuntime {
     provider: RwLock<Option<Arc<dyn CommitAuthorityProvider>>>,
+    // One serial subject. Only a fresh arm interrupted between order and
+    // reservation can resume here. On process loss Node owns crash recovery.
+    deferred_arm: RwLock<Option<Arc<DeferredArm>>>,
     /// A superseded live process cannot call takeover again and steal back
     /// the new writer's slot. A new Store incarnation explicitly resumes it.
     activated: AtomicBool,
+}
+
+struct DeferredArm {
+    grant: CommitAuthorityGrant,
+    predecessor: ObjectRef,
+    request_id: EntityId,
+}
+
+pub(crate) fn request_position(previous: &SubjectStep) -> String {
+    format!("step/{}/request-after/{}", previous.step_id,
+        previous.active_request_id.unwrap_or_else(EntityId::nil))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +85,7 @@ pub(crate) struct AdmissionPosition {
     pub reads: Vec<String>,
     pub operation_id: Option<EntityId>,
     pub attempt_id: Option<EntityId>,
+    pub arm_request_id: Option<EntityId>,
     pub bind_parent: bool,
     pub expected_tasks: Vec<TaskRecord>,
     /// Rows whose structural authority fields are checked by the boundary
@@ -110,13 +125,14 @@ impl AuthorityRuntime {
         self.activated.load(Ordering::Acquire)
     }
 
-    pub(crate) fn reserve(&self, ledger: &crate::ledger::Ledger) -> Result<AuthorityReservation, ShenkoError> {
+    fn reserve(&self, ledger: &crate::ledger::Ledger, operator: bool) -> Result<AuthorityReservation, ShenkoError> {
         let publication = ledger.acquire_cas_publication()?;
         let provider = self.provider.read().clone();
         let mut permit = ledger.acquire_installation(true)?;
-        let guard = provider.as_ref().map(|provider| match permit.take() {
-            Some(permit) => provider.acquire_installed(None, permit),
-            None => provider.acquire(None),
+        let guard = provider.as_ref().map(|provider| match (operator, permit.take()) {
+            (true, permit) => provider.acquire_operator_reconciliation(permit),
+            (false, Some(permit)) => provider.acquire_installed(None, permit),
+            (false, None) => provider.acquire(None),
         }).transpose()?;
         Ok(AuthorityReservation {
             guard,
@@ -126,16 +142,36 @@ impl AuthorityRuntime {
         })
     }
 
-    pub(crate) fn prepare(&self, ledger: &crate::ledger::Ledger, admission: CommitAdmission,
-        publication: crate::roots::CasWriteLease) -> Result<AuthorityReservation, ShenkoError> {
+    fn prepare(&self, ledger: &crate::ledger::Ledger, admission: CommitAdmission,
+        publication: crate::roots::CasWriteLease, arm: Option<(EntityId, ObjectRef)>,
+        deferred: Option<Arc<DeferredArm>>) -> Result<AuthorityReservation, ShenkoError> {
         let Some(provider) = self.provider.read().clone() else {
             return Ok(AuthorityReservation::unbound(ledger.acquire_installation(true)?, publication));
         };
-        let grant = crate::timing::measure("authority.order", || provider.prepare(&admission))?;
+        // Rebuild the whole descriptor from the live head, frozen input,
+        // quota claim and original predecessor. Exact equality below includes
+        // the sealed action bytes. Never re-propose or turn a replay fresh.
+        let grant = match &deferred {
+            Some(original) => Some(original.grant.clone()),
+            None => crate::timing::measure("authority.order", || provider.prepare(&admission))?,
+        };
         if grant.as_ref().is_some_and(|grant| grant.admission != admission) {
             return Err(authority_fenced("authority returned a grant for another immutable action"));
         }
-        let guard = acquire_ordered(ledger, provider.as_ref(), grant.as_ref())?;
+        let guard = match acquire_ordered(ledger, provider.as_ref(), grant.as_ref()) {
+            Ok(guard) => guard,
+            Err(error) => {
+                if deferred.is_none() && is_model_evidence_fenced(&error)
+                    && let Some((request_id, predecessor)) = arm
+                    && let Some(grant) = grant.filter(|g| !g.replayed)
+                {
+                    *self.deferred_arm.write() = Some(Arc::new(DeferredArm { grant, predecessor, request_id }));
+                }
+                return Err(error);
+            }
+        };
+        // The reservation now owns the ordinary unmaterialized-action callback.
+        if deferred.is_some() { self.deferred_arm.write().take(); }
         Ok(AuthorityReservation { guard: Some(guard), provider: Some(provider), recorded: AtomicBool::new(false), admission: Some(admission), grant, expected_tasks: Vec::new(), expected_steps: Vec::new(), recovery: false, permit: None, _publication: publication })
     }
 }
@@ -408,7 +444,23 @@ impl Store {
     }
 
     pub(crate) fn reserve_authority(&self) -> Result<AuthorityReservation, ShenkoError> {
-        self.ledger.authority.reserve(&self.ledger)
+        self.ledger.authority.reserve(&self.ledger, false)
+    }
+
+    pub(crate) fn reserve_operator_reconciliation(&self) -> Result<AuthorityReservation, ShenkoError> {
+        self.ledger.authority.reserve(&self.ledger, true)
+    }
+
+    /// Identity only, never dispatch permission. The normal arm transaction
+    /// rechecks the exact grant, current writer, step and immutable payload.
+    pub fn deferred_subject_arm(&self, previous: &SubjectStep) -> Option<(EntityId, EntityId)> {
+        let pending = self.ledger.authority.deferred_arm.read();
+        let arm = pending.as_ref()?;
+        let admission = &arm.grant.admission;
+        if admission.branch_id != previous.branch_id || admission.conflict_key != request_position(previous) {
+            return None;
+        }
+        Some((arm.request_id, admission.attempt_id?))
     }
 
     /// Seal the proposal before network consensus. The caller must revalidate
@@ -432,7 +484,8 @@ impl Store {
         position.aliases.sort(); position.aliases.dedup();
         position.reads.sort(); position.reads.dedup();
         let snapshot_tasks = position.expected_tasks.iter().chain(&position.snapshot_tasks).cloned().collect::<Vec<_>>();
-        let predecessor_ref = match prepared_predecessor {
+        let deferred = position.arm_request_id.and_then(|_| self.ledger.authority.deferred_arm.read().clone());
+        let predecessor_ref = match deferred.as_ref().map(|arm| arm.predecessor.clone()).or(prepared_predecessor) {
             Some(reference) => reference,
             None => self.prepare_control_predecessor_for_admission(
                 head, &snapshot_tasks, &position.expected_steps)?,
@@ -453,7 +506,7 @@ impl Store {
             expected_head_revision: position.bind_parent.then_some(head.record_revision),
             controller_epoch: head.controller_epoch, software_generation: head.software_generation.clone(),
             operation_id: position.operation_id, attempt_id: position.attempt_id, payload_ref,
-        }, publication)?;
+        }, publication, position.arm_request_id.map(|id| (id, predecessor_ref)), deferred)?;
         reservation.expected_tasks = position.expected_tasks;
         reservation.expected_steps = position.expected_steps;
         Ok(reservation)
@@ -474,7 +527,7 @@ impl Store {
         // Earlier external sealing must already hold its own publication
         // owner through this transfer; this lease cannot protect a prior seal.
         let publication = self.ledger.acquire_cas_publication()?;
-        let mut reservation = self.ledger.authority.prepare(&self.ledger, admission, publication)?;
+        let mut reservation = self.ledger.authority.prepare(&self.ledger, admission, publication, None, None)?;
         reservation.expected_tasks = expected_tasks;
         reservation.expected_steps = expected_steps;
         Ok(reservation)

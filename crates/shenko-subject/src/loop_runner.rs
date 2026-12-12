@@ -2578,8 +2578,10 @@ async fn execute_step_with_hooks(
         // reused, so a spent, rejected or unknown request can never be
         // re-sent under its own name. The first attempt of a step uses the
         // identity sealed in S0.
-        let request_id = match step.state {
-            SubjectStepState::RetryPending => EntityId::new(),
+        let deferred = store.deferred_subject_arm(&step);
+        let request_id = match (step.state, deferred) {
+            (SubjectStepState::RetryPending, Some((request, _))) => request,
+            (SubjectStepState::RetryPending, None) => EntityId::new(),
             _ => step.active_request_id.unwrap_or(input.request_id),
         };
         // The send boundary in three reported parts: the admission that lets
@@ -2622,6 +2624,7 @@ async fn execute_step_with_hooks(
             attempt_id: store
                 .subject_request_attempt(request_id)?
                 .map(|attempt| attempt.attempt_id)
+                .or_else(|| deferred.map(|(_, attempt)| attempt))
                 .unwrap_or_else(EntityId::new),
             agent_id: state.agent_id,
             step_id,

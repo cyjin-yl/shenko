@@ -377,7 +377,13 @@ pub(crate) async fn start(
     let connector_failure = cancel.clone();
     let connector_stop = consumer_cancel.clone();
     tokio::spawn(async move { connector_stop.cancelled().await; connector_failure.cancel(); });
-    node_sync::observe(&data_dir, &store, runtime_instance, primary_fence.as_ref())?;
+    let Some(consumers) = RuntimeConsumers::start_replication(
+        state, &store, &data_dir, consumer_cancel, runtime_instance, agent_id,
+    )? else {
+        host_stop.wait().await?;
+        authority_runtime.request_shutdown();
+        return Ok(());
+    };
 
     // The configuration service installed with the native definitions:
     // discover/read/preview/apply over the durable config tables, the
@@ -439,13 +445,10 @@ pub(crate) async fn start(
             return result;
         }
     }
-    let Some(consumers) = RuntimeConsumers::spawn(
-        &store, &native_child, agent_id,
-        model_profile.configured.then(|| subject_inbox.sender()), &data_dir,
-        crate::runtime_consumers::ConsumerControl {
-            runtime: &cancel, consumers: consumer_cancel, host: &host_stop, gate: &gate,
-        },
-    ) else {
+    if !consumers.start_dispatcher(&store, &native_child, agent_id,
+        model_profile.configured.then(|| subject_inbox.sender()), crate::runtime_consumers::ConsumerControl {
+            runtime: &cancel, host: &host_stop, gate: &gate,
+        }) {
         host_stop.wait().await?;
         authority_runtime.request_shutdown();
         return Ok(());
@@ -469,9 +472,12 @@ pub(crate) async fn start(
         task
     });
     let started = subject_task.is_some();
-    if started { info!("subject loop started"); }
+    let observation = if started {
+        info!("subject loop started");
+        node_sync::observe(&data_dir, &store, runtime_instance, primary_fence.as_ref())
+    } else { Ok(()) };
     let mut subject_finished = false;
-    let runtime_result: Result<()> = tokio::select! {
+    let runtime_result: Result<()> = if observation.is_err() { observation } else { tokio::select! {
         _result = async {
             match &mut subject_task {
                 Some(task) => task.await,
@@ -497,7 +503,7 @@ pub(crate) async fn start(
             }
         }
         _ = cancel.cancelled() => Err(anyhow::anyhow!("runtime stopped after connector failure; reopen for recovery")),
-    };
+    } };
     live.set_wired(false);
     // Signal expected delivery shutdown before closing the receiver.
     // Durable consumers retain their separate settlement lifetime.
@@ -531,9 +537,8 @@ pub(crate) async fn start(
     }
     // S1 has settled or left a durable unresolved step. Do not drop the
     // consumers first. Their unfinished work remains queryable on reopen.
-    consumers.stop().await?;
     runtime_result?;
-    info!("subject and durable consumers settled; joining runtime services");
+    info!("subject settled; joining durable consumers and runtime services");
     Ok(())
 }
 

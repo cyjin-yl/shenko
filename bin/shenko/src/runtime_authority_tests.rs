@@ -24,7 +24,7 @@ impl Fixture {
         let agent = crate::runtime_bootstrap::bootstrap_genesis(&store, None, &home.manifest, &shenko_seed::ModelProfile::from_env())?;
         Ok((fixture, store, agent))
     }
-    fn new() -> Result<(Self, Arc<Store>, EntityId, SubjectRequestAttempt)> {
+    fn dispatched(explicit_attempt: bool) -> Result<(Self, Arc<Store>, EntityId, SubjectRequestAttempt)> {
         let (fixture, store, agent) = Self::seeded()?;
         let (head, mut step) = store.load_subject(agent)?;
         let plan = crate::recovery_integration_tests::prepare_fixture_s0(&store, &head, &step);
@@ -42,7 +42,7 @@ impl Fixture {
         let old_revision = step.record_revision;
         step.state = SubjectStepState::AwaitingModel;
         step.active_request_id = Some(request.request_id);
-        step.active_attempt_id = Some(request.attempt_id);
+        step.active_attempt_id = explicit_attempt.then_some(request.attempt_id);
         step.record_revision = old_revision.next();
         store.upsert_step_arming_request(&step, &head, old_revision, None, &request)?;
         store.mark_subject_request_dispatched(request.request_id)?;
@@ -153,7 +153,7 @@ fn pending(store: &Store, agent: EntityId, owner: Option<EntityId>) -> Result<(T
 /// it does not replace authority with a mock. BeforeNativeArmOrder reproduces
 /// a sibling claim after the arm's Store preparation but before its choice.
 #[derive(Clone, Copy)]
-enum PausePoint { BeforeNativeArmOrder(EntityId), BeforeSubjectArmOrder, AfterOrder, AfterAcquire }
+enum PausePoint { BeforeNativeArmOrder(EntityId), BeforeSubjectArmOrder, AfterSubjectArmOrder, AfterOrder, AfterAcquire }
 struct PauseAuthority {
     inner: Arc<RuntimeAuthority>,
     point: PausePoint,
@@ -184,6 +184,11 @@ impl CommitAuthorityProvider for PauseAuthority {
             self.pause()?;
         }
         let grant = self.inner.prepare(admission)?;
+        if matches!(self.point, PausePoint::AfterSubjectArmOrder) && grant.is_some()
+            && admission.conflict_key.contains("/request-after/")
+        {
+            self.pause()?;
+        }
         if matches!(self.point, PausePoint::AfterOrder) && grant.is_some() { self.pause()?; }
         Ok(grant)
     }
@@ -426,7 +431,7 @@ fn arm_only_first_claim_survives_sibling_claim_before_ordering() -> Result<()> {
 
 #[test]
 fn reserved_store_commit_and_ancestor_cancellation_fence_live_owners() -> Result<()> {
-    let (fixture, store, agent, original_request) = Fixture::new()?;
+    let (fixture, store, agent, original_request) = Fixture::dispatched(true)?;
     let old = runtime(&fixture.0, &store)?;
     let bound = store.load_subject(agent)?.0;
     assert_eq!(store.activation_selector(agent)?.context("selector missing")?.active_epoch, bound.controller_epoch.0);
@@ -618,7 +623,7 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
         store.claim_native_task(task_id, task.implementation_ref, false)?;
         anyhow::bail!("fault injection never reached a durable chosen action");
     }
-    let (fixture, store, agent, original_request) = Fixture::new()?;
+    let (fixture, store, agent, original_request) = Fixture::dispatched(true)?;
     let (task, event) = pending(&store, agent, None)?;
     store.admit_native_task(&task, &event)?;
     std::fs::write(fixture.0.join("task-id"), task.task_id.to_string())?;
@@ -826,6 +831,9 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
     forged.grant_id.push_str("-forged");
     let error = global.acquire(Some(&forged)).err().context("forged grant accepted")?;
     assert!(!shenko_types::authority::is_authority_fenced(&error));
+    let mut forged_proof = replay.clone();
+    forged_proof.proof["term"] = serde_json::json!(0);
+    assert!(global.acquire(Some(&forged_proof)).is_err());
     // A forged grant is a real acquisition failure. Exercise recovery on
     // its own pre-activation Store, as at startup. Sending it through the
     // live writer would correctly ask that writer to reconstruct.
@@ -870,11 +878,28 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
         subject.await?;
         live.set_subject_blocked(None);
         let mut gate = crate::runtime_subject::ModelGate::new(health.clone(), runtime_id);
+        let mut state = crate::runtime_lifecycle::RuntimeState::default();
+        let replica_stop = CancellationToken::new();
+        let observer = crate::node_sync::open_node(&fixture.0, &successor)?;
+        let generation = observer.cognition_report()?.map_or(0, |report| report.generation);
+        crate::runtime_consumers::RuntimeConsumers::start_replication(&mut state,
+            &successor, &fixture.0, &replica_stop, runtime_id, agent)?.context("replica not admitted")?;
         let prepare = crate::runtime_consumers::RuntimeConsumers::prepare(
             &successor, &native, agent, &live, &mut gate, &global.cancel);
         tokio::pin!(prepare);
         assert!(tokio::time::timeout(Duration::from_millis(50), &mut prepare).await.is_err());
         assert!(live.subject_blocked().is_some());
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while observer.cognition_report()?.is_none_or(|report| report.generation <= generation) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            anyhow::Ok(())
+        }).await.context("replication did not publish while model evidence was absent")??;
+        assert_eq!(observer.role_status()?["last_runtime_observation"]["roles"],
+            serde_json::json!([shenko_node::NodeRole::Replica]));
+        assert!(!health.is_eligible(runtime_id));
+        state.consumers.take().unwrap().stop().await?;
+        assert!(replica_stop.is_cancelled());
         assert_eq!(crate::node_sync::open_node(&fixture.0, &successor)?.committed_admissions(0)?.len(), grants.len());
         health.retain(shenko_broker::BindingUsability::Available, shenko_node::ModelUsabilitySource::CapabilityProbe,
             chrono::Utc::now(), &"local recovery fixture")?;
@@ -898,10 +923,58 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
 }
 
 #[test]
+fn model_gate_only_current_writer_can_reconcile_unknown() -> Result<()> {
+    use shenko_types::subject::{InferenceRetryFact, SubjectRetryEvidence};
+    let (fixture, store, agent, request) = Fixture::dispatched(false)?;
+    let old = runtime(&fixture.0, &store)?;
+    store.record_subject_request_terminal(request.request_id, &SubjectRequestTerminal {
+        outcome: serde_json::json!({"status":"failed","termination":{"kind":"unknown"}}),
+        result_ref: None, recorded_commit: request.created_commit,
+    })?;
+    let before = serde_json::to_value(store.subject_request_attempt(request.request_id)?)?;
+    let (head, mut step) = store.load_subject(agent)?;
+    let revision = step.record_revision;
+    step.state = SubjectStepState::RetryPending;
+    step.record_revision = revision.next();
+    step.retry_reason_ref = Some(store.cas.seal_object(&serde_json::to_vec(&SubjectRetryEvidence {
+        request_id: request.request_id, fact: InferenceRetryFact::DispatchLost { reason: "lost transport".into() },
+    })?, "application/json", "retry_evidence", "subject_retry_evidence", 1)?.object);
+    store.upsert_step(&step, &head, revision)?;
+    let successor = fixture.open()?;
+    let current = RuntimeAuthority::attach(&fixture.0, &successor, CancellationToken::new())?;
+    current.activate()?;
+    let runtime_id = EntityId::new();
+    let health = tokio::runtime::Builder::new_current_thread().build()?.block_on(
+        crate::runtime_model_health::initial_probe(&shenko_seed::ModelProfile {
+            provider: None, model: None, configured: false, capacity: shenko_seed::ModelCapacity::Blocked,
+        }, successor.clone(), &current.cancel, None))?;
+    current.bind_model_health(health.clone(), runtime_id);
+    assert!(!health.is_eligible(runtime_id));
+    let latest = successor.load_subject(agent)?.1;
+    assert!(shenko_types::authority::is_authority_fenced(&store.reconcile_subject_dispatch_debt(agent, "stale").unwrap_err()));
+    assert!(old.recovery_required().is_some());
+    assert_eq!(successor.load_subject(agent)?.1.record_revision, latest.record_revision);
+    let updated = successor.reconcile_subject_dispatch_debt(agent, "current operator")?;
+    assert_eq!(updated.record_revision, latest.record_revision.next());
+    assert!(current.recovery_required().is_none());
+    assert_eq!(serde_json::to_value(successor.subject_request_attempt(request.request_id)?)?, before);
+    Ok(())
+}
+
+#[test]
 fn model_gate_resumes_sealed_preparing_without_an_inbox_wake() -> Result<()> {
+    resume_sealed_arm(PausePoint::BeforeSubjectArmOrder)
+}
+
+#[test]
+fn model_gate_recovers_chosen_subject_arm_without_an_inbox_wake() -> Result<()> {
+    resume_sealed_arm(PausePoint::AfterSubjectArmOrder)
+}
+
+fn resume_sealed_arm(point: PausePoint) -> Result<()> {
     let (fixture, store, agent) = Fixture::seeded()?;
     let authority = runtime(&fixture.0, &store)?;
-    let (entered, release) = pausing(&store, authority.clone(), PausePoint::BeforeSubjectArmOrder)?;
+    let (entered, release) = pausing(&store, authority.clone(), point)?;
     let (head, original) = store.load_subject(agent)?;
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?.block_on(async {
         let stub = crate::notice_ingress_tests::StubModel::start(Default::default()).await?;
@@ -937,6 +1010,10 @@ fn model_gate_resumes_sealed_preparing_without_an_inbox_wake() -> Result<()> {
             crate::runtime_subject::ModelGate::new(health.clone(), runtime_id)));
         entered.recv_timeout(Duration::from_secs(30)).with_context(||
             format!("did not reach first arm: {:?}", live.subject_blocked()))?;
+        let node = crate::node_sync::open_node(&fixture.0, &store)?;
+        let arm_key = format!("step/{}/request-after/{}", original.step_id, EntityId::nil());
+        let chosen = node.committed_admissions(0)?.into_iter().find(|g| g.admission.conflict_key == arm_key);
+        assert_eq!(chosen.is_some(), matches!(point, PausePoint::AfterSubjectArmOrder));
         *health.eligibility().write() = Default::default();
         release.send(())?;
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -952,6 +1029,15 @@ fn model_gate_resumes_sealed_preparing_without_an_inbox_wake() -> Result<()> {
         let input: serde_json::Value = serde_json::from_slice(&store.cas.read_object(&plan.digest)?)?;
         assert!(store.subject_request_attempts_for_step(agent, original.step_id)?.is_empty());
         assert!(stub.bodies().is_empty());
+        if let Some(grant) = &chosen {
+            assert!(!store.control_admission_applied_here(&grant.admission)?);
+            let envelope: serde_json::Value = serde_json::from_slice(&store.cas.read_object(&grant.admission.payload_ref.digest)?)?;
+            assert_eq!(envelope["action"]["kind"], "subject.request_arm");
+            assert_eq!(envelope["action"]["attempt"]["request_id"], input["request_id"]);
+            assert_eq!(envelope["action"]["attempt"]["attempt_id"], serde_json::json!(grant.admission.attempt_id));
+            assert_eq!(envelope["action"]["attempt"]["input_plan_ref"], serde_json::json!(plan));
+            assert!(authority.recovery_required().is_none() && !authority.cancel.is_cancelled());
+        }
         // No message, controller restart, or operator reconciliation.
         admit()?;
         tokio::time::timeout(Duration::from_secs(30), async {
@@ -959,18 +1045,46 @@ fn model_gate_resumes_sealed_preparing_without_an_inbox_wake() -> Result<()> {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             anyhow::Ok(())
-        }).await.with_context(|| format!("sealed step did not commit: {:?}", live.subject_blocked()))??;
+        }).await.with_context(|| format!("sealed step did not commit: {:?}, chosen={:?}, recovery={:?}, posts={}, attempts={}, errors={:?}",
+            live.subject_blocked(), chosen.as_ref().map(|g| (&g.grant_id, &g.proof["term"])), authority.recovery_required(),
+            stub.bodies().len(), store.subject_request_attempts_for_step(agent, original.step_id).unwrap().len(),
+            store.recent_runtime_errors(agent, 8).unwrap().iter().map(|e| &e.message).collect::<Vec<_>>()))??;
         stop.cancel();
         subject.await??;
         handle.request_stop();
         worker.await?;
-        assert!(!stub.bodies().is_empty());
+        assert_eq!(stub.bodies().len(), 1, "one physical generation before the successor");
         stub.finish().await;
         let attempts = store.subject_request_attempts_for_step(agent, original.step_id)?;
         assert_eq!(attempts.len(), 1);
         assert_eq!(attempts[0].input_plan_ref, plan);
         assert_eq!(serde_json::json!(attempts[0].request_id), input["request_id"]);
         assert_eq!(attempts[0].state, SubjectRequestState::Terminal);
+        if let Some(grant) = chosen {
+            assert_eq!(Some(attempts[0].attempt_id), grant.admission.attempt_id);
+            assert!(store.control_admission_applied_here(&grant.admission)?);
+            let retained = node.committed_admission(&grant.admission)?.unwrap();
+            assert_eq!(retained.grant_id, grant.grant_id);
+            assert_eq!(retained.proof, grant.proof);
+            let mut conflict = grant.admission.clone();
+            conflict.attempt_id = Some(EntityId::new());
+            assert!(matches!(authority.prepare(&conflict), Err(ShenkoError::Other(_))));
+            let envelope: serde_json::Value = serde_json::from_slice(&store.cas.read_object(&grant.admission.payload_ref.digest)?)?;
+            let action = &envelope["action"]["attempt"];
+            assert_eq!(action["payload_digest"], serde_json::to_value(&attempts[0].payload_digest)?);
+            assert_eq!(action["provider_binding_digest"], serde_json::to_value(&attempts[0].provider_binding_digest)?);
+            let receipt = attempts[0].latest_terminal().context("missing original terminal")?;
+            assert_eq!(receipt.outcome["status"], "success");
+            assert_eq!(receipt.outcome["termination"]["kind"], "provider_terminal");
+            let result: serde_json::Value = serde_json::from_slice(&store.cas.read_object(
+                &receipt.result_ref.as_ref().context("missing result")?.digest)?)?;
+            assert_eq!(result["request_id"], input["request_id"]);
+            let (advanced, next) = store.load_subject(agent)?;
+            assert_eq!(advanced.committed_step_id, Some(original.step_id));
+            assert_eq!(next.created_by_step_id, Some(original.step_id));
+            assert_eq!(advanced.branch_id, head.branch_id);
+            assert!(store.deferred_subject_arm(&original).is_none());
+        }
         assert!(authority.recovery_required().is_none() && !authority.cancel.is_cancelled());
         Ok(())
     })

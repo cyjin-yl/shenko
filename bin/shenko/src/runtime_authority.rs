@@ -468,22 +468,28 @@ impl CommitAuthorityProvider for RuntimeAuthority {
         &self,
         grant: Option<&CommitAuthorityGrant>,
     ) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
-        self.acquire_reserved(grant, None)
+        self.acquire_reserved(grant, None, false)
     }
 
     fn acquire_installed(&self, grant: Option<&CommitAuthorityGrant>,
         permit: shenko_types::installation::InstallationPermit,
     ) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
-        self.acquire_reserved(grant, Some(permit))
+        self.acquire_reserved(grant, Some(permit), false)
+    }
+
+    fn acquire_operator_reconciliation(&self, permit: Option<shenko_types::installation::InstallationPermit>)
+        -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+        self.acquire_reserved(None, permit, true)
     }
 }
 
 impl RuntimeAuthority {
     fn acquire_reserved(&self, grant: Option<&CommitAuthorityGrant>,
         permit: Option<shenko_types::installation::InstallationPermit>,
+        operator_reconciliation: bool,
     ) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
         let replay_requested = grant.is_some_and(|grant| grant.replayed);
-        if !replay_requested {
+        if !replay_requested && !operator_reconciliation {
             self.require_model_eligibility()?;
         }
         let path = self.data_dir.join("node");

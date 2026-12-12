@@ -74,7 +74,10 @@ async fn degraded_subject_observes_ingress_and_waits_for_eligibility() -> Result
     store.request_subject_quiesce(agent, request)?;
     advance(Duration::from_millis(300)).await;
     tokio::task::yield_now().await;
-    assert!(live.subject_blocked().unwrap().contains("Requested"));
+    assert!(live.subject_blocked().unwrap().contains("Paused"));
+    let (paused, planned) = store.inspect_paused_subject()?.context("missing paused boundary")?;
+    assert_eq!(paused.next_step_id, planned.step_id);
+    assert!(store.subject_quiesce(request)?.unwrap().boundary_at.is_some());
     store.resume_subject_quiesce(agent, request)?;
     let incoming = InboxEvent { event_id: EntityId::new(), kind: InboxEventKind::Message,
         payload: serde_json::json!({"text":"等待证据期间的消息"}), created_at: chrono::Utc::now(), source: "web_ui".into() };
@@ -94,8 +97,50 @@ async fn degraded_subject_observes_ingress_and_waits_for_eligibility() -> Result
     assert_eq!(store.current_commit_seq()?, before);
     assert_eq!(store.recent_runtime_errors(agent, 100)?.len(), 1);
     assert!(rx.try_recv().is_err() && !supervisor.is_finished());
+    let (head, mut step) = store.load_subject(agent)?;
+    step.input_plan_ref = Some(prepare_fixture_s0(&store, &head, &step));
+    step.state = shenko_types::subject::SubjectStepState::Preparing;
+    let revision = step.record_revision;
+    step.record_revision = revision.next();
+    store.upsert_step(&step, &head, revision)?;
+    let pending = EntityId::new();
+    store.request_subject_quiesce(agent, pending)?;
+    advance(Duration::from_millis(300)).await;
+    tokio::task::yield_now().await;
+    assert!(live.subject_blocked().unwrap().contains("Requested"));
+    assert!(store.subject_quiesce(pending)?.unwrap().boundary_at.is_none());
+    store.resume_subject_quiesce(agent, pending)?;
     cancel.cancel();
     timeout(Duration::from_secs(1), supervisor).await???;
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn degraded_subject_propagates_closed_writer_while_reads_work() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("shenko-gate-writer-{}", EntityId::new()));
+    std::fs::create_dir(&dir)?;
+    let store = Arc::new(open_native_fixture(&dir));
+    let home = shenko_seed::Bootstrap::new(shenko_seed::SeedConfig {
+        data_dir: dir.clone(), ..Default::default()
+    }).prepare(store.ledger.ledger_id())?;
+    let agent = bootstrap_genesis(&store, None, &home.manifest, &shenko_seed::ModelProfile::from_env())?;
+    let mut gate = eligible_gate(&store).await?;
+    let health = gate.health.clone();
+    *health.eligibility().write() = Default::default();
+    let live = shenko_ui::ws::LiveStatus::new();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let waiting = gate.wait_until_eligible(&store, agent, &live, &stop);
+    tokio::pin!(waiting);
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(10), &mut waiting).await.is_err());
+    rusqlite::Connection::open(dir.join("shenko.db"))?.execute_batch(
+        "CREATE TRIGGER deny_probe BEFORE INSERT ON local_model_health BEGIN SELECT RAISE(ABORT,'write failed'); END;")?;
+    assert!(health.retain(shenko_broker::BindingUsability::Available, shenko_node::ModelUsabilitySource::CapabilityProbe,
+        chrono::Utc::now(), &"unwritable probe").is_err());
+    assert!(!store.ledger.writer_is_open());
+    store.load_subject(agent)?;
+    let error = tokio::time::timeout(std::time::Duration::from_secs(1), waiting).await?.unwrap_err();
+    assert!(matches!(error, shenko_types::error::ShenkoError::Storage(_)));
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
@@ -1028,14 +1073,10 @@ async fn native_printf_result_survives_real_process_reopen() {
     host_stop.request();
     let startup_cancel = tokio_util::sync::CancellationToken::new();
     let before_admission = serde_json::to_value(store.external_task(settling_task).unwrap()).unwrap();
-    let gate = eligible_gate(&store).await.unwrap();
-    let denied = crate::runtime_consumers::RuntimeConsumers::spawn(
-        &store, &native, agent, Some(closed_inbox.sender()), &dir,
-        crate::runtime_consumers::ConsumerControl { runtime: &startup_cancel,
-            consumers: &tokio_util::sync::CancellationToken::new(), host: &host_stop, gate: &gate },
-    );
-    let rejected = denied.is_none();
-    if let Some(consumers) = denied { consumers.stop().await.unwrap(); }
+    let mut state = crate::runtime_lifecycle::RuntimeState { host_stop, ..Default::default() };
+    let rejected = crate::runtime_consumers::RuntimeConsumers::start_replication(
+        &mut state, &store, &dir, &startup_cancel, EntityId::new(), agent).unwrap().is_none();
+    if let Some(consumers) = state.consumers.take() { consumers.stop().await.unwrap(); }
     assert!(rejected, "a stopped host started its native/replication consumers");
     assert!(!startup_cancel.is_cancelled(), "host stop was inferred from a runtime failure token");
     assert_eq!(serde_json::to_value(store.external_task(settling_task).unwrap()).unwrap(), before_admission);

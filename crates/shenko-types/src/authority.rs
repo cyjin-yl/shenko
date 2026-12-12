@@ -126,6 +126,17 @@ pub trait CommitAuthorityProvider: Send + Sync {
     fn acquire(&self, grant: Option<&CommitAuthorityGrant>)
         -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError>;
 
+    /// Reserve the current writer for the operator's DispatchLost receipt.
+    /// An adapter may omit its model check only. The Store checks this stamp
+    /// and incarnation inside the receipt transaction just like any other write.
+    fn acquire_operator_reconciliation(&self, permit: Option<crate::installation::InstallationPermit>)
+        -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+        match permit {
+            Some(permit) => self.acquire_installed(None, permit),
+            None => self.acquire(None),
+        }
+    }
+
     /// Transfer the original physical permit into the source guard. An
     /// installed provider with its own database must override this method and
     /// borrow the permit for initialization/reservation, never reacquire it.

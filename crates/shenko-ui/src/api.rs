@@ -2067,9 +2067,10 @@ mod file_boundary_tests {
 
             // 3. Only existing lost-dispatch debt is operator-reconcilable.
             use shenko_types::{authority::*, error::ShenkoError};
-            struct Gate(std::sync::atomic::AtomicBool);
-            impl CommitAuthorityGuard for Gate {
-                fn stamp(&self) -> Option<&CommitAuthorityStamp> { None }
+            struct Gate(CommitAuthorityStamp, std::sync::atomic::AtomicBool);
+            struct Reserved(CommitAuthorityStamp);
+            impl CommitAuthorityGuard for Reserved {
+                fn stamp(&self) -> Option<&CommitAuthorityStamp> { Some(&self.0) }
             }
             impl CommitAuthorityProvider for Gate {
                 fn source_id(&self) -> &str { "reconcile fixture" }
@@ -2077,13 +2078,24 @@ mod file_boundary_tests {
                     Err(model_evidence_fenced("offline"))
                 }
                 fn acquire(&self, _: Option<&CommitAuthorityGrant>) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
-                    if self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    if self.1.load(std::sync::atomic::Ordering::SeqCst) {
                         return Err(model_evidence_fenced("offline"));
                     }
-                    Ok(Box::new(Self(Default::default())))
+                    Ok(Box::new(Reserved(self.0.clone())))
+                }
+                fn acquire_operator_reconciliation(&self, _: Option<shenko_types::installation::InstallationPermit>)
+                    -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+                    Ok(Box::new(Reserved(self.0.clone())))
                 }
             }
-            store.attach_commit_authority(Arc::new(Gate(Default::default())))?;
+            let head = store.load_subject(agent)?.0;
+            let gate = Arc::new(Gate(CommitAuthorityStamp {
+                source_id: "reconcile fixture".into(), holder_id: EntityId::new(), subject_id: agent,
+                branch_id: head.branch_id.clone(), revision: shenko_types::object::Digest::blake3(b"fixture"),
+            }, Default::default()));
+            store.attach_commit_authority(gate.clone())?;
+            store.activate_runtime_authority(&head)?;
+            gate.1.store(true, std::sync::atomic::Ordering::SeqCst);
             let (head, mut step) = store.load_subject(agent)?;
             let original_req = EntityId::new();
             let plan_ref = store

@@ -24,6 +24,7 @@ impl ModelGate {
 
     pub(crate) async fn wait_until_eligible(&mut self, store: &Store, agent: EntityId,
         live: &shenko_ui::ws::LiveStatus, cancel: &CancellationToken) -> Result<(), ShenkoError> {
+        check_writer(store)?;
         let Some(mut facts) = self.health.refusal(self.runtime) else { return Ok(()); };
         let mut fingerprint = recovery_fingerprint(store, agent)?;
         let mut observed_changes = 0_u64;
@@ -36,8 +37,22 @@ impl ModelGate {
         loop {
             let now = Instant::now();
             if now >= diagnostic { checks += 1; }
-            let (_, step) = store.load_subject(agent)?;
-            let pause = store.open_subject_quiesce(agent)?.map(|p| p.state);
+            use shenko_store::runtime_boundary::SubjectQuiesceState;
+            use shenko_types::subject::{SubjectMode, SubjectStepState};
+            let (head, step) = store.load_subject(agent)?;
+            let mut pause = store.open_subject_quiesce(agent)?.map(|p| p.state);
+            if pause == Some(SubjectQuiesceState::Requested) && head.mode == SubjectMode::Active
+                && step.state == SubjectStepState::Planned {
+                match store.pause_subject_at_boundary(&head) {
+                    Ok(Some(_)) => pause = Some(SubjectQuiesceState::Paused),
+                    Ok(None) => pause = store.open_subject_quiesce(agent)?.map(|p| p.state),
+                    Err(ShenkoError::Conflict(_)) if recovery_fingerprint(store, agent)? != fingerprint => {
+                        fingerprint = recovery_fingerprint(store, agent)?;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             let reason = format!("模型缺少当前可用证据，不能发起新工作。仍接收消息，可用 CLI pause/resume。资格恢复后自动继续，只有既有 DispatchLost 债务可人工对账。步骤 {}，修订 {}，暂停请求 {pause:?}，已观察到 {observed_changes} 次持久状态变化，十分钟复查 {checks} 次。{facts}", step.step_no, step.record_revision.0);
             live.set_subject_blocked(Some(reason.clone()));
             if entry && self.last_journal.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(60)) {
@@ -64,6 +79,7 @@ impl ModelGate {
                     _ = poll.tick() => false,
                     _ = self.health.wait_for_change() => true,
                 };
+                check_writer(store)?;
                 if self.health.is_eligible(self.runtime) {
                     live.set_subject_blocked(None);
                     return Ok(());
@@ -90,6 +106,13 @@ impl ModelGate {
             }
         }
     }
+}
+
+fn check_writer(store: &Store) -> Result<(), ShenkoError> {
+    if !store.ledger.writer_is_open() {
+        return Err(ShenkoError::storage("Store writer closed while waiting for model evidence"));
+    }
+    Ok(())
 }
 
 fn recovery_fingerprint(store: &Store, agent: EntityId) -> Result<Vec<u8>, ShenkoError> {
@@ -178,7 +201,8 @@ pub(crate) async fn supervise(
         }
         // A cancelled, never-dispatched receipt can surface as Other here.
         // Eligibility, not the shape of the last error, decides whether to park.
-        if !gate.health.is_eligible(gate.runtime) { continue; }
+        if shenko_types::authority::is_model_evidence_fenced(&error)
+            || !gate.health.is_eligible(gate.runtime) { continue; }
         // A late original may have arrived between the failed reader and this
         // supervisor. Give that exact new fact one recovery pass; never loop
         // on the same result or mistake a timer for replay permission.
