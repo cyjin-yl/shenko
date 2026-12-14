@@ -345,61 +345,63 @@ mod tests {
     }
 
     #[test]
-    fn projection_preserves_divergent_candidates_and_retries_exact_bytes() {
+    fn projection_preserves_divergent_candidates_and_retries_exact_bytes() -> Result<()> {
         let root = native_root("candidate");
-        let store = Store::open(root.join("ledger.db"), root.join("cas")).unwrap();
+        let store = Store::open(root.join("ledger.db"), root.join("cas"))?;
         let agent = EntityId::new();
-        let git = GitKnowledgeStore::open(root.join("knowledge")).unwrap();
+        let git = GitKnowledgeStore::open(root.join("knowledge"))?;
         let entry = MemoryEntry::new(agent, "original memory");
-        store.insert_memory_entry(&entry).unwrap();
-        assert_eq!(git.sync_pending(&store, agent).unwrap(), 1);
-        let old_head = git.head_commit().unwrap();
+        store.insert_memory_entry(&entry)?;
+        assert_eq!(git.sync_pending(&store, agent)?, 1);
+        let old_head = git.head_commit()?;
         let path = git.entry_path(&entry);
         let absolute = git.root.join(&path);
-        let old_bytes = std::fs::read(&absolute).unwrap();
-        let conn = rusqlite::Connection::open(root.join("ledger.db")).unwrap();
+        let old_bytes = std::fs::read(&absolute)?;
+        let conn = rusqlite::Connection::open(root.join("ledger.db"))?;
         conn.execute("UPDATE memory_entries SET content='next memory',record_revision=record_revision+1 WHERE entry_id=?1",
-            [entry.entry_id.to_string()]).unwrap();
-        let current = store.memory_entry(entry.entry_id).unwrap().unwrap();
+            [entry.entry_id.to_string()])?;
+        let current = store.memory_entry(entry.entry_id)?.context("updated memory entry missing")?;
         let desired = render_entry(&current);
 
         // An outside edit is neither the previous projection nor the exact
         // candidate for this revision. Do not change the file or acknowledge it.
-        std::fs::write(&absolute, b"uncommitted candidate\n").unwrap();
+        std::fs::write(&absolute, b"uncommitted candidate\n")?;
         assert!(git.sync_pending(&store, agent).is_err());
-        assert_eq!(std::fs::read(&absolute).unwrap(), b"uncommitted candidate\n");
-        assert_eq!(git.head_commit().unwrap(), old_head);
-        assert_eq!(store.pending_memory_git_page(agent, None, 10).unwrap().len(), 1);
+        assert_eq!(std::fs::read(&absolute)?.as_slice(), b"uncommitted candidate\n");
+        assert_eq!(git.head_commit()?, old_head);
+        assert_eq!(store.pending_memory_git_page(agent, None, 10)?.len(), 1);
 
         // Even an exact worktree must not discard a different staged candidate.
-        git.run_git(&["add", "--", &path]).unwrap();
-        std::fs::write(&absolute, &desired).unwrap();
+        git.run_git(&["add", "--", &path])?;
+        std::fs::write(&absolute, &desired)?;
         assert!(git.sync_pending(&store, agent).is_err());
-        assert_eq!(git.run_git_bytes(&["show", &format!(":{path}")]).unwrap(), b"uncommitted candidate\n");
-        assert_eq!(std::fs::read(&absolute).unwrap(), desired.as_bytes());
-        assert_eq!(git.head_commit().unwrap(), old_head);
+        assert_eq!(git.run_git_bytes(&["show", &format!(":{path}")])?.as_slice(), b"uncommitted candidate\n");
+        assert_eq!(std::fs::read(&absolute)?.as_slice(), desired.as_bytes());
+        assert_eq!(git.head_commit()?, old_head);
 
         // Once the fixture restores the old committed index, the exact
         // worktree bytes represent a retry of the already committed memory.
-        git.run_git(&["reset", "--quiet", "HEAD", "--", &path]).unwrap();
-        assert_eq!(git.run_git_bytes(&["show", &format!(":{path}")]).unwrap(), old_bytes);
-        assert_eq!(git.sync_pending(&store, agent).unwrap(), 1);
-        assert_eq!(git.run_git_bytes(&["show", &format!("HEAD:{path}")]).unwrap(), desired.as_bytes());
-        assert!(store.pending_memory_git_page(agent, None, 10).unwrap().is_empty());
+        git.run_git(&["reset", "--quiet", "HEAD", "--", &path])?;
+        assert_eq!(git.run_git_bytes(&["show", &format!(":{path}")])?, old_bytes);
+        assert_eq!(git.sync_pending(&store, agent)?, 1);
+        assert_eq!(git.run_git_bytes(&["show", &format!("HEAD:{path}")])?.as_slice(), desired.as_bytes());
+        assert!(store.pending_memory_git_page(agent, None, 10)?.is_empty());
 
         // A new path must not overwrite a pre-existing untracked file.
         let other = MemoryEntry::new(agent, "new document");
-        store.insert_memory_entry(&other).unwrap();
+        store.insert_memory_entry(&other)?;
         let other_path = git.entry_path(&other);
         let other_absolute = git.root.join(&other_path);
-        std::fs::create_dir_all(other_absolute.parent().unwrap()).unwrap();
-        std::fs::write(&other_absolute, b"untracked candidate\n").unwrap();
+        std::fs::create_dir_all(other_absolute.parent().context("missing projection parent")?)?;
+        std::fs::write(&other_absolute, b"untracked candidate\n")?;
         assert!(git.sync_pending(&store, agent).is_err());
-        assert_eq!(std::fs::read(&other_absolute).unwrap(), b"untracked candidate\n");
-        std::fs::write(&other_absolute, render_entry(&other)).unwrap();
-        git.run_git(&["add", "--", &other_path]).unwrap();
-        assert_eq!(git.sync_pending(&store, agent).unwrap(), 1);
-        assert!(store.pending_memory_git_page(agent, None, 10).unwrap().is_empty());
+        assert_eq!(std::fs::read(&other_absolute)?.as_slice(), b"untracked candidate\n");
+        let other = store.memory_entry(other.entry_id)?.context("new memory entry missing")?;
+        std::fs::write(&other_absolute, render_entry(&other))?;
+        git.run_git(&["add", "--", &other_path])?;
+        assert_eq!(git.sync_pending(&store, agent)?, 1);
+        assert!(store.pending_memory_git_page(agent, None, 10)?.is_empty());
+        Ok(())
     }
 
     #[test]
