@@ -2212,8 +2212,10 @@ mod tests {
         }
 
         // An owned provider future really panics after dispatch. Its original
-        // receipt must still reach Unknown, keep C charged and let the runner
-        // join, without admitting the pending request behind it.
+        // receipt must still reach Unknown and keep C charged, but the
+        // retained unknown charge no longer occupies the dispatch slot: the
+        // pending request behind it is admitted and dispatched instead of
+        // waiting forever for reconciliation that may never arrive.
         let (provider, mut starts) = ControlledProvider::new();
         provider.panic_next.store(true, Ordering::SeqCst);
         let (broker, handle) = Broker::with_runtime(provider.clone(), scheduling_domain(AdmissionController::new(1))).unwrap();
@@ -2233,7 +2235,7 @@ mod tests {
             provider_binding: handle.binding().clone(), priority: InferencePriority::Subject,
             epoch: ControllerEpoch(1), payload: payload.clone(), result_tx,
         }, receipt.clone()).unwrap();
-        let (_, mut pending_rx) = submit(&handle, InferencePriority::Low);
+        let (pending_request_id, mut pending_rx) = submit(&handle, InferencePriority::Low);
         let run = tokio::spawn(broker.run());
         assert_eq!(ControlledProvider::next_start(&mut starts).await.0, request_id);
         provider.gate.add_permits(1);
@@ -2242,16 +2244,17 @@ mod tests {
         assert_eq!(unknown.status, InferenceStatus::Failed);
         assert_eq!(unknown.termination.kind, TerminationKind::Unknown);
         assert!(unknown.effective.matches_seal(handle.binding(), &payload));
-        assert_eq!(provider.active.load(Ordering::SeqCst), 0, "provider future must unwind its real local owner");
+        // The pending request is admitted behind the retained debt; its
+        // dispatch also proves the panicked future unwound and returned its
+        // gate permit.
+        assert_eq!(ControlledProvider::next_start(&mut starts).await.0, pending_request_id);
+        provider.gate.add_permits(1);
+        assert_eq!(pending_rx.await.unwrap().status, InferenceStatus::Success);
         assert_eq!(handle.active_count(), 1, "panic does not release remote debt");
-        assert!(matches!(pending_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
         handle.request_stop();
-        let cancelled = tokio::time::timeout(Duration::from_secs(2), pending_rx).await.unwrap().unwrap();
-        assert_eq!(cancelled.status, InferenceStatus::Cancelled);
-        assert_eq!(cancelled.termination.kind, TerminationKind::NeverDispatched);
         tokio::time::timeout(Duration::from_secs(2), run).await.unwrap().unwrap();
         assert_eq!(provider.active.load(Ordering::SeqCst), 0);
-        assert_eq!(handle.active_count(), 1);
+        assert_eq!(handle.active_count(), 1, "the unknown debt charge survives the run");
         assert!(starts.try_recv().is_err(), "no queued send or replay may follow the panic");
         let recorded = receipt.results.lock().unwrap();
         assert_eq!(recorded.len(), 1);

@@ -35,6 +35,13 @@ pub struct CapacitySnapshot {
 #[derive(Clone)]
 pub struct AdmissionController {
     active: Arc<AtomicU64>,
+    /// Retained unknown-outcome charges inside `active`. They no longer
+    /// occupy an admission slot: the dispatch gate excludes them, so a debt
+    /// whose original receipt is sealed `Unknown` on a shared engine — where
+    /// in-flight requests from other clients never let the idle-evidence
+    /// probe report zero — cannot wedge the domain forever. Mirrors the
+    /// domain's quarantine ledger, which pushes and reconciles it 1:1.
+    unknown: Arc<AtomicU64>,
     max: u64,
     provenance: CapacityProvenance,
 }
@@ -51,6 +58,7 @@ impl AdmissionController {
     pub(crate) fn with_provenance(max: u64, provenance: CapacityProvenance) -> Self {
         Self {
             active: Arc::new(AtomicU64::new(0)),
+            unknown: Arc::new(AtomicU64::new(0)),
             max,
             provenance,
         }
@@ -59,7 +67,9 @@ impl AdmissionController {
     pub fn try_admit(&self) -> Option<AdmissionGuard> {
         self.active
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-                (current < self.admission_limit()).then_some(current + 1)
+                let worker_occupied =
+                    current.saturating_sub(self.unknown.load(Ordering::SeqCst));
+                (worker_occupied < self.admission_limit()).then_some(current + 1)
             })
             .ok()
             .map(|_| AdmissionGuard {
@@ -69,14 +79,34 @@ impl AdmissionController {
     }
 
     /// An armed request recovered without terminal evidence is already debt,
-    /// not a new admission. It may exceed the configured cap and blocks new
-    /// work until the original request is reconciled.
+    /// not a new admission. The retained charge may exceed the configured
+    /// cap, but it does not occupy a dispatch slot: new work proceeds while
+    /// the debt awaits reconciliation or engine-idle evidence.
     pub(crate) fn recover_unknown(&self) -> AdmissionGuard {
         self.active.fetch_add(1, Ordering::SeqCst);
         AdmissionGuard {
             counter: Arc::clone(&self.active),
             released: false,
         }
+    }
+
+    /// Mirror one push of the domain's quarantine ledger so the gate can
+    /// exclude unknown charges without reading the ledger itself.
+    pub(crate) fn quarantine_charge(&self) {
+        self.unknown.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Mirror one removal of the domain's quarantine ledger.
+    pub(crate) fn release_charge(&self) {
+        self.unknown
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                Some(current.saturating_sub(1))
+            })
+            .ok();
+    }
+
+    pub(crate) fn unknown_count(&self) -> u64 {
+        self.unknown.load(Ordering::SeqCst)
     }
 
     pub fn active_count(&self) -> u64 {

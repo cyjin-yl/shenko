@@ -326,12 +326,13 @@ impl ResourceDomain {
     ///   engine: dispatched requests plus unknown-outcome charges whose guard
     ///   `finish` retained. The `AdmissionGuard`'s drop semantics keep an
     ///   unreleased charge counted here.
-    /// - `unknown_charged` is the quarantined unknown debt. In the dispatch
-    ///   path it is a subset of `active` — the retained guard already holds
-    ///   the unit — so it is never deducted a second time. A caller that
-    ///   quarantines without holding a charge still counts against the
-    ///   budget: `occupied` is `max(active, unknown_charged)` so an orphaned
-    ///   debt cannot be double-counted nor silently freed.
+    /// - `unknown_charged` is the quarantined unknown debt, reported for
+    ///   diagnostics and the handoff snapshot. Its retained charge is a
+    ///   subset of `active`, but the dispatch gate excludes it from
+    ///   occupancy (`occupied = active - unknown charges`): a sealed
+    ///   `Unknown` receipt on a shared engine never satisfies the
+    ///   idle-evidence release, and letting the debt occupy a slot would
+    ///   wedge the domain until the debt is reconciled.
     /// - `external_enforceable` is the units reserved by external clients under
     ///   an enforceable reservation; they are deducted from C before any local
     ///   dispatch.
@@ -347,7 +348,7 @@ impl ResourceDomain {
         let unknown_charged = self.debt.read().len() as u64;
         let external_enforceable = self.external_reserved_units();
         let external_advisory = self.external_advisory_units();
-        let occupied = active.max(unknown_charged);
+        let occupied = active.saturating_sub(self.admission.unknown_count());
         let available = configured
             .map(|_| admission_limit.saturating_sub(occupied).saturating_sub(external_enforceable));
         ComputeBudget {
@@ -374,8 +375,11 @@ impl ResourceDomain {
         let capacity = self.admission.admission_limit();
         let external_enforceable = self.external_reserved_units();
         let active = self.admission.active_count();
-        let unknown_charged = self.debt.read().len() as u64;
-        let occupied = active.max(unknown_charged);
+        // Unknown-outcome debts keep their retained charge but no longer
+        // occupy a dispatch slot: the step already re-issued the request and
+        // the debt is released by reconciliation or engine-idle evidence,
+        // neither of which may ever arrive on a busy shared engine.
+        let occupied = active.saturating_sub(self.admission.unknown_count());
         if occupied.saturating_add(external_enforceable) >= capacity {
             return None;
         }
@@ -411,8 +415,9 @@ impl ResourceDomain {
     }
 
     /// Recover one armed request whose remote outcome is unknown as a retained
-    /// charge. It may exceed the configured cap and blocks new work until the
-    /// original request is reconciled.
+    /// charge. It may exceed the configured cap, but it does not occupy a
+    /// dispatch slot: new work proceeds while the debt awaits reconciliation
+    /// or engine-idle evidence.
     pub fn recover_unknown(&self) -> AdmissionGuard {
         self.admission.recover_unknown()
     }
@@ -437,13 +442,15 @@ impl ResourceDomain {
         })
     }
 
-    /// Quarantine one unknown outcome. Its capacity stays occupied.
+    /// Quarantine one unknown outcome. Its capacity stays occupied by the
+    /// retained guard, but it no longer blocks new admissions.
     pub fn quarantine(&self, request_id: EntityId, admitted_at_ms: i64, reason: impl Into<String>) {
         let mut debt = self.debt.write();
         if debt.iter().any(|entry| entry.request_id == request_id) {
             return;
         }
         debt.push(UnknownDebt { request_id, admitted_at_ms, reason: reason.into() });
+        self.admission.quarantine_charge();
     }
 
     /// Reconcile one quarantined debt against its original receipt. The
@@ -453,7 +460,11 @@ impl ResourceDomain {
         let mut debt = self.debt.write();
         let before = debt.len();
         debt.retain(|entry| entry.request_id != request_id);
-        debt.len() != before
+        let removed = debt.len() != before;
+        if removed {
+            self.admission.release_charge();
+        }
+        removed
     }
 
     /// The compute capacity that is actually available now: the same
@@ -1024,7 +1035,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_debt_is_reported_once_and_never_deducted_twice() {
+    fn unknown_debt_is_reported_but_never_occupies_a_slot() {
         let domain = domain("domain-a", "engine-a", Some("inc-1"), 2);
         let guard = domain.try_admit().expect("slot admits");
         // Quarantine the request while its guard is still held — exactly what
@@ -1033,10 +1044,11 @@ mod tests {
         let budget = domain.compute_budget();
         assert_eq!(budget.active, 1);
         assert_eq!(budget.unknown_charged, 1);
-        // The unknown charge is inside `active`; it must not be deducted a
-        // second time, so available is 1, not 0.
-        assert_eq!(budget.available, Some(1));
-        assert_eq!(domain.effective_compute_capacity().value, Some(1));
+        // The unknown charge stays visible in the ledger but no longer
+        // occupies a dispatch slot: both configured slots remain available
+        // while the debt is retained.
+        assert_eq!(budget.available, Some(2));
+        assert_eq!(domain.effective_compute_capacity().value, Some(2));
         assert!(domain.try_admit().is_some());
         drop(guard);
     }
