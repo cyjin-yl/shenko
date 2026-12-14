@@ -148,6 +148,7 @@
 - **记忆（shenko-memory：MemoryStore、intent 链、search）** — 已接线（`MemoryHandler` 与 `MemoryWorkerPlugin` 安装在共享运行库；worker 使用 `GitKnowledgeStore` 消费已提交 intent，接受意图与完成记忆分别记账）
   - [§12](specs/memory.md#spec-12)
   - docs/specs/memory.md
+- **文档化默认记忆与全麻式维护（决定 0014）** — 目标，未实现/未验收；现行 `GitKnowledgeStore::entry_path` 为 `knowledge/{scope}/{kind}/{entry_id}.md`，`sync_entry_locked` 从 entry 单向写 Git。`MemoryBackend`、原始 Store/CAS、受管目录/提交、身份版本及 pause/交接是复用基础，不证明主题文档编辑、迁移、维护排他或只读阅读体验已成立。须按 [DOCMEM-01–08](specs/memory.md#document-first-memory-20261214) 交付；[维护](specs/self-update.md#cognitive-maintenance-20261214)、[界面](specs/web-interface.md#cognitive-files-20261214) 与 [上下文](specs/context-policies.md#document-memory-context-20261214) 独立核验。
 
 - **研究 / PMA** — 部分已接线（`research_handlers` 安装研究 epoch、candidate、bank 与 retention 原生操作；`MemoryInterventionPlugin` 装配模型驱动的记忆干预。完整研究效果与真实模型成效仍看各自证据）
   - [§14](specs/research-memory.md#spec-14)、[§12.4](specs/memory.md#spec-12-4)
