@@ -102,7 +102,7 @@ impl GitKnowledgeStore {
         let status = self.run_git(&["status", "--porcelain", "--", &path])?;
         if status.trim().is_empty() {
             let head = self.head_commit()?;
-            ensure!(self.run_git_bytes(&["show", &format!("{head}:{path}")])? == body.as_bytes(), "Git HEAD does not contain projected memory bytes");
+            ensure!(self.run_git_bytes(&["show", &format!("{head}:{path}")])?.as_slice() == body.as_bytes(), "Git HEAD does not contain projected memory bytes");
             return Ok((head, path));
         }
         let message = format!(
@@ -124,7 +124,7 @@ impl GitKnowledgeStore {
             &path,
         ])?;
         let commit = self.head_commit()?;
-        ensure!(self.run_git_bytes(&["show", &format!("{commit}:{path}")])? == body.as_bytes(), "Git commit does not contain projected memory bytes");
+        ensure!(self.run_git_bytes(&["show", &format!("{commit}:{path}")])?.as_slice() == body.as_bytes(), "Git commit does not contain projected memory bytes");
         Ok((commit, path))
     }
 
