@@ -369,6 +369,12 @@ mod tests {
         assert!(git.sync_pending(&store, agent).is_err());
         assert_eq!(std::fs::read(&absolute)?.as_slice(), b"uncommitted candidate\n");
         assert_eq!(git.head_commit()?, old_head);
+        // Immediately after the failure the revision sits behind its retry
+        // backoff; age the backoff to prove the work was retained for retry,
+        // not acknowledged.
+        assert_eq!(store.pending_memory_git_page(agent, None, 10)?.len(), 0);
+        conn.execute("UPDATE memory_git_ack SET last_attempt_ms=last_attempt_ms-60000 WHERE entry_id=?1 AND state='failed'",
+            [entry.entry_id.to_string()])?;
         assert_eq!(store.pending_memory_git_page(agent, None, 10)?.len(), 1);
 
         // Even an exact worktree must not discard a different staged candidate.
@@ -383,6 +389,8 @@ mod tests {
         // worktree bytes represent a retry of the already committed memory.
         git.run_git(&["reset", "--quiet", "HEAD", "--", &path])?;
         assert_eq!(git.run_git_bytes(&["show", &format!(":{path}")])?, old_bytes);
+        conn.execute("UPDATE memory_git_ack SET last_attempt_ms=last_attempt_ms-60000 WHERE entry_id=?1 AND state='failed'",
+            [entry.entry_id.to_string()])?;
         assert_eq!(git.sync_pending(&store, agent)?, 1);
         assert_eq!(git.run_git_bytes(&["show", &format!("HEAD:{path}")])?.as_slice(), desired.as_bytes());
         assert!(store.pending_memory_git_page(agent, None, 10)?.is_empty());
@@ -399,6 +407,8 @@ mod tests {
         let other = store.memory_entry(other.entry_id)?.context("new memory entry missing")?;
         std::fs::write(&other_absolute, render_entry(&other))?;
         git.run_git(&["add", "--", &other_path])?;
+        conn.execute("UPDATE memory_git_ack SET last_attempt_ms=last_attempt_ms-60000 WHERE entry_id=?1 AND state='failed'",
+            [other.entry_id.to_string()])?;
         assert_eq!(git.sync_pending(&store, agent)?, 1);
         assert!(store.pending_memory_git_page(agent, None, 10)?.is_empty());
         Ok(())
