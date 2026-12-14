@@ -10,6 +10,8 @@
 
 ## 当前入口
 
+- [决定 0014：文档化记忆、主体自主整理与全麻式维护（2026-12-14）](decisions/0014-document-first-memory-2026-12-14.md)；[记忆目标合同](specs/memory.md#document-first-memory-20261214)、[维护边界](specs/self-update.md#cognitive-maintenance-20261214)、[只读家园](specs/web-interface.md#cognitive-files-20261214)。所有者日常只读，主体自行维护；新目标尚未运行验收。
+
 - [内核合同](specs/kernel.md)：先读这一份。九条不变量，每条带意图、前提、可观察效果、灵活边界、失效条件、来源，以及当前实现状态。
 - [内核九条与参考插件](decisions/0007-kernel-and-reference-plugins-2026-11-11.md)：上述合同的来源与边界。
 - [内核收敛计划](development/kernel-convergence.md)：代码向内核合同收敛的步骤；[依赖边界基线](state/kernel-boundary.json)由 `scripts/check_kernel_boundary.py` 检查，只查结构。

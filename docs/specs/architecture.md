@@ -102,7 +102,9 @@ Store 只保存通用 publication/task/operation 事实。平台 action、参数
 
 记忆 intent 的操作种类与知识的开放 kind 分开。save、correct、forget、recall 进入同一可恢复提交链，带来源、scope、base revision 和幂等身份。纠正留下关系与旧证据；语义遗忘保留单调 tombstone；真实 erase 和 archive_move 各自遵守 SPEC 的授权、闭包及回读合同。检索结果保持 source、时间、范围、supersession、删除和可信状态，并能读取实际命中位置。
 
-Git 记忆由有限 worker 维护可解释的文本和对象引用，SQLite 原始日志不每轮塞进 Git。可替换 backend 统一 retain/recall/reflect/update/forget/flush/health；存储机制不决定什么人生经历值得记住。
+现有 Git 记忆由有限 worker 维护可解释的文本和对象引用，SQLite 原始日志不每轮塞进 Git。可替换 backend 统一 retain/recall/reflect/update/forget/flush/health；存储机制不决定什么人生经历值得记住。
+
+[2026-12-14 新默认](memory.md#document-first-memory-20261214)以主体可自行组织的主题 Markdown 文档为记忆工作面，文件编辑是正式语义记忆更新的候选输入；单一已提交文档版本与原始事实台账仍可恢复、可核对。旧 entry 结构不作为强制组织，也不保留第二套可写知识源。所有者日常只能读；[全麻式维护](self-update.md#cognitive-maintenance-20261214)是外部直接改动的极端例外，须先证明相关 writer 已交权，修改留独立事实，苏醒后主体知情。这是参考插件目标，不新增内核不变量或人类日常审批。
 
 research reset 重建的是某个研究 worker 的可见 session/候选工作区，保留可复现的最佳 artifact、评分、约束、资源和效果事实，不重置主体身份、不清除失败证据，也不重新投影所有失败叙事。PMA 提供带出处的 silent/reminder 决定，而不是接管主体的第二条无限循环。
 

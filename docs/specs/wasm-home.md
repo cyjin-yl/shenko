@@ -189,3 +189,10 @@ BoxLite 作为完整 Linux microVM 的可选 RuntimeProvider 候选列入 [§34]
 `SeedConfig.recovery_max_closure_attempts` 限制一次恢复最多尝试的检查点数量，默认 2，允许 1..=8。存在有效未完成 restore intent 时先续用同一闭包；否则从发布日志最新条目向前尝试，校验失败才选择更早的 last-known-good。每次成功回执记录实际选择 `Latest`、`LastKnownGood` 或 `Resumed`、checkpoint、safety、head 与写入数量。
 
 没有可用闭包或达到尝试上限时进入 factory：原 manifest、`home` 与 `memory` 被重命名保留到 `home-checkpoints/factory-backups/<id>/`，随后真实 seed 重新生成可启动家园并发布新闭包。不可用或无法解析的未完成 intent 被保留到 `home-checkpoints/abandoned-restores/` 并附原因。每次 checkpoint/factory 恢复追加到 `home-checkpoints/recovery-receipts.jsonl`，记录实际选择与失败阶段；factory 回执保留备份路径。任何无法读取的原始事实仍是不可读，不因新家园存在而伪造恢复。
+
+<a id="cognitive-home-20261214"></a>
+## 默认认知文件工作面（2026-12-14）
+
+`/memory` 继续与实际安装绑定，默认提供 [主体维护的文档树](memory.md#document-first-memory-20261214)。在普通文件视图中可将身份文件（如 `/home/SOUL.md`，若安装提供）、记忆入口、目录、已安装技能与普通工作区组成可理解的家园视图；各自实际挂载、能力、版本与事实权威保持独立，不虚构宿主根或复制出第二套可写认知。目录树和名称由主体组织，首启种子不强制固定分类。
+
+主体编辑使用已有受管目录/文件能力和记忆提交边界，候选工作副本的普通写入不是正式认知发布。现有直接 RW /memory 是当前实现，不证明已具备版本化文档提交；迁移必须隔离直接可写副本与已提交版本，验证 preopen、目录句柄、COW 或等价原子树发布，不能允许裸文件变化绕过正式权威。普通 owner 即使浏览了 RW guest mount，也只有读权；极端维护复用 [维护权威](self-update.md#cognitive-maintenance-20261214)，不扩大所有者对其它挂载、节点、网络根的访问。普通外部文件或未经验证的 Git 修改不自动成为当前认知。检查点、复制和恢复保留实际文档树、原件、未提交候选及来源；恢复不能因缺文件而重新 seed 覆盖既有记忆。
