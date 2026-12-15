@@ -343,6 +343,24 @@ pub(super) const TABLES: &[TableSpec] = &[
         kind: RowKind::Verbatim,
     },
     TableSpec {
+        // The search index travels with the documents it was built from, so a
+        // recovering store can search the knowledge it just restored instead
+        // of waiting for a rebuild nobody schedules.
+        name: "memory_document_index",
+        key: &["document_id"],
+        columns: &[
+            "document_id",
+            "agent_id",
+            "path",
+            "revision",
+            "digest",
+            "retired",
+            "body",
+        ],
+        local_seq: None,
+        kind: RowKind::Verbatim,
+    },
+    TableSpec {
         name: "memory_document_tree",
         key: &["singleton"],
         columns: &["singleton", "head_commit", "tree_revision", "updated_at_ms"],

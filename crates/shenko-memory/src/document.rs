@@ -32,6 +32,7 @@
 //! supersession chains and original bytes are untouched here; migration is
 //! one-way and journaled in the store, and a forgotten entry migrates as a
 //! retired version of itself.
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -312,6 +313,7 @@ impl MemoryDocumentStore {
                     base_revision: record.revision,
                     base_digest: Some(record.digest),
                     base_path: None,
+                    base_occupant: Some(record.document_id.to_string()),
                     content_digest: None,
                     retires: !moved,
                 });
@@ -389,12 +391,17 @@ impl MemoryDocumentStore {
             identities.push(document_id);
             let final_bytes = with_document_id(bytes, document_id);
             let final_digest = self.seal_candidate(&change.path, &final_bytes)?;
+            // The occupant of this path at admission, including none: a
+            // candidate that created a document at a vacant path must not
+            // later adopt whatever another publication put there.
+            let occupant = at_path.as_ref().map(|record| record.document_id.to_string());
             resolved.push(shenko_store::MemoryDocumentResolvedChange {
                 path: change.path.clone(),
                 document_id: document_id.to_string(),
                 base_revision,
                 base_digest,
                 base_path,
+                base_occupant: occupant,
                 content_digest: Some(final_digest),
                 retires: change.retired,
             });
@@ -445,7 +452,9 @@ impl MemoryDocumentStore {
 
         // Did another publication already move a document this change set
         // writes? Only a strictly disjoint one may rebase this candidate.
-        if let Some(reason) = self.overlapping_publication(&intent.payload.resolved)? {
+        if let Some(reason) =
+            self.overlapping_publication(intent.agent_id, &intent.payload.resolved)?
+        {
             self.store.fail_memory_document(operation_id, true, &reason)?;
             return Ok(MemoryDocumentPublishOutcome::Conflicted { reason });
         }
@@ -644,8 +653,21 @@ impl MemoryDocumentStore {
                         .with_context(|| format!("read current document {}", change.path))?;
                     if current.as_deref() != Some(bytes.as_slice()) {
                         let staged = staging_path(&absolute);
-                        std::fs::write(&staged, bytes)
+                        // Created new: a link an outside process leaves at the
+                        // staging path fails the publication instead of being
+                        // followed, and the rename replaces the document path
+                        // itself, never what it points at.
+                        let mut file = std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&staged)
+                            .with_context(|| {
+                                format!("stage document {} for publication", change.path)
+                            })?;
+                        file.write_all(bytes)
+                            .and_then(|()| file.sync_all())
                             .with_context(|| format!("write document {}", change.path))?;
+                        drop(file);
                         std::fs::rename(&staged, &absolute)
                             .with_context(|| format!("publish document {}", change.path))?;
                     }
@@ -855,6 +877,9 @@ impl MemoryDocumentStore {
         // The candidate identity is derived from what it holds, so observing
         // the same change again retains that candidate instead of piling a
         // new one on top of it.
+        // The identity covers what the observation holds *and* the version it
+        // was taken against, so repeated polling deduplicates one edit while a
+        // deliberate revert to older bytes is still a new observation.
         let mut fingerprint = String::new();
         for change in &changes {
             fingerprint.push_str(&change.path);
@@ -863,6 +888,16 @@ impl MemoryDocumentStore {
                 Some(bytes) => fingerprint.push_str(&Digest::blake3(bytes).to_string()),
                 None => fingerprint.push('-'),
             }
+            // The version this observation was taken against, so repeated
+            // polling deduplicates one edit while a deliberate revert to older
+            // bytes is still a new observation.
+            fingerprint.push('\u{1}');
+            fingerprint.push_str(
+                live.iter()
+                    .find(|record| record.path == change.path)
+                    .map(|record| record.digest.as_str())
+                    .unwrap_or("-"),
+            );
             fingerprint.push('\n');
         }
         let operation_id = EntityId::derived("memory-document-candidate", fingerprint.as_bytes());
@@ -1106,10 +1141,18 @@ impl MemoryDocumentStore {
                 ),
                 None => None,
             };
+            // The retirement the resolved change carried travels with the
+            // candidate: a re-admitted forget must not publish live bytes.
+            let retired = intent
+                .payload
+                .resolved
+                .iter()
+                .find(|resolved| resolved.path == change.path)
+                .is_some_and(|resolved| resolved.retires);
             changes.push(MemoryDocumentFileChange {
                 path: change.path.clone(),
                 content,
-                retired: false,
+                retired,
             });
         }
         Ok(MemoryDocumentChangeRequest {
@@ -1196,17 +1239,33 @@ impl MemoryDocumentStore {
             .search_memory_documents(agent_id, query, limit, including_retired)?;
         let mut results = Vec::with_capacity(hits.len());
         for hit in hits {
+            // The hit's own version, not whichever row is current when the
+            // bytes are read: a revision that lands mid-search must not pair
+            // the old text with the new version's metadata.
             let record = self
                 .store
-                .memory_document(hit.document_id)?
-                .ok_or_else(|| anyhow!("indexed document has no current row"))?;
+                .memory_document_revision(hit.document_id, hit.revision)?
+                .ok_or_else(|| anyhow!("indexed document has no published version"))?;
             let bytes = self
                 .store
                 .cas
                 .read_object(&Digest(hit.digest.clone()))
                 .context("read indexed document bytes")?;
             let text = String::from_utf8_lossy(&bytes);
-            results.push(MemoryDocumentHit { record, excerpt: excerpt_for(&text, query) });
+            results.push(MemoryDocumentHit {
+                record: MemoryDocumentRecord {
+                    document_id: record.document_id,
+                    agent_id,
+                    path: record.path,
+                    revision: record.revision,
+                    digest: record.digest,
+                    head_commit: record.head_commit,
+                    retired: hit.retired,
+                    created_at_ms: record.created_at_ms,
+                    updated_at_ms: record.created_at_ms,
+                },
+                excerpt: excerpt_for(&text, query),
+            });
         }
         Ok(results)
     }
@@ -1374,13 +1433,20 @@ impl MemoryDocumentStore {
         } else {
             intent.expected_head.clone()
         };
+        // `-z` prints the pathnames verbatim, so a document the subject named
+        // in its own language compares as the path this surface addressed.
         let differing = self
             .knowledge
-            .run_git_bytes(&["diff", "--name-only", "--no-renames", &expected, head])
+            .run_git_bytes(&["diff", "--name-only", "--no-renames", "-z", &expected, head])
             .context("diff expected and current document tree heads")?;
-        let differing = String::from_utf8_lossy(&differing);
         let allowed: Vec<&str> = resolved.iter().map(|change| change.path.as_str()).collect();
-        for path in differing.lines() {
+        // NUL-delimited, unquoted: a path in any language is compared as the
+        // path this surface addressed, never as Git's escape of it.
+        let differing = String::from_utf8_lossy(&differing);
+        for path in differing.split('\u{0}') {
+            if path.is_empty() {
+                continue;
+            }
             if !allowed.contains(&path) {
                 return Ok(false);
             }
@@ -1436,6 +1502,7 @@ impl MemoryDocumentStore {
     /// rebase over somebody else's version.
     fn overlapping_publication(
         &self,
+        agent_id: EntityId,
         resolved: &[shenko_store::MemoryDocumentResolvedChange],
     ) -> Result<Option<String>> {
         for change in resolved {
@@ -1443,6 +1510,17 @@ impl MemoryDocumentStore {
                 anyhow!("memory document resolution carries an invalid identity")
             })?;
             let current = self.store.memory_document(document_id)?;
+            // A path the candidate took as vacant must still be vacant: a
+            // candidate may not adopt what another publication put there.
+            if change.base_occupant.is_none() {
+                let occupant = self.store.memory_document_at_path(agent_id, &change.path)?;
+                if let Some(occupant) = occupant {
+                    return Ok(Some(format!(
+                        "document path {} was published elsewhere since admission: {}",
+                        change.path, occupant.document_id
+                    )));
+                }
+            }
             let reason = match (change.base_revision, current) {
                 (0, Some(_)) => Some(format!(
                     "document {document_id} was published elsewhere since admission"

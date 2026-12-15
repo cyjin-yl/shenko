@@ -41,14 +41,10 @@ pub struct GitKnowledgeStore {
     projection: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
-/// Where the Git metadata of one managed memory directory lives: a sibling of
-/// the directory itself, outside every guest-writable mount.
+/// Where the Git metadata of one managed memory directory lives: the store
+/// owns the layout, and the cognition recovery reader follows it.
 pub fn memory_git_dir(root: &Path) -> PathBuf {
-    let name = root
-        .file_name()
-        .map(|name| format!("{}-git", name.to_string_lossy()))
-        .unwrap_or_else(|| "memory-git".to_string());
-    root.with_file_name(name)
+    shenko_store::memory_git_dir(root)
 }
 
 impl GitKnowledgeStore {

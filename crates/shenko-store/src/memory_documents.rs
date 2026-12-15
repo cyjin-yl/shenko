@@ -70,9 +70,10 @@ pub(crate) fn memory_document_roots(
     for statement in [
         "SELECT digest FROM memory_documents",
         "SELECT digest FROM memory_document_revisions",
-        // An intent that is not settled yet still owns its sealed bytes.
-        "SELECT payload_json FROM memory_document_intents
-          WHERE state IN ('accepted','candidate')",
+        // Every intent that has not been superseded still owns its sealed
+        // bytes: a failed or conflicted candidate is retained evidence, and
+        // collecting its bytes would erase the proof of the conflict.
+        "SELECT payload_json FROM memory_document_intents",
     ] {
         if statement.contains("payload_json") {
             let mut stmt = conn.prepare(statement).map_err(db)?;
@@ -166,6 +167,12 @@ pub struct MemoryDocumentResolvedChange {
     /// was not this one.
     #[serde(default)]
     pub base_path: Option<String>,
+    /// The identity that held this path when the candidate was taken, `None`
+    /// when the path was vacant: a candidate that created a document at a
+    /// vacant path must not later adopt whatever another publication put
+    /// there.
+    #[serde(default)]
+    pub base_occupant: Option<String>,
     /// The sealed bytes this path must hold, identity line included.
     #[serde(default)]
     pub content_digest: Option<String>,
@@ -840,8 +847,15 @@ impl Store {
                             u64::try_from(*revision).unwrap_or(u64::MAX)
                         }) + 1;
                         tx.execute(
-                            "UPDATE memory_documents SET retired=1, updated_at_ms=?2 WHERE document_id=?1",
-                            params![entry.document_id, timestamp],
+                            "UPDATE memory_documents SET retired=1, revision=?2, updated_at_ms=?3
+                             WHERE document_id=?1",
+                            params![
+                                entry.document_id,
+                                i64::try_from(entry.revision).map_err(|_| {
+                                    ShenkoError::conflict("document revision exceeds SQLite range")
+                                })?,
+                                timestamp,
+                            ],
                         )
                         .map_err(db)?;
                         // The retired document leaves the default surface but
@@ -1188,6 +1202,60 @@ impl Store {
             .optional()
             .map_err(db)?;
         row.map(|row| row.finish()).transpose()
+    }
+
+    /// One published version of one document, by its own identity and number.
+    pub fn memory_document_revision(
+        &self,
+        document_id: EntityId,
+        revision: u64,
+    ) -> Result<Option<MemoryDocumentRevisionRecord>, ShenkoError> {
+        let conn = self.ledger.conn.lock();
+        let row = conn
+            .query_row(
+                "SELECT document_id, revision, path, digest, head_commit, operation_id,
+                        created_at_ms
+                   FROM memory_document_revisions WHERE document_id=?1 AND revision=?2",
+                params![
+                    document_id.to_string(),
+                    i64::try_from(revision).unwrap_or(i64::MAX)
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, i64>(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(db)?;
+        row.map(
+            |(
+                document_id,
+                revision,
+                path,
+                digest,
+                head_commit,
+                operation_id,
+                created_at_ms,
+            )| {
+                Ok(MemoryDocumentRevisionRecord {
+                    document_id: parse_id(&document_id, "document")?,
+                    revision: u64::try_from(revision).unwrap_or(u64::MAX),
+                    path,
+                    digest,
+                    head_commit,
+                    operation_id: parse_id(&operation_id, "operation")?,
+                    created_at_ms,
+                })
+            },
+        )
+        .transpose()
     }
 
     /// Every current document of one subject, newest first.

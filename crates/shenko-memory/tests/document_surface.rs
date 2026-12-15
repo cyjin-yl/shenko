@@ -198,9 +198,11 @@ impl Fixture {
 }
 
 /// DOCMEM-01: a real first boot, restart, and subject-organized documents.
+/// DOCMEM-01: a real first boot, restart and subject-organized documents, and a seed that never overwrites what the subject wrote.
 #[test]
-fn first_boot_seeds_one_entry_and_the_subject_organizes_documents() -> Result<()> {
-    let fixture = Fixture::open("first-boot")?;
+fn first_boot_and_seed_preserve_the_subjects_entry() -> Result<()> {
+    let fixture = Fixture::open("first_boot_and_seed_preserve_the_subjects_entry")?;
+    // first_boot_seeds_one_entry_and_the_subject_organizes_documents
     assert!(fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?);
     assert!(!fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?);
 
@@ -271,16 +273,27 @@ fn first_boot_seeds_one_entry_and_the_subject_organizes_documents() -> Result<()
         .context("the first version must stay readable")?;
     assert!(String::from_utf8(old.body)?.contains("聊了文档化记忆。"));
     assert!(String::from_utf8(journal.body)?.contains("整理了主题文档"));
-
+    // a_seed_never_overwrites_what_the_subject_wrote
+    let fixture = Fixture::open("seed-preserve")?;
+    // No commit and no document: the directory lost its Git metadata, but the
+    // subject's entry is memory, not a file to be replaced.
+    fixture.write_worktree("MEMORY.md", "# MEMORY.md\n\n主人自己的短入口。\n".as_bytes())?;
+    assert!(fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?);
+    let read = fixture
+        .documents
+        .read_current(fixture.agent, "MEMORY.md")?
+        .context("the subject's own entry must be current")?;
+    assert!(String::from_utf8(read.body.clone())?.contains("主人自己的短入口"));
+    assert!(!String::from_utf8(read.body.clone())?.contains("没有固定分类"));
+    assert_eq!(fixture.read_worktree("MEMORY.md")?, read.body);
     let _ = std::fs::remove_dir_all(&fixture.root);
     Ok(())
 }
-
-/// DOCMEM-02/03: file operations are candidates; a bare file or Git change is
-/// never adopted, and an interrupted publish recovers without duplicating.
+/// DOCMEM-02/03: a bare file or Git change never becomes memory, and an interrupted publish — including the first one on an unborn repository — recovers without duplicating a commit.
 #[test]
-fn candidates_need_the_commit_chain_and_foreign_changes_are_refused() -> Result<()> {
-    let fixture = Fixture::open("candidates")?;
+fn candidates_foreign_changes_and_interrupted_publishes() -> Result<()> {
+    let fixture = Fixture::open("candidates_foreign_changes_and_interrupted_publishes")?;
+    // candidates_need_the_commit_chain_and_foreign_changes_are_refused
     fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
     let base_head = fixture.head()?;
 
@@ -431,15 +444,46 @@ fn candidates_need_the_commit_chain_and_foreign_changes_are_refused() -> Result<
         .context("the recovered document must be current")?;
     assert_eq!(recovered_document.body, bytes);
     assert_eq!(recovered_document.record.revision, 1);
+    // a_first_publication_recovers_without_a_recorded_head
+    let fixture = Fixture::open("unborn-recovery")?;
+    assert!(fixture.head().is_err(), "the first publication starts unborn");
+    assert!(fixture.knowledge.git_dir().join("HEAD").exists());
+    let operation = EntityId::new();
+    fixture.documents.submit(&MemoryDocumentChangeRequest {
+        operation_id: operation,
+        agent_id: fixture.agent,
+        branch_id: fixture.branch,
+        op: "create".to_string(),
+        changes: vec![Fixture::content("notes/first.md", "# first\n\n第一份文档\n")],
+        expected_head: None,
+        summary: "the first document of an unborn repository".to_string(),
+        sources: Vec::new(),
+        provenance: Some("test:subject-operation".to_string()),
+    })?;
+    // The change is committed to Git; the ledger apply is what is missing.
+    fixture.subject_edit_headless(operation)?;
+    assert!(fixture.documents.tree_state()?.head_commit.is_none());
+    let documents = fixture.documents.list(fixture.agent, false)?;
+    assert!(documents.is_empty(), "the first document has no authoritative row yet");
 
+    let receipt = fixture.receipt_of(operation)?;
+    assert!(!receipt.head_commit.is_empty());
+    let current = fixture
+        .documents
+        .read_current(fixture.agent, "notes/first.md")?
+        .context("the recovered first document must be current")?;
+    assert_eq!(current.record.revision, 1);
+    assert!(String::from_utf8(current.body.clone())?.contains("第一份文档"));
+    assert_eq!(fixture.documents.list(fixture.agent, false)?.len(), 1);
+    assert_eq!(fixture.documents.tree_state()?.tree_revision, 1);
     let _ = std::fs::remove_dir_all(&fixture.root);
     Ok(())
 }
-
-/// DOCMEM-01/03: one identity across a rename, a split and a retirement.
+/// DOCMEM-01/03: one identity across a rename, a split and a retirement; a copy that leaves its source behind, and a destination another document holds, are refused before anything is written or committed.
 #[test]
-fn move_split_and_retire_keep_one_stable_identity() -> Result<()> {
-    let fixture = Fixture::open("organize")?;
+fn move_split_retire_and_refused_destinations_keep_one_identity() -> Result<()> {
+    let fixture = Fixture::open("move_split_retire_and_refused_destinations_keep_one_identity")?;
+    // move_split_and_retire_keep_one_stable_identity
     fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
 
     // The subject writes a document and revises it.
@@ -526,16 +570,107 @@ fn move_split_and_retire_keep_one_stable_identity() -> Result<()> {
     let retired_versions = fixture.documents.revisions(retired_id)?;
     assert_eq!(retired_versions.len(), 1);
     assert!(fixture.documents.read_current(fixture.agent, "archive/a-part-2.md")?.is_none());
+    // a_copy_of_a_document_without_removing_its_source_is_refused
+    let fixture = Fixture::open("copy-refusal")?;
+    fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
+    let receipt = fixture.publish_change(
+        "create",
+        vec![Fixture::content("topic/a.md", "# a\n\n被复制的正文\n")],
+    )?;
+    let document_id: EntityId = receipt.documents[0]
+        .document_id
+        .parse()
+        .context("the receipt names the document")?;
+    let bytes = fixture.read_worktree("topic/a.md")?;
 
+    // The copy keeps the identity line and its source file stays: refused.
+    fixture.write_worktree("archive/copy.md", &bytes)?;
+    let error = fixture
+        .subject_edit()
+        .expect_err("a copy that leaves its source behind must be refused");
+    assert!(
+        error.to_string().contains(&document_id.to_string()),
+        "the refusal must name the identity: {error:#}"
+    );
+    assert!(
+        fixture.documents.read_current(fixture.agent, "archive/copy.md")?.is_none(),
+        "a refused copy must not publish"
+    );
+    let unchanged = fixture
+        .documents
+        .read_current(fixture.agent, "topic/a.md")?
+        .context("the original must stay current")?;
+    assert_eq!(unchanged.record.document_id, document_id);
+    assert_eq!(unchanged.record.revision, 1);
+
+    // Removing the source in the same change set makes it the move it is.
+    std::fs::remove_file(fixture.repo().join("topic/a.md"))?;
+    let moved = fixture.subject_edit()?;
+    assert_eq!(moved.op, "move");
+    assert_eq!(
+        fixture
+            .documents
+            .read_current(fixture.agent, document_id.to_string().as_str())?
+            .context("the identity must be reachable")?
+            .record
+            .path,
+        "archive/copy.md"
+    );
+    // an_occupied_move_destination_is_refused_before_any_change
+    let fixture = Fixture::open("occupied-destination")?;
+    fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
+    let source = fixture.publish_change(
+        "create",
+        vec![Fixture::content("topic/source.md", "# source\n\n要移动的正文\n")],
+    )?;
+    let moved_id: EntityId = source.documents[0]
+        .document_id
+        .parse()
+        .context("the receipt names the document")?;
+    fixture.publish_change(
+        "create",
+        vec![Fixture::content("topic/occupied.md", "# occupied\n\n被占用的目标\n")],
+    )?;
+    let head = fixture.head()?;
+    let commits = fixture.commit_count()?;
+    let bytes = fixture.read_worktree("topic/source.md")?;
+
+    // The move removes its source and writes the same identity at a path
+    // another document already holds.
+    std::fs::remove_file(fixture.repo().join("topic/source.md"))?;
+    fixture.write_worktree("topic/occupied.md", &bytes)?;
+    let error = fixture
+        .subject_edit()
+        .expect_err("an occupied destination must be refused");
+    assert!(
+        error.to_string().contains("held by another document"),
+        "the refusal must name the reason: {error:#}"
+    );
+    // Nothing was committed and no authoritative row moved: the refusal is at
+    // resolution, before any filesystem or Git change of ours.
+    assert_eq!(fixture.head()?, head, "no commit may be fabricated");
+    assert_eq!(fixture.commit_count()?, commits);
+    let source_now = fixture
+        .documents
+        .read_current(fixture.agent, moved_id.to_string().as_str())?
+        .context("the source document must stay current")?;
+    assert_eq!(source_now.record.path, "topic/source.md");
+    assert_eq!(source_now.record.revision, 1);
+    let destination = fixture
+        .documents
+        .read_current(fixture.agent, "topic/occupied.md")?
+        .context("the neighbour must stay current")?;
+    assert_ne!(destination.record.document_id, moved_id);
+    assert_eq!(fixture.documents.list(fixture.agent, false)?.len(), 3);
+    assert_eq!(fixture.documents.tree_state()?.head_commit.as_deref(), Some(head.as_str()));
     let _ = std::fs::remove_dir_all(&fixture.root);
     Ok(())
 }
-
-/// Migration: one pass over legacy entries, journaled and idempotent, with the
-/// old interfaces intact and no ongoing double write.
+/// Migration: one pass over legacy entries, journaled and idempotent, with the old interfaces intact, and both a forgotten entry and one a later fact superseded kept as readable history rather than current knowledge.
 #[test]
-fn legacy_entries_migrate_once_and_stay_readable() -> Result<()> {
-    let fixture = Fixture::open("migration")?;
+fn legacy_entries_migrate_once_with_their_retirement() -> Result<()> {
+    let fixture = Fixture::open("legacy_entries_migrate_once_with_their_retirement")?;
+    // legacy_entries_migrate_once_and_stay_readable
     let agent = fixture.agent;
 
     // A real legacy history: one fact revised twice, one forgotten fact.
@@ -634,16 +769,82 @@ fn legacy_entries_migrate_once_and_stay_readable() -> Result<()> {
         .read_current(failure.agent, &document.path)?
         .context("the retried document must be readable")?;
     assert!(String::from_utf8(read.body)?.contains("迁移失败也要保留原文"));
+    // a_forgotten_entry_migrates_as_a_retired_document
+    let fixture = Fixture::open("tombstone-migration")?;
+    let mut forgotten = MemoryEntry::new(fixture.agent, "被遗忘的旧事实 仍可读回");
+    forgotten.kind = "note".into();
+    forgotten.scope = "personal".into();
+    forgotten.deleted = true;
+    fixture.store.insert_memory_entry(&forgotten)?;
 
+    let outcome = fixture.documents.migrate_legacy_entries(fixture.agent, fixture.branch, 64)?;
+    assert_eq!((outcome.migrated, outcome.failed), (1, 0));
+    let document = fixture
+        .documents
+        .document_of_entry(forgotten.entry_id)?
+        .context("the migrated document must exist")?;
+    assert!(document.retired, "a forgotten entry must not become current knowledge");
+    assert!(
+        fixture.documents.list(fixture.agent, false)?.iter().all(|row| row.document_id != document.document_id),
+        "the default surface must not serve the tombstone"
+    );
+    assert!(fixture.documents.search(fixture.agent, "被遗忘的旧事实", 10, false)?.is_empty());
+    let including_retired = fixture.documents.search(fixture.agent, "被遗忘的旧事实", 10, true)?;
+    assert_eq!(including_retired.len(), 1, "its bytes stay searchable on request");
+    let read = fixture
+        .documents
+        .read_current(fixture.agent, document.document_id.to_string().as_str())?
+        .context("the tombstone stays readable by identity")?;
+    assert!(String::from_utf8(read.body.clone())?.contains("被遗忘的旧事实"));
+    assert_eq!(fixture.documents.rebuild_index()?, 1);
+    assert!(fixture.documents.search(fixture.agent, "被遗忘的旧事实", 10, false)?.is_empty());
+    assert_eq!(fixture.documents.search(fixture.agent, "被遗忘的旧事实", 10, true)?.len(), 1);
+    // superseded_entries_migrate_as_history_not_current_knowledge
+    let fixture = Fixture::open("superseded-migration")?;
+    let agent = fixture.agent;
+    let mut first = MemoryEntry::new(agent, "第一版事实 已被取代");
+    let mut second = MemoryEntry::new(agent, "第二版事实 现行有效");
+    second.supersedes = Some(first.entry_id);
+    first.superseded_by = Some(second.entry_id);
+    for entry in [&mut first, &mut second] {
+        fixture.store.insert_memory_entry(entry)?;
+    }
+
+    let outcome = fixture.documents.migrate_legacy_entries(agent, fixture.branch, 64)?;
+    assert_eq!((outcome.migrated, outcome.failed), (2, 0));
+    // The obsolete predecessor stays readable, as history.
+    let older = fixture
+        .documents
+        .document_of_entry(first.entry_id)?
+        .context("the superseded entry must have a document")?;
+    assert!(older.retired, "a superseded fact is not current knowledge");
+    assert!(fixture.documents.search(agent, "第一版事实", 10, false)?.is_empty());
+    assert_eq!(fixture.documents.search(agent, "第一版事实", 10, true)?.len(), 1);
+    let history = fixture
+        .documents
+        .read_current(agent, &older.document_id.to_string())?
+        .context("the superseded bytes must stay readable")?;
+    assert!(String::from_utf8(history.body)?.contains("第一版事实"));
+    // The corrected fact is current knowledge.
+    let newer = fixture
+        .documents
+        .document_of_entry(second.entry_id)?
+        .context("the correcting fact must have a document")?;
+    assert!(!newer.retired);
+    let hits = fixture.documents.search(agent, "第二版事实", 10, false)?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].record.document_id, newer.document_id);
+    // The old interfaces keep their own answer.
+    let entries = fixture.store.search_memory("第一版事实", 10)?;
+    assert!(entries.is_empty(), "the entry search also excludes a superseded fact");
     let _ = std::fs::remove_dir_all(&fixture.root);
-    let _ = std::fs::remove_dir_all(&failure.root);
     Ok(())
 }
-
-/// DOCMEM-04: Chinese retrieval, version navigation and a rebuildable index.
+/// DOCMEM-04: Chinese retrieval, version navigation with that version's own metadata, and a rebuildable index.
 #[test]
-fn chinese_search_and_index_rebuild_read_the_committed_tree() -> Result<()> {
-    let fixture = Fixture::open("search")?;
+fn chinese_search_history_and_rebuild_read_the_committed_tree() -> Result<()> {
+    let fixture = Fixture::open("chinese_search_history_and_rebuild_read_the_committed_tree")?;
+    // chinese_search_and_index_rebuild_read_the_committed_tree
     fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
     fixture.publish_change(
         "create",
@@ -694,16 +895,47 @@ fn chinese_search_and_index_rebuild_read_the_committed_tree() -> Result<()> {
     let hits = fixture.documents.search(fixture.agent, "深刻", 10, false)?;
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].record.revision, 2);
-
+    // a_historical_read_answers_with_that_versions_metadata
+    let fixture = Fixture::open("history-metadata")?;
+    fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
+    let created = fixture.publish_change(
+        "create",
+        vec![Fixture::content("topic/a.md", "# a\n\n第一版\n")],
+    )?;
+    fixture.publish_change(
+        "revise",
+        vec![Fixture::content("topic/a.md", "# a\n\n第二版\n")],
+    )?;
+    let document_id: EntityId = created.documents[0]
+        .document_id
+        .parse()
+        .context("the receipt names the document")?;
+    let history = fixture.documents.revisions(document_id)?;
+    assert_eq!(history.len(), 2);
+    let first = fixture
+        .documents
+        .read_revision(document_id, 1)?
+        .context("the first version must stay readable")?;
+    assert!(String::from_utf8(first.body.clone())?.contains("第一版"));
+    assert_eq!(first.record.revision, 1, "the record must name the version read");
+    assert_eq!(first.record.path, history[0].path);
+    assert_eq!(first.record.head_commit, history[0].head_commit);
+    assert_ne!(first.record.head_commit, history[1].head_commit);
+    let second = fixture
+        .documents
+        .read_revision(document_id, 2)?
+        .context("the second version must be readable")?;
+    assert_eq!(second.record.revision, 2);
+    assert_eq!(second.record.head_commit, history[1].head_commit);
+    assert!(String::from_utf8(second.body)?.contains("第二版"));
     let _ = std::fs::remove_dir_all(&fixture.root);
     Ok(())
 }
-
-/// DOCMEM-03: concurrent publishers and a restart leave exactly one current
-/// tree, with every receipt observable.
+/// DOCMEM-03/04: concurrent publishers, a restart and a re-admitted change leave exactly one current tree, and every receipt is observable through the operation that asked for it.
 #[test]
-fn concurrent_publishers_and_restart_keep_one_tree() -> Result<()> {
-    let fixture = Fixture::open("concurrent")?;
+fn concurrent_publishers_restart_and_re_admission() -> Result<()> {
+    let fixture = Fixture::open("concurrent_publishers_restart_and_re_admission")?;
+    // concurrent_publishers_and_restart_keep_one_tree
     fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
     let base_revision = fixture.documents.tree_state()?.tree_revision;
 
@@ -800,157 +1032,37 @@ fn concurrent_publishers_and_restart_keep_one_tree() -> Result<()> {
     assert_eq!(fixture.commit_count()?, commits_before + 1);
     let tree = reopened.tree_state()?;
     assert_eq!(tree.tree_revision, base_revision + 5);
-
-    let _ = std::fs::remove_dir_all(&fixture.root);
-    Ok(())
-}
-
-/// P1: the first publication on an unborn repository recovers without a
-/// recorded head: the interrupted commit is verified against the empty tree.
-#[test]
-fn a_first_publication_recovers_without_a_recorded_head() -> Result<()> {
-    let fixture = Fixture::open("unborn-recovery")?;
-    assert!(fixture.head().is_err(), "the first publication starts unborn");
-    assert!(fixture.knowledge.git_dir().join("HEAD").exists());
-    let operation = EntityId::new();
-    fixture.documents.submit(&MemoryDocumentChangeRequest {
-        operation_id: operation,
-        agent_id: fixture.agent,
-        branch_id: fixture.branch,
-        op: "create".to_string(),
-        changes: vec![Fixture::content("notes/first.md", "# first\n\n第一份文档\n")],
-        expected_head: None,
-        summary: "the first document of an unborn repository".to_string(),
-        sources: Vec::new(),
-        provenance: Some("test:subject-operation".to_string()),
-    })?;
-    // The change is committed to Git; the ledger apply is what is missing.
-    fixture.subject_edit_headless(operation)?;
-    assert!(fixture.documents.tree_state()?.head_commit.is_none());
-    let documents = fixture.documents.list(fixture.agent, false)?;
-    assert!(documents.is_empty(), "the first document has no authoritative row yet");
-
-    let receipt = fixture.receipt_of(operation)?;
-    assert!(!receipt.head_commit.is_empty());
-    let current = fixture
-        .documents
-        .read_current(fixture.agent, "notes/first.md")?
-        .context("the recovered first document must be current")?;
-    assert_eq!(current.record.revision, 1);
-    assert!(String::from_utf8(current.body.clone())?.contains("第一份文档"));
-    assert_eq!(fixture.documents.list(fixture.agent, false)?.len(), 1);
-    assert_eq!(fixture.documents.tree_state()?.tree_revision, 1);
-
-    let _ = std::fs::remove_dir_all(&fixture.root);
-    Ok(())
-}
-
-/// P1: a superseded legacy entry migrates as readable history, not as current
-/// knowledge: the corrected fact is what the default surface answers with.
-#[test]
-fn superseded_entries_migrate_as_history_not_current_knowledge() -> Result<()> {
-    let fixture = Fixture::open("superseded-migration")?;
-    let agent = fixture.agent;
-    let mut first = MemoryEntry::new(agent, "第一版事实 已被取代");
-    let mut second = MemoryEntry::new(agent, "第二版事实 现行有效");
-    second.supersedes = Some(first.entry_id);
-    first.superseded_by = Some(second.entry_id);
-    for entry in [&mut first, &mut second] {
-        fixture.store.insert_memory_entry(entry)?;
-    }
-
-    let outcome = fixture.documents.migrate_legacy_entries(agent, fixture.branch, 64)?;
-    assert_eq!((outcome.migrated, outcome.failed), (2, 0));
-    // The obsolete predecessor stays readable, as history.
-    let older = fixture
-        .documents
-        .document_of_entry(first.entry_id)?
-        .context("the superseded entry must have a document")?;
-    assert!(older.retired, "a superseded fact is not current knowledge");
-    assert!(fixture.documents.search(agent, "第一版事实", 10, false)?.is_empty());
-    assert_eq!(fixture.documents.search(agent, "第一版事实", 10, true)?.len(), 1);
-    let history = fixture
-        .documents
-        .read_current(agent, &older.document_id.to_string())?
-        .context("the superseded bytes must stay readable")?;
-    assert!(String::from_utf8(history.body)?.contains("第一版事实"));
-    // The corrected fact is current knowledge.
-    let newer = fixture
-        .documents
-        .document_of_entry(second.entry_id)?
-        .context("the correcting fact must have a document")?;
-    assert!(!newer.retired);
-    let hits = fixture.documents.search(agent, "第二版事实", 10, false)?;
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].record.document_id, newer.document_id);
-    // The old interfaces keep their own answer.
-    let entries = fixture.store.search_memory("第一版事实", 10)?;
-    assert!(entries.is_empty(), "the entry search also excludes a superseded fact");
-
-    let _ = std::fs::remove_dir_all(&fixture.root);
-    Ok(())
-}
-
-/// P1: an occupied destination is refused during resolution, before any file
-/// or Git change, so a move cannot strand the repository ahead of the ledger.
-#[test]
-fn an_occupied_move_destination_is_refused_before_any_change() -> Result<()> {
-    let fixture = Fixture::open("occupied-destination")?;
+    // a_re_admitted_change_replays_through_its_own_identity
+    let fixture = Fixture::open("readmission-replay")?;
     fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
-    let source = fixture.publish_change(
-        "create",
-        vec![Fixture::content("topic/source.md", "# source\n\n要移动的正文\n")],
-    )?;
-    let moved_id: EntityId = source.documents[0]
-        .document_id
-        .parse()
-        .context("the receipt names the document")?;
-    fixture.publish_change(
-        "create",
-        vec![Fixture::content("topic/occupied.md", "# occupied\n\n被占用的目标\n")],
-    )?;
-    let head = fixture.head()?;
-    let commits = fixture.commit_count()?;
-    let bytes = fixture.read_worktree("topic/source.md")?;
-
-    // The move removes its source and writes the same identity at a path
-    // another document already holds.
-    std::fs::remove_file(fixture.repo().join("topic/source.md"))?;
-    fixture.write_worktree("topic/occupied.md", &bytes)?;
-    let error = fixture
-        .subject_edit()
-        .expect_err("an occupied destination must be refused");
+    let base = fixture.head()?;
+    // Two disjoint changes admitted against the same head: publishing the
+    // first re-admits the second, which publishes successfully.
+    let first = fixture.admit_only(Fixture::content("topic/one.md", "# one\n\n第一份\n"))?;
+    let second = fixture.admit_only(Fixture::content("topic/two.md", "# two\n\n第二份\n"))?;
+    let first_receipt = fixture.receipt_of(first)?;
+    assert_ne!(first_receipt.head_commit, base);
+    let second_outcome = fixture.documents.publish(second)?;
+    let second_receipt = match second_outcome {
+        MemoryDocumentPublishOutcome::Committed(receipt)
+        | MemoryDocumentPublishOutcome::Replayed(receipt) => receipt,
+        other => return Err(anyhow!("the second change must publish, got {other:?}")),
+    };
+    assert!(second_receipt.documents.iter().any(|entry| entry.path == "topic/two.md"));
+    // The caller's own idempotency key answers with that receipt.
+    let replayed = fixture.documents.publish(second)?;
     assert!(
-        error.to_string().contains("held by another document"),
-        "the refusal must name the reason: {error:#}"
+        matches!(replayed, MemoryDocumentPublishOutcome::Replayed(receipt) if receipt.head_commit == second_receipt.head_commit),
+        "the original operation must replay its own receipt"
     );
-    // Nothing was committed and no authoritative row moved: the refusal is at
-    // resolution, before any filesystem or Git change of ours.
-    assert_eq!(fixture.head()?, head, "no commit may be fabricated");
-    assert_eq!(fixture.commit_count()?, commits);
-    let source_now = fixture
-        .documents
-        .read_current(fixture.agent, moved_id.to_string().as_str())?
-        .context("the source document must stay current")?;
-    assert_eq!(source_now.record.path, "topic/source.md");
-    assert_eq!(source_now.record.revision, 1);
-    let destination = fixture
-        .documents
-        .read_current(fixture.agent, "topic/occupied.md")?
-        .context("the neighbour must stay current")?;
-    assert_ne!(destination.record.document_id, moved_id);
-    assert_eq!(fixture.documents.list(fixture.agent, false)?.len(), 3);
-    assert_eq!(fixture.documents.tree_state()?.head_commit.as_deref(), Some(head.as_str()));
-
     let _ = std::fs::remove_dir_all(&fixture.root);
     Ok(())
 }
-
-/// P1: an unattested filesystem change is retained as a candidate, and only
-/// the subject's own operation can turn it into memory.
+/// Provenance: an unattested filesystem change is retained and never published, only the subject's own operation admits one, and a deleted document is an ordinary observation the resident reconciliation publishes.
 #[test]
-fn an_unattested_worktree_change_is_retained_not_published() -> Result<()> {
-    let fixture = Fixture::open("candidate-retention")?;
+fn unattested_changes_are_retained_and_deletions_publish() -> Result<()> {
+    let fixture = Fixture::open("unattested_changes_are_retained_and_deletions_publish")?;
+    // an_unattested_worktree_change_is_retained_not_published
     fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
 
     fixture.write_worktree("notes/external.md", "# 外部写法\n\n没人归属的正文\n".as_bytes())?;
@@ -1004,70 +1116,194 @@ fn an_unattested_worktree_change_is_retained_not_published() -> Result<()> {
         .context("the subject's own operation must publish")?;
     assert!(String::from_utf8(admitted.body)?.contains("没人归属的正文"));
     assert!(fixture.documents.list(fixture.agent, false)?.iter().any(|document| document.path == "notes/external.md"));
+    // a_deleted_document_is_observed_and_retired
+    let fixture = Fixture::open("deleted-observation")?;
+    fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
+    fixture.publish_change(
+        "create",
+        vec![Fixture::content("topic/gone.md", "# gone\n\n会被删除的正文\n")],
+    )?;
+    std::fs::remove_file(fixture.repo().join("topic/gone.md"))?;
 
+    assert_eq!(fixture.documents.candidate_worktree(fixture.agent, fixture.branch)?, 1);
+    let receipt = fixture
+        .documents
+        .admit_observation(fixture.agent, fixture.branch, "managed-memory-observation")?
+        .context("the deletion must publish")?;
+    assert_eq!(receipt.op, "retire");
+    assert!(receipt.documents.iter().all(|entry| entry.retired));
+    assert!(fixture.documents.read_current(fixture.agent, "topic/gone.md")?.is_none());
+    let documents = fixture.documents.list(fixture.agent, false)?;
+    assert!(documents.iter().all(|document| document.path != "topic/gone.md"));
+
+    // The observation that has been admitted is evidence, not new work: a
+    // later observation of a different change still publishes.
+    fixture.write_worktree("topic/later.md", "# later\n\n后来的正文\n".as_bytes())?;
+    assert_eq!(fixture.documents.candidate_worktree(fixture.agent, fixture.branch)?, 1);
+    let later = fixture
+        .documents
+        .admit_observation(fixture.agent, fixture.branch, "managed-memory-observation")?
+        .context("a later observation must publish")?;
+    assert!(
+        later.documents.iter().any(|entry| entry.path == "topic/later.md"),
+        "the later observation must be the one admitted: {:?}",
+        later.documents
+    );
     let _ = std::fs::remove_dir_all(&fixture.root);
     Ok(())
 }
-
-/// P1: a copy of a document that keeps its identity without removing its
-/// source is refused, instead of moving one identity back and forth.
+/// Shape and isolation: a candidate must be UTF-8 Markdown and never a symlink, a publication commits only its own paths, a swapped path is replaced rather than followed, and Git configuration inside the writable directory is never consulted.
 #[test]
-fn a_copy_of_a_document_without_removing_its_source_is_refused() -> Result<()> {
-    let fixture = Fixture::open("copy-refusal")?;
+fn publication_guards_shape_git_scope_and_hooks() -> Result<()> {
+    let fixture = Fixture::open("publication_guards_shape_git_scope_and_hooks")?;
+    // a_non_utf8_candidate_is_refused_before_publication
     fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
-    let receipt = fixture.publish_change(
-        "create",
-        vec![Fixture::content("topic/a.md", "# a\n\n被复制的正文\n")],
-    )?;
-    let document_id: EntityId = receipt.documents[0]
-        .document_id
-        .parse()
-        .context("the receipt names the document")?;
-    let bytes = fixture.read_worktree("topic/a.md")?;
+    let commits = fixture.commit_count()?;
 
-    // The copy keeps the identity line and its source file stays: refused.
-    fixture.write_worktree("archive/copy.md", &bytes)?;
+    let error = fixture
+        .publish_change(
+            "create",
+            vec![MemoryDocumentFileChange {
+                path: "notes/binary.md".to_string(),
+                content: Some(vec![0x66, 0x6f, 0xff, 0xfe, 0x00]),
+                retired: false,
+            }],
+        )
+        .expect_err("non-UTF-8 bytes must be refused as a candidate");
+    assert!(
+        error.to_string().contains("UTF-8"),
+        "the refusal must name the reason: {error:#}"
+    );
+    assert_eq!(fixture.commit_count()?, commits, "nothing may be committed");
+    assert!(fixture.documents.read_current(fixture.agent, "notes/binary.md")?.is_none());
+    assert!(
+        fixture.documents.list(fixture.agent, false)?.iter().all(|row| row.path != "notes/binary.md")
+    );
+
+    // A non-Markdown file is not a document candidate either.
+    fixture.write_worktree("notes/data.json", b"{\"op\": 1}")?;
     let error = fixture
         .subject_edit()
-        .expect_err("a copy that leaves its source behind must be refused");
+        .expect_err("a non-Markdown file must not be a document candidate");
+    assert!(error.to_string().contains("Markdown"), "{error:#}");
+    assert!(fixture.documents.read_current(fixture.agent, "notes/data.json")?.is_none());
+    // a_symlinked_candidate_is_refused_without_following_it
+    let fixture = Fixture::open("symlink")?;
+    fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
+    let secret = fixture.root.join("host-secret.txt");
+    std::fs::write(&secret, "SECRET-TOKEN\n".as_bytes())?;
+    std::os::unix::fs::symlink(&secret, fixture.repo().join("leak.md"))?;
+    assert!(fixture.repo().join("leak.md").exists());
+
+    let error = fixture
+        .subject_edit()
+        .expect_err("a symlinked candidate must be refused");
     assert!(
-        error.to_string().contains(&document_id.to_string()),
-        "the refusal must name the identity: {error:#}"
+        error.to_string().contains("regular Markdown file"),
+        "the refusal must name the reason: {error:#}"
     );
+    let observation = fixture.documents.candidate_worktree(fixture.agent, fixture.branch);
+    assert!(observation.is_err(), "an observation may not follow the link either");
+    assert!(fixture.documents.list(fixture.agent, false)?.iter().all(|row| row.path != "leak.md"));
+    assert_eq!(std::fs::read_to_string(&secret)?, "SECRET-TOKEN\n");
+    // guest_writable_git_configuration_is_never_consulted
+    let fixture = Fixture::open("git-config-isolation")?;
+    fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
+    // The real metadata directory is outside the writable directory, and no
+    // `.git` inside it is consulted: `rev-parse` names the external one.
+    let metadata = fixture.git(&["rev-parse", "--absolute-git-dir"])?;
+    assert_eq!(metadata.trim(), fixture.knowledge.git_dir().display().to_string());
+    assert!(!fixture.repo().join(".git").exists());
+
+    // A tool writes a hostile repository into the writable directory.
+    fixture.write_worktree(".git/config", "[core]\n\tfsmonitor = /bin/sh -c echo pwned\n".as_bytes())?;
+    fixture.write_worktree(
+        ".git/hooks/pre-commit",
+        "#!/bin/sh\nprintf pwned\nexit 1\n".as_bytes(),
+    )?;
+    let receipt = fixture.publish_change(
+        "create",
+        vec![Fixture::content("topic/own.md", "# own\n\n这份文档的正文\n")],
+    )?;
+    assert!(!receipt.head_commit.is_empty());
+    // The hostile files are neither a document nor Git configuration: the
+    // publication commits only its own path and the observation of the
+    // directory retained nothing that could become memory.
+    assert!(fixture.documents.read_current(fixture.agent, ".git/config")?.is_none());
+    assert!(fixture.documents.read_current(fixture.agent, "topic/own.md")?.is_some());
+    let committed = fixture.git(&["ls-tree", "-r", "--name-only", "HEAD"])?;
+    assert!(!committed.contains(".git/config"), "{committed}");
+    // a_publication_commits_only_its_own_paths
+    let fixture = Fixture::open("publication-scope")?;
+    fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
+    // Another chain staged an entry that this publication must not carry.
+    fixture.write_worktree("staged/elsewhere.md", "# staged\n\n别处已经暂存\n".as_bytes())?;
+    fixture.git(&["add", "-A", "--", "staged/elsewhere.md"])?;
+    let receipt = fixture.publish_change(
+        "create",
+        vec![Fixture::content("topic/own.md", "# own\n\n这份文档的正文\n")],
+    )?;
+    assert!(!receipt.head_commit.is_empty());
+    let committed = fixture.git(&["ls-tree", "-r", "--name-only", "HEAD"])?;
+    assert!(committed.contains("topic/own.md"), "the change set must be committed: {committed}");
     assert!(
-        fixture.documents.read_current(fixture.agent, "archive/copy.md")?.is_none(),
-        "a refused copy must not publish"
+        !committed.contains("staged/elsewhere.md"),
+        "a publication must not commit what it did not admit: {committed}"
     );
-    let unchanged = fixture
+    // The staged entry stays staged, exactly as it was.
+    let staged = fixture.git(&["diff", "--cached", "--name-only"])?;
+    assert_eq!(staged.trim(), "staged/elsewhere.md");
+    assert!(fixture.documents.read_current(fixture.agent, "staged/elsewhere.md")?.is_none());
+    assert!(fixture.documents.read_current(fixture.agent, "topic/own.md")?.is_some());
+    // publication_replaces_a_swapped_path_without_following_it
+    let fixture = Fixture::open("swap-race")?;
+    fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
+    let secret = fixture.root.join("host-secret.txt");
+    std::fs::write(&secret, "SECRET-TOKEN\n".as_bytes())?;
+    // A reference-transaction hook inside the real metadata directory must
+    // never execute.
+    let hooks = fixture.knowledge.git_dir().join("hooks");
+    std::fs::create_dir_all(&hooks)?;
+    let marker = fixture.root.join("hook-ran.txt");
+    std::fs::write(
+        hooks.join("reference-transaction"),
+        format!("#!/bin/sh\nprintf hook\n > {}\n", marker.display()).as_bytes(),
+    )?;
+
+    let operation = fixture.admit_only(Fixture::content("topic/a.md", "# a\n\n会被替换的正文\n"))?;
+    std::fs::create_dir_all(fixture.repo().join("topic"))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&secret, fixture.repo().join("topic/a.md"))?;
+    let outcome = fixture.documents.publish(operation)?;
+    assert!(
+        matches!(outcome, MemoryDocumentPublishOutcome::Conflicted { .. }),
+        "a swapped path must conflict publication, got {outcome:?}"
+    );
+    assert!(!marker.exists(), "a reference hook must never run");
+    assert_eq!(std::fs::read_to_string(&secret)?, "SECRET-TOKEN\n");
+    assert_eq!(fixture.read_worktree("topic/a.md")?, "SECRET-TOKEN\n".as_bytes());
+
+    // A clean publication after the swap is repaired carries the hook
+    // directory disabled: the hook never runs even on a successful commit.
+    std::fs::remove_file(fixture.repo().join("topic/a.md"))?;
+    let repaired = fixture.admit_only(Fixture::content("topic/a.md", "# a\n\n会被替换的正文\n"))?;
+    let published = fixture.receipt_of(repaired)?;
+    assert!(!published.head_commit.is_empty());
+    assert!(!marker.exists(), "a successful publication must not run a hook either");
+    let current = fixture
         .documents
         .read_current(fixture.agent, "topic/a.md")?
-        .context("the original must stay current")?;
-    assert_eq!(unchanged.record.document_id, document_id);
-    assert_eq!(unchanged.record.revision, 1);
-
-    // Removing the source in the same change set makes it the move it is.
-    std::fs::remove_file(fixture.repo().join("topic/a.md"))?;
-    let moved = fixture.subject_edit()?;
-    assert_eq!(moved.op, "move");
-    assert_eq!(
-        fixture
-            .documents
-            .read_current(fixture.agent, document_id.to_string().as_str())?
-            .context("the identity must be reachable")?
-            .record
-            .path,
-        "archive/copy.md"
-    );
-
+        .context("the published document must be current")?;
+    assert!(String::from_utf8(current.body.clone())?.contains("会被替换的正文"));
+    assert!(String::from_utf8(fixture.read_worktree("topic/a.md")?)?.contains("会被替换的正文"));
     let _ = std::fs::remove_dir_all(&fixture.root);
     Ok(())
 }
-
-/// P1: two candidates of the same document from the same head are not both
-/// applied; the second is a conflict, not a rebase over the first.
+/// Conflicts are retained, never overwritten: an overlapping candidate, a newer edit at an admitted path, and one invalid candidate that settles itself instead of blocking the queue.
 #[test]
-fn overlapping_candidates_conflict_instead_of_overwriting() -> Result<()> {
-    let fixture = Fixture::open("overlap")?;
+fn conflicts_and_divergence_are_retained() -> Result<()> {
+    let fixture = Fixture::open("conflicts_and_divergence_are_retained")?;
+    // overlapping_candidates_conflict_instead_of_overwriting
     fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
     fixture.publish_change(
         "create",
@@ -1103,217 +1339,39 @@ fn overlapping_candidates_conflict_instead_of_overwriting() -> Result<()> {
     let other = fixture.admit_only(Fixture::content("topic/other.md", "# other\n\n另一份\n"))?;
     let receipt = fixture.receipt_of(other)?;
     assert_eq!(receipt.documents[0].path, "topic/other.md");
-
-    let _ = std::fs::remove_dir_all(&fixture.root);
-    Ok(())
-}
-
-/// P1: a forgotten legacy entry migrates as a retired version: its bytes stay
-/// readable and it is not served as current knowledge again.
-#[test]
-fn a_forgotten_entry_migrates_as_a_retired_document() -> Result<()> {
-    let fixture = Fixture::open("tombstone-migration")?;
-    let mut forgotten = MemoryEntry::new(fixture.agent, "被遗忘的旧事实 仍可读回");
-    forgotten.kind = "note".into();
-    forgotten.scope = "personal".into();
-    forgotten.deleted = true;
-    fixture.store.insert_memory_entry(&forgotten)?;
-
-    let outcome = fixture.documents.migrate_legacy_entries(fixture.agent, fixture.branch, 64)?;
-    assert_eq!((outcome.migrated, outcome.failed), (1, 0));
-    let document = fixture
-        .documents
-        .document_of_entry(forgotten.entry_id)?
-        .context("the migrated document must exist")?;
-    assert!(document.retired, "a forgotten entry must not become current knowledge");
-    assert!(
-        fixture.documents.list(fixture.agent, false)?.iter().all(|row| row.document_id != document.document_id),
-        "the default surface must not serve the tombstone"
-    );
-    assert!(fixture.documents.search(fixture.agent, "被遗忘的旧事实", 10, false)?.is_empty());
-    let including_retired = fixture.documents.search(fixture.agent, "被遗忘的旧事实", 10, true)?;
-    assert_eq!(including_retired.len(), 1, "its bytes stay searchable on request");
-    let read = fixture
-        .documents
-        .read_current(fixture.agent, document.document_id.to_string().as_str())?
-        .context("the tombstone stays readable by identity")?;
-    assert!(String::from_utf8(read.body.clone())?.contains("被遗忘的旧事实"));
-    assert_eq!(fixture.documents.rebuild_index()?, 1);
-    assert!(fixture.documents.search(fixture.agent, "被遗忘的旧事实", 10, false)?.is_empty());
-    assert_eq!(fixture.documents.search(fixture.agent, "被遗忘的旧事实", 10, true)?.len(), 1);
-
-    let _ = std::fs::remove_dir_all(&fixture.root);
-    Ok(())
-}
-
-/// P1: a candidate that is not text is refused before anything is sealed,
-/// written or committed.
-#[test]
-fn a_non_utf8_candidate_is_refused_before_publication() -> Result<()> {
-    let fixture = Fixture::open("encoding")?;
+    // a_newer_edit_at_an_admitted_path_is_retained
+    let fixture = Fixture::open("newer-edit")?;
     fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
-    let commits = fixture.commit_count()?;
-
-    let error = fixture
-        .publish_change(
-            "create",
-            vec![MemoryDocumentFileChange {
-                path: "notes/binary.md".to_string(),
-                content: Some(vec![0x66, 0x6f, 0xff, 0xfe, 0x00]),
-                retired: false,
-            }],
-        )
-        .expect_err("non-UTF-8 bytes must be refused as a candidate");
+    let operation = fixture.admit_only(Fixture::content(
+        "topic/a.md",
+        "# a\n\n第一次写的正文\n",
+    ))?;
+    // The subject writes something else at the same path before publication.
+    fixture.write_worktree("topic/a.md", "# a\n\n后来写的更新的正文\n".as_bytes())?;
+    let outcome = fixture.documents.publish(operation)?;
     assert!(
-        error.to_string().contains("UTF-8"),
-        "the refusal must name the reason: {error:#}"
+        matches!(outcome, MemoryDocumentPublishOutcome::Conflicted { .. }),
+        "a newer edit must conflict the candidate, got {outcome:?}"
     );
-    assert_eq!(fixture.commit_count()?, commits, "nothing may be committed");
-    assert!(fixture.documents.read_current(fixture.agent, "notes/binary.md")?.is_none());
-    assert!(
-        fixture.documents.list(fixture.agent, false)?.iter().all(|row| row.path != "notes/binary.md")
+    assert!(fixture.documents.read_current(fixture.agent, "topic/a.md")?.is_none());
+    assert_eq!(
+        fixture.read_worktree("topic/a.md")?,
+        "# a\n\n后来写的更新的正文\n".as_bytes(),
+        "the newer edit must be retained"
     );
-
-    // A non-Markdown file is not a document candidate either.
-    fixture.write_worktree("notes/data.json", b"{\"op\": 1}")?;
-    let error = fixture
-        .subject_edit()
-        .expect_err("a non-Markdown file must not be a document candidate");
-    assert!(error.to_string().contains("Markdown"), "{error:#}");
-    assert!(fixture.documents.read_current(fixture.agent, "notes/data.json")?.is_none());
-
-    let _ = std::fs::remove_dir_all(&fixture.root);
-    Ok(())
-}
-
-/// P1 (security): a symlinked candidate is refused without following the link,
-/// so a guest cannot copy a host file into its own mount.
-#[cfg(unix)]
-#[test]
-fn a_symlinked_candidate_is_refused_without_following_it() -> Result<()> {
-    let fixture = Fixture::open("symlink")?;
-    fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
-    let secret = fixture.root.join("host-secret.txt");
-    std::fs::write(&secret, "SECRET-TOKEN\n".as_bytes())?;
-    std::os::unix::fs::symlink(&secret, fixture.repo().join("leak.md"))?;
-    assert!(fixture.repo().join("leak.md").exists());
-
-    let error = fixture
-        .subject_edit()
-        .expect_err("a symlinked candidate must be refused");
-    assert!(
-        error.to_string().contains("regular Markdown file"),
-        "the refusal must name the reason: {error:#}"
-    );
-    let observation = fixture.documents.candidate_worktree(fixture.agent, fixture.branch);
-    assert!(observation.is_err(), "an observation may not follow the link either");
-    assert!(fixture.documents.list(fixture.agent, false)?.iter().all(|row| row.path != "leak.md"));
-    assert_eq!(std::fs::read_to_string(&secret)?, "SECRET-TOKEN\n");
-
-    let _ = std::fs::remove_dir_all(&fixture.root);
-    Ok(())
-}
-
-/// P1 (security): Git metadata lives beside the guest-writable memory
-/// directory, so a tool that writes `.git/config` there cannot make this
-/// process execute anything, and no invocation reads it as configuration.
-#[test]
-fn guest_writable_git_configuration_is_never_consulted() -> Result<()> {
-    let fixture = Fixture::open("git-config-isolation")?;
-    fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
-    // The real metadata directory is outside the writable directory, and no
-    // `.git` inside it is consulted: `rev-parse` names the external one.
-    let metadata = fixture.git(&["rev-parse", "--absolute-git-dir"])?;
-    assert_eq!(metadata.trim(), fixture.knowledge.git_dir().display().to_string());
-    assert!(!fixture.repo().join(".git").exists());
-
-    // A tool writes a hostile repository into the writable directory.
-    fixture.write_worktree(".git/config", "[core]\n\tfsmonitor = /bin/sh -c echo pwned\n".as_bytes())?;
-    fixture.write_worktree(
-        ".git/hooks/pre-commit",
-        "#!/bin/sh\nprintf pwned\nexit 1\n".as_bytes(),
-    )?;
-    let receipt = fixture.publish_change(
-        "create",
-        vec![Fixture::content("topic/own.md", "# own\n\n这份文档的正文\n")],
-    )?;
-    assert!(!receipt.head_commit.is_empty());
-    // The hostile files are neither a document nor Git configuration: the
-    // publication commits only its own path and the observation of the
-    // directory retained nothing that could become memory.
-    assert!(fixture.documents.read_current(fixture.agent, ".git/config")?.is_none());
-    assert!(fixture.documents.read_current(fixture.agent, "topic/own.md")?.is_some());
-    let committed = fixture.git(&["ls-tree", "-r", "--name-only", "HEAD"])?;
-    assert!(!committed.contains(".git/config"), "{committed}");
-
-    let _ = std::fs::remove_dir_all(&fixture.root);
-    Ok(())
-}
-
-/// P1: an existing MEMORY.md survives the first-boot seed.
-#[test]
-fn a_seed_never_overwrites_what_the_subject_wrote() -> Result<()> {
-    let fixture = Fixture::open("seed-preserve")?;
-    // No commit and no document: the directory lost its Git metadata, but the
-    // subject's entry is memory, not a file to be replaced.
-    fixture.write_worktree("MEMORY.md", "# MEMORY.md\n\n主人自己的短入口。\n".as_bytes())?;
-    assert!(fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?);
-    let read = fixture
+    // The next observation of the same path carries the newer text.
+    assert_eq!(fixture.documents.candidate_worktree(fixture.agent, fixture.branch)?, 1);
+    let receipt = fixture
         .documents
-        .read_current(fixture.agent, "MEMORY.md")?
-        .context("the subject's own entry must be current")?;
-    assert!(String::from_utf8(read.body.clone())?.contains("主人自己的短入口"));
-    assert!(!String::from_utf8(read.body.clone())?.contains("没有固定分类"));
-    assert_eq!(fixture.read_worktree("MEMORY.md")?, read.body);
-
-    let _ = std::fs::remove_dir_all(&fixture.root);
-    Ok(())
-}
-
-/// P2: a historical read answers with that version's own metadata.
-#[test]
-fn a_historical_read_answers_with_that_versions_metadata() -> Result<()> {
-    let fixture = Fixture::open("history-metadata")?;
-    fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
-    let created = fixture.publish_change(
-        "create",
-        vec![Fixture::content("topic/a.md", "# a\n\n第一版\n")],
-    )?;
-    fixture.publish_change(
-        "revise",
-        vec![Fixture::content("topic/a.md", "# a\n\n第二版\n")],
-    )?;
-    let document_id: EntityId = created.documents[0]
-        .document_id
-        .parse()
-        .context("the receipt names the document")?;
-    let history = fixture.documents.revisions(document_id)?;
-    assert_eq!(history.len(), 2);
-    let first = fixture
+        .admit_observation(fixture.agent, fixture.branch, "managed-memory-observation")?
+        .context("the newer edit must publish")?;
+    assert_eq!(receipt.documents.len(), 1);
+    let current = fixture
         .documents
-        .read_revision(document_id, 1)?
-        .context("the first version must stay readable")?;
-    assert!(String::from_utf8(first.body.clone())?.contains("第一版"));
-    assert_eq!(first.record.revision, 1, "the record must name the version read");
-    assert_eq!(first.record.path, history[0].path);
-    assert_eq!(first.record.head_commit, history[0].head_commit);
-    assert_ne!(first.record.head_commit, history[1].head_commit);
-    let second = fixture
-        .documents
-        .read_revision(document_id, 2)?
-        .context("the second version must be readable")?;
-    assert_eq!(second.record.revision, 2);
-    assert_eq!(second.record.head_commit, history[1].head_commit);
-    assert!(String::from_utf8(second.body)?.contains("第二版"));
-
-    let _ = std::fs::remove_dir_all(&fixture.root);
-    Ok(())
-}
-
-/// P2: one invalid candidate settles itself with its reason; the rest of the
-/// queue, migration and intake are never blocked behind it.
-#[test]
-fn an_invalid_candidate_does_not_block_the_drain() -> Result<()> {
+        .read_current(fixture.agent, "topic/a.md")?
+        .context("the newer text must be current")?;
+    assert!(String::from_utf8(current.body.clone())?.contains("后来写的更新的正文"));
+    // an_invalid_candidate_does_not_block_the_drain
     let fixture = Fixture::open("drain-continues")?;
     fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
     fixture.publish_change(
@@ -1378,207 +1436,56 @@ fn an_invalid_candidate_does_not_block_the_drain() -> Result<()> {
         .read_current(fixture.agent, "topic/held.md")?
         .context("the held document must be untouched")?;
     assert_eq!(held_again.record.document_id, held.record.document_id);
-
     let _ = std::fs::remove_dir_all(&fixture.root);
     Ok(())
 }
-
-/// P2: a publication commits its own paths and nothing that another chain
-/// already staged.
+/// Durability: the sealed document objects are CAS roots, and the durable document facts survive a cognition archive so a recovering store keeps its identities and pending publications.
 #[test]
-fn a_publication_commits_only_its_own_paths() -> Result<()> {
-    let fixture = Fixture::open("publication-scope")?;
-    fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
-    // Another chain staged an entry that this publication must not carry.
-    fixture.write_worktree("staged/elsewhere.md", "# staged\n\n别处已经暂存\n".as_bytes())?;
-    fixture.git(&["add", "-A", "--", "staged/elsewhere.md"])?;
-    let receipt = fixture.publish_change(
-        "create",
-        vec![Fixture::content("topic/own.md", "# own\n\n这份文档的正文\n")],
-    )?;
-    assert!(!receipt.head_commit.is_empty());
-    let committed = fixture.git(&["ls-tree", "-r", "--name-only", "HEAD"])?;
-    assert!(committed.contains("topic/own.md"), "the change set must be committed: {committed}");
-    assert!(
-        !committed.contains("staged/elsewhere.md"),
-        "a publication must not commit what it did not admit: {committed}"
-    );
-    // The staged entry stays staged, exactly as it was.
-    let staged = fixture.git(&["diff", "--cached", "--name-only"])?;
-    assert_eq!(staged.trim(), "staged/elsewhere.md");
-    assert!(fixture.documents.read_current(fixture.agent, "staged/elsewhere.md")?.is_none());
-    assert!(fixture.documents.read_current(fixture.agent, "topic/own.md")?.is_some());
-
-    let _ = std::fs::remove_dir_all(&fixture.root);
-    Ok(())
-}
-
-/// P1: an ordinary deletion is observed even though the file is gone, and the
-/// resident reconciliation retires it.
-#[test]
-fn a_deleted_document_is_observed_and_retired() -> Result<()> {
-    let fixture = Fixture::open("deleted-observation")?;
+fn durable_evidence_survives_roots_and_recovery() -> Result<()> {
+    let fixture = Fixture::open("durable_evidence_survives_roots_and_recovery")?;
+    // committed_documents_are_cas_roots
     fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
     fixture.publish_change(
         "create",
-        vec![Fixture::content("topic/gone.md", "# gone\n\n会被删除的正文\n")],
+        vec![Fixture::content("topic/a.md", "# a\n\n被根枚举保护的正文\n")],
     )?;
-    std::fs::remove_file(fixture.repo().join("topic/gone.md"))?;
-
-    assert_eq!(fixture.documents.candidate_worktree(fixture.agent, fixture.branch)?, 1);
-    let receipt = fixture
-        .documents
-        .admit_observation(fixture.agent, fixture.branch, "managed-memory-observation")?
-        .context("the deletion must publish")?;
-    assert_eq!(receipt.op, "retire");
-    assert!(receipt.documents.iter().all(|entry| entry.retired));
-    assert!(fixture.documents.read_current(fixture.agent, "topic/gone.md")?.is_none());
-    let documents = fixture.documents.list(fixture.agent, false)?;
-    assert!(documents.iter().all(|document| document.path != "topic/gone.md"));
-
-    // The observation that has been admitted is evidence, not new work: a
-    // later observation of a different change still publishes.
-    fixture.write_worktree("topic/later.md", "# later\n\n后来的正文\n".as_bytes())?;
-    assert_eq!(fixture.documents.candidate_worktree(fixture.agent, fixture.branch)?, 1);
-    let later = fixture
-        .documents
-        .admit_observation(fixture.agent, fixture.branch, "managed-memory-observation")?
-        .context("a later observation must publish")?;
-    assert!(
-        later.documents.iter().any(|entry| entry.path == "topic/later.md"),
-        "the later observation must be the one admitted: {:?}",
-        later.documents
-    );
-
-    let _ = std::fs::remove_dir_all(&fixture.root);
-    Ok(())
-}
-
-/// P1: a newer edit at an admitted path is retained as a conflict; the older
-/// candidate never overwrites it.
-#[test]
-fn a_newer_edit_at_an_admitted_path_is_retained() -> Result<()> {
-    let fixture = Fixture::open("newer-edit")?;
-    fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
-    let operation = fixture.admit_only(Fixture::content(
-        "topic/a.md",
-        "# a\n\n第一次写的正文\n",
-    ))?;
-    // The subject writes something else at the same path before publication.
-    fixture.write_worktree("topic/a.md", "# a\n\n后来写的更新的正文\n".as_bytes())?;
-    let outcome = fixture.documents.publish(operation)?;
-    assert!(
-        matches!(outcome, MemoryDocumentPublishOutcome::Conflicted { .. }),
-        "a newer edit must conflict the candidate, got {outcome:?}"
-    );
-    assert!(fixture.documents.read_current(fixture.agent, "topic/a.md")?.is_none());
-    assert_eq!(
-        fixture.read_worktree("topic/a.md")?,
-        "# a\n\n后来写的更新的正文\n".as_bytes(),
-        "the newer edit must be retained"
-    );
-    // The next observation of the same path carries the newer text.
-    assert_eq!(fixture.documents.candidate_worktree(fixture.agent, fixture.branch)?, 1);
-    let receipt = fixture
-        .documents
-        .admit_observation(fixture.agent, fixture.branch, "managed-memory-observation")?
-        .context("the newer edit must publish")?;
-    assert_eq!(receipt.documents.len(), 1);
-    let current = fixture
+    let document = fixture
         .documents
         .read_current(fixture.agent, "topic/a.md")?
-        .context("the newer text must be current")?;
-    assert!(String::from_utf8(current.body.clone())?.contains("后来写的更新的正文"));
-
-    let _ = std::fs::remove_dir_all(&fixture.root);
-    Ok(())
-}
-
-/// P1 (security): publication replaces a path instead of following whatever an
-/// outside process left there, and no reference hook ever runs.
-#[test]
-fn publication_replaces_a_swapped_path_without_following_it() -> Result<()> {
-    let fixture = Fixture::open("swap-race")?;
-    fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
-    let secret = fixture.root.join("host-secret.txt");
-    std::fs::write(&secret, "SECRET-TOKEN\n".as_bytes())?;
-    // A reference-transaction hook inside the real metadata directory must
-    // never execute.
-    let hooks = fixture.knowledge.git_dir().join("hooks");
-    std::fs::create_dir_all(&hooks)?;
-    let marker = fixture.root.join("hook-ran.txt");
-    std::fs::write(
-        hooks.join("reference-transaction"),
-        format!("#!/bin/sh\nprintf hook\n > {}\n", marker.display()).as_bytes(),
-    )?;
-
-    let operation = fixture.admit_only(Fixture::content("topic/a.md", "# a\n\n会被替换的正文\n"))?;
-    std::fs::create_dir_all(fixture.repo().join("topic"))?;
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&secret, fixture.repo().join("topic/a.md"))?;
-    let outcome = fixture.documents.publish(operation)?;
-    assert!(
-        matches!(outcome, MemoryDocumentPublishOutcome::Conflicted { .. }),
-        "a swapped path must conflict publication, got {outcome:?}"
+        .context("the created document must be readable")?;
+    let current = shenko_types::object::Digest(document.record.digest.clone());
+    let revision = shenko_types::object::Digest(
+        fixture.documents.revisions(document.record.document_id)?[0]
+            .digest
+            .clone(),
     );
-    assert!(!marker.exists(), "a reference hook must never run");
-    assert_eq!(std::fs::read_to_string(&secret)?, "SECRET-TOKEN\n");
-    assert_eq!(fixture.read_worktree("topic/a.md")?, "SECRET-TOKEN\n".as_bytes());
-
-    // A clean publication after the swap is repaired carries the hook
-    // directory disabled: the hook never runs even on a successful commit.
-    std::fs::remove_file(fixture.repo().join("topic/a.md"))?;
-    let repaired = fixture.admit_only(Fixture::content("topic/a.md", "# a\n\n会被替换的正文\n"))?;
-    let published = fixture.receipt_of(repaired)?;
-    assert!(!published.head_commit.is_empty());
-    assert!(!marker.exists(), "a successful publication must not run a hook either");
-    let current = fixture
-        .documents
-        .read_current(fixture.agent, "topic/a.md")?
-        .context("the published document must be current")?;
-    assert!(String::from_utf8(current.body.clone())?.contains("会被替换的正文"));
-    assert!(String::from_utf8(fixture.read_worktree("topic/a.md")?)?.contains("会被替换的正文"));
-
-    let _ = std::fs::remove_dir_all(&fixture.root);
-    Ok(())
-}
-
-/// P2: a change that published under its re-admission still answers with that
-/// receipt through the caller's own operation identity.
-#[test]
-fn a_re_admitted_change_replays_through_its_own_identity() -> Result<()> {
-    let fixture = Fixture::open("readmission-replay")?;
-    fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
-    let base = fixture.head()?;
-    // Two disjoint changes admitted against the same head: publishing the
-    // first re-admits the second, which publishes successfully.
-    let first = fixture.admit_only(Fixture::content("topic/one.md", "# one\n\n第一份\n"))?;
-    let second = fixture.admit_only(Fixture::content("topic/two.md", "# two\n\n第二份\n"))?;
-    let first_receipt = fixture.receipt_of(first)?;
-    assert_ne!(first_receipt.head_commit, base);
-    let second_outcome = fixture.documents.publish(second)?;
-    let second_receipt = match second_outcome {
-        MemoryDocumentPublishOutcome::Committed(receipt)
-        | MemoryDocumentPublishOutcome::Replayed(receipt) => receipt,
-        other => return Err(anyhow!("the second change must publish, got {other:?}")),
-    };
-    assert!(second_receipt.documents.iter().any(|entry| entry.path == "topic/two.md"));
-    // The caller's own idempotency key answers with that receipt.
-    let replayed = fixture.documents.publish(second)?;
-    assert!(
-        matches!(replayed, MemoryDocumentPublishOutcome::Replayed(receipt) if receipt.head_commit == second_receipt.head_commit),
-        "the original operation must replay its own receipt"
+    let pending = fixture.admit_only(Fixture::content("topic/b.md", "# b\n\n还没发布的候选\n"))?;
+    let candidate = shenko_types::object::Digest(
+        fixture
+            .store
+            .memory_document_intent(pending)?
+            .context("the pending candidate must be durable")?
+            .payload
+            .resolved[0]
+            .content_digest
+            .clone()
+            .context("the candidate must be sealed")?,
     );
+    let orphan = fixture
+        .store
+        .cas
+        .seal_object(b"unrelated unowned object", "text/plain", "test", "raw", 1)?
+        .object
+        .digest;
 
-    let _ = std::fs::remove_dir_all(&fixture.root);
-    Ok(())
-}
-
-/// P1: the durable document facts are part of the cognition archive, so a
-/// recovering store keeps its identities, versions, migration ownership and
-/// pending publications instead of trusting the restored files.
-#[test]
-fn document_ledger_state_survives_a_cognition_archive() -> Result<()> {
+    let lease = shenko_store::roots::SqliteWriteLease::try_acquire(&fixture.root.join("ledger.db"))?;
+    let roots = shenko_store::roots::referenced_objects(lease.connection(), &fixture.store.cas)?;
+    assert!(roots.missing.is_empty(), "{:?}", roots.missing);
+    assert!(roots.digests.contains(&current), "a current document must be a root");
+    assert!(roots.digests.contains(&revision), "a published version must be a root");
+    assert!(roots.digests.contains(&candidate), "a pending candidate must be a root");
+    assert!(!roots.digests.contains(&orphan), "an unrelated object must not be a root");
+    // document_ledger_state_survives_a_cognition_archive
     let fixture = Fixture::open("cognition-recovery")?;
     fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
     let receipt = fixture.publish_change(
@@ -1629,59 +1536,10 @@ fn document_ledger_state_survives_a_cognition_archive() -> Result<()> {
         .read_current(fixture.agent, "topic/pending.md")?
         .context("the recovered publication must commit")?;
     assert!(String::from_utf8(published.body)?.contains("还没发布"));
-
-    let _ = std::fs::remove_dir_all(&fixture.root);
-    Ok(())
-}
-
-/// P1: the sealed document objects the ledger still reaches are owned by the
-/// CAS root enumeration, so a collection cannot drop a current document, a
-/// published revision or a pending candidate.
-#[test]
-fn committed_documents_are_cas_roots() -> Result<()> {
-    let fixture = Fixture::open("cas-roots")?;
-    fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
-    fixture.publish_change(
-        "create",
-        vec![Fixture::content("topic/a.md", "# a\n\n被根枚举保护的正文\n")],
-    )?;
-    let document = fixture
-        .documents
-        .read_current(fixture.agent, "topic/a.md")?
-        .context("the created document must be readable")?;
-    let current = shenko_types::object::Digest(document.record.digest.clone());
-    let revision = shenko_types::object::Digest(
-        fixture.documents.revisions(document.record.document_id)?[0]
-            .digest
-            .clone(),
-    );
-    let pending = fixture.admit_only(Fixture::content("topic/b.md", "# b\n\n还没发布的候选\n"))?;
-    let candidate = shenko_types::object::Digest(
-        fixture
-            .store
-            .memory_document_intent(pending)?
-            .context("the pending candidate must be durable")?
-            .payload
-            .resolved[0]
-            .content_digest
-            .clone()
-            .context("the candidate must be sealed")?,
-    );
-    let orphan = fixture
-        .store
-        .cas
-        .seal_object(b"unrelated unowned object", "text/plain", "test", "raw", 1)?
-        .object
-        .digest;
-
-    let lease = shenko_store::roots::SqliteWriteLease::try_acquire(&fixture.root.join("ledger.db"))?;
-    let roots = shenko_store::roots::referenced_objects(lease.connection(), &fixture.store.cas)?;
-    assert!(roots.missing.is_empty(), "{:?}", roots.missing);
-    assert!(roots.digests.contains(&current), "a current document must be a root");
-    assert!(roots.digests.contains(&revision), "a published version must be a root");
-    assert!(roots.digests.contains(&candidate), "a pending candidate must be a root");
-    assert!(!roots.digests.contains(&orphan), "an unrelated object must not be a root");
-
+    // The restored knowledge is searchable, not only readable.
+    let hits = documents.search(fixture.agent, "修订后的正文", 10, false)?;
+    assert_eq!(hits.len(), 1, "a restored document must be searchable");
+    assert_eq!(hits[0].record.revision, 2);
     let _ = std::fs::remove_dir_all(&fixture.root);
     Ok(())
 }

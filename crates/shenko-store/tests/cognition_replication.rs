@@ -1203,20 +1203,23 @@ fn divergence_is_kept_and_the_workspace_is_not_recovery_data() {
             )
             .unwrap();
         assert!(outcome.restored_git_history);
+        // The restored metadata lives beside the writable memory directory.
+        let b_metadata = shenko_store::memory_git_dir(&b_memory);
         for relative in ["hooks/pre-commit", "hooks/post-update.sample", "template-extra"] {
-            assert!(!b_memory.join(".git").join(relative).exists(),
+            assert!(!b_metadata.join(relative).exists(),
                 "restored managed Git inherited an ambient template: {relative}");
         }
         assert_eq!(
             std::fs::read_to_string(b_memory.join("note.md")).unwrap(),
             "memory body"
         );
+        let restored_head = git_at(&b_metadata, &b_memory, &["rev-parse", "HEAD"]);
         assert_eq!(
-            git(&b_memory, &["rev-parse", "HEAD"]),
-            git(&git_memory, &["rev-parse", "HEAD"]),
+            restored_head.as_deref().map(str::trim),
+            git(&git_memory, &["rev-parse", "HEAD"]).as_deref().map(str::trim),
             "the restored history must reach the same commit"
         );
-        let retained_hook = b_memory.join(".git/hooks/pre-commit");
+        let retained_hook = b_metadata.join("hooks/pre-commit");
         std::fs::create_dir_all(retained_hook.parent().unwrap()).unwrap();
         std::fs::write(&retained_hook, b"#!/bin/sh\n# retained receiver hook\nexit 0\n").unwrap();
         #[cfg(unix)]
@@ -1225,8 +1228,9 @@ fn divergence_is_kept_and_the_workspace_is_not_recovery_data() {
             std::fs::set_permissions(&retained_hook, std::fs::Permissions::from_mode(0o750)).unwrap();
         }
         let hook_bytes = std::fs::read(&retained_hook).unwrap();
-        let config_bytes = std::fs::read(b_memory.join(".git/config")).unwrap();
-        let original_head = git(&b_memory, &["rev-parse", "HEAD"]).unwrap();
+        let config_bytes = std::fs::read(b_metadata.join("config")).unwrap();
+        let original_head =
+            git_at(&b_metadata, &b_memory, &["rev-parse", "HEAD"]).unwrap();
         #[cfg(unix)]
         let hook_mode = {
             use std::os::unix::fs::PermissionsExt;
@@ -1240,14 +1244,34 @@ fn divergence_is_kept_and_the_workspace_is_not_recovery_data() {
             },
         ).unwrap();
         assert!(repeated.restored_git_history);
-        assert_eq!(git(&b_memory, &["rev-parse", "HEAD"]).unwrap(), original_head);
+        assert_eq!(
+            git_at(&b_metadata, &b_memory, &["rev-parse", "HEAD"]).unwrap(),
+            original_head
+        );
         assert_eq!(std::fs::read(&retained_hook).unwrap(), hook_bytes);
-        assert_eq!(std::fs::read(b_memory.join(".git/config")).unwrap(), config_bytes);
+        assert_eq!(std::fs::read(b_metadata.join("config")).unwrap(), config_bytes);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&retained_hook).unwrap().permissions().mode(), hook_mode);
         }
+    }
+}
+
+/// Run one Git command against an explicit metadata directory.
+fn git_at(metadata: &std::path::Path, work_tree: &std::path::Path, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(metadata)
+        .arg("--work-tree")
+        .arg(work_tree)
+        .args(args)
+        .output()
+        .ok()?;
+    if output.status.success() {
+        Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        None
     }
 }
 
