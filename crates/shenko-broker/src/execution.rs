@@ -1948,7 +1948,7 @@ mod tests {
             tokio::select! {
                 _accepted = listener.accept() => {
                     let (socket, _) = _accepted?;
-                    let first = [0_u8; 1];
+                    let mut first = [0_u8; 1];
                     if socket.peek(&mut first).await? == 0 { continue; }
                     let signal_tx = signal_tx.clone();
                     let wire_tx = wire_tx.clone();
