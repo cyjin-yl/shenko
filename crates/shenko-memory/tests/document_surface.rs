@@ -59,7 +59,9 @@ impl Fixture {
 
     fn git(&self, args: &[&str]) -> Result<String> {
         let output = Command::new("git")
-            .arg("-C")
+            .arg("--git-dir")
+            .arg(self.knowledge.git_dir())
+            .arg("--work-tree")
             .arg(self.repo())
             .args(args)
             .output()
@@ -808,7 +810,8 @@ fn concurrent_publishers_and_restart_keep_one_tree() -> Result<()> {
 #[test]
 fn a_first_publication_recovers_without_a_recorded_head() -> Result<()> {
     let fixture = Fixture::open("unborn-recovery")?;
-    assert!(!fixture.repo().join(".git/HEAD").exists() || fixture.head().is_err());
+    assert!(fixture.head().is_err(), "the first publication starts unborn");
+    assert!(fixture.knowledge.git_dir().join("HEAD").exists());
     let operation = EntityId::new();
     fixture.documents.submit(&MemoryDocumentChangeRequest {
         operation_id: operation,
@@ -1204,6 +1207,42 @@ fn a_symlinked_candidate_is_refused_without_following_it() -> Result<()> {
     assert!(observation.is_err(), "an observation may not follow the link either");
     assert!(fixture.documents.list(fixture.agent, false)?.iter().all(|row| row.path != "leak.md"));
     assert_eq!(std::fs::read_to_string(&secret)?, "SECRET-TOKEN\n");
+
+    let _ = std::fs::remove_dir_all(&fixture.root);
+    Ok(())
+}
+
+/// P1 (security): Git metadata lives beside the guest-writable memory
+/// directory, so a tool that writes `.git/config` there cannot make this
+/// process execute anything, and no invocation reads it as configuration.
+#[test]
+fn guest_writable_git_configuration_is_never_consulted() -> Result<()> {
+    let fixture = Fixture::open("git-config-isolation")?;
+    fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
+    // The real metadata directory is outside the writable directory, and no
+    // `.git` inside it is consulted: `rev-parse` names the external one.
+    let metadata = fixture.git(&["rev-parse", "--absolute-git-dir"])?;
+    assert_eq!(metadata.trim(), fixture.knowledge.git_dir().display().to_string());
+    assert!(!fixture.repo().join(".git").exists());
+
+    // A tool writes a hostile repository into the writable directory.
+    fixture.write_worktree(".git/config", "[core]\n\tfsmonitor = /bin/sh -c echo pwned\n".as_bytes())?;
+    fixture.write_worktree(
+        ".git/hooks/pre-commit",
+        "#!/bin/sh\nprintf pwned\nexit 1\n".as_bytes(),
+    )?;
+    let receipt = fixture.publish_change(
+        "create",
+        vec![Fixture::content("topic/own.md", "# own\n\n这份文档的正文\n")],
+    )?;
+    assert!(!receipt.head_commit.is_empty());
+    // The hostile files are neither a document nor Git configuration: the
+    // publication commits only its own path and the observation of the
+    // directory retained nothing that could become memory.
+    assert!(fixture.documents.read_current(fixture.agent, ".git/config")?.is_none());
+    assert!(fixture.documents.read_current(fixture.agent, "topic/own.md")?.is_some());
+    let committed = fixture.git(&["ls-tree", "-r", "--name-only", "HEAD"])?;
+    assert!(!committed.contains(".git/config"), "{committed}");
 
     let _ = std::fs::remove_dir_all(&fixture.root);
     Ok(())

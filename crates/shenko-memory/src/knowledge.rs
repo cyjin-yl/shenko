@@ -31,28 +31,109 @@ pub(crate) struct DocumentTreeChange<'a> {
 /// One explainable text unit of knowledge in the memory repository.
 pub struct GitKnowledgeStore {
     root: PathBuf,
+    /// The Git metadata directory. It lives beside the managed memory
+    /// directory, never inside it: the memory directory is guest-writable, so
+    /// a repository-local `core.fsmonitor`, `filter.*.clean` or `core.hooksPath`
+    /// written there would run as this process. Every invocation names this
+    /// directory explicitly, so nothing inside the writable directory is ever
+    /// consulted as Git configuration.
+    git_dir: PathBuf,
     projection: std::sync::Arc<std::sync::Mutex<()>>,
+}
+
+/// Where the Git metadata of one managed memory directory lives: a sibling of
+/// the directory itself, outside every guest-writable mount.
+pub fn memory_git_dir(root: &Path) -> PathBuf {
+    let name = root
+        .file_name()
+        .map(|name| format!("{}-git", name.to_string_lossy()))
+        .unwrap_or_else(|| "memory-git".to_string());
+    root.with_file_name(name)
 }
 
 impl GitKnowledgeStore {
     /// Open the memory repository, initializing it when the directory exists
     /// but the repository was never created (recovery from a copied data dir).
+    ///
+    /// An existing repository keeps its metadata wherever it is found: opening
+    /// one whose `.git` still sits inside the memory directory relocates it
+    /// beside the directory, so no guest-writable path holds Git
+    /// configuration from that point on.
     pub fn open(root: PathBuf) -> Result<Self> {
+        Self::open_at(root.clone(), memory_git_dir(&root))
+    }
+
+    /// Open the memory repository with its Git metadata at an explicit
+    /// directory.
+    pub fn open_at(root: PathBuf, git_dir: PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&root)
             .with_context(|| format!("create memory knowledge root {}", root.display()))?;
-        let store = Self { root, projection: std::sync::Arc::new(std::sync::Mutex::new(())) };
-        if !store.root.join(".git").exists() {
+        let embedded = root.join(".git");
+        if embedded.exists() && !git_dir.exists() {
+            if let Some(parent) = git_dir.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("create Git metadata parent {}", parent.display()))?;
+            }
+            std::fs::rename(&embedded, &git_dir).with_context(|| {
+                format!("relocate memory Git metadata out of {}", root.display())
+            })?;
+        }
+        let store = Self { root, git_dir, projection: std::sync::Arc::new(std::sync::Mutex::new(())) };
+        if !store.git_dir.join("HEAD").exists() {
             // No template: `git init` otherwise copies executable hook samples
             // into `.git/hooks`, which then look like programs the installation
             // never selected.
-            store.run_git(&["init", "--quiet", "--template=", "--initial-branch=main"])?;
+            store.initialize_repository()?;
+            // The pointer git init leaves inside the writable directory is
+            // never read again: every invocation names the metadata directory.
+            let pointer = store.root.join(".git");
+            if pointer.is_file() {
+                let _ = std::fs::remove_file(&pointer);
+            }
         }
         store.run_git(&["rev-parse", "--show-toplevel"])?;
         Ok(store)
     }
 
+    /// Create the repository when neither metadata directory exists. The
+    /// initialization runs without an explicit metadata directory, so it is
+    /// the one command that may create the `.git` pointer the writable
+    /// directory never reads again.
+    fn initialize_repository(&self) -> Result<()> {
+        let git_dir = self.git_dir.to_string_lossy().into_owned();
+        let root = self.root.to_string_lossy().into_owned();
+        let output = Command::new("git")
+            .args([
+                "init",
+                "--quiet",
+                "--template=",
+                "--initial-branch=main",
+                "--separate-git-dir",
+                &git_dir,
+                &root,
+            ])
+            .output()
+            .with_context(|| format!("initialize memory repository {}", self.root.display()))?;
+        ensure!(
+            output.status.success(),
+            "git init failed in {}: {}",
+            self.root.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let pointer = self.root.join(".git");
+        if pointer.is_file() {
+            let _ = std::fs::remove_file(&pointer);
+        }
+        Ok(())
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The Git metadata directory of this repository.
+    pub fn git_dir(&self) -> &Path {
+        &self.git_dir
     }
 
     /// The whole-repository publication lock. The legacy entry projection
@@ -302,7 +383,7 @@ impl GitKnowledgeStore {
         // is never reseeded from the head tree: an entry another chain staged
         // there is its own, and this publication has no business with it.
         if !staged.is_empty() {
-            let index = self.root.join(".git/index");
+            let index = self.git_dir.join("index");
             for change in changes {
                 match change.bytes {
                     Some(bytes) => {
@@ -361,7 +442,9 @@ impl GitKnowledgeStore {
     /// receives the bytes the publication verified, not a filtered form.
     fn write_blob(&self, bytes: &[u8]) -> Result<String> {
         let output = Command::new("git")
-            .arg("-C")
+            .arg("--git-dir")
+            .arg(&self.git_dir)
+            .arg("--work-tree")
             .arg(&self.root)
             .args(["hash-object", "-w", "--no-filters", "--stdin"])
             .stdin(std::process::Stdio::piped())
@@ -394,7 +477,9 @@ impl GitKnowledgeStore {
     /// repository-local configuration the guest could have written.
     fn run_git_command(&self, args: &[&str]) -> Result<String> {
         let output = Command::new("git")
-            .arg("-C")
+            .arg("--git-dir")
+            .arg(&self.git_dir)
+            .arg("--work-tree")
             .arg(&self.root)
             .args(args)
             .env("GIT_AUTHOR_NAME", "Shenko Memory")
@@ -432,7 +517,9 @@ impl GitKnowledgeStore {
     /// never disturbs the index another chain is staging into.
     fn run_git_indexed(&self, index: &Path, args: &[&str]) -> Result<String> {
         let output = Command::new("git")
-            .arg("-C")
+            .arg("--git-dir")
+            .arg(&self.git_dir)
+            .arg("--work-tree")
             .arg(&self.root)
             .args(args)
             .env("GIT_INDEX_FILE", index)
@@ -461,8 +548,14 @@ impl GitKnowledgeStore {
    }
 
     pub(crate) fn run_git_bytes(&self, args: &[&str]) -> Result<Vec<u8>> {
+        self.run_git_command_bytes(args)
+    }
+
+    fn run_git_command_bytes(&self, args: &[&str]) -> Result<Vec<u8>> {
         let output = Command::new("git")
-            .arg("-C")
+            .arg("--git-dir")
+            .arg(&self.git_dir)
+            .arg("--work-tree")
             .arg(&self.root)
             .args(args)
             .env("GIT_AUTHOR_NAME", "Shenko Memory")
@@ -745,7 +838,7 @@ mod tests {
         let agent=EntityId::new();
         let git=GitKnowledgeStore::open(root.join("knowledge")).unwrap();
         for relative in ["hooks/pre-commit", "hooks/post-update.sample", "template-extra"] {
-            assert!(!git.root.join(".git").join(relative).exists(),
+            assert!(!git.git_dir().join(relative).exists(),
                 "managed Git inherited an ambient template: {relative}");
         }
         let entries=(0..3).map(|i|MemoryEntry::new(agent,format!("fact {i}"))).collect::<Vec<_>>();
@@ -768,7 +861,7 @@ mod tests {
         assert!(git.sync_projected_entry(&store,&current).unwrap());
         assert!(!git.sync_projected_entry(&store,&old).unwrap());
         assert!(git.run_git(&["show",&format!("HEAD:{path}")]).unwrap().contains("new exact revision"));
-        let retained_hook = git.root.join(".git/hooks/pre-commit");
+        let retained_hook = git.git_dir().join("hooks/pre-commit");
         std::fs::create_dir_all(retained_hook.parent().unwrap()).unwrap();
         std::fs::write(&retained_hook, b"#!/bin/sh\n# retained memory hook\nexit 0\n").unwrap();
         #[cfg(unix)]
@@ -777,7 +870,7 @@ mod tests {
             std::fs::set_permissions(&retained_hook, std::fs::Permissions::from_mode(0o750)).unwrap();
         }
         let hook_bytes = std::fs::read(&retained_hook).unwrap();
-        let config_bytes = std::fs::read(git.root.join(".git/config")).unwrap();
+        let config_bytes = std::fs::read(git.git_dir().join("config")).unwrap();
         let original_head = git.head_commit().unwrap();
         #[cfg(unix)]
         let hook_mode = {
@@ -788,7 +881,7 @@ mod tests {
         let reopened = GitKnowledgeStore::open(root.join("knowledge")).unwrap();
         assert_eq!(reopened.head_commit().unwrap(), original_head);
         assert_eq!(std::fs::read(&retained_hook).unwrap(), hook_bytes);
-        assert_eq!(std::fs::read(reopened.root.join(".git/config")).unwrap(), config_bytes);
+        assert_eq!(std::fs::read(reopened.git_dir().join("config")).unwrap(), config_bytes);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
