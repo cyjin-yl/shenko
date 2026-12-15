@@ -196,8 +196,24 @@ enum RequestCharge {
     EngineIdle(Vec<String>),
 }
 
+/// One engine idle observation, delivered back off the dispatch loop for
+/// settlement. The pinned reader travels with it so the settle step can
+/// refuse a stale observation after the reader was retired meanwhile.
+struct IdleObservation {
+    request_id: EntityId,
+    source: Arc<dyn InferenceRecoverySource>,
+    samples: Vec<String>,
+}
+
 type Accounting = Arc<Mutex<HashMap<EntityId, AccountedRequest>>>;
 type RecoverySources = Arc<Mutex<HashMap<EntityId, Arc<dyn InferenceRecoverySource>>>>;
+
+/// The pending probe groups of one check: the runtime that answers a distinct
+/// endpoint/model, and the debts whose observation it carries back.
+type IdleProbeGroups = HashMap<(String, String), (
+    Arc<dyn crate::registry::ProviderRuntime>,
+    Vec<(EntityId, Arc<dyn InferenceRecoverySource>)>,
+)>;
 type DomainKvAllocators = Arc<Mutex<HashMap<String, Arc<KvAllocator>>>>;
 
 fn lock_broker_state<'a, T>(state: &'a Mutex<T>, name: &str) -> Result<MutexGuard<'a, T>> {
@@ -917,6 +933,8 @@ struct CompletedRequest {
 
 pub struct Broker {
     rx: mpsc::UnboundedReceiver<Submission>,
+    idle_samples: mpsc::UnboundedSender<IdleObservation>,
+    idle_observations: mpsc::UnboundedReceiver<IdleObservation>,
     domain: Arc<ResourceDomain>,
     registry: Arc<ProviderRegistry>,
     accounting: Accounting,
@@ -1039,9 +1057,12 @@ impl Broker {
         let error_sink = new_error_sink_cell();
         let health_observer: crate::health::HealthObserverCell = Arc::new(parking_lot::RwLock::new(None));
         let stop = tokio_util::sync::CancellationToken::new();
+        let (idle_samples, idle_observations) = mpsc::unbounded_channel::<IdleObservation>();
         Ok((
             Self {
                 rx,
+                idle_samples,
+                idle_observations,
                 domain: Arc::clone(&domain),
                 registry: Arc::clone(&registry),
                 accounting: Arc::clone(&accounting),
@@ -1243,39 +1264,55 @@ impl Broker {
         Ok(())
     }
 
-    /// 观察前固定原请求和读取者。网络 I/O 期间不持有调度锁，只释放采样前已无本地发送者的请求。
-    async fn observe_blocked_compute(&self, queue: &FairQueue) {
+    /// 观察前固定原请求和读取者。网络观测本身在调度循环之外执行：一个不可达
+    /// 或缓慢的引擎不得拖慢其他域的提交、结算与停止处理；采样沿通道送回，按与
+    /// 原来逐字相同的再校验结算。每个域的欠账都按自己的域探测：一个没人排队的
+    /// 失败域也不该挡住其他域的准入与释放（docs/specs/inference.md 的隔离要求）。
+    async fn observe_blocked_compute(&self) {
         let pending = {
             let Ok(accounting) = self.accounting.lock() else { return };
             let Ok(sources) = self.recovery_sources.lock() else { return };
-            let domains: std::collections::HashSet<_> = queue.lanes.iter().flatten()
-                .map(|s| s.resources.domain.identity().domain_id).collect();
-            accounting.iter().filter(|(_, e)| matches!(e.charge, RequestCharge::Unknown(_))
-                && domains.contains(&e.resources.domain.identity().domain_id))
+            accounting.iter().filter(|(_, e)| matches!(e.charge, RequestCharge::Unknown(_)))
                 .filter_map(|(id, _)| sources.get(id).map(|s| (*id, s.clone()))).collect::<Vec<_>>()
         };
-        let mut observations = HashMap::new();
+        // One probe per distinct endpoint/model, so a shared engine behind many
+        // debts is read once per check, never once per debt.
+        let mut groups: IdleProbeGroups = HashMap::new();
         for (id, source) in pending {
             let original = source.binding();
-            let runtime = self.registry.runtime_for(original).or_else(|| self.registry.installed_bindings().into_iter()
-                .find(|b| same_compute_endpoint(b, original)).and_then(|b| self.registry.runtime_for(&b)));
-            let Some(runtime) = runtime else { continue; };
+            let Some(runtime) = self.registry.runtime_for(original).or_else(|| self.registry.installed_bindings().into_iter()
+                .find(|b| same_compute_endpoint(b, original)).and_then(|b| self.registry.runtime_for(&b))) else { continue };
             let key = (runtime.profile().endpoint_origin.clone(), original.model().to_owned());
-            if !observations.contains_key(&key) {
-                let sample = tokio::time::timeout(std::time::Duration::from_secs(3), runtime.idle_compute_evidence(original.model())).await.ok().flatten();
-                observations.insert(key.clone(), sample);
-            }
-            let Some(Some(samples)) = observations.get(&key) else { continue; };
-            let Ok(mut accounting) = self.accounting.lock() else { return };
-            let Ok(sources) = self.recovery_sources.lock() else { return };
-            if !sources.get(&id).is_some_and(|s| Arc::ptr_eq(s, &source)) { continue; }
-            let Some(entry) = accounting.get_mut(&id) else { continue; };
-            if let RequestCharge::Unknown(guard) = &mut entry.charge {
-                if let Some(guard) = guard.take() { guard.release_idle_compute(); }
-                entry.resources.domain.reconcile_debt(id);
-                entry.charge = RequestCharge::EngineIdle(samples.clone());
-                info!(request_id=%id, samples=?samples, "原推理结果仍未知，已从引擎观测释放计算占用");
-            }
+            groups.entry(key).or_insert_with(|| (runtime, Vec::new())).1.push((id, source));
+        }
+        for ((_, model), (runtime, debts)) in groups {
+            let sample_tx = self.idle_samples.clone();
+            tokio::spawn(async move {
+                let observed = tokio::time::timeout(std::time::Duration::from_secs(3),
+                    runtime.idle_compute_evidence(&model)).await.ok().flatten();
+                if let Some(samples) = observed {
+                    for (request_id, source) in debts {
+                        let _ = sample_tx.send(IdleObservation { request_id, source, samples: samples.clone() });
+                    }
+                }
+            });
+        }
+    }
+
+    /// Settle one engine idle observation. The pinned reader must still be the
+    /// original one and the charge must still be unknown: a completion that
+    /// retired the reader meanwhile must not be reopened by a late sample.
+    fn settle_idle_observation(&self, observation: IdleObservation) {
+        let IdleObservation { request_id, source, samples } = observation;
+        let Ok(mut accounting) = self.accounting.lock() else { return };
+        let Ok(sources) = self.recovery_sources.lock() else { return };
+        if !sources.get(&request_id).is_some_and(|current| Arc::ptr_eq(current, &source)) { return; }
+        let Some(entry) = accounting.get_mut(&request_id) else { return };
+        if let RequestCharge::Unknown(guard) = &mut entry.charge {
+            if let Some(guard) = guard.take() { guard.release_idle_compute(); }
+            entry.resources.domain.reconcile_debt(request_id);
+            entry.charge = RequestCharge::EngineIdle(samples.clone());
+            info!(request_id=%request_id, samples=?samples, "原推理结果仍未知，已从引擎观测释放计算占用");
         }
     }
 
@@ -1292,6 +1329,7 @@ impl Broker {
         enum Event {
             Completed(Option<CompletedRequest>),
             Incoming(Option<Submission>),
+            IdleObservation(Option<IdleObservation>),
             AccountingChanged,
             CheckUnknownCompute,
             Stop,
@@ -1404,7 +1442,10 @@ impl Broker {
             // One event per round, alternating priority when both channels stay
             // ready. Neither a completion flood nor an inbound flood can prevent
             // the other side from being reaped on the next round.
-            let needs_compute_check = !queue.is_empty() && self.accounting.lock().is_ok_and(|accounting|
+            // Unknown debt is repaid only by real evidence; the idle-evidence
+            // probe must not depend on queued work, because the retained
+            // charge itself blocks the domain's next admission.
+            let needs_compute_check = self.accounting.lock().is_ok_and(|accounting|
                 accounting.values().any(|entry| matches!(entry.charge, RequestCharge::Unknown(_))));
             let event = if prefer_input {
                 tokio::select! {
@@ -1412,6 +1453,7 @@ impl Broker {
                     _ = self.stop.cancelled(), if !stopping => Event::Stop,
                     incoming = self.rx.recv(), if !input_closed => Event::Incoming(incoming),
                     completed = completed_rx.recv(), if inflight > 0 => Event::Completed(completed),
+                    _observation = self.idle_observations.recv() => Event::IdleObservation(_observation),
                     _ = self.accounting_changed.notified() => Event::AccountingChanged,
                     _ = queue.capacity_changed() => Event::AccountingChanged,
                     _ = tokio::time::sleep_until(next_compute_check), if needs_compute_check => Event::CheckUnknownCompute,
@@ -1423,6 +1465,7 @@ impl Broker {
                     _ = self.stop.cancelled(), if !stopping => Event::Stop,
                     completed = completed_rx.recv(), if inflight > 0 => Event::Completed(completed),
                     incoming = self.rx.recv(), if !input_closed => Event::Incoming(incoming),
+                    _observation = self.idle_observations.recv() => Event::IdleObservation(_observation),
                     _ = self.accounting_changed.notified() => Event::AccountingChanged,
                     _ = queue.capacity_changed() => Event::AccountingChanged,
                     _ = tokio::time::sleep_until(next_compute_check), if needs_compute_check => Event::CheckUnknownCompute,
@@ -1446,8 +1489,13 @@ impl Broker {
                     }
                     prefer_input = false;
                 }
+                Event::IdleObservation(observation) => {
+                    if let Some(observation) = observation {
+                        self.settle_idle_observation(observation);
+                    }
+                }
                 Event::CheckUnknownCompute => {
-                    self.observe_blocked_compute(&queue).await;
+                    self.observe_blocked_compute().await;
                     next_compute_check = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
                 }
                 Event::AccountingChanged => {}

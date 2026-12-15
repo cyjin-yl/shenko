@@ -1688,9 +1688,38 @@ async fn uncertain_child_restores_original_debt_and_never_redispatches() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), listener.accept())
-            .await
-            .is_err(),
+        // The restored debt's idle-evidence probe may read the engine's
+        // telemetry — a diagnostic GET, never a send. Only an inference wire
+        // would replay the unknown child request, and the busy gauges keep
+        // the debt retained either way.
+        {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let mut replayed = false;
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() { break; }
+                let (mut socket, _) = match tokio::time::timeout(remaining, listener.accept()).await {
+                    Ok(Ok(accepted)) => accepted,
+                    _ => break,
+                };
+                let mut first = [0; 1];
+                if socket.peek(&mut first).await.unwrap() == 0 { continue; }
+                if first == *b"G" {
+                    let mut headers = Vec::new();
+                    while !headers.ends_with(b"\r\n\r\n") {
+                        headers.push(socket.read_u8().await.unwrap());
+                    }
+                    assert!(headers.starts_with(b"GET /metrics "));
+                    let body = "vllm:num_requests_running{model_name=\"uncertain-child\",engine=\"0\"} 2\nvllm:num_requests_waiting{model_name=\"uncertain-child\",engine=\"0\"} 0\n";
+                    let _ = socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                    continue;
+                }
+                replayed = true;
+                break;
+            }
+            !replayed
+        },
         "uncertain model send was replayed"
     );
     assert_eq!(
