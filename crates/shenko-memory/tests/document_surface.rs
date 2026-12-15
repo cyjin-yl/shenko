@@ -115,6 +115,37 @@ impl Fixture {
         self.receipt_of(operation_id)
     }
 
+    /// Commit one admitted change directly to Git without the readable
+    /// publication path: this is the crash an interrupted publish leaves.
+    fn subject_edit_headless(&self, operation: EntityId) -> Result<()> {
+        let intent = self
+            .store
+            .memory_document_intent(operation)?
+            .context("the admitted intent must be durable")?;
+        let path = intent.payload.resolved[0].path.clone();
+        let digest = intent.payload.resolved[0]
+            .content_digest
+            .clone()
+            .context("the admitted candidate must be sealed")?;
+        let bytes = self
+            .store
+            .cas
+            .read_object(&shenko_types::object::Digest(digest))?;
+        self.write_worktree(&path, &bytes)?;
+        self.git(&["add", "-A", "--", &path])?;
+        self.git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "--quiet",
+            "-m",
+            "interrupted before the ledger apply",
+        ])?;
+        Ok(())
+    }
+
     /// Admit what the subject's own file operation wrote in the worktree and
     /// publish it, returning that operation's receipt.
     fn subject_edit(&self) -> Result<MemoryDocumentCommitReceipt> {
@@ -772,6 +803,146 @@ fn concurrent_publishers_and_restart_keep_one_tree() -> Result<()> {
     Ok(())
 }
 
+/// P1: the first publication on an unborn repository recovers without a
+/// recorded head: the interrupted commit is verified against the empty tree.
+#[test]
+fn a_first_publication_recovers_without_a_recorded_head() -> Result<()> {
+    let fixture = Fixture::open("unborn-recovery")?;
+    assert!(!fixture.repo().join(".git/HEAD").exists() || fixture.head().is_err());
+    let operation = EntityId::new();
+    fixture.documents.submit(&MemoryDocumentChangeRequest {
+        operation_id: operation,
+        agent_id: fixture.agent,
+        branch_id: fixture.branch,
+        op: "create".to_string(),
+        changes: vec![Fixture::content("notes/first.md", "# first\n\n第一份文档\n")],
+        expected_head: None,
+        summary: "the first document of an unborn repository".to_string(),
+        sources: Vec::new(),
+        provenance: Some("test:subject-operation".to_string()),
+    })?;
+    // The change is committed to Git; the ledger apply is what is missing.
+    fixture.subject_edit_headless(operation)?;
+    assert!(fixture.documents.tree_state()?.head_commit.is_none());
+    let documents = fixture.documents.list(fixture.agent, false)?;
+    assert!(documents.is_empty(), "the first document has no authoritative row yet");
+
+    let receipt = fixture.receipt_of(operation)?;
+    assert!(!receipt.head_commit.is_empty());
+    let current = fixture
+        .documents
+        .read_current(fixture.agent, "notes/first.md")?
+        .context("the recovered first document must be current")?;
+    assert_eq!(current.record.revision, 1);
+    assert!(String::from_utf8(current.body.clone())?.contains("第一份文档"));
+    assert_eq!(fixture.documents.list(fixture.agent, false)?.len(), 1);
+    assert_eq!(fixture.documents.tree_state()?.tree_revision, 1);
+
+    let _ = std::fs::remove_dir_all(&fixture.root);
+    Ok(())
+}
+
+/// P1: a superseded legacy entry migrates as readable history, not as current
+/// knowledge: the corrected fact is what the default surface answers with.
+#[test]
+fn superseded_entries_migrate_as_history_not_current_knowledge() -> Result<()> {
+    let fixture = Fixture::open("superseded-migration")?;
+    let agent = fixture.agent;
+    let mut first = MemoryEntry::new(agent, "第一版事实 已被取代");
+    let mut second = MemoryEntry::new(agent, "第二版事实 现行有效");
+    second.supersedes = Some(first.entry_id);
+    first.superseded_by = Some(second.entry_id);
+    for entry in [&mut first, &mut second] {
+        fixture.store.insert_memory_entry(entry)?;
+    }
+
+    let outcome = fixture.documents.migrate_legacy_entries(agent, fixture.branch, 64)?;
+    assert_eq!((outcome.migrated, outcome.failed), (2, 0));
+    // The obsolete predecessor stays readable, as history.
+    let older = fixture
+        .documents
+        .document_of_entry(first.entry_id)?
+        .context("the superseded entry must have a document")?;
+    assert!(older.retired, "a superseded fact is not current knowledge");
+    assert!(fixture.documents.search(agent, "第一版事实", 10, false)?.is_empty());
+    assert_eq!(fixture.documents.search(agent, "第一版事实", 10, true)?.len(), 1);
+    let history = fixture
+        .documents
+        .read_current(agent, &older.document_id.to_string())?
+        .context("the superseded bytes must stay readable")?;
+    assert!(String::from_utf8(history.body)?.contains("第一版事实"));
+    // The corrected fact is current knowledge.
+    let newer = fixture
+        .documents
+        .document_of_entry(second.entry_id)?
+        .context("the correcting fact must have a document")?;
+    assert!(!newer.retired);
+    let hits = fixture.documents.search(agent, "第二版事实", 10, false)?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].record.document_id, newer.document_id);
+    // The old interfaces keep their own answer.
+    let entries = fixture.store.search_memory("第一版事实", 10)?;
+    assert!(entries.is_empty(), "the entry search also excludes a superseded fact");
+
+    let _ = std::fs::remove_dir_all(&fixture.root);
+    Ok(())
+}
+
+/// P1: an occupied destination is refused during resolution, before any file
+/// or Git change, so a move cannot strand the repository ahead of the ledger.
+#[test]
+fn an_occupied_move_destination_is_refused_before_any_change() -> Result<()> {
+    let fixture = Fixture::open("occupied-destination")?;
+    fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
+    let source = fixture.publish_change(
+        "create",
+        vec![Fixture::content("topic/source.md", "# source\n\n要移动的正文\n")],
+    )?;
+    let moved_id: EntityId = source.documents[0]
+        .document_id
+        .parse()
+        .context("the receipt names the document")?;
+    fixture.publish_change(
+        "create",
+        vec![Fixture::content("topic/occupied.md", "# occupied\n\n被占用的目标\n")],
+    )?;
+    let head = fixture.head()?;
+    let commits = fixture.commit_count()?;
+    let bytes = fixture.read_worktree("topic/source.md")?;
+
+    // The move removes its source and writes the same identity at a path
+    // another document already holds.
+    std::fs::remove_file(fixture.repo().join("topic/source.md"))?;
+    fixture.write_worktree("topic/occupied.md", &bytes)?;
+    let error = fixture
+        .subject_edit()
+        .expect_err("an occupied destination must be refused");
+    assert!(
+        error.to_string().contains("held by another document"),
+        "the refusal must name the reason: {error:#}"
+    );
+    // Nothing was committed and no authoritative row moved: the refusal is at
+    // resolution, before any filesystem or Git change of ours.
+    assert_eq!(fixture.head()?, head, "no commit may be fabricated");
+    assert_eq!(fixture.commit_count()?, commits);
+    let source_now = fixture
+        .documents
+        .read_current(fixture.agent, moved_id.to_string().as_str())?
+        .context("the source document must stay current")?;
+    assert_eq!(source_now.record.path, "topic/source.md");
+    assert_eq!(source_now.record.revision, 1);
+    let destination = fixture
+        .documents
+        .read_current(fixture.agent, "topic/occupied.md")?
+        .context("the neighbour must stay current")?;
+    assert_ne!(destination.record.document_id, moved_id);
+    assert_eq!(fixture.documents.list(fixture.agent, false)?.len(), 3);
+    assert_eq!(fixture.documents.tree_state()?.head_commit.as_deref(), Some(head.as_str()));
+
+    let _ = std::fs::remove_dir_all(&fixture.root);
+    Ok(())
+}
+
 /// P1: an unattested filesystem change is retained as a candidate, and only
 /// the subject's own operation can turn it into memory.
 #[test]
@@ -802,7 +973,26 @@ fn an_unattested_worktree_change_is_retained_not_published() -> Result<()> {
     assert!(fixture.documents.read_current(fixture.agent, "notes/external.md")?.is_none());
 
     // The subject's own file operation admits exactly that change.
-    fixture.subject_edit()?;
+    let receipt = fixture
+        .documents
+        .admit_observation(
+            fixture.agent,
+            fixture.branch,
+            "managed-memory-observation",
+        )?
+        .context("the retained observation must be admissible")?;
+    assert_eq!(receipt.documents.len(), 1);
+    // Admitting it again replays the same operation: no second commit, no
+    // second document.
+    let commits = fixture.commit_count()?;
+    let replayed = fixture.documents.admit_observation(
+        fixture.agent,
+        fixture.branch,
+        "managed-memory-observation",
+    )?;
+    assert!(replayed.is_some(), "the admission is durable");
+    assert_eq!(fixture.commit_count()?, commits);
+    // The published document is exactly what was observed.
     let admitted = fixture
         .documents
         .read_current(fixture.agent, "notes/external.md")?

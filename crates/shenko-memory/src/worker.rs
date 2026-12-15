@@ -88,22 +88,27 @@ impl MemoryWorker {
         documents.ensure_default_entry(self.agent_id, branch)?;
         let published = documents.publish_pending(self.agent_id)?;
         let migrated = documents.migrate_legacy_entries(self.agent_id, branch, 64)?;
-        // Observe the worktree only once the durable queue is clear, and only
-        // as a candidate: an unattested filesystem change is retained and
-        // observable, never published on the subject's behalf.
-        let candidates = if self
+        // Observe this subject's managed memory directory, then admit the
+        // observation as the subject's own change under the reconciliation's
+        // durable operation provenance, and publish it through the same
+        // chain. The observation identity comes from the bytes observed, so a
+        // restart admits each change exactly once.
+        let admitted = if self
             .store
             .pending_memory_document_intents(self.agent_id, None, 1)?
             .is_empty()
         {
-            documents.candidate_worktree(self.agent_id, branch)?
+            documents.candidate_worktree(self.agent_id, branch)?;
+            documents
+                .admit_observation(self.agent_id, branch, "managed-memory-observation")?
+                .is_some()
         } else {
-            0
+            false
         };
-        if published > 0 || migrated.migrated > 0 || candidates > 0 {
+        if published > 0 || migrated.migrated > 0 || admitted {
             tracing::info!(
                 agent = %self.agent_id,
-                published, migrated = migrated.migrated, candidates,
+                published, migrated = migrated.migrated, admitted,
                 "memory document surface reconciled"
             );
         }

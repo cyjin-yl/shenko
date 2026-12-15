@@ -63,6 +63,11 @@ const DOCUMENT_CODEC_MAJOR: u32 = 1;
 
 /// The default seed entry. It is deliberately short: a replaceable default
 /// policy, not a required taxonomy, and it does not hold the knowledge.
+/// The tree an unborn repository diffs against. Git's empty tree is a fixed
+/// object id, so the first publication's interrupted commit is verifiable
+/// without inventing a head that does not exist.
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
 const DEFAULT_ENTRY_PATH: &str = "MEMORY.md";
 const DEFAULT_ENTRY_BODY: &str = "# MEMORY.md\n\
 \n\
@@ -322,8 +327,18 @@ impl MemoryDocumentStore {
                             (record.document_id, record.revision, None)
                         }
                         // A known identity at a new path is only a move when
-                        // the same change set vacates where it lived.
-                        (Some(record), _) => {
+                        // the destination is free and the same change set
+                        // vacates where the identity lived. Refusing both here
+                        // keeps a move from deleting a source, overwriting a
+                        // neighbour and committing before the ledger objects.
+                        (Some(record), occupant) => {
+                            if let Some(occupant) = occupant {
+                                anyhow::bail!(
+                                    "document path {} is held by another document {}",
+                                    change.path,
+                                    occupant.document_id
+                                );
+                            }
                             ensure!(
                                 removals.contains(&record.path.as_str()),
                                 "document identity {} also lives at {}: remove it in the same change set",
@@ -871,6 +886,55 @@ impl MemoryDocumentStore {
         })
     }
 
+    /// Admit one retained observation as the subject's own change and publish
+    /// it. `provenance` names the durable operation that performs the
+    /// admission — the resident reconciliation of this subject's managed
+    /// memory directory — and the admitted change identity is derived from
+    /// the observation, so a restart replays the same admission instead of
+    /// admitting the same bytes twice.
+    ///
+    /// Returns `None` when no observation is retained.
+    pub fn admit_observation(
+        &self,
+        agent_id: EntityId,
+        branch_id: EntityId,
+        provenance: &str,
+    ) -> Result<Option<MemoryDocumentCommitReceipt>> {
+        ensure!(
+            !provenance.trim().is_empty(),
+            "an admission must name the operation that performs it"
+        );
+        let candidates = self.store.pending_memory_document_candidates(agent_id, 1)?;
+        let Some(candidate) = candidates.first() else { return Ok(None) };
+        let mut request = self.request_from_intent(candidate)?;
+        let operation_id = EntityId::derived(
+            "memory-document-admission",
+            candidate.operation_id.to_string().as_bytes(),
+        );
+        request.operation_id = operation_id;
+        request.agent_id = agent_id;
+        request.branch_id = branch_id;
+        request.provenance = Some(format!("{provenance}:{}", candidate.operation_id));
+        request.summary = format!(
+            "admitted subject memory observation {}",
+            candidate.operation_id
+        );
+        // A restart replays this same admission, so publishing it again is the
+        // receipt replay the durable chain already holds.
+        let admission = self.submit(&request)?;
+        if !matches!(
+            admission,
+            MemoryDocumentAdmission::Accepted { .. } | MemoryDocumentAdmission::Replayed(_)
+        ) {
+            return Ok(None);
+        }
+        match self.publish(operation_id)? {
+            MemoryDocumentPublishOutcome::Committed(receipt)
+            | MemoryDocumentPublishOutcome::Replayed(receipt) => Ok(Some(receipt)),
+            _ => Ok(None),
+        }
+    }
+
     /// The change set one admitted intent publishes, read from the resolution
     /// and the sealed bytes admission recorded.
     fn resolved_change_set(
@@ -1067,8 +1131,14 @@ impl MemoryDocumentStore {
                 .as_bytes(),
             );
             let mut body = legacy_entry_document(&entry);
+            // The entry search excludes both a forgotten entry and one a
+            // later fact superseded; the document surface keeps the same
+            // answer, with the bytes readable as history.
+            let obsolete = entry.deleted || entry.superseded_by.is_some();
             if entry.deleted {
                 body.push_str("\n\n> 该记忆已被遗忘，仅作历史保留。\n");
+            } else if entry.superseded_by.is_some() {
+                body.push_str("\n\n> 该记忆已被修订取代，仅作历史保留。\n");
             }
             let request = MemoryDocumentChangeRequest {
                 operation_id,
@@ -1078,7 +1148,7 @@ impl MemoryDocumentStore {
                 changes: vec![MemoryDocumentFileChange {
                     path: path.clone(),
                     content: Some(body.clone().into_bytes()),
-                    retired: entry.deleted,
+                    retired: obsolete,
                 }],
                 expected_head: None,
                 summary: format!("migrate legacy memory entry {}", entry.entry_id),
@@ -1174,12 +1244,17 @@ impl MemoryDocumentStore {
         resolved: &[ResolvedChange],
         head: &str,
     ) -> Result<bool> {
-        if intent.expected_head.is_empty() {
-            return Ok(false);
-        }
+        // An empty expectation is the first publication: Git holds the
+        // initial commit and the tree row is still absent, which is exactly
+        // the interrupted publish the recovery answers for.
+        let expected = if intent.expected_head.is_empty() {
+            EMPTY_TREE.to_string()
+        } else {
+            intent.expected_head.clone()
+        };
         let differing = self
             .knowledge
-            .run_git_bytes(&["diff", "--name-only", "--no-renames", &intent.expected_head, head])
+            .run_git_bytes(&["diff", "--name-only", "--no-renames", &expected, head])
             .context("diff expected and current document tree heads")?;
         let differing = String::from_utf8_lossy(&differing);
         let allowed: Vec<&str> = resolved.iter().map(|change| change.path.as_str()).collect();
