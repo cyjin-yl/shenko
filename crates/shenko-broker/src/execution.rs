@@ -1659,8 +1659,8 @@ mod tests {
                 let mut inference_connections = 0_usize;
                 loop {
                     tokio::select! {
-                        accepted = listener.accept() => {
-                            let (mut socket, _) = accepted?;
+                        _accepted = listener.accept() => {
+                            let (mut socket, _) = _accepted?;
                             let mut first = [0_u8; 1];
                             if socket.peek(&mut first).await? == 0 { continue; }
                             let (mime, body) = if first == *b"G" {

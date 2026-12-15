@@ -1244,16 +1244,14 @@ impl Broker {
     }
 
     /// 观察前固定原请求和读取者。网络 I/O 期间不持有调度锁，只释放采样前已无本地发送者的请求。
-    ///
-    /// Every quarantined debt is probed on its own domain, whether or not
-    /// that domain currently has queued work: the retained charge already
-    /// blocks the domain's next admission, so the release evidence must not
-    /// wait for unrelated submissions to appear in the lanes.
-    async fn observe_blocked_compute(&self) {
+    async fn observe_blocked_compute(&self, queue: &FairQueue) {
         let pending = {
             let Ok(accounting) = self.accounting.lock() else { return };
             let Ok(sources) = self.recovery_sources.lock() else { return };
-            accounting.iter().filter(|(_, e)| matches!(e.charge, RequestCharge::Unknown(_)))
+            let domains: std::collections::HashSet<_> = queue.lanes.iter().flatten()
+                .map(|s| s.resources.domain.identity().domain_id).collect();
+            accounting.iter().filter(|(_, e)| matches!(e.charge, RequestCharge::Unknown(_))
+                && domains.contains(&e.resources.domain.identity().domain_id))
                 .filter_map(|(id, _)| sources.get(id).map(|s| (*id, s.clone()))).collect::<Vec<_>>()
         };
         let mut observations = HashMap::new();
@@ -1406,10 +1404,7 @@ impl Broker {
             // One event per round, alternating priority when both channels stay
             // ready. Neither a completion flood nor an inbound flood can prevent
             // the other side from being reaped on the next round.
-            // Unknown debt is repaid only by real evidence; the idle-evidence
-            // probe must not depend on queued work, because the retained
-            // charge itself blocks the domain's next admission.
-            let needs_compute_check = self.accounting.lock().is_ok_and(|accounting|
+            let needs_compute_check = !queue.is_empty() && self.accounting.lock().is_ok_and(|accounting|
                 accounting.values().any(|entry| matches!(entry.charge, RequestCharge::Unknown(_))));
             let event = if prefer_input {
                 tokio::select! {
@@ -1452,7 +1447,7 @@ impl Broker {
                     prefer_input = false;
                 }
                 Event::CheckUnknownCompute => {
-                    self.observe_blocked_compute().await;
+                    self.observe_blocked_compute(&queue).await;
                     next_compute_check = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
                 }
                 Event::AccountingChanged => {}
