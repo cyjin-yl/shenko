@@ -985,16 +985,18 @@ fn an_unattested_worktree_change_is_retained_not_published() -> Result<()> {
         )?
         .context("the retained observation must be admissible")?;
     assert_eq!(receipt.documents.len(), 1);
-    // Admitting it again replays the same operation: no second commit, no
-    // second document.
+    // Admitting it again finds nothing new: the observation is evidence now,
+    // and no second commit or document appears.
     let commits = fixture.commit_count()?;
-    let replayed = fixture.documents.admit_observation(
-        fixture.agent,
-        fixture.branch,
-        "managed-memory-observation",
-    )?;
-    assert!(replayed.is_some(), "the admission is durable");
+    assert!(
+        fixture
+            .documents
+            .admit_observation(fixture.agent, fixture.branch, "managed-memory-observation")?
+            .is_none(),
+        "an admitted observation is not new work"
+    );
     assert_eq!(fixture.commit_count()?, commits);
+    assert_eq!(fixture.documents.list(fixture.agent, false)?.iter().filter(|row| row.path == "notes/external.md").count(), 1);
     // The published document is exactly what was observed.
     let admitted = fixture
         .documents
@@ -1406,6 +1408,227 @@ fn a_publication_commits_only_its_own_paths() -> Result<()> {
     assert_eq!(staged.trim(), "staged/elsewhere.md");
     assert!(fixture.documents.read_current(fixture.agent, "staged/elsewhere.md")?.is_none());
     assert!(fixture.documents.read_current(fixture.agent, "topic/own.md")?.is_some());
+
+    let _ = std::fs::remove_dir_all(&fixture.root);
+    Ok(())
+}
+
+/// P1: an ordinary deletion is observed even though the file is gone, and the
+/// resident reconciliation retires it.
+#[test]
+fn a_deleted_document_is_observed_and_retired() -> Result<()> {
+    let fixture = Fixture::open("deleted-observation")?;
+    fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
+    fixture.publish_change(
+        "create",
+        vec![Fixture::content("topic/gone.md", "# gone\n\n会被删除的正文\n")],
+    )?;
+    std::fs::remove_file(fixture.repo().join("topic/gone.md"))?;
+
+    assert_eq!(fixture.documents.candidate_worktree(fixture.agent, fixture.branch)?, 1);
+    let receipt = fixture
+        .documents
+        .admit_observation(fixture.agent, fixture.branch, "managed-memory-observation")?
+        .context("the deletion must publish")?;
+    assert_eq!(receipt.op, "retire");
+    assert!(receipt.documents.iter().all(|entry| entry.retired));
+    assert!(fixture.documents.read_current(fixture.agent, "topic/gone.md")?.is_none());
+    let documents = fixture.documents.list(fixture.agent, false)?;
+    assert!(documents.iter().all(|document| document.path != "topic/gone.md"));
+
+    // The observation that has been admitted is evidence, not new work: a
+    // later observation of a different change still publishes.
+    fixture.write_worktree("topic/later.md", "# later\n\n后来的正文\n".as_bytes())?;
+    assert_eq!(fixture.documents.candidate_worktree(fixture.agent, fixture.branch)?, 1);
+    let later = fixture
+        .documents
+        .admit_observation(fixture.agent, fixture.branch, "managed-memory-observation")?
+        .context("a later observation must publish")?;
+    assert!(
+        later.documents.iter().any(|entry| entry.path == "topic/later.md"),
+        "the later observation must be the one admitted: {:?}",
+        later.documents
+    );
+
+    let _ = std::fs::remove_dir_all(&fixture.root);
+    Ok(())
+}
+
+/// P1: a newer edit at an admitted path is retained as a conflict; the older
+/// candidate never overwrites it.
+#[test]
+fn a_newer_edit_at_an_admitted_path_is_retained() -> Result<()> {
+    let fixture = Fixture::open("newer-edit")?;
+    fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
+    let operation = fixture.admit_only(Fixture::content(
+        "topic/a.md",
+        "# a\n\n第一次写的正文\n",
+    ))?;
+    // The subject writes something else at the same path before publication.
+    fixture.write_worktree("topic/a.md", "# a\n\n后来写的更新的正文\n".as_bytes())?;
+    let outcome = fixture.documents.publish(operation)?;
+    assert!(
+        matches!(outcome, MemoryDocumentPublishOutcome::Conflicted { .. }),
+        "a newer edit must conflict the candidate, got {outcome:?}"
+    );
+    assert!(fixture.documents.read_current(fixture.agent, "topic/a.md")?.is_none());
+    assert_eq!(
+        fixture.read_worktree("topic/a.md")?,
+        "# a\n\n后来写的更新的正文\n".as_bytes(),
+        "the newer edit must be retained"
+    );
+    // The next observation of the same path carries the newer text.
+    assert_eq!(fixture.documents.candidate_worktree(fixture.agent, fixture.branch)?, 1);
+    let receipt = fixture
+        .documents
+        .admit_observation(fixture.agent, fixture.branch, "managed-memory-observation")?
+        .context("the newer edit must publish")?;
+    assert_eq!(receipt.documents.len(), 1);
+    let current = fixture
+        .documents
+        .read_current(fixture.agent, "topic/a.md")?
+        .context("the newer text must be current")?;
+    assert!(String::from_utf8(current.body.clone())?.contains("后来写的更新的正文"));
+
+    let _ = std::fs::remove_dir_all(&fixture.root);
+    Ok(())
+}
+
+/// P1 (security): publication replaces a path instead of following whatever an
+/// outside process left there, and no reference hook ever runs.
+#[test]
+fn publication_replaces_a_swapped_path_without_following_it() -> Result<()> {
+    let fixture = Fixture::open("swap-race")?;
+    fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
+    let secret = fixture.root.join("host-secret.txt");
+    std::fs::write(&secret, "SECRET-TOKEN\n".as_bytes())?;
+    // A reference-transaction hook inside the real metadata directory must
+    // never execute.
+    let hooks = fixture.knowledge.git_dir().join("hooks");
+    std::fs::create_dir_all(&hooks)?;
+    let marker = fixture.root.join("hook-ran.txt");
+    std::fs::write(
+        hooks.join("reference-transaction"),
+        format!("#!/bin/sh\nprintf hook\n > {}\n", marker.display()).as_bytes(),
+    )?;
+
+    let operation = fixture.admit_only(Fixture::content("topic/a.md", "# a\n\n会被替换的正文\n"))?;
+    std::fs::create_dir_all(fixture.repo().join("topic"))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&secret, fixture.repo().join("topic/a.md"))?;
+    let outcome = fixture.documents.publish(operation)?;
+    assert!(
+        matches!(outcome, MemoryDocumentPublishOutcome::Conflicted { .. }),
+        "a swapped path must conflict publication, got {outcome:?}"
+    );
+    assert!(!marker.exists(), "a reference hook must never run");
+    assert_eq!(std::fs::read_to_string(&secret)?, "SECRET-TOKEN\n");
+    assert_eq!(fixture.read_worktree("topic/a.md")?, "SECRET-TOKEN\n".as_bytes());
+
+    // A clean publication after the swap is repaired carries the hook
+    // directory disabled: the hook never runs even on a successful commit.
+    std::fs::remove_file(fixture.repo().join("topic/a.md"))?;
+    let repaired = fixture.admit_only(Fixture::content("topic/a.md", "# a\n\n会被替换的正文\n"))?;
+    let published = fixture.receipt_of(repaired)?;
+    assert!(!published.head_commit.is_empty());
+    assert!(!marker.exists(), "a successful publication must not run a hook either");
+    let current = fixture
+        .documents
+        .read_current(fixture.agent, "topic/a.md")?
+        .context("the published document must be current")?;
+    assert!(String::from_utf8(current.body.clone())?.contains("会被替换的正文"));
+    assert!(String::from_utf8(fixture.read_worktree("topic/a.md")?)?.contains("会被替换的正文"));
+
+    let _ = std::fs::remove_dir_all(&fixture.root);
+    Ok(())
+}
+
+/// P2: a change that published under its re-admission still answers with that
+/// receipt through the caller's own operation identity.
+#[test]
+fn a_re_admitted_change_replays_through_its_own_identity() -> Result<()> {
+    let fixture = Fixture::open("readmission-replay")?;
+    fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
+    let base = fixture.head()?;
+    // Two disjoint changes admitted against the same head: publishing the
+    // first re-admits the second, which publishes successfully.
+    let first = fixture.admit_only(Fixture::content("topic/one.md", "# one\n\n第一份\n"))?;
+    let second = fixture.admit_only(Fixture::content("topic/two.md", "# two\n\n第二份\n"))?;
+    let first_receipt = fixture.receipt_of(first)?;
+    assert_ne!(first_receipt.head_commit, base);
+    let second_outcome = fixture.documents.publish(second)?;
+    let second_receipt = match second_outcome {
+        MemoryDocumentPublishOutcome::Committed(receipt)
+        | MemoryDocumentPublishOutcome::Replayed(receipt) => receipt,
+        other => return Err(anyhow!("the second change must publish, got {other:?}")),
+    };
+    assert!(second_receipt.documents.iter().any(|entry| entry.path == "topic/two.md"));
+    // The caller's own idempotency key answers with that receipt.
+    let replayed = fixture.documents.publish(second)?;
+    assert!(
+        matches!(replayed, MemoryDocumentPublishOutcome::Replayed(receipt) if receipt.head_commit == second_receipt.head_commit),
+        "the original operation must replay its own receipt"
+    );
+
+    let _ = std::fs::remove_dir_all(&fixture.root);
+    Ok(())
+}
+
+/// P1: the durable document facts are part of the cognition archive, so a
+/// recovering store keeps its identities, versions, migration ownership and
+/// pending publications instead of trusting the restored files.
+#[test]
+fn document_ledger_state_survives_a_cognition_archive() -> Result<()> {
+    let fixture = Fixture::open("cognition-recovery")?;
+    fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
+    let receipt = fixture.publish_change(
+        "create",
+        vec![Fixture::content("topic/a.md", "# a\n\n会被归档的正文\n")],
+    )?;
+    let document_id: EntityId = receipt.documents[0]
+        .document_id
+        .parse()
+        .context("the receipt names the document")?;
+    fixture.publish_change(
+        "revise",
+        vec![Fixture::content("topic/a.md", "# a\n\n修订后的正文\n")],
+    )?;
+    let pending = fixture.admit_only(Fixture::content("topic/pending.md", "# pending\n\n还没发布\n"))?;
+
+    let snapshot = fixture
+        .store
+        .export_cognition(&shenko_store::cognition::CognitionSnapshotOptions::default())?;
+    let mut archive = Vec::new();
+    snapshot.write_archive(&mut archive)?;
+    anyhow::ensure!(!archive.is_empty(), "the archive must carry the document facts");
+
+    let receiver_root = fixture.root.join("receiver");
+    let receiver = Arc::new(Store::open(
+        receiver_root.join("ledger.db"),
+        receiver_root.join("cas"),
+    )?);
+    receiver.import_cognition_archive(&archive[..], &Default::default())?;
+    let documents = MemoryDocumentStore::open(Arc::clone(&receiver), Arc::clone(&fixture.knowledge))?;
+
+    // Identities, versions and the tree head survive the recovery.
+    let recovered = documents
+        .read_current(fixture.agent, document_id.to_string().as_str())?
+        .context("the recovered document must be current")?;
+    assert!(String::from_utf8(recovered.body.clone())?.contains("修订后的正文"));
+    assert_eq!(recovered.record.revision, 2);
+    assert_eq!(documents.revisions(document_id)?.len(), 2);
+    assert!(documents.tree_state()?.head_commit.is_some());
+    assert!(documents.read_current(fixture.agent, "topic/a.md")?.is_some());
+    // The pending publication travels too, and still commits once.
+    let intent = receiver
+        .memory_document_intent(pending)?
+        .context("the pending intent must survive the archive")?;
+    assert_eq!(intent.state, MemoryDocumentIntentState::Accepted);
+    assert_eq!(documents.publish_pending(fixture.agent)?, 1);
+    let published = documents
+        .read_current(fixture.agent, "topic/pending.md")?
+        .context("the recovered publication must commit")?;
+    assert!(String::from_utf8(published.body)?.contains("还没发布"));
 
     let _ = std::fs::remove_dir_all(&fixture.root);
     Ok(())

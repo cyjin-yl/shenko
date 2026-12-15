@@ -136,6 +136,15 @@ impl GitKnowledgeStore {
         &self.git_dir
     }
 
+    /// This repository's empty hook directory. Every invocation points
+    /// `core.hooksPath` at it, so a hook the directory ever holds is never
+    /// executed by this process, whatever any configuration says.
+    fn hooks_dir(&self) -> PathBuf {
+        let directory = self.git_dir.join("no-hooks");
+        let _ = std::fs::create_dir_all(&directory);
+        directory
+    }
+
     /// The whole-repository publication lock. The legacy entry projection
     /// and the document surface commit into the same repository, so both
     /// serialize their read/write/ack boundary on this one guard.
@@ -446,6 +455,8 @@ impl GitKnowledgeStore {
             .arg(&self.git_dir)
             .arg("--work-tree")
             .arg(&self.root)
+            .arg("-c")
+            .arg(format!("core.hooksPath={}", self.hooks_dir().display()))
             .args(["hash-object", "-w", "--no-filters", "--stdin"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -481,6 +492,8 @@ impl GitKnowledgeStore {
             .arg(&self.git_dir)
             .arg("--work-tree")
             .arg(&self.root)
+            .arg("-c")
+            .arg(format!("core.hooksPath={}", self.hooks_dir().display()))
             .args(args)
             .env("GIT_AUTHOR_NAME", "Shenko Memory")
             .env("GIT_AUTHOR_EMAIL", "memory@shenko.local")
@@ -521,6 +534,8 @@ impl GitKnowledgeStore {
             .arg(&self.git_dir)
             .arg("--work-tree")
             .arg(&self.root)
+            .arg("-c")
+            .arg(format!("core.hooksPath={}", self.hooks_dir().display()))
             .args(args)
             .env("GIT_INDEX_FILE", index)
             .env("GIT_AUTHOR_NAME", "Shenko Memory")
@@ -557,6 +572,8 @@ impl GitKnowledgeStore {
             .arg(&self.git_dir)
             .arg("--work-tree")
             .arg(&self.root)
+            .arg("-c")
+            .arg(format!("core.hooksPath={}", self.hooks_dir().display()))
             .args(args)
             .env("GIT_AUTHOR_NAME", "Shenko Memory")
             .env("GIT_AUTHOR_EMAIL", "memory@shenko.local")

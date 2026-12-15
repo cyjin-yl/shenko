@@ -310,6 +310,7 @@ impl MemoryDocumentStore {
                     path: change.path.clone(),
                     document_id: record.document_id.to_string(),
                     base_revision: record.revision,
+                    base_digest: Some(record.digest),
                     base_path: None,
                     content_digest: None,
                     retires: !moved,
@@ -318,13 +319,13 @@ impl MemoryDocumentStore {
             };
             let declared = document_id_from_body(bytes);
             let at_path = self.store.memory_document_at_path(agent_id, &change.path)?;
-            let (document_id, base_revision, base_path) = match declared {
+            let (document_id, base_revision, base_path, base_digest) = match declared {
                 Some(id) => {
                     let held = self.store.memory_document(id)?;
                     match (&held, &at_path) {
                         // The identity already lives here: a revision of it.
                         (Some(record), Some(occupant)) if record.document_id == occupant.document_id => {
-                            (record.document_id, record.revision, None)
+                            (record.document_id, record.revision, None, Some(record.digest.clone()))
                         }
                         // A known identity at a new path is only a move when
                         // the destination is free and the same change set
@@ -345,7 +346,12 @@ impl MemoryDocumentStore {
                                 record.document_id,
                                 record.path
                             );
-                            (record.document_id, record.revision, Some(record.path.clone()))
+                            (
+                                record.document_id,
+                                record.revision,
+                                Some(record.path.clone()),
+                                Some(record.digest.clone()),
+                            )
                         }
                         (None, Some(occupant)) => {
                             return Err(anyhow!(
@@ -354,11 +360,13 @@ impl MemoryDocumentStore {
                                 occupant.document_id
                             ));
                         }
-                        (None, None) => (id, 0, None),
+                        (None, None) => (id, 0, None, None),
                     }
                 }
                 None => match &at_path {
-                    Some(record) => (record.document_id, record.revision, None),
+                    Some(record) => {
+                        (record.document_id, record.revision, None, Some(record.digest.clone()))
+                    }
                     // A new identity is derived from the operation that
                     // created it: an observation of the same change is the
                     // same document, and a fresh operation is a new one.
@@ -368,6 +376,7 @@ impl MemoryDocumentStore {
                             format!("{operation_id}:{}", change.path).as_bytes(),
                         ),
                         0,
+                        None,
                         None,
                     ),
                 },
@@ -384,6 +393,7 @@ impl MemoryDocumentStore {
                 path: change.path.clone(),
                 document_id: document_id.to_string(),
                 base_revision,
+                base_digest,
                 base_path,
                 content_digest: Some(final_digest),
                 retires: change.retired,
@@ -448,6 +458,8 @@ impl MemoryDocumentStore {
             intent.payload.changes.iter().map(|change| change.path.clone()).collect();
         let mut recovered = false;
         let mut publish_operation = operation_id;
+        // The operation this publication replaced, once it succeeds.
+        let mut superseded: Option<EntityId> = None;
         if head != intent.expected_head {
             // An interrupted publish already committed this change set.
             // Recover only when the current head's tree differs from the
@@ -500,6 +512,10 @@ impl MemoryDocumentStore {
                                 .memory_document_intent(publish_operation)?
                                 .ok_or_else(|| anyhow!("readmitted intent vanished"))?;
                             resolved = self.resolved_change_set(&intent)?;
+                            // The caller's own idempotency key must answer with
+                            // this publication's receipt, not a terminal
+                            // failure for a change that committed.
+                            superseded = Some(operation_id);
                         }
                         MemoryDocumentAdmission::Candidate { .. } => {
                             return Ok(MemoryDocumentPublishOutcome::Rejected {
@@ -538,7 +554,80 @@ impl MemoryDocumentStore {
             }
         }
 
-        // Materialize the exact candidates, then verify the worktree agrees.
+        // A newer edit at an admitted path is never overwritten silently: the
+        // path must still hold exactly what admission sealed, or the observed
+        // bytes of an interrupted publish. Anything else is retained as a
+        // conflict, so the subject's newer text is neither dropped nor
+        // replaced by an older candidate.
+        for (change, sealed) in resolved.iter().zip(intent.payload.changes.iter()) {
+            let absolute = self.knowledge.root().join(&change.path);
+            let Some(bytes) = &change.bytes else {
+                match std::fs::symlink_metadata(&absolute) {
+                    Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_file() => {
+                        // A retirement removes only the version its candidate
+                        // was taken against; anything else is newer and stays.
+                        let current = std::fs::read(&absolute)
+                            .with_context(|| format!("read document {}", change.path))?;
+                        if !self.known_bytes(change.base_digest.as_deref())?.contains(&current) {
+                            let reason = format!(
+                                "document removal names a path that changed: {}",
+                                change.path
+                            );
+                            self.store.fail_memory_document(publish_operation, true, &reason)?;
+                            return Ok(MemoryDocumentPublishOutcome::Conflicted { reason });
+                        }
+                    }
+                    Ok(metadata) => {
+                        ensure!(
+                            !metadata.file_type().is_symlink() && metadata.is_file(),
+                            "document removal is not a regular file: {}",
+                            change.path
+                        );
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(anyhow::Error::new(error))
+                            .with_context(|| format!("remove document {}", change.path));
+                    }
+                }
+                continue;
+            };
+            match std::fs::symlink_metadata(&absolute) {
+                Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_file() => {
+                    let current = std::fs::read(&absolute)
+                        .with_context(|| format!("read current document {}", change.path))?;
+                    // The bytes this path may still hold: what the candidate
+                    // sealed, what publication will write, and the version the
+                    // candidate was taken against. A fourth content is a newer
+                    // edit, which is retained rather than overwritten.
+                    let mut known = self.known_bytes(sealed.content_digest.as_deref())?;
+                    known.extend(self.known_bytes(change.base_digest.as_deref())?);
+                    if current != *bytes && !known.contains(&current) {
+                        let reason = format!(
+                            "document path holds a newer edit than its candidate: {}",
+                            change.path
+                        );
+                        self.store.fail_memory_document(publish_operation, true, &reason)?;
+                        return Ok(MemoryDocumentPublishOutcome::Conflicted { reason });
+                    }
+                }
+                Ok(_) => {
+                    let reason =
+                        format!("document path is not a regular file: {}", change.path);
+                    self.store.fail_memory_document(publish_operation, true, &reason)?;
+                    return Ok(MemoryDocumentPublishOutcome::Conflicted { reason });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(anyhow::Error::new(error))
+                        .with_context(|| format!("read current document {}", change.path));
+                }
+            }
+        }
+
+        // Materialize the exact candidates. A write replaces whatever is at the
+        // path through one rename, so a link an outside process leaves there is
+        // replaced rather than followed, and what lands is a regular file.
         for change in &resolved {
             let absolute = self.knowledge.root().join(&change.path);
             match &change.bytes {
@@ -549,37 +638,34 @@ impl MemoryDocumentStore {
                     }
                     let current = std::fs::symlink_metadata(&absolute)
                         .ok()
-                        .filter(|metadata| metadata.is_file())
+                        .filter(|metadata| !metadata.file_type().is_symlink() && metadata.is_file())
                         .map(|_| std::fs::read(&absolute))
                         .transpose()
                         .with_context(|| format!("read current document {}", change.path))?;
                     if current.as_deref() != Some(bytes.as_slice()) {
-                        if current.is_some() {
-                            std::fs::remove_file(&absolute)
-                                .with_context(|| format!("replace document {}", change.path))?;
-                        }
-                        std::fs::write(&absolute, bytes)
+                        let staged = staging_path(&absolute);
+                        std::fs::write(&staged, bytes)
                             .with_context(|| format!("write document {}", change.path))?;
+                        std::fs::rename(&staged, &absolute)
+                            .with_context(|| format!("publish document {}", change.path))?;
                     }
                 }
-                None => {
-                    match std::fs::symlink_metadata(&absolute) {
-                        Ok(metadata) => {
-                            ensure!(
-                                metadata.is_file(),
-                                "document removal is not a regular file: {}",
-                                change.path
-                            );
-                            std::fs::remove_file(&absolute)
-                                .with_context(|| format!("remove document {}", change.path))?;
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => {
-                            return Err(anyhow::Error::new(error))
-                                .with_context(|| format!("remove document {}", change.path));
-                        }
+                None => match std::fs::symlink_metadata(&absolute) {
+                    Ok(metadata) => {
+                        ensure!(
+                            !metadata.file_type().is_symlink() && metadata.is_file(),
+                            "document removal is not a regular file: {}",
+                            change.path
+                        );
+                        std::fs::remove_file(&absolute)
+                            .with_context(|| format!("remove document {}", change.path))?;
                     }
-                }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(anyhow::Error::new(error))
+                            .with_context(|| format!("remove document {}", change.path));
+                    }
+                },
             }
         }
         for change in &resolved {
@@ -648,9 +734,15 @@ impl MemoryDocumentStore {
             .collect();
         match self.store.commit_memory_document(publish_operation, &published_head, &entries)? {
             shenko_store::MemoryDocumentCommitOutcome::Committed(receipt) => {
+                if let Some(original) = superseded {
+                    self.store.link_memory_document_operation(original, &receipt)?;
+                }
                 Ok(MemoryDocumentPublishOutcome::Committed(receipt))
             }
             shenko_store::MemoryDocumentCommitOutcome::Replayed(receipt) => {
+                if let Some(original) = superseded {
+                    self.store.link_memory_document_operation(original, &receipt)?;
+                }
                 Ok(MemoryDocumentPublishOutcome::Replayed(receipt))
             }
             shenko_store::MemoryDocumentCommitOutcome::Rejected { reason } => {
@@ -717,9 +809,11 @@ impl MemoryDocumentStore {
             }
             let absolute = self.knowledge.root().join(path);
             if status.contains('D') {
+                // The file is gone: what is checked is what remains of the
+                // path — every surviving component must be a real directory.
                 ensure!(
-                    is_plain_document_path(&absolute),
-                    "document candidate is not a regular file path: {path}"
+                    is_plain_document_parent(&absolute),
+                    "document candidate path is not a plain directory path: {path}"
                 );
                 removals.push(path.clone());
                 continue;
@@ -837,6 +931,10 @@ impl MemoryDocumentStore {
             }
             let absolute = self.knowledge.root().join(path);
             if status.contains('D') {
+                ensure!(
+                    is_plain_document_parent(&absolute),
+                    "document candidate path is not a plain directory path: {path}"
+                );
                 removals.push(path.clone());
                 continue;
             }
@@ -904,13 +1002,23 @@ impl MemoryDocumentStore {
             !provenance.trim().is_empty(),
             "an admission must name the operation that performs it"
         );
-        let candidates = self.store.pending_memory_document_candidates(agent_id, 1)?;
-        let Some(candidate) = candidates.first() else { return Ok(None) };
-        let mut request = self.request_from_intent(candidate)?;
-        let operation_id = EntityId::derived(
-            "memory-document-admission",
-            candidate.operation_id.to_string().as_bytes(),
-        );
+        // Observations are admitted oldest first, and an observation whose
+        // admission already exists is evidence rather than new work: without
+        // that check the same published observation would be replayed forever
+        // and a later one would never be admitted.
+        let candidates = self.store.pending_memory_document_candidates(agent_id, 64)?;
+        let mut admissible = None;
+        for candidate in &candidates {
+            let admitted =
+                self.store.memory_document_intent(admission_operation(candidate.operation_id))?;
+            if admitted.is_none() {
+                admissible = Some(candidate.clone());
+                break;
+            }
+        }
+        let Some(candidate) = admissible else { return Ok(None) };
+        let mut request = self.request_from_intent(&candidate)?;
+        let operation_id = admission_operation(candidate.operation_id);
         request.operation_id = operation_id;
         request.agent_id = agent_id;
         request.branch_id = branch_id;
@@ -932,6 +1040,19 @@ impl MemoryDocumentStore {
             MemoryDocumentPublishOutcome::Committed(receipt)
             | MemoryDocumentPublishOutcome::Replayed(receipt) => Ok(Some(receipt)),
             _ => Ok(None),
+        }
+    }
+
+    /// The sealed bytes of one optional content digest.
+    fn known_bytes(&self, digest: Option<&str>) -> Result<Vec<Vec<u8>>> {
+        match digest {
+            Some(digest) => Ok(vec![
+                self.store
+                    .cas
+                    .read_object(&Digest(digest.to_string()))
+                    .context("read sealed document bytes")?,
+            ]),
+            None => Ok(Vec::new()),
         }
     }
 
@@ -960,6 +1081,7 @@ impl MemoryDocumentStore {
                 path: change.path.clone(),
                 document_id,
                 digest: change.content_digest.clone(),
+                base_digest: change.base_digest.clone(),
                 retires: change.retires,
                 bytes,
             });
@@ -1299,6 +1421,8 @@ struct ResolvedChange {
     path: String,
     document_id: EntityId,
     digest: Option<String>,
+    /// The bytes this identity held when the candidate was taken.
+    base_digest: Option<String>,
     /// A removal that retires its identity instead of vacating a path an
     /// identity published elsewhere in this change set used to hold.
     retires: bool,
@@ -1340,6 +1464,26 @@ impl MemoryDocumentStore {
     }
 }
 
+/// The private file a publication writes before it replaces the path, so the
+/// path itself is only ever replaced, never followed or truncated in place.
+fn staging_path(absolute: &Path) -> PathBuf {
+    let name = absolute
+        .file_name()
+        .map(|name| format!(".{}.shenko-publish", name.to_string_lossy()))
+        .unwrap_or_else(|| "document.shenko-publish".to_string());
+    absolute.with_file_name(name)
+}
+
+/// The durable operation that admits one observation. Deriving it from the
+/// observation means a restart admits that observation once, and an
+/// observation whose admission already exists is evidence, not new work.
+fn admission_operation(observation: EntityId) -> EntityId {
+    EntityId::derived(
+        "memory-document-admission",
+        observation.to_string().as_bytes(),
+    )
+}
+
 /// Is this repo path addressable as a document candidate? The subject's
 /// organization is its own, so the rule is shape, not taxonomy: a Markdown
 /// file, and nothing else becomes a document.
@@ -1348,26 +1492,42 @@ fn is_document_candidate_path(path: &str) -> bool {
     name.ends_with(".md") || name.ends_with(".markdown")
 }
 
-/// Is every component of this path a real directory and the file itself a
-/// real regular file? A symlink is followed by no part of this surface: the
-/// candidate bytes are exactly the bytes the subject wrote in place.
+/// Is the file at this path a real regular file, and is every component of
+/// the path a real directory? A symlink is followed by no part of this
+/// surface: the candidate bytes are exactly the bytes the subject wrote in
+/// place.
 fn is_plain_document_path(absolute: &Path) -> bool {
+    match std::fs::symlink_metadata(absolute) {
+        Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_file() => {
+            is_plain_document_parent(absolute)
+        }
+        _ => false,
+    }
+}
+
+/// Is every existing component of this path a real directory and none of them
+/// a link? A component that no longer exists is not a problem: a deleted
+/// document is an ordinary observation of the subject's own work.
+fn is_plain_document_parent(absolute: &Path) -> bool {
     let mut walked = PathBuf::new();
     let mut components = absolute.components().peekable();
     while let Some(component) = components.next() {
         walked.push(component.as_os_str());
-        let last = components.peek().is_none();
-        let Ok(metadata) = std::fs::symlink_metadata(&walked) else {
-            return false;
-        };
-        if metadata.file_type().is_symlink() {
-            return false;
+        if components.peek().is_none() {
+            // The last component is the file or directory being addressed; it
+            // is a real one whenever it still exists.
+            return match std::fs::symlink_metadata(&walked) {
+                Ok(metadata) => !metadata.file_type().is_symlink(),
+                Err(_) => true,
+            };
         }
-        if last {
-            return metadata.is_file();
-        }
-        if !metadata.is_dir() {
-            return false;
+        match std::fs::symlink_metadata(&walked) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return false;
+                }
+            }
+            Err(_) => return false,
         }
     }
     false

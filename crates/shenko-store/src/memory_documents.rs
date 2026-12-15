@@ -158,6 +158,10 @@ pub struct MemoryDocumentResolvedChange {
     pub document_id: String,
     /// The revision that identity held at admission; zero for a new one.
     pub base_revision: u64,
+    /// The bytes that version held, so a publication can tell the version its
+    /// candidate was taken against from an edit that landed after it.
+    #[serde(default)]
+    pub base_digest: Option<String>,
     /// The path that identity lived at when the candidate was taken, when it
     /// was not this one.
     #[serde(default)]
@@ -1016,6 +1020,50 @@ impl Store {
                     params![
                         operation_id.to_string(),
                         if conflicted { "conflicted" } else { "failed" },
+                        reason,
+                        now_ms(),
+                    ],
+                )
+                .map_err(db)?;
+            tx.commit().map_err(db)?;
+            Ok(changed > 0)
+        }, storage_failure)
+    }
+
+    /// Carry one operation's committed receipt onto the operation this
+    /// publication replaced. The caller's idempotency key keeps answering with
+    /// the receipt that actually committed, instead of a terminal failure for a
+    /// change that succeeded under its replacement.
+    pub fn link_memory_document_operation(
+        &self,
+        operation_id: EntityId,
+        receipt: &MemoryDocumentCommitReceipt,
+    ) -> Result<bool, ShenkoError> {
+        self.ledger.with_mutation(|| {
+            let mut conn = self.ledger.conn.lock();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
+            let existing = read_memory_document_intent(&tx, operation_id)?;
+            let Some(existing) = existing else {
+                tx.commit().map_err(db)?;
+                return Ok(false);
+            };
+            if matches!(existing.state, MemoryDocumentIntentState::Committed) {
+                tx.commit().map_err(db)?;
+                return Ok(false);
+            }
+            let reason = format!(
+                "published as {}",
+                receipt.operation_id
+            );
+            let changed = tx
+                .execute(
+                    "UPDATE memory_document_intents SET state='committed', head_commit=?2,
+                        receipt_json=?3, reason=?4, updated_at_ms=?5
+                     WHERE operation_id=?1 AND state IN ('accepted','failed','conflicted')",
+                    params![
+                        operation_id.to_string(),
+                        receipt.head_commit,
+                        serde_json::to_string(receipt)?,
                         reason,
                         now_ms(),
                     ],
