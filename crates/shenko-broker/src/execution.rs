@@ -1640,6 +1640,138 @@ mod tests {
         })
     }
 
+    /// The engine's own telemetry reports no in-flight compute after a
+    /// request timed out. That idle evidence is the adapter's release proof:
+    /// the retained unknown charge returns and the single slot is
+    /// dispatchable again — no timeout, restart or reinterpretation of the
+    /// original sealed request.
+    #[test]
+    fn engine_idle_evidence_releases_the_unknown_charge_and_redispatches_the_slot() -> Result<()> {
+        use super::super::broker::Broker;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            let (signal_tx, mut signals) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(async move {
+                let mut inference_connections = 0_usize;
+                loop {
+                    tokio::select! {
+                        accepted = listener.accept() => {
+                            let (mut socket, _) = accepted?;
+                            let mut first = [0_u8; 1];
+                            if socket.peek(&mut first).await? == 0 { continue; }
+                            let (mime, body) = if first == *b"G" {
+                                let mut headers = Vec::new();
+                                while !headers.ends_with(b"\r\n\r\n") {
+                                    headers.push(socket.read_u8().await?);
+                                }
+                                assert!(headers.starts_with(b"GET /metrics "));
+                                signal_tx.send("idle_evidence").unwrap();
+                                // Engine-scoped gauges: no model_name label, the
+                                // figure counts the whole engine replica.
+                                (
+                                    "text/plain",
+                                    "vllm:num_requests_running{engine=\"0\"} 0.0\nvllm:num_requests_waiting{engine=\"0\"} 0.0\n".to_string(),
+                                )
+                            } else {
+                                let (headers, body_bytes) = read_http_request(&mut socket).await?;
+                                let _request = read_chat_body(headers, body_bytes)?;
+                                inference_connections += 1;
+                                if inference_connections == 1 {
+                                    // The timed-out request never completes.
+                                    signal_tx.send("timeout_dispatch").unwrap();
+                                    socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n").await?;
+                                    loop {
+                                        let frame = ": keepalive\n\n";
+                                        let chunk = format!("{:x}\r\n{frame}\r\n", frame.len());
+                                        if socket.write_all(chunk.as_bytes()).await.is_err() { break; }
+                                        tokio::time::sleep(Duration::from_millis(50)).await;
+                                    }
+                                    continue;
+                                }
+                                signal_tx.send("release_dispatch").unwrap();
+                                // A plain (non-streamed) completion: the broker
+                                // re-admitted this request on the released slot
+                                // and it answers in one JSON body.
+                                let body = concat!(
+                                    "{\"id\":\"idle-released\",\"choices\":[{\"message\":",
+                                    "{\"role\":\"assistant\",\"content\":\"idle released\"},",
+                                    "\"finish_reason\":\"stop\"}],",
+                                    "\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":7}}"
+                                );
+                                ("application/json", body.to_string())
+                            };
+                            if mime == "text/plain" {
+                                let response = format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-type: {mime}; version=0.0.4\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                socket.write_all(response.as_bytes()).await?;
+                                socket.shutdown().await?;
+                            } else {
+                                // The non-streamed answer is a JSON body, not an
+                                // event stream.
+                                let response = format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                socket.write_all(response.as_bytes()).await?;
+                                socket.shutdown().await?;
+                            }
+                        }
+                        _ = &mut stop_rx => break,
+                    }
+                }
+                Ok::<_, anyhow::Error>(listener)
+            });
+
+            let provider = crate::local_provider::LocalModelProvider::new(
+                format!("http://{address}"), "timeout-fixture".into(),
+            ).with_request_timeout_ms(500)?;
+            let binding = provider.binding();
+            let (broker, handle) = Broker::with_local_provider(provider, 1)?;
+            let run = tokio::spawn(broker.run());
+
+            let request_id = EntityId::new();
+            let (request, result_rx) = new_request(request_id, &binding);
+            let receipt = TestReceipt::new(&request);
+            handle.submit_recorded(request, receipt.clone())?;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                assert_eq!(signals.recv().await, Some("timeout_dispatch"));
+                let result = result_rx.await.map_err(|_| anyhow::anyhow!("receiver dropped"))?;
+                assert_eq!(result.request_id, request_id);
+                assert_eq!(result.status, InferenceStatus::Failed);
+                assert_eq!(result.termination.kind, TerminationKind::Unknown);
+                Ok::<(), anyhow::Error>(())
+            }).await??;
+            assert_eq!(handle.active_count(), 1, "the unknown outcome keeps its charge");
+
+            let (queued, queued_rx) = new_request(EntityId::new(), &binding);
+            handle.submit(queued)?;
+            tokio::time::timeout(Duration::from_secs(20), async {
+                assert_eq!(signals.recv().await, Some("idle_evidence"));
+                assert_eq!(signals.recv().await, Some("release_dispatch"));
+                let result = queued_rx.await.map_err(|_| anyhow::anyhow!("receiver dropped"))?;
+                assert_eq!(result.status, InferenceStatus::Success);
+                Ok::<(), anyhow::Error>(())
+            }).await.expect("engine-idle evidence must release the debt and redispatch the slot")?;
+            assert_eq!(handle.active_count(), 0, "released debt and the terminal charge are both gone");
+            assert_eq!(handle.domain().compute_budget().unknown_charged, 0);
+
+            handle.request_stop();
+            tokio::time::timeout(Duration::from_secs(5), run).await?.map_err(|_| anyhow::anyhow!("broker run failed"))?;
+            stop_tx.send(()).map_err(|_| anyhow::anyhow!("fixture server stopped early"))?;
+            tokio::time::timeout(Duration::from_secs(5), server).await???;
+            let recorded = receipt.recorded();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].termination.kind, TerminationKind::Unknown);
+            Ok(())
+        })
+    }
+
     #[test]
     fn error_excerpt_sanitizes_secrets_and_urls_and_bounds_length() {
         let raw = "Bad request:\nBearer sk-live-secret12345 url=https://user:pass@example.com/v1?api_key=abc123&x=1 key=topsecret";

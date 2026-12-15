@@ -1244,14 +1244,16 @@ impl Broker {
     }
 
     /// 观察前固定原请求和读取者。网络 I/O 期间不持有调度锁，只释放采样前已无本地发送者的请求。
-    async fn observe_blocked_compute(&self, queue: &FairQueue) {
+    ///
+    /// Every quarantined debt is probed on its own domain, whether or not
+    /// that domain currently has queued work: the retained charge already
+    /// blocks the domain's next admission, so the release evidence must not
+    /// wait for unrelated submissions to appear in the lanes.
+    async fn observe_blocked_compute(&self) {
         let pending = {
             let Ok(accounting) = self.accounting.lock() else { return };
             let Ok(sources) = self.recovery_sources.lock() else { return };
-            let domains: std::collections::HashSet<_> = queue.lanes.iter().flatten()
-                .map(|s| s.resources.domain.identity().domain_id).collect();
-            accounting.iter().filter(|(_, e)| matches!(e.charge, RequestCharge::Unknown(_))
-                && domains.contains(&e.resources.domain.identity().domain_id))
+            accounting.iter().filter(|(_, e)| matches!(e.charge, RequestCharge::Unknown(_)))
                 .filter_map(|(id, _)| sources.get(id).map(|s| (*id, s.clone()))).collect::<Vec<_>>()
         };
         let mut observations = HashMap::new();
@@ -1404,7 +1406,10 @@ impl Broker {
             // One event per round, alternating priority when both channels stay
             // ready. Neither a completion flood nor an inbound flood can prevent
             // the other side from being reaped on the next round.
-            let needs_compute_check = !queue.is_empty() && self.accounting.lock().is_ok_and(|accounting|
+            // Unknown debt is repaid only by real evidence; the idle-evidence
+            // probe must not depend on queued work, because the retained
+            // charge itself blocks the domain's next admission.
+            let needs_compute_check = self.accounting.lock().is_ok_and(|accounting|
                 accounting.values().any(|entry| matches!(entry.charge, RequestCharge::Unknown(_))));
             let event = if prefer_input {
                 tokio::select! {
@@ -1447,7 +1452,7 @@ impl Broker {
                     prefer_input = false;
                 }
                 Event::CheckUnknownCompute => {
-                    self.observe_blocked_compute(&queue).await;
+                    self.observe_blocked_compute().await;
                     next_compute_check = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
                 }
                 Event::AccountingChanged => {}
@@ -2212,10 +2217,8 @@ mod tests {
         }
 
         // An owned provider future really panics after dispatch. Its original
-        // receipt must still reach Unknown and keep C charged, but the
-        // retained unknown charge no longer occupies the dispatch slot: the
-        // pending request behind it is admitted and dispatched instead of
-        // waiting forever for reconciliation that may never arrive.
+        // receipt must still reach Unknown, keep C charged and let the runner
+        // join, without admitting the pending request behind it.
         let (provider, mut starts) = ControlledProvider::new();
         provider.panic_next.store(true, Ordering::SeqCst);
         let (broker, handle) = Broker::with_runtime(provider.clone(), scheduling_domain(AdmissionController::new(1))).unwrap();
@@ -2235,7 +2238,7 @@ mod tests {
             provider_binding: handle.binding().clone(), priority: InferencePriority::Subject,
             epoch: ControllerEpoch(1), payload: payload.clone(), result_tx,
         }, receipt.clone()).unwrap();
-        let (pending_request_id, mut pending_rx) = submit(&handle, InferencePriority::Low);
+        let (_, mut pending_rx) = submit(&handle, InferencePriority::Low);
         let run = tokio::spawn(broker.run());
         assert_eq!(ControlledProvider::next_start(&mut starts).await.0, request_id);
         provider.gate.add_permits(1);
@@ -2244,17 +2247,16 @@ mod tests {
         assert_eq!(unknown.status, InferenceStatus::Failed);
         assert_eq!(unknown.termination.kind, TerminationKind::Unknown);
         assert!(unknown.effective.matches_seal(handle.binding(), &payload));
-        // The pending request is admitted behind the retained debt; its
-        // dispatch also proves the panicked future unwound and returned its
-        // gate permit.
-        assert_eq!(ControlledProvider::next_start(&mut starts).await.0, pending_request_id);
-        provider.gate.add_permits(1);
-        assert_eq!(pending_rx.await.unwrap().status, InferenceStatus::Success);
+        assert_eq!(provider.active.load(Ordering::SeqCst), 0, "provider future must unwind its real local owner");
         assert_eq!(handle.active_count(), 1, "panic does not release remote debt");
+        assert!(matches!(pending_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
         handle.request_stop();
+        let cancelled = tokio::time::timeout(Duration::from_secs(2), pending_rx).await.unwrap().unwrap();
+        assert_eq!(cancelled.status, InferenceStatus::Cancelled);
+        assert_eq!(cancelled.termination.kind, TerminationKind::NeverDispatched);
         tokio::time::timeout(Duration::from_secs(2), run).await.unwrap().unwrap();
         assert_eq!(provider.active.load(Ordering::SeqCst), 0);
-        assert_eq!(handle.active_count(), 1, "the unknown debt charge survives the run");
+        assert_eq!(handle.active_count(), 1);
         assert!(starts.try_recv().is_err(), "no queued send or replay may follow the panic");
         let recorded = receipt.results.lock().unwrap();
         assert_eq!(recorded.len(), 1);
