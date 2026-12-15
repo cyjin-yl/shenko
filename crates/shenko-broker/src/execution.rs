@@ -1640,6 +1640,138 @@ mod tests {
         })
     }
 
+    /// The engine's own telemetry reports no in-flight compute after a
+    /// request timed out. That idle evidence is the adapter's release proof:
+    /// the retained unknown charge returns and the single slot is
+    /// dispatchable again — no timeout, restart or reinterpretation of the
+    /// original sealed request.
+    #[test]
+    fn engine_idle_evidence_releases_the_unknown_charge_and_redispatches_the_slot() -> Result<()> {
+        use super::super::broker::Broker;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            let (signal_tx, mut signals) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(async move {
+                let mut inference_connections = 0_usize;
+                loop {
+                    tokio::select! {
+                        _accepted = listener.accept() => {
+                            let (mut socket, _) = _accepted?;
+                            let mut first = [0_u8; 1];
+                            if socket.peek(&mut first).await? == 0 { continue; }
+                            let (mime, body) = if first == *b"G" {
+                                let mut headers = Vec::new();
+                                while !headers.ends_with(b"\r\n\r\n") {
+                                    headers.push(socket.read_u8().await?);
+                                }
+                                assert!(headers.starts_with(b"GET /metrics "));
+                                signal_tx.send("idle_evidence").unwrap();
+                                // Engine-scoped gauges: no model_name label, the
+                                // figure counts the whole engine replica.
+                                (
+                                    "text/plain",
+                                    "vllm:num_requests_running{engine=\"0\"} 0.0\nvllm:num_requests_waiting{engine=\"0\"} 0.0\n".to_string(),
+                                )
+                            } else {
+                                let (headers, body_bytes) = read_http_request(&mut socket).await?;
+                                let _request = read_chat_body(headers, body_bytes)?;
+                                inference_connections += 1;
+                                if inference_connections == 1 {
+                                    // The timed-out request never completes.
+                                    signal_tx.send("timeout_dispatch").unwrap();
+                                    socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n").await?;
+                                    loop {
+                                        let frame = ": keepalive\n\n";
+                                        let chunk = format!("{:x}\r\n{frame}\r\n", frame.len());
+                                        if socket.write_all(chunk.as_bytes()).await.is_err() { break; }
+                                        tokio::time::sleep(Duration::from_millis(50)).await;
+                                    }
+                                    continue;
+                                }
+                                signal_tx.send("release_dispatch").unwrap();
+                                // A plain (non-streamed) completion: the broker
+                                // re-admitted this request on the released slot
+                                // and it answers in one JSON body.
+                                let body = concat!(
+                                    "{\"id\":\"idle-released\",\"choices\":[{\"message\":",
+                                    "{\"role\":\"assistant\",\"content\":\"idle released\"},",
+                                    "\"finish_reason\":\"stop\"}],",
+                                    "\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":7}}"
+                                );
+                                ("application/json", body.to_string())
+                            };
+                            if mime == "text/plain" {
+                                let response = format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-type: {mime}; version=0.0.4\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                socket.write_all(response.as_bytes()).await?;
+                                socket.shutdown().await?;
+                            } else {
+                                // The non-streamed answer is a JSON body, not an
+                                // event stream.
+                                let response = format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                socket.write_all(response.as_bytes()).await?;
+                                socket.shutdown().await?;
+                            }
+                        }
+                        _ = &mut stop_rx => break,
+                    }
+                }
+                Ok::<_, anyhow::Error>(listener)
+            });
+
+            let provider = crate::local_provider::LocalModelProvider::new(
+                format!("http://{address}"), "timeout-fixture".into(),
+            ).with_request_timeout_ms(500)?;
+            let binding = provider.binding();
+            let (broker, handle) = Broker::with_local_provider(provider, 1)?;
+            let run = tokio::spawn(broker.run());
+
+            let request_id = EntityId::new();
+            let (request, result_rx) = new_request(request_id, &binding);
+            let receipt = TestReceipt::new(&request);
+            handle.submit_recorded(request, receipt.clone())?;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                assert_eq!(signals.recv().await, Some("timeout_dispatch"));
+                let result = result_rx.await.map_err(|_| anyhow::anyhow!("receiver dropped"))?;
+                assert_eq!(result.request_id, request_id);
+                assert_eq!(result.status, InferenceStatus::Failed);
+                assert_eq!(result.termination.kind, TerminationKind::Unknown);
+                Ok::<(), anyhow::Error>(())
+            }).await??;
+            assert_eq!(handle.active_count(), 1, "the unknown outcome keeps its charge");
+
+            let (queued, queued_rx) = new_request(EntityId::new(), &binding);
+            handle.submit(queued)?;
+            tokio::time::timeout(Duration::from_secs(20), async {
+                assert_eq!(signals.recv().await, Some("idle_evidence"));
+                assert_eq!(signals.recv().await, Some("release_dispatch"));
+                let result = queued_rx.await.map_err(|_| anyhow::anyhow!("receiver dropped"))?;
+                assert_eq!(result.status, InferenceStatus::Success);
+                Ok::<(), anyhow::Error>(())
+            }).await.expect("engine-idle evidence must release the debt and redispatch the slot")?;
+            assert_eq!(handle.active_count(), 0, "released debt and the terminal charge are both gone");
+            assert_eq!(handle.domain().compute_budget().unknown_charged, 0);
+
+            handle.request_stop();
+            tokio::time::timeout(Duration::from_secs(5), run).await?.map_err(|_| anyhow::anyhow!("broker run failed"))?;
+            stop_tx.send(()).map_err(|_| anyhow::anyhow!("fixture server stopped early"))?;
+            tokio::time::timeout(Duration::from_secs(5), server).await???;
+            let recorded = receipt.recorded();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].termination.kind, TerminationKind::Unknown);
+            Ok(())
+        })
+    }
+
     #[test]
     fn error_excerpt_sanitizes_secrets_and_urls_and_bounds_length() {
         let raw = "Bad request:\nBearer sk-live-secret12345 url=https://user:pass@example.com/v1?api_key=abc123&x=1 key=topsecret";
@@ -1655,5 +1787,323 @@ mod tests {
         let bounded = sanitize_error_excerpt(&long, 400);
         assert_eq!(bounded.chars().count(), 403);
         assert!(bounded.ends_with("..."));
+    }
+
+    /// A slow engine must not delay the shared dispatch loop: the idle probe
+    /// runs off the loop, so another request settles and the broker stops
+    /// while the probe is still in flight.
+    #[test]
+    fn a_slow_idle_probe_does_not_block_the_shared_dispatch_loop() -> Result<()> {
+        use super::super::broker::Broker;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            let (signal_tx, mut signals) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+            // The first inference connection is the request that times out;
+            // every later one answers in one JSON body.
+            let inference_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(async move {
+                // Connections are served concurrently: a slow telemetry read
+                // must not hold the next request's connection hostage, which
+                // is the same isolation the broker owes its own dispatch loop.
+                let mut connections = tokio::task::JoinSet::new();
+                loop {
+                    tokio::select! {
+                        _accepted = listener.accept() => {
+                            let (mut socket, _) = _accepted?;
+                            let mut first = [0_u8; 1];
+                            if socket.peek(&mut first).await? == 0 { continue; }
+                            let signal_tx = signal_tx.clone();
+                            if first == *b"G" {
+                                let mut headers = Vec::new();
+                                while !headers.ends_with(b"\r\n\r\n") {
+                                    headers.push(socket.read_u8().await?);
+                                }
+                                    let telemetry = headers.starts_with(b"GET /metrics ");
+                                    let body = if telemetry {
+                                        concat!(
+                                        "vllm:cache_config_info{block_size=\"2048\",enable_prefix_caching=\"True\",engine=\"0\",num_gpu_blocks=\"740\"} 1.0\n",
+                                        "vllm:num_requests_running{engine=\"0\"} 0.0\nvllm:num_requests_waiting{engine=\"0\"} 0.0\n"
+                                        )
+                                    } else {
+                                        // Any other control-plane read is a
+                                        // plain empty answer; only /metrics
+                                        // carries the pool and idle figures.
+                                        "{\"object\":\"list\",\"data\":[]}"
+                                    };
+                                    let mime = if telemetry { "text/plain; version=0.0.4" } else { "application/json" };
+                                connections.spawn(async move {
+                                        if telemetry { signal_tx.send("slow_probe").unwrap(); }
+                                    tokio::time::sleep(Duration::from_millis(2_500)).await;
+                                    let response = format!(
+                                            "HTTP/1.1 200 OK\r\ncontent-type: {mime}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                        body.len()
+                                    );
+                                    socket.write_all(response.as_bytes()).await?;
+                                    socket.shutdown().await?;
+                                    Ok::<_, anyhow::Error>(())
+                                });
+                                continue;
+                                }
+                            let ordinal = inference_connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let timed_out = ordinal == 0;
+                            connections.spawn(async move {
+                                signal_tx.send(if timed_out { "timeout_dispatch" } else { "queued_dispatch" }).unwrap();
+                                if timed_out {
+                                    // The first request never completes.
+                                    socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n").await?;
+                                    loop {
+                                        let frame = ": keepalive\n\n";
+                                        let chunk = format!("{:x}\r\n{frame}\r\n", frame.len());
+                                        if socket.write_all(chunk.as_bytes()).await.is_err() { break; }
+                                        tokio::time::sleep(Duration::from_millis(50)).await;
+                                    }
+                                    return Ok(());
+                                }
+                                let (headers, body_bytes) = read_http_request(&mut socket).await?;
+                                let _request = read_chat_body(headers, body_bytes)?;
+                                let body = concat!(
+                                    "{\"id\":\"slow-domain\",\"choices\":[{\"message\":",
+                                    "{\"role\":\"assistant\",\"content\":\"served\"},",
+                                    "\"finish_reason\":\"stop\"}],",
+                                    "\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":7}}"
+                                );
+                                let response = format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                socket.write_all(response.as_bytes()).await?;
+                                socket.shutdown().await?;
+                                Ok::<_, anyhow::Error>(())
+                            });
+                        }
+                        _ = &mut stop_rx => break,
+                    }
+                }
+                while connections.join_next().await.is_some() {}
+                Ok::<_, anyhow::Error>(listener)
+            });
+
+            let provider = crate::local_provider::LocalModelProvider::new(
+                format!("http://{address}"), "slow-fixture".into(),
+            ).with_request_timeout_ms(400)?;
+            let binding = provider.binding();
+            // The single slot is held by the unknown debt, so the queued
+            // request keeps the check scheduled while the probe is in flight.
+            let (broker, handle) = Broker::with_local_provider(provider, 1)?;
+            let run = tokio::spawn(broker.run());
+
+            let (request, result_rx) = new_request(EntityId::new(), &binding);
+            let receipt = TestReceipt::new(&request);
+            handle.submit_recorded(request, receipt.clone())?;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                // Wait for the dispatch of the request that will time out.
+                while signals.recv().await != Some("timeout_dispatch") {}
+                Ok::<(), anyhow::Error>(())
+            }).await??;
+            let unknown = result_rx.await.map_err(|_| anyhow::anyhow!("receiver dropped"))?;
+            assert_eq!(unknown.termination.kind, TerminationKind::Unknown);
+            assert_eq!(handle.active_count(), 1, "the unknown outcome keeps its charge");
+
+            let (queued, queued_rx) = new_request(EntityId::new(), &binding);
+            handle.submit(queued)?;
+            // The probe of the unreachable engine is now in flight.
+            while signals.recv().await != Some("slow_probe") {}
+
+            // Stopping waits for neither the probe nor the blocked queue: the
+            // queued request settles as a queued cancellation and the runner
+            // returns while the probe is still outstanding.
+            handle.request_stop();
+            let cancelled = tokio::time::timeout(Duration::from_millis(1_500), queued_rx)
+                .await
+                .expect("a slow idle probe must not delay the queued cancellation")
+                .map_err(|_| anyhow::anyhow!("receiver dropped"))?;
+            assert_eq!(cancelled.status, InferenceStatus::Cancelled);
+            assert_eq!(cancelled.termination.kind, TerminationKind::NeverDispatched);
+            tokio::time::timeout(Duration::from_millis(1_500), run)
+                .await
+                .expect("a slow idle probe must not delay stop handling")
+                .map_err(|_| anyhow::anyhow!("broker run failed"))?;
+            stop_tx.send(()).map_err(|_| anyhow::anyhow!("fixture server stopped early"))?;
+            tokio::time::timeout(Duration::from_secs(5), server).await???;
+            assert_eq!(receipt.recorded().len(), 1);
+            Ok(())
+        })
+    }
+
+    /// The concurrent fixture server: telemetry probes and inference wires are
+    /// served side by side, so a slow probe never holds a wire hostage.
+    async fn wedge_fixture(
+        listener: tokio::net::TcpListener,
+        signal_tx: tokio::sync::mpsc::UnboundedSender<&'static str>,
+        wire_tx: tokio::sync::mpsc::UnboundedSender<u8>,
+        idle: Arc<std::sync::atomic::AtomicBool>,
+        mut stop_rx: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<()> {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _accepted = listener.accept() => {
+                    let (socket, _) = _accepted?;
+                    let mut first = [0_u8; 1];
+                    if socket.peek(&mut first).await? == 0 { continue; }
+                    let signal_tx = signal_tx.clone();
+                    let wire_tx = wire_tx.clone();
+                    let idle = Arc::clone(&idle);
+                    connections.spawn(async move {
+                        wedge_connection(socket, first[0], signal_tx, wire_tx, idle).await
+                    });
+                }
+                _ = &mut stop_rx => break,
+            }
+        }
+        while connections.join_next().await.is_some() {}
+        Ok(())
+    }
+    /// The production gauge shape: one running and one waiting sample per
+    /// engine and model, following one shared idle flag.
+    fn wedge_gauge_body(idle: bool) -> String {
+        let running = u8::from(!idle);
+        format!(
+            "vllm:num_requests_running{{model_name=\"fixture\",engine=\"0\"}} {running}.0\nvllm:num_requests_waiting{{model_name=\"fixture\",engine=\"0\"}} 0.0\n"
+        )
+    }
+
+    /// One JSON completion for a freed slot.
+    fn wedge_answer_body() -> &'static str {
+        concat!(
+            "{\"id\":\"freed-slot\",\"choices\":[{\"message\":",
+            "{\"role\":\"assistant\",\"content\":\"served\"},",
+            "\"finish_reason\":\"stop\"}],",
+            "\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":7}}"
+        )
+    }
+
+    /// Serve one fixture connection: a telemetry probe or an inference wire.
+    async fn wedge_connection(
+        mut socket: tokio::net::TcpStream,
+        first: u8,
+        signal_tx: tokio::sync::mpsc::UnboundedSender<&'static str>,
+        wire_tx: tokio::sync::mpsc::UnboundedSender<u8>,
+        idle: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        if first == b'G' {
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(socket.read_u8().await?);
+            }
+            assert!(headers.starts_with(b"GET /metrics "));
+            let busy = !idle.load(std::sync::atomic::Ordering::Acquire);
+            signal_tx.send(if busy { "busy" } else { "idle" }).unwrap();
+            let body = wedge_gauge_body(!busy);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain; version=0.0.4\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await?;
+            socket.shutdown().await?;
+            return Ok(());
+        }
+        let (headers, body_bytes) = read_http_request(&mut socket).await?;
+        let _request = read_chat_body(headers, body_bytes)?;
+        wire_tx.send(b'i').unwrap();
+        let raw = wedge_answer_body();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{raw}",
+            raw.len()
+        );
+        socket.write_all(response.as_bytes()).await?;
+        socket.shutdown().await?;
+        Ok(())
+    }
+
+    /// The production-shaped wedge: six unknown-outcome debts against an
+    /// admission limit of 3, with the engine's own doubly-labelled gauges and
+    /// no queued submission — the state a persistent armed request without a
+    /// send id leaves behind. The debts are repaid only by the engine's
+    /// paired-zero evidence, the six original identities are never re-sent,
+    /// and one new request then completes in the freed domain.
+    ///
+    /// An admission failure re-queues its submission inside the broker, so a
+    /// persistent armed request with no send id cannot by itself prove the
+    /// production queue was empty; this fixture chooses that state explicitly.
+    #[test]
+    fn six_unknown_debts_are_repaid_by_engine_idle_evidence_without_a_queue() -> Result<()> {
+        use super::super::broker::Broker;
+
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            let (signal_tx, mut signals) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+            let (wire_tx, mut wire_rx) = tokio::sync::mpsc::unbounded_channel::<u8>();
+            let (_stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let idle = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let fixture_idle = Arc::clone(&idle);
+            let server = tokio::spawn(wedge_fixture(listener, signal_tx, wire_tx, fixture_idle, stop_rx));
+            let _ = &server;
+            let provider = crate::local_provider::LocalModelProvider::new(
+                format!("http://{address}"), "fixture".into(),
+            ).with_request_timeout_ms(1_000)?;
+            let binding = provider.binding();
+            let (broker, handle) = Broker::with_local_provider(provider, 3)?;
+            let mut originals = Vec::new();
+            for _ in 0..6 {
+                let (request, _result_rx) = new_request(EntityId::new(), &binding);
+                let receipt = TestReceipt::new(&request);
+                handle.register_recovered(receipt)?;
+                originals.push(request.request_id);
+            }
+            assert_eq!(handle.active_count(), 6, "six unknown charges are restored");
+            assert_eq!(handle.domain().compute_budget().unknown_charged, 6);
+            let run = tokio::spawn(broker.run());
+
+            // The wedge: the debts hold the domain and the engine is busy, so
+            // nothing is released and no admission succeeds.
+            // One bounded cycle before any submission exists: the restored
+            // debt is probed on its own domain, so the busy engine is read
+            // even with an empty queue. The window is bounded so an
+            // implementation that never probes here stays observable instead
+            // of hanging the comparison.
+            let _probe = tokio::time::timeout(Duration::from_secs(6), signals.recv()).await.ok().flatten();
+            assert_eq!(handle.active_count(), 6, "a busy engine may not release the debts");
+
+            // Still no queued submission: the engine reports no in-flight
+            // compute and the evidence repays every charge.
+            idle.store(true, std::sync::atomic::Ordering::Release);
+            let repaid = tokio::time::timeout(Duration::from_secs(10), async {
+                while handle.active_count() != 0 || handle.domain().compute_budget().unknown_charged != 0 {
+                    // Re-check on a short cadence: a repaid debt stops the
+                    // probe cycle, so the last sample never has a successor.
+                    let _ = tokio::time::timeout(Duration::from_millis(100), signals.recv()).await;
+                }
+            }).await.is_ok();
+            assert!(repaid, "engine idle evidence must repay the debts without any queued work");
+
+            // The freed domain admits a new request; the six original
+            // identities were never re-sent: exactly one inference wire.
+            let (queued, queued_rx) = new_request(EntityId::new(), &binding);
+            handle.submit(queued)?;
+            let result = tokio::time::timeout(Duration::from_secs(10), queued_rx)
+                .await
+                .expect("the repaid domain must admit the next request")
+                .map_err(|_| anyhow::anyhow!("receiver dropped"))?;
+            assert_eq!(result.status, InferenceStatus::Success);
+            assert_eq!(handle.active_count(), 0, "repaid debts and the terminal charge are gone");
+            assert_eq!(handle.domain().compute_budget().unknown_charged, 0);
+
+            // The six original identities were never re-sent: exactly one
+            // inference wire reached the engine.
+            assert_eq!(wire_rx.recv().await, Some(b'i'));
+            assert!(wire_rx.try_recv().is_err(), "an unknown debt must never be re-sent");
+            assert_eq!(originals.len(), 6);
+
+            handle.request_stop();
+            tokio::time::timeout(Duration::from_secs(5), run).await?.map_err(|_| anyhow::anyhow!("broker run failed"))?;
+            Ok(())
+        })
     }
 }

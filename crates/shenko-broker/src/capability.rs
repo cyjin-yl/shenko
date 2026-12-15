@@ -924,8 +924,10 @@ pub const KV_METRICS: &[&str] = &[KV_CACHE_CONFIG_METRIC];
 const RUNNING_REQUESTS: &str = "vllm:num_requests_running";
 const WAITING_REQUESTS: &str = "vllm:num_requests_waiting";
 
-/// 只接受同一次采样、同一模型下每个引擎成对的 running/waiting 零值。
-/// 缺项、重复项、无效值或别的模型的数据都不能解除本请求的占用。
+/// 只接受同一次采样里成对的 running/waiting 零值。带 `model_name`
+/// 标签的计量只描述它自己那个模型，没有该标签的计量计的是整个 engine
+/// 副本——那是引擎自报的在途计算，同样是本 adapter 的闲置证据。
+/// 缺项、重复项、无效值、非零值或别的模型的数据都不能解除本请求的占用。
 fn idle_request_samples(document: &serde_json::Value, model: &str) -> Option<Vec<String>> {
     let mut engines = std::collections::BTreeMap::new();
     let mut samples = Vec::new();
@@ -933,11 +935,16 @@ fn idle_request_samples(document: &serde_json::Value, model: &str) -> Option<Vec
         let line = line.trim();
         let (name, labels) = metric_line(line)?;
         let bit = match name { RUNNING_REQUESTS => 1u8, WAITING_REQUESTS => 2, _ => continue };
-        let label = |key| labels.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
-        if label("model_name")? != model { continue; }
-        let seen = engines.entry(label("engine")?).or_insert(0u8);
-        let after_labels = line.rsplit_once('}')?.1.trim();
-        if *seen & bit != 0 || after_labels.parse::<f64>().ok()? != 0.0 { return None; }
+        // The sample value follows the label set; on an unlabelled gauge —
+        // one engine-wide figure — it follows the metric name.
+        let value = match line.find('}') {
+            Some(close) => line[close + 1..].trim(),
+            None => line[name.len()..].trim(),
+        };
+        let label = |key: &str| labels.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+        if let Some(labeled) = label("model_name") && labeled != model { continue; }
+        let seen = engines.entry(label("engine").unwrap_or("")).or_insert(0u8);
+        if *seen & bit != 0 || value.parse::<f64>().ok()? != 0.0 { return None; }
         *seen |= bit;
         samples.push(line.to_owned());
     }
@@ -1369,4 +1376,101 @@ pub(crate) async fn probe_http_backend(
         ],
         raw_evidence: evidence,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn document(lines: &[&str]) -> serde_json::Value {
+        serde_json::json!({ PROBE_BODY_KEY: { "retained_lines": lines } })
+    }
+
+    fn gauge(model: Option<&str>, engine: Option<&str>, value: &str) -> String {
+        let mut labels = Vec::new();
+        if let Some(model) = model { labels.push(format!("model_name=\"{model}\"")); }
+        if let Some(engine) = engine { labels.push(format!("engine=\"{engine}\"")); }
+        if labels.is_empty() {
+            format!("{RUNNING_REQUESTS} {value}")
+        } else {
+            format!("{RUNNING_REQUESTS}{{{}}} {value}", labels.join(","))
+        }
+    }
+
+    fn waiting(model: Option<&str>, engine: Option<&str>, value: &str) -> String {
+        let mut labels = Vec::new();
+        if let Some(model) = model { labels.push(format!("model_name=\"{model}\"")); }
+        if let Some(engine) = engine { labels.push(format!("engine=\"{engine}\"")); }
+        if labels.is_empty() {
+            format!("{WAITING_REQUESTS} {value}")
+        } else {
+            format!("{WAITING_REQUESTS}{{{}}} {value}", labels.join(","))
+        }
+    }
+
+    /// One sample must pair the request's own model at zero. A sample of
+    /// another model describes that model, not this request.
+    #[test]
+    fn paired_zero_samples_of_the_requests_own_model_release_the_charge() {
+        let document = document(&[
+            &gauge(Some("fixture"), Some("0"), "0.0"),
+            &waiting(Some("fixture"), Some("0"), "0"),
+            &gauge(Some("other"), Some("0"), "0.0"),
+            &waiting(Some("other"), Some("0"), "0"),
+        ]);
+        assert!(idle_request_samples(&document, "fixture").is_some());
+    }
+
+    /// An engine-scoped gauge counts the whole engine replica: its paired
+    /// zeros are the engine's own in-flight report, which is this adapter's
+    /// idle evidence for any request on that engine.
+    #[test]
+    fn engine_scoped_gauges_without_a_model_label_still_report_idle() {
+        let engine_scoped = document(&[
+            &gauge(None, Some("0"), "0.0"),
+            &waiting(None, Some("0"), "0.0"),
+        ]);
+        // An unlabelled gauge is one engine-wide figure as well.
+        let unlabelled = document(&[&gauge(None, None, "0"), &waiting(None, None, "0")]);
+        assert!(idle_request_samples(&engine_scoped, "fixture").is_some());
+        assert!(idle_request_samples(&unlabelled, "fixture").is_some());
+    }
+
+    /// Every strictness that made the evidence trustworthy stays: a non-zero
+    /// in-flight figure, a missing pair, a repeated sample, an unparseable
+    /// value and another model's data never release the charge.
+    #[test]
+    fn busy_incomplete_duplicated_or_foreign_samples_never_release() {
+        let busy = document(&[
+            &gauge(Some("fixture"), Some("0"), "1"),
+            &waiting(Some("fixture"), Some("0"), "0"),
+        ]);
+        assert!(idle_request_samples(&busy, "fixture").is_none());
+        let missing_pair = document(&[&gauge(Some("fixture"), Some("0"), "0.0")]);
+        assert!(idle_request_samples(&missing_pair, "fixture").is_none());
+        let duplicated = document(&[
+            &gauge(Some("fixture"), Some("0"), "0"),
+            &gauge(Some("fixture"), Some("0"), "0"),
+            &waiting(Some("fixture"), Some("0"), "0"),
+        ]);
+        assert!(idle_request_samples(&duplicated, "fixture").is_none());
+        let unparseable = document(&[
+            &gauge(Some("fixture"), Some("0"), "NaN"),
+            &waiting(Some("fixture"), Some("0"), "0"),
+        ]);
+        assert!(idle_request_samples(&unparseable, "fixture").is_none());
+        let foreign = document(&[
+            &gauge(Some("other"), Some("0"), "0"),
+            &waiting(Some("other"), Some("0"), "0"),
+        ]);
+        assert!(idle_request_samples(&foreign, "fixture").is_none());
+        // One engine replica still busy holds its own replica's debt.
+        let mixed = document(&[
+            &gauge(Some("fixture"), Some("0"), "0"),
+            &waiting(Some("fixture"), Some("0"), "0"),
+            &gauge(Some("fixture"), Some("1"), "0"),
+            &waiting(Some("fixture"), Some("1"), "2"),
+        ]);
+        assert!(idle_request_samples(&mixed, "fixture").is_none());
+    }
 }
