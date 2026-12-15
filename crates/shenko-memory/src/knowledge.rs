@@ -24,7 +24,7 @@ const GIT_AUTHOR: &str = "Shenko Memory <memory@shenko.local>";
 /// One explainable text unit of knowledge in the memory repository.
 pub struct GitKnowledgeStore {
     root: PathBuf,
-    projection: std::sync::Mutex<()>,
+    projection: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
 impl GitKnowledgeStore {
@@ -33,7 +33,7 @@ impl GitKnowledgeStore {
     pub fn open(root: PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&root)
             .with_context(|| format!("create memory knowledge root {}", root.display()))?;
-        let store = Self { root, projection: std::sync::Mutex::new(()) };
+        let store = Self { root, projection: std::sync::Arc::new(std::sync::Mutex::new(())) };
         if !store.root.join(".git").exists() {
             // No template: `git init` otherwise copies executable hook samples
             // into `.git/hooks`, which then look like programs the installation
@@ -46,6 +46,13 @@ impl GitKnowledgeStore {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The whole-repository publication lock. The legacy entry projection
+    /// and the document surface commit into the same repository, so both
+    /// serialize their read/write/ack boundary on this one guard.
+    pub fn publication_guard(&self) -> std::sync::Arc<std::sync::Mutex<()>> {
+        std::sync::Arc::clone(&self.projection)
     }
 
     /// Write the text form of one entry and commit it. Returns
@@ -211,16 +218,79 @@ impl GitKnowledgeStore {
         format!("knowledge/{scope}/{kind}/{}.md", entry.entry_id)
     }
 
-    fn head_commit(&self) -> Result<String> {
+    pub(crate) fn head_commit(&self) -> Result<String> {
         let output = self.run_git(&["rev-parse", "HEAD"])?;
         Ok(output.trim().to_string())
     }
 
-    fn run_git(&self, args: &[&str]) -> Result<String> {
-        Ok(String::from_utf8_lossy(&self.run_git_bytes(args)?).to_string())
+    /// The repository HEAD, or an empty string while the repository holds no
+    /// commit yet. A first-boot tree publishes against the empty head. The
+    /// repository itself was already verified at open, so a missing HEAD here
+    /// means the unborn first commit, not an unreadable repository.
+    pub(crate) fn head_or_empty(&self) -> Result<String> {
+        Ok(self.run_git(&["rev-parse", "--verify", "--quiet", "HEAD"]).map(|head| head.trim().to_string()).unwrap_or_default())
     }
 
-    fn run_git_bytes(&self, args: &[&str]) -> Result<Vec<u8>> {
+    /// Every dirty entry of this repository as `(status, path)`, including
+    /// untracked files, with rename detection disabled so a rename is one
+    /// deletion plus one addition — the shape the document surface records.
+    /// This is the divergence observation both write chains refuse to adopt
+    /// silently.
+    pub(crate) fn status_entries(&self) -> Result<Vec<(String, String)>> {
+        let output = self.run_git_bytes(&[
+            "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames",
+        ])?;
+        let mut entries = Vec::new();
+        for entry in output.split(|byte| *byte == 0) {
+            if entry.is_empty() { continue; }
+            let text = String::from_utf8_lossy(entry).into_owned();
+            // `XY<space>path`; a shorter record has no usable status code.
+            let (status, path) = match text.as_bytes() {
+                [first, second, b' ', ..] => {
+                    (format!("{}{}", *first as char, *second as char), text[3..].to_string())
+                }
+                _ => continue,
+            };
+            entries.push((status, path));
+        }
+        Ok(entries)
+    }
+
+    /// Stage exactly these paths, deletions included, and commit them in one
+    /// commit. A change set with nothing to commit is a no-op that keeps the
+    /// existing head: nothing is fabricated.
+    pub(crate) fn commit_paths(&self, paths: &[&str], message: &str) -> Result<Option<String>> {
+        if paths.is_empty() { return Ok(None); }
+        for path in paths {
+            self.run_git(&["add", "-A", "--", path])?;
+        }
+        let staged = self.run_git(&["diff", "--cached", "--name-only", "--no-renames"])?;
+        if staged.trim().is_empty() {
+            return Ok(Some(self.head_or_empty()?));
+        }
+        self.run_git(&[
+            "-c",
+            &format!("user.name={}", GIT_AUTHOR),
+            "-c",
+            &format!("user.email={}", GIT_AUTHOR),
+            "commit",
+            "--quiet",
+            "-m",
+            message,
+            "--",
+        ])?;
+        Ok(Some(self.head_commit()?))
+    }
+
+    pub(crate) fn show_head_bytes(&self, commit: &str, path: &str) -> Result<Vec<u8>> {
+        self.run_git_bytes(&["show", &format!("{commit}:{path}")])
+    }
+
+    fn run_git(&self, args: &[&str]) -> Result<String> {
+        Ok(String::from_utf8_lossy(&self.run_git_bytes(args)?).to_string())
+   }
+
+    pub(crate) fn run_git_bytes(&self, args: &[&str]) -> Result<Vec<u8>> {
         let output = Command::new("git")
             .arg("-C")
             .arg(&self.root)
@@ -244,7 +314,7 @@ impl GitKnowledgeStore {
 
 /// Render one entry as Markdown with a small YAML frontmatter block. The
 /// frontmatter stays hand-readable: every value is one plain line.
-fn render_entry(entry: &MemoryEntry) -> String {
+pub(crate) fn render_entry(entry: &MemoryEntry) -> String {
     let mut out = String::with_capacity(entry.content.len() + 512);
     out.push_str("---\n");
     out.push_str(&format!("entry_id: {}\n", entry.entry_id));
