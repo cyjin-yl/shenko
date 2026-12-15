@@ -21,6 +21,13 @@ use crate::backend::GitHealth;
 
 const GIT_AUTHOR: &str = "Shenko Memory <memory@shenko.local>";
 
+/// One path a publication writes or removes.
+pub(crate) struct DocumentTreeChange<'a> {
+    pub path: &'a str,
+    /// The exact bytes this path must hold; `None` removes it.
+    pub bytes: Option<&'a [u8]>,
+}
+
 /// One explainable text unit of knowledge in the memory repository.
 pub struct GitKnowledgeStore {
     root: PathBuf,
@@ -256,30 +263,193 @@ impl GitKnowledgeStore {
         Ok(entries)
     }
 
-    /// Stage exactly these paths, deletions included, and commit them in one
-    /// commit. A change set with nothing to commit is a no-op that keeps the
-    /// existing head: nothing is fabricated.
-    pub(crate) fn commit_paths(&self, paths: &[&str], message: &str) -> Result<Option<String>> {
-        if paths.is_empty() { return Ok(None); }
-        for path in paths {
-            self.run_git(&["add", "-A", "--", path])?;
+    /// Publish exactly these paths in one commit and return the new head.
+    ///
+    /// The commit is assembled from index plumbing in a private index seeded
+    /// from the current head, never from `git add`/`git commit`: a
+    /// repository-local clean filter or hook must not run as this process,
+    /// and an entry another chain already staged must not ride along in this
+    /// commit. A change set that does not alter the tree is a no-op that keeps
+    /// the existing head — nothing is fabricated.
+    pub(crate) fn commit_paths(
+        &self,
+        changes: &[DocumentTreeChange<'_>],
+        message: &str,
+    ) -> Result<Option<String>> {
+        if changes.is_empty() {
+            return Ok(None);
         }
-        let staged = self.run_git(&["diff", "--cached", "--name-only", "--no-renames"])?;
-        if staged.trim().is_empty() {
-            return Ok(Some(self.head_or_empty()?));
+        let head = self.head_or_empty()?;
+        let index = std::env::temp_dir().join(format!("shenko-doc-index-{}", EntityId::new()));
+        let _ = std::fs::remove_file(&index);
+        let staged = self.stage_tree_changes(&index, changes, &head)?;
+        let committed = if staged.is_empty() {
+            head.clone()
+        } else {
+            let tree = self.run_git_indexed(&index, &["write-tree"])?.trim().to_string();
+            let mut args: Vec<&str> = vec!["commit-tree", &tree];
+            if !head.is_empty() {
+                args.extend(["-p", &head]);
+            }
+            args.extend(["-m", message]);
+            let commit = self.run_git_command(&args)?.trim().to_string();
+            ensure!(!commit.is_empty(), "memory document commit-tree produced no commit");
+            self.move_head(&commit)?;
+            commit
+        };
+        // The public index follows the commit for exactly these paths, so the
+        // repository reports no divergence this publication did not write. It
+        // is never reseeded from the head tree: an entry another chain staged
+        // there is its own, and this publication has no business with it.
+        if !staged.is_empty() {
+            let index = self.root.join(".git/index");
+            for change in changes {
+                match change.bytes {
+                    Some(bytes) => {
+                        let blob = self.write_blob(bytes)?;
+                        let entry = format!("100644,{blob},{}", change.path);
+                        self.run_git_indexed(&index, &["update-index", "--add", "--cacheinfo", &entry])?;
+                    }
+                    None => {
+                        self.run_git_indexed(
+                            &index,
+                            &["update-index", "--force-remove", "--", change.path],
+                        )?;
+                    }
+                }
+            }
         }
-        self.run_git(&[
-            "-c",
-            &format!("user.name={}", GIT_AUTHOR),
-            "-c",
-            &format!("user.email={}", GIT_AUTHOR),
-            "commit",
-            "--quiet",
-            "-m",
-            message,
-            "--",
-        ])?;
-        Ok(Some(self.head_commit()?))
+        let _ = std::fs::remove_file(&index);
+        Ok(Some(committed))
+    }
+
+    /// Stage these changes into one index, seeded from `head`. Returns the
+    /// paths the staging actually changed.
+    fn stage_tree_changes(
+        &self,
+        index: &Path,
+        changes: &[DocumentTreeChange<'_>],
+        head: &str,
+    ) -> Result<Vec<String>> {
+        if head.is_empty() {
+            self.run_git_indexed(index, &["read-tree", "--empty"])?;
+        } else {
+            self.run_git_indexed(index, &["read-tree", head])?;
+        }
+        let mut staged = Vec::with_capacity(changes.len());
+        for change in changes {
+            match change.bytes {
+                Some(bytes) => {
+                    let blob = self.write_blob(bytes)?;
+                    let entry = format!("100644,{blob},{}", change.path);
+                    self.run_git_indexed(index, &["update-index", "--add", "--cacheinfo", &entry])?;
+                    staged.push(change.path.to_string());
+                }
+                None => {
+                    self.run_git_indexed(
+                        index,
+                        &["update-index", "--force-remove", "--", change.path],
+                    )?;
+                    staged.push(change.path.to_string());
+                }
+            }
+        }
+        Ok(staged)
+    }
+
+    /// Seal these exact bytes as a blob without any filter: the object store
+    /// receives the bytes the publication verified, not a filtered form.
+    fn write_blob(&self, bytes: &[u8]) -> Result<String> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(["hash-object", "-w", "--no-filters", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .env("GIT_AUTHOR_NAME", "Shenko Memory")
+            .env("GIT_AUTHOR_EMAIL", "memory@shenko.local")
+            .env("GIT_COMMITTER_NAME", "Shenko Memory")
+            .env("GIT_COMMITTER_EMAIL", "memory@shenko.local")
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write as _;
+                if let Some(stdin) = child.stdin.as_mut() {
+                    stdin.write_all(bytes)?;
+                }
+                drop(child.stdin.take());
+                child.wait_with_output()
+            })
+            .with_context(|| format!("execute git hash-object in {}", self.root.display()))?;
+        ensure!(
+            output.status.success(),
+            "git hash-object failed in {}: {}",
+            self.root.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    /// Run one Git plumbing command. No hook and no filter of this repository
+    /// runs here; the identity comes from the environment, never from a
+    /// repository-local configuration the guest could have written.
+    fn run_git_command(&self, args: &[&str]) -> Result<String> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Shenko Memory")
+            .env("GIT_AUTHOR_EMAIL", "memory@shenko.local")
+            .env("GIT_COMMITTER_NAME", "Shenko Memory")
+            .env("GIT_COMMITTER_EMAIL", "memory@shenko.local")
+            .output()
+            .with_context(|| format!("execute git commit-tree {:?} in {}", args, self.root.display()))?;
+        ensure!(
+            output.status.success(),
+            "git {:?} failed in {}: {}",
+            args,
+            self.root.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    }
+
+    /// Move the checked-out branch to one commit. A detached HEAD moves
+    /// itself, never a branch it does not name.
+    fn move_head(&self, commit: &str) -> Result<()> {
+        let reference = self
+            .run_git(&["symbolic-ref", "-q", "HEAD"])?
+            .trim()
+            .to_string();
+        if reference.is_empty() {
+            self.run_git_command(&["update-ref", "--no-deref", "HEAD", commit])?;
+        } else {
+            self.run_git_command(&["update-ref", &reference, commit])?;
+        }
+        Ok(())
+    }
+
+    /// Run one git command against a private index, so staging publication
+    /// never disturbs the index another chain is staging into.
+    fn run_git_indexed(&self, index: &Path, args: &[&str]) -> Result<String> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(args)
+            .env("GIT_INDEX_FILE", index)
+            .env("GIT_AUTHOR_NAME", "Shenko Memory")
+            .env("GIT_AUTHOR_EMAIL", "memory@shenko.local")
+            .env("GIT_COMMITTER_NAME", "Shenko Memory")
+            .env("GIT_COMMITTER_EMAIL", "memory@shenko.local")
+            .output()
+            .with_context(|| format!("execute git {:?} in {}", args, self.root.display()))?;
+        ensure!(
+            output.status.success(),
+            "git {:?} failed in {}: {}",
+            args,
+            self.root.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
     }
 
     pub(crate) fn show_head_bytes(&self, commit: &str, path: &str) -> Result<Vec<u8>> {

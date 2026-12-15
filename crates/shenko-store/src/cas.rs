@@ -286,6 +286,30 @@ impl ContentStore {
         }
     }
 
+    /// A reference to an object this store already holds. Owners that keep
+    /// their own durable references — document rows, not sealings — declare
+    /// their objects through this instead of sealing them again.
+    pub fn object_ref(
+        &self,
+        digest: &Digest,
+        bytes: u64,
+        media_type: &str,
+        namespace: &str,
+        codec_name: &str,
+        codec_major: u32,
+    ) -> Result<ObjectRef, ShenkoError> {
+        let path = self.object_path(digest)?;
+        Ok(Self::object_reference(
+            &path,
+            digest.clone(),
+            bytes,
+            media_type,
+            namespace,
+            codec_name,
+            codec_major,
+        ))
+    }
+
     /// Seal a full stream with fixed-size memory, for execution output that
     /// must not be loaded into an inline normalized result. A unique staging
     /// file is published without replacing any existing content-addressed

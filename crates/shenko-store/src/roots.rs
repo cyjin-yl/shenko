@@ -461,6 +461,7 @@ pub fn referenced_objects(conn: &Connection, cas: &ContentStore) -> Result<RootO
     // Their original readers authenticate the SQL binding and CAS evidence
     // through this same excluded connection; no Store opening or recovery runs.
     roots.extend(crate::local_model_health::local_model_health_roots(conn, cas)?);
+    roots.extend(crate::memory_documents::memory_document_roots(conn, cas)?);
     if let Some(local) = crate::local_installation::read_provisioning(conn, cas)? {
         roots.push(local.home_manifest_ref);
     }

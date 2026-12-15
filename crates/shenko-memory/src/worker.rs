@@ -76,8 +76,9 @@ impl MemoryWorker {
 
     /// Reconcile the durable document queue once: seed the default entry on a
     /// first boot, publish accepted change intents, migrate a bounded page of
-    /// legacy entries and take worktree candidates. Every step is idempotent
-    /// and a failure is recorded with its reason, never as a commit.
+    /// legacy entries and record what the worktree holds as candidates. Every
+    /// step is idempotent and a failure is recorded with its reason, never as
+    /// a commit.
     pub fn flush_documents(&self) -> Result<(), anyhow::Error> {
         let Some(documents) = &self.documents else { return Ok(()) };
         let branch = self
@@ -87,22 +88,22 @@ impl MemoryWorker {
         documents.ensure_default_entry(self.agent_id, branch)?;
         let published = documents.publish_pending(self.agent_id)?;
         let migrated = documents.migrate_legacy_entries(self.agent_id, branch, 64)?;
-        // Take new worktree candidates only once the durable queue is clear:
-        // an unsettled candidate keeps its identity, and re-candidating it
-        // every tick would grow the ledger without changing the outcome.
-        let intake = if self
+        // Observe the worktree only once the durable queue is clear, and only
+        // as a candidate: an unattested filesystem change is retained and
+        // observable, never published on the subject's behalf.
+        let candidates = if self
             .store
             .pending_memory_document_intents(self.agent_id, None, 1)?
             .is_empty()
         {
-            documents.ingest_worktree(self.agent_id, branch, EntityId::new())?
+            documents.candidate_worktree(self.agent_id, branch)?
         } else {
-            None
+            0
         };
-        if published > 0 || migrated.migrated > 0 || intake.is_some() {
+        if published > 0 || migrated.migrated > 0 || candidates > 0 {
             tracing::info!(
                 agent = %self.agent_id,
-                published, migrated = migrated.migrated, intake = intake.is_some(),
+                published, migrated = migrated.migrated, candidates,
                 "memory document surface reconciled"
             );
         }

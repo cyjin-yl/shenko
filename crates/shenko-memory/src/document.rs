@@ -14,7 +14,7 @@
 //!
 //! * A bare file or Git change never becomes current memory. Publishing
 //!   requires the exact expected head and refuses a foreign worktree change
-//!   rather than adopting it silently (the candidate is retained).
+//!   rather than adopting it silently (the change is retained).
 //! * A stale candidate (the tree moved under it) is a persistent conflict.
 //! * A crash between the Git commit and the ledger apply is recovered by
 //!   verifying that the recorded head's tree differs from the current head
@@ -24,10 +24,15 @@
 //!   frontmatter line, so renaming a document keeps its revision history,
 //!   and a split part that carries the parent id keeps the parent's history.
 //!
+//! * A filesystem change is only a candidate until the subject's own
+//!   operation attributes it to the subject. An unattested change is
+//!   retained, observable and never published on anybody's behalf.
+//!
 //! The legacy entry projection under `knowledge/`, entry ids, tombstones,
 //! supersession chains and original bytes are untouched here; migration is
-//! one-way and journaled in the store.
-use std::path::Path;
+//! one-way and journaled in the store, and a forgotten entry migrates as a
+//! retired version of itself.
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow, ensure};
@@ -42,7 +47,7 @@ use shenko_types::ids::EntityId;
 use shenko_types::object::Digest;
 
 use crate::excerpt::excerpt_for;
-use crate::knowledge::{GitKnowledgeStore, render_entry};
+use crate::knowledge::{DocumentTreeChange, GitKnowledgeStore, render_entry};
 
 /// Maximum bytes one document candidate may carry. A larger write is refused
 /// as a candidate; the subject splits it, which is the surface's own answer
@@ -74,6 +79,9 @@ const DEFAULT_ENTRY_BODY: &str = "# MEMORY.md\n\
 pub struct MemoryDocumentFileChange {
     pub path: String,
     pub content: Option<Vec<u8>>,
+    /// Publish this version as retired: readable history, not current
+    /// knowledge. A migration of a forgotten entry states it here.
+    pub retired: bool,
 }
 
 /// A document change as the caller states it, in bytes.
@@ -90,6 +98,10 @@ pub struct MemoryDocumentChangeRequest {
     pub expected_head: Option<String>,
     pub summary: String,
     pub sources: Vec<String>,
+    /// The subject operation that authorized this change. A request without
+    /// it is retained as a candidate and never published: an unattested
+    /// filesystem change is not the subject's work.
+    pub provenance: Option<String>,
 }
 
 /// One committed document, read back from its content-addressed bytes.
@@ -167,7 +179,18 @@ impl MemoryDocumentStore {
         if !self.knowledge.head_or_empty()?.is_empty() {
             return Ok(false);
         }
-        let operation_id = EntityId::derived("memory-document-default-entry", DEFAULT_ENTRY_PATH.as_bytes());
+        // A first boot may find a directory whose Git metadata went missing:
+        // whatever the subject already wrote is memory, so it is published as
+        // the subject's own content instead of being replaced by the seed.
+        let existing = std::fs::read(self.knowledge.root().join(DEFAULT_ENTRY_PATH)).ok();
+        let content = match existing {
+            Some(bytes) if !bytes.is_empty() && bytes != DEFAULT_ENTRY_BODY.as_bytes() => bytes,
+            _ => DEFAULT_ENTRY_BODY.as_bytes().to_vec(),
+        };
+        let operation_id = EntityId::derived(
+            "memory-document-default-entry",
+            format!("{}:{}", DEFAULT_ENTRY_PATH, Digest::blake3(&content)).as_bytes(),
+        );
         let request = MemoryDocumentChangeRequest {
             operation_id,
             agent_id,
@@ -175,11 +198,13 @@ impl MemoryDocumentStore {
             op: MEMORY_DOC_OP_CREATE.to_string(),
             changes: vec![MemoryDocumentFileChange {
                 path: DEFAULT_ENTRY_PATH.to_string(),
-                content: Some(DEFAULT_ENTRY_BODY.as_bytes().to_vec()),
+                content: Some(content),
+                retired: false,
             }],
             expected_head: Some(String::new()),
             summary: "seed the default short memory entry".to_string(),
             sources: vec!["seed:default-entry".to_string()],
+            provenance: Some("seed:default-entry".to_string()),
         };
         self.submit(&request)?;
         self.publish(operation_id)?;
@@ -193,6 +218,18 @@ impl MemoryDocumentStore {
             !request.changes.is_empty(),
             "document change set is empty"
         );
+        // Encoding is decided before anything is sealed or committed: a
+        // candidate that is not text cannot become a document, and letting it
+        // reach Git would strand the commit chain behind a failed apply.
+        for change in &request.changes {
+            if let Some(bytes) = &change.content {
+                ensure!(
+                    std::str::from_utf8(bytes).is_ok(),
+                    "document candidate is not UTF-8 text: {}",
+                    change.path
+                );
+            }
+        }
         let mut sealed: Vec<MemoryDocumentChange> = Vec::with_capacity(request.changes.len());
         for change in &request.changes {
             let digest = match &change.content {
@@ -209,6 +246,11 @@ impl MemoryDocumentStore {
             };
             sealed.push(MemoryDocumentChange { path: change.path.clone(), content_digest: digest });
         }
+        // The resolution is recorded now, not at publish time: a new identity
+        // is durable before its bytes are committed, and publication can see
+        // what each identity held when this candidate was taken.
+        let resolved =
+            self.resolve_change_set(request.agent_id, request.operation_id, &request.changes)?;
         let expected_head = match &request.expected_head {
             Some(head) => head.clone(),
             // The repository head is the base this change set starts from:
@@ -221,17 +263,128 @@ impl MemoryDocumentStore {
             agent_id: request.agent_id,
             branch_id: request.branch_id,
             op: request.op.clone(),
-            payload: MemoryDocumentPayload { changes: sealed },
+            payload: MemoryDocumentPayload { changes: sealed, resolved },
             expected_head,
             summary: request.summary.clone(),
             sources: request.sources.clone(),
+            provenance: request.provenance.clone(),
         })?;
         Ok(admitted)
+    }
+
+    /// Resolve every change of a change set against the committed tree: which
+    /// identity owns each path, what that identity held now, and the exact
+    /// bytes publication must write. A new identity is generated here and made
+    /// durable, so a crash before the commit cannot hand the document a
+    /// different one.
+    fn resolve_change_set(
+        &self,
+        agent_id: EntityId,
+        operation_id: EntityId,
+        changes: &[MemoryDocumentFileChange],
+    ) -> Result<Vec<shenko_store::MemoryDocumentResolvedChange>> {
+        let removals: Vec<&str> = changes
+            .iter()
+            .filter(|change| change.content.is_none())
+            .map(|change| change.path.as_str())
+            .collect();
+        let mut resolved = Vec::with_capacity(changes.len());
+        let mut identities: Vec<EntityId> = Vec::with_capacity(changes.len());
+        for change in changes {
+            let Some(bytes) = &change.content else {
+                let record = self
+                    .store
+                    .memory_document_at_path(agent_id, &change.path)?
+                    .ok_or_else(|| {
+                        anyhow!("document retirement names no current document: {}", change.path)
+                    })?;
+                // A path this same change set republishes under the same
+                // identity is vacated by a move, not retired by a forget.
+                let moved = identities.contains(&record.document_id);
+                resolved.push(shenko_store::MemoryDocumentResolvedChange {
+                    path: change.path.clone(),
+                    document_id: record.document_id.to_string(),
+                    base_revision: record.revision,
+                    base_path: None,
+                    content_digest: None,
+                    retires: !moved,
+                });
+                continue;
+            };
+            let declared = document_id_from_body(bytes);
+            let at_path = self.store.memory_document_at_path(agent_id, &change.path)?;
+            let (document_id, base_revision, base_path) = match declared {
+                Some(id) => {
+                    let held = self.store.memory_document(id)?;
+                    match (&held, &at_path) {
+                        // The identity already lives here: a revision of it.
+                        (Some(record), Some(occupant)) if record.document_id == occupant.document_id => {
+                            (record.document_id, record.revision, None)
+                        }
+                        // A known identity at a new path is only a move when
+                        // the same change set vacates where it lived.
+                        (Some(record), _) => {
+                            ensure!(
+                                removals.contains(&record.path.as_str()),
+                                "document identity {} also lives at {}: remove it in the same change set",
+                                record.document_id,
+                                record.path
+                            );
+                            (record.document_id, record.revision, Some(record.path.clone()))
+                        }
+                        (None, Some(occupant)) => {
+                            return Err(anyhow!(
+                                "document path {} is held by another document {}",
+                                change.path,
+                                occupant.document_id
+                            ));
+                        }
+                        (None, None) => (id, 0, None),
+                    }
+                }
+                None => match &at_path {
+                    Some(record) => (record.document_id, record.revision, None),
+                    // A new identity is derived from the operation that
+                    // created it: an observation of the same change is the
+                    // same document, and a fresh operation is a new one.
+                    None => (
+                        EntityId::derived(
+                            "memory-document-identity",
+                            format!("{operation_id}:{}", change.path).as_bytes(),
+                        ),
+                        0,
+                        None,
+                    ),
+                },
+            };
+            ensure!(
+                !identities.contains(&document_id),
+                "change set claims document identity {} twice",
+                document_id
+            );
+            identities.push(document_id);
+            let final_bytes = with_document_id(bytes, document_id);
+            let final_digest = self.seal_candidate(&change.path, &final_bytes)?;
+            resolved.push(shenko_store::MemoryDocumentResolvedChange {
+                path: change.path.clone(),
+                document_id: document_id.to_string(),
+                base_revision,
+                base_path,
+                content_digest: Some(final_digest),
+                retires: change.retired,
+            });
+        }
+        Ok(resolved)
     }
 
     /// Publish one admitted intent: materialize its exact candidates, verify
     /// the tree is otherwise untouched, commit the whole change set in one
     /// commit, verify the committed bytes and record the receipt.
+    ///
+    /// Publication applies the resolution recorded at admission, so the
+    /// identity and the bytes an interrupted publish committed are exactly
+    /// the ones it finishes. An intervening publication of a document this
+    /// change set also writes is a conflict, never an overwrite.
     pub fn publish(&self, operation_id: EntityId) -> Result<MemoryDocumentPublishOutcome> {
         let guard = self.knowledge.publication_guard();
         let _guard = guard
@@ -247,6 +400,11 @@ impl MemoryDocumentStore {
                     intent.receipt.ok_or_else(|| anyhow!("committed intent has no receipt"))?,
                 ));
             }
+            MemoryDocumentIntentState::Candidate => {
+                return Ok(MemoryDocumentPublishOutcome::Rejected {
+                    reason: "a retained candidate is not an admitted change".to_string(),
+                });
+            }
             MemoryDocumentIntentState::Failed | MemoryDocumentIntentState::Conflicted => {
                 return Ok(MemoryDocumentPublishOutcome::Rejected {
                     reason: intent.reason.unwrap_or_else(|| intent.state.as_str().to_string()),
@@ -255,53 +413,16 @@ impl MemoryDocumentStore {
             MemoryDocumentIntentState::Accepted => {}
         }
 
-        // Resolve every change to its final bytes and identity before any
-        // filesystem write, so a refusal leaves the worktree untouched.
-        // Content changes resolve first: a move publishes one identity at a
-        // new path, so the old path of the same identity is a path change,
-        // not a retirement.
-        let mut resolved: Vec<ResolvedChange> = Vec::with_capacity(intent.payload.changes.len());
-        let mut moved_identities: Vec<EntityId> = Vec::new();
-        for change in &intent.payload.changes {
-            let Some(digest) = &change.content_digest else { continue };
-            let bytes = self
-                .store
-                .cas
-                .read_object(&Digest(digest.clone()))
-                .context("read sealed document candidate")?;
-            let document_id =
-                self.resolve_identity(intent.agent_id, &change.path, &bytes)?;
-            let final_bytes = with_document_id(&bytes, document_id);
-            let final_digest = if final_bytes == bytes {
-                digest.clone()
-            } else {
-                self.seal_candidate(&change.path, &final_bytes)?
-            };
-            moved_identities.push(document_id);
-            resolved.push(ResolvedChange {
-                path: change.path.clone(),
-                document_id,
-                digest: Some(final_digest),
-                bytes: Some(final_bytes),
-            });
-        }
-        // A removal whose identity is published elsewhere in this same change
-        // set is part of that move; a real retirement keeps its tombstone.
-        for change in &intent.payload.changes {
-            if change.content_digest.is_some() { continue; }
-            let record = self
-                .store
-                .memory_document_at_path(intent.agent_id, &change.path)?
-                .ok_or_else(|| {
-                    anyhow!("document retirement names no current document: {}", change.path)
-                })?;
-            if moved_identities.contains(&record.document_id) { continue; }
-            resolved.push(ResolvedChange {
-                path: change.path.clone(),
-                document_id: record.document_id,
-                digest: None,
-                bytes: None,
-            });
+        // Resolve every change to its final bytes from the bytes admission
+        // recorded, before any filesystem write, so a refusal leaves the
+        // worktree untouched.
+        let mut resolved = self.resolved_change_set(&intent)?;
+
+        // Did another publication already move a document this change set
+        // writes? Only a strictly disjoint one may rebase this candidate.
+        if let Some(reason) = self.overlapping_publication(&intent.payload.resolved)? {
+            self.store.fail_memory_document(operation_id, true, &reason)?;
+            return Ok(MemoryDocumentPublishOutcome::Conflicted { reason });
         }
 
         let head = self.knowledge.head_or_empty()?;
@@ -337,24 +458,19 @@ impl MemoryDocumentStore {
                         self.store.fail_memory_document(operation_id, true, &reason)?;
                         return Ok(MemoryDocumentPublishOutcome::Conflicted { reason });
                     }
-                    // Another publication intervened: re-admit the exact same
-                    // change set against the head that is current now. This
+                    // Another publication intervened. This change set is
+                    // proven disjoint above, so it is re-admitted against the
+                    // head that is current now: the whole change set is
+                    // resolved again, never silently rebased. This
                     // publication lock is held, so no further publication can
                     // intervene before the commit.
+                    let mut request = self.request_from_intent(&intent)?;
                     let readmission = EntityId::derived(
                         "memory-document-candidate",
-                        format!("{}:{}", operation_id, head).as_bytes(),
+                        format!("{operation_id}:{head}").as_bytes(),
                     );
-                    match self.store.submit_memory_document(&MemoryDocumentRequest {
-                        operation_id: readmission,
-                        agent_id: intent.agent_id,
-                        branch_id: intent.branch_id,
-                        op: intent.op.clone(),
-                        payload: intent.payload.clone(),
-                        expected_head: head.clone(),
-                        summary: intent.summary.clone(),
-                        sources: intent.sources.clone(),
-                    })? {
+                    request.operation_id = readmission;
+                    match self.submit(&request)? {
                         MemoryDocumentAdmission::Accepted { .. } => {
                             // The original operation is settled by its
                             // re-admission, not left pending forever.
@@ -366,8 +482,15 @@ impl MemoryDocumentStore {
                             publish_operation = readmission;
                             intent = self
                                 .store
-                                .memory_document_intent(readmission)?
+                                .memory_document_intent(publish_operation)?
                                 .ok_or_else(|| anyhow!("readmitted intent vanished"))?;
+                            resolved = self.resolved_change_set(&intent)?;
+                        }
+                        MemoryDocumentAdmission::Candidate { .. } => {
+                            return Ok(MemoryDocumentPublishOutcome::Rejected {
+                                reason: "the re-admitted candidate lost its subject attribution"
+                                    .to_string(),
+                            });
                         }
                         MemoryDocumentAdmission::Replayed(receipt) => {
                             return Ok(MemoryDocumentPublishOutcome::Replayed(receipt));
@@ -383,9 +506,15 @@ impl MemoryDocumentStore {
         }
 
         if !recovered {
-            // A foreign worktree change is never adopted silently.
-            for (_, dirty) in self.knowledge.status_entries()? {
+            // A foreign worktree change is never adopted silently. An entry
+            // another chain only staged — an untouched worktree — is not a
+            // divergence of the working tree, and this publication commits
+            // its own paths, never that entry.
+            for (status, dirty) in self.knowledge.status_entries()? {
                 if change_paths.iter().any(|path| path == &dirty) || is_reserved_path(&dirty) {
+                    continue;
+                }
+                if status.ends_with(' ') {
                     continue;
                 }
                 let reason = format!("unmanaged change retained as candidate, not published: {dirty}");
@@ -403,7 +532,12 @@ impl MemoryDocumentStore {
                         std::fs::create_dir_all(parent)
                             .with_context(|| format!("create document directory for {}", change.path))?;
                     }
-                    let current = std::fs::read(&absolute).ok();
+                    let current = std::fs::symlink_metadata(&absolute)
+                        .ok()
+                        .filter(|metadata| metadata.is_file())
+                        .map(|_| std::fs::read(&absolute))
+                        .transpose()
+                        .with_context(|| format!("read current document {}", change.path))?;
                     if current.as_deref() != Some(bytes.as_slice()) {
                         if current.is_some() {
                             std::fs::remove_file(&absolute)
@@ -418,16 +552,16 @@ impl MemoryDocumentStore {
                         Ok(metadata) => {
                             ensure!(
                                 metadata.is_file(),
-                                "document retirement is not a regular file: {}",
+                                "document removal is not a regular file: {}",
                                 change.path
                             );
                             std::fs::remove_file(&absolute)
-                                .with_context(|| format!("retire document {}", change.path))?;
+                                .with_context(|| format!("remove document {}", change.path))?;
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                         Err(error) => {
                             return Err(anyhow::Error::new(error))
-                                .with_context(|| format!("retire document {}", change.path));
+                                .with_context(|| format!("remove document {}", change.path));
                         }
                     }
                 }
@@ -447,7 +581,7 @@ impl MemoryDocumentStore {
                 }
                 None => {
                     if absolute.exists() {
-                        let reason = format!("document retirement did not remove the file: {}", change.path);
+                        let reason = format!("document removal did not remove the file: {}", change.path);
                         self.store.fail_memory_document(publish_operation, false, &reason)?;
                         return Ok(MemoryDocumentPublishOutcome::Failed { reason });
                     }
@@ -461,9 +595,15 @@ impl MemoryDocumentStore {
             head.clone()
         } else {
             let message = format!("memory document: {} {}", intent.op, short_id(publish_operation));
-            let commit_paths: Vec<&str> = change_paths.iter().map(String::as_str).collect();
+            let commit_changes: Vec<DocumentTreeChange<'_>> = resolved
+                .iter()
+                .map(|change| DocumentTreeChange {
+                    path: change.path.as_str(),
+                    bytes: change.bytes.as_deref(),
+                })
+                .collect();
             self.knowledge
-                .commit_paths(&commit_paths, &message)?
+                .commit_paths(&commit_changes, &message)?
                 .ok_or_else(|| anyhow!("document publish produced no commit"))?
         };
         for change in &resolved {
@@ -477,12 +617,18 @@ impl MemoryDocumentStore {
             }
         }
 
+        // A vacated path — one an identity published elsewhere in this same
+        // change set used to hold — is materialized and committed, but it
+        // changes no document row: the move is one new version of one
+        // identity, not a retirement and a creation.
         let entries: Vec<shenko_store::MemoryDocumentApply> = resolved
             .iter()
+            .filter(|change| change.bytes.is_some() || change.retires)
             .map(|change| shenko_store::MemoryDocumentApply {
                 document_id: change.document_id.to_string(),
                 path: change.path.clone(),
                 content_digest: change.digest.clone(),
+                retired: change.retires,
             })
             .collect();
         match self.store.commit_memory_document(publish_operation, &published_head, &entries)? {
@@ -511,28 +657,38 @@ impl MemoryDocumentStore {
             }
             for intent in &page {
                 after = Some(intent.operation_id);
-                match self.publish(intent.operation_id)? {
-                    MemoryDocumentPublishOutcome::Committed(_)
-                    | MemoryDocumentPublishOutcome::Replayed(_) => committed += 1,
-                    _ => {}
+                // One invalid candidate settles itself with its reason and the
+                // drain continues: unrelated document work must not wait
+                // behind it, and migration and intake follow it.
+                match self.publish(intent.operation_id) {
+                    Ok(MemoryDocumentPublishOutcome::Committed(_)
+                    | MemoryDocumentPublishOutcome::Replayed(_)) => committed += 1,
+                    Ok(_) => {}
+                    Err(error) => {
+                        self.store.fail_memory_document(
+                            intent.operation_id,
+                            false,
+                            &format!("{error:#}"),
+                        )?;
+                    }
                 }
             }
         }
         Ok(committed)
     }
 
-    /// Take the current worktree deviations as candidates and publish them
-    /// through the same commit chain. This is how ordinary Markdown editing
-    /// becomes memory: the file write is a candidate, this call gives it a
-    /// durable intent, an expected revision and a receipt.
+    /// Take the current worktree deviations as candidates. They are durable,
+    /// observable and retained exactly as written; nothing here attributes
+    /// them to the subject and nothing here publishes them. An admitted
+    /// change reaches [`Self::admit_worktree`] through the subject's own
+    /// operation.
     ///
-    /// Returns `None` when the worktree matches the published tree.
-    pub fn ingest_worktree(
+    /// Returns how many candidates were recorded.
+    pub fn candidate_worktree(
         &self,
         agent_id: EntityId,
         branch_id: EntityId,
-        operation_id: EntityId,
-    ) -> Result<Option<MemoryDocumentCommitReceipt>> {
+    ) -> Result<usize> {
         let guard = self.knowledge.publication_guard();
         let _guard = guard
             .lock()
@@ -540,29 +696,27 @@ impl MemoryDocumentStore {
         let dirty = self.knowledge.status_entries()?;
         let mut additions: Vec<String> = Vec::new();
         let mut removals: Vec<String> = Vec::new();
-        let mut created: Vec<String> = Vec::new();
-        let mut revised: Vec<String> = Vec::new();
         for (status, path) in &dirty {
             if is_reserved_path(path) {
                 continue;
             }
             let absolute = self.knowledge.root().join(path);
             if status.contains('D') {
+                ensure!(
+                    is_plain_document_path(&absolute),
+                    "document candidate is not a regular file path: {path}"
+                );
                 removals.push(path.clone());
                 continue;
             }
-            if !absolute.is_file() {
-                anyhow::bail!("document candidate is not a regular file: {path}");
-            }
+            ensure!(
+                is_document_candidate_path(path) && is_plain_document_path(&absolute),
+                "document candidate is not a regular Markdown file: {path}"
+            );
             additions.push(path.clone());
-            if status.starts_with("??") || status.contains('A') {
-                created.push(path.clone());
-            } else {
-                revised.push(path.clone());
-            }
         }
         if additions.is_empty() && removals.is_empty() {
-            return Ok(None);
+            return Ok(0);
         }
         let live = self.store.memory_documents(agent_id, false)?;
         let mut changes = Vec::with_capacity(additions.len() + removals.len());
@@ -575,12 +729,34 @@ impl MemoryDocumentStore {
                 MAX_DOCUMENT_BYTES,
                 path
             );
-            changes.push(MemoryDocumentFileChange { path: path.clone(), content: Some(bytes) });
+            changes.push(MemoryDocumentFileChange {
+                path: path.clone(),
+                content: Some(bytes),
+                retired: false,
+            });
         }
         for path in &removals {
-            changes.push(MemoryDocumentFileChange { path: path.clone(), content: None });
+            changes.push(MemoryDocumentFileChange {
+                path: path.clone(),
+                content: None,
+                retired: false,
+            });
         }
         let op = classify_intake(self.knowledge.root(), &additions, &removals, &live);
+        // The candidate identity is derived from what it holds, so observing
+        // the same change again retains that candidate instead of piling a
+        // new one on top of it.
+        let mut fingerprint = String::new();
+        for change in &changes {
+            fingerprint.push_str(&change.path);
+            fingerprint.push('\u{1}');
+            match &change.content {
+                Some(bytes) => fingerprint.push_str(&Digest::blake3(bytes).to_string()),
+                None => fingerprint.push('-'),
+            }
+            fingerprint.push('\n');
+        }
+        let operation_id = EntityId::derived("memory-document-candidate", fingerprint.as_bytes());
         let request = MemoryDocumentChangeRequest {
             operation_id,
             agent_id,
@@ -589,22 +765,178 @@ impl MemoryDocumentStore {
             changes,
             expected_head: None,
             summary: format!(
-                "worktree intake: {} created, {} revised, {} removed",
-                created.len(),
-                revised.len(),
+                "worktree observation: {} added, {} removed",
+                additions.len(),
+                removals.len()
+            ),
+            sources: vec!["worktree-observation".to_string()],
+            provenance: None,
+        };
+        drop(_guard);
+        match self.submit(&request)? {
+            MemoryDocumentAdmission::Candidate { .. } => Ok(1),
+            // An identical observation is retained once; it is never a second
+            // candidate and never an admitted change.
+            _ => Ok(0),
+        }
+    }
+
+    /// Admit the subject's own file operation as a document change and publish
+    /// it. `operation_id` is the durable subject operation that performed the
+    /// write: it is the provenance this surface attributes the change to, and
+    /// it is what separates the subject's work from a change anybody could
+    /// have made in the directory.
+    pub fn admit_worktree(
+        &self,
+        agent_id: EntityId,
+        branch_id: EntityId,
+        operation_id: EntityId,
+        provenance: &str,
+    ) -> Result<MemoryDocumentAdmission> {
+        ensure!(
+            !provenance.trim().is_empty(),
+            "a subject file operation must carry provenance"
+        );
+        let request = self.worktree_request(agent_id, branch_id, operation_id, Some(provenance))?;
+        let admission = self.submit(&request)?;
+        self.publish(operation_id)?;
+        Ok(admission)
+    }
+
+    /// Build the change set the worktree currently holds for one subject
+    /// operation. Reading the bytes here, and not inferring them at publish
+    /// time, is what lets the resolution be durable.
+    fn worktree_request(
+        &self,
+        agent_id: EntityId,
+        branch_id: EntityId,
+        operation_id: EntityId,
+        provenance: Option<&str>,
+    ) -> Result<MemoryDocumentChangeRequest> {
+        let dirty = self.knowledge.status_entries()?;
+        let mut additions: Vec<String> = Vec::new();
+        let mut removals: Vec<String> = Vec::new();
+        for (status, path) in &dirty {
+            if is_reserved_path(path) {
+                continue;
+            }
+            let absolute = self.knowledge.root().join(path);
+            if status.contains('D') {
+                removals.push(path.clone());
+                continue;
+            }
+            ensure!(
+                is_document_candidate_path(path) && is_plain_document_path(&absolute),
+                "document candidate is not a regular Markdown file: {path}"
+            );
+            additions.push(path.clone());
+        }
+        ensure!(
+            !additions.is_empty() || !removals.is_empty(),
+            "the subject operation changed no document"
+        );
+        let live = self.store.memory_documents(agent_id, false)?;
+        let mut changes = Vec::with_capacity(additions.len() + removals.len());
+        for path in &additions {
+            let bytes = std::fs::read(self.knowledge.root().join(path))
+                .with_context(|| format!("read document candidate {path}"))?;
+            changes.push(MemoryDocumentFileChange {
+                path: path.clone(),
+                content: Some(bytes),
+                retired: false,
+            });
+        }
+        for path in &removals {
+            changes.push(MemoryDocumentFileChange {
+                path: path.clone(),
+                content: None,
+                retired: false,
+            });
+        }
+        let op = classify_intake(self.knowledge.root(), &additions, &removals, &live);
+        Ok(MemoryDocumentChangeRequest {
+            operation_id,
+            agent_id,
+            branch_id,
+            op,
+            changes,
+            expected_head: None,
+            summary: format!(
+                "subject file operation: {} written, {} removed",
+                additions.len(),
                 removals.len()
             ),
             sources: vec!["file-capability:memory".to_string()],
-        };
-        drop(_guard);
-        self.submit(&request)?;
-        match self.publish(operation_id)? {
-            MemoryDocumentPublishOutcome::Committed(receipt)
-            | MemoryDocumentPublishOutcome::Replayed(receipt) => Ok(Some(receipt)),
-            // A refused candidate stays exactly where the subject wrote it;
-            // the next intake round re-candidates it with a fresh operation.
-            _ => Ok(None),
+            provenance: provenance.map(str::to_string),
+        })
+    }
+
+    /// The change set one admitted intent publishes, read from the resolution
+    /// and the sealed bytes admission recorded.
+    fn resolved_change_set(
+        &self,
+        intent: &MemoryDocumentIntentRecord,
+    ) -> Result<Vec<ResolvedChange>> {
+        let mut resolved = Vec::with_capacity(intent.payload.resolved.len());
+        for change in &intent.payload.resolved {
+            let document_id: EntityId = change
+                .document_id
+                .parse()
+                .map_err(|_| anyhow!("memory document resolution carries an invalid identity"))?;
+            let bytes = match &change.content_digest {
+                Some(digest) => Some(
+                    self.store
+                        .cas
+                        .read_object(&Digest(digest.clone()))
+                        .context("read resolved document candidate")?,
+                ),
+                None => None,
+            };
+            resolved.push(ResolvedChange {
+                path: change.path.clone(),
+                document_id,
+                digest: change.content_digest.clone(),
+                retires: change.retires,
+                bytes,
+            });
         }
+        Ok(resolved)
+    }
+
+    /// A change the subject's own operation submitted, in bytes, so a
+    /// re-admission resolves it against the tree as it stands now.
+    fn request_from_intent(
+        &self,
+        intent: &MemoryDocumentIntentRecord,
+    ) -> Result<MemoryDocumentChangeRequest> {
+        let mut changes = Vec::with_capacity(intent.payload.changes.len());
+        for change in &intent.payload.changes {
+            let content = match &change.content_digest {
+                Some(digest) => Some(
+                    self.store
+                        .cas
+                        .read_object(&Digest(digest.clone()))
+                        .context("read admitted document candidate")?,
+                ),
+                None => None,
+            };
+            changes.push(MemoryDocumentFileChange {
+                path: change.path.clone(),
+                content,
+                retired: false,
+            });
+        }
+        Ok(MemoryDocumentChangeRequest {
+            operation_id: intent.operation_id,
+            agent_id: intent.agent_id,
+            branch_id: intent.branch_id,
+            op: intent.op.clone(),
+            changes,
+            expected_head: Some(intent.expected_head.clone()),
+            summary: intent.summary.clone(),
+            sources: intent.sources.clone(),
+            provenance: intent.provenance.clone(),
+        })
     }
 
     /// Read one current document by path or stable id.
@@ -641,7 +973,15 @@ impl MemoryDocumentStore {
             .read_object(&Digest(revision.digest.clone()))
             .context("read document revision bytes")?;
         Ok(Some(MemoryDocumentRead {
-            record: MemoryDocumentRecord { path: revision.path, digest: revision.digest, ..record },
+            // The metadata names the version that was read, not the current
+            // one: a citation of history answers with that history.
+            record: MemoryDocumentRecord {
+                path: revision.path,
+                digest: revision.digest,
+                revision: revision.revision,
+                head_commit: revision.head_commit,
+                ..record
+            },
             body: bytes,
         }))
     }
@@ -726,7 +1066,10 @@ impl MemoryDocumentStore {
                 )
                 .as_bytes(),
             );
-            let body = legacy_entry_document(&entry);
+            let mut body = legacy_entry_document(&entry);
+            if entry.deleted {
+                body.push_str("\n\n> 该记忆已被遗忘，仅作历史保留。\n");
+            }
             let request = MemoryDocumentChangeRequest {
                 operation_id,
                 agent_id,
@@ -735,10 +1078,12 @@ impl MemoryDocumentStore {
                 changes: vec![MemoryDocumentFileChange {
                     path: path.clone(),
                     content: Some(body.clone().into_bytes()),
+                    retired: entry.deleted,
                 }],
                 expected_head: None,
                 summary: format!("migrate legacy memory entry {}", entry.entry_id),
                 sources: vec![format!("memory-entry:{}", entry.entry_id)],
+                provenance: Some(format!("memory-entry:{}", entry.entry_id)),
             };
             let result = self
                 .submit(&request)
@@ -756,17 +1101,22 @@ impl MemoryDocumentStore {
                         Some(entry) => (entry.document_id.clone(), entry.digest.clone()),
                         None => (String::new(), None),
                     };
-                    self.store.record_memory_document_migration(
-                        &shenko_store::MemoryDocumentMigrationUpdate {
-                            entry_id: entry.entry_id,
-                            agent_id,
-                            state: "migrated".to_string(),
-                            document_id: document_id.parse().ok(),
-                            path: Some(path.clone()),
-                            digest,
-                            reason: None,
-                        },
-                    )?;
+                    let mut update = shenko_store::MemoryDocumentMigrationUpdate {
+                        entry_id: entry.entry_id,
+                        agent_id,
+                        state: "migrated".to_string(),
+                        document_id: document_id.parse().ok(),
+                        path: Some(path.clone()),
+                        digest,
+                        reason: None,
+                    };
+                    if entry.deleted {
+                        // A forgotten entry migrates as a retired version: its
+                        // text stays readable and its tombstone is not served
+                        // as current knowledge again.
+                        update.state = "migrated".to_string();
+                    }
+                    self.store.record_memory_document_migration(&update)?;
                     outcome.migrated += 1;
                 }
                 Err(error) => {
@@ -812,31 +1162,6 @@ impl MemoryDocumentStore {
             .seal_object(bytes, DOCUMENT_MEDIA_TYPE, DOCUMENT_NAMESPACE, DOCUMENT_CODEC, DOCUMENT_CODEC_MAJOR)
             .map_err(|error| anyhow!("seal document candidate {path}: {error}"))?;
         Ok(sealed.object.digest.to_string())
-    }
-
-    /// Decide which identity a candidate belongs to: the id the file itself
-    /// declares, else the live document at that path, else a new one.
-    fn resolve_identity(
-        &self,
-        agent_id: EntityId,
-        path: &str,
-        bytes: &[u8],
-    ) -> Result<EntityId> {
-        let declared = document_id_from_body(bytes);
-        let at_path = self.store.memory_document_at_path(agent_id, path)?;
-        match (declared, at_path) {
-            (Some(id), Some(record)) if record.document_id == id => Ok(id),
-            (Some(_), Some(record)) => Err(anyhow!(
-                "document path {} is held by another document {}",
-                path,
-                record.document_id
-            )),
-            // A moved file keeps its identity and history even though the
-            // destination path is free.
-            (Some(id), None) => Ok(id),
-            (None, Some(record)) => Ok(record.document_id),
-            (None, None) => Ok(EntityId::new()),
-        }
     }
 
     /// Does the current head already hold exactly this change set, and
@@ -899,7 +1224,78 @@ struct ResolvedChange {
     path: String,
     document_id: EntityId,
     digest: Option<String>,
+    /// A removal that retires its identity instead of vacating a path an
+    /// identity published elsewhere in this change set used to hold.
+    retires: bool,
     bytes: Option<Vec<u8>>,
+}
+
+impl MemoryDocumentStore {
+    /// Did another publication move a document this change set writes, since
+    /// this candidate was admitted? Publication may continue only when it did
+    /// not: an overlapping candidate is a conflict the caller retains, never a
+    /// rebase over somebody else's version.
+    fn overlapping_publication(
+        &self,
+        resolved: &[shenko_store::MemoryDocumentResolvedChange],
+    ) -> Result<Option<String>> {
+        for change in resolved {
+            let document_id: EntityId = change.document_id.parse().map_err(|_| {
+                anyhow!("memory document resolution carries an invalid identity")
+            })?;
+            let current = self.store.memory_document(document_id)?;
+            let reason = match (change.base_revision, current) {
+                (0, Some(_)) => Some(format!(
+                    "document {document_id} was published elsewhere since admission"
+                )),
+                (base, Some(record)) if record.revision != base => Some(format!(
+                    "document {document_id} was revised since admission: revision {} vs {}",
+                    base, record.revision
+                )),
+                (base, None) if base > 0 => Some(format!(
+                    "document {document_id} was retired since admission"
+                )),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                return Ok(Some(reason));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Is this repo path addressable as a document candidate? The subject's
+/// organization is its own, so the rule is shape, not taxonomy: a Markdown
+/// file, and nothing else becomes a document.
+fn is_document_candidate_path(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.ends_with(".md") || name.ends_with(".markdown")
+}
+
+/// Is every component of this path a real directory and the file itself a
+/// real regular file? A symlink is followed by no part of this surface: the
+/// candidate bytes are exactly the bytes the subject wrote in place.
+fn is_plain_document_path(absolute: &Path) -> bool {
+    let mut walked = PathBuf::new();
+    let mut components = absolute.components().peekable();
+    while let Some(component) = components.next() {
+        walked.push(component.as_os_str());
+        let last = components.peek().is_none();
+        let Ok(metadata) = std::fs::symlink_metadata(&walked) else {
+            return false;
+        };
+        if metadata.file_type().is_symlink() {
+            return false;
+        }
+        if last {
+            return metadata.is_file();
+        }
+        if !metadata.is_dir() {
+            return false;
+        }
+    }
+    false
 }
 
 /// Is this repo path outside the document surface? The legacy entry
