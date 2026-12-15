@@ -551,11 +551,7 @@ fn automatic_preferences_cas_is_domain_bound_and_keeps_original_custody() -> any
     assert_eq!(domain.compute_budget(), budget);
     assert_eq!(domain.quarantined_debt(), debt);
     assert_eq!(domain.external_clients(), reservations);
-    // The retained unknown charge no longer occupies a dispatch slot: with
-    // one enforceable external unit against C=2, a local admission still
-    // succeeds while the debt stays quarantined.
-    let admitted = domain.try_admit().expect("retained debt no longer occupies a slot");
-    admitted.release_terminal();
+    assert!(domain.try_admit().is_none());
 
     let mut wrong_epoch = identity.clone();
     wrong_epoch.epoch += 1;

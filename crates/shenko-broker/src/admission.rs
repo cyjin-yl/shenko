@@ -35,13 +35,6 @@ pub struct CapacitySnapshot {
 #[derive(Clone)]
 pub struct AdmissionController {
     active: Arc<AtomicU64>,
-    /// Retained unknown-outcome charges inside `active`. They no longer
-    /// occupy an admission slot: the dispatch gate excludes them, so a debt
-    /// whose original receipt is sealed `Unknown` on a shared engine — where
-    /// in-flight requests from other clients never let the idle-evidence
-    /// probe report zero — cannot wedge the domain forever. Mirrors the
-    /// domain's quarantine ledger, which pushes and reconciles it 1:1.
-    unknown: Arc<AtomicU64>,
     max: u64,
     provenance: CapacityProvenance,
 }
@@ -58,7 +51,6 @@ impl AdmissionController {
     pub(crate) fn with_provenance(max: u64, provenance: CapacityProvenance) -> Self {
         Self {
             active: Arc::new(AtomicU64::new(0)),
-            unknown: Arc::new(AtomicU64::new(0)),
             max,
             provenance,
         }
@@ -67,9 +59,7 @@ impl AdmissionController {
     pub fn try_admit(&self) -> Option<AdmissionGuard> {
         self.active
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-                let worker_occupied =
-                    current.saturating_sub(self.unknown.load(Ordering::SeqCst));
-                (worker_occupied < self.admission_limit()).then_some(current + 1)
+                (current < self.admission_limit()).then_some(current + 1)
             })
             .ok()
             .map(|_| AdmissionGuard {
@@ -79,34 +69,14 @@ impl AdmissionController {
     }
 
     /// An armed request recovered without terminal evidence is already debt,
-    /// not a new admission. The retained charge may exceed the configured
-    /// cap, but it does not occupy a dispatch slot: new work proceeds while
-    /// the debt awaits reconciliation or engine-idle evidence.
+    /// not a new admission. It may exceed the configured cap and blocks new
+    /// work until the original request is reconciled.
     pub(crate) fn recover_unknown(&self) -> AdmissionGuard {
         self.active.fetch_add(1, Ordering::SeqCst);
         AdmissionGuard {
             counter: Arc::clone(&self.active),
             released: false,
         }
-    }
-
-    /// Mirror one push of the domain's quarantine ledger so the gate can
-    /// exclude unknown charges without reading the ledger itself.
-    pub(crate) fn quarantine_charge(&self) {
-        self.unknown.fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// Mirror one removal of the domain's quarantine ledger.
-    pub(crate) fn release_charge(&self) {
-        self.unknown
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-                Some(current.saturating_sub(1))
-            })
-            .ok();
-    }
-
-    pub(crate) fn unknown_count(&self) -> u64 {
-        self.unknown.load(Ordering::SeqCst)
     }
 
     pub fn active_count(&self) -> u64 {
@@ -163,5 +133,46 @@ impl Drop for AdmissionGuard {
         }
         // Dropping a guard without evidence deliberately retains occupancy:
         // local cancellation is not proof that the remote request stopped.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An armed request recovered without terminal evidence is debt: its
+    /// retained charge occupies the slot, and only matching evidence returns
+    /// it. A local cancellation without evidence never does.
+    #[test]
+    fn retained_unknown_debt_blocks_dispatch_until_evidence_releases_it() {
+        let controller = AdmissionController::new(1);
+        let debt = controller.recover_unknown();
+        assert_eq!(controller.active_count(), 1);
+        assert!(
+            controller.try_admit().is_none(),
+            "a retained unknown charge blocks the dispatch slot"
+        );
+        debt.release_terminal();
+        assert_eq!(controller.active_count(), 0, "evidence returns the charge");
+        let worker = controller.try_admit().expect("release restores dispatch");
+        assert_eq!(controller.active_count(), 1);
+        worker.release_never_dispatched();
+        assert_eq!(controller.active_count(), 0);
+    }
+
+    /// The gate counts every retained charge exactly: full cap denies, one
+    /// release frees one slot, and the cap holds again after reuse.
+    #[test]
+    fn the_configured_cap_counts_every_retained_charge_exactly() {
+        let controller = AdmissionController::new(2);
+        let first = controller.try_admit().expect("first slot");
+        let second = controller.try_admit().expect("second slot");
+        assert!(controller.try_admit().is_none(), "two retained charges fill the cap");
+        first.release_terminal();
+        let third = controller.try_admit().expect("a released slot is reusable");
+        assert!(controller.try_admit().is_none(), "the cap holds again after reuse");
+        second.release_terminal();
+        third.release_terminal();
+        assert_eq!(controller.active_count(), 0);
     }
 }
