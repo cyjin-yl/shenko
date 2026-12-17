@@ -4794,6 +4794,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "cordis-core",
+ "libc",
  "parking_lot",
  "rusqlite",
  "serde",

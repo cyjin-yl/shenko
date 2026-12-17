@@ -42,6 +42,12 @@ pub(super) enum RowKind {
     /// forward along the ladder and never backward; a terminal state is
     /// never rewritten.
     Ladder,
+    /// A document change intent. A replicated intent bypasses local
+    /// admission, so its payload is validated on import: every path of the
+    /// change set and of its resolution must be a plain document path and
+    /// the two must correspond, or the row fails the import instead of
+    /// being joined to the memory root at publication.
+    DocumentIntent,
 }
 
 /// One replicated table.
@@ -261,6 +267,109 @@ pub(super) const TABLES: &[TableSpec] = &[
             "created_at_ms",
             "updated_at_ms",
         ],
+        local_seq: None,
+        kind: RowKind::Verbatim,
+    },
+    // The document surface's durable facts travel with the archive too: the
+    // committed documents, their published versions, the intents that carry
+    // them, the migration journal that owns the legacy bridge and the tree
+    // state itself. A recovering store must not lose a document identity or a
+    // pending publication while its files are restored.
+    TableSpec {
+        name: "memory_documents",
+        key: &["document_id"],
+        columns: &[
+            "document_id",
+            "agent_id",
+            "path",
+            "revision",
+            "digest",
+            "head_commit",
+            "retired",
+            "created_at_ms",
+            "updated_at_ms",
+        ],
+        local_seq: None,
+        kind: RowKind::Revisioned,
+    },
+    TableSpec {
+        name: "memory_document_revisions",
+        key: &["document_id", "revision"],
+        columns: &[
+            "document_id",
+            "revision",
+            "path",
+            "digest",
+            "head_commit",
+            "operation_id",
+            "created_at_ms",
+        ],
+        local_seq: None,
+        kind: RowKind::Verbatim,
+    },
+    TableSpec {
+        name: "memory_document_intents",
+        key: &["operation_id"],
+        columns: &[
+            "operation_id",
+            "agent_id",
+            "branch_id",
+            "op",
+            "payload_json",
+            "expected_head",
+            "summary",
+            "sources_json",
+            "provenance",
+            "expected_tree_revision",
+            "state",
+            "head_commit",
+            "receipt_json",
+            "reason",
+            "created_at_ms",
+            "updated_at_ms",
+        ],
+        local_seq: None,
+        kind: RowKind::DocumentIntent,
+    },
+    TableSpec {
+        name: "memory_document_migrations",
+        key: &["entry_id"],
+        columns: &[
+            "entry_id",
+            "agent_id",
+            "state",
+            "document_id",
+            "path",
+            "digest",
+            "reason",
+            "attempts",
+            "updated_at_ms",
+        ],
+        local_seq: None,
+        kind: RowKind::Verbatim,
+    },
+    TableSpec {
+        // The search index travels with the documents it was built from, so a
+        // recovering store can search the knowledge it just restored instead
+        // of waiting for a rebuild nobody schedules.
+        name: "memory_document_index",
+        key: &["document_id"],
+        columns: &[
+            "document_id",
+            "agent_id",
+            "path",
+            "revision",
+            "digest",
+            "retired",
+            "body",
+        ],
+        local_seq: None,
+        kind: RowKind::Verbatim,
+    },
+    TableSpec {
+        name: "memory_document_tree",
+        key: &["singleton"],
+        columns: &["singleton", "head_commit", "tree_revision", "updated_at_ms"],
         local_seq: None,
         kind: RowKind::Verbatim,
     },
@@ -1117,6 +1226,11 @@ pub(super) fn effective_row(row: &CognitionRow, spec: &TableSpec) -> Result<Cogn
         | RowKind::Monotonic
         | RowKind::Revisioned
         | RowKind::Ladder => {}
+        RowKind::DocumentIntent => {
+            crate::memory_documents::validate_memory_document_payload_json(
+                row.value("payload_json").unwrap_or_default(),
+            )?;
+        }
         RowKind::SubjectIntent => {
             let state = row.value("state").unwrap_or_default().to_string();
             if state == "ready" || state == "claimed" {

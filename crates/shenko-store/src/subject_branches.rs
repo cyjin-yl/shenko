@@ -187,6 +187,23 @@ pub(crate) fn branch_lineage(conn: &Connection, branch: EntityId)
 }
 
 impl Store {
+    /// The subject's current branch, for attribution of work that belongs to
+    /// the running subject (memory documents, for example). An absent branch
+    /// is not an error: an installation without a subject yet has no
+    /// attribution to record.
+    pub fn current_subject_branch(&self, agent_id: EntityId) -> Result<Option<EntityId>, ShenkoError> {
+        let conn = self.ledger.conn.lock();
+        let branch: Option<String> = conn
+            .query_row(
+                "SELECT branch_id FROM subject_branch_heads WHERE agent_id=?1",
+                [agent_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        branch.as_deref().map(|branch| branch.parse().map_err(storage_error)).transpose()
+    }
+
     /// Total committed steps along the subject's active branch lineage
     /// (ancestor committed steps frozen at each fork plus the active branch's
     /// committed steps).

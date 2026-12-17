@@ -271,6 +271,16 @@ pub(crate) async fn start(
     let memory_knowledge = Arc::new(
         shenko_memory::GitKnowledgeStore::open(data_dir.join("memory"))?,
     );
+    // The document-first memory surface publishes into the same managed
+    // repository: ordinary subject file operations become candidates, and
+    // the worker commits them through the durable intent chain. The legacy
+    // entry projection stays as readable history.
+    let memory_documents = Arc::new(
+        shenko_memory::MemoryDocumentStore::open(
+            Arc::clone(&store),
+            Arc::clone(&memory_knowledge),
+        )?,
+    );
     let _memory_worker_plugin = supervisor
         .spawn(
             shenko_memory::MemoryWorkerPlugin,
@@ -278,6 +288,7 @@ pub(crate) async fn start(
                 agent_id,
                 Arc::clone(&store),
                 Some(memory_knowledge),
+                Some(memory_documents),
             ),
         )
         .await?;

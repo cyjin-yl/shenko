@@ -18,6 +18,21 @@
 //! does not match the token for "我的深刻记忆". This limitation is deliberate
 //! and covered by tests.
 use chrono::Utc;
+use std::path::{Path, PathBuf};
+
+/// Where the Git metadata of one managed memory directory lives: a sibling of
+/// the directory itself, outside every guest-writable mount. Both the memory
+/// worker's repository and the cognition recovery reader name this directory
+/// explicitly, so nothing inside the writable directory is ever consulted as
+/// Git configuration.
+pub fn memory_git_dir(root: &Path) -> PathBuf {
+    let name = root
+        .file_name()
+        .map(|name| format!("{}-git", name.to_string_lossy()))
+        .unwrap_or_else(|| "memory-git".to_string());
+    root.with_file_name(name)
+}
+
 use rusqlite::{OptionalExtension, params, params_from_iter, types::Value};
 use serde::{Deserialize, Serialize};
 
