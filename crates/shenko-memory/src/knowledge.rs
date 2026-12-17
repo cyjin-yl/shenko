@@ -47,6 +47,19 @@ pub fn memory_git_dir(root: &Path) -> PathBuf {
     shenko_store::memory_git_dir(root)
 }
 
+/// Rebuild one Git metadata directory's configuration from the values this
+/// process needs, dropping every other key. A configuration file the memory
+/// directory itself could write names commands (a filesystem monitor, a
+/// clean filter, an external diff, a pager, an alias with `!`); after
+/// relocation nothing but the host's own values is read.
+fn rebuild_relocated_config(git_dir: &Path) -> Result<()> {
+    let config = git_dir.join("config");
+    let body = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n";
+    std::fs::write(config, body)
+        .with_context(|| format!("rebuild relocated Git configuration at {}", git_dir.display()))?;
+    Ok(())
+}
+
 impl GitKnowledgeStore {
     /// Open the memory repository, initializing it when the directory exists
     /// but the repository was never created (recovery from a copied data dir).
@@ -73,6 +86,13 @@ impl GitKnowledgeStore {
             std::fs::rename(&embedded, &git_dir).with_context(|| {
                 format!("relocate memory Git metadata out of {}", root.display())
             })?;
+            // Relocation moves the metadata, it does not adopt it: while the
+            // directory sat inside the memory tree the guest could have
+            // written an executable command into its configuration (a
+            // filesystem monitor, a filter, a diff driver, an alias with
+            // `!`). The relocated configuration is rebuilt before any
+            // invocation reads it, so nothing the guest held survives.
+            rebuild_relocated_config(&git_dir)?;
         }
         let store = Self { root, git_dir, projection: std::sync::Arc::new(std::sync::Mutex::new(())) };
         if !store.git_dir.join("HEAD").exists() {
@@ -384,29 +404,40 @@ impl GitKnowledgeStore {
             commit
         };
         // The public index follows the commit for exactly these paths, so the
-        // repository reports no divergence this publication did not write. It
-        // is never reseeded from the head tree: an entry another chain staged
-        // there is its own, and this publication has no business with it.
+        // repository reports no divergence this publication did not write.
         if !staged.is_empty() {
-            let index = self.git_dir.join("index");
-            for change in changes {
-                match change.bytes {
-                    Some(bytes) => {
-                        let blob = self.write_blob(bytes)?;
-                        let entry = format!("100644,{blob},{}", change.path);
-                        self.run_git_indexed(&index, &["update-index", "--add", "--cacheinfo", &entry])?;
-                    }
-                    None => {
-                        self.run_git_indexed(
-                            &index,
-                            &["update-index", "--force-remove", "--", change.path],
-                        )?;
-                    }
-                }
-            }
+            self.heal_published_index(changes)?;
         }
         let _ = std::fs::remove_file(&index);
         Ok(Some(committed))
+    }
+
+    /// Follow a commit with the public index for exactly these paths. The
+    /// index is never reseeded from the head tree: an entry another chain
+    /// staged there is its own, and this publication has no business with it.
+    ///
+    /// An interrupted publication advanced HEAD but never reached this call,
+    /// so a recovery runs it too: without it every later observation sees the
+    /// path both as a staged deletion and as an untracked addition, and the
+    /// worktree never returns to a clean state.
+    pub(crate) fn heal_published_index(&self, changes: &[DocumentTreeChange<'_>]) -> Result<()> {
+        let index = self.git_dir.join("index");
+        for change in changes {
+            match change.bytes {
+                Some(bytes) => {
+                    let blob = self.write_blob(bytes)?;
+                    let entry = format!("100644,{blob},{}", change.path);
+                    self.run_git_indexed(&index, &["update-index", "--add", "--cacheinfo", &entry])?;
+                }
+                None => {
+                    self.run_git_indexed(
+                        &index,
+                        &["update-index", "--force-remove", "--", change.path],
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Stage these changes into one index, seeded from `head`. Returns the

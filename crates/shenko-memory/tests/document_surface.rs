@@ -1067,7 +1067,7 @@ fn unattested_changes_are_retained_and_deletions_publish() -> Result<()> {
 
     fixture.write_worktree("notes/external.md", "# 外部写法\n\n没人归属的正文\n".as_bytes())?;
     assert_eq!(fixture.documents.candidate_worktree(fixture.agent, fixture.branch)?, 1);
-    let candidates = fixture.store.pending_memory_document_candidates(fixture.agent, 10)?;
+    let candidates = fixture.store.pending_memory_document_candidates(fixture.agent, None, 10)?;
     assert_eq!(candidates.len(), 1, "the change is retained and observable");
     assert_eq!(candidates[0].state, MemoryDocumentIntentState::Candidate);
     assert!(candidates[0].provenance.is_none());
@@ -1078,7 +1078,13 @@ fn unattested_changes_are_retained_and_deletions_publish() -> Result<()> {
     // Observing the same change again retains that one candidate, and a
     // candidate is never published by the drain.
     assert_eq!(fixture.documents.candidate_worktree(fixture.agent, fixture.branch)?, 1);
-    assert_eq!(fixture.store.pending_memory_document_candidates(fixture.agent, 10)?.len(), 1);
+    assert_eq!(
+        fixture
+            .store
+            .pending_memory_document_candidates(fixture.agent, None, 10)?
+            .len(),
+        1
+    );
     assert_eq!(fixture.documents.publish_pending(fixture.agent)?, 0);
     let outcome = fixture.documents.publish(candidates[0].operation_id)?;
     assert!(

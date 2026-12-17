@@ -11,6 +11,7 @@
 pub mod backend;
 pub mod excerpt;
 pub mod knowledge;
+pub mod pinned;
 pub mod document;
 pub mod memory_store;
 pub mod intervention;

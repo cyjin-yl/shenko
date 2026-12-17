@@ -507,6 +507,58 @@ pub fn is_valid_document_path(path: &str) -> bool {
     validate_document_path(path).is_ok()
 }
 
+/// Validate a complete document change payload: every path of the change set
+/// and of its resolution, and the one-to-one correspondence between the two
+/// arrays. A replicated intent is imported without passing through
+/// [`Store::submit_memory_document`], so the same contract is checked at the
+/// replication boundary as well; a path that is not a plain document path can
+/// otherwise be joined to the memory root at publication.
+pub fn validate_memory_document_payload(
+    payload: &MemoryDocumentPayload,
+) -> Result<(), ShenkoError> {
+    if payload.changes.is_empty() {
+        return Err(ShenkoError::conflict("memory document change set is empty"));
+    }
+    if payload.changes.len() != payload.resolved.len() {
+        return Err(ShenkoError::conflict(format!(
+            "memory document resolution does not correspond to its change set: {} changes, {} resolutions",
+            payload.changes.len(),
+            payload.resolved.len()
+        )));
+    }
+    for (change, resolved) in payload.changes.iter().zip(&payload.resolved) {
+        validate_document_path(&change.path)?;
+        validate_document_path(&resolved.path)?;
+        if change.path != resolved.path {
+            return Err(ShenkoError::conflict(format!(
+                "memory document resolution path does not correspond to its change: {} vs {}",
+                change.path, resolved.path
+            )));
+        }
+        // The resolution's own digest is the sealed bytes, identity line
+        // included, so it is not the change's digest; what must correspond is
+        // whether the path carries bytes at all.
+        if change.content_digest.is_some() != resolved.content_digest.is_some() {
+            return Err(ShenkoError::conflict(format!(
+                "memory document resolution digest does not correspond to its change: {}",
+                change.path
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The same validation for a replicated `payload_json` value.
+pub fn validate_memory_document_payload_json(payload_json: &str) -> Result<(), ShenkoError> {
+    let payload: MemoryDocumentPayload = serde_json::from_str(payload_json)
+        .map_err(|error| {
+            ShenkoError::conflict(format!(
+                "replicated document intent payload is not a change payload: {error}"
+            ))
+        })?;
+    validate_memory_document_payload(&payload)
+}
+
 fn validate_document_path(path: &str) -> Result<(), ShenkoError> {
     if path.is_empty() || path.len() > 512 {
         return Err(ShenkoError::conflict(format!("document path length is invalid: {path:?}")));
@@ -645,6 +697,10 @@ impl Store {
                 }
             }
         }
+        // The resolution beside the change set carries the same paths and is
+        // joined to the memory root at publication, so it is held to the same
+        // contract, one resolution per change and in the same order.
+        validate_memory_document_payload(&request.payload)?;
         let payload_json = serde_json::to_string(&request.payload)?;
         self.ledger.with_mutation(|| {
             let mut conn = self.ledger.conn.lock();
@@ -665,22 +721,11 @@ impl Store {
                 }
                 let tree_revision = tree_row(&tx)?.map_or(0, |(_, revision)| revision);
                 tx.commit().map_err(db)?;
-                return Ok(match existing.state {
-                    MemoryDocumentIntentState::Candidate => MemoryDocumentAdmission::Candidate {
-                        expected_tree_revision: tree_revision,
-                    },
-                    MemoryDocumentIntentState::Committed => MemoryDocumentAdmission::Replayed(
-                        existing.receipt.ok_or_else(|| {
-                            ShenkoError::storage("committed memory document intent has no receipt")
-                        })?,
-                    ),
-                    MemoryDocumentIntentState::Accepted => MemoryDocumentAdmission::Accepted {
-                        expected_tree_revision: tree_revision,
-                    },
-                    MemoryDocumentIntentState::Failed | MemoryDocumentIntentState::Conflicted => {
-                        MemoryDocumentAdmission::Rejected
-                    }
-                });
+                return admission_for_state(
+                    existing.state,
+                    existing.receipt.clone(),
+                    tree_revision,
+                );
             }
             let revision = tree_row(&tx)?.map_or(0, |(_, revision)| revision);
             // Admission records two expectations and verifies neither: the
@@ -1097,6 +1142,24 @@ impl Store {
         read_memory_document_intent(&conn, operation_id)
     }
 
+    /// The admission a durable intent already carries, read without resolving
+    /// the current tree again. A replay of a committed operation must not fail
+    /// on a change the worktree no longer holds, and a settled failure must
+    /// not be resolved against a tree that moved past it: the durable verdict
+    /// is the answer.
+    pub fn memory_document_admission(
+        &self,
+        intent: &MemoryDocumentIntentRecord,
+    ) -> Result<MemoryDocumentAdmission, ShenkoError> {
+        let mut conn = self.ledger.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db)?;
+        let tree_revision = tree_row(&tx)?.map_or(0, |(_, revision)| revision);
+        tx.commit().map_err(db)?;
+        admission_for_state(intent.state, intent.receipt.clone(), tree_revision)
+    }
+
     /// Durable document work, oldest first, for one subject.
     pub fn pending_memory_document_intents(
         &self,
@@ -1135,10 +1198,14 @@ impl Store {
     }
 
     /// Retained candidates of one subject, oldest first. They are durable and
-    /// observable, and no publication ever picks them up by itself.
+    /// observable, and no publication ever picks them up by itself. `after`
+    /// pages past an identity, so a caller looking for the first observation
+    /// whose admission does not exist yet can walk the whole retained set
+    /// instead of only its first page.
     pub fn pending_memory_document_candidates(
         &self,
         agent_id: EntityId,
+        after: Option<EntityId>,
         limit: usize,
     ) -> Result<Vec<MemoryDocumentIntentRecord>, ShenkoError> {
         let ids = {
@@ -1146,11 +1213,17 @@ impl Store {
             let mut stmt = conn
                 .prepare(
                     "SELECT operation_id FROM memory_document_intents
-                      WHERE agent_id=?1 AND state='candidate' ORDER BY operation_id LIMIT ?2",
+                      WHERE agent_id=?1 AND state='candidate'
+                        AND (?2 IS NULL OR operation_id>?2)
+                      ORDER BY operation_id LIMIT ?3",
                 )
                 .map_err(db)?;
             stmt.query_map(
-                params![agent_id.to_string(), limit.clamp(1, 4096) as i64],
+                params![
+                    agent_id.to_string(),
+                    after.map(|id| id.to_string()),
+                    limit.clamp(1, 4096) as i64
+                ],
                 |row| row.get::<_, String>(0),
             )
             .map_err(db)?
@@ -1437,6 +1510,15 @@ impl Store {
                     })?;
                 let body = String::from_utf8(bytes)
                     .map_err(|_| ShenkoError::storage("committed document bytes are not UTF-8"))?;
+                // A retirement increments the row's revision without appending
+                // a version: the rebuilt hit must name the revision whose
+                // bytes the index actually holds, or reading the hit back
+                // names a version that never existed.
+                let revision = if record.retired {
+                    retained_revision(&tx, record)?
+                } else {
+                    record.revision
+                };
                 tx.execute(
                     "INSERT INTO memory_document_index
                         (document_id, agent_id, path, revision, digest, retired, body)
@@ -1445,7 +1527,7 @@ impl Store {
                         record.document_id.to_string(),
                         record.agent_id.to_string(),
                         record.path,
-                        i64::try_from(record.revision).unwrap_or(i64::MAX),
+                        i64::try_from(revision).unwrap_or(i64::MAX),
                         record.digest,
                         record.retired,
                         body,
@@ -1551,10 +1633,15 @@ impl Store {
     /// Legacy entries still to migrate: unmigrated, or failed with a real
     /// reason. Already-migrated entries never appear again, so the entry
     /// projection cannot resume writing what the document surface owns.
+    ///
+    /// The order is fair rather than by identity: never-attempted entries
+    /// first, then failed ones by their most recent attempt. An entry whose
+    /// migration keeps failing moves to the back of the queue on every
+    /// attempt, so one permanently broken entry cannot hold the whole page
+    /// and starve every entry behind it, while still staying retryable.
     pub fn pending_memory_document_migration_page(
         &self,
         agent_id: EntityId,
-        after: Option<EntityId>,
         limit: usize,
     ) -> Result<Vec<MemoryEntry>, ShenkoError> {
         let ids = {
@@ -1563,15 +1650,16 @@ impl Store {
                 .prepare(
                     "SELECT m.entry_id FROM memory_entries m
                       LEFT JOIN memory_document_migrations j ON j.entry_id = m.entry_id
-                      WHERE m.agent_id=?1 AND (?2 IS NULL OR m.entry_id>?2)
+                      WHERE m.agent_id=?1
                         AND (j.entry_id IS NULL OR j.state='failed')
-                      ORDER BY m.entry_id LIMIT ?3",
+                      ORDER BY (j.entry_id IS NOT NULL),
+                        COALESCE(j.updated_at_ms, 0), m.entry_id
+                      LIMIT ?2",
                 )
                 .map_err(db)?;
             stmt.query_map(
                 params![
                     agent_id.to_string(),
-                    after.map(|id| id.to_string()),
                     limit.clamp(1, 4096) as i64,
                 ],
                 |row| row.get::<_, String>(0),
@@ -1652,6 +1740,55 @@ fn tree_row(tx: &rusqlite::Transaction<'_>) -> Result<Option<(String, u64)>, She
         .optional()
         .map_err(db)?;
     Ok(row.map(|(head, revision)| (head, u64::try_from(revision).unwrap_or(u64::MAX))))
+}
+
+/// The admission one durable intent carries at its state. A committed intent
+/// answers with its own receipt; a retained candidate or an admitted change
+/// answers with the tree revision publication compares against.
+fn admission_for_state(
+    state: MemoryDocumentIntentState,
+    receipt: Option<MemoryDocumentCommitReceipt>,
+    tree_revision: u64,
+) -> Result<MemoryDocumentAdmission, ShenkoError> {
+    Ok(match state {
+        MemoryDocumentIntentState::Candidate => MemoryDocumentAdmission::Candidate {
+            expected_tree_revision: tree_revision,
+        },
+        MemoryDocumentIntentState::Committed => MemoryDocumentAdmission::Replayed(
+            receipt.ok_or_else(|| {
+                ShenkoError::storage("committed memory document intent has no receipt")
+            })?,
+        ),
+        MemoryDocumentIntentState::Accepted => MemoryDocumentAdmission::Accepted {
+            expected_tree_revision: tree_revision,
+        },
+        MemoryDocumentIntentState::Failed | MemoryDocumentIntentState::Conflicted => {
+            MemoryDocumentAdmission::Rejected
+        }
+    })
+}
+
+/// The revision whose bytes a retired document's index row holds. A
+/// retirement increments the row's revision without appending a version, so
+/// the retained content is identified by the last version that holds exactly
+/// these bytes; a document that never gained a version keeps its own.
+fn retained_revision(
+    tx: &rusqlite::Transaction<'_>,
+    record: &MemoryDocumentRecord,
+) -> Result<u64, ShenkoError> {
+    let row: Option<Option<i64>> = tx
+        .query_row(
+            "SELECT MAX(revision) FROM memory_document_revisions
+              WHERE document_id=?1 AND digest=?2",
+            params![record.document_id.to_string(), record.digest],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db)?;
+    Ok(row
+        .flatten()
+        .map(|revision| u64::try_from(revision).unwrap_or(u64::MAX))
+        .unwrap_or(record.revision))
 }
 
 fn read_memory_document_intent(

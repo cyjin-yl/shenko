@@ -42,6 +42,12 @@ pub(super) enum RowKind {
     /// forward along the ladder and never backward; a terminal state is
     /// never rewritten.
     Ladder,
+    /// A document change intent. A replicated intent bypasses local
+    /// admission, so its payload is validated on import: every path of the
+    /// change set and of its resolution must be a plain document path and
+    /// the two must correspond, or the row fails the import instead of
+    /// being joined to the memory root at publication.
+    DocumentIntent,
 }
 
 /// One replicated table.
@@ -323,7 +329,7 @@ pub(super) const TABLES: &[TableSpec] = &[
             "updated_at_ms",
         ],
         local_seq: None,
-        kind: RowKind::Verbatim,
+        kind: RowKind::DocumentIntent,
     },
     TableSpec {
         name: "memory_document_migrations",
@@ -1220,6 +1226,11 @@ pub(super) fn effective_row(row: &CognitionRow, spec: &TableSpec) -> Result<Cogn
         | RowKind::Monotonic
         | RowKind::Revisioned
         | RowKind::Ladder => {}
+        RowKind::DocumentIntent => {
+            crate::memory_documents::validate_memory_document_payload_json(
+                row.value("payload_json").unwrap_or_default(),
+            )?;
+        }
         RowKind::SubjectIntent => {
             let state = row.value("state").unwrap_or_default().to_string();
             if state == "ready" || state == "claimed" {

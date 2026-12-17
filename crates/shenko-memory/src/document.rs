@@ -32,7 +32,6 @@
 //! supersession chains and original bytes are untouched here; migration is
 //! one-way and journaled in the store, and a forgotten entry migrates as a
 //! retired version of itself.
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -43,12 +42,14 @@ use shenko_store::{
     MemoryDocumentRecord, MemoryDocumentRequest, MemoryDocumentTreeState,
     MEMORY_DOC_OP_CREATE, MEMORY_DOC_OP_MERGE, MEMORY_DOC_OP_MOVE, MEMORY_DOC_OP_RETIRE,
     MEMORY_DOC_OP_REVISE, MEMORY_DOC_OP_SPLIT, Store, document_id_from_body,
+    is_valid_document_path, validate_memory_document_payload,
 };
 use shenko_types::ids::EntityId;
 use shenko_types::object::Digest;
 
 use crate::excerpt::excerpt_for;
 use crate::knowledge::{DocumentTreeChange, GitKnowledgeStore, render_entry};
+use crate::pinned::PinnedParent;
 
 /// Maximum bytes one document candidate may carry. A larger write is refused
 /// as a candidate; the subject splits it, which is the surface's own answer
@@ -224,6 +225,14 @@ impl MemoryDocumentStore {
             !request.changes.is_empty(),
             "document change set is empty"
         );
+        // An operation that already holds a durable intent replays it before
+        // anything is resolved again: the resolution, and the identities it
+        // minted, belong to the recorded candidate. Re-resolving the same
+        // operation would derive new identities and re-admit a change set the
+        // ledger already holds under the old ones.
+        if let Some(existing) = self.store.memory_document_intent(request.operation_id)? {
+            return Ok(self.store.memory_document_admission(&existing)?);
+        }
         // Encoding is decided before anything is sealed or committed: a
         // candidate that is not text cannot become a document, and letting it
         // reach Git would strand the commit chain behind a failed apply.
@@ -445,6 +454,13 @@ impl MemoryDocumentStore {
             MemoryDocumentIntentState::Accepted => {}
         }
 
+        // An intent reaches publication through admission or replication and
+        // both validate its paths, but re-checking here keeps a malformed
+        // path from ever reaching the filesystem even if a future writer
+        // skips one of those gates.
+        validate_memory_document_payload(&intent.payload)
+            .map_err(|error| anyhow!("memory document intent payload: {error}"))?;
+
         // Resolve every change to its final bytes from the bytes admission
         // recorded, before any filesystem write, so a refusal leaves the
         // worktree untouched.
@@ -482,10 +498,14 @@ impl MemoryDocumentStore {
                     // an external, legacy or imported Git change is never
                     // adopted, so the candidate conflicts and is retained.
                     let tree = self.store.memory_document_tree()?;
-                    let published_moved = tree
-                        .head_commit
-                        .as_deref()
-                        .is_some_and(|recorded| recorded != intent.expected_head);
+                    // The ledger's own published head, and it must be the head
+                    // the worktree actually holds: a re-admission resolves
+                    // against a head this surface committed, so a Git head the
+                    // ledger never published is a divergence to retain, not a
+                    // base to build on.
+                    let published_moved = tree.head_commit.as_deref().is_some_and(|recorded| {
+                        recorded != intent.expected_head && recorded == head
+                    });
                     if !published_moved {
                         let reason = format!(
                             "document tree moved before publish: expected {}, current {}",
@@ -634,60 +654,38 @@ impl MemoryDocumentStore {
             }
         }
 
-        // Materialize the exact candidates. A write replaces whatever is at the
-        // path through one rename, so a link an outside process leaves there is
-        // replaced rather than followed, and what lands is a regular file.
+        // Materialize the exact candidates through each document's pinned
+        // parent. A write replaces whatever is at the path through one rename
+        // below a descriptor that resolved every parent without following a
+        // link, so a link an outside process leaves at the path — or swaps a
+        // parent directory for — is replaced, never followed, and what lands
+        // is a regular file in the directory the checks verified.
         for change in &resolved {
-            let absolute = self.knowledge.root().join(&change.path);
+            let pinned = PinnedParent::open(
+                self.knowledge.root(),
+                Path::new(&change.path),
+                change.bytes.is_some(),
+            )
+            .with_context(|| format!("pin document parent directory for {}", change.path))?;
+            let Some(pinned) = pinned else {
+                // A removal whose parent no longer exists: the document is
+                // already gone and this change is complete.
+                continue;
+            };
             match &change.bytes {
                 Some(bytes) => {
-                    if let Some(parent) = absolute.parent() {
-                        std::fs::create_dir_all(parent)
-                            .with_context(|| format!("create document directory for {}", change.path))?;
-                    }
-                    let current = std::fs::symlink_metadata(&absolute)
-                        .ok()
-                        .filter(|metadata| !metadata.file_type().is_symlink() && metadata.is_file())
-                        .map(|_| std::fs::read(&absolute))
-                        .transpose()
+                    let current = pinned
+                        .read()
                         .with_context(|| format!("read current document {}", change.path))?;
                     if current.as_deref() != Some(bytes.as_slice()) {
-                        let staged = staging_path(&absolute);
-                        // Created new: a link an outside process leaves at the
-                        // staging path fails the publication instead of being
-                        // followed, and the rename replaces the document path
-                        // itself, never what it points at.
-                        let mut file = std::fs::OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .open(&staged)
-                            .with_context(|| {
-                                format!("stage document {} for publication", change.path)
-                            })?;
-                        file.write_all(bytes)
-                            .and_then(|()| file.sync_all())
-                            .with_context(|| format!("write document {}", change.path))?;
-                        drop(file);
-                        std::fs::rename(&staged, &absolute)
+                        pinned
+                            .write_staged(bytes)
                             .with_context(|| format!("publish document {}", change.path))?;
                     }
                 }
-                None => match std::fs::symlink_metadata(&absolute) {
-                    Ok(metadata) => {
-                        ensure!(
-                            !metadata.file_type().is_symlink() && metadata.is_file(),
-                            "document removal is not a regular file: {}",
-                            change.path
-                        );
-                        std::fs::remove_file(&absolute)
-                            .with_context(|| format!("remove document {}", change.path))?;
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        return Err(anyhow::Error::new(error))
-                            .with_context(|| format!("remove document {}", change.path));
-                    }
-                },
+                None => pinned
+                    .remove()
+                    .with_context(|| format!("remove document {}", change.path))?,
             }
         }
         for change in &resolved {
@@ -714,17 +712,24 @@ impl MemoryDocumentStore {
 
         // One commit for the whole change set, or the existing head when the
         // bytes were already committed exactly (an interrupted publish).
+        let commit_changes: Vec<DocumentTreeChange<'_>> = resolved
+            .iter()
+            .map(|change| DocumentTreeChange {
+                path: change.path.as_str(),
+                bytes: change.bytes.as_deref(),
+            })
+            .collect();
         let published_head = if recovered {
+            // The bytes were committed by the interrupted publication this
+            // one recovered; the worktree was materialized above, so the
+            // public index must follow the commit that already holds them.
+            // Without this every later observation reports a divergence this
+            // publication did not write and the worktree never returns to a
+            // clean state.
+            self.knowledge.heal_published_index(&commit_changes)?;
             head.clone()
         } else {
             let message = format!("memory document: {} {}", intent.op, short_id(publish_operation));
-            let commit_changes: Vec<DocumentTreeChange<'_>> = resolved
-                .iter()
-                .map(|change| DocumentTreeChange {
-                    path: change.path.as_str(),
-                    bytes: change.bytes.as_deref(),
-                })
-                .collect();
             self.knowledge
                 .commit_paths(&commit_changes, &message)?
                 .ok_or_else(|| anyhow!("document publish produced no commit"))?
@@ -1040,16 +1045,32 @@ impl MemoryDocumentStore {
         // Observations are admitted oldest first, and an observation whose
         // admission already exists is evidence rather than new work: without
         // that check the same published observation would be replayed forever
-        // and a later one would never be admitted.
-        let candidates = self.store.pending_memory_document_candidates(agent_id, 64)?;
+        // and a later one would never be admitted. The retained set is walked
+        // to its end, so a first page of already-admitted observations cannot
+        // starve the observation behind it.
+        const ADMISSION_PAGE: usize = 64;
+        let mut after = None;
         let mut admissible = None;
-        for candidate in &candidates {
-            let admitted =
-                self.store.memory_document_intent(admission_operation(candidate.operation_id))?;
-            if admitted.is_none() {
-                admissible = Some(candidate.clone());
+        loop {
+            let candidates =
+                self.store
+                    .pending_memory_document_candidates(agent_id, after, ADMISSION_PAGE)?;
+            if candidates.is_empty() {
                 break;
             }
+            for candidate in &candidates {
+                let admitted =
+                    self.store
+                        .memory_document_intent(admission_operation(candidate.operation_id))?;
+                if admitted.is_none() {
+                    admissible = Some(candidate.clone());
+                    break;
+                }
+            }
+            if admissible.is_some() {
+                break;
+            }
+            after = candidates.last().map(|candidate| candidate.operation_id);
         }
         let Some(candidate) = admissible else { return Ok(None) };
         let mut request = self.request_from_intent(&candidate)?;
@@ -1292,7 +1313,7 @@ impl MemoryDocumentStore {
     ) -> Result<MemoryDocumentMigrationOutcome> {
         let pending = self
             .store
-            .pending_memory_document_migration_page(agent_id, None, limit)?;
+            .pending_memory_document_migration_page(agent_id, limit)?;
         let mut outcome = MemoryDocumentMigrationOutcome::default();
         for entry in pending {
             let path = format!("legacy/entries/{}.md", entry.entry_id);
@@ -1388,7 +1409,7 @@ impl MemoryDocumentStore {
         }
         outcome.remaining = self
             .store
-            .pending_memory_document_migration_page(agent_id, None, usize::MAX)?
+            .pending_memory_document_migration_page(agent_id, usize::MAX)?
             .len();
         Ok(outcome)
     }
@@ -1542,16 +1563,6 @@ impl MemoryDocumentStore {
     }
 }
 
-/// The private file a publication writes before it replaces the path, so the
-/// path itself is only ever replaced, never followed or truncated in place.
-fn staging_path(absolute: &Path) -> PathBuf {
-    let name = absolute
-        .file_name()
-        .map(|name| format!(".{}.shenko-publish", name.to_string_lossy()))
-        .unwrap_or_else(|| "document.shenko-publish".to_string());
-    absolute.with_file_name(name)
-}
-
 /// The durable operation that admits one observation. Deriving it from the
 /// observation means a restart admits that observation once, and an
 /// observation whose admission already exists is evidence, not new work.
@@ -1567,7 +1578,7 @@ fn admission_operation(observation: EntityId) -> EntityId {
 /// file, and nothing else becomes a document.
 fn is_document_candidate_path(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
-    name.ends_with(".md") || name.ends_with(".markdown")
+    (name.ends_with(".md") || name.ends_with(".markdown")) && is_valid_document_path(path)
 }
 
 /// Is the file at this path a real regular file, and is every component of
@@ -1605,6 +1616,10 @@ fn is_plain_document_parent(absolute: &Path) -> bool {
                     return false;
                 }
             }
+            // A missing parent means the whole path below it is gone: that is
+            // exactly what a removal addresses, and a surviving symlink or
+            // non-directory component is still refused.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return false,
         }
     }
@@ -1614,10 +1629,18 @@ fn is_plain_document_parent(absolute: &Path) -> bool {
 /// Is this repo path outside the document surface? The legacy entry
 /// projection (`knowledge/`) and the managed object pointers (`objects/`)
 /// keep their own commit chains; a dirty file there is their candidate, never
-/// a document one.
+/// a document one. A staging file left by an interrupted publication belongs
+/// to this surface: the next publication of that path removes it, and until
+/// then it is neither a candidate nor an unmanaged change.
 fn is_reserved_path(path: &str) -> bool {
     let first = path.split('/').next().unwrap_or(path);
-    matches!(first, ".git" | "knowledge" | "objects")
+    if matches!(first, ".git" | "knowledge" | "objects") {
+        return true;
+    }
+    path.rsplit('/')
+        .next()
+        .unwrap_or(path)
+        .ends_with(".shenko-publish")
 }
 
 /// Derive the honest operation label from what the worktree change contains.
