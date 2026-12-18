@@ -162,10 +162,13 @@ fn raw_items(history: &dyn HistorySource) -> Result<Vec<HistoryItem>, StorageErr
     }
 }
 
-/// The tokens of the raw events that arrived after `leaf`.
+/// Tokens of raw events that arrived after a candidate read the history.
 ///
-/// These events are carried verbatim into the window; their size is part of
-/// the capacity the window actually occupies.
+/// They are outside the candidate window and must be included in the atomic
+/// adoption bound. The subject may also charge them in its full-payload
+/// reservation, but that does not make it safe for this public registry API to
+/// commit a window whose own material plus the live tail already exceeds the
+/// candidate's request limit.
 fn tail_tokens(history: &dyn HistorySource, leaf: u64) -> Result<u32, StorageError> {
     let Some(current) = history.leaf_seq()? else {
         return Ok(0);
@@ -834,9 +837,13 @@ impl PolicyRegistry {
     /// keeps the window it already has.
     ///
     /// The capacity check runs under the exact limits the candidate was
-    /// prepared for, including the raw events that arrived after the
-    /// preparation read the history: a candidate that no longer fits is
-    /// refused instead of silently exceeding the model's context.
+    /// prepared for: the window itself must fit them. The raw events that
+    /// arrived after the preparation read the history are not part of the
+    /// window — the caller charges them, together with the immutable
+    /// material it keeps outside the window, in its own full-payload
+    /// check. Adding them here as well would charge the same live tail
+    /// against a capacity that already reserved it, and refuse a window
+    /// whose sealed payload fits.
     pub fn adopt_prepared(
         &self,
         history: &dyn HistorySource,
@@ -859,13 +866,15 @@ impl PolicyRegistry {
             return Err(CommitError::LeafAhead { prepared: candidate.binding.leaf_seq, leaf });
         }
         // Capacity under the exact profile the candidate was prepared for,
-        // including the events that arrived after it read the history.
-        let total: u32 = candidate.window.entries.iter().map(WindowEntry::tokens).sum::<u32>()
-            + tail_tokens(history, candidate.binding.leaf_seq)?;
+        // including raw events that arrived after the candidate's leaf. The
+        // subject separately reserves immutable material before preparation;
+        // this check is the registry's atomic public API guarantee and does
+        // not commit a candidate that already exceeds its own request limit.
+        let window: u32 = candidate.window.entries.iter().map(WindowEntry::tokens).sum();
+        let total = window.saturating_add(tail_tokens(history, candidate.binding.leaf_seq)?);
         let limit = candidate.request_limit();
         if total > limit {
-            let detail =
-                format!("materialized window of {total} tokens exceeds the {limit}-token limit");
+            let detail = format!("materialized window of {total} tokens exceeds the {limit}-token limit");
             self.drop_candidate(&candidate, PreparationOutcome::Refused, detail);
             return Ok(None);
         }

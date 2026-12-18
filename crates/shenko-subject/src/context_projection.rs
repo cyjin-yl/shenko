@@ -1299,6 +1299,7 @@ fn project_payload(
             projection.extend(fresh_items.range(from..=to).map(|(_, item)| Projected::Event(item.clone())));
         }
     }
+    let projection = fold_runtime_error_facts(projection);
     let fresh_set: std::collections::HashSet<_> = fresh_ids.iter().copied().collect();
     let mut missing = fresh_set.clone();
     for item in &projection {
@@ -1699,6 +1700,11 @@ fn preparation_reservation(
 
 /// 根据已经渲染的历史与实际剩余空间按比例收紧策略容量。即便超额大于
 /// 剩余历史预算，只要不可压缩材料还能装下，就允许策略尝试较小的非零窗口。
+///
+/// 只在额外轮次调用：首轮已经由 `preparation_reservation` 给出不可压缩
+/// 材料预留后的剩余容量（策略的 mandatory keeps 就在窗口内，按比例再缩会
+/// 直接否认一个装得下的窗口）。额外轮次的场景是"已采纳窗口仍使完整载荷
+/// 超限"，此时才按已渲染历史与剩余空间收敛。
 fn tighten_history_budget(caps: &mut ModelCaps, charged: u32, immutable: u32, limit: u32) {
     let used = u64::from(charged.saturating_sub(immutable).max(1));
     let room = u64::from(limit.saturating_sub(immutable));
@@ -2257,6 +2263,8 @@ pub(super) fn prepare_corrected_context(
             if oversized && immutable >= limit {
                 return Err(ShenkoError::conflict(format!("correction immutable input budget {immutable} exhausts available context {limit}; original result retained; no dispatch")));
             }
+            // The first attempt gets the room the immutable material leaves;
+            // only an additional round tightens proportionally.
             let additional = oversized && (reproject || recompactions > 0);
             if additional { tighten_history_budget(&mut preparation_caps, budget, immutable, limit); }
             let selected = select_context_window(state, &history, &mut window, WindowRequest {
@@ -2623,16 +2631,35 @@ fn prepare_context_inner(
         let overflow = caps.as_ref().zip(limit).filter(|(_, limit)| budget > *limit);
         let oversized = overflow.is_some();
         if !adopted || oversized {
-            let preparation_caps = if let Some((caps, limit)) = overflow.filter(|_| adopted || recompactions > 0) {
+            // The policy window is the only compressible part of this
+            // request, so the capacity offered to a strategy is the admitted
+            // context minus the immutable material the sealed payload keeps
+            // outside the window (system prompt, tool envelope, fresh input,
+            // contributions and the live tail): whatever the installed trigger
+            // says, the payload that follows an adoption is that material plus
+            // the new window plus the tail, and offering the whole admitted
+            // context instead asks for a window that cannot fit once the
+            // material is charged again.
+            let preparation_caps = if let Some((caps, limit)) = caps.as_ref().zip(limit) {
                 let (mut tighter, immutable) = preparation_reservation(caps, &payload, &payload_layout, declared)?;
                 if immutable >= limit {
                     return Err(ShenkoError::conflict(format!("immutable input budget {immutable} exhausts available context {limit}; no dispatch")));
                 }
-                tighten_history_budget(&mut tighter, budget, immutable, limit);
+                // The first attempt gets the room itself: the mandatory
+                // keeps a strategy cannot compress (the system prefix, every
+                // unfinished call unit, the range pointers) are part of the
+                // window, and a proportional shrink of the whole capacity
+                // denies a window that does fit. Only an additional round —
+                // one whose adopted window still left the sealed payload
+                // oversized — tightens proportionally.
+                if adopted || recompactions > 0 {
+                    tighten_history_budget(&mut tighter, budget, immutable, limit);
+                }
                 Some(tighter)
             } else { None };
+            let additional = preparation_caps.is_some() && (adopted || recompactions > 0);
             let selected = select_context_window(state, &history, &mut window, WindowRequest {
-                native_history_reasoning, boundary, caps: caps.as_ref(), preparation_caps: preparation_caps.as_ref(), trigger, input_limit: limit, additional: preparation_caps.is_some(),
+                native_history_reasoning, boundary, caps: caps.as_ref(), preparation_caps: preparation_caps.as_ref(), trigger, input_limit: limit, additional,
             }, recompactions)?;
             selection = selected.selection;
             recompactions = selected.recompactions;
@@ -2683,4 +2710,43 @@ fn prepare_context_inner(
             payload_layout: Some(payload_layout), correction_observation: None,
         },
     }))
+}
+
+/// Consecutive retry-journal facts become one bounded observation. The raw
+/// rows are untouched and addressable by the printed range; only their repeated
+/// request payload is folded, so a refusal loop cannot enlarge the immutable
+/// live tail without bound.
+fn fold_runtime_error_facts(projection: Vec<Projected>) -> Vec<Projected> {
+    let mut folded = Vec::with_capacity(projection.len());
+    let mut errors = Vec::<HistoryItem>::new();
+    let flush = |folded: &mut Vec<Projected>, errors: &mut Vec<HistoryItem>| {
+        let Some(first) = errors.first() else { return };
+        let Some(last) = errors.last() else { return };
+        let item = first.clone();
+        if errors.len() == 1 {
+            folded.push(Projected::Event(item));
+        } else {
+            let text = format!(
+                "[{} consecutive runtime_error facts, seq {}..={}; raw rows remain readable through history tools; latest fact follows]\n{}",
+                errors.len(), first.at.seq, last.at.seq, last.text
+            );
+            folded.push(Projected::Note { from: first.at.seq, to: last.at.seq, text });
+        }
+        errors.clear();
+    };
+    for projected in projection {
+        match projected {
+            Projected::Event(item)
+                if matches!(&item.kind, ItemKind::Other { event_type, .. } if event_type == "runtime_error") =>
+            {
+                errors.push(item);
+            }
+            other => {
+                flush(&mut folded, &mut errors);
+                folded.push(other);
+            }
+        }
+    }
+    flush(&mut folded, &mut errors);
+    folded
 }
