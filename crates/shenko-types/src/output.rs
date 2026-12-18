@@ -19,6 +19,11 @@ pub const TURN_END: &str = "[end]";
 /// result without it stays incomplete. Content after the end line is refused
 /// exactly as the legacy parser refuses it, and the returned text never
 /// carries the end line itself.
+/// One provider response carries its visible content before its tool calls,
+/// so a turn that calls tools closes its content first and issues the calls
+/// after it. The line keeps the same whitespace tolerance as every other
+/// control line: up to three leading spaces and trailing whitespace are
+/// accepted, while a four-space indent or a tab keeps the line literal.
 pub fn require_turn_end(raw: &str) -> Result<String, crate::error::ShenkoError> {
     use crate::error::{ErrorScope, ProtocolError, RetryStrategy};
 
@@ -41,7 +46,9 @@ pub fn require_turn_end(raw: &str) -> Result<String, crate::error::ShenkoError> 
             }
             continue;
         }
-        if line == TURN_END && source.is_control_line(start, line) {
+        if control_line_content(line).is_some_and(|content| content.trim_end() == TURN_END)
+            && source.is_control_line(start, line)
+        {
             ended_at = Some(start);
         }
     }
@@ -53,7 +60,7 @@ pub fn require_turn_end(raw: &str) -> Result<String, crate::error::ShenkoError> 
             RetryStrategy::NewRevision,
         )
         .with_details(serde_json::json!({
-            "reason": format!("没有收到本轮要求的结束行。请重新写出完整可见正文并完成本轮所有工具调用，最后单独一行写 {TURN_END}。"),
+            "reason": format!("没有收到本轮要求的结束行。同一次回复的正文总是排在工具调用之前：请写出完整可见正文，在正文最后单独一行写 {TURN_END}，然后再发起本轮的工具调用。"),
         }))
         .into()),
     }
@@ -359,7 +366,51 @@ impl<'de> Deserialize<'de> for PublicationTarget {
 
 #[cfg(test)]
 mod tests {
-    use super::{ModelChildReplyGrant, OutputSource, PublicationTarget};
+    use super::{ModelChildReplyGrant, OutputSource, PublicationTarget, require_turn_end};
+
+    /// One provider response carries its visible content before its tool
+    /// calls, so a native turn closes its content with the end line and issues
+    /// the calls after it. The line keeps the same whitespace tolerance as
+    /// every other control line.
+    #[test]
+    fn turn_end_line_tolerates_indent_and_trailing_space() {
+        for padded in [
+            "[end]",
+            " [end]",
+            "  [end]",
+            "   [end]",
+            "[end] ",
+            "[end]  ",
+            "  [end] \n",
+        ] {
+            let raw = format!("结论已写完。\n{padded}");
+            assert_eq!(
+                require_turn_end(&raw).expect("an end line with up to three leading or trailing spaces closes the turn"),
+                "结论已写完。\n",
+                "{raw:?}"
+            );
+        }
+        // Four spaces and a tab keep the line literal CommonMark, so the turn
+        // stays incomplete rather than closing mid-code-block.
+        for literal in ["    [end]", "\t[end]"] {
+            let raw = format!("结论已写完。\n{literal}");
+            let error = require_turn_end(&raw).expect_err("an indented end line is not a control line");
+            assert!(
+                matches!(&error, crate::error::ShenkoError::Protocol(error) if error.code == "MODEL_RESULT_INCOMPLETE"),
+                "{raw:?}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn turn_end_refuses_content_after_the_end_line() {
+        let raw = "结论已写完。\n[end]\n补充说明";
+        let error = require_turn_end(raw).expect_err("content after the end line is refused");
+        assert!(
+            matches!(&error, crate::error::ShenkoError::Protocol(error) if error.code == "CONTROL_PROTOCOL_INVALID"),
+            "{raw:?}: {error:?}"
+        );
+    }
 
     #[test]
     fn control_boundaries_preserve_commonmark_literals() {
