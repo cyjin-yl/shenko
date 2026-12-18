@@ -331,7 +331,7 @@ store at S1.
 
 | Control | Durable effect |
 | --- | --- |
-| `[dispose]` | the per-event disposition, its reason, its priority and its review time. Every selected event receives a durable disposition. An omitted event receives system-recorded `Deferred` with an explicit absence-of-decision reason and remains pending, subject to review times and source pauses; explicit `Ignored` remains terminal. See the [current input contract](#subject-interactive-ingress-20261117). |
+| `[dispose]` | the per-event disposition, its reason, its priority and its review time. Every selected event receives a durable disposition. An omitted event receives system-recorded `Deferred` with an explicit absence-of-decision reason and remains pending, subject to review times and source pauses; explicit `Ignored` remains terminal. See the [current input contract](#subject-interactive-ingress-20261117). Sealed decisions written before the disposition language was fixed may store `observed` — presented and read by the subject, neither confirmed, handled nor ignored; those immutable objects are read back for compatibility, while `observed` is never a value a new decision may author and the offered `dispose` schema still names exactly `acknowledged`, `deferred`, `delegated`, `ignored`. |
 | `[obligation]` | a durable commitment retained until a later committed step completes or cancels it; a bounded working frontier is selected for S0, and full bodies remain queryable. Due facts enter through the existing typed self-wake path. |
 | `[dialogue]` | an authored turn to a durable task. |
 | `[dnd]` | the subject's own attention decision. `off` requires the silenced sources and a review time; an unbounded silent switch is refused at S1 admission. |

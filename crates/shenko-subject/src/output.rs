@@ -652,5 +652,50 @@ mod delegation_boundary_tests {
         assert!(legacy.supersedes_entry_id.is_none() && legacy.knowledge_kind.is_none()
             && legacy.applicability.is_none() && legacy.sources.is_empty());
     }
+
+    /// `observed` is read-only history: sealed decisions written before the
+    /// disposition language was fixed recorded an unhandled input that way.
+    /// A new decision has to name what it did with the event.
+    #[test]
+    fn new_decisions_cannot_author_the_legacy_observed_disposition() {
+        let event_id = EntityId::new();
+        let error = parse(&format!(
+            "[dispose] {{\"event_id\":\"{event_id}\",\"disposition\":\"observed\",\"reason\":\"本轮已呈现给主体\"}}\n"
+        ))
+        .unwrap_err();
+        let ShenkoError::Protocol(protocol) = error else { panic!("expected protocol rejection") };
+        assert_eq!(protocol.code, "CONTROL_PROTOCOL_INVALID");
+        assert!(
+            protocol.details["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("obsolete disposition observed")),
+            "{protocol:?}"
+        );
+        // The native tool-call decoder shares the same parser, so a provider
+        // calling `dispose` with the legacy value is refused identically.
+        let direct = crate::authored_controls::parse_disposition(
+            &serde_json::json!({"event_id":event_id.to_string(),"disposition":"observed","reason":"legacy"})
+                .to_string(),
+            7u64,
+        );
+        assert!(direct.is_err(), "{direct:?}");
+    }
+
+    /// The offered protocol language keeps exactly the four authored
+    /// dispositions; the legacy value never reaches a model.
+    #[test]
+    fn offered_dispose_schema_never_names_the_legacy_disposition() {
+        let tools = crate::native_output::catalog_for(&ChannelRegistry::default(), None, Vec::new())
+            .expect("the standing subject tool catalog");
+        let dispose = tools
+            .iter()
+            .find(|tool| tool.name == "dispose")
+            .expect("dispose stays offered");
+        let schema = serde_json::to_string(&dispose.parameters).unwrap();
+        for value in ["acknowledged", "deferred", "delegated", "ignored"] {
+            assert!(schema.contains(value), "{value} missing from {schema}");
+        }
+        assert!(!schema.contains("observed"), "legacy disposition offered to models: {schema}");
+    }
 }
 
