@@ -492,6 +492,41 @@ impl Store {
         Ok(ControlRecoveryOutcome::ReconciliationRequired)
     }
 
+    /// Resolve an unapplied action kind that has no canonical replay path
+    /// from its small admission envelope alone. Reading and verifying a
+    /// legacy whole-snapshot predecessor closure cannot change the outcome:
+    /// the action always becomes retained reconciliation debt. Returning
+    /// `None` leaves recoverable action kinds to the full recovery path.
+    pub fn reconcile_unreplayable_control_admission(
+        &self, grant: &CommitAuthorityGrant,
+    ) -> Result<Option<ControlRecoveryOutcome>> {
+        if let Some(outcome) = self.settled_control_recovery(grant)? {
+            return Ok(Some(outcome));
+        }
+        let bytes = self.cas.read_object(&grant.admission.payload_ref.digest)?;
+        ensure!(bytes.len() as u64 == grant.admission.payload_ref.bytes
+            && Digest::blake3(&bytes) == grant.admission.payload_ref.digest,
+            "chosen control envelope differs from its identity");
+        let envelope: AdmissionEnvelope = serde_json::from_slice(&bytes)?;
+        ensure!(envelope.schema_version == 1 && envelope.kind == "store.control_admission"
+            && envelope.head.agent_id == grant.admission.subject_id
+            && envelope.head.branch_id == grant.admission.branch_id
+            && envelope.head.controller_epoch == grant.admission.controller_epoch
+            && envelope.head.software_generation == grant.admission.software_generation,
+            "chosen control envelope disagrees with its immutable admission");
+        let kind = envelope.action["kind"].as_str().unwrap_or("");
+        if matches!(kind, "native.claim" | "native.arm" | "native.dispatch"
+            | "native.complete" | "native.finish" | "subject.step_commit")
+        {
+            return Ok(None);
+        }
+        let historical = self.load_subject(grant.admission.subject_id)?.0.branch_id != grant.admission.branch_id;
+        self.retain_reconciliation_debt(grant, Some(&envelope), None,
+            if historical { "historical admission evidence unverifiable" } else { "selected-plan recovery unavailable" },
+            Some("full predecessor closure not read: action kind has no canonical replay path".into()))?;
+        Ok(Some(ControlRecoveryOutcome::ReconciliationRequired))
+    }
+
     fn retain_control_reconciliation(
         &self, grant: &CommitAuthorityGrant, envelope: &AdmissionEnvelope, predecessor_fingerprint: &Digest,
     ) -> Result<()> {

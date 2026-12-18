@@ -194,9 +194,12 @@ impl RuntimeAuthority {
             let current_branch = grant.admission.branch_id.0 == snapshot.identity.branch_id.0;
             let outcome = match store.settled_control_recovery(&grant)? {
                 Some(outcome) => outcome,
-                None => match node.admission_objects(&grant.admission.payload_ref) {
-                    Ok(objects) => store.recover_control_admission(&grant, &objects, selected_here && current_branch)?,
-                    Err(error) => store.retain_unreadable_control_admission(&grant, error)?,
+                None => match store.reconcile_unreplayable_control_admission(&grant) {
+                    Ok(Some(outcome)) => outcome,
+                    Ok(None) | Err(_) => match node.admission_objects(&grant.admission.payload_ref) {
+                        Ok(objects) => store.recover_control_admission(&grant, &objects, selected_here && current_branch)?,
+                        Err(error) => store.retain_unreadable_control_admission(&grant, error)?,
+                    },
                 },
             };
             if outcome == shenko_store::ControlRecoveryOutcome::ReconciliationRequired && current_branch {
