@@ -1199,28 +1199,26 @@ mod admission_object_tests {
                 rusqlite::hooks::AuthAction::Read {
                     table_name: "objects",
                     column_name: "digest",
-                } => {
+                } if callback_selects.load(std::sync::atomic::Ordering::Relaxed) == 2
+                    && callback_commits.load(std::sync::atomic::Ordering::Relaxed) == 0 =>
+                {
                     // SQLITE_SELECT counts prepared statements, while
                     // SQLITE_READ can fire more than once per statement.
                     // The second SELECT is prepared only after the first
                     // page statement was reset and its SHARED lock dropped.
-                    if callback_selects.load(std::sync::atomic::Ordering::Relaxed) == 2
-                        && callback_commits.load(std::sync::atomic::Ordering::Relaxed) == 0
-                    {
-                        assert!(
-                            authorizer_stepped.load(std::sync::atomic::Ordering::Relaxed),
-                            "the writer ran before the first page was scanned"
-                        );
-                        let writer = callback_writer.lock().unwrap().take().unwrap();
-                        writer
-                            .execute_batch(
-                                "BEGIN IMMEDIATE;
-                                 UPDATE meta SET v='committed' WHERE k='heartbeat-probe';
-                                 COMMIT;",
-                            )
-                            .unwrap();
-                        callback_commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
+                    assert!(
+                        authorizer_stepped.load(std::sync::atomic::Ordering::Relaxed),
+                        "the writer ran before the first page was scanned"
+                    );
+                    let writer = callback_writer.lock().unwrap().take().unwrap();
+                    writer
+                        .execute_batch(
+                            "BEGIN IMMEDIATE;
+                             UPDATE meta SET v='committed' WHERE k='heartbeat-probe';
+                             COMMIT;",
+                        )
+                        .unwrap();
+                    callback_commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 _ => {}
             }
