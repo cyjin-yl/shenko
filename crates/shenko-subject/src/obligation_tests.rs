@@ -681,7 +681,9 @@ async fn obligation_projection_survives_real_history_compaction() -> anyhow::Res
     let (offline, handle) = shenko_broker::broker::Broker::offline()?;
     let capabilities = shenko_broker::request::ProviderCapabilities {
         binding: handle.binding().clone(),
-        max_context_tokens: Some(8000),
+        // 放行门只看到按安全系数折算后的输入预算；通告值按余量放大后，
+        // 折算结果仍是这里原本假设的 7990 输入预算。
+        max_context_tokens: Some(super::advertised_for(7990, 10)),
         vision: None,
     };
     let mut subject = state(store.clone(), agent)

@@ -386,7 +386,7 @@ sequence numbers. The policy budget first reserves this immutable material.
 
 消息进入新 S0 时从已持久化的原件读取时间。渠道消息优先显示平台发送时间，网页显示服务接受提交的时间，缺少来源时刻则标明接收时间。Inspect 的输入列表采用相同出处。积压、再次呈现和重启均沿用原时刻。时间标注计入消息预算，纠错继承父请求的 `message_timestamps` 设置；旧 seal 缺省为 `false`。
 
-实例启用 `SHENKO_SUBJECT_REQUIRE_OUTPUT_END=1` 后，新的有输入回合在最终输入边界约定：模型写完可见正文与所有控制后，最后独占一行写 `[end]`。S0 记录该约定和预算，补写继承父约定。正式解析器在 Markdown 引用和代码块之外识别这个结束行，将其从正文和动作中排除。已收到 provider `stop` 但缺少约定结束行时，保存完整原件，以 `MODEL_RESULT_INCOMPLETE` 进入有界纠错；只有结束行或控制时按 `MODEL_RESULT_EMPTY` 处理。模型仍负责判断正文内容是否完整。旧 seal 和空闲续想沿用原协议。
+实例启用 `SHENKO_SUBJECT_REQUIRE_OUTPUT_END=1` 后，新的有输入回合在最终输入边界约定：模型写完可见正文后，在正文最后独占一行写 `[end]`，然后再发起本轮的工具调用——同一次 provider 响应的正文总在 tool_calls 之前，所以结束行也写在调用之前。S0 记录该约定和预算，补写继承父约定。稳定系统提示的输出合同与最终边界消息使用同一措辞：结束行是可见正文的最后一行，不是工具调用之后的一行。正式解析器在 Markdown 引用和代码块之外识别这个结束行（容忍最多三个前导空格和行尾空白），将其从正文和动作中排除；结束行之后仍有可见内容按 `CONTROL_PROTOCOL_INVALID` 拒绝。已收到 provider `stop` 但缺少约定结束行时，保存完整原件，以 `MODEL_RESULT_INCOMPLETE` 进入有界纠错；只有结束行或控制时按 `MODEL_RESULT_EMPTY` 处理。模型仍负责判断正文内容是否完整。旧 seal 和空闲续想沿用原协议。提示文本的这次修订改变 context profile digest 并推进模型代：已封存的 S0 与已发布候选仍按原绑定核验，重绑定后才按新提示投影，历史窗口不因此被改写。PinnedCorrection 复制父 seal 的 payload_layout 与 system_prompt 前缀，所以这条更可实现的措辞对已在补写链上的请求仍沿用旧的冻结合同，直到该链达到上限转为 CorrectionLimit 的重新投影，或主体按新绑定封存新的 S0。
 
 对可见正文与原生思考分开记账。交互回合的 provider 终局只有思考时，把原始回执保留在该步，并经已有的有界 correction 让模型补写正文。没有新输入的回合可只思考，思考始终不产生动作。Inspect 按原始回执显示正文。新 Chat 回合及其补写尾部将已核实的纯思考放入独立的 reasoning 字段。选窗策略和模型投影读取同一份思考原文，并按实际回放文本估价。重开已写入回退文本的旧结果时保留原引用，并经 R0 回到正文补写。
 

@@ -325,6 +325,13 @@ fn message(content: &str) -> shenko_types::inbox::InboxEvent {
     }
 }
 
+/// 通告一个上下文上限，使放行门按安全系数折算后的输入预算正好是 `budget`。
+/// 启发式估算对工具声明、原生 JSON 和转义系统性低估，测试夹具因此按余量
+/// 反向放大通告值，折算后仍与用例原本假设的输入预算一致。
+fn advertised_for(budget: u32, reserved: u32) -> u32 {
+    reserved + (budget * 10).div_ceil(7)
+}
+
 fn admit_web_event(
     store: &Store,
     agent: EntityId,
@@ -1718,17 +1725,20 @@ async fn contribution_final_budget_rejects_underreported_body_before_s0() -> any
         vision: None,
     };
     drop(offline);
+    // 放行门只看到按安全系数折算后的输入预算。
+    let admitted = crate::context_projection::input_model_caps(&capabilities, 64).unwrap();
     let mut subject = state(store.clone(), agent)
         .unwrap()
         .with_broker(handle)
-        .with_model_capabilities(Some(capabilities))
+        .with_model_capabilities(Some(capabilities.clone()))
         .with_hooks(Arc::new(HookRegistry::new()));
     subject.max_tokens = Some(64);
     let step_id = subject.step.step_id;
     let (registry, scope, item) = prepared_contribution_text(&mut subject, &"界".repeat(8192));
     let result = super::run_subject_loop(subject, tokio_util::sync::CancellationToken::new()).await;
     assert!(
-        matches!(result, Err(ShenkoError::ContextPoliciesMissing { projected, available: 4032, .. }) if projected > 4032)
+        matches!(&result, Err(ShenkoError::ContextPoliciesMissing { projected, available, .. })
+            if *projected > admitted.max_context && *available == admitted.max_context)
     );
     let (_, step) = store.load_subject(agent).unwrap();
     assert_eq!(step.state, SubjectStepState::Planned);
@@ -2108,7 +2118,10 @@ async fn budget_projection_commits_window_and_keeps_unknown_call_verbatim() -> a
         .estimated_input_tokens
         .unwrap();
     let reserve = prefix / 4;
-    capabilities.max_context_tokens = Some(prefix + reserve + subject.max_tokens.unwrap() as u32);
+    // 放行门只看到按安全系数折算后的输入预算，所以对外通告值按余量放大，
+    // 折算后仍是这里算出的 prefix + reserve + max_tokens。
+    let reserved = subject.max_tokens.unwrap() as u32;
+    capabilities.max_context_tokens = Some(advertised_for(prefix + reserve + reserved, reserved));
     subject = subject.with_model_capabilities(Some(capabilities.clone()));
     // Establish the final binding before the preparer captures its generation.
     crate::context_projection::prepare_context(&mut subject, &[])
@@ -2144,7 +2157,9 @@ async fn budget_projection_commits_window_and_keeps_unknown_call_verbatim() -> a
     // sized from that same tail instead of a fixed text length: 18 units of a
     // third of the tail leave the oldest units outside the window for any
     // prompt length, which is what makes the compaction a real reduction.
-    let context = capabilities.max_context_tokens.unwrap() - subject.max_tokens.unwrap() as u32;
+    // 策略看到的输入预算与放行门一致：按安全系数折算后的那一个。
+    let admitted = crate::context_projection::input_model_caps(&capabilities, 10).unwrap();
+    let context = admitted.max_context;
     let tail = (context as f32 * 0.1) as u32;
     let unit_chars = (tail as usize / 3) * 4;
     let mut raw_ids = Vec::new();
@@ -2265,8 +2280,9 @@ fn retained_calibrated_budget_over_limit_blocks_dispatch() -> anyhow::Result<()>
         .err()
         .expect("calibrated over-budget retention must be rejected");
     assert!(
-        matches!(error, ShenkoError::ContextPoliciesMissing { projected, available: 990, policy_revision }
-        if projected > 990 && Some(policy_revision) == subject.context_registry.revision_if_empty())
+        matches!(error, ShenkoError::ContextPoliciesMissing { projected, available, policy_revision }
+        if projected > 693 && available == 693
+            && Some(policy_revision) == subject.context_registry.revision_if_empty())
     );
     assert_eq!(subject.step.state, SubjectStepState::Planned);
     assert_eq!(subject.step.active_request_id, None);
@@ -2280,7 +2296,9 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
     let (offline, handle) = shenko_broker::broker::Broker::offline()?;
     let capabilities = shenko_broker::request::ProviderCapabilities {
         binding: handle.binding().clone(),
-        max_context_tokens: Some(5000),
+        // 放行门只看到按安全系数折算后的输入预算；通告值按余量放大后，
+        // 折算结果仍是这里原本假设的 4990 输入预算。
+        max_context_tokens: Some(advertised_for(4990, 10)),
         vision: None,
     };
     let mut subject = state(store.clone(), agent)
@@ -2323,6 +2341,8 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
             },
         )))
         .expect("install budget compact");
+    // 策略看到的输入预算与放行门一致：按安全系数折算后的那一个。
+    let admitted = crate::context_projection::input_model_caps(&capabilities, 10).unwrap();
     let history = shenko_context_policy::StoreHistory::new(
         store.clone(),
         EntityId(subject.head.branch_id.0),
@@ -2334,8 +2354,7 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
             &history,
             &shenko_context_policy::ModelCaps {
                 model_id: capabilities.binding.model().into(),
-                max_context: capabilities.max_context_tokens.unwrap()
-                    - subject.max_tokens.unwrap() as u32,
+                max_context: admitted.max_context,
                 vision: None,
             },
             initial.context.budget_input_tokens.unwrap(),
@@ -2355,7 +2374,7 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
     ));
     assert!(
         frozen.context.budget_input_tokens.unwrap()
-            <= capabilities.max_context_tokens.unwrap() - 10
+            <= admitted.max_context
     );
     let text = frozen
         .payload
@@ -3170,7 +3189,7 @@ fn gated_context_subject(
     let (offline, handle) = shenko_broker::broker::Broker::offline()?;
     let caps = shenko_broker::request::ProviderCapabilities {
         binding: handle.binding().clone(),
-        max_context_tokens: Some(8192),
+        max_context_tokens: Some(advertised_for(8192 - 64, 64)),
         vision: None,
     };
     drop(offline);
@@ -3727,7 +3746,11 @@ fn correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail()
             .context("legacy initial estimate")?
             .checked_add(64 + 8).context("legacy fixture context capacity")?;
         subject = subject.with_model_capabilities(Some(shenko_broker::request::ProviderCapabilities {
-            binding: handle.binding().clone(), max_context_tokens: Some(limit), vision: None,
+            binding: handle.binding().clone(),
+            // 放行门只看到按安全系数折算后的输入预算，通告值按余量放大后，
+            // 折算结果仍是这里算出的 limit。
+            max_context_tokens: Some(advertised_for(limit, 64)),
+            vision: None,
         }));
         // 用旧格式生成这个 Planned step 的第一份 S0。已提交的 seal 不可替换。
         let mut step = sealed_preparing_step(&mut subject, &[], false);
@@ -3736,7 +3759,8 @@ fn correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail()
         legacy_parent["context"].as_object_mut().unwrap().remove("obligation_frontier_digest");
         legacy_parent["context"]["source"].as_object_mut().unwrap().remove("execution_revision");
         legacy_parent["context"]["payload_layout"].as_object_mut().unwrap().remove("fresh_input_tokens");
-        legacy_parent["context"]["capabilities"]["max_context_tokens"] = serde_json::json!(legacy_limit);
+        legacy_parent["context"]["capabilities"]["max_context_tokens"] =
+            serde_json::json!(advertised_for(legacy_limit, 64));
         let legacy_bytes = serde_json::to_vec(&legacy_parent)?;
         let legacy_ref = super::seal_step_object(&store, step.step_no,
             &legacy_bytes, "application/json", "input_plans", "subject_step_input", parent.schema_version)?;
@@ -9255,4 +9279,60 @@ async fn ambiguous_capability_is_disclosed_without_selecting_a_provider() {
     assert!(disclosed.contains(CAP_SUBJECT_FRAME), "{disclosed}");
     assert!(!disclosed.contains("R149-FRAME-A"), "{disclosed}");
     assert!(!disclosed.contains("R149-FRAME-B"), "{disclosed}");
+}
+
+/// One provider response carries its visible content before its tool calls,
+/// so a native turn that calls tools closes the content with the end line
+/// first. The line keeps the control-line whitespace tolerance here too.
+#[tokio::test]
+async fn native_output_end_tolerates_control_line_whitespace() {
+    use shenko_types::output::OutputAction;
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_output_end_required(true);
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let input = message("请写下完整结论");
+    admit_web_event(&store, agent, "native-output-end-space", &input);
+    execute_step(1, &[input], &mut subject, &cancelled)
+        .await
+        .unwrap();
+    let input = super::frozen_input(&store, &subject.step).unwrap();
+    assert!(input.offered_tools.is_some());
+    assert!(
+        input
+            .context
+            .payload_layout
+            .as_ref()
+            .unwrap()
+            .require_output_end
+    );
+    let visible = "结论已经写完。\n";
+    let raw = format!("{visible}  [end] \n");
+    let body = chat_body(
+        &raw,
+        &[("remember", serde_json::json!({"text":"保留这个结论"}))],
+    );
+    record_result_with_response(&store, &mut subject, &raw, &body);
+    let output = recorded_decision_output(&store, &subject);
+    assert_eq!(output.text, visible);
+    assert_eq!(output.controls.len(), 1);
+    assert!(matches!(output.controls[0].action, OutputAction::Remember { .. }));
+}
+
+/// 启发式估算对工具声明、原生 JSON 和转义系统性低估，所以放行门只看到
+/// 广告余量按安全系数折算后的输入预算。
+#[tokio::test]
+async fn input_budget_keeps_the_admission_margin() {
+    let (dir, _store, agent) = fixture();
+    let (_offline, handle) = shenko_broker::broker::Broker::offline().unwrap();
+    let capabilities = shenko_broker::request::ProviderCapabilities {
+        binding: handle.binding().clone(),
+        max_context_tokens: Some(180_000),
+        vision: None,
+    };
+    let admitted = crate::context_projection::input_model_caps(&capabilities, 8_192).unwrap();
+    assert_eq!(admitted.max_context, 120_265);
+    drop((dir, agent));
 }
