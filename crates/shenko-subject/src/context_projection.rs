@@ -31,18 +31,41 @@ pub const IDLE_CONTINUATION_PROMPT: &str = "[运行时连续思考提示；不�
 
 /// Project advertised limits into the input budget left after output is reserved.
 /// Unknown provider context stays unknown; callers reject an exhausted budget.
+///
+/// The projected budget keeps an admission margin below the advertised limit.
+/// The heuristic estimator (one token per CJK character, one per four other
+/// characters) systematically undercounts tool declarations, native
+/// tool-call/tool-result JSON, JSON escapes and per-message framing, so a
+/// payload that estimates at the advertised limit still arrives above it: the
+/// production local binding admitted an estimated 155,479 budget tokens where
+/// the engine counted 194,797 input tokens over a 180,000-token ceiling (and
+/// an earlier step 171,808 estimated against 225,806 counted). Every budget
+/// gate therefore sees only this fraction of the remaining context, and the
+/// rest stays headroom the heuristic estimator cannot observe.
+const INPUT_ADMISSION_MARGIN_NUM: u32 = 7;
+const INPUT_ADMISSION_MARGIN_DEN: u32 = 10;
+
+fn admit_context(available: u32) -> u32 {
+    available * INPUT_ADMISSION_MARGIN_NUM / INPUT_ADMISSION_MARGIN_DEN
+}
+
 pub fn input_model_caps(
     capabilities: &ProviderCapabilities,
     reserved_output_tokens: u32,
 ) -> Option<ModelCaps> {
-    capabilities.max_context_tokens.filter(|limit| *limit > 0).map(|max_context| ModelCaps {
-        model_id: capabilities.binding.model().into(),
-        max_context: max_context.saturating_sub(reserved_output_tokens),
-        vision: capabilities.vision.map(|vision| VisionCaps {
-            max_image_context: vision.max_image_context.saturating_sub(reserved_output_tokens),
-            patch_px: vision.patch_px,
-            max_images_per_request: vision.max_images_per_request,
-        }),
+    capabilities.max_context_tokens.filter(|limit| *limit > 0).map(|max_context| {
+        let max_context = admit_context(max_context.saturating_sub(reserved_output_tokens));
+        ModelCaps {
+            model_id: capabilities.binding.model().into(),
+            max_context,
+            vision: capabilities.vision.map(|vision| VisionCaps {
+                // The image envelope is counted from the real patch geometry,
+                // not from the text heuristic, so it keeps the full room.
+                max_image_context: vision.max_image_context.saturating_sub(reserved_output_tokens),
+                patch_px: vision.patch_px,
+                max_images_per_request: vision.max_images_per_request,
+            }),
+        }
     })
 }
 
@@ -2528,7 +2551,7 @@ fn prepare_context_inner(
     // this subject. The compiled sentence stays as the fallback.
     let idle_text = state.idle_perception_with(decisions.idle.as_ref());
     let turn_boundary = if !recovered.is_empty() && state.require_output_end {
-        format!("{FRESH_TURN_BOUNDARY}\n写完可见正文和本轮所有工具调用后，最后单独一行写 {} 表示已经写完。结束行从行首开始，放在代码块和引用之外。", shenko_types::output::TURN_END)
+        format!("{FRESH_TURN_BOUNDARY}\n本轮可见正文的最后一行必须是单独一行 {} ：先写完正文，单独一行给出结束行，再发起本轮的工具调用。同一次回复的正文总是排在工具调用之前，结束行也写在调用之前。结束行从行首开始，放在代码块和引用之外。", shenko_types::output::TURN_END)
     } else {
         FRESH_TURN_BOUNDARY.to_owned()
     };

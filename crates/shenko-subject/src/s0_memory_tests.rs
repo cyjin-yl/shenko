@@ -89,7 +89,9 @@ fn s0_seal_and_web_selection_stay_linear_in_an_image_bearing_plan() {
         .with_broker(handle)
         .with_model_capabilities(Some(shenko_broker::request::ProviderCapabilities {
             binding,
-            max_context_tokens: Some(180_000),
+            // 放行门只看到按安全系数折算后的输入预算；通告值按余量放大后，
+            // 折算结果仍是这里原本假设的 171808 输入预算。
+            max_context_tokens: Some(super::advertised_for(171_808, 8192)),
             vision: Some(shenko_broker::request::ProviderVisionCaps {
                 max_image_context: 180_000,
                 patch_px: 28,
