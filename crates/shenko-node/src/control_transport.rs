@@ -402,15 +402,13 @@ impl Node {
                 // One bounded statement per SHARED lock. Resetting it before
                 // the next keyset page lets a waiting heartbeat writer commit
                 // even when the CAS is too large to scan inside its grace.
-                let mut statement = self
-                    .conn
-                    .prepare_cached(
-                        "SELECT digest FROM objects WHERE digest > ?1 ORDER BY digest LIMIT ?2",
-                    )?;
-                let mut rows = statement.query_map(params![cursor, OBJECT_DIGEST_PAGE_SIZE], |row| {
+                let mut statement = self.conn.prepare(
+                    "SELECT digest FROM objects WHERE digest > ?1 ORDER BY digest LIMIT ?2",
+                )?;
+                let rows = statement.query_map(params![cursor, OBJECT_DIGEST_PAGE_SIZE], |row| {
                     row.get::<_, String>(0)
                 })?;
-                while let Some(digest) = rows.next() {
+                for digest in rows {
                     let digest = digest?;
                     digests.insert(Digest(digest.clone()));
                     cursor = digest;
@@ -1181,40 +1179,57 @@ mod admission_object_tests {
             .busy_timeout(std::time::Duration::from_millis(10))
             .unwrap();
         let callback_writer = Arc::clone(&writer);
-        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let callback_reads = Arc::clone(&reads);
+        let selects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let callback_selects = Arc::clone(&selects);
+        let stepped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let callback_stepped = Arc::clone(&stepped);
+        node.conn
+            .progress_handler(1024, Some(move || {
+                callback_stepped.store(true, std::sync::atomic::Ordering::Relaxed);
+                false
+            }));
         let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let callback_commits = Arc::clone(&commits);
+        let authorizer_stepped = Arc::clone(&stepped);
         node.conn.authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
-            if matches!(
-                context.action,
+            match context.action {
+                rusqlite::hooks::AuthAction::Select => {
+                    callback_selects.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 rusqlite::hooks::AuthAction::Read {
                     table_name: "objects",
-                    column_name: "digest"
+                    column_name: "digest",
+                } => {
+                    // SQLITE_SELECT counts prepared statements, while
+                    // SQLITE_READ can fire more than once per statement.
+                    // The second SELECT is prepared only after the first
+                    // page statement was reset and its SHARED lock dropped.
+                    if callback_selects.load(std::sync::atomic::Ordering::Relaxed) == 2
+                        && callback_commits.load(std::sync::atomic::Ordering::Relaxed) == 0
+                    {
+                        assert!(
+                            authorizer_stepped.load(std::sync::atomic::Ordering::Relaxed),
+                            "the writer ran before the first page was scanned"
+                        );
+                        let writer = callback_writer.lock().unwrap().take().unwrap();
+                        writer
+                            .execute_batch(
+                                "BEGIN IMMEDIATE;
+                                 UPDATE meta SET v='committed' WHERE k='heartbeat-probe';
+                                 COMMIT;",
+                            )
+                            .unwrap();
+                        callback_commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
-            ) {
-                let read = callback_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                // Preparation of the next page happens after the previous
-                // statement was reset, so its SHARED lock is already gone.
-                // A single unpaged SELECT never reaches this commit point.
-                if read == 1 {
-                    let writer = callback_writer.lock().unwrap().take().unwrap();
-                    writer
-                        .execute_batch(
-                            "BEGIN IMMEDIATE;
-                             UPDATE meta SET v='committed' WHERE k='heartbeat-probe';
-                             COMMIT;",
-                        )
-                        .unwrap();
-                    callback_commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
+                _ => {}
             }
             rusqlite::hooks::Authorization::Allow
         }));
 
         let actual = node.object_digests().unwrap();
         assert!(
-            reads.load(std::sync::atomic::Ordering::Relaxed) >= 2,
+            selects.load(std::sync::atomic::Ordering::Relaxed) >= 2,
             "the inventory never exposed a between-page lock boundary"
         );
         assert_eq!(commits.load(std::sync::atomic::Ordering::Relaxed), 1);
