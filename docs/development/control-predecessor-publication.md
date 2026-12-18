@@ -113,9 +113,36 @@ later capture took 1.0 s against 0.47 s, because existing pages are still
 verified on dedup. The full snapshot, closure verification and admission
 transport costs described above are unchanged.
 
+## Delta-scoped admission in control predecessor codec 4
+
+New roots use `store-control-predecessor/4`, `schema_version: 4` and manifest
+schema 17. The root carries the subject head row, the tasks and creator steps
+the action names, and their directly referenced CAS closure. It does not carry
+a whole-store object inventory or an expanded predecessor-proof inventory.
+`touched` declares the exact table/key scope, `optional` freezes the bare-digest
+hints that closure followed, and `direct_target` includes the owned task range
+used by a direct native completion's child-absence proof. Unexpected or
+duplicate rows and missing typed roots are refused. Later publication cannot
+grow the frozen optional-hint set.
+
+Capture and inspection read and verify only the rows and objects in that scope,
+so their work follows the action's read set rather than the Store's object
+history. Archive-wide Root-fact, branch-ancestry and media/memory completeness
+checks remain archive-admission gates; the bounded predecessor retains row
+layout, membership, fingerprint, obligation and directly referenced object
+integrity checks. Recovery receives the same scoped closure and typed task and
+creator dependencies in the sealed admission envelope, without installing rows.
+
+The ordered control-log hash chain still binds each root to the original
+admission. Codecs 1, 2 and 3 keep their original readers and frozen-inventory
+semantics; an archive below schema 17 refuses codec 4 before payload publication.
+The focused regressions are `control_predecessor::tests`,
+`tests/control_predecessor_delta.rs` and the existing predecessor recovery cases
+in `tests/store_roundtrip.rs`.
+
 ## One graph, one child-directory barrier
 
-Only `prepare_control_predecessor_inner` uses the internal graph publisher.
+Only the scoped predecessor builder uses the internal graph publisher.
 The original directory-barrier increment kept its existing snapshot, closure
 validation, row serialization, tree partitioning, codecs and object identities;
 the later codec-2 change is described separately above. Publication does not cache verified

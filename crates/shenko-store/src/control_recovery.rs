@@ -243,7 +243,13 @@ impl Store {
                 original_head: predecessor.head,
             })
         } else {
-            Ok(self.inspect_control_predecessor(&envelope.predecessor_ref, admission)?)
+            // A scoped predecessor proves this action's own read scope, and
+            // the sealed envelope names the typed rows that scope was frozen
+            // from: the same task and creator dependencies the writer used.
+            Ok(self.inspect_control_predecessor_for_recovery(
+                &envelope.predecessor_ref, admission,
+                &envelope.expected_tasks, &envelope.expected_steps,
+            )?)
         }
     }
 

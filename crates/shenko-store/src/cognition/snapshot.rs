@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use rusqlite::{OptionalExtension, TransactionBehavior};
 
 use shenko_types::ids::{EntityId, LedgerSeq};
-use shenko_types::object::{Digest, ObjectRef};
+use shenko_types::object::Digest;
 
 use crate::cognition_archive::{
     CognitionDerivative, CognitionFileDescriptor, CognitionFileOrigin, CognitionGap,
@@ -34,8 +34,6 @@ struct Collected {
     rows: Vec<CognitionRow>,
     derivatives: Vec<CognitionDerivative>,
     objects: Vec<CognitionObjectDescriptor>,
-    declared_roots: Vec<ObjectRef>,
-    external: Vec<Digest>,
     files: Vec<(CognitionFileDescriptor, PathBuf)>,
     file_origins: Vec<CognitionFileOrigin>,
     git_history: Option<CognitionGitDescriptor>,
@@ -219,30 +217,10 @@ impl Store {
         self.export_cognition_owned(options, publication, permit, None)
     }
 
-    pub(crate) fn export_cognition_for_control(
-        &self,
-        options: &CognitionSnapshotOptions,
-    ) -> Result<(CognitionExport, Vec<ObjectRef>, Vec<Digest>)> {
-        let publication = Arc::new(crate::timing::measure("snapshot.cas_publication_wait", || {
-            self.ledger.acquire_cas_publication()
-        })?);
-        self.export_cognition_owned_with_roots(options, publication, None, None)
-    }
-
     fn export_cognition_owned(&self, options: &CognitionSnapshotOptions,
         publication: Arc<crate::roots::CasWriteLease>,
         permit: Option<&shenko_types::installation::InstallationPermit>,
         gate: Option<&crate::roots::ClosureGate<'_>>) -> Result<CognitionExport> {
-        Ok(self.export_cognition_owned_with_roots(options, publication, permit, gate)?.0)
-    }
-
-    fn export_cognition_owned_with_roots(
-        &self,
-        options: &CognitionSnapshotOptions,
-        publication: Arc<crate::roots::CasWriteLease>,
-        permit: Option<&shenko_types::installation::InstallationPermit>,
-        gate: Option<&crate::roots::ClosureGate<'_>>,
-    ) -> Result<(CognitionExport, Vec<ObjectRef>, Vec<Digest>)> {
         let collected = self.collect_snapshot(options, true, true, permit, gate)?;
         let fingerprint = fingerprint_of(&collected);
         let source_snapshot_seq = collected
@@ -274,17 +252,13 @@ impl Store {
         };
         crate::cognition_archive::validate_manifest_schema(&manifest)?;
         if let Some(gate) = gate { gate.check_cancelled()?; }
-        Ok((
-            CognitionExport {
-                manifest,
-                cas: Arc::clone(&self.cas),
-                files: collected.files,
-                git_bundle: collected.git_bundle,
-                _publication: publication,
-            },
-            collected.declared_roots,
-            collected.external,
-        ))
+        Ok(CognitionExport {
+            manifest,
+            cas: Arc::clone(&self.cas),
+            files: collected.files,
+            git_bundle: collected.git_bundle,
+            _publication: publication,
+        })
     }
 
     /// Write the recovery snapshot as a streamable archive.
@@ -385,7 +359,7 @@ impl Store {
             crate::timing::measure("snapshot.rows", || self.snapshot_rows(allocate_order, options.local_boundary_preserved, permit, gate))?;
         let historical_epoch = options.historical_controller_epoch;
         let historical_commit_seq = options.historical_commit_seq;
-        let (roots, declared_roots, external, missing_external) =
+        let (roots, _declared_roots, _external, missing_external) =
             self.cognition_object_roots_detailed_filtered(&rows, |row| {
                 historical_epoch.is_none_or(|epoch| !historical_control_row(
                     row, epoch, historical_commit_seq,
@@ -489,8 +463,6 @@ impl Store {
             rows,
             derivatives,
             objects,
-            declared_roots,
-            external,
             files,
             file_origins,
             git_history,
@@ -645,7 +617,7 @@ fn fingerprint_of(collected: &Collected) -> Digest {
     )
 }
 
-pub(super) fn fingerprint_of_manifest(manifest: &CognitionManifest) -> Digest {
+pub(crate) fn fingerprint_of_manifest(manifest: &CognitionManifest) -> Digest {
     fingerprint_parts(
         &manifest.rows,
         &manifest.objects,

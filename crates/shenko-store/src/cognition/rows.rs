@@ -3,7 +3,7 @@
 //! The column order and key encoding are archive contracts. These helpers use
 //! the caller's transaction; they never publish a commit of their own.
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, ensure};
 use rusqlite::types::ValueRef;
 use rusqlite::{OptionalExtension, Transaction, params};
 
@@ -18,7 +18,7 @@ use super::db;
 
 /// How a replicated row is treated on import.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum RowKind {
+pub(crate) enum RowKind {
     /// The row is replicated as it is stored.
     Verbatim,
     /// A task. Imported work is parked on the receiving store.
@@ -51,20 +51,20 @@ pub(super) enum RowKind {
 }
 
 /// One replicated table.
-pub(super) struct TableSpec {
-    pub(super) name: &'static str,
+pub(crate) struct TableSpec {
+    pub(crate) name: &'static str,
     /// Primary key columns.
-    pub(super) key: &'static [&'static str],
+    pub(crate) key: &'static [&'static str],
     /// Replicated columns, in a fixed order.
-    pub(super) columns: &'static [&'static str],
+    pub(crate) columns: &'static [&'static str],
     /// Column the importing store owns; it receives the local commit seq.
-    pub(super) local_seq: Option<&'static str>,
-    pub(super) kind: RowKind,
+    pub(crate) local_seq: Option<&'static str>,
+    pub(crate) kind: RowKind,
 }
 
 /// The replicated tables, in the order the rows must be applied: a row may
 /// only reference a row that already exists.
-pub(super) const TABLES: &[TableSpec] = &[
+pub(crate) const TABLES: &[TableSpec] = &[
     TableSpec {
         name: "identity_profiles",
         key: &["agent_id", "revision"],
@@ -1210,7 +1210,7 @@ pub(super) const TABLES: &[TableSpec] = &[
     },
 ];
 
-pub(super) fn spec_for(table: &str) -> Option<&'static TableSpec> {
+pub(crate) fn spec_for(table: &str) -> Option<&'static TableSpec> {
     TABLES.iter().find(|spec| spec.name == table)
 }
 
@@ -1372,40 +1372,73 @@ pub(super) fn read_table(conn: &rusqlite::Connection, spec: &TableSpec) -> Resul
     let columns = spec.columns.join(", ");
     // Root applications are append-only, including a relay's local entries.
     let order = if spec.name == "cognitive_root_applications" { "id".into() } else { spec.key.join(", ") };
-    let sql = format!(
-        "SELECT {columns} FROM {table} ORDER BY {order}",
-        table = spec.name
-    );
-    let key_indices: Vec<Option<usize>> = spec
-        .key
-        .iter()
-        .map(|name| spec.columns.iter().position(|column| column == name))
-        .collect();
-    let mut stmt = conn.prepare_cached(&sql).map_err(db)?;
+    let mut statement = conn
+        .prepare_cached(&format!("SELECT {columns} FROM {table} ORDER BY {order}", table = spec.name))
+        .map_err(db)?;
+    let key_indices = key_indices(spec);
     let mut rows: Vec<CognitionRow> = Vec::new();
-    let mut cursor = stmt.query([]).map_err(db)?;
+    let mut cursor = statement.query([]).map_err(db)?;
     while let Some(row) = cursor.next().map_err(db)? {
-        let mut values: Vec<(String, Option<String>)> = Vec::with_capacity(spec.columns.len());
-        for index in 0..spec.columns.len() {
-            values.push((spec.columns[index].to_string(), column_text(row, index)?));
-        }
-        let mut key = String::new();
-        for (i, key_index) in key_indices.iter().enumerate() {
-            if i != 0 {
-                key.push('\u{1f}');
-            }
-            if let Some(val) = key_index.and_then(|idx| values[idx].1.as_deref()) {
-                key.push_str(val);
-            }
-        }
-        rows.push(CognitionRow {
-            table: spec.name.to_string(),
-            key,
-            values,
-        });
+        rows.push(row_value(row, spec, &key_indices)?);
     }
     Ok(rows)
 }
+
+/// Read only the rows of one replicated table whose primary keys are named,
+/// in the caller's snapshot. An absent key contributes no row, so a caller
+/// that requires a row's presence checks the returned set itself.
+///
+/// Each key is one point query against the table's primary key, so a bounded
+/// key set reads its rows without scanning the table's whole history.
+pub(crate) fn read_table_keys(
+    conn: &rusqlite::Connection,
+    spec: &TableSpec,
+    keys: &[String],
+) -> Result<Vec<CognitionRow>> {
+    if keys.is_empty() { return Ok(Vec::new()); }
+    let columns = spec.columns.join(", ");
+    let predicate = spec.key.iter().map(|name| format!("{name}=?")).collect::<Vec<_>>().join(" AND ");
+    let mut statement = conn
+        .prepare_cached(&format!("SELECT {columns} FROM {table} WHERE {predicate}", table = spec.name))
+        .map_err(db)?;
+    let key_indices = key_indices(spec);
+    let mut rows: Vec<CognitionRow> = Vec::new();
+    for key in keys {
+        let parts: Vec<&str> = key.split('\u{1f}').collect();
+        ensure!(parts.len() == spec.key.len(), "cognition primary key mismatch for {}", spec.name);
+        let bound: Vec<&dyn rusqlite::ToSql> =
+            parts.iter().map(|part| part as &dyn rusqlite::ToSql).collect();
+        let mut cursor = statement.query(bound.as_slice()).map_err(db)?;
+        while let Some(row) = cursor.next().map_err(db)? {
+            rows.push(row_value(row, spec, &key_indices)?);
+        }
+    }
+    Ok(rows)
+}
+
+fn key_indices(spec: &TableSpec) -> Vec<Option<usize>> {
+    spec.key
+        .iter()
+        .map(|name| spec.columns.iter().position(|column| column == name))
+        .collect()
+}
+
+/// The stored row with the caller's table layout and joined primary key.
+fn row_value(row: &rusqlite::Row<'_>, spec: &TableSpec, key_indices: &[Option<usize>]) -> Result<CognitionRow> {
+    let mut values: Vec<(String, Option<String>)> = Vec::with_capacity(spec.columns.len());
+    for index in 0..spec.columns.len() {
+        values.push((spec.columns[index].to_string(), column_text(row, index)?));
+    }
+    let mut key = String::new();
+    for (i, key_index) in key_indices.iter().enumerate() {
+        if i != 0 { key.push('\u{1f}'); }
+        if let Some(val) = key_index.and_then(|idx| values[idx].1.as_deref()) {
+            key.push_str(val);
+        }
+    }
+    Ok(CognitionRow { table: spec.name.to_string(), key, values })
+}
+
 
 pub(super) fn read_derivatives(conn: &rusqlite::Connection) -> Result<Vec<CognitionDerivative>> {
     let mut stmt = conn

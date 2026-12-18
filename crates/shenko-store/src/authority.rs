@@ -400,6 +400,18 @@ impl Drop for AuthorityReservation {
     }
 }
 
+/// One admission object's payload, verified at the moment it is produced.
+fn read_admission_object(
+    cas: &crate::cas::ContentStore,
+    reference: shenko_types::object::ObjectRef,
+) -> anyhow::Result<shenko_types::authority::CommitAdmissionObject> {
+    let bytes = cas.read_object(&reference.digest)?;
+    anyhow::ensure!(bytes.len() as u64 == reference.bytes
+        && shenko_types::object::Digest::blake3(&bytes) == reference.digest,
+        "admission CAS object does not match its declared identity");
+    Ok(shenko_types::authority::CommitAdmissionObject { reference, bytes })
+}
+
 impl Store {
     /// Attach the real source before starting any decision/dispatch consumers.
     /// The durable marker survives reopen; absent adapters subsequently fail
@@ -483,12 +495,14 @@ impl Store {
         let publication = self.ledger.acquire_cas_publication()?;
         position.aliases.sort(); position.aliases.dedup();
         position.reads.sort(); position.reads.dedup();
-        let snapshot_tasks = position.expected_tasks.iter().chain(&position.snapshot_tasks).cloned().collect::<Vec<_>>();
         let deferred = position.arm_request_id.and_then(|_| self.ledger.authority.deferred_arm.read().clone());
         let predecessor_ref = match deferred.as_ref().map(|arm| arm.predecessor.clone()).or(prepared_predecessor) {
             Some(reference) => reference,
+                // A scoped predecessor freezes exactly this action's typed read
+                // dependencies. Rows the boundary itself rechecks stay out of
+                // it: the declared scope is the read set, not the whole Store.
             None => self.prepare_control_predecessor_for_admission(
-                head, &snapshot_tasks, &position.expected_steps)?,
+                    head, &position.expected_tasks, &position.expected_steps)?,
         };
         let payload_ref = self.cas.seal_object(&serde_json::to_vec(&serde_json::json!({
             "schema_version": 1, "kind": "store.control_admission", "head": head,
@@ -674,16 +688,50 @@ impl Store {
         self.admission_objects_excluding(root, &std::collections::HashSet::new())
     }
 
-    /// The same verified closure, without the objects whose bytes the
-    /// receiver already holds. A control action's closure includes the whole
-    /// cognition snapshot, so carrying every byte held all of it in memory
-    /// on each action. The whole closure is still read and verified here.
-    pub fn admission_objects_excluding(
-        &self, root: &shenko_types::object::ObjectRef, held: &std::collections::HashSet<shenko_types::object::Digest>,
-    ) -> anyhow::Result<Vec<shenko_types::authority::CommitAdmissionObject>> {
-        let (objects, missing) = self.collect_closure_with_bytes(std::slice::from_ref(root), held)?;
+    /// The objects of one admission closure the receiver does not hold.
+    ///
+    /// A receiver answers "which of these do you already have" with one point
+    /// lookup per object, so no admission scans the receiver's whole object
+    /// table to decide what must travel, and the closure itself spans only
+    /// this action's read scope.
+    pub fn admission_missing_objects(
+        &self, root: &shenko_types::object::ObjectRef,
+    ) -> anyhow::Result<Vec<shenko_types::object::Digest>> {
+        let (references, missing) = self.collect_closure_references(std::slice::from_ref(root))?;
         anyhow::ensure!(missing.is_empty(), "admission CAS closure is incomplete");
-        Ok(objects)
+        Ok(references.into_iter().map(|reference| reference.digest).collect())
+    }
+
+    /// The verified closure, streamed one object at a time.
+    ///
+    /// Every shipped object is read and length/digest verified at the moment
+    /// it is produced, and nothing retains a second copy of the closure in
+    /// memory: an admission's transport cost follows its own read scope, not
+    /// the size of the object library.
+    pub fn stream_admission_objects<'a>(
+        &'a self,
+        root: &'a shenko_types::object::ObjectRef,
+        held: &'a std::collections::HashSet<shenko_types::object::Digest>,
+    ) -> anyhow::Result<
+        impl Iterator<Item = anyhow::Result<shenko_types::authority::CommitAdmissionObject>> + 'a,
+    > {
+        let (references, missing) = self.collect_closure_references(std::slice::from_ref(root))?;
+        anyhow::ensure!(missing.is_empty(), "admission CAS closure is incomplete");
+        Ok(references.into_iter().filter_map(move |reference| {
+            if held.contains(&reference.digest) { return None; }
+            Some(read_admission_object(&self.cas, reference))
+        }))
+    }
+
+    /// The same verified closure, without the objects whose bytes the
+    /// receiver already holds. The closure spans this action's read scope, so
+    /// the unheld bytes are that scope's transport cost; a point-lookup probe
+    /// decides which ones travel.
+    pub fn admission_objects_excluding(
+        &self, root: &shenko_types::object::ObjectRef,
+        held: &std::collections::HashSet<shenko_types::object::Digest>,
+    ) -> anyhow::Result<Vec<shenko_types::authority::CommitAdmissionObject>> {
+        self.stream_admission_objects(root, held)?.collect()
     }
 
     /// Streaming verification of an admission closure when the caller only

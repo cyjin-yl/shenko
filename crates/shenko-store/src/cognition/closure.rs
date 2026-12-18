@@ -9,7 +9,6 @@ use std::sync::OnceLock;
 
 use anyhow::Result;
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
-use shenko_types::authority::CommitAdmissionObject;
 use shenko_types::object::{Digest, ObjectRef, SchemaRef};
 
 use crate::cognition_archive::{
@@ -23,6 +22,9 @@ pub(crate) struct VerifiedInventoryClosure {
     pub(crate) objects: Vec<CognitionObjectDescriptor>,
     pub(crate) missing: Vec<Digest>,
     pub(crate) verified: VerifiedObjectMap,
+    /// Every optional bare hint the traversal followed, so a caller can
+    /// freeze the set a scope proved.
+    pub(crate) optional: HashSet<Digest>,
 }
 
 impl Store {
@@ -107,45 +109,6 @@ impl Store {
         self.collect_closure_inner(roots, usize::MAX, u64::MAX, None, gate)
     }
 
-    /// Single-pass verified CAS closure that also retains each verified
-    /// object's bytes for admission transport, avoiding a second full disk
-    /// read and BLAKE3 pass over the closure. Objects in `held` are verified
-    /// but left out of the result.
-    pub(crate) fn collect_closure_with_bytes(
-        &self,
-        roots: &[ObjectRef],
-        held: &HashSet<Digest>,
-    ) -> Result<(Vec<CommitAdmissionObject>, Vec<Digest>)> {
-        let mut objects: BTreeMap<Digest, ((bool, bool), CognitionObjectDescriptor)> = BTreeMap::new();
-        let mut verified_bytes: HashMap<Digest, Vec<u8>> = HashMap::new();
-        let closure = crate::roots::object_closure_with_bytes(
-            &self.cas,
-            roots.to_vec(),
-            &mut verified_bytes,
-            held,
-            |object, required| record_verified_descriptor(&mut objects, object, required),
-        );
-        let mut out = Vec::with_capacity(objects.len());
-        for (_, (_, object)) in objects {
-            if held.contains(&object.digest) { continue; }
-            let Some(bytes) = verified_bytes.remove(&object.digest) else {
-                anyhow::bail!("admission CAS object bytes missing after verification");
-            };
-            out.push(CommitAdmissionObject {
-                reference: ObjectRef {
-                    digest: object.digest,
-                    bytes: object.bytes,
-                    media_type: object.media_type,
-                    store_namespace: object.store_namespace,
-                    locator: String::new(),
-                    codec: object.codec,
-                },
-                bytes,
-            });
-        }
-        Ok((out, closure.missing.into_iter().collect()))
-    }
-
     /// Apply finite transport budgets to the same schema-aware closure.
     pub(crate) fn collect_closure_bounded(
         &self,
@@ -172,18 +135,66 @@ impl Store {
     ) -> Result<VerifiedInventoryClosure> {
         let mut objects: BTreeMap<Digest, ((bool, bool), CognitionObjectDescriptor)> = BTreeMap::new();
         let mut verified_map: VerifiedObjectMap = HashMap::new();
+        let mut traversed: HashSet<Digest> = HashSet::new();
         let closure = crate::roots::object_closure_with_inventory_verified(
             &self.cas,
             roots.to_vec(),
             inventory,
             &mut verified_map,
+            &mut traversed,
             |object, required| record_verified_descriptor(&mut objects, object, required),
         );
         Ok(VerifiedInventoryClosure {
             objects: objects.into_values().map(|(_, object)| object).collect(),
             missing: closure.missing.into_iter().collect(),
             verified: verified_map,
+            optional: traversed,
         })
+    }
+
+    /// The same single-pass verified closure for a root set that is itself
+    /// the whole read scope: there is no frozen inventory to restrict
+    /// optional bare hints, because the action's declared rows are the scope.
+    pub(crate) fn collect_closure_verified(
+        &self,
+        roots: &[ObjectRef],
+        optional: Option<&BTreeSet<Digest>>,
+    ) -> Result<VerifiedInventoryClosure> {
+        let mut objects: BTreeMap<Digest, ((bool, bool), CognitionObjectDescriptor)> = BTreeMap::new();
+        let mut verified_map: VerifiedObjectMap = HashMap::new();
+        let mut traversed: HashSet<Digest> = HashSet::new();
+        let closure = crate::roots::object_closure_verified(
+            &self.cas,
+            roots.to_vec(),
+            optional,
+            &mut verified_map,
+            &mut traversed,
+            |object, required| record_verified_descriptor(&mut objects, object, required),
+        );
+        Ok(VerifiedInventoryClosure {
+            objects: objects.into_values().map(|(_, object)| object).collect(),
+            missing: closure.missing.into_iter().collect(),
+            verified: verified_map,
+            optional: traversed,
+        })
+    }
+
+    /// Every object the closure of `roots` reaches, in first-visit order,
+    /// with its declared reference but without its payload bytes.
+    ///
+    /// Each object is still read and hashed once by the shared traversal, so
+    /// this is an inventory of verified objects rather than a list of claims;
+    /// it only declines to retain the payload for the caller.
+    pub(crate) fn collect_closure_references(
+        &self,
+        roots: &[ObjectRef],
+    ) -> Result<(Vec<ObjectRef>, Vec<Digest>)> {
+        let mut order: Vec<ObjectRef> = Vec::new();
+        let mut seen: HashSet<Digest> = HashSet::new();
+        let closure = crate::roots::object_closure_with(&self.cas, roots.to_vec(), |object, _| {
+            if seen.insert(object.digest.clone()) { order.push(object.clone()); }
+        });
+        Ok((order, closure.missing.into_iter().collect()))
     }
 
     fn collect_closure_inner(

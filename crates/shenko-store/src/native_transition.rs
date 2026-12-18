@@ -672,11 +672,21 @@ impl Store {
         if let Some(prepared) = self.prepared_transition(action_id, &input_digest)? {
             return Ok(prepared);
         }
-        let predecessor_ref = self.prepare_control_predecessor_for_admission(
-            head,
-            &position.expected_tasks,
-            &position.expected_steps,
-        )?;
+        // A direct completion proves the absence of ordinary owned children of
+        // its target, so those owned task rows are part of its read scope.
+        let predecessor_ref = match &evidence_fact {
+            Some(_) => self.prepare_control_predecessor_for_direct_native(
+                head,
+                &position.expected_tasks,
+                &position.expected_steps,
+                plan.task.task_id,
+            )?,
+            None => self.prepare_control_predecessor_for_admission(
+                head,
+                &position.expected_tasks,
+                &position.expected_steps,
+            )?,
+        };
         let authority = self.reserve_authority()?.with_read_conditions(
             position.expected_tasks.clone(),
             position.expected_steps.clone(),
