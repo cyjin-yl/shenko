@@ -338,6 +338,18 @@ impl StoreHistory {
     fn item(&self, event: StoredSessionEvent) -> Result<HistoryItem, StorageError> {
         let seq = u64::try_from(event.seq)
             .map_err(|_| StorageError(format!("event {} has negative seq", event.event_id)))?;
+        if event.event_type == "runtime_error" {
+            let text = runtime_error_projection(&event.data);
+            let tokens = (self.count)(&text);
+            return Ok(HistoryItem {
+                native_tool: None,
+                assistant_request: None,
+                at: ItemRef { seq, event_id: event.event_id },
+                kind: ItemKind::Other { event_type: event.event_type, role: event.role },
+                text,
+                tokens,
+            });
+        }
         let payload = serde_json::from_str::<Payload>(&event.data)
             .unwrap_or_else(|_| Payload { text: event.data.clone(), ..Payload::default() });
         // A newer payload shape is not guessed at with this reader: keep the
@@ -404,6 +416,33 @@ impl StoreHistory {
             tokens,
         })
     }
+}
+
+/// A retry journal is evidence for the subject, not an unbounded copy of its
+/// own failure loop in every later request. Keep the stable identity, kind,
+/// step, digest and a bounded latest message; the committed raw row remains
+/// available through the history tools. Consecutive facts are folded again by
+/// the subject projection, so even their count cannot grow the live tail.
+fn runtime_error_projection(data: &str) -> String {
+    const MESSAGE_CHARS: usize = 160;
+    let value: serde_json::Value = serde_json::from_str(data).unwrap_or(serde_json::Value::Null);
+    let field = |key: &str| value.get(key).and_then(serde_json::Value::as_str).unwrap_or("unknown");
+    let kind = field("kind");
+    let digest = field("error_digest");
+    let occurred_at = field("occurred_at");
+    let step_no = value.get("step_no").and_then(serde_json::Value::as_u64);
+    let message = field("message");
+    let mut bounded = String::new();
+    for (index, c) in message.chars().enumerate() {
+        if index == MESSAGE_CHARS {
+            bounded.push_str("… [message truncated; read the raw runtime_error event]");
+            break;
+        }
+        bounded.push(c);
+    }
+    format!(
+        "[runtime_error kind={kind} step={step_no:?} occurred_at={occurred_at} digest={digest}]\n{bounded}"
+    )
 }
 
 fn subject_status(id: EntityId, facts: &shenko_store::intents::SubjectCallEvidence) -> CallStatus {

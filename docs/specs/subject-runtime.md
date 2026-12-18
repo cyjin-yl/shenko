@@ -380,7 +380,18 @@ image charge. A correction retains the complete rejected assistant text and
 canonical feedback, every earlier correction turn, original selected events,
 system/persona/provider, tools/options and `max_tokens`. The correction tail has
 message positions and a content digest; it is not assigned invented raw-event
-sequence numbers. The policy budget first reserves this immutable material.
+sequence numbers. The policy budget first reserves this immutable material:
+whenever the sealed payload exceeds the admitted context, the capacity handed to
+a strategy is that reservation's remainder from the first attempt on, because
+only the compressible history can leave. An additional round — an adopted
+window that still leaves the payload oversized — tightens proportionally to the
+rendered history and the room left, at most twice; a proportional shrink on the
+first attempt would deny the mandatory keeps a strategy cannot compress.
+The subject's own consecutive `runtime_error` rows remain immutable raw facts,
+but their context projection carries one bounded observation with the raw seq
+range and latest diagnostic. History tools still address every original row, so
+retry growth cannot reproduce the same failure payload once per attempt or
+hide the evidence needed for recovery.
 
 有本轮入选输入时，主体在原始消息、历史和 prepared contributions 之后封存一条运行时消息，标明输入已经呈现完毕。模型自行决定正文和控制行，正式 parser 仍只处理模型的原始输出。该边界计入输入预算，纠错沿用父请求中的原文。旧 seal 的 `fresh_turn_boundary` 缺省为 `false`。空闲续想沿用已有 `cap.idle-perception` 观察。
 

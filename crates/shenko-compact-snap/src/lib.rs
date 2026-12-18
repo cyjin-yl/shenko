@@ -38,7 +38,8 @@ pub struct SnapConfig {
     /// Text rows (16px each) per frame.
     pub rows_per_frame: u32,
     /// Above this share of glyph-less characters in any one record, the frame
-    /// is unreadable.
+    /// is unreadable even after escaping: the record would be read back as
+    /// mostly markers instead of text.
     pub max_unrenderable_ratio: f32,
     /// Smallest image-request limit at which the strategy is fully available.
     pub min_image_context: u32,
@@ -54,7 +55,7 @@ impl Default for SnapConfig {
             max_tool_args_chars: 500,
             columns: 160,
             rows_per_frame: 64,
-            max_unrenderable_ratio: 0.02,
+            max_unrenderable_ratio: 0.5,
             min_image_context: 8192,
         }
     }
@@ -145,7 +146,13 @@ impl SnapCompact {
     }
 
     /// OMP Archive.text equivalent: one bounded, normalized line per event.
-    fn archive_text(&self, items: &[HistoryItem], truncated: &mut u64) -> String {
+    ///
+    /// A character the frame font has no glyph for is replaced by its
+    /// explicit ASCII marker (`[U+1F449]`) and counted in `substituted`: the
+    /// frame stays legible and names what it could not draw, so a few emoji
+    /// in an old record never make the record unreadable. Only a record that
+    /// is *mostly* glyph-less is refused, by the per-record ratio in `flush`.
+    fn archive_text(&self, items: &[HistoryItem], truncated: &mut u64, substituted: &mut u64) -> String {
         let mut out = String::new();
         for item in items {
             let (label, limit) = match &item.kind {
@@ -164,11 +171,17 @@ impl SnapCompact {
                 }
                 ItemKind::Other { event_type, role } => (format!("{event_type} (role={role})"), usize::MAX),
             };
-            let normalized: String = item
-                .text
-                .chars()
-                .map(|c| if c == '\n' || !c.is_control() { c } else { ' ' })
-                .collect();
+            let mut normalized = String::new();
+            for c in item.text.chars() {
+                if c == '\n' || (!c.is_control() && render::has_glyph(c)) {
+                    normalized.push(c);
+                } else if !c.is_control() {
+                    *substituted += 1;
+                    normalized.push_str(&render::escape(c));
+                } else {
+                    normalized.push(' ');
+                }
+            }
             let total = normalized.chars().count();
             out.push_str(&format!("[#{} {label}] ", item.at.seq));
             if total > limit {
@@ -268,7 +281,10 @@ impl ContextPolicy for SnapCompact {
             let archived: Vec<HistoryItem> = span.iter().map(|&i| items[i].clone()).collect();
             let (from, to) = (items[first].at.seq, items[last].at.seq);
             // Judged per record: long tool output must not dilute an unreadable
-            // user message below the threshold.
+            // user message below the threshold. Every glyph-less character
+            // below the threshold is escaped by `archive_text`, so the frame
+            // stays legible; above it the record is mostly markers and is
+            // refused instead of shipped as if readable.
             for item in &archived {
                 let total = item.text.chars().filter(|c| !c.is_whitespace()).count().max(1);
                 let missing = item.text.chars().filter(|&c| !c.is_whitespace() && !render::has_glyph(c)).count();
@@ -279,9 +295,13 @@ impl ContextPolicy for SnapCompact {
                     )));
                 }
             }
-            let text = self.archive_text(&archived, &mut cost.truncated_chars);
+            let mut substituted = 0;
+            let text = self.archive_text(&archived, &mut cost.truncated_chars, &mut substituted);
             let frames = render::render(&text, self.config.columns, self.config.rows_per_frame);
             cost.unrenderable_chars += frames.unrenderable;
+            // Glyph-less characters replaced by explicit markers: the frame
+            // names what it could not draw instead of boxing it silently.
+            cost.unrenderable_chars += substituted;
             let note = format!(
                 "[seq {from}..={to} shown as {} rendered frame(s): a lossy derivative of bounded text, not the raw record; read raw events by seq or event id through the history tools]",
                 frames.pngs.len()

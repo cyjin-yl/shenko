@@ -2,6 +2,7 @@
 use super::{SubjectLoopState, execute_step};
 use crate::inbox::Inbox;
 use anyhow::Context as _;
+use shenko_context_policy::HistorySource;
 use shenko_kernel::hooks::{
     HOOK_SCHEMA_VERSION, HookEntry, HookFailurePolicy, HookHandler, HookPayload, HookPointContract,
     HookPointId, HookRegistry, HookResult, HookSpec, STANDARD_HOOK_POINT_MAJOR,
@@ -1789,9 +1790,14 @@ async fn contribution_final_budget_rejects_underreported_body_before_s0() -> any
     let step_id = subject.step.step_id;
     let (registry, scope, item) = prepared_contribution_text(&mut subject, &"界".repeat(8192));
     let result = super::run_subject_loop(subject, tokio_util::sync::CancellationToken::new()).await;
+    // The declared contribution is immutable material that alone exceeds the
+    // admitted input budget, so no policy window could make the request fit:
+    // the capacity refusal names it instead of reporting a missing policy.
+    let error = result.err().expect("the contribution alone exhausts the context");
     assert!(
-        matches!(&result, Err(ShenkoError::ContextPoliciesMissing { projected, available, .. })
-            if *projected > admitted.max_context && *available == admitted.max_context)
+        matches!(&error, ShenkoError::Conflict(message)
+            if message.contains("immutable input budget") && message.contains(&admitted.max_context.to_string())),
+        "{error:?}"
     );
     let (_, step) = store.load_subject(agent).unwrap();
     assert_eq!(step.state, SubjectStepState::Planned);
@@ -2332,10 +2338,14 @@ fn retained_calibrated_budget_over_limit_blocks_dispatch() -> anyhow::Result<()>
     let error = crate::context_projection::prepare_context(&mut subject, &[])
         .err()
         .expect("calibrated over-budget retention must be rejected");
+    // The immutable material of this request (the compiled prompt and tool
+    // envelope) already exceeds the admitted input budget, so no policy window
+    // could make the calibrated payload fit: the capacity refusal names the
+    // material and the budget instead of reporting a missing policy.
     assert!(
-        matches!(error, ShenkoError::ContextPoliciesMissing { projected, available, policy_revision }
-        if projected > 693 && available == 693
-            && Some(policy_revision) == subject.context_registry.revision_if_empty())
+        matches!(&error, ShenkoError::Conflict(message)
+            if message.contains("immutable input budget") && message.contains("693")),
+        "{error:?}"
     );
     assert_eq!(subject.step.state, SubjectStepState::Planned);
     assert_eq!(subject.step.active_request_id, None);
@@ -2885,13 +2895,17 @@ async fn oversized_fresh_batch_stays_pending_across_reopen() -> anyhow::Result<(
         source: "batch-fixture".into(), created_at: chrono::Utc::now(),
     }).collect();
     let cancel = tokio_util::sync::CancellationToken::new();
-    // The whole fresh batch must remain verbatim, even after compaction.
-    // Wait for preparation without adding unrelated events to move its source.
+    // The whole fresh batch is immutable material that alone exceeds the
+    // admitted input budget, so the request is refused before any strategy is
+    // asked for a window; the pending inputs stay verbatim either way.
+    let error = execute_step(1, &events, &mut subject, &cancel)
+        .await
+        .err()
+        .expect("the immutable fresh batch exhausts the context");
     assert!(
-        execute_step(1, &events, &mut subject, &cancel)
-            .await
-            .unwrap()
-            .is_none()
+        matches!(&error, ShenkoError::Conflict(message)
+            if message.contains("immutable input budget")),
+        "{error:?}"
     );
     let error = execute_step(1, &[], &mut subject, &cancel)
         .await
@@ -3368,7 +3382,10 @@ async fn recompaction_reserves_immutable_input_and_seals_after_second_preparatio
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     let observed_caps = context_caps.lock().unwrap();
     assert_eq!(observed_caps.len(), 2);
-    assert_eq!(observed_caps[0], 8192 - 64);
+    assert!(
+        observed_caps[0] < 8192 - 64,
+        "the first attempt already reserves the immutable material: {observed_caps:?}"
+    );
     assert!(
         observed_caps[1] < observed_caps[0],
         "re-compaction must shrink history capacity after immutable reservation: {observed_caps:?}"
@@ -9388,4 +9405,480 @@ async fn input_budget_keeps_the_admission_margin() {
     let admitted = crate::context_projection::input_model_caps(&capabilities, 8_192).unwrap();
     assert_eq!(admitted.max_context, 120_265);
     drop((dir, agent));
+}
+
+/// The production shape of item 309: a system event, 15 unfinished call units,
+/// ordinary chat around them, one old message carrying two non-BMP emoji and a
+/// growing `runtime_error` tail, against the admitted input budget of the
+/// refused attempts (16,574 tokens).
+///
+/// Returns the identity and seq of the old emoji message (production seq 333).
+fn production_shape_history(
+    store: &Arc<Store>,
+    subject: &SubjectLoopState,
+    runtime_errors: usize,
+) -> (EntityId, u64) {
+    // 2 of 82 non-whitespace characters have no frame glyph, as in seq 333.
+    let emoji_record = format!("@{} {}👉👈{}", "3914024488", "旧".repeat(34), "新".repeat(35));
+    assert_eq!(emoji_record.chars().filter(|c| !c.is_whitespace()).count(), 82);
+    let mut emoji_identity = None;
+    store
+        .append_subject_raw_fact(
+            &subject.head,
+            EntityId::new(),
+            "system",
+            &serde_json::json!({"v":1,"text":"生产系统事件：主体运行规则与角色定义".repeat(2)}),
+        )
+        .unwrap();
+    for call in 0..15 {
+        store
+            .append_subject_raw_fact(
+                &subject.head,
+                EntityId::new(),
+                "tool_call",
+                &serde_json::json!({"v":1,"call_id":format!("ssh-{call}"),"tool":"ssh",
+                    "args_ref":format!("ledger://call/ssh-{call}"),
+                    "text":"ssh host deploy check ".repeat(70)}),
+            )
+            .unwrap();
+        let stored = store
+            .append_subject_raw_fact(
+                &subject.head,
+                EntityId::new(),
+                "user",
+                &serde_json::json!({"v":1,"text": if call == 5 {
+                    format!("转发自群聊的最新消息 {emoji_record}")
+                } else {
+                    format!("old chat message {call}")
+                }}),
+            )
+            .unwrap();
+        if call == 5 {
+            emoji_identity = Some((stored.event_id, u64::try_from(stored.seq).unwrap()));
+        }
+    }
+    // 714 committed entries carrying 89,515 estimated tokens before the retry
+    // loop appends anything: the production window shape from item 309.
+    for n in 0..341 {
+        store
+            .append_subject_raw_fact(
+                &subject.head,
+                EntityId::new(),
+                "user",
+                &serde_json::json!({"v":1,"text":format!("old message {n} {}", "x".repeat(450))}),
+            )
+            .unwrap();
+        store
+            .append_subject_raw_fact(
+                &subject.head,
+                EntityId::new(),
+                "assistant",
+                &serde_json::json!({"v":1,"text":format!("old answer {n} {}", "y".repeat(450))}),
+            )
+            .unwrap();
+    }
+    let mut source_tokens = shenko_context_policy::estimate_tokens(
+        &"生产系统事件：主体运行规则与角色定义".repeat(2),
+    );
+    for call in 0..15 {
+        source_tokens = source_tokens.saturating_add(shenko_context_policy::estimate_tokens(
+            &"ssh host deploy check ".repeat(70),
+        ));
+        source_tokens = source_tokens.saturating_add(shenko_context_policy::estimate_tokens(
+            &if call == 5 {
+                format!("转发自群聊的最新消息 {emoji_record}")
+            } else {
+                format!("old chat message {call}")
+            },
+        ));
+    }
+    for n in 0..341 {
+        source_tokens = source_tokens.saturating_add(shenko_context_policy::estimate_tokens(
+            &format!("old message {n} {}", "x".repeat(450)),
+        ));
+        source_tokens = source_tokens.saturating_add(shenko_context_policy::estimate_tokens(
+            &format!("old answer {n} {}", "y".repeat(450)),
+        ));
+    }
+    assert!(source_tokens < 89_515, "fixture leaves room for its final entry");
+    store
+        .append_subject_raw_fact(
+            &subject.head,
+            EntityId::new(),
+            "assistant",
+            &serde_json::json!({"v":1,"text":"x".repeat((89_515 - source_tokens) as usize * 4)}),
+        )
+        .unwrap();
+    let history = shenko_context_policy::StoreHistory::new(
+        store.clone(),
+        EntityId(subject.head.branch_id.0),
+        Arc::new(shenko_context_policy::estimate_tokens),
+    );
+    let leaf = history.leaf_seq().unwrap().unwrap();
+    let items = history.read_range(0, leaf).unwrap();
+    assert_eq!(items.len(), 714);
+    assert_eq!(items.iter().map(|item| item.tokens).sum::<u32>(), 89_515);
+    for n in 0..runtime_errors {
+        store
+            .append_subject_raw_fact(
+                &subject.head,
+                EntityId::new(),
+                "runtime_error",
+                &serde_json::json!({"v":1,"kind":"subject_loop","source_module":"recovery_tests",
+                    "message":format!(
+                        "context preparation refused: no installed context policy produced a usable window (attempt {n}) {}",
+                        "z".repeat(700)
+                    ),
+                    "step_no":1,"error_digest":format!("digest-{n}"),"occurred_at":"2026-12-19T00:00:00Z"}),
+            )
+            .unwrap();
+    }
+    emoji_identity.expect("the production shape carries the old emoji message")
+}
+
+/// The subject's own refusal facts, as the production loop wrote them every
+/// ~31 seconds while no context policy produced a usable window.
+fn append_runtime_errors(store: &Store, subject: &SubjectLoopState, from: usize, to: usize) {
+    for n in from..to {
+        store
+            .append_subject_raw_fact(
+                &subject.head,
+                EntityId::new(),
+                "runtime_error",
+                &serde_json::json!({"v":1,"kind":"subject_loop","source_module":"recovery_tests",
+                    "message":format!(
+                        "context preparation refused: no installed context policy produced a usable window (attempt {n}) {}",
+                        "z".repeat(700)
+                    ),
+                    "step_no":1,"error_digest":format!("digest-{n}"),"occurred_at":"2026-12-19T00:00:00Z"}),
+            )
+            .unwrap();
+    }
+}
+
+/// Records the capacity each preparation attempt was offered, then delegates to
+/// the real budget compact: the offered capacity is the subject's decision, the
+/// window is the strategy's.
+struct OfferedCapacityPolicy {
+    inner: shenko_compact_budget::BudgetCompact,
+    offered: Arc<std::sync::Mutex<Vec<u32>>>,
+}
+
+impl OfferedCapacityPolicy {
+    fn new() -> (Arc<Self>, Arc<std::sync::Mutex<Vec<u32>>>) {
+        let offered = Arc::new(std::sync::Mutex::new(Vec::new()));
+        (
+            Arc::new(Self {
+                inner: shenko_compact_budget::BudgetCompact::new(
+                    shenko_compact_budget::BudgetConfig::default(),
+                ),
+                offered: Arc::clone(&offered),
+            }),
+            offered,
+        )
+    }
+}
+
+impl shenko_context_policy::ContextPolicy for OfferedCapacityPolicy {
+    fn manifest(&self) -> shenko_context_policy::PolicyManifest {
+        self.inner.manifest()
+    }
+    fn availability(
+        &self,
+        caps: &shenko_context_policy::ModelCaps,
+    ) -> shenko_context_policy::Availability {
+        self.inner.availability(caps)
+    }
+    fn should_compact(&self, trigger: &shenko_context_policy::TriggerInput<'_>) -> bool {
+        self.inner.should_compact(trigger)
+    }
+    fn prepare(
+        &self,
+        input: &shenko_context_policy::ContextInput<'_>,
+    ) -> Result<shenko_context_policy::PreparedWindow, shenko_context_policy::PolicyError> {
+        self.offered.lock().unwrap().push(input.caps.max_context);
+        self.inner.prepare(input)
+    }
+}
+
+/// A subject whose store already carries `runtime_errors` refusal facts and
+/// whose history is the production shape, with an observing budget policy.
+fn production_shape_subject(
+    store: Arc<Store>,
+    agent: EntityId,
+    runtime_errors: usize,
+    append_history: bool,
+) -> anyhow::Result<(SubjectLoopState, Arc<std::sync::Mutex<Vec<u32>>>)> {
+    let (offline, handle) = shenko_broker::broker::Broker::offline().unwrap();
+    let capabilities = shenko_broker::request::ProviderCapabilities {
+        binding: handle.binding().clone(),
+        max_context_tokens: Some(advertised_for(16_574, 64)),
+        vision: None,
+    };
+    drop(offline);
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle)
+        .with_model_capabilities(Some(capabilities));
+    subject.max_tokens = Some(64);
+    if append_history {
+        production_shape_history(&store, &subject, runtime_errors);
+    }
+    let (policy, offered) = OfferedCapacityPolicy::new();
+    subject.context_registry.install(policy).unwrap();
+    Ok((subject, offered))
+}
+
+async fn seal_prepared_step(
+    subject: &mut SubjectLoopState,
+    events: &[shenko_types::inbox::InboxEvent],
+) -> anyhow::Result<()> {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    // The broker is closed on purpose: the sealed S0 is the proof, and the
+    // dispatch that follows it reports the missing provider.
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while subject.step.input_plan_ref.is_none() {
+            match execute_step(1, events, subject, &cancel).await {
+                Ok(_) => {}
+                Err(_) if subject.step.input_plan_ref.is_some() => break,
+                other => anyhow::bail!("unexpected step outcome: {other:?}"),
+            }
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
+/// What the sealed step proves about one production-shape request.
+struct ProductionSeal {
+    trigger: u32,
+    budget: u32,
+    payload: String,
+    unfinished_calls: usize,
+    raw_runtime_errors: usize,
+}
+
+async fn seal_production_shape(
+    runtime_errors: usize,
+    events: &[shenko_types::inbox::InboxEvent],
+) -> anyhow::Result<(Arc<std::sync::Mutex<Vec<u32>>>, ProductionSeal)> {
+    let (_dir, store, agent) = fixture();
+    let (mut subject, offered) =
+        production_shape_subject(store.clone(), agent, runtime_errors, true)?;
+    seal_prepared_step(&mut subject, events).await?;
+    let sealed = super::frozen_input(&store, &subject.step).unwrap();
+    let raw_runtime_errors = store.recent_runtime_errors(agent, 1_000)?.len();
+    // A usable window was selected at the production shape instead of a
+    // refusal loop: the step sealed with a compacted selection.
+    assert!(
+        matches!(
+            sealed.context.selection,
+            crate::context_projection::ContextSelection::Compacted { .. }
+        ),
+        "the step sealed with a compacted selection instead of refusing"
+    );
+    assert!(
+        sealed.context.budget_input_tokens.unwrap() <= 16_574,
+        "the sealed payload fits the admitted budget: {}",
+        sealed.context.budget_input_tokens.unwrap()
+    );
+    Ok((
+        offered,
+        ProductionSeal {
+            trigger: sealed.context.trigger_budget_input_tokens.unwrap(),
+            budget: sealed.context.budget_input_tokens.unwrap(),
+            payload: serde_json::to_string(&sealed.payload).unwrap(),
+            unfinished_calls: sealed.context.unfinished_call_ids.len(),
+            raw_runtime_errors,
+        },
+    ))
+}
+
+#[tokio::test]
+async fn production_shape_first_attempt_gets_the_room_and_a_usable_window() -> anyhow::Result<()> {
+    let (offered, sealed) = seal_production_shape(12, &[]).await?;
+    assert_eq!(sealed.unfinished_calls, 15, "every unfinished call is carried whole");
+    let payload = &sealed.payload;
+    assert!(
+        payload.contains("no installed context policy produced a usable window (attempt 11)"),
+        "the subject's own runtime_error tail is charged as part of the request"
+    );
+    assert!(
+        payload.contains("is outside this window"),
+        "the replaceable middle, the old emoji message included, is pointed at instead of dropped"
+    );
+    // The first oversized attempt offered the room the immutable material
+    // leaves, not the whole admitted context: offering the whole context is
+    // the production failure, because the sealed payload cannot fit it.
+    let offered = offered.lock().unwrap();
+    assert!(!offered.is_empty(), "at least one strategy attempt was made");
+    assert!(
+        offered[0] < 16_574,
+        "the first attempt reserves the immutable material: offered {} of the admitted 16574: {offered:?}",
+        offered[0]
+    );
+    assert!(
+        offered.windows(2).all(|pair| pair[0] >= pair[1]),
+        "the offered room never grows across rounds: {offered:?}"
+    );
+    Ok(())
+}
+
+/// The subject's own refusal facts are records of its raw session: they are
+/// charged into the very request they describe, and whatever stays outside the
+/// window — fresh input, the live tail after an adopted window — is charged
+/// inside the reservation that hands a strategy its capacity.
+#[tokio::test]
+async fn the_runtime_error_facts_are_charged_into_the_request() -> anyhow::Result<()> {
+    let (quiet_offered, quiet) = seal_production_shape(0, &[]).await?;
+    let (_noisy_offered, noisy) = seal_production_shape(24, &[]).await?;
+    let (with_input_offered, with_input) = seal_production_shape(0, &[
+        message(&format!("本轮新输入 {}", "z".repeat(800))),
+    ])
+    .await?;
+    assert!(quiet.budget <= 16_574, "the quiet request fits the admitted budget");
+    assert!(noisy.budget <= 16_574, "the refusal tail does not break the seal");
+    assert!(with_input.budget <= 16_574, "a large fresh input still seals");
+    assert!(
+        noisy.trigger > quiet.trigger,
+        "the refusal facts are charged into the request before compaction: {} vs {}",
+        quiet.trigger, noisy.trigger
+    );
+    assert!(
+        noisy.payload.contains("no installed context policy produced a usable window (attempt 23)"),
+        "the bounded projection retains the latest refusal fact"
+    );
+    assert!(
+        noisy.payload.contains("24 consecutive runtime_error facts"),
+        "the retry tail is folded instead of copied once per failed attempt"
+    );
+    assert_eq!(noisy.raw_runtime_errors, 24, "the raw failure facts are preserved");
+    assert!(
+        !quiet.payload.contains("no installed context policy produced a usable window"),
+        "the quiet request has no such facts"
+    );
+    let quiet = quiet_offered.lock().unwrap();
+    let with_input = with_input_offered.lock().unwrap();
+    assert!(!quiet.is_empty() && !with_input.is_empty());
+    assert!(
+        with_input[0] < quiet[0],
+        "the fresh input is charged inside the reservation: {quiet:?} vs {with_input:?}"
+    );
+    // Facts inside the compressible history are the strategy's to shrink, so
+    // they do not enter the reservation itself; the facts that arrive after an
+    // adopted window are its live tail and do. The sealed request carries all
+    // of them either way, which is what the budgets above show.
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_runtime_error_growth_cannot_expand_the_live_tail_without_bound() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let (mut subject, offered) = production_shape_subject(store.clone(), agent, 12, true)?;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    assert!(
+        execute_step(1, &[], &mut subject, &cancel).await?.is_none(),
+        "the first oversized attempt starts preparation without sealing"
+    );
+    append_runtime_errors(&store, &subject, 12, 36);
+    seal_prepared_step(&mut subject, &[]).await?;
+    let sealed = super::frozen_input(&store, &subject.step)?;
+    assert!(sealed.context.budget_input_tokens.unwrap() <= 16_574);
+    let payload = serde_json::to_string(&sealed.payload)?;
+    assert!(
+        payload.contains("36 consecutive runtime_error facts"),
+        "the adopted window folds the original and newly appended retry facts: {payload}"
+    );
+    assert_eq!(store.recent_runtime_errors(agent, 1_000)?.len(), 36);
+    let offered = offered.lock().unwrap();
+    assert!(!offered.is_empty());
+    assert!(offered[0] <= 16_574, "retry growth does not grow the offered room: {offered:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_starved_capacity_refuses_exactly_as_production_reported_it() -> anyhow::Result<()> {
+    let registry = shenko_context_policy::PolicyRegistry::new();
+    registry
+        .install(Arc::new(shenko_compact_budget::BudgetCompact::new(
+            shenko_compact_budget::BudgetConfig::default(),
+        )))
+        .unwrap();
+    // The production mandatory window: a system prefix, 15 unfinished call
+    // units and range pointers, about 53k tokens of material no strategy may
+    // compress.
+    let history = shenko_context_policy::MemoryHistory::new();
+    history.append(shenko_context_policy::ItemKind::System, "system prompt", 100);
+    for call in 0..15 {
+        history.append(
+            shenko_context_policy::ItemKind::ToolCall {
+                call_id: format!("ssh-{call}"),
+                tool: "ssh".into(),
+                args_ref: format!("ledger://call/ssh-{call}"),
+                status: shenko_context_policy::CallStatus::Unknown,
+            },
+            "ssh host deploy".repeat(350),
+            3_500,
+        );
+        history.append(
+            shenko_context_policy::ItemKind::User,
+            if call == 5 {
+                format!("转发自群聊的最新消息 @3914024488 👉👈")
+            } else {
+                format!("old chat message {call}")
+            },
+            120,
+        );
+    }
+    for n in 0..40 {
+        history.append(shenko_context_policy::ItemKind::User, format!("old message {n}"), 200);
+        history.append(
+            shenko_context_policy::ItemKind::Assistant { cancelled: false },
+            format!("old answer {n}"),
+            200,
+        );
+    }
+    let used: u32 = history.snapshot().iter().map(|item| item.tokens).sum();
+    let starved = shenko_context_policy::ModelCaps {
+        model_id: "text-only".into(),
+        max_context: 16_574,
+        vision: None,
+    };
+    let refused = registry.prepare(&history, &starved, used).unwrap_err();
+    let attempts = refused.attempts();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].policy, "budget-compact");
+    let mandated = match &attempts[0].outcome {
+        Err(shenko_context_policy::PolicyError::OverBudget { window, limit }) => {
+            assert_eq!(*limit, 16_574, "the refused attempts were given exactly this capacity");
+            *window
+        }
+        other => panic!("expected the production OverBudget refusal, got {other:?}"),
+    };
+    // The system prefix (100), the 15 unfinished call units (15 x 3,500) and
+    // one pointer per dropped run of units.
+    assert!(mandated >= 100 + 15 * 3_500, "the mandatory keeps: {mandated}");
+    assert!(
+        mandated < 100 + 15 * 3_500 + 1_000,
+        "only range pointers are added to the mandatory keeps: {mandated}"
+    );
+    assert!(mandated > 16_574, "the mandatory keeps exceed the starved capacity: {mandated}");
+
+    // With the room the immutable material leaves, the same history produces a
+    // usable window: the mandatory keeps plus the small tail budget.
+    let room = mandated + 1_000;
+    let caps = shenko_context_policy::ModelCaps {
+        model_id: "text-only".into(),
+        max_context: room,
+        vision: None,
+    };
+    let (prepared, attempts) = registry.prepare(&history, &caps, used).unwrap();
+    assert_eq!(prepared.policy.id, "budget-compact", "attempts: {attempts:?}");
+    assert!(prepared.cost.window_tokens <= room, "the window fits the room it was offered");
+    assert!(prepared.cost.window_tokens >= mandated, "the mandatory keeps are carried");
+    assert_eq!(prepared.carried_calls.len(), 15);
+    let committed = registry.commit(prepared, &history).unwrap();
+    assert_eq!(committed.cost.open_calls, 15);
+    Ok(())
 }
