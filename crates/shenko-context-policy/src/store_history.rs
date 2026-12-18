@@ -424,12 +424,15 @@ impl StoreHistory {
 /// available through the history tools. Consecutive facts are folded again by
 /// the subject projection, so even their count cannot grow the live tail.
 fn runtime_error_projection(data: &str) -> String {
+    const KIND_CHARS: usize = 64;
+    const DIGEST_CHARS: usize = 128;
+    const OCCURRED_AT_CHARS: usize = 64;
     const MESSAGE_CHARS: usize = 160;
     let value: serde_json::Value = serde_json::from_str(data).unwrap_or(serde_json::Value::Null);
     let field = |key: &str| value.get(key).and_then(serde_json::Value::as_str).unwrap_or("unknown");
-    let kind = field("kind");
-    let digest = field("error_digest");
-    let occurred_at = field("occurred_at");
+    let kind: String = field("kind").chars().take(KIND_CHARS).collect();
+    let digest: String = field("error_digest").chars().take(DIGEST_CHARS).collect();
+    let occurred_at: String = field("occurred_at").chars().take(OCCURRED_AT_CHARS).collect();
     let step_no = value.get("step_no").and_then(serde_json::Value::as_u64);
     let message = field("message");
     let mut bounded = String::new();

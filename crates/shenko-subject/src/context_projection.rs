@@ -2721,16 +2721,16 @@ fn fold_runtime_error_facts(projection: Vec<Projected>) -> Vec<Projected> {
     let mut errors = Vec::<HistoryItem>::new();
     let flush = |folded: &mut Vec<Projected>, errors: &mut Vec<HistoryItem>| {
         let Some(first) = errors.first() else { return };
-        let last = errors.last().expect("nonempty runtime-error run");
-        let mut item = first.clone();
+        let Some(last) = errors.last() else { return };
+        let item = first.clone();
         if errors.len() == 1 {
             folded.push(Projected::Event(item));
         } else {
-            item.text = format!(
+            let text = format!(
                 "[{} consecutive runtime_error facts, seq {}..={}; raw rows remain readable through history tools; latest fact follows]\n{}",
                 errors.len(), first.at.seq, last.at.seq, last.text
             );
-            folded.push(Projected::Event(item));
+            folded.push(Projected::Note { from: first.at.seq, to: last.at.seq, text });
         }
         errors.clear();
     };

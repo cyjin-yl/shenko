@@ -172,11 +172,12 @@ impl SnapCompact {
                 ItemKind::Other { event_type, role } => (format!("{event_type} (role={role})"), usize::MAX),
             };
             let mut normalized = String::new();
+            let mut substituted_positions = Vec::new();
             for c in item.text.chars() {
                 if c == '\n' || (!c.is_control() && render::has_glyph(c)) {
                     normalized.push(c);
                 } else if !c.is_control() {
-                    *substituted += 1;
+                    substituted_positions.push(normalized.chars().count());
                     normalized.push_str(&render::escape(c));
                 } else {
                     normalized.push(' ');
@@ -184,6 +185,8 @@ impl SnapCompact {
             }
             let total = normalized.chars().count();
             out.push_str(&format!("[#{} {label}] ", item.at.seq));
+            let kept = total.min(limit);
+            *substituted += substituted_positions.iter().take_while(|position| **position < kept).count() as u64;
             if total > limit {
                 out.extend(normalized.chars().take(limit));
                 out.push_str(&format!(" …[{} chars truncated]", total - limit));

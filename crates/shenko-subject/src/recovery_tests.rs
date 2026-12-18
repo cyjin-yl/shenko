@@ -1793,7 +1793,9 @@ async fn contribution_final_budget_rejects_underreported_body_before_s0() -> any
     // The declared contribution is immutable material that alone exceeds the
     // admitted input budget, so no policy window could make the request fit:
     // the capacity refusal names it instead of reporting a missing policy.
-    let error = result.err().expect("the contribution alone exhausts the context");
+    let error = result
+        .err()
+        .context("the contribution alone exhausts the context")?;
     assert!(
         matches!(&error, ShenkoError::Conflict(message)
             if message.contains("immutable input budget") && message.contains(&admitted.max_context.to_string())),
@@ -9845,7 +9847,10 @@ async fn a_starved_capacity_refuses_exactly_as_production_reported_it() -> anyho
         max_context: 16_574,
         vision: None,
     };
-    let refused = registry.prepare(&history, &starved, used).unwrap_err();
+    let refused = match registry.prepare(&history, &starved, used) {
+        Ok(_) => anyhow::bail!("the starved mandatory window unexpectedly fit"),
+        Err(error) => error,
+    };
     let attempts = refused.attempts();
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0].policy, "budget-compact");

@@ -162,6 +162,23 @@ fn raw_items(history: &dyn HistorySource) -> Result<Vec<HistoryItem>, StorageErr
     }
 }
 
+/// Tokens of raw events that arrived after a candidate read the history.
+///
+/// They are outside the candidate window and must be included in the atomic
+/// adoption bound. The subject may also charge them in its full-payload
+/// reservation, but that does not make it safe for this public registry API to
+/// commit a window whose own material plus the live tail already exceeds the
+/// candidate's request limit.
+fn tail_tokens(history: &dyn HistorySource, leaf: u64) -> Result<u32, StorageError> {
+    let Some(current) = history.leaf_seq()? else {
+        return Ok(0);
+    };
+    if current <= leaf {
+        return Ok(0);
+    }
+    Ok(history.read_range(leaf + 1, current)?.iter().map(|item| item.tokens).sum())
+}
+
 #[derive(Default)]
 pub struct PolicyRegistry {
     state: Mutex<RegistryState>,
@@ -848,11 +865,16 @@ impl PolicyRegistry {
             self.drop_candidate(&candidate, PreparationOutcome::Stale, detail.clone());
             return Err(CommitError::LeafAhead { prepared: candidate.binding.leaf_seq, leaf });
         }
-        // Capacity under the exact profile the candidate was prepared for.
+        // Capacity under the exact profile the candidate was prepared for,
+        // including raw events that arrived after the candidate's leaf. The
+        // subject separately reserves immutable material before preparation;
+        // this check is the registry's atomic public API guarantee and does
+        // not commit a candidate that already exceeds its own request limit.
         let window: u32 = candidate.window.entries.iter().map(WindowEntry::tokens).sum();
+        let total = window.saturating_add(tail_tokens(history, candidate.binding.leaf_seq)?);
         let limit = candidate.request_limit();
-        if window > limit {
-            let detail = format!("prepared window of {window} tokens exceeds the {limit}-token limit");
+        if total > limit {
+            let detail = format!("materialized window of {total} tokens exceeds the {limit}-token limit");
             self.drop_candidate(&candidate, PreparationOutcome::Refused, detail);
             return Ok(None);
         }
