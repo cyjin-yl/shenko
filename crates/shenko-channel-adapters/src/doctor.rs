@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::common::{PlatformHttp, endpoint_provenance, redact_transport_error};
+use crate::common::{
+    PlatformHttp, endpoint_provenance, ensure_tls_provider, redact_transport_error,
+};
 use crate::feishu::auth::{AuthError, TenantAuth};
 use crate::feishu::events::FEISHU_CHANNEL_ID;
 use crate::ilink::api::{ILinkApi, ILinkError};
@@ -225,6 +227,7 @@ async fn probe_qq_gateway_hello(
 ) -> DoctorCheck {
     let endpoint = endpoint_provenance(gateway_url);
     let outcome = tokio::time::timeout(timeout, async {
+        ensure_tls_provider();
         let (mut socket, _) = tokio_tungstenite::connect_async(gateway_url)
             .await
             .map_err(|error| (DoctorStatus::Unknown, redact_transport_error(&error.to_string())))?;

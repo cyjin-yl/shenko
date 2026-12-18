@@ -32,7 +32,10 @@ use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
-use crate::common::{HealthState, ReplyContext, ReplyContextCache, endpoint_provenance, integer_field};
+use crate::common::{
+    HealthState, ReplyContext, ReplyContextCache, endpoint_provenance, ensure_tls_provider,
+    integer_field,
+};
 use crate::ingress::SharedAdapterIngress;
 
 use super::api::QqOfficialApi;
@@ -190,6 +193,7 @@ impl QqGatewaySession {
             .await
             .map_err(|error| GatewayError::Unavailable(error.to_string()))?;
         tracing::info!(gateway=%endpoint_provenance(&gateway), "qq official gateway connecting");
+        ensure_tls_provider();
         let (mut socket, _) = tokio_tungstenite::connect_async(&gateway)
             .await
             .map_err(|error| GatewayError::Transport(error.to_string()))?;
