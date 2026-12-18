@@ -263,10 +263,11 @@ impl QqOfficialApi {
         if let Some(url) = &self.config.gateway_url {
             return Ok(url.clone());
         }
-        let token = self.access_token().await?;
+        let authorization = self.authorization().await?;
         for path in ["/gateway", "/gateway/bot"] {
             let url = format!("{}{path}", self.config.api_base());
-            let answer = self.http.get(&url, Some(&token)).await;
+            let headers = [("Authorization".to_string(), authorization.clone())];
+            let answer = self.http.get_with_headers(&url, &headers).await;
             if let PlatformAnswer::Answered { body, .. } = answer {
                 if let Some(gateway) = text_field(&body, "url") {
                     return Ok(gateway);
