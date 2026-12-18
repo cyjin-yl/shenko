@@ -56,7 +56,7 @@ use shenko_types::channel::{
     ChannelEnvelope, ChannelReplyTarget, ChannelSegment,
 };
 
-use crate::common::{endpoint_provenance, redact_transport_error};
+use crate::common::{endpoint_provenance, ensure_tls_provider, redact_transport_error};
 
 /// The environment variable that carries the bot token.
 pub const TOKEN_ENV: &str = "SHENKO_DISCORD_LIVE_BOT_TOKEN";
@@ -1489,6 +1489,7 @@ impl GatewayProbe {
             Ok(wait) => wait,
             Err(error) => return Err(Box::new((facts, error))),
         };
+        ensure_tls_provider();
         let (mut socket, _) = match tokio::time::timeout(
             wait,
             tokio_tungstenite::connect_async(url.as_str()),

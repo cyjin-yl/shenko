@@ -422,6 +422,16 @@ impl PlatformHttp {
     }
 }
 
+/// Install a process-wide rustls crypto provider if none is installed yet.
+///
+/// The dependency graph enables both `ring` (through `reqwest`) and
+/// `aws-lc-rs` (through `tokio-tungstenite`'s rustls roots feature), so rustls
+/// refuses to pick one on its own and panics on the first `wss://` connect
+/// unless a provider is installed. Idempotent: a second call is a no-op.
+pub fn ensure_tls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// Strip anything that could carry a credential out of a transport error.
 ///
 /// `reqwest` embeds the URL in its error display, and a platform URL may

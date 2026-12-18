@@ -15,7 +15,7 @@ use serde_json::Value;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
-use crate::common::{HealthState, ReplyContextCache};
+use crate::common::{HealthState, ReplyContextCache, ensure_tls_provider};
 use crate::ingress::SharedAdapterIngress;
 
 use super::auth::TenantAuth;
@@ -115,6 +115,7 @@ impl FeishuMonitor {
             .header("Authorization", format!("Bearer {token}"))
             .body(())
             .map_err(|error| MonitorError::Transport(format!("request build failed: {error}")))?;
+        ensure_tls_provider();
         let (mut socket, _) = tokio_tungstenite::connect_async(request)
             .await
             .map_err(|error| MonitorError::Transport(error.to_string()))?;

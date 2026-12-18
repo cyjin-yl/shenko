@@ -17,6 +17,7 @@ tokio-util = { workspace = true }
 # wss:// endpoints. tokio-tungstenite's default features carry no TLS backend,
 # so the already-locked rustls roots feature is enabled here explicitly.
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 futures = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
