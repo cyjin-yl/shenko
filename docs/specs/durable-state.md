@@ -198,6 +198,15 @@ An archive below schema 16 that carries a codec-3 root is refused, and older
 readers refuse the schema-16 manifest before payload publication. Codec 2 and
 codec 1 roots keep their readers and meaning.
 
+Schema 17 additionally admits `store-control-predecessor/4`. Codec 4 freezes
+only the action's declared head, task and creator rows, their direct CAS
+closure, the optional bare hints that closure followed and any direct
+completion's owned-task range. It carries no whole-store object inventory;
+capture, admission transport and recovery verify the scoped closure rather
+than the full object graph. The control-log hash chain still orders the root,
+and codecs 1–3 retain their original readers. Archive-wide completeness gates
+remain mandatory for archive admission.
+
 另一条开发历史曾以 schema 16 写入 T1 codec 8/9 的发布读见证。读取时保留两种历史格式各自的含义。新写入的 schema 17 同时支持分页 predecessor 和发布读见证，允许两者出现在同一归档。
 
 **Membership is declared, not assumed.** Every archive carries the list of

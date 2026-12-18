@@ -390,6 +390,31 @@ impl Node {
         Ok(())
     }
 
+    /// Which of these named digests the Node CAS already holds. Each stored
+    /// object was verified when it was stored and the Node CAS has no
+    /// delete/update path, so a sender may leave those bytes out of a later
+    /// admission. The probe is one point lookup per digest: an admission
+    /// never scans the Node's whole object table to learn this.
+    pub fn held_object_digests(
+        &self, digests: &[Digest],
+    ) -> Result<std::collections::HashSet<Digest>> {
+        let mut held = std::collections::HashSet::new();
+        if digests.is_empty() { return Ok(held); }
+        let chunk = 400;
+        for page in digests.chunks(chunk) {
+            let placeholders = vec!["?"; page.len()].join(",");
+            let mut statement = self.conn.prepare(&format!(
+                "SELECT digest FROM objects WHERE digest IN ({placeholders})"
+            ))?;
+            let names: Vec<&str> = page.iter().map(|digest| digest.0.as_str()).collect();
+            let params: Vec<&dyn rusqlite::ToSql> =
+                names.iter().map(|name| name as &dyn rusqlite::ToSql).collect();
+            let rows = statement.query_map(params.as_slice(), |row| row.get::<_, String>(0))?;
+            for digest in rows { held.insert(Digest(digest?)); }
+        }
+        Ok(held)
+    }
+
     /// Every digest the Node CAS holds. Each was verified when it was
     /// stored, and the Node CAS has no delete/update path, so a sender may
     /// leave these bytes out of a later admission.

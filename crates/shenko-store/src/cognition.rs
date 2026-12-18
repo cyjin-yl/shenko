@@ -63,7 +63,7 @@ use shenko_types::object::Digest;
 use crate::cas::ContentStore;
 use crate::cognition_archive::{CognitionFileDescriptor, CognitionGap, CognitionManifest};
 
-mod admission;
+pub(crate) mod admission;
 mod closure;
 mod files;
 mod import;
@@ -72,16 +72,18 @@ mod memory;
 mod peers;
 mod reconcile;
 mod root_facts;
-mod rows;
-mod snapshot;
+pub(crate) mod rows;
+pub(crate) mod snapshot;
 pub(crate) use snapshot::FingerprintMemo;
 mod tasks;
 
-pub(crate) use closure::{
+pub(crate) use closure::{VerifiedObjectMap,
     collect_object_references, collect_references_from_json_slice,
     collect_references_from_json_stream, declared_text_object_roots, is_json_reference, raw_codec,
 };
+pub(crate) use admission::local_fact_classes;
 pub(crate) use rows::archive_rows;
+pub(crate) use snapshot::fingerprint_of_manifest;
 
 /// Local bookkeeping of the replication exchange, plus the declared recovery
 /// source facts. Bookkeeping never enters the fingerprint: recording an

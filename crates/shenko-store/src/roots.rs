@@ -648,31 +648,6 @@ pub(crate) fn object_closure_with(
     object_closure_visit(cas, roots, &mut budget, ClosureVisitOptions::default(), on_verified)
 }
 
-/// Single-pass verified closure that retains verified raw bytes for callers
-/// (such as `Store::admission_objects`) that must ship verified objects
-/// without reading and BLAKE3-hashing the closure a second time. Every object
-/// is still verified; bytes of an object in `held` are not retained.
-pub(crate) fn object_closure_with_bytes(
-    cas: &ContentStore,
-    roots: Vec<ObjectRef>,
-    bytes_out: &mut HashMap<Digest, Vec<u8>>,
-    held: &HashSet<Digest>,
-    on_verified: impl FnMut(&ObjectRef, bool),
-) -> RootObjects {
-    let mut budget = ClosureBudget::default();
-    object_closure_visit(
-        cas,
-        roots,
-        &mut budget,
-        ClosureVisitOptions {
-            bytes_out: Some(bytes_out),
-            bytes_held: Some(held),
-            ..Default::default()
-        },
-        on_verified,
-    )
-}
-
 /// Rebuild a frozen inventory without promoting a later-arriving bare digest
 /// hint into an old snapshot. Typed ObjectRefs and schema-required children
 /// still traverse and verify normally, even when absent from this inventory.
@@ -697,6 +672,7 @@ pub(crate) fn object_closure_with_inventory_verified(
     roots: Vec<ObjectRef>,
     inventory: &BTreeSet<Digest>,
     verified_out: &mut HashMap<Digest, (u64, u8)>,
+    optional_out: &mut HashSet<Digest>,
     on_verified: impl FnMut(&ObjectRef, bool),
 ) -> RootObjects {
     object_closure_visit(
@@ -706,6 +682,33 @@ pub(crate) fn object_closure_with_inventory_verified(
         ClosureVisitOptions {
             optional_inventory: Some(inventory),
             verified_out: Some(verified_out),
+            optional_out: Some(optional_out),
+            ..Default::default()
+        },
+        on_verified,
+    )
+}
+
+/// The verified closure of these roots, retaining each verified object's
+/// `(bytes, expansion)` pair and every optional bare hint it traversed.
+/// An allowlist freezes which of those hints a scope proved: a publication
+/// that arrives after the seal cannot grow an already frozen scope.
+pub(crate) fn object_closure_verified(
+    cas: &ContentStore,
+    roots: Vec<ObjectRef>,
+    optional_inventory: Option<&BTreeSet<Digest>>,
+    verified_out: &mut HashMap<Digest, (u64, u8)>,
+    optional_out: &mut HashSet<Digest>,
+    on_verified: impl FnMut(&ObjectRef, bool),
+) -> RootObjects {
+    object_closure_visit(
+        cas,
+        roots,
+        &mut ClosureBudget::default(),
+        ClosureVisitOptions {
+            optional_inventory,
+            verified_out: Some(verified_out),
+            optional_out: Some(optional_out),
             ..Default::default()
         },
         on_verified,
@@ -955,11 +958,8 @@ struct ClosureVisitOptions<'a> {
     predecessors: Option<&'a BTreeSet<shenko_types::native_evidence::NativeEvidenceObjectIdentity>>,
     exact_aliases: bool,
     optional_inventory: Option<&'a BTreeSet<Digest>>,
+    optional_out: Option<&'a mut HashSet<Digest>>,
     verified_out: Option<&'a mut HashMap<Digest, (u64, u8)>>,
-    bytes_out: Option<&'a mut HashMap<Digest, Vec<u8>>>,
-    /// Objects whose bytes the caller already has elsewhere: still verified,
-    /// never retained in `bytes_out`.
-    bytes_held: Option<&'a HashSet<Digest>>,
 }
 
 fn object_closure_visit(
@@ -973,11 +973,9 @@ fn object_closure_visit(
         predecessors,
         exact_aliases,
         optional_inventory,
+        mut optional_out,
         verified_out,
-        mut bytes_out,
-        bytes_held,
     } = options;
-    let held = |digest: &Digest| bytes_held.is_some_and(|held| held.contains(digest));
     let mut out = RootObjects::default();
     if !exact_aliases && !budget.queue(roots.len()) { return out; }
     let started = Instant::now();
@@ -1023,39 +1021,26 @@ fn object_closure_visit(
             continue;
         }
         if expansion == 0 {
-            if let Some(retained) = bytes_out.as_deref_mut().filter(|_| !held(&object.digest)) {
-                let bytes = match cas.read_object(&object.digest) {
-                    Ok(bytes) if bytes.len() as u64 == object.bytes
-                        && Digest::blake3(&bytes) == object.digest => bytes,
-                    _ => {
-                        out.missing.insert(object.digest);
-                        continue;
-                    }
-                };
-                retained.entry(object.digest.clone()).or_insert(bytes);
+            // Opaque artifacts may be large: verify through the existing
+            // streaming reader instead of allocating their full contents.
+            let valid = if budget.gate.cancel.is_none() && budget.gate.budget.is_none() {
+                cas.verified_object_path(&object).is_ok()
             } else {
-                // Opaque artifacts may be large: verify through the existing
-                // streaming reader instead of allocating their full contents.
-                let valid = if budget.gate.cancel.is_none() && budget.gate.budget.is_none() {
-                    cas.verified_object_path(&object).is_ok()
-                } else {
-                    stream_object(cas, &object, budget, started, None)
-                };
-                if !valid {
-                    if budget.stopped.is_some() { break; }
-                    out.missing.insert(object.digest);
-                    continue;
-                }
+                stream_object(cas, &object, budget, started, None)
+            };
+            if !valid {
+                if budget.stopped.is_some() { break; }
+                out.missing.insert(object.digest);
+                continue;
             }
             on_verified(&object, false);
             out.digests.insert(object.digest.clone());
             verified.insert(object.digest, (object.bytes, 0));
             continue;
         }
-        let retaining = bytes_out.is_some() && !held(&object.digest);
         let mut nested = Vec::new();
         let mut external = Vec::new();
-        let bytes = if expansion == 1 && !retaining {
+        let bytes = if expansion == 1 {
             if !stream_object(cas, &object, budget, started, Some((&mut nested, &mut external))) {
                 if budget.stopped.is_some() { break; }
                 out.missing.insert(object.digest);
@@ -1082,9 +1067,6 @@ fn object_closure_visit(
             let already_json = if exact_aliases { entry.1 & 1 != 0 } else { entry.1 != 0 };
             entry.1 |= 1;
             if !already_json {
-                if retaining {
-                    crate::cognition::collect_references_from_json_slice(&bytes, &mut nested, &mut external);
-                }
                 if dedup_queue {
                     for child in nested {
                         let child_exp = expansion_of(&child);
@@ -1103,6 +1085,9 @@ fn object_closure_visit(
                             continue;
                         }
                         if let Some(child) = bare_object(cas, &digest) {
+                            if let Some(out) = optional_out.as_deref_mut() {
+                                out.insert(digest.clone());
+                            }
                             queue.push_back(child);
                         }
                     }
@@ -1113,13 +1098,13 @@ fn object_closure_visit(
                             continue;
                         }
                         if let Some(child) = bare_object(cas, &digest) {
+                            if let Some(out) = optional_out.as_deref_mut() {
+                                out.insert(digest.clone());
+                            }
                             queue.push_back(child);
                         }
                     }
                 }
-            }
-            if let Some(retained) = bytes_out.as_deref_mut().filter(|_| !held(&object.digest)) {
-                retained.entry(object.digest).or_insert(bytes);
             }
             continue;
         }
@@ -1133,9 +1118,6 @@ fn object_closure_visit(
         out.digests.insert(object.digest.clone());
         let entry = verified.entry(object.digest.clone()).or_insert((object.bytes, 0));
         entry.1 |= expansion;
-        if let Some(retained) = bytes_out.as_deref_mut().filter(|_| !held(&object.digest)) {
-            retained.entry(object.digest.clone()).or_insert(bytes);
-        }
         if expansion == 2 {
             match serde_json::from_value::<CognitiveRootContent>(json) {
                 Ok(content) if content.validate().is_ok() => {

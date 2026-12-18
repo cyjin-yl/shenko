@@ -64,20 +64,36 @@ impl Store {
         Ok(())
     }
 
-    /// Finish validating a manifest freshly produced by `export_cognition_for_control`
-    /// in the same call: `export_cognition_for_control` has already computed the
-    /// fingerprint, verified the entire CAS closure on disk, and populated
-    /// `manifest.gaps` with memory-intent, media-recovery, archive-membership,
-    /// root-fact, and obligation-row checks. Run the remaining structural and
-    /// control-boundary gates without duplicating the full CAS/fact passes.
-    pub(crate) fn validate_fresh_control_manifest(&self, manifest: &CognitionManifest) -> Result<()> {
+    /// The gates a scoped control predecessor must still pass, given the
+    /// `(bytes, expansion)` map of the closure it verified in this same call.
+    ///
+    /// Membership, installation-local control exclusion, fact-class
+    /// declaration, fingerprint, per-row layout and obligation rows apply to
+    /// any row set, and the declared roots of the scoped rows are checked
+    /// against that same verified closure, so a typed reference this action
+    /// read cannot be absent from its proof. The store-wide gates a bounded
+    /// scope cannot establish from its own rows — Root-fact families, branch
+    /// ancestry and its inherited raw prefix, memory-intent/media-recovery
+    /// completeness — remain archive gates and stay enforced where they
+    /// already run: `export_cognition` and archive admission.
+    pub(crate) fn validate_control_delta_manifest(
+        &self,
+        manifest: &CognitionManifest,
+        verified_map: &VerifiedObjectMap,
+        head: &SubjectBranchHead,
+    ) -> Result<()> {
+        ensure!(manifest.fingerprint == fingerprint_of_manifest(manifest),
+            "scoped control fingerprint differs");
         ensure!(manifest.files.is_empty() && manifest.file_origins.is_empty() && manifest.git_history.is_none(),
             "control predecessor is not a filesystem handover");
         check_archive_membership(manifest)?;
         ensure!(!LOCAL_CONTROL_CLASSES.iter().any(|class| manifest.fact_classes.iter().any(|declared| declared == *class)
-            || manifest.rows.iter().any(|row| row.table == **class)), "control predecessor carries installation-local control");
-        validate_cognition_row_layouts_and_branches(manifest)?;
-        ensure_no_blocking_gaps(&manifest.gaps)?;
+            || manifest.rows.iter().any(|row| row.table == **class)),
+            "control predecessor carries installation-local control");
+        validate_cognition_row_layouts(manifest)?;
+        self.validate_obligation_rows(&manifest.rows)?;
+        let gaps = self.verify_declared_roots_against_verified(manifest, verified_map, head);
+        ensure_no_blocking_gaps(&gaps)?;
         Ok(())
     }
 
@@ -97,7 +113,7 @@ impl Store {
 /// Fact classes that are this installation's own control state rather than
 /// shared cognition. A peer archive never carries them; only the declared
 /// same-installation handover exports and installs them.
-pub(super) const LOCAL_CONTROL_CLASSES: &[&str] = &["context_rollover_requests"];
+pub(crate) const LOCAL_CONTROL_CLASSES: &[&str] = &["context_rollover_requests"];
 
 // Membership became mandatory in schema 6. A later writer schema must not
 // silently extend the legacy exemption to archives that already required it.
@@ -162,7 +178,7 @@ pub(super) fn is_local_control_class(table: &str) -> bool {
 
 /// The fact classes this reader replicates: the membership every archive
 /// this build writes declares.
-pub(super) fn local_fact_classes(include_local_control: bool) -> Vec<String> {
+pub(crate) fn local_fact_classes(include_local_control: bool) -> Vec<String> {
     let mut names: Vec<String> = TABLES
         .iter()
         .filter(|spec| include_local_control || !is_local_control_class(spec.name))
@@ -177,7 +193,7 @@ pub(super) fn local_fact_classes(include_local_control: bool) -> Vec<String> {
 /// every row must belong to it. An archive naming an unknown class, or
 /// carrying a row outside its own declared membership, is refused whole:
 /// the receiver never guesses which facts the archive meant to carry.
-pub(super) fn check_archive_membership(manifest: &CognitionManifest) -> Result<()> {
+pub(crate) fn check_archive_membership(manifest: &CognitionManifest) -> Result<()> {
     crate::cognition_archive::validate_manifest_schema(manifest)?;
     let known: HashSet<&str> = TABLES.iter().map(|spec| spec.name).collect();
     for class in &manifest.fact_classes {
@@ -260,6 +276,16 @@ pub(super) fn validate_cognition_rows(manifest: &CognitionManifest) -> Result<()
 }
 
 fn validate_cognition_row_layouts_and_branches(manifest: &CognitionManifest) -> Result<()> {
+    validate_cognition_row_layouts(manifest)?;
+    crate::subject_branches::validate_branch_rows(&manifest.rows)?;
+    Ok(())
+}
+
+/// Per-row column layout, primary-key encoding and duplicate identity. This is
+/// the part of the row gate that holds for any row set, including a bounded
+/// read scope. Branch ancestry and Root-fact families are separate gates that
+/// require their whole closure and are not part of it.
+pub(crate) fn validate_cognition_row_layouts(manifest: &CognitionManifest) -> Result<()> {
     let mut identities = HashSet::with_capacity(manifest.rows.len());
     for row in &manifest.rows {
         let spec = spec_for(&row.table)
@@ -283,7 +309,6 @@ fn validate_cognition_row_layouts_and_branches(manifest: &CognitionManifest) -> 
         ensure!(identities.insert((row.table.as_str(), row.key.as_str())),
             "duplicate cognition fact identity in {}", row.table);
     }
-    crate::subject_branches::validate_branch_rows(&manifest.rows)?;
     Ok(())
 }
 
