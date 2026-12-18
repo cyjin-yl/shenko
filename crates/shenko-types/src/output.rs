@@ -736,6 +736,11 @@ impl ModelChildSpec {
 #[serde(deny_unknown_fields)]
 pub struct DispositionSpec {
     pub event_id: EntityId,
+    /// The disposition the subject authored for this event. Only the four
+    /// authored values are ever offered here; the value that exists only to
+    /// read sealed history is deliberately absent from this schema, so the
+    /// offered protocol language never names it.
+    #[schemars(with = "AuthoredDisposition")]
     pub disposition: crate::subject::Disposition,
     /// Why the model disposed it this way. Required unless acknowledged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -744,6 +749,19 @@ pub struct DispositionSpec {
     pub priority: Option<crate::subject::EventPriority>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_after: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// The disposition language a model may author. `Disposition` carries one
+/// more variant that exists only to read sealed history and is never
+/// authored; it is absent here, so the offered schema and the decoder both
+/// keep exactly these four values.
+#[derive(schemars::JsonSchema, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthoredDisposition {
+    Acknowledged,
+    Deferred,
+    Delegated,
+    Ignored,
 }
 
 /// A durable obligation the subject takes on: it stays ready and is read

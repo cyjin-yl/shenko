@@ -1377,6 +1377,59 @@ async fn deferred_channel_restage_preserves_first_projection() -> anyhow::Result
     Ok(())
 }
 
+/// A decision sealed before the disposition language was fixed recorded an
+/// unhandled, already-presented input as `observed`. The sealed object is
+/// immutable history, so the replay readers must still decode it instead of
+/// failing the whole committed timeline the WebUI WS reads.
+#[tokio::test]
+async fn legacy_observed_disposition_replays_through_committed_outbox() -> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let event = message("已呈现但未显式处理的输入");
+    let raw = format!(
+        "[dispose] {}",
+        serde_json::json!({
+            "event_id": event.event_id, "disposition": "deferred", "reason": "Sealed legacy history"
+        })
+    );
+    let step_id = commit_output(&store, &mut subject, 1, &[event], &raw).await;
+    let committed = store
+        .committed_decisions_after(agent, 0, None, 8)?
+        .into_iter()
+        .find(|(_, step, _)| step.step_id == step_id)
+        .context("the sealed step has a committed decision")?;
+    assert_eq!(committed.2.event_dispositions[0].disposition, Disposition::Deferred);
+
+    // Rewrite the sealed decision the way an older archive wrote it: the same
+    // decision, with the disposition the retired language used.
+    let mut legacy = serde_json::to_value(&committed.2)?;
+    legacy["event_dispositions"][0]["disposition"] = serde_json::json!("observed");
+    let bytes = serde_json::to_vec(&legacy)?;
+    let sealed = store
+        .cas
+        .seal_object(&bytes, "application/json", "subject_step", "step_decision", 1)?
+        .object;
+    rusqlite::Connection::open(dir.join("store.db"))?.execute(
+        "UPDATE subject_steps SET data=json_set(data,'$.decision_ref',json(?2)) WHERE step_id=?1",
+        rusqlite::params![step_id.to_string(), serde_json::to_string(&sealed)?],
+    )?;
+    drop(subject);
+    let reopened = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+
+    let replayed = reopened
+        .committed_decisions_after(agent, 0, None, 8)?
+        .into_iter()
+        .find(|(_, step, _)| step.step_id == step_id)
+        .context("the legacy decision is still a committed decision")?;
+    assert_eq!(replayed.2.event_dispositions[0].disposition, Disposition::Observed);
+    // The outbox projection the WebUI WS consumes replays it too.
+    let messages = crate::outbox::committed_after(&reopened, agent, 0, None, 8)?;
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].step_id, step_id);
+    assert_eq!(messages[0].replay_seq, replayed.0);
+    Ok(())
+}
+
 #[test]
 fn native_result_replay_keeps_first_delivery_metadata() {
     let (_dir, store, agent) = fixture();

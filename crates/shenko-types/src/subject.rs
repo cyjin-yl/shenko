@@ -69,6 +69,13 @@ pub enum Disposition {
     Deferred,
     Delegated,
     Ignored,
+    /// Read-only history. Sealed decisions written before the disposition
+    /// language was fixed recorded an input that had been shown to the
+    /// subject without an explicit handling as `observed`: presented and
+    /// read by the subject, but neither confirmed, handled nor ignored.
+    /// It is accepted only so those sealed objects deserialize; a new
+    /// authored decision may never carry it.
+    Observed,
 }
 
 /// Intent to delegate work to a child agent.
