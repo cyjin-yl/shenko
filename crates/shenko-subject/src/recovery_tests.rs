@@ -2903,7 +2903,7 @@ async fn oversized_fresh_batch_stays_pending_across_reopen() -> anyhow::Result<(
     let error = execute_step(1, &events, &mut subject, &cancel)
         .await
         .err()
-        .expect("the immutable fresh batch exhausts the context");
+        .context("the immutable fresh batch exhausts the context")?;
     assert!(
         matches!(&error, ShenkoError::Conflict(message)
             if message.contains("immutable input budget")),
@@ -7617,8 +7617,7 @@ async fn stop_unit_boundaries_leave_recoverable_step_state() {
         &tokio_util::sync::CancellationToken::new(),
     )
     .await
-    .err()
-    .expect("a stopped dispatch must not reach S1 commit");
+    .expect_err("a stopped dispatch must not reach S1 commit");
     assert!(error.to_string().contains("stopped the unit"));
     let (head, step) = store.load_subject(agent).unwrap();
     assert_eq!(head.committed_step_no, 0, "no head advance");
@@ -9826,7 +9825,7 @@ async fn a_starved_capacity_refuses_exactly_as_production_reported_it() -> anyho
         history.append(
             shenko_context_policy::ItemKind::User,
             if call == 5 {
-                format!("转发自群聊的最新消息 @3914024488 👉👈")
+                "转发自群聊的最新消息 @3914024488 👉👈".to_string()
             } else {
                 format!("old chat message {call}")
             },
