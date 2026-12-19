@@ -378,6 +378,160 @@ pub struct RoundInputs<'a> {
     pub artifacts_root: &'a Path,
 }
 
+fn complete_round_observations(records: &mut [SandboxRoundRecord]) {
+    for record in records {
+        if !record.started {
+            if record.failure.is_none() {
+                record.failure =
+                    Some("not started: the run stopped before this planned round".into());
+            }
+            if record.observations.is_empty() {
+                record.observations.push(RoundObservation {
+                    name: "round_start".into(),
+                    status: RoundObservationStatus::Unstarted,
+                    detail: record.failure.clone().unwrap_or_default(),
+                });
+            }
+        } else if record.step_id.is_none() && record.observations.is_empty() {
+            record.observations.push(observation(
+                "committed_decision",
+                Err(anyhow!(
+                    "{}",
+                    record.failure.clone().unwrap_or_else(|| "round did not commit".into())
+                )),
+                true,
+            ));
+        } else if record.observations.is_empty() {
+            record.observations.push(observation(
+                "round_evidence",
+                Err(anyhow!(
+                    "{}",
+                    record.failure.clone().unwrap_or_else(|| "round evidence was not recorded".into())
+                )),
+                true,
+            ));
+        }
+    }
+}
+
+struct RoundReportInput<'a> {
+    candidate: CandidateBinding,
+    candidate_observations: Vec<RoundObservation>,
+    model: String,
+    binding_digest: String,
+    environment: BTreeMap<String, String>,
+    started_at: String,
+    finished_at: String,
+    deadline_ms: u64,
+    records: Vec<SandboxRoundRecord>,
+    artifacts: Vec<SandboxArtifact>,
+    artifacts_root: &'a Path,
+    failure: Option<String>,
+    cleanup_failures: Vec<String>,
+}
+
+fn finalize_round_report(input: RoundReportInput<'_>) -> SandboxRoundReport {
+    let RoundReportInput {
+        candidate,
+        candidate_observations,
+        model,
+        binding_digest,
+        environment,
+        started_at,
+        finished_at,
+        deadline_ms,
+        records,
+        artifacts,
+        artifacts_root,
+        failure,
+        cleanup_failures,
+    } = input;
+
+    let started_rounds = records.iter().filter(|record| record.started).count();
+    let completed_rounds = records.iter().filter(|record| record.step_id.is_some()).count();
+    let failed_rounds = records
+        .iter()
+        .filter(|record| record.started && record.step_id.is_none())
+        .count();
+    let unstarted_rounds = records.len().saturating_sub(started_rounds);
+    let observation_failures: Vec<String> = records
+        .iter()
+        .flat_map(|record| {
+            record
+                .observations
+                .iter()
+                .filter(|observation| observation.status == RoundObservationStatus::Failed)
+                .map(move |observation| {
+                    format!("{}: {}: {}", record.name, observation.name, observation.detail)
+                })
+        })
+        .collect();
+    let candidate_failures: Vec<String> = candidate_observations
+        .iter()
+        .filter(|observation| observation.status == RoundObservationStatus::Failed)
+        .map(|observation| format!("{}: {}", observation.name, observation.detail))
+        .collect();
+    let verdict = round_verdict(
+        failure.is_some(),
+        !cleanup_failures.is_empty(),
+        failed_rounds,
+        unstarted_rounds,
+        observation_failures.len() + candidate_failures.len(),
+    );
+    let mut reason = format!(
+        "planned {planned}, started {started_rounds}, completed {completed_rounds}, \
+         failed {failed_rounds}, unstarted {unstarted_rounds}; \
+         round observation failures {round_failures}, \
+         candidate observation failures {candidate_failure_count}",
+        planned = records.len(),
+        round_failures = observation_failures.len(),
+        candidate_failure_count = candidate_failures.len(),
+    );
+    if let Some(error) = &failure {
+        reason.push_str(&format!("; primary failure: {error}"));
+    }
+    if !cleanup_failures.is_empty() {
+        reason.push_str(&format!("; cleanup: {}", cleanup_failures.join("; ")));
+    }
+    if !observation_failures.is_empty() {
+        reason.push_str(&format!("; round failures: {}", observation_failures.join("; ")));
+    }
+    if !candidate_failures.is_empty() {
+        reason.push_str(&format!("; candidate failures: {}", candidate_failures.join("; ")));
+    }
+
+    SandboxRoundReport {
+        schema_version: 1,
+        contract: ROUND_CONTRACT.into(),
+        candidate,
+        candidate_observations,
+        model,
+        binding_digest,
+        environment,
+        started_at,
+        finished_at,
+        deadline_ms,
+        planned_rounds: records.len(),
+        started_rounds,
+        completed_rounds,
+        failed_rounds,
+        unstarted_rounds,
+        rounds: records,
+        artifacts,
+        artifacts_root: artifacts_root.display().to_string(),
+        failure,
+        cleanup_failures,
+        verdict: verdict.into(),
+        reason,
+        boundaries: vec![
+            "This harness runs the real Store, subject loop, dispatcher, provider wire and production parser in one in-process installation. It does not exercise the CLI, NapCat transport, packaging, restart or a multi-node topology.".into(),
+            "Per-round observations cover durable identity, sealed input, retained model result, parser binding and round progress. Semantic quality, memory-recall correctness, awareness efficacy and 27B quality are not judged here; verbatim outputs are retained for separate rubric review.".into(),
+            "The provider endpoint and credentials are not recorded; the binding digest identifies the configured provider without publishing a private address.".into(),
+            "A completed round proves this candidate's behavior for these fixed turns on the configured model. It does not establish other scenarios, other models, long-running stability or 7/30-day observation.".into(),
+        ],
+    }
+}
+
 /// Run N sequential real-model turns in one real sandbox installation.
 ///
 /// The caller owns the broker and must drain it after this returns. The
@@ -825,40 +979,7 @@ pub async fn run_sandbox_rounds<R: SandboxRuntime>(
         }
     }
 
-    for record in &mut records {
-        if !record.started {
-            if record.failure.is_none() {
-                record.failure =
-                    Some("not started: the run stopped before this planned round".into());
-            }
-            if record.observations.is_empty() {
-                record.observations.push(RoundObservation {
-                    name: "round_start".into(),
-                    status: RoundObservationStatus::Unstarted,
-                    detail: record.failure.clone().unwrap_or_default(),
-                });
-            }
-        } else if record.step_id.is_none() && record.observations.is_empty() {
-            record.observations.push(observation(
-                "committed_decision",
-                Err(anyhow!(
-                    "{}",
-                    record.failure.clone().unwrap_or_else(|| "round did not commit".into())
-                )),
-                true,
-            ));
-        } else if record.observations.is_empty() {
-            record.observations.push(observation(
-                "round_evidence",
-                Err(anyhow!(
-                    "{}",
-                    record.failure.clone().unwrap_or_else(|| "round evidence was not recorded".into())
-                )),
-                true,
-            ));
-        }
-    }
-
+    complete_round_observations(&mut records);
     let mut cleanup_failures = Vec::new();
     let mut execution_failures = Vec::new();
     subject_stopping.cancel();
@@ -899,62 +1020,7 @@ pub async fn run_sandbox_rounds<R: SandboxRuntime>(
         }
     }
 
-    let started_rounds = records.iter().filter(|record| record.started).count();
-    let completed_rounds = records.iter().filter(|record| record.step_id.is_some()).count();
-    let failed_rounds = records
-        .iter()
-        .filter(|record| record.started && record.step_id.is_none())
-        .count();
-    let unstarted_rounds = records.len().saturating_sub(started_rounds);
-    let observation_failures: Vec<String> = records
-        .iter()
-        .flat_map(|record| {
-            record
-                .observations
-                .iter()
-                .filter(|observation| observation.status == RoundObservationStatus::Failed)
-                .map(move |observation| {
-                    format!("{}: {}: {}", record.name, observation.name, observation.detail)
-                })
-        })
-        .collect();
-    let candidate_failures: Vec<String> = candidate_observations
-        .iter()
-        .filter(|observation| observation.status == RoundObservationStatus::Failed)
-        .map(|observation| format!("{}: {}", observation.name, observation.detail))
-        .collect();
-    let verdict = round_verdict(
-        failure.is_some(),
-        !cleanup_failures.is_empty(),
-        failed_rounds,
-        unstarted_rounds,
-        observation_failures.len() + candidate_failures.len(),
-    );
-    let mut reason = format!(
-        "planned {planned}, started {started_rounds}, completed {completed_rounds}, \
-         failed {failed_rounds}, unstarted {unstarted_rounds}; \
-         round observation failures {round_failures}, \
-         candidate observation failures {candidate_failure_count}",
-        planned = records.len(),
-        round_failures = observation_failures.len(),
-        candidate_failure_count = candidate_failures.len(),
-    );
-    if let Some(error) = &failure {
-        reason.push_str(&format!("; primary failure: {error}"));
-    }
-    if !cleanup_failures.is_empty() {
-        reason.push_str(&format!("; cleanup: {}", cleanup_failures.join("; ")));
-    }
-    if !observation_failures.is_empty() {
-        reason.push_str(&format!("; round failures: {}", observation_failures.join("; ")));
-    }
-    if !candidate_failures.is_empty() {
-        reason.push_str(&format!("; candidate failures: {}", candidate_failures.join("; ")));
-    }
-
-    let report = SandboxRoundReport {
-        schema_version: 1,
-        contract: ROUND_CONTRACT.into(),
+    let report = finalize_round_report(RoundReportInput {
         candidate,
         candidate_observations,
         model,
@@ -963,25 +1029,12 @@ pub async fn run_sandbox_rounds<R: SandboxRuntime>(
         started_at,
         finished_at: chrono::Utc::now().to_rfc3339(),
         deadline_ms,
-        planned_rounds: records.len(),
-        started_rounds,
-        completed_rounds,
-        failed_rounds,
-        unstarted_rounds,
-        rounds: records,
+        records,
         artifacts,
-        artifacts_root: artifacts_root.display().to_string(),
+        artifacts_root,
         failure,
         cleanup_failures,
-        verdict: verdict.into(),
-        reason,
-        boundaries: vec![
-            "This harness runs the real Store, subject loop, dispatcher, provider wire and production parser in one in-process installation. It does not exercise the CLI, NapCat transport, packaging, restart or a multi-node topology.".into(),
-            "Per-round observations cover durable identity, sealed input, retained model result, parser binding and round progress. Semantic quality, memory-recall correctness, awareness efficacy and 27B quality are not judged here; verbatim outputs are retained for separate rubric review.".into(),
-            "The provider endpoint and credentials are not recorded; the binding digest identifies the configured provider without publishing a private address.".into(),
-            "A completed round proves this candidate's behavior for these fixed turns on the configured model. It does not establish other scenarios, other models, long-running stability or 7/30-day observation.".into(),
-        ],
-    };
+    });
     let report_bytes = serde_json::to_vec_pretty(&report)?;
     let mut final_artifacts = report.artifacts.clone();
     push_bytes_artifact(artifacts_root, "report.json", &report_bytes, &mut final_artifacts)?;
