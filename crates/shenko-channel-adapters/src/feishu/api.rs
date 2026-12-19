@@ -138,7 +138,7 @@ impl FeishuApi {
         receive_id: &str,
         content: &Value,
         idempotency_key: Option<&str>,
-    ) -> Result<Value, FeishuError> {
+    ) -> Result<PlatformAnswer, FeishuError> {
         let url = format!(
             "{}/open-apis/im/v1/messages?receive_id_type={}",
             self.config.base_url,
@@ -158,17 +158,14 @@ impl FeishuApi {
         message_id: &str,
         content: &Value,
         idempotency_key: Option<&str>,
-    ) -> Result<Value, FeishuError> {
+    ) -> Result<PlatformAnswer, FeishuError> {
         let url = format!(
             "{}/open-apis/im/v1/messages/{}/reply",
             self.config.base_url,
             encode_url_component(message_id)
         );
         let body = json!({ "msg_type": "post", "content": content });
-        let answer = self
-            .authorized_post(&url, &body, idempotency_key)
-            .await?;
-        Ok(answer)
+        self.authorized_post(&url, &body, idempotency_key).await
     }
 
     /// Replace the blocks of one message.
@@ -176,7 +173,7 @@ impl FeishuApi {
         &self,
         message_id: &str,
         content: &Value,
-    ) -> Result<Value, FeishuError> {
+    ) -> Result<PlatformAnswer, FeishuError> {
         let url = format!(
             "{}/open-apis/im/v1/messages/{}",
             self.config.base_url,
@@ -185,15 +182,11 @@ impl FeishuApi {
         let token = self.token().await?;
         let headers = self.json_headers(&token);
         let body = json!({ "msg_type": "post", "content": content });
-        let answer = self
-            .http
-            .patch_json_with_headers(&url, &headers, &body)
-            .await;
-        self.read("edit_message", answer).await
+        Ok(self.http.patch_json_with_headers(&url, &headers, &body).await)
     }
 
     /// Recall one message.
-    pub async fn recall_message(&self, message_id: &str) -> Result<Value, FeishuError> {
+    pub async fn recall_message(&self, message_id: &str) -> Result<PlatformAnswer, FeishuError> {
         let url = format!(
             "{}/open-apis/im/v1/messages/{}",
             self.config.base_url,
@@ -201,16 +194,14 @@ impl FeishuApi {
         );
         let token = self.token().await?;
         let headers = self.json_headers(&token);
-        let answer = self.http.delete_with_headers(&url, &headers).await;
-        self.read("recall_message", answer).await
+        Ok(self.http.delete_with_headers(&url, &headers).await)
     }
 
     /// Send a typing indicator into a chat.
-    pub async fn typing(&self, chat_id: &str) -> Result<Value, FeishuError> {
+    pub async fn typing(&self, chat_id: &str) -> Result<PlatformAnswer, FeishuError> {
         let url = format!("{}/open-apis/im/v1/messages/typing", self.config.base_url);
         let body = json!({ "chat_id": chat_id });
-        let answer = self.authorized_post(&url, &body, None).await?;
-        Ok(answer)
+        self.authorized_post(&url, &body, None).await
     }
 
     /// Upload bytes to the drive and return the `file_key`.
@@ -238,7 +229,7 @@ impl FeishuApi {
             .part("file", part);
         let headers = self.bearer_headers(&token);
         let answer = self.http.post_multipart(&url, &headers, form).await;
-        let body = self.read("upload_media", answer).await?;
+        let body = Self::read_upload(answer)?;
         let file_key = body
             .get("data")
             .and_then(|data| text_field(data, "file_key"))
@@ -290,15 +281,14 @@ impl FeishuApi {
         url: &str,
         body: &Value,
         idempotency_key: Option<&str>,
-    ) -> Result<Value, FeishuError> {
+    ) -> Result<PlatformAnswer, FeishuError> {
         let token = self.token().await?;
         let mut headers = self.json_headers(&token);
         let key = idempotency_key
             .map(str::to_string)
             .unwrap_or_else(|| self.next_idempotency_key());
         headers.push(("X-Tt-Logid".to_string(), key));
-        let answer = self.http.post_json_with_headers(url, &headers, body).await;
-        self.read("post", answer).await
+        Ok(self.http.post_json_with_headers(url, &headers, body).await)
     }
 
     /// The JSON headers of one authorized call.
@@ -316,15 +306,14 @@ impl FeishuApi {
         )]
     }
 
-    /// Read one platform answer, separating refusal from lost answer.
-    async fn read(&self, action: &str, answer: PlatformAnswer) -> Result<Value, FeishuError> {
+    fn read_upload(answer: PlatformAnswer) -> Result<Value, FeishuError> {
         let body = match answer {
             PlatformAnswer::Answered { body, .. } => body,
             PlatformAnswer::Rejected { code, message, .. } => {
                 return Err(FeishuError::Rejected {
                     code: code.unwrap_or(-1),
                     message: if message.is_empty() {
-                        format!("http refusal during {action}")
+                        "http refusal during upload_media".into()
                     } else {
                         message
                     },
@@ -337,11 +326,9 @@ impl FeishuApi {
             return Err(FeishuError::Rejected {
                 code,
                 message: text_field(&body, "msg")
-                    .unwrap_or_else(|| format!("{action} refused with code {code}")),
+                    .unwrap_or_else(|| format!("upload_media refused with code {code}")),
             });
         }
-        // The full `{code, msg, data}` body travels on so a receipt can read
-        // both the verdict and the issued message id.
         Ok(body)
     }
 }

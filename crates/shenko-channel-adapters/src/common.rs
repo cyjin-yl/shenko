@@ -20,7 +20,8 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 
 use shenko_types::channel::{
-    AttachmentBytes, AttachmentError, ChannelAttachment, ResolvedAttachment, MAX_ATTACHMENT_BYTES,
+    AttachmentBytes, AttachmentError, ChannelAttachment, ChannelEnvelope, ChannelError, ChannelReceipt,
+    MAX_ATTACHMENT_BYTES, ResolvedAttachment, UnknownChannelResponse,
 };
 
 /// The envelope format this adapter family produces.
@@ -28,6 +29,32 @@ use shenko_types::channel::{
 /// Bumped only when the meaning of an envelope field changes. The core reads
 /// the version, so an older sealed envelope is still recognisable.
 pub const ADAPTER_ENVELOPE_SCHEMA_VERSION: u32 = 1;
+
+/// Render the speaker, optional reply label and body. If the connector
+/// supplies an audience name, expose the native send arguments alongside it.
+pub fn staged_message(envelope: &ChannelEnvelope, audience: Option<&str>) -> String {
+    let who = envelope.actor.display_name.as_deref().map(str::trim)
+        .filter(|name| !name.is_empty()).unwrap_or(&envelope.actor.platform_id);
+    let mut text = match (&envelope.reply_target, audience) {
+        (Some(target), Some(name)) => format!(
+            "[发言者 {who} · {name}回复目标 audience={} id={}] ", target.kind, target.id
+        ),
+        (Some(target), None) => format!("[{who} · {}] ", target.label),
+        (None, _) => format!("[{who}] "),
+    };
+    text.push_str(envelope.content.text.trim());
+    if !envelope.attachments.is_empty() {
+        text.push_str("（附 ");
+        for (index, attachment) in envelope.attachments.iter().enumerate() {
+            if index != 0 {
+                text.push('、');
+            }
+            text.push_str(attachment.name.as_deref().unwrap_or(&attachment.kind));
+        }
+        text.push('）');
+    }
+    text
+}
 
 /// The connector's health, as observed by this runtime.
 ///
@@ -176,9 +203,8 @@ impl Default for TokenCache {
 
 /// How a platform answered one request.
 ///
-/// The distinction matters: `Rejected` means the platform answered and refused
-/// (nothing happened at the far end), while `Unknown` means the answer was
-/// lost and the request MAY have been executed.
+/// `Rejected` records a non-2xx HTTP answer. Only the action's own protocol
+/// can decide whether that answer rules out an effect (a 503 cannot).
 #[derive(Debug, Clone)]
 pub enum PlatformAnswer {
     /// The platform answered with a body.
@@ -188,7 +214,7 @@ pub enum PlatformAnswer {
         /// The decoded body.
         body: Value,
     },
-    /// The platform answered with a refusal.
+    /// The platform answered with a non-success HTTP status.
     Rejected {
         /// The HTTP status code.
         status: u16,
@@ -210,6 +236,43 @@ impl PlatformAnswer {
     /// Whether the platform answered at all.
     pub fn is_answered(&self) -> bool {
         !matches!(self, PlatformAnswer::Unknown { .. })
+    }
+
+    /// For actions whose provider contract defines a numeric zero as success.
+    /// Keep the full response on both sides of the verdict. Auth and upload
+    /// requests are prerequisites and never pass through this boundary.
+    pub(crate) fn action_receipt(
+        self,
+        channel: &str,
+        code_field: &str,
+        message_id: impl FnOnce(&Value) -> Option<String>,
+    ) -> Result<ChannelReceipt, ChannelError> {
+        let (status, body) = match self {
+            Self::Answered { status, body } | Self::Rejected { status, body, .. } => (status, body),
+            Self::Unknown { detail } => return Err(ChannelError::Unknown {
+                channel: channel.into(), detail, response: None,
+            }),
+        };
+        let id = message_id(&body);
+        let (accepted, retcode) = match (status, body.get(code_field).and_then(Value::as_i64)) {
+            (200..=299, Some(0)) => (true, 0),
+            (200 | 400..=407 | 409..=499, Some(code)) if code != 0 && id.is_none() => (false, code),
+            _ => return Err(ChannelError::Unknown {
+                channel: channel.into(),
+                detail: format!("HTTP {status}: inconclusive action response"),
+                response: Some(Box::new(UnknownChannelResponse {
+                    http_status: status, provider_message_id: id, raw: body,
+                })),
+            }),
+        };
+        Ok(ChannelReceipt {
+            status: if accepted { "ok" } else { "failed" }.into(),
+            retcode,
+            accepted,
+            provider_message_id: id,
+            raw: body,
+            observed_at: Utc::now(),
+        })
     }
 }
 

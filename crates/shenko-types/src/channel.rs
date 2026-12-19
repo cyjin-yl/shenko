@@ -573,6 +573,10 @@ pub enum ChannelError {
     UnsupportedTarget { channel: String, kind: String },
     #[error("channel {channel} cannot resolve reply id {id}")]
     UnresolvedReply { channel: String, id: String },
+    /// A required check could not run. No action was sent. Before arming,
+    /// leave the intent ready so the next pass can repeat the check.
+    #[error("channel {channel} validation unavailable: {detail}")]
+    ValidationUnavailable { channel: String, detail: String },
     #[error("channel {channel} transport failed: {detail}")]
     Transport { channel: String, detail: String },
     #[error("channel {channel} outcome unknown: {detail}")]
