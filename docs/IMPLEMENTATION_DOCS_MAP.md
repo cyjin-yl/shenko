@@ -210,7 +210,7 @@
   - [§15.2](specs/contacts.md#spec-15-2)、[§35.6](specs/channels.md#spec-35-6)
   - docs/specs/contacts.md
 
-- **napcat-cli 事件源** — 已接线（`NAPCAT_CLI_URL` 配置 `NapCatCliSource`，作为同一 QQ 渠道的附加 ingress 来源，共用持久去重与主体确认；独立 `shenko-channel-napcat-link` crate 的状态不能代表此生产路径）
+- **napcat-cli 事件源** — 已接线（`NAPCAT_CLI_URL` 配置 `NapCatCliSource`，作为同一 QQ 渠道的附加 ingress 来源，共用持久去重与主体确认）
   - [§16](specs/channel-adapters.md#spec-16)
   - docs/specs/channel-adapters.md
 

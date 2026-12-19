@@ -1277,17 +1277,17 @@ impl PlaygroundState {
 
 }
 
-/// The dev/ino identity of a directory, or a zero digest when it cannot be
-/// read. A zero identity is never equal to a live directory's identity, so a
-/// missing root is always re-verified instead of trusted.
-fn directory_identity(path: &Path) -> Digest {
+/// Artifact and runtime records share the Unix device/inode identity of the
+/// directory after following symlinks. Missing or unreadable paths, non-directories
+/// and all paths on non-Unix platforms use the BLAKE3 digest of `missing-directory`.
+pub(crate) fn directory_identity(path: &Path) -> Digest {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if let Ok(metadata) = fs::metadata(path) {
-            if metadata.is_dir() {
-                return Digest::blake3(format!("dir:{}:{}", metadata.dev(), metadata.ino()).as_bytes());
-            }
+        if let Ok(metadata) = fs::metadata(path)
+            && metadata.is_dir()
+        {
+            return Digest::blake3(format!("dir:{}:{}", metadata.dev(), metadata.ino()).as_bytes());
         }
     }
     Digest::blake3(b"missing-directory")

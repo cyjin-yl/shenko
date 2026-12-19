@@ -25,6 +25,19 @@ use shenko_types::ids::EntityId;
 /// outcome is declared unknown.
 pub const SEND_RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Install a process-wide rustls crypto provider if none is installed yet.
+///
+/// A `wss://` endpoint hands the TCP socket to rustls after connect. The
+/// workspace graph enables both `ring` (through reqwest) and `aws-lc-rs`
+/// (through `tokio-tungstenite`'s rustls roots feature), so rustls cannot pick
+/// one itself and the handshake panics — before any structured error or JSON
+/// report — unless a provider is installed first. Same choice as
+/// `shenko-channel-adapters::ensure_tls_provider`; idempotent, a second call
+/// is a no-op.
+pub(crate) fn ensure_tls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// Credential-free endpoint provenance: scheme, host and port only.
 /// Userinfo, path, query and fragment are stripped so tokens or secrets
 /// embedded in a configured URL can never reach logs, resource bindings or
@@ -631,6 +644,7 @@ impl NapCatClient {
 
             info!(url=%endpoint_provenance(&config.ws_url), "NapCat: connecting");
 
+            ensure_tls_provider();
             let connected = tokio::select! {
                 result = connect_async(request) => result,
                 _ = cancel.cancelled() => break,

@@ -16,7 +16,11 @@ thiserror = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
 async-trait = { workspace = true }
-tokio-tungstenite = { workspace = true }
+# Same WSS TLS as the channel adapters: tokio-tungstenite's default features
+# carry no TLS backend, and webpki roots (not the system store) is the trust
+# the whole workspace already resolves to.
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 tokio-util = { workspace = true }
 futures = { workspace = true }
 url = { workspace = true }
