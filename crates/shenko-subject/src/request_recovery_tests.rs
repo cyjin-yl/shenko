@@ -830,7 +830,7 @@ async fn runtime_reconciled_retry_rebinds_s0_across_local_timeout_and_max_tokens
     let mut diff_model_input = rebound_input;
     let other_binding =
         LocalModelProvider::new("http://127.0.0.1:1".into(), "other-model".into()).binding();
-    super::super::rebind_reconciled_input(&mut diff_model_input, &other_binding, None, None).unwrap();
+    super::super::rebind_reconciled_input(&mut diff_model_input, &other_binding, None, None, None).unwrap();
     assert_eq!(
         diff_model_input.provider_binding.as_ref(),
         Some(&other_binding)
