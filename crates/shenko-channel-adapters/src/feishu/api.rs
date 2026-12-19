@@ -21,7 +21,7 @@ use shenko_types::channel::AttachmentError;
 
 use crate::common::{
     MediaAnswer, PlatformAnswer, PlatformHttp, endpoint_provenance, fetch_media_bounded,
-    refused_attachment, text_field,
+    encode_url_component, refused_attachment, text_field,
 };
 
 use super::auth::{AuthError, TenantAuth};
@@ -162,7 +162,7 @@ impl FeishuApi {
         let url = format!(
             "{}/open-apis/im/v1/messages/{}/reply",
             self.config.base_url,
-            encode_path(message_id)
+            encode_url_component(message_id)
         );
         let body = json!({ "msg_type": "post", "content": content });
         self.authorized_post(&url, &body, idempotency_key).await
@@ -177,7 +177,7 @@ impl FeishuApi {
         let url = format!(
             "{}/open-apis/im/v1/messages/{}",
             self.config.base_url,
-            encode_path(message_id)
+            encode_url_component(message_id)
         );
         let token = self.token().await?;
         let headers = self.json_headers(&token);
@@ -190,7 +190,7 @@ impl FeishuApi {
         let url = format!(
             "{}/open-apis/im/v1/messages/{}",
             self.config.base_url,
-            encode_path(message_id)
+            encode_url_component(message_id)
         );
         let token = self.token().await?;
         let headers = self.json_headers(&token);
@@ -260,9 +260,9 @@ impl FeishuApi {
         let url = format!(
             "{}/open-apis/im/v1/messages/{}/resources/{}?type={}",
             self.config.base_url,
-            encode_path(message_id),
-            encode_path(file_key),
-            encode_query(resource_type)
+            encode_url_component(message_id),
+            encode_url_component(file_key),
+            encode_url_component(resource_type)
         );
         match fetch_media_bounded(&self.http, &url, Some(&token), attachment_id).await? {
             delivered @ MediaAnswer::Delivered { .. } => Ok(delivered),
@@ -353,21 +353,3 @@ fn mime_of(kind: &str) -> &'static str {
     }
 }
 
-/// Percent-encode one path segment.
-fn encode_path(value: &str) -> String {
-    encode_query(value)
-}
-
-/// Percent-encode one query parameter.
-fn encode_query(value: &str) -> String {
-    let mut encoded = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                encoded.push(byte as char);
-            }
-            other => encoded.push_str(&format!("%{other:02X}")),
-        }
-    }
-    encoded
-}
