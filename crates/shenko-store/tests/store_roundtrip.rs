@@ -3606,6 +3606,42 @@ fn canonical_s1_conflicting_readset_and_partial_sql_fault_never_publish_a_receip
     Ok(())
 }
 
+#[test]
+fn unreplayable_control_action_records_debt_without_reading_predecessor_closure() -> Result<()> {
+    use shenko_store::ControlRecoveryOutcome;
+    use shenko_types::object::Digest;
+    let (_dir, source, agent) = initialized_subject();
+    let chosen = canonical_source(&source, agent, true)?;
+    let (head, first) = source.load_subject(agent)?;
+    let result = recorded_result(&source, &head, first)?;
+    let next = shenko_types::ids::EntityId::new();
+    let publication = publication_intent();
+    let step = committed_candidate_with(&source, result, next, vec![publication]);
+    assert!(source.commit_step_and_advance_head(&step, &head, next).is_err());
+    let original = chosen.lock().clone().context("chosen S1")?;
+    assert_eq!(source.reconcile_unreplayable_control_admission(&original)?, None);
+    let mut envelope: serde_json::Value = serde_json::from_slice(
+        &source.cas.read_object(&original.admission.payload_ref.digest)?)?;
+    envelope["action"] = serde_json::json!({
+        "kind": "native.park",
+        "detail": {"reason": "test"},
+        "task_id": null,
+    });
+    envelope["predecessor_ref"]["digest"] = serde_json::to_value(Digest::blake3(b"absent predecessor"))?;
+    let payload = source.cas.seal_object(
+        &serde_json::to_vec(&envelope)?, "application/json", "commit-authority", "commit-admission", 1,
+    )?.object;
+    let mut grant = original;
+    grant.admission.payload_ref = payload;
+    assert_eq!(
+        source.reconcile_unreplayable_control_admission(&grant)?,
+        Some(ControlRecoveryOutcome::ReconciliationRequired),
+    );
+    assert_eq!(source.pending_control_reconciliations(agent)?.len(), 1);
+    assert!(!source.control_admission_applied_here(&grant.admission)?);
+    Ok(())
+}
+
 /// One real S1 sequence with the installed authority fixture: unrelated large
 /// history and large complete read ranges permit a bounded canonical result;
 /// oversized actual deltas use the separate original-plan capacity consumers.
