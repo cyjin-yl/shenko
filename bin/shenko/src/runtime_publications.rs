@@ -74,6 +74,13 @@ pub(crate) fn spawn(
                 }
                 let dispatch = match plugin.describe(target, &publication.content) {
                     Ok(dispatch) => dispatch,
+                    Err(error @ shenko_types::channel::ChannelError::ValidationUnavailable { .. }) => {
+                        // Still ready, with no operation. Revalidate on a later
+                        // pass without refusing this intent or arming a send.
+                        tracing::warn!(err=%error, %intent_id, "publication validation deferred");
+                        tick.reset_after(std::time::Duration::from_secs(5));
+                        continue;
+                    }
                     Err(error) => {
                         if let Err(refusal_error) =
                             reply_store.refuse_publication(intent_id, &error.to_string())
@@ -139,15 +146,7 @@ pub(crate) fn spawn(
                         // (unsupported/unresolved/rejected): the
                         // effect is none and the operation is
                         // resolved failed.
-                        let receipt = shenko_types::channel::ChannelReceipt {
-                            status: "rejected".to_string(),
-                            retcode: -1,
-                            accepted: false,
-                            provider_message_id: None,
-                            raw: serde_json::json!({"error": error.to_string()}),
-                            observed_at: chrono::Utc::now(),
-                        };
-                        reply_store.record_publication_receipt(&armed, &receipt)?;
+                        reply_store.record_publication_refusal(&armed, &error.to_string())?;
                         "refused"
                     }
                 };
