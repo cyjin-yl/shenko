@@ -15,7 +15,7 @@ use tokio_tungstenite::{connect_async, tungstenite};
 use url::Url;
 
 use crate::channel::QQ_CHANNEL_ID;
-use crate::client::{build_request, endpoint_provenance};
+use crate::client::{build_request, ensure_tls_provider, endpoint_provenance};
 use crate::config::NapCatConfig;
 
 /// Read-only diagnostic report for a NapCat OneBot v11 WebSocket endpoint.
@@ -98,6 +98,8 @@ pub async fn probe_napcat(
             );
         }
     };
+
+    ensure_tls_provider();
 
     let probe = tokio::time::timeout(timeout, async move {
         let (mut socket, _) = match connect_async(request).await {
