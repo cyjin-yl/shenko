@@ -131,7 +131,8 @@ impl SendRoute {
         {
             return Err(reject("invalid QQ audience id".into()));
         }
-        let conflict = ledger.conflicting_reply_kind(id, self.kind).map_err(|detail| {
+        let requires_room = self.scope != OutboundScope::Private;
+        let conflict = ledger.conflicting_reply_kind(id, self.kind, requires_room).map_err(|detail| {
             ChannelError::ValidationUnavailable {
                 channel: QQ_OFFICIAL_CHANNEL_ID.into(),
                 detail,

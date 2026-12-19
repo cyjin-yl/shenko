@@ -559,15 +559,20 @@ impl AdapterIngress {
             tx.execute_batch(
                 "CREATE INDEX IF NOT EXISTS adapter_ingress_reply_target ON adapter_ingress(
                     json_extract(body, '$.envelope.reply_target.id'),
-                    json_extract(body, '$.envelope.reply_target.kind'))",
+                    json_extract(body, '$.envelope.reply_target.kind'));
+                 CREATE INDEX IF NOT EXISTS adapter_ingress_actor ON adapter_ingress(
+                    json_extract(body, '$.envelope.actor.platform_id'))",
             )
             .map_err(sql)
         })
     }
 
     /// Include acknowledged history and refuse ambiguous ids even when the
-    /// latest message happened to match. An unseen id can still be proactive.
-    pub(crate) fn conflicting_reply_kind(&self, id: &str, kind: &str) -> Result<Option<String>, String> {
+    /// latest message happened to match. A sender alone does not identify a
+    /// room. An unseen id can still be proactive.
+    pub(crate) fn conflicting_reply_kind(
+        &self, id: &str, kind: &str, requires_room: bool,
+    ) -> Result<Option<String>, String> {
         let backend = self.backend.lock();
         if backend.failed {
             return Err("adapter ingress ledger unavailable for audience validation".into());
@@ -581,9 +586,15 @@ impl AdapterIngress {
              UNION ALL
              SELECT json_extract(body, '$.envelope.reply_target.kind') FROM adapter_ingress
              WHERE json_extract(body, '$.envelope.reply_target.id')=?1
-               AND json_extract(body, '$.envelope.reply_target.kind')>?2 LIMIT 1",
+               AND json_extract(body, '$.envelope.reply_target.kind')>?2
+             UNION ALL
+             SELECT 'sender' WHERE ?3 AND NOT EXISTS (
+                 SELECT 1 FROM adapter_ingress WHERE json_extract(body, '$.envelope.reply_target.id')=?1
+             ) AND EXISTS (
+                 SELECT 1 FROM adapter_ingress WHERE json_extract(body, '$.envelope.actor.platform_id')=?1
+             ) LIMIT 1",
         ).map_err(sql)?
-            .query_row(params![id, kind], |row| row.get(0))
+            .query_row(params![id, kind, requires_room], |row| row.get(0))
             .optional()
             .map_err(sql)
     }

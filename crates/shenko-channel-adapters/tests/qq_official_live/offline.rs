@@ -576,6 +576,11 @@ async fn resume_durably_admits_the_first_gap_event_once_and_replies_to_the_right
         drop(db);
         let envelope = plugin.classify(QQ_OFFICIAL_SOURCE, &first).unwrap();
         assert!(plugin.staged_text(&envelope).contains("audience=qqo-group id=target"));
+        // The speaker's OpenID is visible alongside the group OpenID. Copying
+        // it into a room send must not become a proactive publication.
+        assert!(plugin.resolve_reply(QQ_OFFICIAL_KIND_GROUP, "member").is_none());
+        assert!(plugin.resolve_reply(QQ_OFFICIAL_KIND_CHANNEL, "member").is_none());
+        assert!(plugin.resolve_reply(QQ_OFFICIAL_KIND_GROUP, "unseen").is_some());
         assert!(plugin.resolve_reply(QQ_OFFICIAL_KIND_CHANNEL, "target").is_none());
         assert!(matches!(plugin.describe(&stale_target, "reply"), Err(ChannelError::Rejected { .. })));
         assert!(matches!(plugin.dispatch(&stale_dispatch, "reply").await, Err(ChannelError::Rejected { .. })));

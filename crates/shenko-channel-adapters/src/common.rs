@@ -37,7 +37,7 @@ pub fn staged_message(envelope: &ChannelEnvelope, audience: Option<&str>) -> Str
         .filter(|name| !name.is_empty()).unwrap_or(&envelope.actor.platform_id);
     let mut text = match (&envelope.reply_target, audience) {
         (Some(target), Some(name)) => format!(
-            "[{who} · {name} · audience={} id={}] ", target.kind, target.id
+            "[发言者 {who} · {name}回复目标 audience={} id={}] ", target.kind, target.id
         ),
         (Some(target), None) => format!("[{who} · {}] ", target.label),
         (None, _) => format!("[{who}] "),
