@@ -207,6 +207,33 @@ than the full object graph. The control-log hash chain still orders the root,
 and codecs 1–3 retain their original readers. Archive-wide completeness gates
 remain mandatory for archive admission.
 
+### Bounded input-plan lifetime and object reclamation
+
+An input plan is a recovery root while its step is live and while it is inside
+the configured recovery window. A terminal step older than that window may be
+recorded in `subject_input_retirements`; the original `subject_steps` row,
+model result, decision, receipts and retirement fact remain durable evidence,
+but the retired `input_plan_ref` is no longer a live CAS root. Existing stores
+without retirement rows keep their historical roots and remain fully readable.
+
+`Store::reclaim_retired_objects` is the bounded maintenance entry point and
+`shenko check --gc-objects` is its executable operator path. One pass keeps the
+newest 64 steps per branch by default, records at most 256 retirement rows and
+unlinks at most 512 MiB. It holds the shared-CAS exclusive fence while checking
+durable carriers and unlinking objects; a concurrent publication therefore
+cannot race deletion. The pass never builds a full CAS closure or loads all
+object bytes. It releases only an unreferenced retired input-plan root; child
+objects remain until a later proven root-specific reclamation, so retention is
+conservative. Repeating the command is the migration procedure for an existing
+large object store and has bounded memory and disk staging requirements.
+
+Snapshots and closure discovery interpret retirement rows as lifecycle facts:
+they omit only the retired input field while retaining every result, decision,
+receipt and other row reference. Recovery of a retained or active step still
+requires its sealed input and validates digest/length as before. The retirement
+window is a storage policy and does not alter commit ordering, replay checks,
+or legacy archive codec 1–3 readers.
+
 另一条开发历史曾以 schema 16 写入 T1 codec 8/9 的发布读见证。读取时保留两种历史格式各自的含义。新写入的 schema 17 同时支持分页 predecessor 和发布读见证，允许两者出现在同一归档。
 
 **Membership is declared, not assumed.** Every archive carries the list of

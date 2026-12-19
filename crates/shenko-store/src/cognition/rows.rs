@@ -132,6 +132,13 @@ pub(crate) const TABLES: &[TableSpec] = &[
         kind: RowKind::Verbatim,
     },
     TableSpec {
+        name: "subject_input_retirements",
+        key: &["step_id"],
+        columns: &["step_id", "branch_id", "digest", "retired_at_seq", "reason"],
+        local_seq: Some("retired_at_seq"),
+        kind: RowKind::Verbatim,
+    },
+    TableSpec {
         name: "subject_identity_receipts",
         key: &["step_id"],
         columns: &["step_id", "data"],

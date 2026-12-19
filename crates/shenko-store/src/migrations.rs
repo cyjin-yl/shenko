@@ -436,6 +436,18 @@ CREATE TABLE IF NOT EXISTS retention_tombstones (
     deleted_at_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS retention_tombstones_target ON retention_tombstones(target_kind, target_id);
+-- A terminal subject step may retire its transient input-plan bytes after the
+-- configured recovery window. The original step row and digest remain
+-- immutable evidence; this additive row records the explicit lifecycle handoff.
+CREATE TABLE IF NOT EXISTS subject_input_retirements (
+    step_id TEXT PRIMARY KEY,
+    branch_id TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    retired_at_seq INTEGER NOT NULL,
+    reason TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_subject_input_retirements_digest
+    ON subject_input_retirements(digest);
 CREATE TABLE IF NOT EXISTS archive_moves (
     archive_id TEXT PRIMARY KEY,
     source_ref TEXT NOT NULL,

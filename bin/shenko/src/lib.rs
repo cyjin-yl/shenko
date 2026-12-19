@@ -213,6 +213,10 @@ pub enum Command {
         /// preparing home state. Print a bounded retention report, not a GC plan.
         #[arg(long)]
         retained_objects: bool,
+        /// Retire old terminal input plans and release only their unreferenced
+        /// root objects under the Store's bounded CAS fence.
+        #[arg(long)]
+        gc_objects: bool,
     },
     /// Print version info
     Version,

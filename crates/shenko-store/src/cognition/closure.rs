@@ -300,11 +300,56 @@ impl Store {
 
 /// Row schema supplies authority independently of an earlier opaque alias.
 fn declared_object_roots<'a>(rows: impl IntoIterator<Item = &'a CognitionRow>) -> (Vec<ObjectRef>, Vec<Digest>) {
-    declared_text_object_roots(rows.into_iter().flat_map(|row| {
-        row.values.iter().filter_map(move |(name, value)| {
-            value.as_deref().map(|value| (row.table.as_str(), name.as_str(), value))
-        })
-    }))
+    let rows: Vec<&CognitionRow> = rows.into_iter().collect();
+    let retired: HashSet<&str> = rows.iter()
+        .filter(|row| row.table == "subject_input_retirements")
+        .filter_map(|row| row.value("step_id"))
+        .collect();
+    let mut roots = Vec::new();
+    let mut external = Vec::new();
+    for row in rows {
+        if row.table == "subject_input_retirements" {
+            // Lifecycle metadata names the retired object for auditability;
+            // it is explicitly not an object root. Treating this digest as an
+            // external hint would keep the retired input alive forever.
+            continue;
+        }
+        let retired_step = row.value("step_id").is_some_and(|id| retired.contains(id));
+        for (name, value) in &row.values {
+            let Some(value) = value.as_deref() else { continue; };
+            // The immutable row remains in the archive, but its retired input
+            // field is no longer a live CAS root. Keep result/decision refs in
+            // the same row so recovery evidence remains retained.
+            if retired_step && row.table == "subject_request_attempts" && name == "input_plan_ref" {
+                continue;
+            }
+            if retired_step
+                && matches!(row.table.as_str(), "subject_steps" | "subject_request_attempts")
+                && name == "data"
+            {
+                let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(value) else {
+                    continue;
+                };
+                if let Some(object) = parsed.as_object_mut() {
+                    object.remove("input_plan_ref");
+                }
+                if let Ok(filtered) = serde_json::to_string(&parsed) {
+                    let (mut row_roots, mut row_external) = declared_text_object_roots(
+                        [(row.table.as_str(), name.as_str(), filtered.as_str())],
+                    );
+                    roots.append(&mut row_roots);
+                    external.append(&mut row_external);
+                }
+                continue;
+            }
+            let (mut row_roots, mut row_external) = declared_text_object_roots(
+                [(row.table.as_str(), name.as_str(), value)],
+            );
+            roots.append(&mut row_roots);
+            external.append(&mut row_external);
+        }
+    }
+    (roots, external)
 }
 
 pub(crate) fn declared_text_object_roots<'a>(
@@ -862,6 +907,25 @@ pub(crate) fn raw_codec() -> SchemaRef {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retirement_digest_is_lifecycle_metadata_not_a_cas_root() {
+        let digest = Digest::blake3(b"retired-input");
+        let row = CognitionRow {
+            table: "subject_input_retirements".into(),
+            key: "step".into(),
+            values: vec![
+                ("step_id".into(), Some("step".into())),
+                ("branch_id".into(), Some("branch".into())),
+                ("digest".into(), Some(digest.0.clone())),
+                ("retired_at_seq".into(), Some("3".into())),
+                ("reason".into(), Some("outside recovery window".into())),
+            ],
+        };
+        let (roots, external) = declared_object_roots([&row]);
+        assert!(roots.is_empty());
+        assert!(external.is_empty());
+    }
 
     #[test]
     fn streaming_json_reference_scanner_matches_dom_and_handles_edge_cases() {
