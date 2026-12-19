@@ -41,6 +41,24 @@ pub mod runtime;
 pub mod ssh_pty;
 pub mod tmux;
 
+/// Only a unique, exact single-shot label can stand for allow or deny.
+/// Longer labels may grant session-wide or permanent permissions.
+fn match_single_shot_permission_option(options: &[SeatOption], allow: bool) -> Option<&SeatOption> {
+    let labels: &[&str] = if allow {
+        &["approve", "yes", "allow"]
+    } else {
+        &["deny", "no", "reject", "cancel"]
+    };
+    let mut matches = options.iter().filter(|option| {
+        let label = option.label.trim();
+        labels
+            .iter()
+            .any(|candidate| label.eq_ignore_ascii_case(candidate))
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
 /// Which concrete adapter produced a fact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -687,6 +705,23 @@ mod tests {
             label: id.into(),
             meaning: None,
             native_value: None,
+        }
+    }
+
+    #[test]
+    fn single_shot_permission_rejects_missing_or_ambiguous_choices() {
+        assert!(match_single_shot_permission_option(&[], true).is_none());
+        assert!(match_single_shot_permission_option(&[option("Deny")], true).is_none());
+        let approvals = [option("Approve"), option("  yEs ")];
+        assert!(match_single_shot_permission_option(&approvals, true).is_none());
+        let denials = [option("Reject"), option("Cancel")];
+        assert!(match_single_shot_permission_option(&denials, false).is_none());
+    }
+
+    #[test]
+    fn single_shot_permission_never_grants_persistent_access() {
+        for label in ["Approve bash for this session", "Always allow"] {
+            assert!(match_single_shot_permission_option(&[option(label)], true).is_none());
         }
     }
 
