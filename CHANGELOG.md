@@ -11,7 +11,7 @@ Initial S2 developer-milestone release engineering baseline (workspace version `
 ### Added (Implemented & Wired in `main`)
 
 #### Kernel, Runtime Assembly & Lifecycle
-- Single Rust 2024 workspace (35 members) sharing runtime assembly in `bin/shenko/src/lib.rs` across CLI and Android shell (`mobile/rust-shell`), powered by `cordis-core` (`rev 9a8a49fa459991ee29da73fb42ea9324cee9b680`, MIT).
+- Single Rust 2024 workspace (34 members) sharing runtime assembly in `bin/shenko/src/lib.rs` across CLI and Android shell (`mobile/rust-shell`), powered by `cordis-core` (`rev 9a8a49fa459991ee29da73fb42ea9324cee9b680`, MIT).
 - Unified single-lifecycle plugin runtime (`shenko-kernel`), live capability catalog and hook graph introspection (`shenko capabilities`), deterministic bootstrap and recovery (`shenko check`, `shenko version`), revision-CAS identity management (`shenko identity`), and unified node/unit replication registry (`shenko-node`, `shenko node`, `shenko sync`).
 
 #### Durable State, Memory & Context Management
@@ -37,7 +37,7 @@ Initial S2 developer-milestone release engineering baseline (workspace version `
 - Subject card with read-only instance name and in-conversation renaming ([Decision 0012](docs/decisions/0012-subject-card-rename-in-conversation-2026-11-29.md)), Inspector with Resizable/Tree layout, shared `MessageScroller` follow-tail reading anchors, and Encounter subject identity & LAN discovery (`shenko-encounter`).
 
 #### Channels, Media & Optional Ecosystem Adapters
-- NapCat OneBot v11 WebSocket ingress/spool/outbound adapter (`shenko-channel-napcat`, `shenko-channel-napcat-link`) with optional `napcat-cli` secondary event feed (`--napcat-cli-url`).
+- NapCat OneBot v11 WebSocket ingress/spool/outbound adapter (`shenko-channel-napcat`) with optional `napcat-cli` secondary event feed (`--napcat-cli-url`).
 - Channel adapter implementations (`shenko-channel-adapters`) for QQ Official (`qq_official`), WeChat iLink (`ilink`), and Feishu/Lark (`feishu`) via `--channels-config`, plus media session/recording endpoints (`shenko-media`) and Android shell/APK installer groundwork (`shenko-mobile`, `mobile/rust-shell`).
 - Optional independent ecosystem adapters (`shenko-compat`, `shenko-compat-mcp`, `shenko-compat-skill`, optional `--features compat-poppy`), DSH MCP tool bridge (`adapters/dsh`), and optional Obelisk external history archive queries (`shenko history obelisk`).
 
