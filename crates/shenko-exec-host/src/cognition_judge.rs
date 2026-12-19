@@ -42,7 +42,8 @@ use std::sync::Arc;
 
 use crate::cognition_task::{
     JudgementEvidence, adoption_decision, adoption_evidence, adoption_method,
-    evidence_refusal_code, judgement_enable, seal_cognition_content,
+    evidence_refusal_code, judgement_enable, seal_cognition_bytes, seal_cognition_content,
+    seal_cognition_json,
 };
 
 const JUDGE_CONTRACT: &[u8] = b"shenko.cognition.unit.judge/v1: records how one exact installed cognition unit version was judged and which of this installation's own trial attempts or observations the judgement cites; it never installs, rewrites, supersedes or re-enables a version by itself";
@@ -128,24 +129,6 @@ impl CognitionJudgeHandler {
         "1e6c9b52-3f47-4d0a-8ac5-6b71d2f9043e"
             .parse()
             .expect("fixed cognition-judge plugin UUID")
-    }
-
-    fn seal_bytes(&self, bytes: &[u8], schema: &str) -> Result<ObjectRef> {
-        match self
-            .store
-            .cas
-            .seal_object(bytes, "application/json", "native-cognition", schema, 1)
-        {
-            Ok(sealed) => Ok(sealed.object),
-            Err(error) => {
-                self.store.close_external_writer();
-                Err(error.into())
-            }
-        }
-    }
-
-    fn seal<T: Serialize + ?Sized>(&self, value: &T, schema: &str) -> Result<ObjectRef> {
-        self.seal_bytes(&serde_json::to_vec(value)?, schema)
     }
 
     fn freeze(&self, value: serde_json::Value) -> Result<FrozenJudge> {
@@ -414,12 +397,14 @@ impl CognitionJudgeHandler {
             capability_level: "record_local_cognition_judgements".into(),
             extra: serde_json::json!({}),
         };
-        let resource = self.seal(&bindings, "cognition-judge-binding")?;
-        let acceptance = self.seal(
+        let resource = seal_cognition_json(&self.store, &bindings, "cognition-judge-binding")?;
+        let acceptance = seal_cognition_json(
+            &self.store,
             "the judgement of the exact named unit version is recorded in this installation's unit authority, or an explicit failure",
             "cognition-judge-acceptance",
         )?;
-        let retry = self.seal(
+        let retry = seal_cognition_json(
+            &self.store,
             "re-read the judgement this installation holds for the frozen unit version under the original armed attempt; never re-record a judgement that would replace a different one",
             "cognition-judge-retry",
         )?;
@@ -501,11 +486,12 @@ impl CognitionJudgeHandler {
         effect: EffectStatus,
     ) -> Result<OperationRecord> {
         let bytes = serde_json::to_vec(&result)?;
-        let raw = self.seal_bytes(&bytes, "cognition-judge-observation")?;
+        let raw = seal_cognition_bytes(&self.store, &bytes, "cognition-judge-observation")?;
         let normalized = if bytes.len() <= MAX_NORMALIZED_BYTES {
             raw.clone()
         } else {
-            self.seal(
+            seal_cognition_json(
+                &self.store,
                 &serde_json::json!({
                     "schema_version": 1,
                     "status": "failed",
@@ -584,7 +570,7 @@ impl CognitionJudgeHandler {
         );
         let agent_id = invocation.task.agent_id;
         let frozen = self.freeze(std::mem::take(&mut invocation.input))?;
-        let input_ref = self.seal(&frozen, "cognition-judge-frozen-input")?;
+        let input_ref = seal_cognition_json(&self.store, &frozen, "cognition-judge-frozen-input")?;
         let (mut operation, mut attempt) = self.operation_parts(&invocation, input_ref)?;
         if let Some(existing) = self.store.arm_external_operation(
             &invocation.task_invocation,

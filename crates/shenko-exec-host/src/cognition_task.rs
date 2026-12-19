@@ -302,6 +302,23 @@ fn normalize_provides(items: Vec<String>) -> Result<Vec<String>> {
     Ok(provides)
 }
 
+/// Preserve the exact encoded observation. Only a CAS failure fences the writer.
+pub(crate) fn seal_cognition_bytes(store: &Store, bytes: &[u8], schema: &str) -> Result<ObjectRef> {
+    Ok(store
+        .cas
+        .seal_object(bytes, "application/json", "native-cognition", schema, 1)
+        .inspect_err(|_| store.close_external_writer())?
+        .object)
+}
+
+pub(crate) fn seal_cognition_json<T: Serialize + ?Sized>(
+    store: &Store,
+    value: &T,
+    schema: &str,
+) -> Result<ObjectRef> {
+    seal_cognition_bytes(store, &serde_json::to_vec(value)?, schema)
+}
+
 /// Seal bytes as immutable cognition content and register them, so a reason
 /// pointer naming that digest stops at bytes this installation holds.
 pub(crate) fn seal_cognition_content(
@@ -338,26 +355,6 @@ impl CognitionReadHandler {
         "9c1f4a70-52d8-4c6b-9d2e-71b4a5f8e013"
             .parse()
             .expect("fixed cognition-read plugin UUID")
-    }
-
-    fn seal_bytes(&self, bytes: &[u8], schema: &str) -> Result<ObjectRef> {
-        match self.store.cas.seal_object(
-            bytes,
-            "application/json",
-            "native-cognition",
-            schema,
-            1,
-        ) {
-            Ok(sealed) => Ok(sealed.object),
-            Err(error) => {
-                self.store.close_external_writer();
-                Err(error.into())
-            }
-        }
-    }
-
-    fn seal<T: Serialize + ?Sized>(&self, value: &T, schema: &str) -> Result<ObjectRef> {
-        self.seal_bytes(&serde_json::to_vec(value)?, schema)
     }
 
     fn freeze(&self, value: serde_json::Value) -> Result<FrozenRead> {
@@ -400,12 +397,14 @@ impl CognitionReadHandler {
             capability_level: "read_only_cognition_units".into(),
             extra: serde_json::json!({}),
         };
-        let resource = self.seal(&bindings, "cognition-read-binding")?;
-        let acceptance = self.seal(
+        let resource = seal_cognition_json(&self.store, &bindings, "cognition-read-binding")?;
+        let acceptance = seal_cognition_json(
+            &self.store,
             "the content of the named unit version, or an explicit read failure",
             "cognition-read-acceptance",
         )?;
-        let retry = self.seal(
+        let retry = seal_cognition_json(
+            &self.store,
             "re-read only the frozen unit version under the original armed attempt; never arm again",
             "cognition-read-retry",
         )?;
@@ -534,12 +533,13 @@ impl CognitionReadHandler {
             ),
         };
         let bytes = serde_json::to_vec(&result)?;
-        let raw = self.seal_bytes(&bytes, "cognition-read-observation")?;
+        let raw = seal_cognition_bytes(&self.store, &bytes, "cognition-read-observation")?;
         let normalized = if bytes.len() <= MAX_NORMALIZED_BYTES {
             raw.clone()
         } else {
             outcome = OperationOutcome::Failed;
-            self.seal(
+            seal_cognition_json(
+                &self.store,
                 &serde_json::json!({
                     "schema_version": 1,
                     "status": "failed",
@@ -585,7 +585,7 @@ impl CognitionReadHandler {
             "cognition_read_task_identity_mismatch"
         );
         let frozen = self.freeze(std::mem::take(&mut invocation.input))?;
-        let input_ref = self.seal(&frozen, "cognition-read-frozen-input")?;
+        let input_ref = seal_cognition_json(&self.store, &frozen, "cognition-read-frozen-input")?;
         let (mut operation, mut attempt) = self.operation_parts(&invocation, input_ref)?;
         if let Some(existing) = self.store.arm_external_operation(
             &invocation.task_invocation,
@@ -679,26 +679,6 @@ impl CognitionWriteHandler {
         "5b7e2d14-8a3c-4f61-b0d5-27c9e4a6f832"
             .parse()
             .expect("fixed cognition-write plugin UUID")
-    }
-
-    fn seal_bytes(&self, bytes: &[u8], schema: &str) -> Result<ObjectRef> {
-        match self.store.cas.seal_object(
-            bytes,
-            "application/json",
-            "native-cognition",
-            schema,
-            1,
-        ) {
-            Ok(sealed) => Ok(sealed.object),
-            Err(error) => {
-                self.store.close_external_writer();
-                Err(error.into())
-            }
-        }
-    }
-
-    fn seal<T: Serialize + ?Sized>(&self, value: &T, schema: &str) -> Result<ObjectRef> {
-        self.seal_bytes(&serde_json::to_vec(value)?, schema)
     }
 
     fn freeze(&self, value: serde_json::Value) -> Result<FrozenWrite> {
@@ -825,12 +805,14 @@ impl CognitionWriteHandler {
             capability_level: "write_local_cognition_units".into(),
             extra: serde_json::json!({}),
         };
-        let resource = self.seal(&bindings, "cognition-write-binding")?;
-        let acceptance = self.seal(
+        let resource = seal_cognition_json(&self.store, &bindings, "cognition-write-binding")?;
+        let acceptance = seal_cognition_json(
+            &self.store,
             "the unit version is installed in this installation's unit authority, or an explicit write failure",
             "cognition-write-acceptance",
         )?;
-        let retry = self.seal(
+        let retry = seal_cognition_json(
+            &self.store,
             "re-observe the installation state of the frozen unit version under the original armed attempt; never write a second version",
             "cognition-write-retry",
         )?;
@@ -984,11 +966,12 @@ impl CognitionWriteHandler {
             ),
         };
         let bytes = serde_json::to_vec(&result)?;
-        let raw = self.seal_bytes(&bytes, "cognition-write-observation")?;
+        let raw = seal_cognition_bytes(&self.store, &bytes, "cognition-write-observation")?;
         let normalized = if bytes.len() <= MAX_NORMALIZED_BYTES {
             raw.clone()
         } else {
-            self.seal(
+            seal_cognition_json(
+                &self.store,
                 &serde_json::json!({
                     "schema_version": 1,
                     "status": "failed",
@@ -1244,7 +1227,7 @@ impl CognitionWriteHandler {
         );
         let agent_id = invocation.task.agent_id;
         let frozen = self.freeze(std::mem::take(&mut invocation.input))?;
-        let input_ref = self.seal(&frozen, "cognition-write-frozen-input")?;
+        let input_ref = seal_cognition_json(&self.store, &frozen, "cognition-write-frozen-input")?;
         let (mut operation, mut attempt) = self.operation_parts(&invocation, input_ref)?;
         if let Some(existing) = self.store.arm_external_operation(
             &invocation.task_invocation,
@@ -1305,6 +1288,27 @@ impl NativeTaskHandler for CognitionWriteHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cognition_seal_fences_the_writer_only_on_cas_failure() -> Result<()> {
+        use shenko_types::error::ShenkoError;
+
+        let dir = std::env::temp_dir().join(format!("shenko-cognition-seal-{}", EntityId::new()));
+        std::fs::create_dir(&dir)?;
+        let store = Store::open(dir.join("shenko.db"), dir.join("cas"))?;
+        let invalid = std::collections::BTreeMap::from([((1, 2), true)]);
+        let error = seal_cognition_json(&store, &invalid, "fixture-input").unwrap_err();
+        assert!(error.is::<serde_json::Error>());
+        assert!(store.ledger.writer_is_open());
+
+        std::fs::rename(dir.join("cas"), dir.join("offline"))?;
+        let error = seal_cognition_json(&store, "valid", "fixture-input").unwrap_err();
+        assert!(matches!(error.downcast_ref::<ShenkoError>(), Some(ShenkoError::Storage(_))));
+        assert!(!store.ledger.writer_is_open());
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn provides_are_trimmed_deduplicated_and_bounded() -> Result<()> {
