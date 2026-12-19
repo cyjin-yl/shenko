@@ -1,0 +1,316 @@
+//! Bounded reclamation of superseded subject input plans.
+//!
+//! Input plans are immutable evidence while a step is live.  Once a terminal
+//! step is outside the configured recovery window, this module records a
+//! durable retirement fact and may release only that plan's root object.  The
+//! original step row remains readable in the ledger; `cognition::closure`
+//! excludes the retired input field when computing new roots.  Child objects
+//! are deliberately left alone: retaining an unreachable child is safe, while
+//! deleting one without a complete graph mark pass could break another root.
+
+use std::collections::BTreeMap;
+
+use anyhow::{Result, ensure};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+
+use shenko_types::object::Digest;
+use shenko_types::subject::SubjectStep;
+
+use crate::roots::CasWriteFence;
+use crate::store::Store;
+
+/// Finite limits for one maintenance pass.  A pass can be repeated until its
+/// report has no candidates; no pass materializes the CAS closure.
+#[derive(Debug, Clone, Serialize)]
+pub struct ObjectGcPolicy {
+    /// Keep this many newest steps on each branch fully recoverable.
+    pub retain_recent_steps: u64,
+    /// Maximum retirement candidates examined in one pass.
+    pub max_objects: usize,
+    /// Maximum bytes unlinked in one pass.
+    pub max_bytes: u64,
+    /// Maximum time to wait for active CAS writers.
+    pub fence_wait_ms: u64,
+}
+
+impl Default for ObjectGcPolicy {
+    fn default() -> Self {
+        Self {
+            retain_recent_steps: 64,
+            max_objects: 256,
+            max_bytes: 512 * 1024 * 1024,
+            fence_wait_ms: 2_000,
+        }
+    }
+}
+
+impl ObjectGcPolicy {
+    fn validate(&self) -> Result<()> {
+        ensure!(self.retain_recent_steps > 0, "object GC must retain a positive recovery window");
+        ensure!(self.max_objects > 0 && self.max_objects <= 10_000,
+            "object GC object budget is outside its finite bound");
+        ensure!(self.max_bytes > 0 && self.max_bytes <= 8 * 1024 * 1024 * 1024,
+            "object GC byte budget is outside its finite bound");
+        ensure!(self.fence_wait_ms <= 60_000, "object GC fence wait is outside its finite bound");
+        Ok(())
+    }
+}
+
+/// One bounded reclamation result. `retired` counts durable lifecycle rows
+/// newly written; `released` counts CAS roots actually unlinked.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ObjectGcReport {
+    pub candidates: usize,
+    pub retired: usize,
+    pub released: usize,
+    pub released_bytes: u64,
+    pub retained_references: usize,
+    pub missing_objects: usize,
+}
+
+#[derive(Debug)]
+struct InputCandidate {
+    step_id: String,
+    branch_id: String,
+    digest: Digest,
+}
+
+impl Store {
+    /// Retire old terminal input plans and release their root objects in one
+    /// bounded pass.  This is an explicit maintenance operation: callers can
+    /// schedule it after a subject step or expose it through an operator CLI.
+    /// The CAS fence spans root discovery and unlink, so a concurrent writer
+    /// cannot publish a reference to an object being reclaimed.
+    pub fn reclaim_retired_objects(&self, policy: &ObjectGcPolicy) -> Result<ObjectGcReport> {
+        policy.validate()?;
+        let _fence = CasWriteFence::acquire(self.cas.base(), policy.fence_wait_ms)?;
+        let mut report = ObjectGcReport::default();
+
+        let candidates = {
+            let mut conn = self.ledger.conn.lock();
+            let tx = conn.transaction()?;
+            let mut branches = BTreeMap::<String, u64>::new();
+            {
+                let mut statement = tx.prepare(
+                    "SELECT branch_id,MAX(step_no) FROM subject_steps GROUP BY branch_id",
+                )?;
+                let rows = statement.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+                })?;
+                for row in rows { let (branch, max) = row?; branches.insert(branch, max); }
+            }
+            let mut candidates = Vec::new();
+            {
+                let mut statement = tx.prepare(
+                    "SELECT step_id,branch_id,step_no,state,data
+                       FROM subject_steps
+                      WHERE state IN ('committed','retired')
+                      ORDER BY CASE WHEN EXISTS(
+                          SELECT 1 FROM subject_input_retirements r
+                           WHERE r.step_id=subject_steps.step_id
+                      ) THEN 1 ELSE 0 END,
+                      branch_id,step_no",
+                )?;
+                let rows = statement.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)? as u64,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (step_id, branch_id, step_no, _state, data) = row?;
+                    let Some(max_step) = branches.get(&branch_id).copied() else { continue; };
+                    if step_no.saturating_add(policy.retain_recent_steps) > max_step { continue; }
+                    let step: SubjectStep = match serde_json::from_str(&data) {
+                        Ok(step) => step,
+                        Err(_) => continue,
+                    };
+                    let Some(input) = step.input_plan_ref else { continue; };
+                    candidates.push(InputCandidate { step_id, branch_id, digest: input.digest });
+                    if candidates.len() >= policy.max_objects { break; }
+                }
+            }
+            let mut inserted = 0usize;
+            if !candidates.is_empty() {
+                let seq: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(seq),0)+1 FROM commit_log", [], |row| row.get(0),
+                )?;
+                for candidate in &candidates {
+                    inserted += tx.execute(
+                        "INSERT OR IGNORE INTO subject_input_retirements
+                            (step_id,branch_id,digest,retired_at_seq,reason)
+                         VALUES (?1,?2,?3,?4,?5)",
+                        params![candidate.step_id, candidate.branch_id, candidate.digest.0,
+                            seq, "terminal input plan outside recovery window"],
+                    )?;
+                }
+                if inserted > 0 {
+                    let ledger_id: String = tx.query_row(
+                        "SELECT ledger_id FROM ledger_identity WHERE singleton=1", [], |row| row.get(0),
+                    )?;
+                    let incarnation = self.capabilities.incarnation.to_string();
+                    tx.execute(
+                        "INSERT INTO commit_log (ledger_id,seq,incarnation,entity_count)
+                         VALUES (?1,?2,?3,?4)",
+                        params![ledger_id, seq, incarnation, inserted as i64],
+                    )?;
+                }
+                report.retired = inserted;
+            }
+            tx.commit()?;
+            candidates
+        };
+        report.candidates = candidates.len();
+
+        // A retirement row is only a candidate.  Keep the object if any other
+        // durable carrier still contains its digest.  The SQL check is a
+        // conservative byte search: false positives retain data; false
+        // negatives cannot arise from an omitted known carrier.
+        let conn = self.ledger.conn.lock();
+        let mut pending = Vec::new();
+        for candidate in &candidates {
+            if direct_reference_exists(&conn, candidate)? {
+                report.retained_references += 1;
+            } else {
+                pending.push(candidate);
+            }
+        }
+        // A durable decision/receipt can point to the candidate through one
+        // or more CAS objects, so SQL text alone is insufficient. Scan every
+        // object once with a fixed buffer and preserve any object containing a
+        // candidate digest. This is O(CAS bytes) I/O but O(1) payload memory;
+        // it never builds the closure or reads all objects into a Vec.
+        let needles: Vec<Digest> = pending.iter().map(|candidate| candidate.digest.clone()).collect();
+        let mut cas_referenced = std::collections::HashSet::<Digest>::new();
+        if !needles.is_empty() {
+            for object in self.cas.object_digests()? {
+                if pending.iter().any(|candidate| candidate.digest == object) { continue; }
+                for index in self.cas.digest_matches(&object, &needles)? {
+                    cas_referenced.insert(pending[index].digest.clone());
+                }
+            }
+        }
+        let pinned = crate::roots::pinned_objects(&self.cas)?;
+        if !pinned.missing.is_empty() {
+            report.retained_references += pending.len();
+            return Ok(report);
+        }
+        for candidate in candidates {
+            if report.released >= policy.max_objects { break; }
+            if cas_referenced.contains(&candidate.digest) {
+                report.retained_references += 1;
+                continue;
+            }
+            if pinned.digests.contains(&candidate.digest) {
+                report.retained_references += 1;
+                continue;
+            }
+            let Some(bytes) = self.cas.object_size(&candidate.digest) else {
+                report.missing_objects += 1;
+                continue;
+            };
+            if report.released_bytes.saturating_add(bytes) > policy.max_bytes { break; }
+            if self.cas.remove_object(&candidate.digest)? {
+                report.released += 1;
+                report.released_bytes += bytes;
+            }
+        }
+        Ok(report)
+    }
+}
+
+fn quoted(identifier: &str) -> String { format!("\"{}\"", identifier.replace('"', "\"\"")) }
+
+fn direct_reference_exists(conn: &Connection, candidate: &InputCandidate) -> Result<bool> {
+    for table in ["subject_steps", "subject_request_attempts"] {
+        let sql = format!("SELECT data FROM {} WHERE step_id=?1", quoted(table));
+        let data: Option<String> = conn
+            .query_row(&sql, [candidate.step_id.as_str()], |row| row.get(0))
+            .optional()?;
+        if let Some(data) = data {
+            let mut value: serde_json::Value = serde_json::from_str(&data).unwrap_or_default();
+            if let Some(object) = value.as_object_mut() { object.remove("input_plan_ref"); }
+            if serde_json::to_vec(&value)?.windows(candidate.digest.0.len())
+                .any(|window| window == candidate.digest.0.as_bytes())
+            {
+                return Ok(true);
+            }
+        }
+    }
+    let mut tables = conn.prepare(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    )?;
+    let names = tables.query_map([], |row| row.get::<_, String>(0))?;
+    for table in names {
+        let table = table?;
+        if table == "subject_input_retirements" { continue; }
+        let mut columns = conn.prepare(&format!("PRAGMA table_info({})", quoted(&table)))?;
+        let columns = columns.query_map([], |row| row.get::<_, String>(1))?;
+        for column in columns {
+            let column = column?;
+            let predicate = format!("instr(CAST({} AS TEXT), ?1) > 0", quoted(&column));
+            let sql = if table == "subject_steps" || table == "subject_request_attempts" {
+                format!("SELECT EXISTS(SELECT 1 FROM {} WHERE step_id<>?2 AND {})", quoted(&table), predicate)
+            } else {
+                format!("SELECT EXISTS(SELECT 1 FROM {} WHERE {})", quoted(&table), predicate)
+            };
+            let found: bool = if table == "subject_steps" || table == "subject_request_attempts" {
+                conn.query_row(&sql, params![candidate.digest.0, candidate.step_id], |row| row.get(0))?
+            } else {
+                conn.query_row(&sql, [candidate.digest.0.as_str()], |row| row.get(0))?
+            };
+            if found { return Ok(true); }
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_is_finite_and_keeps_a_recovery_window() {
+        let policy = ObjectGcPolicy::default();
+        assert!(policy.validate().is_ok());
+        assert_eq!(policy.retain_recent_steps, 64);
+        assert_eq!(policy.max_objects, 256);
+        assert_eq!(policy.max_bytes, 512 * 1024 * 1024);
+    }
+
+    #[test]
+    fn retired_input_is_not_a_live_direct_reference_but_another_step_is() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE subject_steps(step_id TEXT, data TEXT);
+             CREATE TABLE subject_request_attempts(step_id TEXT, data TEXT);
+             CREATE TABLE subject_input_retirements(step_id TEXT, digest TEXT);",
+        )?;
+        let digest = Digest::blake3(b"retired-plan");
+        let data = serde_json::json!({
+            "input_plan_ref": {"digest": digest.0},
+            "model_result_ref": null,
+        });
+        conn.execute(
+            "INSERT INTO subject_steps(step_id,data) VALUES(?1,?2)",
+            params!["retired", serde_json::to_string(&data)?],
+        )?;
+        let candidate = InputCandidate {
+            step_id: "retired".into(),
+            branch_id: "branch".into(),
+            digest: digest.clone(),
+        };
+        assert!(!direct_reference_exists(&conn, &candidate)?);
+        conn.execute(
+            "INSERT INTO subject_steps(step_id,data) VALUES(?1,?2)",
+            params!["live", serde_json::to_string(&serde_json::json!({"ref": digest}))?],
+        )?;
+        assert!(direct_reference_exists(&conn, &candidate)?);
+        Ok(())
+    }
+}
+
