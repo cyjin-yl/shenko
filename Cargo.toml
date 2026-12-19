@@ -15,7 +15,6 @@ members = [
     "crates/shenko-subject",
     "crates/shenko-memory",
     "crates/shenko-channel-napcat",
-    "crates/shenko-channel-napcat-link",
     "crates/shenko-channel-adapters",
     "crates/shenko-mobile",
     "crates/shenko-media",

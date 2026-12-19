@@ -115,35 +115,6 @@ export function TasksSurface({ node, ownerKey, onOpenThread, pendingDecision, lo
   );
 }
 
-export interface MemoryItemRendererPlugin {
-  id: string;
-  priority: number;
-  matches(item: Record<string, unknown>, providerId?: string): boolean;
-  render(
-    item: Record<string, unknown>,
-    ctx: { onOpenFileLink?: (mountId: string, relativePath?: string) => void },
-  ): React.ReactNode;
-}
-
-const memoryItemRenderers = new Map<string, MemoryItemRendererPlugin>();
-
-/** Register a pluggable renderer for a memory plugin's items. */
-export function registerMemoryItemRenderer(plugin: MemoryItemRendererPlugin): () => void {
-  memoryItemRenderers.set(plugin.id, plugin);
-  return () => {
-    if (memoryItemRenderers.get(plugin.id) === plugin) memoryItemRenderers.delete(plugin.id);
-  };
-}
-
-function resolveMemoryItemRenderer(
-  item: Record<string, unknown>,
-  providerId?: string,
-): MemoryItemRendererPlugin | undefined {
-  return [...memoryItemRenderers.values()]
-    .sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id))
-    .find((plugin) => plugin.matches(item, providerId));
-}
-
 const MEMORY_STATUS_KEYS = {
   current: 'memory.status.current',
   superseded: 'memory.status.superseded',
@@ -212,7 +183,6 @@ export function MemorySurface({ node, onOpenFileLink }: {
   if (!node) return null;
   const data = node.props.data as MemoryView | undefined;
   const provider = data?.provider;
-  const providerId = provider?.id;
   const counts = data?.counts;
   const items = Array.isArray(data?.items) ? data.items : [];
   const intents: MemoryIntentView[] = Array.isArray(data?.intents) ? data.intents : [];
@@ -319,14 +289,6 @@ export function MemorySurface({ node, onOpenFileLink }: {
                   ) : (
                     <ul className="rows is-inset">
                       {visibleItems.map((memory, index) => {
-                        const plugin = resolveMemoryItemRenderer(memory, providerId);
-                        if (plugin) {
-                          return (
-                            <li className="row is-stacked" key={String(memory.id ?? index)}>
-                              {plugin.render(memory, { onOpenFileLink })}
-                            </li>
-                          );
-                        }
                         const statusLabel = memoryStatusLabel(memory.status);
                         const backing = readBackingLink(memory.backing_link);
                         const facets = readFacets(memory.facets);
