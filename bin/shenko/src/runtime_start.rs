@@ -438,22 +438,11 @@ pub(crate) async fn start(
     let ui = ui.run();
     tokio::pin!(ui);
     let mut gate = crate::runtime_subject::ModelGate::new(model_health, runtime_instance);
-    {
-        let prepare = RuntimeConsumers::prepare(&store, &native_child, agent_id, &live, &mut gate, &cancel);
-        tokio::pin!(prepare);
-        let stopped = tokio::select! { biased;
-            _result = host_stop.wait() => {
-                if _result.is_ok() { authority_runtime.request_shutdown(); }
-                Some(_result)
-            }
-            _ = cancel.cancelled() => Some(Err(anyhow::anyhow!("runtime stopped during dispatcher recovery"))),
-            _result = &mut ui => Some(_result),
-            _result = &mut prepare => { _result?; None }
-        };
-        if let Some(result) = stopped {
-            cancel.cancel();
-            return crate::runtime_host::with_cleanup(result, prepare.await, "dispatcher preparation");
-        }
+    if !await_dispatcher_preparation(
+        &host_stop, &cancel, consumer_cancel, &authority_runtime, &store, &mut ui,
+        RuntimeConsumers::prepare(&store, &native_child, agent_id, &live, &mut gate, &cancel),
+    ).await? {
+        return Ok(());
     }
     if !consumers.start_dispatcher(&store, &native_child, agent_id,
         model_profile.configured.then(|| subject_inbox.sender()), crate::runtime_consumers::ConsumerControl {
@@ -548,6 +537,65 @@ pub(crate) async fn start(
     result?;
     info!("subject settled; joining durable consumers and runtime services");
     Ok(())
+}
+
+/// 只有准备成功才能继续启动。其余分支都要等原来的阻塞任务退出。
+pub(crate) async fn await_dispatcher_preparation(
+    host: &crate::runtime_host::HostStop,
+    cancel: &tokio_util::sync::CancellationToken,
+    consumer_cancel: &tokio_util::sync::CancellationToken,
+    authority: &crate::runtime_authority::RuntimeAuthority,
+    store: &shenko_store::Store,
+    ui: impl Future<Output = Result<()>>,
+    prepare: impl Future<Output = Result<()>>,
+) -> Result<bool> {
+    const CANCELLED: &str = "runtime stopped during dispatcher recovery";
+    enum Stop {
+        Host,
+        Cancelled,
+        Other(Result<()>),
+    }
+    let cancelled = || cancel.is_cancelled() || consumer_cancel.is_cancelled();
+    tokio::pin!(prepare);
+    let stop = tokio::select! { biased;
+        _stopped = host.wait() => match _stopped {
+            Ok(()) if cancelled() => Stop::Cancelled,
+            Ok(()) => {
+                authority.request_shutdown();
+                Stop::Host
+            }
+            Err(error) => Stop::Other(Err(error)),
+        },
+        _ = consumer_cancel.cancelled() => Stop::Cancelled,
+        _ = cancel.cancelled() => Stop::Cancelled,
+        _result = ui => Stop::Other(_result),
+        _result = &mut prepare => {
+            _result?;
+            anyhow::ensure!(!cancelled(), CANCELLED);
+            return Ok(true);
+        }
+    };
+    cancel.cancel();
+    let joined = prepare.await;
+    // 此处只关闭了运行时。正常的消费者清理在返回后才开始，ACK 故障可能还未转发。
+    let failed = matches!(stop, Stop::Cancelled) || consumer_cancel.is_cancelled();
+    let (result, joined) = match (stop, joined) {
+        (Stop::Other(Err(error)), joined) => (Err(error), joined),
+        // 保留可供 finish_result 判型的存储错误，避免把它降为取消错误的附加文本。
+        (_, Err(error)) if failed && crate::runtime_authority::has_storage_failure(&error) => {
+            return Err(error.context(CANCELLED));
+        }
+        (_, joined) if failed => (Err(anyhow::anyhow!(CANCELLED)), joined),
+        // 只接受最外层的本写者关闭。穿透上下文会吞掉同时发生的清理或恢复失败。
+        (Stop::Host, Err(error)) if error.chain().next()
+            .and_then(|cause| cause.downcast_ref::<shenko_types::error::ShenkoError>())
+            .is_some_and(|e| e.is_runtime_admission_closed_for(store.capabilities().incarnation)) => {
+            return Ok(false);
+        }
+        (_, joined) => (Ok(()), joined),
+    };
+    crate::runtime_host::with_cleanup(result, joined, "dispatcher preparation")?;
+    Ok(false)
 }
 
 /// Keep durable ingress, configuration and diagnostics available without
