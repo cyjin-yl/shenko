@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use shenko_types::channel::{AttachmentError, MAX_ATTACHMENT_BYTES};
 
 use crate::aes;
+use crate::common::encode_url_component;
 
 use super::api::{ILinkApi, ILinkError, MediaKind};
 
@@ -147,8 +148,8 @@ pub async fn upload(
             format!(
                 "{}/upload?encrypted_query_param={}&filekey={}",
                 api.config().cdn_base_url(),
-                encode_query(&param),
-                encode_query(&filekey)
+                encode_url_component(&param),
+                encode_url_component(&filekey)
             )
         }
     };
@@ -297,16 +298,3 @@ pub fn random_bytes(count: usize) -> Result<Vec<u8>, String> {
     Ok(buffer)
 }
 
-/// Percent-encode a query parameter.
-fn encode_query(value: &str) -> String {
-    let mut encoded = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                encoded.push(byte as char);
-            }
-            other => encoded.push_str(&format!("%{other:02X}")),
-        }
-    }
-    encoded
-}
