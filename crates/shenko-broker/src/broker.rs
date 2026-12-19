@@ -1537,39 +1537,8 @@ pub(crate) fn capabilities_from_snapshot(
         }
     }
     if let Some(mut capabilities) = capabilities {
-        let is_local_binding = matches!(binding, ProviderBinding::Local { .. });
-        let is_local_compatible_profile = matches!(binding, ProviderBinding::Profile { profile, .. } if matches!(
-            profile.backend_family,
-            crate::profile::BackendFamily::Vllm | crate::profile::BackendFamily::OpenAiCompatible
-        ));
-        if is_local_binding || is_local_compatible_profile {
-            let max_ctx_env = std::env::var("SHENKO_LOCAL_MODEL_MAX_CONTEXT_TOKENS").ok();
-            capabilities.max_context_tokens = clamp_local_max_context_from(
-                capabilities.max_context_tokens,
-                max_ctx_env.as_deref(),
-            )
+        apply_local_limits(&mut capabilities, |key| std::env::var(key).ok())
             .map_err(|error| InvalidModelMetadata(error.to_string()))?;
-
-            let max_images_env = std::env::var("SHENKO_LOCAL_MODEL_MAX_IMAGES_PER_REQUEST").ok();
-            if capabilities.vision.is_none() {
-                let patch_env = std::env::var("SHENKO_LOCAL_MODEL_VISION_PATCH_PX").ok();
-                let max_img_env =
-                    std::env::var("SHENKO_LOCAL_MODEL_VISION_MAX_IMAGE_CONTEXT").ok();
-                capabilities.vision = parse_local_vision_caps_from(
-                    patch_env.as_deref(),
-                    max_img_env.as_deref(),
-                    max_images_env.as_deref(),
-                    capabilities.max_context_tokens,
-                )
-                .map_err(|error| InvalidModelMetadata(error.to_string()))?;
-            } else if let Some(vision) = capabilities.vision.as_mut()
-                && vision.max_images_per_request.is_none()
-            {
-                vision.max_images_per_request =
-                    parse_local_max_images_per_request(max_images_env.as_deref())
-                        .map_err(|error| InvalidModelMetadata(error.to_string()))?;
-            }
-        }
         return Ok(capabilities);
     }
     Err(ProtocolError::new(
@@ -1577,6 +1546,45 @@ pub(crate) fn capabilities_from_snapshot(
         ErrorScope::Request,
         RetryStrategy::NewRevision,
     ).with_details(serde_json::json!({ "model": binding.model(), "has_more": has_more })).into())
+}
+
+fn apply_local_limits(caps: &mut ProviderCapabilities, get: impl Fn(&str) -> Option<String>) -> Result<()> {
+    let endpoint = match &caps.binding {
+        ProviderBinding::Local { base_url, .. } => base_url,
+        ProviderBinding::Profile { profile, .. }
+            if matches!(profile.backend_family, crate::profile::BackendFamily::Vllm | crate::profile::BackendFamily::OpenAiCompatible)
+                && matches!(profile.api_protocol(), crate::ApiProtocol::OpenAiCompletions | crate::ApiProtocol::OpenAiResponses) => &profile.endpoint_origin,
+        _ => return Ok(()),
+    };
+    let Some(url) = get("SHENKO_LOCAL_MODEL_URL") else { return Ok(()) };
+    let model = get("SHENKO_LOCAL_MODEL");
+    let model = model.as_deref().or_else(|| matches!(caps.binding, ProviderBinding::Local { .. })
+        .then_some(crate::local_provider::DEFAULT_MODEL));
+    if url.trim_end_matches('/').is_empty() || url.trim_end_matches('/') != endpoint.trim_end_matches('/')
+        || model != Some(caps.binding.model())
+    {
+        return Ok(());
+    }
+    caps.max_context_tokens = clamp_local_max_context_from(
+        caps.max_context_tokens, get("SHENKO_LOCAL_MODEL_MAX_CONTEXT_TOKENS").as_deref(),
+    )?;
+    // A profile's image permissions and count limits come from its own
+    // metadata. A local text ceiling grants no permission to send originals.
+    if matches!(caps.binding, ProviderBinding::Local { .. }) {
+        let max_images = get("SHENKO_LOCAL_MODEL_MAX_IMAGES_PER_REQUEST");
+        if let Some(vision) = caps.vision.as_mut() {
+            if vision.max_images_per_request.is_none() {
+                vision.max_images_per_request = parse_local_max_images_per_request(max_images.as_deref())?;
+            }
+        } else {
+            caps.vision = parse_local_vision_caps_from(
+                get("SHENKO_LOCAL_MODEL_VISION_PATCH_PX").as_deref(),
+                get("SHENKO_LOCAL_MODEL_VISION_MAX_IMAGE_CONTEXT").as_deref(),
+                max_images.as_deref(), caps.max_context_tokens,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Conservative default per-request image ceiling for local OpenAI-compatible
@@ -1598,8 +1606,7 @@ fn parse_local_max_images_per_request(raw: Option<&str>) -> Result<Option<u32>> 
 }
 
 /// Optional effective local context ceiling (`SHENKO_LOCAL_MODEL_MAX_CONTEXT_TOKENS`).
-/// When the env var is set for a local binding, it is the authoritative limit (not a ceiling).
-/// `budget-compact` compacts cleanly below the coherent serving ceiling.
+/// An operator ceiling may only narrow a known serving limit.
 fn clamp_local_max_context_from(
     observed: Option<u32>,
     cap_raw: Option<&str>,
@@ -1611,7 +1618,7 @@ fn clamp_local_max_context_from(
         .parse()
         .map_err(|_| anyhow!("SHENKO_LOCAL_MODEL_MAX_CONTEXT_TOKENS must be a positive integer"))?;
     ensure!(cap > 0, "SHENKO_LOCAL_MODEL_MAX_CONTEXT_TOKENS must be >= 1");
-    Ok(Some(cap))
+    Ok(Some(observed.map_or(cap, |limit| limit.min(cap))))
 }
 
 /// Optional explicit operator-declared vision envelope for local OpenAI-compatible
@@ -3268,127 +3275,41 @@ mod tests {
         assert!(parse_local_vision_caps_from(None, Some("65536"), None, Some(409600)).is_err());
         assert!(parse_local_vision_caps_from(Some("28"), Some("65536"), Some("-1"), Some(409600)).is_err());
 
-        // Effective local context: when env var is set, it is the authoritative limit (not a ceiling).
         assert_eq!(clamp_local_max_context_from(Some(409600), None).unwrap(), Some(409600));
         assert_eq!(clamp_local_max_context_from(Some(409600), Some("131072")).unwrap(), Some(131072));
-        assert_eq!(clamp_local_max_context_from(Some(65536), Some("131072")).unwrap(), Some(131072));
+        assert_eq!(clamp_local_max_context_from(Some(65536), Some("131072")).unwrap(), Some(65536));
         assert_eq!(clamp_local_max_context_from(None, Some("131072")).unwrap(), Some(131072));
         assert!(clamp_local_max_context_from(Some(409600), Some("0")).is_err());
         assert!(clamp_local_max_context_from(Some(409600), Some("bad")).is_err());
     }
-}
 
-#[cfg(test)]
-mod local_max_context_env_tests {
-    use super::*;
-    use crate::profile::{BackendFamily, ProviderProfile, TransportKind, AuthBinding, SamplingCapabilities, UsageFieldMapping};
-    use crate::ProviderBinding;
-    use crate::request::ProviderCapabilities;
-    
-    fn create_test_profile(backend_family: BackendFamily) -> ProviderProfile {
-        ProviderProfile {
-            profile_id: format!("test.{}", backend_family.as_str()),
-            revision: 1,
-            backend_family,
-            transport: TransportKind::HttpJson,
-            endpoint_origin: "http://127.0.0.1:8000".into(),
-            model_id: "test-model".into(),
-            api_version: None,
-            sdk: None,
-            request_schema_revision: 1,
-            response_schema_revision: 1,
-            gateway_profile: None,
-            beta_features: Vec::new(),
-            sampling: SamplingCapabilities::default(),
-            auth: AuthBinding::none(),
-            usage: UsageFieldMapping::default(),
-            native_namespaces: vec!["native.test".into()],
-            resource_domain_id: "test".into(),
-            engine_incarnation: None,
-            default_max_tokens: 8192,
-            serializer_revision: 1,
-            local_request_timeout_ms: None,
-            process_generation: None,
-            api_protocol: None,
-            compat: None,
-        }
-    }
-    
-    fn create_test_snapshot(backend_family: BackendFamily) -> BackendCapabilitySnapshot {
-        BackendCapabilitySnapshot {
-            capability_id: "test".into(),
-            provider_implementation_digest: "test".into(),
-            backend_family,
-            backend_build: None,
-            transport: TransportKind::HttpJson,
-            configuration_digest: None,
-            engine_incarnation: None,
-            model_fingerprint: None,
-            tokenizer_fingerprint: None,
-            template_fingerprint: None,
-            toolset_digest: None,
-            operations: Vec::new(),
-            capacities: Vec::new(),
-            raw_evidence: vec![serde_json::json!({
-                "data": [{
-                    "id": "test-model",
-                    "max_model_len": 32768,
-                    "max_context_tokens": 32768,
-                    "max_input_tokens": 32768,
-                    "context_length": 32768,
-                }],
-                "has_more": false
-            })],
-        }
-    }
-    
     #[test]
-    fn profile_vllm_binding_applies_local_max_context_env() {
-        unsafe { std::env::set_var("SHENKO_LOCAL_MODEL_MAX_CONTEXT_TOKENS", "220000"); }
-        let profile = create_test_profile(BackendFamily::Vllm);
-        let binding = ProviderBinding::Profile { profile, prepared: None };
-        let snapshot = create_test_snapshot(BackendFamily::Vllm);
-        
-        let caps = capabilities_from_snapshot(&binding, &snapshot).unwrap();
-        assert_eq!(caps.max_context_tokens, Some(220000), "Profile Vllm binding should apply env var");
-    }
-    
-    #[test]
-    fn profile_openai_compatible_binding_applies_local_max_context_env() {
-        unsafe { std::env::set_var("SHENKO_LOCAL_MODEL_MAX_CONTEXT_TOKENS", "220000"); }
-        let profile = create_test_profile(BackendFamily::OpenAiCompatible);
-        let binding = ProviderBinding::Profile { profile, prepared: None };
-        let snapshot = create_test_snapshot(BackendFamily::OpenAiCompatible);
-        
-        let caps = capabilities_from_snapshot(&binding, &snapshot).unwrap();
-        assert_eq!(caps.max_context_tokens, Some(220000), "Profile OpenAiCompatible binding should apply env var");
-    }
-    
-    #[test]
-    fn profile_anthropic_binding_does_not_apply_local_max_context_env() {
-        unsafe { std::env::set_var("SHENKO_LOCAL_MODEL_MAX_CONTEXT_TOKENS", "220000"); }
-        let profile = create_test_profile(BackendFamily::Anthropic);
-        let binding = ProviderBinding::Profile { profile, prepared: None };
-        let snapshot = create_test_snapshot(BackendFamily::Anthropic);
-        
-        let caps = capabilities_from_snapshot(&binding, &snapshot).unwrap();
-        assert_eq!(caps.max_context_tokens, Some(32768), "Profile Anthropic binding should NOT apply env var");
-    }
-    
-    #[test]
-    fn local_binding_applies_local_max_context_env() {
-        unsafe { std::env::set_var("SHENKO_LOCAL_MODEL_MAX_CONTEXT_TOKENS", "220000"); }
-        let binding = ProviderBinding::Local {
-            base_url: "http://127.0.0.1:8000".into(),
-            model: "test-model".into(),
-            allow_invalid_certs: false,
-            serializer_revision: 1,
-            default_max_tokens: 8192,
-            request_timeout_ms: None,
+    fn local_limits_follow_the_selected_endpoint_and_model() -> Result<()> {
+        use crate::local_provider::LocalModelProvider;
+        let local = LocalModelProvider::new("http://localhost:8000/".into(), "selected".into());
+        let apply = |binding, limit| {
+            let mut caps = ProviderCapabilities { binding, max_context_tokens: Some(limit), vision: None };
+            apply_local_limits(&mut caps, |key| Some(match key {
+                "SHENKO_LOCAL_MODEL_URL" => "http://localhost:8000",
+                "SHENKO_LOCAL_MODEL" => "selected",
+                "SHENKO_LOCAL_MODEL_MAX_CONTEXT_TOKENS" => "220000",
+                "SHENKO_LOCAL_MODEL_VISION_PATCH_PX" => "14",
+                _ => return None,
+            }.to_owned()))?;
+            Ok::<_, anyhow::Error>(caps)
         };
-        let snapshot = create_test_snapshot(BackendFamily::OpenAiCompatible);
-        
-        let caps = capabilities_from_snapshot(&binding, &snapshot).unwrap();
-        assert_eq!(caps.max_context_tokens, Some(220000), "Local binding should apply env var");
+        let caps = apply(local.binding(), 65_536)?;
+        assert_eq!(caps.max_context_tokens, Some(65_536));
+        assert_eq!(caps.vision.unwrap().max_image_context, 65_536);
+        let mut profile = local.profile().clone();
+        profile.backend_family = crate::profile::BackendFamily::Vllm;
+        profile.transport = crate::profile::TransportKind::Stdio;
+        let caps = apply(profile.binding(), 262_144)?;
+        assert_eq!(caps.max_context_tokens, Some(220_000));
+        assert_eq!(caps.vision, None);
+        let other = apply(profile.with_model("other").binding(), 262_144)?;
+        assert_eq!(other.max_context_tokens, Some(262_144));
+        assert_eq!(other.vision, None);
+        Ok(())
     }
 }

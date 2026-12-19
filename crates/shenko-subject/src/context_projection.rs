@@ -42,11 +42,11 @@ pub const IDLE_CONTINUATION_PROMPT: &str = "[运行时连续思考提示；不�
 /// an earlier step 171,808 estimated against 225,806 counted). Every budget
 /// gate therefore sees only this fraction of the remaining context, and the
 /// rest stays headroom the heuristic estimator cannot observe.
-const INPUT_ADMISSION_MARGIN_NUM: u32 = 7;
-const INPUT_ADMISSION_MARGIN_DEN: u32 = 10;
+const INPUT_ADMISSION_MARGIN_NUM: u64 = 7;
+const INPUT_ADMISSION_MARGIN_DEN: u64 = 10;
 
 fn admit_context(available: u32) -> u32 {
-    available * INPUT_ADMISSION_MARGIN_NUM / INPUT_ADMISSION_MARGIN_DEN
+    (u64::from(available) * INPUT_ADMISSION_MARGIN_NUM / INPUT_ADMISSION_MARGIN_DEN) as u32
 }
 
 pub fn input_model_caps(
@@ -67,6 +67,19 @@ pub fn input_model_caps(
             }),
         }
     })
+}
+
+fn step_input_caps(
+    state: &SubjectLoopState,
+    capabilities: Option<&ProviderCapabilities>,
+    reserved: u32,
+) -> Result<Option<ModelCaps>, ShenkoError> {
+    let mut caps = capabilities.and_then(|provider| input_model_caps(provider, reserved));
+    if let Some(limit) = state.store.rejected_input_limit(&state.step)? {
+        let current = caps.as_mut().ok_or_else(|| ShenkoError::conflict("replanning needs a known context limit"))?;
+        current.max_context = current.max_context.min(limit);
+    }
+    Ok(caps)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1533,41 +1546,18 @@ fn enforce_max_images_per_request(
 /// Enforce `max_images_per_request` directly on an existing sealed payload's
 /// messages (used when an operator-reconciled step re-seals S0 under updated
 /// image limits). Keeps the newest `max_images` images, replaces older images
-/// in-place with the omission notice, and returns how many images were omitted.
+/// in-place with the omission notice.
 pub(super) fn enforce_max_images_on_messages(
     messages: &mut [InferenceMessage],
     max_images: u32,
-) -> usize {
-    let cap = max_images as usize;
-    if cap == 0 {
-        return 0;
-    }
-    let positions: Vec<(usize, usize)> = messages
-        .iter()
-        .enumerate()
-        .flat_map(|(msg_idx, message)| {
-            message
-                .parts
-                .iter()
-                .enumerate()
-                .filter(|(_, part)| part.is_image())
-                .map(move |(part_idx, _)| (msg_idx, part_idx))
-        })
-        .collect();
-    if positions.len() <= cap {
-        return 0;
-    }
-    let omitted = positions.len() - cap;
+) {
+    let count = messages.iter().flat_map(|message| &message.parts).filter(|part| part.is_image()).count();
+    let omitted = count.saturating_sub(max_images as usize);
+    if omitted == 0 { return; }
     let notice = omitted_image_notice(max_images, omitted);
-    for &(msg_idx, part_idx) in &positions[..omitted] {
-        if let Some(part) = messages
-            .get_mut(msg_idx)
-            .and_then(|message| message.parts.get_mut(part_idx))
-        {
-            *part = InferencePart::Text { text: notice.clone() };
-        }
+    for part in messages.iter_mut().flat_map(|message| &mut message.parts).filter(|part| part.is_image()).take(omitted) {
+        *part = InferencePart::Text { text: notice.clone() };
     }
-    omitted
 }
 
 fn budget_tokens(current: u32, previous: Option<(u32, u32)>) -> u32 {
@@ -1668,9 +1658,9 @@ struct WindowSelection {
 
 use shenko_store::ContextRecompactionBoundary;
 
-/// Charge material that every later window must retain: the complete system
-/// prompt, fresh raw inputs, idle text, contributions and the correction tail.
-/// History text and image charges remain replaceable by the policy window.
+/// Reserve the stable system prefix and the material outside the policy
+/// window. Historical system events are already charged inside the window.
+/// Fresh inputs must be presented even when a policy covers them with a note.
 fn preparation_reservation(
     caps: &ModelCaps,
     payload: &InferencePayload,
@@ -1688,7 +1678,7 @@ fn preparation_reservation(
         ))
         .saturating_add(rendered_contribution.max(contribution_tokens))
         .saturating_add(text_message_tokens(&payload.messages[contribution_end..]))
-        .saturating_add(estimate_tokens(&payload.system_prompt))
+        .saturating_add(estimate_tokens(&payload.system_prompt[..layout.system_prefix_bytes as usize]))
         .saturating_add(tool_envelope_tokens(payload));
     let mut preparation_caps = caps.clone();
     preparation_caps.max_context = preparation_caps.max_context.saturating_sub(immutable);
@@ -1844,7 +1834,9 @@ fn select_context_window(
             }
         };
         if let Err(error) = result {
-            tracing::warn!(%error, "context preparer produced no publishable candidate");
+            tracing::warn!(%error, admitted_input = caps.max_context,
+                offered_history = preparer.source.caps.max_context, projected_input = preparer.source.used_tokens,
+                "context preparer produced no publishable candidate");
             // Stale candidates are not failures of the new projection. A
             // failed old configuration likewise cannot condemn its successor.
             let stale = matches!(
@@ -2114,12 +2106,7 @@ pub(super) fn prepare_corrected_context(
             "correction output reservation differs from its frozen payload; no dispatch",
         ));
     }
-    let caps = parent_context
-        .capabilities
-        .as_deref()
-        .and_then(|capabilities| {
-            input_model_caps(capabilities, parent_context.reserved_output_tokens)
-        });
+    let caps = step_input_caps(state, parent_context.capabilities.as_deref(), parent_context.reserved_output_tokens)?;
     let mut payload = parent_payload.clone();
     let Some(parent_layout) = parent_context.payload_layout.as_ref() else {
         // Old plans have no trustworthy boundary for their image/contribution
@@ -2303,6 +2290,10 @@ pub(super) fn prepare_corrected_context(
     );
     context.selection = selection;
     context.payload_layout = Some(layout);
+    tracing::info!(parent_estimate, ?observed_input_tokens, correction_estimate = estimate,
+        charged_input = budget, reserved_output = context.reserved_output_tokens,
+        context_limit = ?context.capabilities.as_ref().and_then(|caps| caps.max_context_tokens),
+        input_limit = ?correction_limit(caps.as_ref(), &payload), "prepared complete correction payload");
     context.correction_observation = Some(FrozenCorrectionObservation {
         parent_input_ref: parent_ref.clone(),
         parent_source: parent_context.source.clone(),
@@ -2493,8 +2484,8 @@ fn prepare_context_inner(
         max_tokens,
         state.context_model_capabilities().as_deref(),
     )?;
-    let frontier_tokens = state.context_model_capabilities().as_deref()
-        .and_then(|capabilities| input_model_caps(capabilities, reserved_output_tokens))
+    let caps = step_input_caps(state, state.context_model_capabilities().as_deref(), reserved_output_tokens)?;
+    let frontier_tokens = caps.as_ref()
         .map(|caps| caps.max_context.saturating_sub(estimate_tokens(&stable.text)).saturating_sub(estimate_tokens(&prompt.text)) / 4);
     let mut obligation_text = obligation_frontier_text(&frontier)?;
     while frontier_tokens.is_some_and(|budget| estimate_tokens(&obligation_text) > budget)
@@ -2543,8 +2534,6 @@ fn prepare_context_inner(
     let source = StoreHistory::with_cache(Arc::clone(&state.store), scope_id, Arc::new(estimate_tokens),
         Arc::clone(&state.context_history_cache)).with_native_reasoning(native_history_reasoning);
     let history = BoundedHistory { leaf: source.leaf_seq().map_err(storage)?, history: &source };
-    let caps = state.context_model_capabilities().as_deref()
-        .and_then(|caps| input_model_caps(caps, reserved_output_tokens));
     if caps.as_ref().is_some_and(|caps| caps.max_context == 0) {
         return Err(ShenkoError::conflict("output reservation leaves no input context"));
     }

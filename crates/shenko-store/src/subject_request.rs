@@ -36,7 +36,24 @@ CREATE TABLE IF NOT EXISTS subject_request_attempts (
 );
 CREATE INDEX IF NOT EXISTS idx_subject_request_step
     ON subject_request_attempts(agent_id, step_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_subject_rejected_correction
+    ON subject_steps(branch_id, step_no) WHERE state='retired'
+    AND json_extract(data,'$.retry_reason_ref.codec.name')='SubjectContextReselection';
 "#;
+
+pub enum InferenceReselection {
+    Interrupted(&'static str),
+    RejectedCorrection,
+}
+
+pub(crate) fn step_has_effects(tx: &rusqlite::Transaction<'_>, step_id: EntityId) -> Result<bool, ShenkoError> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM subject_intents WHERE step_id=?1)
+             OR EXISTS(SELECT 1 FROM subject_event_dispositions WHERE step_id=?1)
+             OR EXISTS(SELECT 1 FROM tasks WHERE json_extract(data,'$.created_by_step_id')=?1)",
+        [step_id.to_string()], |row| row.get(0),
+    ).map_err(storage_error)
+}
 
 /// The durable lifecycle of one main-request attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -374,7 +391,7 @@ impl Store {
         let mut query = conn.prepare_cached("SELECT s.data, a.data FROM subject_request_attempts a
             JOIN subject_steps s ON s.step_id=a.step_id
             WHERE a.agent_id=?1 AND s.state='retired'
-              AND json_extract(s.data,'$.retry_reason_ref.codec.name')='SubjectInferenceReselection'
+              AND json_extract(s.data,'$.retry_reason_ref.codec.name') IN ('SubjectInferenceReselection','SubjectContextReselection')
               AND (json_extract(a.data,'$.state')='dispatched'
                 OR COALESCE(json_extract(a.data,'$.resolved_terminal.outcome.termination.kind'), json_extract(a.data,'$.terminal.outcome.termination.kind'))='unknown')
             ORDER BY a.created_commit_seq").map_err(storage_error)?;
@@ -387,9 +404,24 @@ impl Store {
         }).collect()
     }
 
+    /// Survives restart and additional R0 replacements at this logical step.
+    pub fn rejected_input_limit(&self, step: &shenko_types::subject::SubjectStep) -> Result<Option<u32>, ShenkoError> {
+        let reference: Option<String> = self.ledger.conn.lock().query_row(
+            "SELECT json_extract(data,'$.retry_reason_ref') FROM subject_steps
+             WHERE branch_id=?1 AND step_no=?2 AND state='retired'
+             AND json_extract(data,'$.retry_reason_ref.codec.name')='SubjectContextReselection'",
+            params![step.branch_id.0.to_string(), step.step_no], |row| row.get(0),
+        ).optional().map_err(storage_error)?;
+        let Some(reference) = reference else { return Ok(None) };
+        #[derive(serde::Deserialize)]
+        struct Budget { input_limit: u32 }
+        let bytes = self.obligation_object_bytes(&serde_json::from_str(&reference)?).map_err(storage_error)?;
+        Ok(Some(serde_json::from_slice::<Budget>(&bytes)?.input_limit))
+    }
+
     /// 在单次写事务中重读全部原请求。有正文终局时让原接收路径优先处理。
     pub fn reselect_inference_input(&self, expected: &shenko_types::subject::SubjectBranchHead,
-        step: &shenko_types::subject::SubjectStep, reason: &str) -> Result<(), ShenkoError> {
+        step: &shenko_types::subject::SubjectStep, cause: InferenceReselection) -> Result<(), ShenkoError> {
         use shenko_types::subject::SubjectStepState;
         use shenko_types::ids::RecordRevision;
         let authority = self.reserve_authority()?;
@@ -409,10 +441,8 @@ impl Store {
                 return Err(ShenkoError::conflict("inference input already advanced"));
             }
             let attempts = Self::subject_request_attempts_tx(&tx, head.agent_id, current.step_id)?;
-            if let Some(request) = current.active_request_id
-                && !attempts.iter().any(|a| a.request_id == request) {
-                return Err(ShenkoError::conflict("registered request is missing"));
-            }
+            let active = current.active_request_id.map(|request| attempts.iter().find(|a| a.request_id == request)
+                .ok_or_else(|| ShenkoError::conflict("registered request is missing"))).transpose()?;
             for attempt in &attempts {
                 if Some(&attempt.input_plan_ref) != current.input_plan_ref.as_ref() {
                     return Err(ShenkoError::conflict("request belongs to a different input"));
@@ -422,6 +452,21 @@ impl Store {
                     return Err(ShenkoError::ResnapshotRequired { reason: "original request has a result".into() });
                 }
             }
+            let terminal = active.and_then(SubjectRequestAttempt::latest_terminal);
+            let rejected = terminal.is_some_and(|t| t.outcome.pointer("/status/rejected/http_status")
+                .and_then(|v| v.as_u64()) == Some(400));
+            let (reason, codec, limit) = match cause {
+                InferenceReselection::Interrupted(reason) if !rejected => (reason, "SubjectInferenceReselection", None),
+                InferenceReselection::RejectedCorrection if rejected && current.state == SubjectStepState::RetryPending
+                    && active.is_some_and(|a| a.state == SubjectRequestState::Terminal)
+                    && terminal.is_some_and(|t| t.result_ref.is_some() && t.outcome["termination"]["kind"] == "transport_rejected") => {
+                    if step_has_effects(&tx, current.step_id)? {
+                        return Err(ShenkoError::conflict("rejected step already has effects"));
+                    }
+                    ("provider rejected pinned correction", "SubjectContextReselection", Some(self.rejected_correction_limit(&current)?))
+                }
+                _ => return Err(ShenkoError::conflict("inference reselection differs from terminal evidence")),
+            };
             let mut next = current.clone();
             next.step_id = EntityId::new();
             next.state = SubjectStepState::Planned;
@@ -434,12 +479,13 @@ impl Store {
             let mut retired = current.clone();
             retired.state = SubjectStepState::Retired;
             retired.record_revision = RecordRevision(current.record_revision.0 + 1);
-            let evidence = serde_json::json!({"schema_version":1,"reason":reason,
+            let mut evidence = serde_json::json!({"schema_version":1,"reason":reason,
                 "step_id":current.step_id,"next_step_id":next.step_id,"input_plan_ref":current.input_plan_ref,
                 "prior_retry_reason_ref":current.retry_reason_ref,
                 "requests":attempts.iter().map(|a| (a.request_id,a.attempt_id,&a.terminal,&a.resolved_terminal)).collect::<Vec<_>>()});
+            if let Some(limit) = limit { evidence["input_limit"] = limit.into(); }
             retired.retry_reason_ref = Some(self.cas.seal_object(&serde_json::to_vec(&evidence)?,
-                "application/json", "inference_recovery", "SubjectInferenceReselection", 1)?.object);
+                "application/json", "inference_recovery", codec, 1)?.object);
             self.requeue_rejected_inputs(&tx, &head, &current)?;
             self.replace_subject_step(&tx, &mut head, &current, &retired, &next)?;
             tx.commit().map_err(storage_error)?;

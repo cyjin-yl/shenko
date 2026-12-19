@@ -91,7 +91,10 @@ struct SelectedEvent { event_id: EntityId }
 #[derive(serde::Deserialize)]
 struct CorrectionOrigin { parent_input_ref: ObjectRef }
 #[derive(serde::Deserialize, Default)]
-struct CorrectionContext { correction_observation: Option<CorrectionOrigin> }
+struct CorrectionContext {
+    correction_observation: Option<CorrectionOrigin>,
+    estimated_input_tokens: Option<u32>,
+}
 #[derive(serde::Deserialize)]
 struct CorrectionParent { schema_version: u64, events: Vec<SelectedEvent>, #[serde(default)] context: CorrectionContext }
 
@@ -99,6 +102,18 @@ impl Store {
     fn correction_parent(&self, reference: &ObjectRef) -> Result<CorrectionParent, ShenkoError> {
         let bytes = self.obligation_object_bytes(reference).map_err(storage_error)?;
         Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    /// A 400 is conclusive rejection, but says nothing about the tokenizer
+    /// or the actual ceiling. Require progress against both complete seals.
+    pub(crate) fn rejected_correction_limit(&self, previous: &SubjectStep) -> Result<u32, ShenkoError> {
+        let plan = previous.input_plan_ref.as_ref().ok_or_else(|| invalid("rejected input missing"))?;
+        let rejected = self.correction_parent(plan)?.context;
+        let origin = rejected.correction_observation.ok_or_else(|| invalid("rejected input is not a correction"))?;
+        let parent = self.correction_parent(&origin.parent_input_ref)?.context;
+        parent.estimated_input_tokens.zip(rejected.estimated_input_tokens)
+            .and_then(|(a, b)| a.min(b).checked_sub(1)).filter(|limit| *limit > 0)
+            .ok_or_else(|| invalid("cannot establish a smaller correction budget"))
     }
 
     /// Plan R0 using durable input and exact parent-seal provenance. The
