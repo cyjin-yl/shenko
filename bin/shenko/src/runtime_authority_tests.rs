@@ -454,7 +454,7 @@ fn dispatcher_preparation_joins_own_writer_after_host_stop() -> Result<()> {
             result
         };
         let ready = crate::runtime_start::await_dispatcher_preparation(
-            &host, &authority.cancel, &authority, &store, std::future::pending(), prepare,
+            &host, &authority.cancel, &CancellationToken::new(), &authority, &store, std::future::pending(), prepare,
         ).await?;
         assert!(joined && !ready);
         authority.finish_result(Ok(()))
@@ -471,7 +471,7 @@ async fn dispatcher_preparation_preserves_unrelated_and_compound_failures() -> R
     let stop = |error: anyhow::Error| async {
         let authority = RuntimeAuthority::attach(&fixture.0, &store, CancellationToken::new())?;
         crate::runtime_start::await_dispatcher_preparation(
-            &host, &authority.cancel, &authority, &store, std::future::pending(), std::future::ready(Err(error)),
+            &host, &authority.cancel, &CancellationToken::new(), &authority, &store, std::future::pending(), std::future::ready(Err(error)),
         ).await
     };
     let other = EntityId::new();
@@ -485,10 +485,63 @@ async fn dispatcher_preparation_preserves_unrelated_and_compound_failures() -> R
     let authority = RuntimeAuthority::attach(&fixture.0, &store, CancellationToken::new())?;
     authority.cancel.cancel();
     let failure = crate::runtime_start::await_dispatcher_preparation(
-        &host, &authority.cancel, &authority, &store, std::future::pending(),
+        &host, &authority.cancel, &CancellationToken::new(), &authority, &store, std::future::pending(),
         std::future::ready(Err(closed(writer).into())),
     ).await.unwrap_err();
     assert_eq!(failure.root_cause().to_string(), "runtime stopped during dispatcher recovery");
+    Ok(())
+}
+
+#[tokio::test]
+async fn dispatcher_preparation_detects_consumer_failure_before_forwarding_and_during_join() -> Result<()> {
+    let (fixture, store, _) = Fixture::seeded()?;
+    for before_stop in [true, false] {
+        let authority = RuntimeAuthority::attach(&fixture.0, &store, CancellationToken::new())?;
+        let consumer = CancellationToken::new();
+        let host = crate::runtime_host::HostStop::default();
+        // 不启动转发任务，精确控制 ACK 故障相对 host 关停和 join 的顺序。
+        if before_stop { consumer.cancel(); }
+        assert!(!authority.cancel.is_cancelled());
+        host.request();
+        let mut joined = false;
+        let prepare = async {
+            assert!(authority.cancel.is_cancelled());
+            assert_eq!(authority.shutdown_requested.load(Ordering::Acquire), !before_stop);
+            if !before_stop { consumer.cancel(); }
+            joined = true;
+            Err(ShenkoError::RuntimeAdmissionClosed {
+                writer_incarnation: store.capabilities().incarnation,
+            }.into())
+        };
+        let failure = crate::runtime_start::await_dispatcher_preparation(
+            &host, &authority.cancel, &consumer, &authority, &store, std::future::pending(), prepare,
+        ).await.unwrap_err();
+        assert!(joined);
+        assert_eq!(failure.root_cause().to_string(), "runtime stopped during dispatcher recovery");
+    }
+    Ok(())
+}
+
+#[test]
+fn dispatcher_preparation_retains_storage_failure_during_authority_recovery() -> Result<()> {
+    let (fixture, store, _) = Fixture::seeded()?;
+    let authority = runtime(&fixture.0, &store)?;
+    authority.request_recovery("authority changed during dispatcher preparation");
+    assert!(authority.recovery_required().is_some() && authority.cancel.is_cancelled());
+    let host = crate::runtime_host::HostStop::default();
+    host.request();
+    let result = tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(
+        crate::runtime_start::await_dispatcher_preparation(
+            &host, &authority.cancel, &CancellationToken::new(), &authority, &store, std::future::pending(),
+            std::future::ready(Err(ShenkoError::storage("CAS lease failed").into())),
+        ),
+    );
+    assert!(store.ledger.writer_is_open());
+    let failure = authority.finish_result(result.map(|_| ())).unwrap_err();
+    assert!(matches!(failure.downcast_ref::<ShenkoError>(), Some(ShenkoError::Storage(message))
+        if message == "CAS lease failed"));
+    assert!(has_storage_failure(&failure) && !requires_reconstruction(&failure));
+    assert!(format!("{failure:#}").contains("runtime stopped during dispatcher recovery"));
     Ok(())
 }
 

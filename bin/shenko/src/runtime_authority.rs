@@ -61,7 +61,7 @@ pub(crate) fn observation_failure(error: anyhow::Error) -> anyhow::Error {
     error.context(RuntimeObservationFailure)
 }
 
-fn has_storage_failure(error: &anyhow::Error) -> bool {
+pub(crate) fn has_storage_failure(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<ShenkoError>()
         .is_some_and(|error| matches!(error, ShenkoError::Storage(_)))
