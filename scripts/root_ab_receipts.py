@@ -143,8 +143,15 @@ def _bound_file_errors(
         return
     if file_facts is None:
         return
-    fact = file_facts.get(label)
+    # Supplied facts mean file verification is enabled: every bound file must
+    # have a resolved fact, and a missing or malformed one is an error rather
+    # than a silent skip.
+    if label not in file_facts:
+        errors.append("%s has no caller-resolved file fact" % label)
+        return
+    fact = file_facts[label]
     if not isinstance(fact, Mapping):
+        errors.append("%s file fact is not an object" % label)
         return
     absolute = fact.get("absolute_path", path)
     if not fact.get("is_file"):
@@ -165,6 +172,10 @@ def validate_receipt(
     the receipt's mechanical structure.  A caller may pass facts obtained from
     its own I/O layer to retain digest and regular-file checks without making
     this validator perform filesystem work.
+
+    When ``file_facts`` is supplied it must cover every bound file that has a
+    path and a well-formed digest: a missing or malformed fact for such a
+    binding is itself an error.
     """
     errors: list[str] = []
     if not isinstance(receipt, dict):

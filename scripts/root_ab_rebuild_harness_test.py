@@ -26,6 +26,22 @@ class RootABRollbackChecks(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--binary", result.stdout)
 
+    def test_symlinked_entrypoint_ignores_a_forged_helper_beside_the_link(self):
+        # Launch through a symlink: the helper must resolve next to the real
+        # script, never next to the link, where a forged same-named module
+        # could otherwise be loaded.
+        with tempfile.TemporaryDirectory() as temporary:
+            link_dir = Path(temporary)
+            (link_dir / "root_ab_receipts.py").write_text(
+                'raise RuntimeError("forged helper loaded")\n')
+            link = link_dir / "root_ab_rebuild_harness.py"
+            link.symlink_to(Path(__file__).with_name("root_ab_rebuild_harness.py"))
+            result = subprocess.run(
+                [sys.executable, "-I", str(link), "--help"],
+                capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("--binary", result.stdout)
+
     def test_failed_cli_keeps_initial_timeout_and_final_diagnostic(self):
         runner = harness.Harness.__new__(harness.Harness)
         raw = (b"Error: candidate build failed: command deadline elapsed\n"

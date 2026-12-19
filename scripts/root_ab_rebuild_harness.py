@@ -80,7 +80,9 @@ from urllib.parse import quote
 
 def _load_receipt_helpers():
     """Load pure receipt helpers by file path so ``python3 -I`` still works."""
-    path = Path(__file__).with_name("root_ab_receipts.py")
+    # Resolve symlinks first: the helper lives next to the real script, so a
+    # same-named module in a link directory is never loaded by accident.
+    path = Path(__file__).resolve().with_name("root_ab_receipts.py")
     spec = importlib.util.spec_from_file_location("root_ab_receipts", path)
     if spec is None or spec.loader is None:
         raise ImportError("cannot load root_ab_receipts.py")
@@ -866,10 +868,15 @@ def _receipt_file_facts(receipt, base: Path) -> dict[str, dict]:
         candidate = Path(path)
         absolute = candidate if candidate.is_absolute() else base / candidate
         is_file = absolute.is_file()
+        digest = binding.get("sha256")
         facts[label] = {
             "absolute_path": str(absolute),
             "is_file": is_file,
-            "sha256": file_sha256(absolute) if is_file else None,
+            # A malformed digest is rejected by the validator without
+            # consulting facts, so skip the read instead of hashing a
+            # potentially large file for nothing.
+            "sha256": file_sha256(absolute)
+            if is_file and _RECEIPTS.is_hex64(digest) else None,
         }
 
     resolve("source", receipt.get("source"))
