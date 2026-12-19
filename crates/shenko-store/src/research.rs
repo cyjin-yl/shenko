@@ -30,6 +30,8 @@
 //! (`with_mutation` → immediate transaction → `commit_log`), so an epoch
 //! reset, a bank write and a tombstone are ordinary durable commits.
 
+use std::sync::LazyLock;
+
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -1615,11 +1617,7 @@ impl Store {
     ) -> Result<bool, ShenkoError> {
         validate_intervention_scope(reminder.epoch_id, &reminder.scope)?;
         ensure_research_schema(tx)?;
-        if let Some(existing) = read_reminder_by(
-            tx,
-            "SELECT reminder_id FROM intervention_reminders WHERE reminder_id=?1",
-            params![reminder.reminder_id.to_string()],
-        )? {
+        if let Some(existing) = read_reminder_by_id(tx, &reminder.reminder_id.to_string())? {
             // A replay of the same decision keeps the first stored row: the
             // creation clock and the expiry are the first writer's, and the
             // consumption receipt is a later projection of the same row.
@@ -1676,11 +1674,7 @@ impl Store {
     ) -> Result<Option<InterventionReminder>, ShenkoError> {
         let conn = self.ledger.conn.lock();
         ensure_research_schema(&conn)?;
-        read_reminder_by(
-            &conn,
-            "SELECT reminder_id FROM intervention_reminders WHERE reminder_id=?1",
-            params![reminder_id.to_string()],
-        )
+        read_reminder_by_id(&conn, &reminder_id.to_string())
     }
 
     /// The most recent decision of an epoch.
@@ -1688,14 +1682,15 @@ impl Store {
         &self,
         epoch_id: EntityId,
     ) -> Result<Option<InterventionReminder>, ShenkoError> {
+        static LATEST_IN_EPOCH: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "SELECT {REMINDER_COLUMNS} FROM intervention_reminders WHERE epoch_id=?1 \
+                 ORDER BY created_at_ms DESC, reminder_id DESC LIMIT 1"
+            )
+        });
         let conn = self.ledger.conn.lock();
         ensure_research_schema(&conn)?;
-        read_reminder_by(
-            &conn,
-            "SELECT reminder_id FROM intervention_reminders WHERE epoch_id=?1 \
-             ORDER BY created_at_ms DESC, reminder_id DESC LIMIT 1",
-            params![epoch_id.to_string()],
-        )
+        read_reminder(&conn, &LATEST_IN_EPOCH, &epoch_id.to_string())
     }
 
     /// Resolve the addressed consumer from committed epoch/task ownership.
@@ -1805,11 +1800,7 @@ impl Store {
         drop(statement);
         let mut reminders = Vec::with_capacity(ids.len());
         for id in ids {
-            if let Some(reminder) = read_reminder_by(
-                &conn,
-                "SELECT reminder_id FROM intervention_reminders WHERE reminder_id=?1",
-                params![id],
-            )? {
+            if let Some(reminder) = read_reminder_by_id(&conn, &id)? {
                 reminders.push(reminder);
             }
         }
@@ -1855,11 +1846,7 @@ impl Store {
         drop(statement);
         let mut reminders = Vec::with_capacity(ids.len());
         for id in ids {
-            if let Some(reminder) = read_reminder_by(
-                &conn,
-                "SELECT reminder_id FROM intervention_reminders WHERE reminder_id=?1",
-                params![id],
-            )? {
+            if let Some(reminder) = read_reminder_by_id(&conn, &id)? {
                 // An agent-scoped drain never prepares a decision whose
                 // accepted evidence names another author. The decision and its
                 // receipt stay readable; the omission is reported by
@@ -1914,14 +1901,10 @@ impl Store {
         drop(statement);
         let mut omissions = Vec::new();
         for id in ids {
-            if let Some(reminder) = read_reminder_by(
-                &conn,
-                "SELECT reminder_id FROM intervention_reminders WHERE reminder_id=?1",
-                params![id],
-            )? {
-                if let Some(omission) = reminder_omission(&conn, &reminder)? {
-                    omissions.push(omission);
-                }
+            if let Some(reminder) = read_reminder_by_id(&conn, &id)?
+                && let Some(omission) = reminder_omission(&conn, &reminder)?
+            {
+                omissions.push(omission);
             }
         }
         Ok(omissions)
@@ -2248,18 +2231,14 @@ const EPOCH_COLUMNS: &str = "epoch_id,reset_request_id,lineage_id,epoch_no,task_
      constraints_ref,budget_ref,effects_ref,environment_ref,best_candidate_id,brief_ref,\
      reset_from_epoch,reset_reason,reset_receipt,created_at_ms,frozen_at_ms";
 
-/// The full projection of one epoch row.
-const EPOCH_SELECT: &str = "SELECT epoch_id,reset_request_id,lineage_id,epoch_no,task_id,status,\
-     constraints_ref,budget_ref,effects_ref,environment_ref,best_candidate_id,brief_ref,\
-     reset_from_epoch,reset_reason,reset_receipt,created_at_ms,frozen_at_ms FROM research_epochs";
-
 fn read_epoch_by(
     conn: &Connection,
     predicate: &str,
     parameter: impl rusqlite::Params,
 ) -> Result<Option<ResearchEpoch>, ShenkoError> {
+    let sql = format!("SELECT {EPOCH_COLUMNS} FROM research_epochs {predicate}");
     let row = conn
-        .query_row(&format!("{EPOCH_SELECT} {predicate}"), parameter, |row| {
+        .query_row(&sql, parameter, |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, Option<String>>(1)?,
@@ -2378,8 +2357,7 @@ fn pending_scope_reminders(
     drop(statement);
     let mut admitted = Vec::with_capacity(ids.len());
     for id in ids {
-        let reminder = read_reminder_by(conn,
-            "SELECT reminder_id FROM intervention_reminders WHERE reminder_id=?1", params![id])?
+        let reminder = read_reminder_by_id(conn, &id)?
             .ok_or_else(|| ShenkoError::conflict("pending reminder disappeared within its snapshot"))?;
         // A committed decision whose accepted evidence names another author is
         // never prepared for this epoch's agent. It stays readable, and
@@ -2644,22 +2622,23 @@ fn reminder_omission(
     }))
 }
 
-fn read_reminder_by(
+fn read_reminder_by_id(
+    conn: &Connection,
+    reminder_id: &str,
+) -> Result<Option<InterventionReminder>, ShenkoError> {
+    static BY_ID: LazyLock<String> = LazyLock::new(|| {
+        format!("SELECT {REMINDER_COLUMNS} FROM intervention_reminders WHERE reminder_id=?1")
+    });
+    read_reminder(conn, &BY_ID, reminder_id)
+}
+
+fn read_reminder(
     conn: &Connection,
     sql: &str,
-    parameter: impl rusqlite::Params,
+    id: &str,
 ) -> Result<Option<InterventionReminder>, ShenkoError> {
-    // Callers pass a bare id-lookup SELECT; normalize it to the full
-    // projection this reader decodes. A full projection is left untouched.
-    let full = if let Some(predicate) =
-        sql.strip_prefix("SELECT reminder_id FROM intervention_reminders")
-    {
-        format!("SELECT {REMINDER_COLUMNS} FROM intervention_reminders{predicate}")
-    } else {
-        sql.to_string()
-    };
     let row = conn
-        .query_row(&full, parameter, |row| {
+        .query_row(sql, [id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -2744,6 +2723,83 @@ pub const EPOCH_COLUMN_LIST: &str = EPOCH_COLUMNS;
 /// The column list of the reminder table.
 #[allow(dead_code)]
 pub const REMINDER_COLUMN_LIST: &str = REMINDER_COLUMNS;
+
+#[cfg(test)]
+mod reminder_lookup_tests {
+    use super::*;
+
+    fn fixture() -> (tempfile::TempDir, Store, InterventionReminder) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("research.db"), dir.path().join("cas")).unwrap();
+        let reminder = InterventionReminder {
+            reminder_id: EntityId::new(),
+            epoch_id: EntityId::new(),
+            lineage_id: EntityId::new(),
+            decision: InterventionDecisionKind::Remind,
+            policy: "fixture-policy".into(),
+            policy_revision: "1".into(),
+            content: Some("check the evidence".into()),
+            provenance: vec!["source".into()],
+            relevance: Some("current attempt".into()),
+            scope: "subject".into(),
+            expires_at_ms: Some(200),
+            transient: true,
+            bank_entry_ids: vec![EntityId::new()],
+            reason: None,
+            created_at_ms: 100,
+            used_step_id: None,
+            used_at_ms: None,
+        };
+        (dir, store, reminder)
+    }
+
+    fn commit(store: &Store, reminder: &InterventionReminder) -> bool {
+        let mut conn = store.ledger.conn.lock();
+        let tx = conn.transaction().unwrap();
+        let inserted = Store::insert_intervention(&tx, reminder).unwrap();
+        tx.commit().unwrap();
+        inserted
+    }
+
+    #[test]
+    fn replay_preserves_the_first_decision_and_its_usage_receipt() {
+        let (_dir, store, mut original) = fixture();
+        let id = original.reminder_id;
+        assert!(commit(&store, &original));
+        assert_eq!(store.intervention_reminder(EntityId::new()).unwrap(), None);
+
+        let step = EntityId::new();
+        store.record_intervention_use(id, Some(step), 110).unwrap();
+        let replay = InterventionReminder {
+            created_at_ms: 120,
+            expires_at_ms: Some(220),
+            ..original.clone()
+        };
+        assert!(!commit(&store, &replay));
+        original.used_step_id = Some(step);
+        original.used_at_ms = Some(110);
+        assert_eq!(store.intervention_reminder(id).unwrap(), Some(original));
+    }
+
+    #[test]
+    fn latest_in_epoch_orders_by_creation_time_then_reminder_id() {
+        let (_dir, store, mut reminder) = fixture();
+        let epoch = reminder.epoch_id;
+        let id = |n| EntityId(uuid::Uuid::from_u128(n));
+        for (key, time) in [(2, 100), (1, 100), (3, 99)] {
+            reminder.reminder_id = id(key);
+            reminder.created_at_ms = time;
+            assert!(commit(&store, &reminder));
+        }
+        reminder.epoch_id = EntityId::new();
+        reminder.reminder_id = id(4);
+        reminder.created_at_ms = 101;
+        assert!(commit(&store, &reminder));
+
+        let latest = store.latest_intervention(epoch).unwrap().unwrap();
+        assert_eq!(latest.reminder_id, id(2));
+    }
+}
 
 #[cfg(test)]
 mod reminder_author_admission_tests {
