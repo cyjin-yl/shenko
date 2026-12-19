@@ -22,10 +22,9 @@
 3. [docs/specs/architecture.md](specs/architecture.md) — 当前功能边界与各层事实归属
 4. [docs/governance/COMPLETION.md](governance/COMPLETION.md) — 完整交付合同
 5. [docs/governance/AUTONOMY.md](governance/AUTONOMY.md) — 自主决策边界
-6. [docs/requirements/requirements.json](requirements/requirements.json)— 165 项 R 完整分母
-7. [docs/requirements/acceptance-cases.json](requirements/acceptance-cases.json)— 236 条验收 case
-8. [docs/state/coverage.json](state/coverage.json)— 需求级实现与证据状态
-9. [.agents/skills/shenko-dev/SKILL.md](../.agents/skills/shenko-dev/SKILL.md) — 开发原子与约束
+6. [需求、行为、来源和验收索引](requirements/README.md) — 当前总数以各 JSON 索引的 `count` 为准。`5c888ad6` 收录 [177 项需求](requirements/requirements.json)、[75 项行为](requirements/behaviors.json)、[59 条来源](requirements/sources.json)和 [263 条具名验收用例](requirements/acceptance-cases.json)
+7. [docs/state/coverage.json](state/coverage.json) — 需求级实现与证据状态
+8. [.agents/skills/shenko-dev/SKILL.md](../.agents/skills/shenko-dev/SKILL.md) — 开发原子与约束
 
 ## 装配根
 
