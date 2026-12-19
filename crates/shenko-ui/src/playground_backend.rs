@@ -31,7 +31,7 @@ use shenko_types::{
     ids::*, object::*, operation::*, task::*,
 };
 use shenko_wasm::{BoundedOutputPipe, MemoryInputPipe, MountMode, MountSpec, WasiCancellation, WasiCommand, WasmRuntime, WasiRunOutcome, HOME_GUEST_PATH};
-use crate::playground::{ARTIFACT_SCHEMA, ArtifactVersion, PlaygroundState, stable_id, write_immutable};
+use crate::playground::{ARTIFACT_SCHEMA, ArtifactVersion, PlaygroundState, directory_identity, stable_id, write_immutable};
 
 pub const PLAYGROUND_BACKEND_KIND: &str = "playground.backend";
 pub const CONTRACT_TEXT: &str = "shenko.playground.backend/1: WASI preview1 _start or host-process jsonl-1; argv program/action; JSON stdin/stdout; /home isolated persistent rw; /artifact ro; no replay after T1";
@@ -1102,19 +1102,6 @@ fn stop_owned_service_group(service: &mut RunningService, identity: &ProcessIden
 #[cfg(not(target_os = "linux"))]
 fn stop_owned_service_group(_service: &mut RunningService, _identity: &ProcessIdentity) -> Result<Vec<ProcessIdentity>> {
     anyhow::bail!("owned process-group stop observation unavailable on this platform")
-}
-
-fn directory_identity(path: &Path) -> Digest {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let Ok(metadata) = fs::metadata(path) {
-            if metadata.is_dir() {
-                return Digest::blake3(format!("dir:{}:{}", metadata.dev(), metadata.ino()).as_bytes());
-            }
-        }
-    }
-    Digest::blake3(b"missing-directory")
 }
 
 impl ArtifactServiceController {
