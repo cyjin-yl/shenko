@@ -849,10 +849,7 @@ impl Store {
                         || terminal.outcome.pointer("/status/rejected/http_status").and_then(|v| v.as_u64()) == Some(400),
                     _ => false,
                 };
-                let materialized: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM subject_intents WHERE step_id=?1) OR EXISTS(SELECT 1 FROM subject_event_dispositions WHERE step_id=?1) OR EXISTS(SELECT 1 FROM tasks WHERE json_extract(data,'$.created_by_step_id')=?1)",
-                    [step.step_id.to_string()], |row| row.get(0),
-                ).map_err(storage_error)?;
+                let materialized = crate::subject_request::step_has_effects(&tx, step.step_id)?;
                 if dispatch_lost_ref != prev_obj || attempt.attempt_id != *attempt_id || attempt.agent_id != head.agent_id
                     || attempt.step_id != step.step_id || Some(&attempt.input_plan_ref) != step.input_plan_ref.as_ref() || !eligible || materialized {
                     return Err(ShenkoError::conflict("original attempt or step effects changed during inference recovery"));

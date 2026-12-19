@@ -70,6 +70,7 @@ Model bindings use environment variables, not source code:
 | --- | --- |
 | `SHENKO_USE_LOCAL_MODEL=1` | Use a local OpenAI-compatible endpoint |
 | `SHENKO_LOCAL_MODEL_URL` / `SHENKO_LOCAL_MODEL` | Endpoint and model name |
+| `SHENKO_LOCAL_MODEL_MAX_CONTEXT_TOKENS` | Optional ceiling for the matching local endpoint and model, including OpenAI-compatible and vLLM profiles. A smaller advertised limit wins. Profiles keep their own vision capabilities. |
 | `ANTHROPIC_API_KEY` | Use the Anthropic provider |
 | `NAPCAT_WS_URL` / `NAPCAT_BOT_QQ` | QQ channel connection and account binding |
 | `SHENKO_QUOTA_POLICY` | Serialized quota-policy file; unreadable policy fails startup rather than silently running without quotas |

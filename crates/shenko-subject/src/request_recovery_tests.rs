@@ -830,7 +830,7 @@ async fn runtime_reconciled_retry_rebinds_s0_across_local_timeout_and_max_tokens
     let mut diff_model_input = rebound_input;
     let other_binding =
         LocalModelProvider::new("http://127.0.0.1:1".into(), "other-model".into()).binding();
-    super::super::rebind_reconciled_input(&mut diff_model_input, &other_binding, None, None);
+    super::super::rebind_reconciled_input(&mut diff_model_input, &other_binding, None, None, None).unwrap();
     assert_eq!(
         diff_model_input.provider_binding.as_ref(),
         Some(&other_binding)
@@ -3576,6 +3576,139 @@ async fn provider_input_rejections_fail_closed_without_input_reselection() {
         server.abort();
         broker_task.abort();
     }
+}
+
+#[tokio::test]
+async fn rejected_correction_reopens_with_smaller_input_and_commits_once() -> anyhow::Result<()> {
+    run_rejected_correction(false).await
+}
+
+#[tokio::test]
+async fn rejected_correction_cannot_replan_twice_after_reopen() -> anyhow::Result<()> {
+    run_rejected_correction(true).await
+}
+
+async fn run_rejected_correction(reject_again: bool) -> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    let event = message("first input");
+    let fresh = message("intervene after refusal");
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let (tx, mut wires) = tokio::sync::mpsc::unbounded_channel();
+    let mut script = vec![
+        ("200 OK", chat_body("[end]\ninvalid continuation", &[])),
+        ("400 Bad Request", r#"{"error":{"message":"input at least 262145 tokens exceeds 262144"}}"#.into()),
+    ];
+    if reject_again {
+        script.extend_from_within(..);
+    } else {
+        let dispositions = [event.event_id, fresh.event_id].map(|id| (
+            "dispose", serde_json::json!({"event_id":id, "disposition":"acknowledged"}),
+        ));
+        script.push(("200 OK", chat_body("done\n[end]", &dispositions)));
+    }
+    let server = tokio::spawn(serve(listener, "correction", script, tx));
+    let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint, "correction".into()), 1)?;
+    let worker = tokio::spawn(broker.run());
+    let make_subject = |store| -> anyhow::Result<_> {
+        let subject = state(store, agent)?.with_broker(handle.clone()).with_output_end_required(true)
+            .with_model_capabilities(Some(ProviderCapabilities {
+                binding: handle.binding().clone(), max_context_tokens: Some(220_000), vision: None,
+            })).with_max_tokens(None);
+        subject.context_registry.install(super::OfferedCapacityPolicy::new().0).unwrap();
+        Ok(subject)
+    };
+    let mut subject = make_subject(store.clone())?;
+    store.append_subject_raw_fact(&subject.head, EntityId::new(), "assistant",
+        &serde_json::json!({"v":1,"text":"旧".repeat(100_000)}))?;
+    admit_web_event(&store, agent, "first", &event);
+    let cancel = CancellationToken::new();
+    let original = subject.step.step_id;
+    assert!(execute_step(1, std::slice::from_ref(&event), &mut subject, &cancel).await?.is_none());
+    let parent = store.get_step(&subject.head.branch_id, original)?.unwrap();
+    let rejection: ControlOutputRejection = serde_json::from_slice(&super::super::read_sealed(
+        &store, parent.retry_reason_ref.as_ref().unwrap())?)?;
+    assert_eq!(rejection.error.code, "CONTROL_PROTOCOL_INVALID");
+    let original_input = super::super::frozen_input(&store, &parent)?;
+    assert_eq!(original_input.context.reserved_output_tokens, 8_192);
+    let first = wires.recv().await.unwrap();
+    let err = execute_step(1, &[], &mut subject, &cancel).await.unwrap_err();
+    assert!(matches!(err, shenko_types::error::ShenkoError::Protocol(ref p) if p.details["http_status"] == 400));
+    let rejected = wires.recv().await.unwrap();
+    let failed = subject.step.clone();
+    assert_eq!(failed.state, SubjectStepState::RetryPending);
+    let old = super::super::frozen_input(&store, &failed)?;
+    assert!(old.context.correction_observation.is_some());
+    assert_eq!(old.context.reserved_output_tokens, original_input.context.reserved_output_tokens);
+    let original_estimate = original_input.context.estimated_input_tokens.unwrap();
+    let correction_estimate = old.context.estimated_input_tokens.unwrap();
+    assert!(correction_estimate > original_estimate);
+    assert!(old.context.budget_input_tokens.unwrap() <= 148_265);
+    assert!(rejected.to_string().len() > first.to_string().len());
+    drop((subject, store));
+    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+    admit_web_event(&store, agent, "fresh", &fresh);
+    let subject = make_subject(store.clone())?;
+    let mut task = tokio::spawn(super::super::run_subject_loop(subject, cancel.clone()));
+    if reject_again {
+        let error = tokio::time::timeout(Duration::from_secs(10), task).await??.unwrap_err();
+        assert!(matches!(error, shenko_types::error::ShenkoError::Protocol(ref p) if p.details["http_status"] == 400));
+        let revised = wires.try_recv()?;
+        assert!(revised.to_string().len() < first.to_string().len());
+        let second_correction = wires.try_recv()?;
+        assert_ne!(second_correction, rejected);
+        let (_, blocked) = store.load_subject(agent)?;
+        assert_eq!(blocked.state, SubjectStepState::RetryPending);
+        assert_ne!(blocked.step_id, failed.step_id);
+        drop(store);
+        let reopened = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+        let again = make_subject(reopened.clone())?;
+        assert!(tokio::time::timeout(Duration::from_secs(5), super::super::run_subject_loop(again, cancel)).await?.is_err());
+        assert_eq!(reopened.load_subject(agent)?.1.step_id, blocked.step_id);
+        assert_eq!(reopened.subject_request_attempts_for_step(agent, blocked.step_id)?.len(), 1);
+        assert!(wires.try_recv().is_err());
+        server.abort();
+        worker.abort();
+        return Ok(());
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if store.load_subject(agent)?.0.committed_step_no >= 1 { break; }
+            tokio::select! {
+                _result = &mut task => anyhow::bail!("stopped before S1: {_result:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {},
+            }
+        }
+        anyhow::Ok(())
+    }).await??;
+    cancel.cancel();
+    task.await??;
+    let revised = wires.recv().await.unwrap().to_string();
+    assert!(revised.contains("first input") && revised.contains("intervene after refusal"));
+    // R0 already recorded this output and its rejection in history. A new
+    // S0 must not append the failed correction a second time.
+    assert_eq!(revised.matches("invalid continuation").count(), 1);
+    assert!(revised.contains("CONTROL_PROTOCOL_INVALID"));
+    assert!(revised.len() < rejected.to_string().len());
+    let (head, next) = store.load_subject(agent)?;
+    let committed = store.get_step(&head.branch_id, head.committed_step_id.unwrap())?.unwrap();
+    let new = super::super::frozen_input(&store, &committed)?;
+    assert!(new.context.correction_observation.is_none());
+    let revised_budget = new.context.budget_input_tokens.unwrap();
+    assert!(revised_budget < original_estimate);
+    assert_ne!(new.request_id, old.request_id);
+    assert_eq!(store.rejected_input_limit(&next)?, None);
+    eprintln!("synthetic original={original_estimate} correction={correction_estimate} replanned={revised_budget}");
+    let retired = store.get_step(&failed.branch_id, failed.step_id)?.unwrap();
+    assert_eq!(retired.state, SubjectStepState::Retired);
+    assert_eq!(retired.input_plan_ref, failed.input_plan_ref);
+    assert_eq!(store.subject_request_attempts_for_step(agent, failed.step_id)?.len(), 1);
+    assert_eq!(store.event_disposition_commit(agent, event.event_id)?, Some(head.committed_at));
+    assert_eq!(store.event_disposition_commit(agent, fresh.event_id)?, Some(head.committed_at));
+    assert!(store.committed_intents(None, None, 10)?.is_empty());
+    server.abort();
+    worker.abort();
+    Ok(())
 }
 
 #[tokio::test]

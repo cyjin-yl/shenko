@@ -15,7 +15,7 @@ use futures::future::{Either, select};
 use shenko_identity::IdentityService;
 use shenko_kernel::hooks::{HookPayload, HookPointId, HookRegistry, HookSnapshot};
 use shenko_kernel::services::CognitionProjectionHandle;
-use shenko_store::subject_request::{SubjectRequestAttempt, SubjectRequestState};
+use shenko_store::subject_request::{InferenceReselection, SubjectRequestAttempt, SubjectRequestState};
 use shenko_types::commit::CommitRef;
 use shenko_types::cognition::{
     CAP_ATTENTION_POLICY, CAP_IDLE_PERCEPTION, CAP_SUBJECT_FRAME, CapabilityDecision,
@@ -197,14 +197,23 @@ fn same_physical_model_endpoint(
             ProviderBinding::Anthropic {
                 base_url: a,
                 model: am,
+                api_version: av,
+                credential_fingerprint: af,
                 ..
             },
             ProviderBinding::Anthropic {
                 base_url: b,
                 model: bm,
+                api_version: bv,
+                credential_fingerprint: bf,
                 ..
             },
-        ) => a.trim_end_matches('/') == b.trim_end_matches('/') && am == bm,
+        ) => {
+            a.trim_end_matches('/') == b.trim_end_matches('/')
+                && am == bm
+                && av == bv
+                && af == bf
+        }
         (
             ProviderBinding::Profile { profile: a, .. },
             ProviderBinding::Profile { profile: b, .. },
@@ -212,6 +221,13 @@ fn same_physical_model_endpoint(
             a.endpoint_origin.trim_end_matches('/') == b.endpoint_origin.trim_end_matches('/')
                 && a.model_id == b.model_id
                 && a.backend_family == b.backend_family
+                // Frozen originals carry the metering of the exact receiver:
+                // a different credential, transport or installed process on
+                // the same URL is a different receiver, so its image charge
+                // must be re-established, not inherited.
+                && a.transport == b.transport
+                && a.auth == b.auth
+                && a.process_generation == b.process_generation
         }
         _ => false,
     }
@@ -259,7 +275,20 @@ fn rebind_reconciled_input(
     new_binding: &shenko_broker::request::ProviderBinding,
     configured_max_tokens: Option<u64>,
     live_capabilities: Option<&shenko_broker::request::ProviderCapabilities>,
-) {
+    persistent_limit: Option<u32>,
+) -> Result<(), ShenkoError> {
+    let has_images = input.payload.messages.iter().flat_map(|m| &m.parts).any(|p| p.is_image());
+    if has_images && !input.provider_binding.as_ref().is_some_and(|old| same_physical_model_endpoint(old, new_binding)) {
+        return Err(ShenkoError::conflict("frozen images cannot be rebound to another endpoint or model"));
+    }
+    // The sealed metering basis: the patch size and image count the frozen
+    // vision_tokens total was computed against, captured before live
+    // capabilities overwrite the sealed declaration.
+    let sealed_image_count = input.payload.messages.iter().flat_map(|m| &m.parts)
+        .filter(|p| p.is_image()).count();
+    let sealed_patch_px = input.context.capabilities.as_deref()
+        .and_then(|caps| caps.vision)
+        .map(|vision| vision.patch_px);
     input.provider_binding = Some(new_binding.clone());
     if let Some(live) = live_capabilities
         .filter(|live| same_physical_model_endpoint(&live.binding, new_binding))
@@ -313,37 +342,70 @@ fn rebind_reconciled_input(
         .and_then(|vision| vision.max_images_per_request)
         .filter(|limit| *limit > 0)
     {
-        let before_images = input
-            .payload
-            .messages
-            .iter()
-            .flat_map(|message| &message.parts)
-            .filter(|part| part.is_image())
-            .count();
-        let omitted = crate::context_projection::enforce_max_images_on_messages(
+        crate::context_projection::enforce_max_images_on_messages(
             &mut input.payload.messages,
             max_images,
         );
-        if omitted > 0 {
-            let remaining = before_images.saturating_sub(omitted);
-            if let Some(layout) = input.context.payload_layout.as_mut() {
-                if remaining == 0 {
-                    layout.vision_tokens = 0;
-                } else if before_images > 0 && layout.vision_tokens > 0 {
-                    let scaled = (u64::from(layout.vision_tokens) * remaining as u64)
-                        / before_images as u64;
-                    layout.vision_tokens = u32::try_from(scaled).unwrap_or(u32::MAX).max(1);
-                }
-            }
-            let vision_tokens = input
-                .context
-                .payload_layout
-                .as_ref()
-                .map_or(0, |layout| layout.vision_tokens);
-            input.context.estimated_input_tokens =
-                crate::context_projection::estimate_payload_tokens(&input.payload, vision_tokens);
-        }
     }
+    // A changed patch size or a dropped image makes the frozen total describe
+    // bytes that are no longer sent under the current capability: it can
+    // undercharge a larger-raster image or overcharge retained ones.
+    // Re-measure every retained image against the current patch size with
+    // the same bounded validation admission used; an unchanged basis keeps
+    // the exact sealed total.
+    let current_patch_px = input.context.capabilities.as_deref()
+        .and_then(|caps| caps.vision)
+        .map(|vision| vision.patch_px);
+    let retained_image_count = input.payload.messages.iter().flat_map(|m| &m.parts)
+        .filter(|p| p.is_image()).count();
+    let vision_tokens = if has_images
+        && (current_patch_px != sealed_patch_px || retained_image_count != sealed_image_count)
+    {
+        let patch_px = current_patch_px
+            .ok_or_else(|| ShenkoError::conflict("rebound model lacks an image budget"))?;
+        let mut charge: u64 = 0;
+        for part in input.payload.messages.iter().flat_map(|m| &m.parts).filter(|p| p.is_image()) {
+            let shenko_broker::request::InferencePart::Image { bytes, .. } = part else {
+                unreachable!("image part filtered by is_image")
+            };
+            let (width, height) = crate::context_projection::revalidated_image_dimensions(bytes)
+                .ok_or_else(|| ShenkoError::conflict("rebound image failed bounded revalidation"))?;
+            charge = charge
+                .checked_add(
+                    u64::from(width).div_ceil(u64::from(patch_px))
+                        * u64::from(height).div_ceil(u64::from(patch_px)),
+                )
+                .ok_or_else(|| ShenkoError::conflict("rebound image charge overflow"))?;
+        }
+        u32::try_from(charge)
+            .map_err(|_| ShenkoError::conflict("rebound image charge overflow"))?
+    } else {
+        input.context.payload_layout.as_ref().map_or(0, |layout| layout.vision_tokens)
+    };
+    let estimate = estimate_payload_tokens(&input.payload, vision_tokens)
+        .ok_or_else(|| ShenkoError::conflict("rebound image charge missing"))?;
+    let previous = input.context.estimated_input_tokens.unwrap_or(estimate);
+    let budget = input.context.budget_input_tokens.unwrap_or(previous)
+        .saturating_add(estimate.saturating_sub(previous)).max(estimate);
+    // The persistent per-(branch, step) rejected-input limit bounds any
+    // re-seal's complete estimate exactly as it bounds a freshly prepared
+    // input: a re-bind refreshes the receiver, it does not outrun a sealed
+    // rejection.
+    if persistent_limit.is_some_and(|limit| estimate > limit) {
+        return Err(ShenkoError::conflict("rebound input exceeds the persistent rejected-input limit"));
+    }
+    let caps = input.context.capabilities.as_deref().and_then(|caps|
+        crate::context_projection::input_model_caps(caps, input.context.reserved_output_tokens));
+    let limit = if has_images {
+        Some(caps.as_ref().and_then(|caps| caps.image_request_context())
+            .ok_or_else(|| ShenkoError::conflict("rebound model lacks an image budget"))?)
+    } else { caps.map(|caps| caps.max_context) };
+    if limit.is_some_and(|limit| budget > limit) {
+        return Err(ShenkoError::conflict("rebound input exceeds the current admission budget"));
+    }
+    input.context.estimated_input_tokens = Some(estimate);
+    input.context.budget_input_tokens = Some(budget);
+    Ok(())
 }
 
 fn step_retry_is_reconciled(
@@ -724,6 +786,19 @@ fn retry_continuation(
         }
         let receipt = crate::subject_receipt::read_terminal_result(&state.store, &attempt)
             .map_err(|error| ShenkoError::storage(format!("{error:#}")))?;
+        // A confirmed rejection is verified against the active sealed receipt
+        // before any re-dispatch, on the lost and the reconciled path alike:
+        // a 400 receipt can land during the reconciliation transaction, after
+        // the first read missed it, and a stale dispatch of the same payload
+        // would re-enter the rejected endpoint.
+        if attempt.latest_terminal().is_some_and(|terminal|
+            terminal.outcome.pointer("/status/rejected/http_status").and_then(|v| v.as_u64()) == Some(400))
+            && !receipt.as_ref().is_some_and(|result|
+                matches!(result.status, shenko_broker::request::InferenceStatus::Rejected { http_status: 400 })
+                    && result.termination.kind == shenko_broker::request::TerminationKind::TransportRejected)
+        {
+            return Ok(RetryDecision::Stopped(ShenkoError::conflict("rejection lacks a matching sealed terminal receipt")));
+        }
         if let Some(result) = receipt.filter(|result| result.termination.kind != shenko_broker::request::TerminationKind::Unknown) {
             let input = frozen_input(&state.store, &step)?;
             if matches!(result.status, shenko_broker::request::InferenceStatus::Success) {
@@ -734,9 +809,36 @@ fn retry_continuation(
                 state.head = head;
                 return Ok(RetryDecision::Continue(Some((std::time::Duration::ZERO, 1))));
             }
-            if lost && matches!(result.status, shenko_broker::request::InferenceStatus::Rejected { http_status: 400 }) {
-                let changed = state.broker.as_ref().is_some_and(|broker| broker.serves_model(broker.binding().model()) &&
-                    (input.provider_binding.as_ref() != Some(broker.binding()) || reconciled_needs_capability_reseal(&input, broker.binding(), state.model_capabilities.as_deref())));
+            if matches!(result.status, shenko_broker::request::InferenceStatus::Rejected { http_status: 400 }) {
+                let binding = input.provider_binding.as_ref().ok_or_else(|| ShenkoError::conflict("missing rejected binding"))?;
+                if result.termination.kind != shenko_broker::request::TerminationKind::TransportRejected
+                    || !result.effective.matches_seal(binding, &input.payload)
+                    || attempt.payload_digest != Digest::blake3(&serde_json::to_vec(&input.payload)?)
+                    || attempt.provider_binding_digest != Digest::blake3(&serde_json::to_vec(binding)?)
+                {
+                    return Err(ShenkoError::conflict("rejection does not match the active sealed request"));
+                }
+                if state.store.rejected_input_limit(&step)?.is_some() {
+                    return Ok(RetryDecision::Stopped(ShenkoError::conflict("provider rejected the replanned input; no further automatic reselection")));
+                }
+                if input.context.correction_observation.is_some() {
+                    reselect_inference(state, InferenceReselection::RejectedCorrection)?;
+                    return Ok(RetryDecision::Continue(Some((std::time::Duration::ZERO, 1))));
+                }
+                // A plain 400 is routed by the binding the rejected request
+                // actually hit, not by the current default: a default that
+                // merely moved elsewhere is not a route change, and re-sending
+                // to the same rejected endpoint is not a retry. Only the
+                // dispatch path's own re-bind decisions count — the original
+                // route no longer resolving, or the shared default needing a
+                // capability re-seal.
+                let changed = state.broker.as_ref().is_some_and(|broker| broker.serves_model(broker.binding().model())
+                    && match input.provider_binding.as_ref() {
+                        Some(binding) if broker.binding() == binding =>
+                            reconciled_needs_capability_reseal(&input, broker.binding(), state.model_capabilities.as_deref()),
+                        Some(binding) => broker.for_binding(binding).is_err(),
+                        None => false,
+                    });
                 if !changed { return Ok(RetryDecision::Stopped(ShenkoError::conflict("provider rejected the sealed input; checking for updated capabilities"))); }
             }
         }
@@ -1422,6 +1524,9 @@ async fn run_subject_loop_owned(
         // 活动步骤可以在恢复时读回原终局，或自行核对后开启新推理。
         if state.step.state == SubjectStepState::RetryPending {
             match retry_continuation(&mut state, None) {
+                // Selection was closed when this iteration drained the inbox.
+                // Start it again so interactive arrivals join the reopened page.
+                Ok(RetryDecision::Continue(_)) if state.step.state == SubjectStepState::Planned => continue,
                 Ok(RetryDecision::Continue(_)) => {}
                 Ok(RetryDecision::Stopped(fault)) => break Err(fault),
                 Err(error) => break Err(error),
@@ -2063,10 +2168,46 @@ fn observed_input_tokens(
         ProviderBinding::Anthropic { .. } => serde_json::from_str::<Response<AnthropicUsage>>(&outcome.raw_response)
             .ok()?.usage?.input_tokens?,
         ProviderBinding::Stub { .. } => return None,
-        // An installed profile names its own usage fields; this projection
-        // only reads the historical local/Anthropic shapes, so a profile
-        // binding stays unknown here instead of guessing a field.
-        ProviderBinding::Profile { .. } => return None,
+        ProviderBinding::Profile { profile, .. } => {
+            // Mirror the broker's per-frame normalization
+            // (parse_openai_completions_usage): the frame-level usage object
+            // first, then a per-choice usage object, otherwise the mapping
+            // still applies to the frame itself. An unmapped counter falls
+            // back to the standard prompt_tokens field of a present usage
+            // object, exactly like the broker. The merged receipt keeps the
+            // last frame that reported, so the frame scan runs in reverse.
+            // A shape neither path can read stays unknown.
+            let count = |json: &str| {
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+                    return None;
+                };
+                let choice = value
+                    .get("choices")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|choices| choices.first());
+                let scope = if value.get("usage").is_some_and(serde_json::Value::is_object) {
+                    Some(&value)
+                } else {
+                    choice.filter(|choice| choice.get("usage").is_some_and(serde_json::Value::is_object))
+                };
+                let mapped = scope
+                    .map(|scope| profile.read_usage(scope).input_tokens)
+                    .unwrap_or_else(|| profile.read_usage(&value).input_tokens);
+                if mapped.is_some() || profile.usage.input_tokens_path.is_some() {
+                    return mapped;
+                }
+                // The broker's unmapped-counter fallback: the standard
+                // prompt_tokens field of whichever usage object is present.
+                let usage_obj = value
+                    .get("usage")
+                    .filter(|v| v.is_object())
+                    .or_else(|| choice.and_then(|c| c.get("usage")).filter(|v| v.is_object()));
+                usage_obj?.get("prompt_tokens").and_then(serde_json::Value::as_u64)
+            };
+            count(&outcome.raw_response).or_else(|| {
+                shenko_types::subject::raw_response_frames(&outcome.raw_response).rev().find_map(count)
+            })?
+        }
     };
     if raw != normalized { return None; }
     u32::try_from(raw).ok()
@@ -2377,7 +2518,7 @@ async fn execute_step_with_hooks(
         let evidence: SubjectRetryEvidence = serde_json::from_slice(&read_sealed(&store, reference)?)?;
         if Some(evidence.request_id) == step.active_request_id
             && matches!(evidence.fact, InferenceRetryFact::DispatchLost { .. }) {
-            reselect_inference(state, "prior dispatch lost its observation")?;
+            reselect_inference(state, InferenceReselection::Interrupted("prior dispatch lost its observation"))?;
             return Ok(None);
         }
     }
@@ -2519,7 +2660,8 @@ async fn execute_step_with_hooks(
                     configured_broker.binding(),
                     state.max_tokens,
                     state.model_capabilities.as_deref(),
-                );
+                    store.rejected_input_limit(&step)?,
+                )?;
                 let rebound_ref = seal_step_object(
                     &store,
                     step.step_no,
@@ -2549,7 +2691,8 @@ async fn execute_step_with_hooks(
                             configured_broker.binding(),
                             state.max_tokens,
                             state.model_capabilities.as_deref(),
-                        );
+                            store.rejected_input_limit(&step)?,
+                        )?;
                         let rebound_ref = seal_step_object(
                             &store,
                             step.step_no,
@@ -3675,8 +3818,8 @@ async fn replace_rejected_output(
     Ok(())
 }
 
-fn reselect_inference(state: &mut SubjectLoopState, reason: &str) -> Result<(), ShenkoError> {
-    state.store.reselect_inference_input(&state.head, &state.step, reason)?;
+fn reselect_inference(state: &mut SubjectLoopState, cause: InferenceReselection) -> Result<(), ShenkoError> {
+    state.store.reselect_inference_input(&state.head, &state.step, cause)?;
     (state.head, state.step) = state.store.load_subject(state.agent_id)?;
     state.context_preparer.take();
     Ok(())
@@ -3723,7 +3866,7 @@ fn result_needs_new_input(
             broker.binding() != binding && broker.for_binding(binding).is_err()) => "the frozen provider is no longer installed",
         _ => return Ok(false),
     };
-    reselect_inference(state, reason)?;
+    reselect_inference(state, InferenceReselection::Interrupted(reason))?;
     Ok(true)
 }
 

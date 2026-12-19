@@ -28,7 +28,7 @@ use crate::request::{
 };
 use crate::stream::{BoundedStreamPublisher, StreamOutcome};
 
-const DEFAULT_MODEL: &str = "qwen3.8-27b";
+pub(crate) const DEFAULT_MODEL: &str = "qwen3.8-27b";
 // Revisions 3 and 4 sealed total HTTP deadlines. New streams renew on output.
 pub(crate) const SERIALIZER_REVISION: u32 = 5;
 
