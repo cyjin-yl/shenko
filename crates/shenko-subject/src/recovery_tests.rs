@@ -248,6 +248,54 @@ fn legacy_zero_without_a_bound_raw_input_count_is_not_observed() {
     assert_eq!(super::observed_input_tokens(&streamed, Some(&profile.binding())), Some(35));
     profile.usage.input_tokens_path = Some("usage.other".into());
     assert_eq!(super::observed_input_tokens(&streamed, Some(&profile.binding())), None);
+    // Per-choice nested usage: the broker's stream normalization reads it
+    // from the choice object, so the projection mirrors the same read and
+    // the sealed frames substantiate the normalized count.
+    profile.usage.input_tokens_path = Some("usage.prompt_tokens".into());
+    streamed.raw_response = concat!(
+        r#"{"choices":[{"delta":{"content":"你好"}}]}"#,
+        "\n",
+        r#"{"choices":[{"usage":{"prompt_tokens":35,"completion_tokens":7}}]}"#,
+        "\n[DONE]"
+    )
+    .into();
+    streamed.usage = Some(serde_json::json!({"input_tokens":35,"output_tokens":7}));
+    assert_eq!(
+        super::observed_input_tokens(&streamed, Some(&profile.binding())),
+        Some(35)
+    );
+    // A normalized count the sealed frames cannot substantiate stays unknown.
+    streamed.usage = Some(serde_json::json!({"input_tokens":36,"output_tokens":7}));
+    assert_eq!(
+        super::observed_input_tokens(&streamed, Some(&profile.binding())),
+        None
+    );
+    // An unmapped counter mirrors the broker's standard-field fallback: the
+    // standard prompt_tokens of a present usage object still substantiates
+    // the normalized count, from either the choice object or the frame; a
+    // count the frames cannot substantiate stays unknown.
+    profile.usage.input_tokens_path = None;
+    streamed.usage = Some(serde_json::json!({"input_tokens":35,"output_tokens":7}));
+    assert_eq!(
+        super::observed_input_tokens(&streamed, Some(&profile.binding())),
+        Some(35)
+    );
+    streamed.raw_response = concat!(
+        r#"{"choices":[{"delta":{"content":"你好"}}]}"#,
+        "\n",
+        r#"{"usage":{"prompt_tokens":35,"completion_tokens":7}}"#,
+        "\n[DONE]"
+    )
+    .into();
+    assert_eq!(
+        super::observed_input_tokens(&streamed, Some(&profile.binding())),
+        Some(35)
+    );
+    streamed.usage = Some(serde_json::json!({"input_tokens":36,"output_tokens":7}));
+    assert_eq!(
+        super::observed_input_tokens(&streamed, Some(&profile.binding())),
+        None
+    );
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }

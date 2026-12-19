@@ -21,6 +21,7 @@ use crate::observability::LogSite;
 
 #[path = "subject_attachment.rs"]
 mod subject_attachment;
+pub(crate) use subject_attachment::revalidated_image_dimensions;
 #[path = "native_history.rs"]
 mod native_history;
 
@@ -69,17 +70,55 @@ pub fn input_model_caps(
     })
 }
 
+/// The budget a step's input projection works against, with the two
+/// admission gates kept distinct. The persistent rejected-input limit and
+/// the admitted model budget answer different questions about different
+/// quantities: mixing them would compare a calibrated charge against an
+/// estimate-derived limit and reject inputs whose calibration legitimately
+/// exceeds the heuristic estimate.
+struct StepInputCaps {
+    /// Caps the projection and the policy window fit against: the admitted
+    /// model budget narrowed by the persistent rejected-input limit, when a
+    /// sealed rejection narrowed this step.
+    caps: Option<ModelCaps>,
+    /// The admitted model budget without the persistent limit. The
+    /// calibrated charge is bounded by this alone.
+    budget: Option<ModelCaps>,
+    /// The persistent rejected-input limit for this (branch, step), sealed
+    /// from the smallest complete estimate in the correction chain. Bounds
+    /// the complete estimate; `None` when no rejection narrowed this step.
+    persistent_limit: Option<u32>,
+}
+
 fn step_input_caps(
     state: &SubjectLoopState,
     capabilities: Option<&ProviderCapabilities>,
     reserved: u32,
-) -> Result<Option<ModelCaps>, ShenkoError> {
-    let mut caps = capabilities.and_then(|provider| input_model_caps(provider, reserved));
-    if let Some(limit) = state.store.rejected_input_limit(&state.step)? {
-        let current = caps.as_mut().ok_or_else(|| ShenkoError::conflict("replanning needs a known context limit"))?;
-        current.max_context = current.max_context.min(limit);
+) -> Result<StepInputCaps, ShenkoError> {
+    let budget = capabilities.and_then(|provider| input_model_caps(provider, reserved));
+    let Some(limit) = state.store.rejected_input_limit(&state.step)? else {
+        return Ok(StepInputCaps { caps: budget.clone(), budget, persistent_limit: None });
+    };
+    let mut caps = budget.clone().ok_or_else(|| ShenkoError::conflict("replanning needs a known context limit"))?;
+    caps.max_context = caps.max_context.min(limit);
+    Ok(StepInputCaps { caps: Some(caps), budget, persistent_limit: Some(limit) })
+}
+
+/// The admitted caps of the currently selected binding, when it is the same
+/// receiver as the frozen one: a correction keeps its parent's binding, and
+/// a reinstalled runtime that narrowed its context must still bound the
+/// write. A different binding is a different receiver; the original seal
+/// stays on its own route.
+fn current_same_binding_caps(
+    state: &SubjectLoopState,
+    frozen: Option<&ProviderCapabilities>,
+    reserved: u32,
+) -> Option<ModelCaps> {
+    let frozen = frozen?;
+    if state.context_binding() != Some(&frozen.binding) {
+        return None;
     }
-    Ok(caps)
+    input_model_caps(state.context_model_capabilities().as_deref()?, reserved)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -2106,7 +2145,18 @@ pub(super) fn prepare_corrected_context(
             "correction output reservation differs from its frozen payload; no dispatch",
         ));
     }
-    let caps = step_input_caps(state, parent_context.capabilities.as_deref(), parent_context.reserved_output_tokens)?;
+    let StepInputCaps { caps, budget: budget_caps, persistent_limit } = {
+        let mut step = step_input_caps(state, parent_context.capabilities.as_deref(), parent_context.reserved_output_tokens)?;
+        // The correction keeps its parent's frozen binding; when the
+        // currently selected binding is that same receiver, its current
+        // admitted budget also bounds the write.
+        if let Some(current) = current_same_binding_caps(state, parent_context.capabilities.as_deref(), parent_context.reserved_output_tokens) {
+            for admitted in [step.caps.as_mut(), step.budget.as_mut()].into_iter().flatten() {
+                admitted.max_context = admitted.max_context.min(current.max_context);
+            }
+        }
+        step
+    };
     let mut payload = parent_payload.clone();
     let Some(parent_layout) = parent_context.payload_layout.as_ref() else {
         // Old plans have no trustworthy boundary for their image/contribution
@@ -2121,7 +2171,11 @@ pub(super) fn prepare_corrected_context(
         let previous = correction_estimate(parent_payload, 0)?;
         let estimate = correction_estimate(&payload, 0)?;
         let budget = budget_tokens(estimate, observed_input_tokens.zip(Some(previous)));
-        if correction_limit(caps.as_ref(), &payload).is_some_and(|limit| budget > limit) {
+        let charge_exceeds = budget_caps.as_ref()
+            .zip(correction_limit(budget_caps.as_ref(), &payload))
+            .is_some_and(|(_, limit)| budget > limit);
+        let estimate_exceeds = persistent_limit.is_some_and(|limit| estimate > limit);
+        if charge_exceeds || estimate_exceeds {
             return Err(ShenkoError::conflict(format!(
                 "legacy correction input budget {budget} exceeds available context; policy projection requires explicit layout migration; original result retained; no dispatch"
             )));
@@ -2220,8 +2274,15 @@ pub(super) fn prepare_corrected_context(
                 estimate = correction_estimate(&payload, layout.vision_tokens)?;
                 budget = estimate.saturating_add(contribution_extra);
             }
+            // Gate B: the calibrated charge fits the admitted model budget.
+            // Gate A: the complete estimate fits the persistent rejected-input
+            // limit; the two answer different questions about different
+            // quantities.
             let limit = correction_limit(Some(caps), &payload).unwrap_or(caps.max_context);
-            let oversized = budget > limit;
+            let charge_limit = correction_limit(budget_caps.as_ref(), &payload)
+                .or_else(|| budget_caps.as_ref().map(|admitted| admitted.max_context));
+            let oversized = charge_limit.is_some_and(|limit| budget > limit)
+                || persistent_limit.is_some_and(|limit| estimate > limit);
             if reproject && !oversized { break selection; }
             // 旧 seal 的冻结载荷能装下时直接沿用。只有策略需要准备时才重算
             // fresh 预留；历史工具状态会随回执变化，不参与原始输入的身份核验。
@@ -2484,7 +2545,8 @@ fn prepare_context_inner(
         max_tokens,
         state.context_model_capabilities().as_deref(),
     )?;
-    let caps = step_input_caps(state, state.context_model_capabilities().as_deref(), reserved_output_tokens)?;
+    let StepInputCaps { caps, budget: budget_caps, persistent_limit } =
+        step_input_caps(state, state.context_model_capabilities().as_deref(), reserved_output_tokens)?;
     let frontier_tokens = caps.as_ref()
         .map(|caps| caps.max_context.saturating_sub(estimate_tokens(&stable.text)).saturating_sub(estimate_tokens(&prompt.text)) / 4);
     let mut obligation_text = obligation_frontier_text(&frontier)?;
@@ -2617,8 +2679,16 @@ fn prepare_context_inner(
         let trigger = budget;
         trigger_at_entry.get_or_insert(trigger);
         let limit = correction_limit(caps.as_ref(), &payload);
-        let overflow = caps.as_ref().zip(limit).filter(|(_, limit)| budget > *limit);
-        let oversized = overflow.is_some();
+        // Two distinct gates. The calibrated charge answers to the admitted
+        // model budget alone; the complete estimate answers to the
+        // persistent rejected-input limit. Comparing the charge against an
+        // estimate-derived limit would reject inputs whose calibration
+        // legitimately exceeds the heuristic estimate.
+        let charge_exceeds = budget_caps.as_ref()
+            .zip(correction_limit(budget_caps.as_ref(), &payload))
+            .is_some_and(|(_, limit)| budget > limit);
+        let estimate_exceeds = persistent_limit.is_some_and(|limit| final_estimate > limit);
+        let oversized = charge_exceeds || estimate_exceeds;
         if !adopted || oversized {
             // The policy window is the only compressible part of this
             // request, so the capacity offered to a strategy is the admitted

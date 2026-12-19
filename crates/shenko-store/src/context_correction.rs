@@ -105,14 +105,31 @@ impl Store {
     }
 
     /// A 400 is conclusive rejection, but says nothing about the tokenizer
-    /// or the actual ceiling. Require progress against both complete seals.
+    /// or the actual ceiling. Require progress against every complete seal
+    /// in the correction chain.
     pub(crate) fn rejected_correction_limit(&self, previous: &SubjectStep) -> Result<u32, ShenkoError> {
         let plan = previous.input_plan_ref.as_ref().ok_or_else(|| invalid("rejected input missing"))?;
-        let rejected = self.correction_parent(plan)?.context;
-        let origin = rejected.correction_observation.ok_or_else(|| invalid("rejected input is not a correction"))?;
-        let parent = self.correction_parent(&origin.parent_input_ref)?.context;
-        parent.estimated_input_tokens.zip(rejected.estimated_input_tokens)
-            .and_then(|(a, b)| a.min(b).checked_sub(1)).filter(|limit| *limit > 0)
+        let mut current = self.correction_parent(plan)?.context;
+        if current.correction_observation.is_none() {
+            return Err(invalid("rejected input is not a correction"));
+        }
+        let mut smallest = current.estimated_input_tokens
+            .ok_or_else(|| invalid("rejected input estimate missing"))?;
+        // Follow the bounded chain to the original request: every complete
+        // seal in the chain constrains the next projection. A direct parent
+        // alone would let a later larger seal mask an earlier smaller one,
+        // and a rejected child's own limit could exceed its ancestor's.
+        let mut depth = 0;
+        while let Some(origin) = current.correction_observation {
+            current = self.correction_parent(&origin.parent_input_ref)?.context;
+            smallest = smallest.min(current.estimated_input_tokens
+                .ok_or_else(|| invalid("chain input estimate missing"))?);
+            depth += 1;
+            if depth > MAX_PINNED_CONTROL_CORRECTIONS {
+                return Err(invalid("correction chain exceeds bounded depth"));
+            }
+        }
+        smallest.checked_sub(1).filter(|limit| *limit > 0)
             .ok_or_else(|| invalid("cannot establish a smaller correction budget"))
     }
 

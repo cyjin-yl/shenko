@@ -444,12 +444,35 @@ impl Store {
             let active = current.active_request_id.map(|request| attempts.iter().find(|a| a.request_id == request)
                 .ok_or_else(|| ShenkoError::conflict("registered request is missing"))).transpose()?;
             for attempt in &attempts {
-                if Some(&attempt.input_plan_ref) != current.input_plan_ref.as_ref() {
-                    return Err(ShenkoError::conflict("request belongs to a different input"));
-                }
                 if let Some(terminal) = attempt.latest_terminal()
                     && terminal.outcome["status"] == "success" {
                     return Err(ShenkoError::ResnapshotRequired { reason: "original request has a result".into() });
+                }
+                if Some(&attempt.input_plan_ref) == current.input_plan_ref.as_ref() {
+                    continue;
+                }
+                // The current plan may be a later reseal of the same step
+                // (a reconciliation re-bind keeps the earlier attempts). A
+                // historical attempt keeps its own sealed identity: verify
+                // it against the plan it was actually sealed from, while
+                // the active attempt stays strictly on the current plan.
+                if Some(&attempt.request_id) == current.active_request_id.as_ref() {
+                    return Err(ShenkoError::conflict("active request belongs to a different input"));
+                }
+                #[derive(serde::Deserialize)]
+                struct SealedRequestPlan {
+                    step_id: EntityId,
+                    step_no: u64,
+                    payload: shenko_broker::request::InferencePayload,
+                    provider_binding: Option<shenko_broker::request::ProviderBinding>,
+                }
+                let plan_bytes = self.obligation_object_bytes(&attempt.input_plan_ref).map_err(storage_error)?;
+                let plan: SealedRequestPlan = serde_json::from_slice(&plan_bytes).map_err(storage_error)?;
+                if plan.step_id != current.step_id || plan.step_no != current.step_no
+                    || Digest::blake3(&serde_json::to_vec(&plan.payload).map_err(storage_error)?) != attempt.payload_digest
+                    || Digest::blake3(&serde_json::to_vec(&plan.provider_binding).map_err(storage_error)?) != attempt.provider_binding_digest
+                {
+                    return Err(ShenkoError::conflict("historical request differs from its sealed input"));
                 }
             }
             let terminal = active.and_then(SubjectRequestAttempt::latest_terminal);
