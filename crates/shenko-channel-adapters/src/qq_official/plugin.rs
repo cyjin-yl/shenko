@@ -131,7 +131,13 @@ impl SendRoute {
         {
             return Err(reject("invalid QQ audience id".into()));
         }
-        if let Some(observed) = ledger.conflicting_reply_kind(id, self.kind).map_err(reject)? {
+        let conflict = ledger.conflicting_reply_kind(id, self.kind).map_err(|detail| {
+            ChannelError::ValidationUnavailable {
+                channel: QQ_OFFICIAL_CHANNEL_ID.into(),
+                detail,
+            }
+        })?;
+        if let Some(observed) = conflict {
             return Err(reject(format!(
                 "QQ inbound audience {observed} conflicts with {}", self.kind
             )));
@@ -374,44 +380,11 @@ impl ChannelPlugin for QqOfficialChannel {
     }
 
     fn staged_text(&self, envelope: &ChannelEnvelope) -> String {
-        let who = envelope
-            .actor
-            .display_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .unwrap_or(envelope.actor.platform_id.as_str());
-        let body = envelope.content.text.trim();
-        let attachments = if envelope.attachments.is_empty() {
-            String::new()
-        } else {
-            let kinds = envelope
-                .attachments
-                .iter()
-                .map(|attachment| {
-                    attachment
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| attachment.kind.clone())
-                })
-                .collect::<Vec<_>>()
-                .join("、");
-            format!("（附 {kinds}）")
-        };
-        let text = if body.is_empty() {
-            attachments
-        } else {
-            format!("{body}{attachments}")
-        };
-        match &envelope.reply_target {
-            Some(target) => format!(
-                "[{who} · {} · audience={} id={}] {text}",
-                self.kinds().iter().find(|kind| kind.tag == target.kind)
-                    .map_or(target.label.as_str(), |kind| kind.audience),
-                target.kind, target.id,
-            ),
-            None => format!("[{who}] {text}"),
-        }
+        let audience = envelope.reply_target.as_ref().map(|target| {
+            self.kinds().iter().find(|kind| kind.tag == target.kind)
+                .map_or(target.label.as_str(), |kind| kind.audience)
+        });
+        crate::common::staged_message(envelope, audience)
     }
 
     fn resolve_reply(&self, kind: &str, id: &str) -> Option<PublicationTarget> {
@@ -558,16 +531,14 @@ impl ChannelPlugin for QqOfficialChannel {
                     route.validate(&ledger, id)?;
                     let reply_to = dispatch.params["msg_id"].as_str();
                     let msg_seq = dispatch.params["msg_seq"].as_u64().unwrap_or(1) as u32;
-                    // Invalidate the implicit retract target before the message
-                    // can leave, even if the caller later cancels this future.
-                    let take_previous = || {
-                        dispatch.conversation.as_deref().and_then(|key| own.lock().remove(key))
+                    let preparation_failed = |stage: &str, error: QqApiError| ChannelError::Rejected {
+                        channel: dispatch.channel.clone(),
+                        detail: format!("message not sent: {stage} failed: {error}"),
                     };
-                    let previous;
                     // A dispatch that carries attachments sends media, not
                     // text: the platform needs an uploaded `file_info`
                     // before it accepts the message.
-                    let answer = if let Some(attachment) = dispatch.attachments.first() {
+                    let body = if let Some(attachment) = dispatch.attachments.first() {
                         let scope = match route.scope {
                             OutboundScope::Group => MediaScope::Group(id.to_string()),
                             OutboundScope::Private => MediaScope::User(id.to_string()),
@@ -579,10 +550,7 @@ impl ChannelPlugin for QqOfficialChannel {
                                 channel: dispatch.channel.clone(),
                                 detail,
                             })?;
-                        let file_name = attachment
-                            .name
-                            .clone()
-                            .unwrap_or_else(|| "attachment".to_string());
+                        let file_name = attachment.name.as_deref().unwrap_or("attachment");
                         let file_type = match attachment.kind.as_str() {
                             "image" => 1,
                             "video" => 2,
@@ -590,29 +558,30 @@ impl ChannelPlugin for QqOfficialChannel {
                             _ => 4,
                         };
                         let uploaded = api
-                            .upload_media(&scope, &bytes, &file_name, file_type)
+                            .upload_media(&scope, &bytes, file_name, file_type)
                             .await
-                            .map_err(|error| map_api_error(&dispatch.channel, error))?;
-                        previous = take_previous();
-                        api.send_media(&scope, &uploaded.file_info, reply_to, msg_seq).await
+                            .map_err(|error| preparation_failed("media upload", error))?;
+                        json!({"msg_type": 7, "media": {"file_info": uploaded.file_info}})
                     } else {
-                        let outbound = build_outbound(&content, route.scope);
-                        previous = if route.scope == OutboundScope::Channel { None } else { take_previous() };
-                        match route.scope {
-                            OutboundScope::Private => api.send_private(id, &outbound, reply_to, msg_seq).await,
-                            OutboundScope::Group => api.send_group(id, &outbound, reply_to, msg_seq).await,
-                            OutboundScope::Channel => api.send_channel(id, &outbound, reply_to).await,
-                        }
+                        build_outbound(&content, route.scope).wire_body()
                     };
+                    let message = api.prepare_message(route.scope, id, body, reply_to, msg_seq)
+                        .await.map_err(|error| preparation_failed("authorization", error))?;
+                    // New ingress may have committed during upload or token renewal.
+                    // No asynchronous work remains between this check and the POST.
+                    route.validate(&ledger, id)?;
+                    let previous = if route.scope == OutboundScope::Channel {
+                        None
+                    } else {
+                        own.lock().remove(id)
+                    };
+                    let receipt = message.post().await
+                        .map_err(|error| map_api_error(&dispatch.channel, error))?;
                     // Only a conclusive refusal proves the previous message
                     // is still the last one. Unknown ids are evidence only.
-                    if let (Some(key), Some(previous)) = (&dispatch.conversation, previous)
-                        && (matches!(&answer, Ok(receipt) if !receipt.accepted)
-                            || matches!(&answer, Err(QqApiError::Rejected { .. })))
-                    {
-                        own.lock().entry(key.clone()).or_insert(previous);
+                    if !receipt.accepted && let Some(previous) = previous {
+                        own.lock().entry(id.to_string()).or_insert(previous);
                     }
-                    let receipt = answer.map_err(|error| map_api_error(&dispatch.channel, error))?;
                     // The bot's own message id is what a later retract
                     // addresses, so it is remembered with the
                     // audience it went to.
@@ -803,13 +772,6 @@ fn is_expired_statement(detail: &str) -> bool {
 /// Map an API failure onto the channel error vocabulary.
 pub fn map_api_error(channel: &str, error: QqApiError) -> ChannelError {
     match error {
-        // Token acquisition and media upload precede the message endpoint.
-        // Their HTTP helper also calls every non-2xx response "Rejected".
-        QqApiError::Rejected { status: status @ (408 | 500..=599), .. } => ChannelError::Unknown {
-            channel: channel.to_string(),
-            detail: format!("QQ prerequisite HTTP {status}"),
-            response: None,
-        },
         QqApiError::Rejected { message, .. } => ChannelError::Rejected {
             channel: channel.to_string(),
             detail: message,

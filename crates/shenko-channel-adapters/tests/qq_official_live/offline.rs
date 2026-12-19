@@ -54,7 +54,7 @@ async fn respond(http: &TcpListener, path: &str, reply: Option<(u16, &str)>) -> 
     }
 }
 
-async fn installed(http: &TcpListener, gateway: &TcpListener) -> Adapters {
+fn cold_start(http: &TcpListener, gateway: &TcpListener) -> Adapters {
     let mut config = QqOfficialConfig::new("fixture", "local-secret");
     config.api_base = format!("http://{}", http.local_addr().unwrap());
     config.token_base = config.api_base.clone();
@@ -62,12 +62,16 @@ async fn installed(http: &TcpListener, gateway: &TcpListener) -> Adapters {
     let data_dir =
         std::env::temp_dir().join(format!("shenko-qq-{}", shenko_types::ids::EntityId::new()));
     std::fs::create_dir(&data_dir).unwrap();
-    let adapters = Adapters::build(AdapterDeps {
+    Adapters::build(AdapterDeps {
         data_dir,
         qq: Some(Arc::new(config)),
         ..Default::default()
     })
-    .unwrap();
+    .unwrap()
+}
+
+async fn installed(http: &TcpListener, gateway: &TcpListener) -> Adapters {
+    let adapters = cold_start(http, gateway);
     let api = adapters.qq.as_ref().unwrap().api();
     let (token, _) = tokio::join!(
         api.access_token(),
@@ -79,6 +83,52 @@ async fn installed(http: &TcpListener, gateway: &TcpListener) -> Adapters {
     );
     assert_eq!(token.unwrap(), "local-token");
     adapters
+}
+
+#[tokio::test]
+async fn preparation_cannot_send_on_error_or_after_a_conflicting_ingress() {
+    timeout(Duration::from_secs(5), async {
+        let http = listener().await;
+        let adapters = cold_start(&http, &listener().await);
+        let plugin = adapters.qq.as_ref().unwrap();
+        let ledger = &adapters.ingress()[0];
+        let dir = ledger.path().unwrap().parent().unwrap().to_owned();
+        let target = plugin.resolve_reply(QQ_OFFICIAL_KIND_GROUP, "room").unwrap();
+        let mut dispatch = plugin.describe(&target, "reply").unwrap();
+        let token_path = "POST /app/getAppAccessToken";
+        let (failed, _) = tokio::join!(
+            plugin.dispatch(&dispatch, "reply"),
+            respond(&http, token_path, Some((503, "{}")))
+        );
+        assert!(matches!(failed, Err(ChannelError::Rejected { .. })));
+
+        let source = json!({"attachments":[{"filename":"picture.png", "content_type":"image/png",
+            "url":format!("http://{}/picture", http.local_addr().unwrap())}]});
+        dispatch.attachments = shenko_channel_adapters::qq_official::events::parse_attachments(&source);
+        let upload_path = "POST /v2/groups/room/files";
+        let (failed, upload) = tokio::join!(plugin.dispatch(&dispatch, "reply"), async {
+            respond(&http, "GET /picture", Some((200, "pixels"))).await;
+            respond(&http, token_path, Some((200, r#"{"access_token":"local-token"}"#))).await;
+            respond(&http, upload_path, Some((503, "{}"))).await
+        });
+        assert_eq!(upload["srv_send_msg"], false);
+        assert!(matches!(failed, Err(ChannelError::Rejected { .. })));
+
+        let (conflict, _) = tokio::join!(plugin.dispatch(&dispatch, "reply"), async {
+            respond(&http, "GET /picture", Some((200, "pixels"))).await;
+            // Dispatch has passed its first check and yielded for the media.
+            let raw = json!({"t":"AT_MESSAGE_CREATE", "d":{"id":"in", "channel_id":"room"}});
+            let envelope = plugin.classify(QQ_OFFICIAL_SOURCE, &raw).unwrap();
+            ledger.record(QQ_OFFICIAL_SOURCE, &envelope, &raw).unwrap();
+            respond(&http, upload_path, Some((200, r#"{"file_info":"file"}"#))).await
+        });
+        assert!(matches!(conflict, Err(ChannelError::Rejected { .. })));
+        // Every request above was a prerequisite. A queued /messages would
+        // have either failed a path assertion or blocked the joined dispatch.
+        assert!(futures::FutureExt::now_or_never(http.accept()).is_none());
+        drop(adapters);
+        std::fs::remove_dir_all(dir).unwrap();
+    }).await.unwrap();
 }
 
 #[tokio::test]
@@ -138,6 +188,13 @@ async fn guild_refusal_keeps_both_codes_and_never_claims_acceptance() {
         assert!(plugin.resolve_reply(QQ_OFFICIAL_KIND_GROUP, "guild-room").is_none());
         let target = plugin.resolve_reply(QQ_OFFICIAL_KIND_CHANNEL, "guild-room").unwrap();
         let dispatch = plugin.describe(&target, "reply").unwrap();
+        let db = rusqlite::Connection::open(ledger.path().unwrap()).unwrap();
+        db.execute_batch("ALTER TABLE adapter_ingress RENAME TO offline").unwrap();
+        assert!(matches!(plugin.describe(&target, "reply"), Err(ChannelError::ValidationUnavailable { .. })));
+        assert!(matches!(plugin.dispatch(&dispatch, "reply").await, Err(ChannelError::ValidationUnavailable { .. })));
+        db.execute_batch("ALTER TABLE offline RENAME TO adapter_ingress").unwrap();
+        drop(db);
+        let dispatch = plugin.describe(&target, "reply").unwrap();
         let body = json!({"code":11263, "err_code":40022001, "message":"频道不存在", "trace_id":"private-trace"});
         let text = body.to_string();
         let (sent, _) = tokio::join!(
@@ -151,6 +208,57 @@ async fn guild_refusal_keeps_both_codes_and_never_claims_acceptance() {
         assert_eq!(receipt.raw, body);
         assert!(receipt.provider_message_id.is_none());
         let dir = ledger.path().unwrap().parent().unwrap().to_owned();
+        drop(adapters);
+        std::fs::remove_dir_all(dir).unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn other_adapters_return_remote_refusals_as_receipts_with_the_original_body() {
+    use shenko_channel_adapters::feishu::{FeishuConfig, events::FEISHU_KIND_CHAT};
+    use shenko_channel_adapters::ilink::{ILinkConfig, events::ILINK_KIND_DIRECT};
+
+    timeout(Duration::from_secs(5), async {
+        let http = listener().await;
+        let mut feishu = FeishuConfig::for_app("fixture", Some("fixture".into()));
+        feishu.base_url = format!("http://{}", http.local_addr().unwrap());
+        let mut ilink = ILinkConfig::new("fixture", "bot");
+        ilink.base_url = feishu.base_url.clone();
+        let dir = std::env::temp_dir().join(format!("shenko-refusals-{}", shenko_types::ids::EntityId::new()));
+        std::fs::create_dir(&dir).unwrap();
+        let adapters = Adapters::build(AdapterDeps {
+            data_dir: dir.clone(), feishu: Some(Arc::new(feishu)), ilink: Some(Arc::new(ilink)), qq: None,
+        }).unwrap();
+        let feishu = adapters.feishu.as_ref().unwrap();
+        let chat = feishu.resolve_reply(FEISHU_KIND_CHAT, "chat").unwrap();
+        let dispatch = feishu.describe(&chat, "reply").unwrap();
+        let answer = json!({"code":230001, "msg":"invalid chat", "error":{"log_id":"trace"}});
+        let (receipt, _) = tokio::join!(feishu.dispatch(&dispatch, "reply"), async {
+            respond(&http, "POST /open-apis/auth/v3/tenant_access_token/internal",
+                Some((200, r#"{"code":0,"tenant_access_token":"fixture"}"#))).await;
+            respond(&http, "POST /open-apis/im/v1/messages?receive_id_type=chat_id",
+                Some((400, &answer.to_string()))).await
+        });
+        let receipt = receipt.unwrap();
+        assert!(!receipt.accepted);
+        assert_eq!(receipt.retcode, 230001);
+        assert_eq!(receipt.raw, answer);
+
+        let ilink = adapters.ilink.as_ref().unwrap();
+        ilink.replies().record("reader", ReplyContext {
+            message_id: "incoming".into(), context_token: Some("context".into()), thread_id: None,
+            at: chrono::Utc::now(),
+        });
+        let user = ilink.resolve_reply(ILINK_KIND_DIRECT, "reader").unwrap();
+        let dispatch = ilink.describe(&user, "reply").unwrap();
+        let answer = json!({"ret":-14, "errmsg":"session expired"});
+        let body = answer.to_string();
+        let (receipt, _) = tokio::join!(ilink.dispatch(&dispatch, "reply"),
+            respond(&http, "POST /ilink/bot/sendmessage", Some((200, &body))));
+        let receipt = receipt.unwrap();
+        assert!(!receipt.accepted);
+        assert_eq!(receipt.retcode, -14);
+        assert_eq!(receipt.raw, answer);
         drop(adapters);
         std::fs::remove_dir_all(dir).unwrap();
     }).await.unwrap();

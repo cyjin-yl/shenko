@@ -259,21 +259,17 @@ async fn send_media_and_guild_channel_endpoints_match_official_paths() {
         .expect("upload_media");
     assert_eq!(uploaded.file_info, "fi-123");
 
-    api.send_media(&group_scope, &uploaded.file_info, Some("in-1"), 1)
-        .await
-        .expect("send_media group");
-    let user_scope = crate::qq_official::api::MediaScope::User("u1".to_string());
-    api.send_media(&user_scope, &uploaded.file_info, None, 1)
-        .await
-        .expect("send_media user");
-
-    let outbound = crate::qq_official::outbound::build_outbound(
-        "hello guild",
-        crate::qq_official::outbound::OutboundScope::Channel,
-    );
-    api.send_channel("ch1", &outbound, Some("in-2"))
-        .await
-        .expect("send_channel");
+    use crate::qq_official::outbound::{OutboundScope, build_outbound};
+    let media = serde_json::json!({"msg_type":7, "media":{"file_info": uploaded.file_info}});
+    let outbound = build_outbound("hello guild", OutboundScope::Channel);
+    for (scope, id, body, reply) in [
+        (OutboundScope::Group, "g1", media.clone(), Some("in-1")),
+        (OutboundScope::Private, "u1", media, None),
+        (OutboundScope::Channel, "ch1", outbound.wire_body(), Some("in-2")),
+    ] {
+        let message = api.prepare_message(scope, id, body, reply, 1).await.unwrap();
+        assert!(message.post().await.unwrap().accepted);
+    }
     api.typing("ch1").await.expect("typing");
     server.await.expect("server done");
 

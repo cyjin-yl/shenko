@@ -74,6 +74,13 @@ pub(crate) fn spawn(
                 }
                 let dispatch = match plugin.describe(target, &publication.content) {
                     Ok(dispatch) => dispatch,
+                    Err(error @ shenko_types::channel::ChannelError::ValidationUnavailable { .. }) => {
+                        // Still ready, with no operation. Revalidate on a later
+                        // pass without refusing this intent or arming a send.
+                        tracing::warn!(err=%error, %intent_id, "publication validation deferred");
+                        tick.reset_after(std::time::Duration::from_secs(5));
+                        continue;
+                    }
                     Err(error) => {
                         if let Err(refusal_error) =
                             reply_store.refuse_publication(intent_id, &error.to_string())

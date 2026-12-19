@@ -464,6 +464,9 @@ fn classify_error(error: &ChannelError) -> LiveOutcome {
             code: None,
             http_status: None,
         },
+        ChannelError::ValidationUnavailable { detail, .. } => LiveOutcome::Skipped {
+            reason: detail.clone(),
+        },
         ChannelError::GenerationRefused { detail, .. } => LiveOutcome::Refused {
             message: detail.clone(),
             code: None,
@@ -1461,6 +1464,12 @@ fn a_configured_openid_is_enough_for_a_live_run() {
 
 #[test]
 fn the_classifier_requires_action_evidence_and_preserves_optional_codes() {
+    for code in [40054017, 40054018, 40011033, 50006] {
+        let body = json!({"code": code});
+        assert_eq!(message_verdict(ChannelAction::Send, 200, &body), MessageVerdict::Refused(code));
+        assert_eq!(message_verdict(ChannelAction::Send, 400, &body), MessageVerdict::Refused(code));
+        assert!(matches!(message_verdict(ChannelAction::Send, 503, &body), MessageVerdict::Unknown(_)));
+    }
     assert_eq!(
         classify_body(
             ChannelAction::Send,

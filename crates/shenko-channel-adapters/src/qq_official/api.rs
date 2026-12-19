@@ -52,14 +52,15 @@ pub enum MessageVerdict {
 fn send_refusal(code: i64, body: &Value) -> bool {
     matches!(code,
         // Invalid request, credentials, permission or nonexistent recipient.
-        40011000..=40011003 | 40011005 | 40011007 | 40011020..=40011022
-        | 40011026..=40011029 | 40011032 | 40011035..=40011040
+        50006 | 40011000..=40011003 | 40011005 | 40011007 | 40011020..=40011022
+        | 40011026..=40011029 | 40011032 | 40011033 | 40011035..=40011040
         | 40012001 | 40012002 | 40012004..=40012011 | 40022001
         // Unsupported payload, expired reply, audience restrictions or quota.
         | 40034002 | 40034005..=40034013 | 40034024..=40034036
         | 40034100..=40034103 | 40034105..=40034116 | 40034119
         | 40034124..=40034128 | 40034130..=40034135 | 40034137..=40034140
         | 40034142..=40034146 | 40054002..=40054004 | 40054007..=40054011 | 40054013
+        | 40054017 | 40054018
     ) && body.as_object().is_some_and(|fields| fields.iter().all(|(key, value)| {
         match key.as_str() {
             "code" | "err_code" => true,
@@ -323,90 +324,34 @@ impl QqOfficialApi {
         }
     }
 
-    /// Send one message to a single chat.
-    pub async fn send_private(
+    /// Finish all asynchronous prerequisites before the plugin checks the
+    /// audience one last time. Only `PreparedMessage::post` can send it.
+    pub(super) async fn prepare_message(
         &self,
-        openid: &str,
-        outbound: &crate::qq_official::outbound::OfficialOutbound,
+        scope: super::outbound::OutboundScope,
+        id: &str,
+        mut body: Value,
         reply_to: Option<&str>,
         msg_seq: u32,
-    ) -> Result<ChannelReceipt, QqApiError> {
-        let url = format!(
-            "{}/v2/users/{openid}/messages",
-            self.config.api_base()
-        );
-        self.send_message(&url, outbound, reply_to, msg_seq).await
-    }
-
-    /// Send one message to a group.
-    pub async fn send_group(
-        &self,
-        group_openid: &str,
-        outbound: &crate::qq_official::outbound::OfficialOutbound,
-        reply_to: Option<&str>,
-        msg_seq: u32,
-    ) -> Result<ChannelReceipt, QqApiError> {
-        let url = format!(
-            "{}/v2/groups/{group_openid}/messages",
-            self.config.api_base()
-        );
-        self.send_message(&url, outbound, reply_to, msg_seq).await
-    }
-
-    /// Send one message to a guild channel.
-    pub async fn send_channel(
-        &self,
-        channel_id: &str,
-        outbound: &crate::qq_official::outbound::OfficialOutbound,
-        reply_to: Option<&str>,
-    ) -> Result<ChannelReceipt, QqApiError> {
-        let url = format!(
-            "{}/channels/{channel_id}/messages",
-            self.config.api_base()
-        );
-        self.send_message(&url, outbound, reply_to, 1).await
-    }
-
-    /// Send one media message; the platform needs the `file_info` of an
-    /// uploaded file.
-    pub async fn send_media(
-        &self,
-        scope: &MediaScope,
-        file_info: &str,
-        reply_to: Option<&str>,
-        msg_seq: u32,
-    ) -> Result<ChannelReceipt, QqApiError> {
-        let url = scope.messages_url(self.config.api_base());
-        let mut body = json!({
-            "msg_type": 7,
-            "media": { "file_info": file_info },
-        });
+    ) -> Result<PreparedMessage<'_>, QqApiError> {
+        use super::outbound::OutboundScope;
+        let base = self.config.api_base();
+        let url = match scope {
+            OutboundScope::Private => format!("{base}/v2/users/{id}/messages"),
+            OutboundScope::Group => format!("{base}/v2/groups/{id}/messages"),
+            OutboundScope::Channel => format!("{base}/channels/{id}/messages"),
+        };
         if let Some(reply) = reply_to {
             body["msg_id"] = Value::String(reply.to_string());
             body["msg_seq"] = json!(msg_seq);
         }
-        message_receipt(ChannelAction::Send, self.post_authorized(&url, &body).await?)
+        Ok(PreparedMessage {
+            http: &self.http,
+            authorization: self.authorization().await?,
+            url,
+            body,
+        })
     }
-
-    /// The shared body of the three message endpoints.
-    async fn send_message(
-        &self,
-        url: &str,
-        outbound: &crate::qq_official::outbound::OfficialOutbound,
-        reply_to: Option<&str>,
-        msg_seq: u32,
-    ) -> Result<ChannelReceipt, QqApiError> {
-        // The plugin's own surface syntax already decided the message type,
-        // the content field and the quoted message; the platform refuses a
-        // body that carries both `content` and `markdown`.
-        let mut body = outbound.wire_body();
-        if let Some(reply) = reply_to {
-            body["msg_id"] = Value::String(reply.to_string());
-            body["msg_seq"] = json!(msg_seq);
-        }
-        message_receipt(ChannelAction::Send, self.post_authorized(url, &body).await?)
-    }
-
 
     /// Retract one message of a single chat.
     pub async fn retract_private(
@@ -608,6 +553,21 @@ impl QqOfficialApi {
     }
 }
 
+pub(super) struct PreparedMessage<'a> {
+    http: &'a PlatformHttp,
+    authorization: String,
+    url: String,
+    body: Value,
+}
+
+impl PreparedMessage<'_> {
+    pub(super) async fn post(self) -> Result<ChannelReceipt, QqApiError> {
+        let headers = [("Authorization".to_string(), self.authorization)];
+        let answer = self.http.post_json_with_headers(&self.url, &headers, &self.body).await;
+        message_receipt(ChannelAction::Send, answer)
+    }
+}
+
 /// The largest payload the platform accepts in the direct `file_data` upload.
 pub const DIRECT_UPLOAD_LIMIT: usize = 5 * 1024 * 1024;
 
@@ -629,13 +589,6 @@ impl MediaScope {
         match self {
             MediaScope::User(openid) => format!("{base}/v2/users/{openid}/files"),
             MediaScope::Group(openid) => format!("{base}/v2/groups/{openid}/files"),
-        }
-    }
-
-    fn messages_url(&self, base: &str) -> String {
-        match self {
-            MediaScope::User(openid) => format!("{base}/v2/users/{openid}/messages"),
-            MediaScope::Group(openid) => format!("{base}/v2/groups/{openid}/messages"),
         }
     }
 
