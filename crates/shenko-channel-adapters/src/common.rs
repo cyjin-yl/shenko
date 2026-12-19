@@ -32,7 +32,7 @@ pub const ADAPTER_ENVELOPE_SCHEMA_VERSION: u32 = 1;
 
 /// Render the speaker, optional reply label and body. If the connector
 /// supplies an audience name, expose the native send arguments alongside it.
-pub(crate) fn staged_message(envelope: &ChannelEnvelope, audience: Option<&str>) -> String {
+pub fn staged_message(envelope: &ChannelEnvelope, audience: Option<&str>) -> String {
     let who = envelope.actor.display_name.as_deref().map(str::trim)
         .filter(|name| !name.is_empty()).unwrap_or(&envelope.actor.platform_id);
     let mut text = match (&envelope.reply_target, audience) {
