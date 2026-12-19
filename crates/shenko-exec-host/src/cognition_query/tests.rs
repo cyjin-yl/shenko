@@ -111,13 +111,6 @@ impl Fixture {
         }
     }
 
-    fn input_ref(&self, input: &serde_json::Value) -> ObjectRef {
-        self.store.cas.seal_object(
-            &serde_json::to_vec(input).expect("input JSON"),
-            "application/json", "native-cognition", "fixture-input", 1,
-        ).expect("sealed input").object
-    }
-
     fn result(store: &Store, operation_id: EntityId) -> serde_json::Value {
         let receipts = store.external_operation_evidence(operation_id).expect("evidence");
         let object = receipts.last().expect("query receipt")
@@ -131,7 +124,7 @@ impl Fixture {
         handler: &dyn NativeTaskHandler,
         input: serde_json::Value,
     ) -> Result<OperationRecord> {
-        let input_ref = self.input_ref(&input);
+        let input_ref = seal_cognition_json(&self.store, &input, "fixture-input")?;
         let (task, invocation) = self.task(&handler.descriptor()?, &input_ref);
         Ok(handler.execute(self.native(task, invocation, input)).await.expect("native execution"))
     }
@@ -351,12 +344,16 @@ async fn reopened_legacy_frozen_query_keeps_its_input_and_single_attempt() -> Re
     );
     // Historical v1 bytes: public decoding must not change the durable codec.
     let legacy_bytes = br#"{"op":"evidence","unit_id":"awareness.query.recovery"}"#;
-    let input_ref = handler.seal_bytes(legacy_bytes, "cognition-query-frozen-input")
-        .expect("old frozen input");
+    let input_ref = seal_cognition_bytes(&fixture.store, legacy_bytes, "cognition-query-frozen-input")?;
+    assert_eq!(input_ref.digest, Digest::blake3(legacy_bytes));
+    assert_eq!(input_ref.bytes, legacy_bytes.len() as u64);
+    assert_eq!(input_ref.media_type, "application/json");
+    assert_eq!(input_ref.store_namespace, "native-cognition");
+    assert_eq!(input_ref.codec.name, "cognition-query-frozen-input");
+    assert_eq!(input_ref.codec.major, 1);
     let public = serde_json::json!({"unit_id": "awareness.query.recovery"});
     let frozen = handler.freeze(public).expect("public query");
-    assert_eq!(handler.seal(&frozen, "cognition-query-frozen-input").expect("sealed query").digest,
-        input_ref.digest);
+    assert_eq!(seal_cognition_json(&fixture.store, &frozen, "cognition-query-frozen-input")?, input_ref);
     let (task, invocation) = fixture.task(&handler.descriptor()?, &input_ref);
     let native = fixture.native(task.clone(), invocation, serde_json::Value::Null);
     let (mut operation, mut attempt) = handler.operation_parts(&native, input_ref.clone())
@@ -419,7 +416,7 @@ async fn invalid_public_shapes_do_not_arm_or_mutate_the_task() -> Result<()> {
         } else {
             CognitionQueryHandler::evidence(Arc::clone(&fixture.store), Arc::clone(&fixture.catalog))
         };
-        let input_ref = fixture.input_ref(&input);
+        let input_ref = seal_cognition_json(&fixture.store, &input, "fixture-input")?;
         let (task, invocation) = fixture.task(&handler.descriptor()?, &input_ref);
         let task_id = task.task_id;
         let before = serde_json::to_value(fixture.store.external_task(task_id).expect("before task"))
