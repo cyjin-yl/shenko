@@ -3675,7 +3675,7 @@ async fn run_rejected_correction(reject_again: bool) -> anyhow::Result<()> {
         loop {
             if store.load_subject(agent)?.0.committed_step_no >= 1 { break; }
             tokio::select! {
-                result = &mut task => anyhow::bail!("stopped before S1: {result:?}"),
+                _result = &mut task => anyhow::bail!("stopped before S1: {_result:?}"),
                 _ = tokio::time::sleep(Duration::from_millis(10)) => {},
             }
         }
