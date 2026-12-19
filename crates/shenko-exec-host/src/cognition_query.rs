@@ -25,6 +25,8 @@ use shenko_types::{
 };
 use std::sync::Arc;
 
+use crate::cognition_task::{seal_cognition_bytes, seal_cognition_json};
+
 const LIST_CONTRACT: &[u8] = b"shenko.cognition.unit.list/v1: bounded paginated discovery of the installed cognition units; no external effects";
 const EVIDENCE_CONTRACT: &[u8] = b"shenko.cognition.unit.evidence/v1: reads the registered observations and trial records of one installed unit; no external effects";
 const MAX_NORMALIZED_BYTES: usize = 480 * 1024;
@@ -117,24 +119,6 @@ impl CognitionQueryHandler {
         }
     }
 
-    fn seal_bytes(&self, bytes: &[u8], schema: &str) -> Result<ObjectRef> {
-        match self
-            .store
-            .cas
-            .seal_object(bytes, "application/json", "native-cognition", schema, 1)
-        {
-            Ok(sealed) => Ok(sealed.object),
-            Err(error) => {
-                self.store.close_external_writer();
-                Err(error.into())
-            }
-        }
-    }
-
-    fn seal<T: Serialize + ?Sized>(&self, value: &T, schema: &str) -> Result<ObjectRef> {
-        self.seal_bytes(&serde_json::to_vec(value)?, schema)
-    }
-
     fn freeze(&self, value: serde_json::Value) -> Result<CatalogQuery> {
         ensure!(value.is_object(), "cognition query input must be a JSON object");
         let query = match self.kind {
@@ -192,12 +176,14 @@ impl CognitionQueryHandler {
             capability_level: "read_only_cognition_units".into(),
             extra: serde_json::json!({}),
         };
-        let resource = self.seal(&bindings, "cognition-query-binding")?;
-        let acceptance = self.seal(
+        let resource = seal_cognition_json(&self.store, &bindings, "cognition-query-binding")?;
+        let acceptance = seal_cognition_json(
+            &self.store,
             "the requested catalog page or the registered evidence, or an explicit failure",
             "cognition-query-acceptance",
         )?;
-        let retry = self.seal(
+        let retry = seal_cognition_json(
+            &self.store,
             "re-read only the frozen query under the original armed attempt; never arm again",
             "cognition-query-retry",
         )?;
@@ -344,11 +330,12 @@ impl CognitionQueryHandler {
             ),
         };
         let bytes = serde_json::to_vec(&result)?;
-        let raw = self.seal_bytes(&bytes, "cognition-query-observation")?;
+        let raw = seal_cognition_bytes(&self.store, &bytes, "cognition-query-observation")?;
         let normalized = if bytes.len() <= MAX_NORMALIZED_BYTES {
             raw.clone()
         } else {
-            self.seal(
+            seal_cognition_json(
+                &self.store,
                 &serde_json::json!({
                     "schema_version": 1,
                     "status": "failed",
@@ -393,7 +380,7 @@ impl CognitionQueryHandler {
             "cognition_query_task_identity_mismatch"
         );
         let frozen = self.freeze(std::mem::take(&mut invocation.input))?;
-        let input_ref = self.seal(&frozen, "cognition-query-frozen-input")?;
+        let input_ref = seal_cognition_json(&self.store, &frozen, "cognition-query-frozen-input")?;
         let (mut operation, mut attempt) = self.operation_parts(&invocation, input_ref)?;
         if let Some(existing) = self.store.arm_external_operation(
             &invocation.task_invocation,

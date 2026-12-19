@@ -68,7 +68,7 @@ pub(super) fn prepare_trial(
     let control_root = control_export.as_ref().and_then(|export| export.packages.first())
         .map(|root| RootIdentity { unit_id: &root.unit.unit_id,
             revision: &root.unit.revision, artifact_digest: &root.unit.artifact_digest });
-    let configuration_ref = seal_trial_object(store, &FrozenConfiguration {
+    let configuration_ref = seal_cognition_json(store, &FrozenConfiguration {
         schema_version: 1, source_export: &export, candidate_enable_root: true,
         control_excluded_unit_id: unit_id, control_root, control_enable_root: false,
     }, "cognition-trial-configuration")?;
@@ -105,7 +105,7 @@ pub(super) fn prepare_condition(
     })).transpose()?;
     // Import's actual resolutions retain any missing candidate dependency
     // boundary in control; a filtered closure is not a claim of equivalence.
-    let installation_ref = seal_trial_object(store, &ConditionInstallation {
+    let installation_ref = seal_cognition_json(store, &ConditionInstallation {
         schema_version: 1, configuration_ref: &prepared.configuration_ref,
         condition, root, import_outcome: &import_outcome,
     }, "cognition-trial-installation")?;
