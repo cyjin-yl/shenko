@@ -55,6 +55,7 @@ use crate::quota_gate::{
     FrozenQuotaSelection, QuotaGate, QuotaRouteOwner, observe_quota_response,
     quota_dispatch_gate, select_quota_route, settle_quota_terminal,
 };
+use crate::child_receipt_verdicts::{dispatch_fence, generation_complete};
 use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
 use shenko_memory::intervention_runtime::PmaContributionRuntime;
 
@@ -577,15 +578,9 @@ struct InterventionReceiptSink {
 
 impl InferenceReceiptSink for InterventionReceiptSink {
     fn may_dispatch(&self) -> Result<DispatchFence> {
-        Ok(match self.store.commit_native_dispatch(
+        Ok(dispatch_fence(self.store.commit_native_dispatch(
             &self.invocation, self.operation.operation_id, self.attempt.attempt_id,
-        )? {
-            shenko_store::child::NativeDispatchTransition::Won => DispatchFence::Send,
-            shenko_store::child::NativeDispatchTransition::Fenced => DispatchFence::Fenced,
-            shenko_store::child::NativeDispatchTransition::AlreadyCommitted => {
-                DispatchFence::Unknown
-            }
-        })
+        )?))
     }
 
     fn record(&self, result: &InferenceResult) -> Result<()> {
@@ -596,11 +591,11 @@ impl InferenceReceiptSink for InterventionReceiptSink {
                     .matches_seal(&self.frozen.provider_binding, &self.frozen.payload),
             "memory intervention result differs from the frozen request"
         );
-        let complete = result.status == InferenceStatus::Success
-            && result.termination.kind == TerminationKind::ProviderTerminal
-            && result.response.as_ref().is_some_and(|response| {
-                matches!(response.stop_reason.as_str(), "stop" | "end_turn" | "stop_sequence")
-            });
+        let complete = generation_complete(
+            result.status,
+            result.termination.kind,
+            result.response.as_ref().map(|response| response.stop_reason.as_str()),
+        );
         let text = result.response.as_ref().map(|response| {
             let end = response
                 .content
