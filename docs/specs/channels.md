@@ -50,23 +50,24 @@ The bin runtime (`bin/shenko/src/main.rs`, publication consumer) drives every
 ready publication through one pipeline, for every registered channel:
 
 1. `Store::ready_publications(limit)` reads the ready index.
-2. No plugin serves `target.channel`, or `describe()` errs
-   (`UnsupportedTarget`/`UnresolvedReply`): `Store::refuse_publication` —
-   durable `blocked` state, effect `none`, the runtime **keeps running**.
-   The old "non-QQ target cancels the runtime" bail is gone.
+2. A missing connector or a definitive `describe()` refusal causes
+   `Store::refuse_publication` to record `blocked` with effect `none`.
+   If `describe()` returns `ValidationUnavailable`, the intent stays `ready`
+   for a later validation pass. No operation is armed or sent.
 3. `Store::arm_publication(intent_id, &dispatch)` — T1: claims the intent and
    arms the operation+attempt before the network is touched. `Ok(None)` means
    another dispatcher already claimed it: never a second send.
 4. The runtime sets `dispatch.echo = operation_id` (durable correlation).
 5. `plugin.dispatch(...)`:
-   - `Ok(receipt)` → `record_publication_receipt` (E1). `accepted` is the
-     plugin's own verdict (`onebot_retcode_zero` for QQ).
+   - `Ok(receipt)` → `record_publication_receipt` (E1). The plugin determines
+     acceptance. A confirmed provider refusal retains its response and records
+     `transport_written`, with effect `none`. Acceptance records `provider_accepted`.
    - `Err(Transport | Unknown)` → `record_publication_unknown` — the request
      may have reached the platform; reconciliation settles it, never
      blind-resends.
-   - `Err(UnsupportedTarget | UnresolvedReply | Rejected)` after arming →
-     deterministic refusal recorded as a failed receipt (effect `none`,
-     resolved).
+   - A local refusal after arming, including a failed final audience check
+     before sending, resolves the operation as failed with effect `none`
+     and no remote observation. The consumer never rearms it.
 6. Every outcome is mirrored as a subject-readable `channel_runtime_facts`
    row (`kind = publication_outcome`, states `accepted | rejected | unknown
    | refused`).
