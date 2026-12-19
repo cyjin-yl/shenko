@@ -254,22 +254,20 @@ impl PlatformAnswer {
             }),
         };
         let id = message_id(&body);
-        let code = body.get(code_field).and_then(Value::as_i64);
-        let accepted = (200..300).contains(&status) && code == Some(0);
-        let refused = matches!(status, 200..=299 | 400..=407 | 409..=499)
-            && code.is_some_and(|value| value != 0) && id.is_none();
-        if !accepted && !refused {
-            return Err(ChannelError::Unknown {
+        let (accepted, retcode) = match (status, body.get(code_field).and_then(Value::as_i64)) {
+            (200..=299, Some(0)) => (true, 0),
+            (200 | 400..=407 | 409..=499, Some(code)) if code != 0 && id.is_none() => (false, code),
+            _ => return Err(ChannelError::Unknown {
                 channel: channel.into(),
                 detail: format!("HTTP {status}: inconclusive action response"),
                 response: Some(Box::new(UnknownChannelResponse {
                     http_status: status, provider_message_id: id, raw: body,
                 })),
-            });
-        }
+            }),
+        };
         Ok(ChannelReceipt {
             status: if accepted { "ok" } else { "failed" }.into(),
-            retcode: code.expect("a conclusive action response has a numeric code"),
+            retcode,
             accepted,
             provider_message_id: id,
             raw: body,
