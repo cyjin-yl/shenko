@@ -20,11 +20,100 @@ def write_json(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 
 
+BUILDER_PATH = "scripts/build_node_wasix_journey.py"
+UNCHANGED_BUILDER_COMPONENTS = (
+    "build_budget", "BUILD_SECONDS", "ASSETS", "fetch_toolchain",
+    "verify_archive_response_rule", "apply_source_patch",
+)
+UNCHANGED_REPOSITORY_FILES = (
+    "scripts/real_node_wasix_journey.py",
+    ".github/workflows/node-wasix-source-build.yml",
+)
+
+
+def resolve_commit(repository, revision):
+    result = subprocess.run(
+        ["git", "rev-parse", "--verify", "--end-of-options", revision + "^{commit}"],
+        cwd=repository, capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"could not resolve baseline revision {revision!r}: {result.stderr.strip()}")
+    commit = result.stdout.strip()
+    if len(commit) != 40 or any(character not in "0123456789abcdef" for character in commit):
+        raise RuntimeError(f"baseline revision {revision!r} did not resolve to a full commit OID")
+    return commit
+
+
+def read_committed_file(repository, commit, relative):
+    result = subprocess.run(
+        ["git", "show", f"{commit}:{relative}"], cwd=repository, capture_output=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"baseline commit {commit} has no readable {relative}: {result.stderr.decode(errors='replace').strip()}")
+    return result.stdout
+
+
+def baseline_receipt(repository, baseline_revision):
+    head_commit = resolve_commit(repository, "HEAD")
+    requested_revision = baseline_revision if baseline_revision is not None else "HEAD"
+    baseline_commit = resolve_commit(repository, requested_revision)
+    explicit = baseline_revision is not None
+    if explicit and baseline_commit == head_commit:
+        raise RuntimeError("--baseline-rev must resolve to a commit different from HEAD")
+    receipt = {
+        "baseline_mode": "explicit_baseline_revision" if explicit else "working_tree_consistency",
+        "baseline_revision_argument": baseline_revision,
+        "baseline_revision": requested_revision,
+        "baseline_commit_oid": baseline_commit,
+        "baseline_is_independent": explicit,
+        "cross_revision_baseline_proof": explicit,
+        "working_tree_matches_baseline": False,
+    }
+    if not explicit:
+        receipt["working_tree_matches_head"] = False
+    return receipt
+
+
+def verify_builder_baseline(repository, receipt):
+    current_path = repository / BUILDER_PATH
+    current = current_path.read_bytes()
+    baseline = read_committed_file(repository, receipt["baseline_commit_oid"], BUILDER_PATH)
+    if current != baseline:
+        raise AssertionError(
+            f"working-tree {BUILDER_PATH} differs from baseline "
+            f"{receipt['baseline_revision']} ({receipt['baseline_commit_oid']})"
+        )
+    current_tree = ast.parse(current_path.read_text())
+    baseline_tree = ast.parse(baseline)
+
+    def component(tree, name):
+        return next(
+            node for node in tree.body
+            if getattr(node, "name", None) == name
+            or isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == name for target in node.targets)
+        )
+
+    for name in UNCHANGED_BUILDER_COMPONENTS:
+        assert ast.dump(component(current_tree, name)) == ast.dump(component(baseline_tree, name)), name
+    for relative in UNCHANGED_REPOSITORY_FILES:
+        if (repository / relative).read_bytes() != read_committed_file(repository, receipt["baseline_commit_oid"], relative):
+            raise AssertionError(
+                f"working-tree {relative} differs from baseline "
+                f"{receipt['baseline_revision']} ({receipt['baseline_commit_oid']})"
+            )
+    result = {**receipt, "working_tree_matches_baseline": True}
+    if receipt["baseline_mode"] == "working_tree_consistency":
+        result["working_tree_matches_head"] = True
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original-evidence", type=Path, required=True)
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--evidence", type=Path, required=True)
+    parser.add_argument("--baseline-rev", help="independent Git revision for the working-tree consistency comparison")
     args = parser.parse_args()
     repository = Path(__file__).resolve().parents[4]
     sys.dont_write_bytecode = True
@@ -57,6 +146,7 @@ def main():
                "original_zip_sha256": sha256(archive), "builder_sha256": sha256(Path(builder.__file__).read_bytes()),
                "original_upstream_commit": builder.SOURCE_COMMIT, "original_upstream_tree": builder.SOURCE_TREE,
                "original_header_sha256": sha256(header), "original_link_blob": builder.source_blob(before)}
+    summary.update(baseline_receipt(repository, args.baseline_rev))
 
     def run_at(source, output, label, command):
         result = subprocess.run(command, cwd=source, env=environment, capture_output=True, timeout=10)
@@ -106,20 +196,8 @@ def main():
                 windows.append({"name": name, "resolved_target": builder.SOURCE_LINK_PATCH["target_path"],
                                 "mode_preserved": True, "target_unchanged": True,
                                 "archive_patch": archive_record, "link_patch": link_record})
-        current = ast.parse(Path(builder.__file__).read_text())
-        base = subprocess.run(["git", "show", "HEAD:scripts/build_node_wasix_journey.py"],
-                              cwd=repository, capture_output=True, check=True).stdout
-        old = ast.parse(base)
-        def component(tree, name):
-            return next(node for node in tree.body if getattr(node, "name", None) == name
-                        or isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets))
-        unchanged = ["build_budget", "BUILD_SECONDS", "ASSETS", "fetch_toolchain", "verify_archive_response_rule", "apply_source_patch"]
-        for name in unchanged:
-            assert ast.dump(component(current, name)) == ast.dump(component(old, name)), name
-        for name in ("scripts/real_node_wasix_journey.py", ".github/workflows/node-wasix-source-build.yml"):
-            prior = subprocess.run(["git", "show", "HEAD:" + name], cwd=repository, capture_output=True, check=True).stdout
-            assert (repository / name).read_bytes() == prior
-        summary.update(passed=True, unchanged_source_components=unchanged,
+        summary.update(verify_builder_baseline(repository, summary), passed=True,
+                       unchanged_source_components=list(UNCHANGED_BUILDER_COMPONENTS),
                        runtime_runner_unchanged=True, workflow_unchanged=True, distinct_windows=len(windows))
     except BaseException as error:
         summary.update(passed=False, error={"type": type(error).__name__, "message": str(error)})
