@@ -4799,7 +4799,6 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "shenko-broker",
  "shenko-channel-napcat",
  "shenko-context-policy",
  "shenko-identity",

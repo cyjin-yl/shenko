@@ -460,17 +460,19 @@ impl Store {
                     return Err(ShenkoError::conflict("active request belongs to a different input"));
                 }
                 #[derive(serde::Deserialize)]
-                struct SealedRequestPlan {
+                struct SealedRequestPlan<'a> {
                     step_id: EntityId,
                     step_no: u64,
-                    payload: shenko_broker::request::InferencePayload,
-                    provider_binding: Option<shenko_broker::request::ProviderBinding>,
+                    #[serde(borrow)]
+                    payload: &'a serde_json::value::RawValue,
+                    #[serde(borrow)]
+                    provider_binding: &'a serde_json::value::RawValue,
                 }
                 let plan_bytes = self.obligation_object_bytes(&attempt.input_plan_ref).map_err(storage_error)?;
                 let plan: SealedRequestPlan = serde_json::from_slice(&plan_bytes).map_err(storage_error)?;
                 if plan.step_id != current.step_id || plan.step_no != current.step_no
-                    || Digest::blake3(&serde_json::to_vec(&plan.payload).map_err(storage_error)?) != attempt.payload_digest
-                    || Digest::blake3(&serde_json::to_vec(&plan.provider_binding).map_err(storage_error)?) != attempt.provider_binding_digest
+                    || Digest::blake3(plan.payload.get().as_bytes()) != attempt.payload_digest
+                    || Digest::blake3(plan.provider_binding.get().as_bytes()) != attempt.provider_binding_digest
                 {
                     return Err(ShenkoError::conflict("historical request differs from its sealed input"));
                 }
