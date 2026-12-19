@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::common::{PlatformAnswer, PlatformHttp};
+use crate::common::{PlatformAnswer, PlatformHttp, encode_url_component};
 
 use super::config::ILinkConfig;
 
@@ -388,7 +388,7 @@ impl ILinkApi {
         format!(
             "{}/download?encrypted_query_param={}",
             self.config.cdn_base_url(),
-            urlencoding(encrypt_query_param)
+            encode_url_component(encrypt_query_param)
         )
     }
 }
@@ -402,20 +402,6 @@ pub struct Updates {
     pub next_cursor: Option<String>,
     /// The long-poll timeout the provider suggests.
     pub long_poll_timeout_ms: u64,
-}
-
-/// Percent-encode a query parameter.
-fn urlencoding(value: &str) -> String {
-    let mut encoded = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                encoded.push(byte as char);
-            }
-            other => encoded.push_str(&format!("%{other:02X}")),
-        }
-    }
-    encoded
 }
 
 /// The timeout the provider's long poll should use.

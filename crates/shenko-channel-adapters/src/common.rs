@@ -881,6 +881,28 @@ pub fn mime_for_name(name: &str) -> Option<String> {
     Some(mime.to_string())
 }
 
+/// Percent-encode one UTF-8 URL path segment or query value.
+///
+/// Only ASCII letters, digits and `-_.~` stay literal. Every other byte,
+/// including a `%` from an already encoded value, becomes uppercase `%HH`.
+pub(crate) fn encode_url_component(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char);
+            }
+            other => {
+                encoded.push('%');
+                encoded.push(HEX[usize::from(other >> 4)] as char);
+                encoded.push(HEX[usize::from(other & 0x0f)] as char);
+            }
+        }
+    }
+    encoded
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -977,5 +999,20 @@ mod tests {
     #[test]
     fn mime_for_name_unknown_extension() {
         assert_eq!(mime_for_name("data.xyz"), None);
+    }
+
+    #[test]
+    fn url_component_encoding_matches_the_byte_for_byte_contract() {
+        for (input, expected) in [
+            ("", ""),
+            ("azAZ09", "azAZ09"),
+            ("-_.~", "-_.~"),
+            (" ", "%20"),
+            ("+/%?&=", "%2B%2F%25%3F%26%3D"),
+            ("中文", "%E4%B8%AD%E6%96%87"),
+            ("%2F", "%252F"),
+        ] {
+            assert_eq!(encode_url_component(input), expected, "input: {input:?}");
+        }
     }
 }
