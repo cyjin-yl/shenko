@@ -1,7 +1,7 @@
 //! Loopback only. Use the installed adapter and the same receipt inspection as a live run.
 use super::*;
 use futures::{SinkExt, StreamExt};
-use shenko_channel_adapters::qq_official::events::QQ_OFFICIAL_KIND_GROUP;
+use shenko_channel_adapters::qq_official::events::{QQ_OFFICIAL_KIND_CHANNEL, QQ_OFFICIAL_KIND_GROUP};
 use shenko_channel_adapters::qq_official::gateway::{cursor_path, load_cursor};
 use shenko_channel_adapters::{AdapterDeps, Adapters, open_ledger};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -54,7 +54,7 @@ async fn respond(http: &TcpListener, path: &str, reply: Option<(u16, &str)>) -> 
     }
 }
 
-async fn installed(http: &TcpListener, gateway: &TcpListener) -> Adapters {
+fn cold_start(http: &TcpListener, gateway: &TcpListener) -> Adapters {
     let mut config = QqOfficialConfig::new("fixture", "local-secret");
     config.api_base = format!("http://{}", http.local_addr().unwrap());
     config.token_base = config.api_base.clone();
@@ -62,12 +62,16 @@ async fn installed(http: &TcpListener, gateway: &TcpListener) -> Adapters {
     let data_dir =
         std::env::temp_dir().join(format!("shenko-qq-{}", shenko_types::ids::EntityId::new()));
     std::fs::create_dir(&data_dir).unwrap();
-    let adapters = Adapters::build(AdapterDeps {
+    Adapters::build(AdapterDeps {
         data_dir,
         qq: Some(Arc::new(config)),
         ..Default::default()
     })
-    .unwrap();
+    .unwrap()
+}
+
+async fn installed(http: &TcpListener, gateway: &TcpListener) -> Adapters {
+    let adapters = cold_start(http, gateway);
     let api = adapters.qq.as_ref().unwrap().api();
     let (token, _) = tokio::join!(
         api.access_token(),
@@ -79,6 +83,52 @@ async fn installed(http: &TcpListener, gateway: &TcpListener) -> Adapters {
     );
     assert_eq!(token.unwrap(), "local-token");
     adapters
+}
+
+#[tokio::test]
+async fn preparation_cannot_send_on_error_or_after_a_conflicting_ingress() {
+    timeout(Duration::from_secs(5), async {
+        let http = listener().await;
+        let adapters = cold_start(&http, &listener().await);
+        let plugin = adapters.qq.as_ref().unwrap();
+        let ledger = &adapters.ingress()[0];
+        let dir = ledger.path().unwrap().parent().unwrap().to_owned();
+        let target = plugin.resolve_reply(QQ_OFFICIAL_KIND_GROUP, "room").unwrap();
+        let mut dispatch = plugin.describe(&target, "reply").unwrap();
+        let token_path = "POST /app/getAppAccessToken";
+        let (failed, _) = tokio::join!(
+            plugin.dispatch(&dispatch, "reply"),
+            respond(&http, token_path, Some((503, "{}")))
+        );
+        assert!(matches!(failed, Err(ChannelError::Rejected { .. })));
+
+        let source = json!({"attachments":[{"filename":"picture.png", "content_type":"image/png",
+            "url":format!("http://{}/picture", http.local_addr().unwrap())}]});
+        dispatch.attachments = shenko_channel_adapters::qq_official::events::parse_attachments(&source);
+        let upload_path = "POST /v2/groups/room/files";
+        let (failed, upload) = tokio::join!(plugin.dispatch(&dispatch, "reply"), async {
+            respond(&http, "GET /picture", Some((200, "pixels"))).await;
+            respond(&http, token_path, Some((200, r#"{"access_token":"local-token"}"#))).await;
+            respond(&http, upload_path, Some((503, "{}"))).await
+        });
+        assert_eq!(upload["srv_send_msg"], false);
+        assert!(matches!(failed, Err(ChannelError::Rejected { .. })));
+
+        let (conflict, _) = tokio::join!(plugin.dispatch(&dispatch, "reply"), async {
+            respond(&http, "GET /picture", Some((200, "pixels"))).await;
+            // Dispatch has passed its first check and yielded for the media.
+            let raw = json!({"t":"AT_MESSAGE_CREATE", "d":{"id":"in", "channel_id":"room"}});
+            let envelope = plugin.classify(QQ_OFFICIAL_SOURCE, &raw).unwrap();
+            ledger.record(QQ_OFFICIAL_SOURCE, &envelope, &raw).unwrap();
+            respond(&http, upload_path, Some((200, r#"{"file_info":"file"}"#))).await
+        });
+        assert!(matches!(conflict, Err(ChannelError::Rejected { .. })));
+        // Every request above was a prerequisite. A queued /messages would
+        // have either failed a path assertion or blocked the joined dispatch.
+        assert!(futures::FutureExt::now_or_never(http.accept()).is_none());
+        drop(adapters);
+        std::fs::remove_dir_all(dir).unwrap();
+    }).await.unwrap();
 }
 
 #[tokio::test]
@@ -96,6 +146,9 @@ async fn each_uncertain_dispatch_stops_after_one_request_and_cannot_seed_a_retra
             ("conflicting codes", Some((200, r#"{"err_code":0,"code":40034005}"#))),
             ("conflicting id", Some((200, r#"{"id":"contradiction","timestamp":"2026-07-21T10:00:00+08:00","err_code":40034005}"#))),
             ("audit", Some((202, r#"{"code":304023}"#))),
+            ("pending review", Some((400, r#"{"err_code":40034120}"#))),
+            ("server error", Some((503, r#"{"code":11263,"err_code":40022001}"#))),
+            ("conflicting handle", Some((400, r#"{"err_code":40022001,"id":"possible-send"}"#))),
             ("redirect", Some((307, r#"{"err_code":0}"#))),
             ("lost", None),
         ] {
@@ -119,6 +172,124 @@ async fn each_uncertain_dispatch_stops_after_one_request_and_cannot_seed_a_retra
         let dir = adapters.ingress()[0].path().unwrap().parent().unwrap().to_owned();
         drop(adapters);
         std::fs::remove_dir_all(dir).unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn guild_refusal_keeps_both_codes_and_never_claims_acceptance() {
+    timeout(Duration::from_secs(5), async {
+        let http = listener().await;
+        let adapters = installed(&http, &listener().await).await;
+        let plugin = adapters.qq.as_ref().unwrap();
+        let ledger = &adapters.ingress()[0];
+        let raw = json!({"t":"AT_MESSAGE_CREATE", "d":{"id":"incoming", "channel_id":"guild-room"}});
+        let envelope = plugin.classify(QQ_OFFICIAL_SOURCE, &raw).unwrap();
+        ledger.record(QQ_OFFICIAL_SOURCE, &envelope, &raw).unwrap();
+        assert!(plugin.resolve_reply(QQ_OFFICIAL_KIND_GROUP, "guild-room").is_none());
+        let target = plugin.resolve_reply(QQ_OFFICIAL_KIND_CHANNEL, "guild-room").unwrap();
+        let dispatch = plugin.describe(&target, "reply").unwrap();
+        let db = rusqlite::Connection::open(ledger.path().unwrap()).unwrap();
+        db.execute_batch("ALTER TABLE adapter_ingress RENAME TO offline").unwrap();
+        assert!(matches!(plugin.describe(&target, "reply"), Err(ChannelError::ValidationUnavailable { .. })));
+        assert!(matches!(plugin.dispatch(&dispatch, "reply").await, Err(ChannelError::ValidationUnavailable { .. })));
+        db.execute_batch("ALTER TABLE offline RENAME TO adapter_ingress").unwrap();
+        drop(db);
+        let dispatch = plugin.describe(&target, "reply").unwrap();
+        let body = json!({"code":11263, "err_code":40022001, "message":"频道不存在", "trace_id":"private-trace"});
+        let text = body.to_string();
+        let (sent, _) = tokio::join!(
+            plugin.dispatch(&dispatch, "reply"),
+            respond(&http, "POST /channels/guild-room/messages", Some((400, &text)))
+        );
+        let receipt = sent.unwrap();
+        assert!(!receipt.accepted);
+        assert_eq!(receipt.status, "400");
+        assert_eq!(receipt.retcode, 40022001);
+        assert_eq!(receipt.raw, body);
+        assert!(receipt.provider_message_id.is_none());
+        let dir = ledger.path().unwrap().parent().unwrap().to_owned();
+        drop(adapters);
+        std::fs::remove_dir_all(dir).unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn other_adapters_return_remote_refusals_as_receipts_with_the_original_body() {
+    use shenko_channel_adapters::feishu::{FeishuConfig, events::FEISHU_KIND_CHAT};
+    use shenko_channel_adapters::ilink::{ILinkConfig, events::ILINK_KIND_DIRECT};
+
+    timeout(Duration::from_secs(5), async {
+        let http = listener().await;
+        let mut feishu = FeishuConfig::for_app("fixture", Some("fixture".into()));
+        feishu.base_url = format!("http://{}", http.local_addr().unwrap());
+        let mut ilink = ILinkConfig::new("fixture", "bot");
+        ilink.base_url = feishu.base_url.clone();
+        let dir = std::env::temp_dir().join(format!("shenko-refusals-{}", shenko_types::ids::EntityId::new()));
+        std::fs::create_dir(&dir).unwrap();
+        let adapters = Adapters::build(AdapterDeps {
+            data_dir: dir.clone(), feishu: Some(Arc::new(feishu)), ilink: Some(Arc::new(ilink)), qq: None,
+        }).unwrap();
+        let feishu = adapters.feishu.as_ref().unwrap();
+        let chat = feishu.resolve_reply(FEISHU_KIND_CHAT, "chat").unwrap();
+        let dispatch = feishu.describe(&chat, "reply").unwrap();
+        let answer = json!({"code":230001, "msg":"invalid chat", "error":{"log_id":"trace"}});
+        let (receipt, _) = tokio::join!(feishu.dispatch(&dispatch, "reply"), async {
+            respond(&http, "POST /open-apis/auth/v3/tenant_access_token/internal",
+                Some((200, r#"{"code":0,"tenant_access_token":"fixture"}"#))).await;
+            respond(&http, "POST /open-apis/im/v1/messages?receive_id_type=chat_id",
+                Some((400, &answer.to_string()))).await
+        });
+        let receipt = receipt.unwrap();
+        assert!(!receipt.accepted);
+        assert_eq!(receipt.retcode, 230001);
+        assert_eq!(receipt.raw, answer);
+
+        let ilink = adapters.ilink.as_ref().unwrap();
+        ilink.replies().record("reader", ReplyContext {
+            message_id: "incoming".into(), context_token: Some("context".into()), thread_id: None,
+            at: chrono::Utc::now(),
+        });
+        let user = ilink.resolve_reply(ILINK_KIND_DIRECT, "reader").unwrap();
+        let dispatch = ilink.describe(&user, "reply").unwrap();
+        let answer = json!({"ret":-14, "errmsg":"session expired"});
+        let body = answer.to_string();
+        let (receipt, _) = tokio::join!(ilink.dispatch(&dispatch, "reply"),
+            respond(&http, "POST /ilink/bot/sendmessage", Some((200, &body))));
+        let receipt = receipt.unwrap();
+        assert!(!receipt.accepted);
+        assert_eq!(receipt.retcode, -14);
+        assert_eq!(receipt.raw, answer);
+        drop(adapters);
+        std::fs::remove_dir_all(dir).unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn unanswered_send_times_out_with_unknown_effect() {
+    timeout(Duration::from_secs(5), async {
+        let http = listener().await;
+        let mut config = QqOfficialConfig::new("fixture", "local-secret");
+        config.api_base = format!("http://{}", http.local_addr().unwrap());
+        config.token_base = config.api_base.clone();
+        let config = Arc::new(config);
+        let api = QqOfficialApi::new(config.clone(), PlatformHttp::single_attempt(Duration::from_millis(500)).unwrap());
+        let (token, _) = tokio::join!(api.access_token(), respond(&http, "POST /app/getAppAccessToken",
+            Some((200, r#"{"access_token":"local-token","expires_in":7200}"#))));
+        token.unwrap();
+        let plugin = QqOfficialChannel::new(
+            config, api, HealthState::disabled(QQ_OFFICIAL_CHANNEL_ID, "qq:fixture", "timeout"),
+            ReplyContextCache::new(1, Duration::from_secs(60)),
+            Arc::new(shenko_channel_adapters::AdapterIngress::in_memory(QQ_OFFICIAL_CHANNEL_ID, "qq:fixture").unwrap()),
+        );
+        let target = plugin.resolve_reply(QQ_OFFICIAL_KIND_PRIVATE, "user").unwrap();
+        let dispatch = plugin.describe(&target, "reply").unwrap();
+        // Hold the accepted socket open without answering until the client deadline.
+        let (result, socket) = tokio::join!(plugin.dispatch(&dispatch, "reply"), http.accept());
+        let mut socket = BufReader::new(socket.unwrap().0);
+        let mut line = String::new();
+        socket.read_line(&mut line).await.unwrap();
+        assert_eq!(line.trim(), "POST /v2/users/user/messages HTTP/1.1");
+        assert!(matches!(result, Err(ChannelError::Unknown { response: None, .. })));
     }).await.unwrap();
 }
 
@@ -188,6 +359,10 @@ async fn restart_recovers_the_original_reply_window_across_gateway_identity_vers
         })
         .unwrap();
         let plugin = adapters.qq.as_ref().unwrap();
+        // The acknowledged group predates this process and no gateway replay
+        // has warmed the passive-reply cache yet.
+        assert!(plugin.replies().get("target").is_none());
+        assert!(plugin.resolve_reply(QQ_OFFICIAL_KIND_CHANNEL, "target").is_none());
         let cancel = CancellationToken::new();
         let monitor = adapters.run_ingress(cancel.clone()).await.pop().unwrap();
         let (mut socket, _) = tokio::join!(
@@ -368,6 +543,9 @@ async fn resume_durably_admits_the_first_gap_event_once_and_replies_to_the_right
             "id":id,"group_openid":group,"author":{"member_openid":"member"},"content":"question"
         }});
         let first = event(2, "first", "target", "GROUP_AT_MESSAGE_CREATE");
+        let plugin = adapters.qq.as_ref().unwrap();
+        let stale_target = plugin.resolve_reply(QQ_OFFICIAL_KIND_CHANNEL, "target").unwrap();
+        let stale_dispatch = plugin.describe(&stale_target, "reply").unwrap();
         frame(&mut socket, first.clone()).await;
         let mut socket = connect(&gateway).await;
         let resume = receive(&mut socket).await;
@@ -396,7 +574,16 @@ async fn resume_durably_admits_the_first_gap_event_once_and_replies_to_the_right
         assert_eq!(count, 1);
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), malformed);
         drop(db);
-        let plugin = adapters.qq.as_ref().unwrap();
+        let envelope = plugin.classify(QQ_OFFICIAL_SOURCE, &first).unwrap();
+        assert!(plugin.staged_text(&envelope).contains("audience=qqo-group id=target"));
+        // The speaker's OpenID is visible alongside the group OpenID. Copying
+        // it into a room send must not become a proactive publication.
+        assert!(plugin.resolve_reply(QQ_OFFICIAL_KIND_GROUP, "member").is_none());
+        assert!(plugin.resolve_reply(QQ_OFFICIAL_KIND_CHANNEL, "member").is_none());
+        assert!(plugin.resolve_reply(QQ_OFFICIAL_KIND_GROUP, "unseen").is_some());
+        assert!(plugin.resolve_reply(QQ_OFFICIAL_KIND_CHANNEL, "target").is_none());
+        assert!(matches!(plugin.describe(&stale_target, "reply"), Err(ChannelError::Rejected { .. })));
+        assert!(matches!(plugin.dispatch(&stale_dispatch, "reply").await, Err(ChannelError::Rejected { .. })));
         let target = plugin.resolve_reply(QQ_OFFICIAL_KIND_GROUP, "target").unwrap();
         let dispatch = plugin.describe(&target, "reply").unwrap();
         let (send, request) = tokio::join!(plugin.dispatch(&dispatch, "reply"), respond(&http, "POST /v2/groups/target/messages", Some((200, r#"{"id":"out","timestamp":"2026-07-21T10:00:00+08:00"}"#))));

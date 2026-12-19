@@ -25,9 +25,11 @@ use shenko_types::object::Digest;
 use shenko_types::output::PublicationTarget;
 
 use crate::common::{ChannelHealth, HealthState, ReplyContextCache};
+use crate::ingress::SharedAdapterIngress;
 
 use super::api::{MediaScope, QqApiError, QqOfficialApi};
 use super::config::QqOfficialConfig;
+use super::outbound::{OutboundScope, build_outbound};
 use super::events::{
     QQ_OFFICIAL_CHANNEL_ID, QQ_OFFICIAL_KIND_CHANNEL, QQ_OFFICIAL_KIND_GROUP,
     QQ_OFFICIAL_KIND_PRIVATE, QQ_OFFICIAL_KIND_RETRACT, QQ_OFFICIAL_SOURCE,
@@ -55,7 +57,7 @@ pub const ACTION_TYPING: &str = "send_typing";
 /// It states the real boundary: the platform answers, a human does not read,
 /// and a lost answer is reconciled instead of repeated.
 pub const QQ_OFFICIAL_SEND_CONTRACT: &[u8] =
-    b"shenko.qq-official/openapi-v2-send/2;http-200-id-timestamp;no-blind-replay;provider-accepted-not-read";
+    b"shenko.qq-official/openapi-v2-send/3;ingress-audience;http-200-id-timestamp;explicit-client-refusal;no-blind-replay;provider-accepted-not-read";
 
 /// The contract digest of one official QQ retract.
 pub const QQ_OFFICIAL_RETRACT_CONTRACT: &[u8] =
@@ -89,12 +91,69 @@ pub const QQ_OFFICIAL_REPLY_KINDS: &[ReplyKind] = &[
     },
 ];
 
+/// One mapping for target resolution, sealed parameters and the actual wire.
+struct SendRoute {
+    kind: &'static str,
+    action: &'static str,
+    parameter: &'static str,
+    scope: OutboundScope,
+}
+
+const SEND_ROUTES: &[SendRoute] = &[
+    SendRoute {
+        kind: QQ_OFFICIAL_KIND_GROUP,
+        action: ACTION_SEND_GROUP,
+        parameter: "group_openid",
+        scope: OutboundScope::Group,
+    },
+    SendRoute {
+        kind: QQ_OFFICIAL_KIND_PRIVATE,
+        action: ACTION_SEND_PRIVATE,
+        parameter: "user_openid",
+        scope: OutboundScope::Private,
+    },
+    SendRoute {
+        kind: QQ_OFFICIAL_KIND_CHANNEL,
+        action: ACTION_SEND_CHANNEL,
+        parameter: "channel_id",
+        scope: OutboundScope::Channel,
+    },
+];
+
+impl SendRoute {
+    fn validate(&self, ledger: &SharedAdapterIngress, id: &str) -> Result<(), ChannelError> {
+        let reject = |detail| ChannelError::Rejected {
+            channel: QQ_OFFICIAL_CHANNEL_ID.into(),
+            detail,
+        };
+        if matches!(id, "" | "." | "..") || id.chars().any(char::is_whitespace)
+            || id.contains(['/', '?', '#', '%', '\\'])
+        {
+            return Err(reject("invalid QQ audience id".into()));
+        }
+        let requires_room = self.scope != OutboundScope::Private;
+        let conflict = ledger.conflicting_reply_kind(id, self.kind, requires_room).map_err(|detail| {
+            ChannelError::ValidationUnavailable {
+                channel: QQ_OFFICIAL_CHANNEL_ID.into(),
+                detail,
+            }
+        })?;
+        if let Some(observed) = conflict {
+            return Err(reject(format!(
+                "QQ inbound audience {observed} conflicts with {}", self.kind
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// The official QQ bot channel plugin.
 pub struct QqOfficialChannel {
     config: Arc<QqOfficialConfig>,
     api: QqOfficialApi,
     health: HealthState,
     replies: ReplyContextCache,
+    ledger: SharedAdapterIngress,
     /// The bot's own last message per conversation: what an edit or a
     /// retract addresses. The platform edits and retracts by message id, and
     /// the bot may only touch its own message.
@@ -121,12 +180,14 @@ impl QqOfficialChannel {
         api: QqOfficialApi,
         health: HealthState,
         replies: ReplyContextCache,
+        ledger: SharedAdapterIngress,
     ) -> Self {
         Self {
             config,
             api,
             health,
             replies,
+            ledger,
             own: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
         }
     }
@@ -236,14 +297,6 @@ impl QqOfficialChannel {
     pub fn reply_window(&self) -> Duration {
         Duration::from_secs(self.config.reply_window_seconds)
     }
-
-    /// The scope an upload belongs to, derived from the reply kind.
-    fn media_scope(kind: &str, id: &str) -> MediaScope {
-        match kind {
-            QQ_OFFICIAL_KIND_GROUP => MediaScope::Group(id.to_string()),
-            _ => MediaScope::User(id.to_string()),
-        }
-    }
 }
 
 /// The source labels of the official QQ plugin.
@@ -328,100 +381,31 @@ impl ChannelPlugin for QqOfficialChannel {
     }
 
     fn staged_text(&self, envelope: &ChannelEnvelope) -> String {
-        let who = envelope
-            .actor
-            .display_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .unwrap_or(envelope.actor.platform_id.as_str());
-        let body = envelope.content.text.trim();
-        let attachments = if envelope.attachments.is_empty() {
-            String::new()
-        } else {
-            let kinds = envelope
-                .attachments
-                .iter()
-                .map(|attachment| {
-                    attachment
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| attachment.kind.clone())
-                })
-                .collect::<Vec<_>>()
-                .join("、");
-            format!("（附 {kinds}）")
-        };
-        let text = if body.is_empty() {
-            attachments
-        } else {
-            format!("{body}{attachments}")
-        };
-        match &envelope.reply_target {
-            Some(target) => format!("[{who} · {}] {text}", target.label),
-            None => format!("[{who}] {text}"),
-        }
+        let audience = envelope.reply_target.as_ref().map(|target| {
+            self.kinds().iter().find(|kind| kind.tag == target.kind)
+                .map_or(target.label.as_str(), |kind| kind.audience)
+        });
+        crate::common::staged_message(envelope, audience)
     }
 
     fn resolve_reply(&self, kind: &str, id: &str) -> Option<PublicationTarget> {
         if id.is_empty() {
             return None;
         }
-        let scope = self.config.account_scope();
-        let target = match kind {
-            // A retract names the CONVERSATION; the plugin addresses the
-            // last message it sent there. The platform retracts by message
-            // id, and only the bot's own message can be touched.
-            QQ_OFFICIAL_KIND_RETRACT => PublicationTarget::new(
-                QQ_OFFICIAL_CHANNEL_ID,
-                QQ_OFFICIAL_KIND_RETRACT,
-                id.to_string(),
-                self.config.account_scope(),
-            )
-            .with_scope(None, Some(id.to_string())),
-            QQ_OFFICIAL_KIND_GROUP => PublicationTarget::new(
-                QQ_OFFICIAL_CHANNEL_ID,
-                QQ_OFFICIAL_KIND_GROUP,
-                id,
-                scope,
-            )
-            .with_scope(None, Some(id.to_string())),
-            QQ_OFFICIAL_KIND_PRIVATE => PublicationTarget::new(
-                QQ_OFFICIAL_CHANNEL_ID,
-                QQ_OFFICIAL_KIND_PRIVATE,
-                id,
-                scope,
-            )
-            .with_scope(None, Some(id.to_string())),
-            QQ_OFFICIAL_KIND_CHANNEL => PublicationTarget::new(
-                QQ_OFFICIAL_CHANNEL_ID,
-                QQ_OFFICIAL_KIND_CHANNEL,
-                id,
-                scope,
-            )
-            .with_scope(None, Some(id.to_string())),
-            _ => return None,
-        };
-        Some(target)
+        if kind != QQ_OFFICIAL_KIND_RETRACT {
+            let route = SEND_ROUTES.iter().find(|route| route.kind == kind)?;
+            route.validate(&self.ledger, id).ok()?;
+        }
+        Some(PublicationTarget::new(QQ_OFFICIAL_CHANNEL_ID, kind, id, self.account_scope())
+            .with_scope(None, Some(id.to_string())))
     }
 
     fn describe(&self, target: &PublicationTarget, _content: &str) -> Result<ChannelDispatch, ChannelError> {
-        if target.channel != QQ_OFFICIAL_CHANNEL_ID {
-            return Err(ChannelError::UnsupportedTarget {
-                channel: target.channel.clone(),
-                kind: target.kind.clone(),
-            });
-        }
-        if target.tenant.is_some() {
-            // The official platform has no tenant namespace; a target that
-            // carries one belongs to another platform.
-            return Err(ChannelError::UnsupportedTarget {
-                channel: target.channel.clone(),
-                kind: target.kind.clone(),
-            });
-        }
         let scope = self.config.account_scope();
-        if !target.account.is_empty() && target.account != scope {
+        if target.channel != QQ_OFFICIAL_CHANNEL_ID || target.tenant.is_some()
+            || (!target.account.is_empty() && target.account != scope)
+            || target.conversation.as_ref().is_some_and(|id| id != &target.id)
+        {
             return Err(ChannelError::UnsupportedTarget {
                 channel: target.channel.clone(),
                 kind: target.kind.clone(),
@@ -486,46 +470,24 @@ impl ChannelPlugin for QqOfficialChannel {
                 echo: None,
             });
         }
-        let (platform_action, params) = match target.kind.as_str() {
-            QQ_OFFICIAL_KIND_PRIVATE => (
-                ACTION_SEND_PRIVATE,
-                json!({ "user_openid": target.id.clone() }),
-            ),
-            QQ_OFFICIAL_KIND_GROUP => (
-                ACTION_SEND_GROUP,
-                json!({ "group_openid": target.id.clone() }),
-            ),
-            QQ_OFFICIAL_KIND_CHANNEL => (
-                ACTION_SEND_CHANNEL,
-                json!({ "channel_id": target.id.clone() }),
-            ),
-            other => {
-                return Err(ChannelError::UnsupportedTarget {
-                    channel: target.channel.clone(),
-                    kind: other.to_string(),
-                });
-            }
-        };
-        // A passive answer must carry the id of the message it answers. The
-        // platform gives that id with the inbound event; the connector
-        // remembers it per conversation instead of inventing one.
-        let mut params = params;
-        let conversation = target
-            .conversation
-            .clone()
-            .unwrap_or_else(|| target.id.clone());
-        if let Some(context) = self.replies.get(&conversation) {
-            params["msg_id"] = Value::String(context.message_id.clone());
+        let route = SEND_ROUTES.iter().find(|route| route.kind == target.kind)
+            .ok_or_else(|| ChannelError::UnsupportedTarget {
+                channel: target.channel.clone(),
+                kind: target.kind.clone(),
+            })?;
+        route.validate(&self.ledger, &target.id)?;
+        let mut params = json!({ (route.parameter): target.id, "msg_seq": 1 });
+        if let Some(context) = self.replies.get(&target.id) {
+            params["msg_id"] = Value::String(context.message_id);
         }
-        params["msg_seq"] = json!(1);
         Ok(ChannelDispatch {
             channel: QQ_OFFICIAL_CHANNEL_ID.to_string(),
             action: ChannelAction::Send,
-            platform_action: platform_action.to_string(),
+            platform_action: route.action.to_string(),
             params,
             account: scope,
             tenant: None,
-            conversation: Some(conversation),
+            conversation: Some(target.id.clone()),
             attachments: vec![],
             contract_digest: Digest::blake3(QQ_OFFICIAL_SEND_CONTRACT),
             acceptance_predicate: "qq_official_message_id_timestamp".to_string(),
@@ -542,6 +504,7 @@ impl ChannelPlugin for QqOfficialChannel {
         let dispatch = dispatch.clone();
         let content = content.to_string();
         let own = Arc::clone(&self.own);
+        let ledger = Arc::clone(&self.ledger);
         let own_window = chrono::Duration::seconds(self.config.reply_window_seconds.max(1) as i64);
         Box::pin(async move {
             if dispatch.channel != QQ_OFFICIAL_CHANNEL_ID {
@@ -552,33 +515,35 @@ impl ChannelPlugin for QqOfficialChannel {
             }
             match dispatch.action {
                 ChannelAction::Send => {
-                    // Invalidate the implicit retract target before the message
-                    // can leave, even if the caller later cancels this future.
-                    let take_previous = || {
-                        dispatch.conversation.as_deref().and_then(|key| own.lock().remove(key))
+                    let unsupported = || ChannelError::UnsupportedTarget {
+                        channel: dispatch.channel.clone(),
+                        kind: dispatch.platform_action.clone(),
                     };
-                    let previous;
+                    let route = SEND_ROUTES.iter().find(|route| route.action == dispatch.platform_action)
+                        .ok_or_else(unsupported)?;
+                    let id = dispatch.params[route.parameter].as_str().ok_or_else(unsupported)?;
+                    if dispatch.account != ledger.account() || dispatch.tenant.is_some()
+                        || dispatch.conversation.as_deref() != Some(id)
+                    {
+                        return Err(unsupported());
+                    }
+                    // Admission can race a new inbound fact. Check again after T1,
+                    // before touching the previous retract target or doing any I/O.
+                    route.validate(&ledger, id)?;
+                    let reply_to = dispatch.params["msg_id"].as_str();
+                    let msg_seq = dispatch.params["msg_seq"].as_u64().unwrap_or(1) as u32;
+                    let preparation_failed = |stage: &str, error: QqApiError| ChannelError::Rejected {
+                        channel: dispatch.channel.clone(),
+                        detail: format!("message not sent: {stage} failed: {error}"),
+                    };
                     // A dispatch that carries attachments sends media, not
                     // text: the platform needs an uploaded `file_info`
                     // before it accepts the message.
-                    let answer = if let Some(attachment) = dispatch.attachments.first() {
-                        let scope = match dispatch.platform_action.as_str() {
-                            ACTION_SEND_GROUP => MediaScope::Group(
-                                dispatch
-                                    .params
-                                    .get("group_openid")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_string(),
-                            ),
-                            _ => MediaScope::User(
-                                dispatch
-                                    .params
-                                    .get("user_openid")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_string(),
-                            ),
+                    let body = if let Some(attachment) = dispatch.attachments.first() {
+                        let scope = match route.scope {
+                            OutboundScope::Group => MediaScope::Group(id.to_string()),
+                            OutboundScope::Private => MediaScope::User(id.to_string()),
+                            OutboundScope::Channel => return Err(unsupported()),
                         };
                         let bytes = crate::common::read_attachment_bytes(api.http(), attachment)
                             .await
@@ -586,10 +551,7 @@ impl ChannelPlugin for QqOfficialChannel {
                                 channel: dispatch.channel.clone(),
                                 detail,
                             })?;
-                        let file_name = attachment
-                            .name
-                            .clone()
-                            .unwrap_or_else(|| "attachment".to_string());
+                        let file_name = attachment.name.as_deref().unwrap_or("attachment");
                         let file_type = match attachment.kind.as_str() {
                             "image" => 1,
                             "video" => 2,
@@ -597,111 +559,30 @@ impl ChannelPlugin for QqOfficialChannel {
                             _ => 4,
                         };
                         let uploaded = api
-                            .upload_media(&scope, &bytes, &file_name, file_type)
+                            .upload_media(&scope, &bytes, file_name, file_type)
                             .await
-                            .map_err(|error| map_api_error(&dispatch.channel, error))?;
-                        previous = take_previous();
-                        api.send_media(
-                                &scope,
-                                &uploaded.file_info,
-                                dispatch.params.get("msg_id").and_then(Value::as_str),
-                                dispatch
-                                    .params
-                                    .get("msg_seq")
-                                    .and_then(Value::as_u64)
-                                    .unwrap_or(1) as u32,
-                            )
-                            .await
+                            .map_err(|error| preparation_failed("media upload", error))?;
+                        json!({"msg_type": 7, "media": {"file_info": uploaded.file_info}})
                     } else {
-                    // The plugin's own surface syntax decides what the wire
-                    // carries: a leading mention becomes the platform's
-                    // `<@member_openid>` markup, a quoted message becomes a
-                    // `message_reference`, and Markdown becomes the
-                    // platform's Markdown message type where the platform
-                    // renders it. A body without markers is sent as the same
-                    // plain text message as before.
-                    match dispatch.platform_action.as_str() {
-                        ACTION_SEND_PRIVATE => {
-                            previous = take_previous();
-                            let openid = dispatch
-                                .params
-                                .get("user_openid")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
-                            let outbound = crate::qq_official::outbound::build_outbound(
-                                &content,
-                                crate::qq_official::outbound::OutboundScope::Private,
-                            );
-                            api.send_private(
-                                openid,
-                                &outbound,
-                                dispatch.params.get("msg_id").and_then(Value::as_str),
-                                dispatch
-                                    .params
-                                    .get("msg_seq")
-                                    .and_then(Value::as_u64)
-                                    .unwrap_or(1) as u32,
-                            )
-                            .await
-                        }
-                        ACTION_SEND_GROUP => {
-                            previous = take_previous();
-                            let group = dispatch
-                                .params
-                                .get("group_openid")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
-                            let outbound = crate::qq_official::outbound::build_outbound(
-                                &content,
-                                crate::qq_official::outbound::OutboundScope::Group,
-                            );
-                            api.send_group(
-                                group,
-                                &outbound,
-                                dispatch.params.get("msg_id").and_then(Value::as_str),
-                                dispatch
-                                    .params
-                                    .get("msg_seq")
-                                    .and_then(Value::as_u64)
-                                    .unwrap_or(1) as u32,
-                            )
-                            .await
-                        }
-                        ACTION_SEND_CHANNEL => {
-                            previous = None;
-                            let channel = dispatch
-                                .params
-                                .get("channel_id")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
-                            let outbound = crate::qq_official::outbound::build_outbound(
-                                &content,
-                                crate::qq_official::outbound::OutboundScope::Channel,
-                            );
-                            api.send_channel(
-                                channel,
-                                &outbound,
-                                dispatch.params.get("msg_id").and_then(Value::as_str),
-                            )
-                            .await
-                        }
-                        other => {
-                            return Err(ChannelError::UnsupportedTarget {
-                                channel: dispatch.channel.clone(),
-                                kind: other.to_string(),
-                            });
-                        }
-                    }
+                        build_outbound(&content, route.scope).wire_body()
                     };
+                    let message = api.prepare_message(route.scope, id, body, reply_to, msg_seq)
+                        .await.map_err(|error| preparation_failed("authorization", error))?;
+                    // New ingress may have committed during upload or token renewal.
+                    // No asynchronous work remains between this check and the POST.
+                    route.validate(&ledger, id)?;
+                    let previous = if route.scope == OutboundScope::Channel {
+                        None
+                    } else {
+                        own.lock().remove(id)
+                    };
+                    let receipt = message.post().await
+                        .map_err(|error| map_api_error(&dispatch.channel, error))?;
                     // Only a conclusive refusal proves the previous message
                     // is still the last one. Unknown ids are evidence only.
-                    if let (Some(key), Some(previous)) = (&dispatch.conversation, previous)
-                        && (matches!(&answer, Ok(receipt) if !receipt.accepted)
-                            || matches!(&answer, Err(QqApiError::Rejected { .. })))
-                    {
-                        own.lock().entry(key.clone()).or_insert(previous);
+                    if !receipt.accepted && let Some(previous) = previous {
+                        own.lock().entry(id.to_string()).or_insert(previous);
                     }
-                    let receipt = answer.map_err(|error| map_api_error(&dispatch.channel, error))?;
                     // The bot's own message id is what a later retract
                     // addresses, so it is remembered with the
                     // audience it went to.
@@ -709,22 +590,10 @@ impl ChannelPlugin for QqOfficialChannel {
                         dispatch.conversation.as_deref(),
                         receipt.provider_message_id.as_deref(),
                     ) {
-                        let (scope, audience) = match dispatch.platform_action.as_str() {
-                            ACTION_SEND_GROUP => (
-                                "group",
-                                dispatch.params
-                                    .get("group_openid")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default(),
-                            ),
-                            ACTION_SEND_CHANNEL => return Ok(receipt),
-                            _ => (
-                                "private",
-                                dispatch.params
-                                    .get("user_openid")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default(),
-                            ),
+                        let scope = match route.scope {
+                            OutboundScope::Group => "group",
+                            OutboundScope::Private => "private",
+                            OutboundScope::Channel => return Ok(receipt),
                         };
                         Self::remember_own(
                             &own,
@@ -732,7 +601,7 @@ impl ChannelPlugin for QqOfficialChannel {
                             conversation,
                             message_id,
                             scope,
-                            audience,
+                            id,
                         );
                     }
                     Ok(receipt)
