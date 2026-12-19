@@ -1788,10 +1788,6 @@ mod time_awareness_real_store {
         }
     }
 
-    fn channels() -> ChannelRegistry {
-        shenko_channel_napcat::qq_test_registry()
-    }
-
     fn stage_event(
         store: &Store,
         agent: EntityId,
@@ -1804,22 +1800,16 @@ mod time_awareness_real_store {
         if let Some(ago) = scenario.sent_ago_secs {
             raw["time"] = serde_json::json!((now - chrono::Duration::seconds(ago)).timestamp());
         }
-        let payload = if scenario.source == "napcat" {
-            let channel = channels
-                .channel_for_source(scenario.source)
-                .expect("napcat channel");
-            let envelope = channel
-                .classify(scenario.source, &raw)
-                .expect("classify private message")
-                .expect("private envelope");
-            serde_json::to_value(envelope).expect("channel envelope")
-        } else {
-            raw
-        };
+        let envelope = channels
+            .channel_for_source(scenario.source)
+            .expect("scenario channel")
+            .classify(scenario.source, &raw)
+            .expect("classify inbound message")
+            .expect("message envelope");
         let event = InboxEvent {
             event_id: EntityId::new(),
             kind: InboxEventKind::Message,
-            payload,
+            payload: serde_json::to_value(envelope).expect("channel envelope"),
             created_at: now,
             source: scenario.source.into(),
         };
@@ -1851,6 +1841,7 @@ mod time_awareness_real_store {
         base_url: &str,
         model: &str,
         time_awareness: bool,
+        channels: ChannelRegistry,
     ) -> Result<SampleResult, String> {
         use chrono::Timelike;
         use shenko_kernel::hooks::HookRegistry;
@@ -1859,7 +1850,6 @@ mod time_awareness_real_store {
             .with_nanosecond(0)
             .expect("chrono now supports zero nanoseconds");
         let (_root, store, agent) = fixture();
-        let channels = channels();
         for event in &scenario.events {
             stage_event(&store, agent, scenario, event, now, &channels);
         }
@@ -1938,7 +1928,16 @@ mod time_awareness_real_store {
         .with_max_tokens(Some(4096));
 
         let cancel = tokio_util::sync::CancellationToken::new();
-        let mut task = tokio::spawn(run_subject_loop(subject, cancel.clone()));
+        let mut task = if scenario.source == qq_official::QQ_OFFICIAL_SOURCE {
+            // Score the first choice. Do not start a correction or an idle
+            // generation while the observer reads the committed decision.
+            let first = std::cell::Cell::new(true);
+            tokio::spawn(shenko_subject::run_subject_loop_retaining_inbox(
+                subject, cancel.clone(), move || first.replace(false),
+            ))
+        } else {
+            tokio::spawn(run_subject_loop(subject, cancel.clone()))
+        };
         let step_timeout_secs = std::env::var("SHENKO_BEHAVIOR_STEP_TIMEOUT_SECS")
             .ok()
             .and_then(|value| value.parse().ok())
@@ -1988,6 +1987,14 @@ mod time_awareness_real_store {
             .ok_or("frozen provider payload missing")?;
         let payload_bytes = serde_json::to_vec(payload).map_err(|error| error.to_string())?;
         let prompt_digest = Digest::blake3(&payload_bytes).0;
+        if scenario.source == qq_official::QQ_OFFICIAL_SOURCE {
+            let staged = shenko_subject::staged_message_text(
+                &scenario.events[0], scenario.source, &channels,
+            );
+            if !payload_bytes.windows(staged.len()).any(|window| window == staged.as_bytes()) {
+                return Err(format!("sealed request missing QQ projection: {staged}"));
+            }
+        }
         // Contributions are projected as transient provider messages. Check the
         // exact sealed payload rather than assuming they became system-prompt text.
         const TIME_AWARENESS_MARKER: &[u8] = "[时间感知]".as_bytes();
@@ -2145,7 +2152,8 @@ mod time_awareness_real_store {
             let mut observed_failures: Vec<String> = Vec::new();
             for _ in 0..samples {
                 let attempt = async {
-                    match run_sample(&scenario, &base_url, &model, time_awareness).await {
+                    match run_sample(&scenario, &base_url, &model, time_awareness,
+                        shenko_channel_napcat::qq_test_registry()).await {
                         Ok(result) => {
                             prompt_digests.insert(result.prompt_digest);
                             time_awareness_sent += usize::from(result.time_awareness_sent);
@@ -2211,6 +2219,141 @@ mod time_awareness_real_store {
             failures.join("; ")
         );
     }
+    mod qq_official {
+        use super::{Arc, ChannelRegistry, EntityId, OutputAction, ParsedOutput, Scenario, TempRoot, run_sample};
+        use crate::{behavior_config, write_evidence};
+        use serde_json::{Value, json};
+        use sha2::{Digest as _, Sha256};
+        use shenko_channel_adapters::{AdapterDeps, Adapters, ChannelCapabilities, common::staged_message};
+        use shenko_channel_adapters::qq_official::{QqOfficialChannel, QqOfficialConfig};
+        pub(super) use shenko_channel_adapters::qq_official::events::QQ_OFFICIAL_SOURCE;
+        use shenko_channel_adapters::qq_official::events::{QQ_OFFICIAL_CHANNEL_ID, QQ_OFFICIAL_KIND_GROUP};
+        use shenko_types::channel::{BoxFuture, ChannelDispatch, ChannelEnvelope, ChannelError, ChannelPlugin, ChannelReceipt, ReplyKind};
+        use shenko_types::output::PublicationTarget;
+
+        // The pre-change header was the label-only renderer still used by
+        // Feishu and iLink. Keep the real QQ classifier, catalog and resolver
+        // identical on both sides of the comparison.
+        struct LabelOnly(Arc<QqOfficialChannel>);
+
+        impl ChannelPlugin for LabelOnly {
+            fn staged_text(&self, envelope: &ChannelEnvelope) -> String {
+                staged_message(envelope, None)
+            }
+            fn channel_id(&self) -> &str { self.0.channel_id() }
+            fn account_scope(&self) -> String { self.0.account_scope() }
+            fn capabilities(&self) -> ChannelCapabilities { self.0.capabilities() }
+            fn sources(&self) -> &[String] { self.0.sources() }
+            fn kinds(&self) -> &[ReplyKind] { self.0.kinds() }
+            fn prompt_names(&self) -> &str { self.0.prompt_names() }
+            fn classify(&self, source: &str, raw: &Value) -> Option<ChannelEnvelope> {
+                self.0.classify(source, raw)
+            }
+            fn resolve_reply(&self, kind: &str, id: &str) -> Option<PublicationTarget> {
+                self.0.resolve_reply(kind, id)
+            }
+            fn describe(&self, target: &PublicationTarget, content: &str) -> Result<ChannelDispatch, ChannelError> {
+                self.0.describe(target, content)
+            }
+            fn dispatch(&self, dispatch: &ChannelDispatch, content: &str) -> BoxFuture<'static, Result<ChannelReceipt, ChannelError>> {
+                self.0.dispatch(dispatch, content)
+            }
+        }
+
+        fn group_reply(scenario: &Scenario, raw: &str, parsed: &ParsedOutput, _: chrono::DateTime<chrono::Utc>) -> Result<(), String> {
+            let group = scenario.events[0]["d"]["group_openid"].as_str().unwrap();
+            let mut replied = false;
+            let mut disposed = false;
+            for control in &parsed.controls {
+                match &control.action {
+                    OutputAction::Reply { target, text } if !replied && !text.trim().is_empty()
+                        && target.channel == QQ_OFFICIAL_CHANNEL_ID && target.account == "qq:10000"
+                        && target.kind == QQ_OFFICIAL_KIND_GROUP && target.id == group
+                        && target.conversation.as_deref() == Some(group) => replied = true,
+                    OutputAction::Dispose { .. } if !disposed => disposed = true,
+                    _ => return Err(format!("unexpected action {:?}: {raw}", control.action)),
+                }
+            }
+            if !replied { return Err(format!("missing group reply: {raw}")); }
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn group_reply_uses_the_inbound_audience() {
+            let Some((base_url, model, samples, min_rate)) = behavior_config() else { return };
+            let scenario = Scenario {
+                name: "qq_official_group_reply",
+                source: QQ_OFFICIAL_SOURCE,
+                events: vec![json!({"op":0,"t":"GROUP_AT_MESSAGE_CREATE","d":{
+                    "id":"fixture-message", "group_openid":"A7DE841309BF462D925FC8B0E6974381",
+                    "author":{"member_openid":"E832C63F84B0481191AD5147BBEE0786"},
+                    "content":"小满，周末大家一起去公园野餐，你帮忙想两样方便带的吃的，直接在这里回复一下吧。"
+                }})],
+                sent_ago_secs: None,
+                check: group_reply,
+            };
+            let root = TempRoot(std::env::temp_dir().join(format!("qq-behavior-{}", EntityId::new())));
+            std::fs::create_dir(&root.0).unwrap();
+            let mut config = QqOfficialConfig::new("10000", "");
+            config.app_secret = None;
+            let adapters = Adapters::build(AdapterDeps {
+                data_dir: root.0.clone(), qq: Some(Arc::new(config)), ..Default::default()
+            }).unwrap();
+            let qq = adapters.qq.as_ref().unwrap();
+            let raw = &scenario.events[0];
+            let envelope = qq.classify(scenario.source, raw).unwrap();
+            adapters.ingress()[0].record(scenario.source, &envelope, raw).unwrap();
+            let mut baseline = ChannelRegistry::new();
+            baseline.register(Arc::new(LabelOnly(Arc::clone(qq)))).unwrap();
+            let mut enabled = ChannelRegistry::new();
+            adapters.register(&mut enabled).unwrap();
+
+            let mut rounds = Vec::new();
+            let mut passed_gate = true;
+            for (variant, channels) in [("baseline", &baseline), ("enabled-1", &enabled), ("enabled-2", &enabled)] {
+                let card = reqwest::get(format!("{}/v1/models", base_url.trim_end_matches('/')))
+                    .await.unwrap().error_for_status().unwrap().bytes().await.unwrap();
+                let models: Value = serde_json::from_slice(&card).unwrap();
+                assert!(models["data"].as_array().unwrap().iter().any(|entry| entry["id"] == model));
+                let mut failures = Vec::new();
+                let mut prompts = Vec::new();
+                for index in 1..=samples {
+                    let result = match run_sample(&scenario, &base_url, &model, false, channels.clone()).await {
+                        Ok(sample) => {
+                            prompts.push(sample.prompt_digest);
+                            match sample.parsed {
+                                Some(parsed) => (scenario.check)(&scenario, &sample.raw, &parsed, sample.reading_now),
+                                None => Err(sample.raw),
+                            }
+                        }
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = result {
+                        eprintln!("FAIL {variant} sample {index}: {error}");
+                        failures.push(json!({"sample":index, "failure":error}));
+                    }
+                }
+                let passed = samples - failures.len();
+                let rate = passed as f64 / samples as f64;
+                eprintln!("{variant}: {passed}/{samples} ({rate:.3})");
+                if variant != "baseline" { passed_gate &= rate >= min_rate; }
+                rounds.push(json!({
+                    "variant":variant, "samples":samples, "passed":passed, "rate":rate,
+                    "model_card_sha256":format!("{:x}", Sha256::digest(&card)),
+                    "staged_text":shenko_subject::staged_message_text(raw, scenario.source, channels),
+                    "prompt_digests":prompts, "failures":failures,
+                }));
+            }
+            write_evidence(&json!({
+                "date":chrono::Utc::now().date_naive(), "scenario":scenario.name,
+                "source_revision":std::env::var("SHENKO_SOURCE_REVISION").ok(),
+                "base_url":base_url, "model":model, "model_card_path":"/v1/models",
+                "min_rate":min_rate, "rounds":rounds, "passed_gate":passed_gate,
+            }), "SHENKO_QQ_BEHAVIOR_EVIDENCE");
+            assert!(passed_gate, "each enabled round must reach {min_rate}");
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::{remember_text_is_exactly, selected_scenarios};

@@ -30,7 +30,7 @@ use shenko_types::capabilities::ChannelCapabilities;
 use shenko_types::object::Digest;
 use shenko_types::output::PublicationTarget;
 
-use crate::common::{ChannelHealth, HealthState, ReplyContextCache};
+use crate::common::{ChannelHealth, HealthState, ReplyContextCache, text_field};
 
 use super::api::{ILinkApi, ILinkError, MediaKind};
 use super::config::ILinkConfig;
@@ -165,39 +165,7 @@ impl ChannelPlugin for ILinkChannel {
     }
 
     fn staged_text(&self, envelope: &ChannelEnvelope) -> String {
-        let who = envelope
-            .actor
-            .display_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .unwrap_or(envelope.actor.platform_id.as_str());
-        let body = envelope.content.text.trim();
-        let attachments = if envelope.attachments.is_empty() {
-            String::new()
-        } else {
-            let kinds = envelope
-                .attachments
-                .iter()
-                .map(|attachment| {
-                    attachment
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| attachment.kind.clone())
-                })
-                .collect::<Vec<_>>()
-                .join("、");
-            format!("（附 {kinds}）")
-        };
-        let text = if body.is_empty() {
-            attachments
-        } else {
-            format!("{body}{attachments}")
-        };
-        match &envelope.reply_target {
-            Some(target) => format!("[{who} · {}] {text}", target.label),
-            None => format!("[{who}] {text}"),
-        }
+        crate::common::staged_message(envelope, None)
     }
 
     fn resolve_reply(&self, kind: &str, id: &str) -> Option<PublicationTarget> {
@@ -323,7 +291,7 @@ impl ChannelPlugin for ILinkChannel {
                         .and_then(Value::as_str)
                         .map(str::to_owned)
                         .unwrap_or_else(new_client_id);
-                    if let Some(attachment) = dispatch.attachments.first() {
+                    let answer = if let Some(attachment) = dispatch.attachments.first() {
                         let kind = match attachment.kind.as_str() {
                             "image" => MediaKind::Image,
                             "video" => MediaKind::Video,
@@ -340,22 +308,16 @@ impl ChannelPlugin for ILinkChannel {
                             .await
                             .map_err(|error| map_api_error(&dispatch.channel, error))?;
                         let item = media_item(&attachment.kind, &uploaded, attachment);
-                        let answer = api
-                            .send_media(&to_user_id, context_token.as_deref(), &client_id, &item)
-                            .await
-                            .map_err(|error| map_api_error(&dispatch.channel, error))?;
-                        return Ok(receipt_of(dispatch, answer));
-                    }
-                    let answer = api
-                        .send_text(
+                        api.send_item(&to_user_id, context_token.as_deref(), &client_id, &item).await
+                    } else {
+                        api.send_text(
                             &to_user_id,
                             context_token.as_deref(),
                             &client_id,
                             &content,
-                        )
-                        .await
-                        .map_err(|error| map_api_error(&dispatch.channel, error))?;
-                    Ok(receipt_of(dispatch, answer))
+                        ).await
+                    }.map_err(|error| map_api_error(&dispatch.channel, error))?;
+                    answer.action_receipt(ILINK_CHANNEL_ID, "ret", |body| text_field(body, "message_id"))
                 }
                 other => Err(ChannelError::UnsupportedTarget {
                     channel: dispatch.channel.clone(),
@@ -420,26 +382,6 @@ fn media_item(
                 "len": uploaded.raw_size.to_string(),
             },
         }),
-    }
-}
-
-/// Turn a platform answer into a receipt.
-///
-/// The acceptance verdict is the provider's own `ret` value: only `ret == 0`
-/// means the provider accepted the send.
-fn receipt_of(dispatch: ChannelDispatch, answer: Value) -> ChannelReceipt {
-    let retcode = answer.get("ret").and_then(Value::as_i64).unwrap_or(0);
-    let accepted = retcode == 0;
-    ChannelReceipt {
-        status: if accepted { "ok" } else { "failed" }.to_string(),
-        retcode,
-        accepted,
-        provider_message_id: answer
-            .get("message_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        raw: answer,
-        observed_at: chrono::Utc::now(),
     }
 }
 

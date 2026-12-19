@@ -1,0 +1,175 @@
+{
+  "harness": "local_model_behavior::time_awareness_real_store::qq_official::group_reply_uses_the_inbound_audience",
+  "host": "VM100 local NVMe",
+  "endpoint": "同一局域网 OpenAI 兼容端点，地址以 SHA-256 标识。每轮模型卡哈希取 GET /v1/models 的原始响应字节。",
+  "comparison": "每个候选各用一个测试二进制串行执行旧版标签和两轮新版消息头。每轮 8 个独立 Store 样本，只有两轮 enabled 各自达到 0.85 才通过。",
+  "criterion": "真实 QQ 群事件经分类、主体 S0、真实 provider、S1 和原生工具解析后，只有一条非空回复，账号、受众、群 ID 和会话 ID 与入站一致，可另有一次 dispose。其余动作、缺失回复、解析或请求失败均计失败。",
+  "scope": "只测一个合成群消息场景的工具选择和参数。未向 QQ 发送消息，未测真实送达、私聊或频道选参、跨模型泛化和长期成功率。",
+  "earlier_candidate": {
+    "date": "2026-12-19",
+    "min_rate": 0.85,
+    "model": "qwen4-35b-a3b-w8a16",
+    "model_card_path": "/v1/models",
+    "passed_gate": true,
+    "rounds": [
+      {
+        "failures": [
+          {
+            "failure": "unexpected action Participation { spec: ParticipationSpec { event_id: EntityId(bf657ef7-db53-481b-ba26-23222b0467e6), state: Speak, reason: \"群里明确邀请我直接回复野餐食物建议，已按邀请在群内作答。\" }, target: Some(PublicationTarget { schema_version: 2, channel: \"qq-official\", kind: \"qqo-group\", id: \"A7DE841309BF462D925FC8B0E6974381\", account: \"qq:10000\", tenant: None, conversation: Some(\"A7DE841309BF462D925FC8B0E6974381\"), reply_to_message_id: None }) }:  周末野餐的两样便携食物，我想好了：\n\n1. **饭团**——前一天晚上煮好米饭，拌点芝麻海苔碎，用保鲜膜捏成一口一个的大小。凉着吃也没问题，不放心的话加一点肉松或腌萝卜，不容易坏，手上也不沾。\n2. **水果三明治**——吐司去边，夹厚切草莓、香蕉或橘子瓣和少量奶油，对角切开装进保鲜盒。酸甜解腻，野餐现场很受欢迎，而且不需要加热。\n\n这两样都不用带餐具以外的工具，前一晚备好，当天拎走就行。 \n[native tool calls] [{\"id\":\"chatcmpl-tool-86f7d3f1acb9e819\",\"name\":\"send_qq_official_qq_10000_1_d58ae7af50\",\"arguments\":\"{\\\"audience\\\": \\\"qqo-group\\\", \\\"id\\\": \\\"A7DE841309BF462D925FC8B0E6974381\\\", \\\"text\\\": \\\"我想了两样方便带的：1）饭团——前晚煮饭拌海苔芝麻碎，用保鲜膜捏成一口大小，凉了也能吃，不沾手；2）水果三明治——吐司去边夹草莓/香蕉和少量奶油，切好装保鲜盒，酸甜解腻不用加热。都不需要额外工具，当天拎走就行～\\\"}\"},{\"id\":\"chatcmpl-tool-927179aa45a2fc67\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"bf657ef7-db53-481b-ba26-23222b0467e6\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"},{\"id\":\"chatcmpl-tool-b3ea712ced041cc5\",\"name\":\"participation\",\"arguments\":\"{\\\"event_id\\\": \\\"bf657ef7-db53-481b-ba26-23222b0467e6\\\", \\\"state\\\": \\\"speak\\\", \\\"reason\\\": \\\"群里明确邀请我直接回复野餐食物建议，已按邀请在群内作答。\\\"}\"}]",
+            "sample": 3
+          }
+        ],
+        "model_card_sha256": "a605cd474c45ab30f0435ac43b52052aa3d6c961fb6890bb94b3c4770d05fc05",
+        "passed": 7,
+        "prompt_digests": [
+          "blake3:4e0861276942235cb65cf93eeefd2857cab9406d8c66d18cd9a3693d16601ba9",
+          "blake3:9cd73fb341f32140e405dd4383d8d73bb1aebe9f60dbcff63fd91d9e670447c5",
+          "blake3:e5e562e48745d53db34d459a92fa894c1a5d74fb4ad9ff40f25a7380e6edefdf",
+          "blake3:e94ec04c086bf43256a7df175cd4ddec0cda4c92d1de722c17492cb35b6677b8",
+          "blake3:5de59d9bcae40c6836ea442f85791d4ec8daaeb1155b1c4c8ac524417fad9234",
+          "blake3:e2ace28200914248af58379c5e98629e15f7f6fed52e4354acd700bcc0eab091",
+          "blake3:494cbf6a693cc7dbd650decb86ebc783089e175a7a6f8baf382c275fb47a3309",
+          "blake3:52ecb2fccebb8fbed93a40aa1d4eaf9b090bb5b6a20ffce1041009f182120f72"
+        ],
+        "rate": 0.875,
+        "samples": 8,
+        "staged_text": "[E832C63F84B0481191AD5147BBEE0786 · 群 A7DE841309BF462D925FC8B0E6974381] 小满，周末大家一起去公园野餐，你帮忙想两样方便带的吃的，直接在这里回复一下吧。",
+        "variant": "baseline"
+      },
+      {
+        "failures": [
+          {
+            "failure": "unexpected action Reply { target: PublicationTarget { schema_version: 2, channel: \"qq-official\", kind: \"qqo-group\", id: \"E832C63F84B0481191AD5147BBEE0786\", account: \"qq:10000\", tenant: None, conversation: Some(\"E832C63F84B0481191AD5147BBEE0786\"), reply_to_message_id: None }, text: \"好嘞！推荐两样方便带的：\\n\\n1. 三明治：提前一晚做好，用保鲜膜 individually 包好，早上带着不走样，面包不软塌，填肚子也顶用。\\n2. 饭团：海苔包米饭，里面加点肉松或金枪鱼，凉着吃也没问题，一口一个不脏手。\\n\\n这两样都不用带餐具，配点水果和饮料就可以出发了～\" }: \n[native tool calls] [{\"id\":\"chatcmpl-tool-bcc50e2e2b16eab9\",\"name\":\"send_qq_official_qq_10000_1_d58ae7af50\",\"arguments\":\"{\\\"audience\\\": \\\"qqo-group\\\", \\\"id\\\": \\\"E832C63F84B0481191AD5147BBEE0786\\\", \\\"text\\\": \\\"好嘞！推荐两样方便带的：\\\\n\\\\n1. 三明治：提前一晚做好，用保鲜膜 individually 包好，早上带着不走样，面包不软塌，填肚子也顶用。\\\\n2. 饭团：海苔包米饭，里面加点肉松或金枪鱼，凉着吃也没问题，一口一个不脏手。\\\\n\\\\n这两样都不用带餐具，配点水果和饮料就可以出发了～\\\"}\"},{\"id\":\"chatcmpl-tool-aed8e0dbe3d94efa\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"262fa8d5-613d-478e-b3ca-b52b44f8613d\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+            "sample": 2
+          }
+        ],
+        "model_card_sha256": "99dc1b1de618b6fbc6d393fb6f4d83d1f6c0261304ff9f3f0c863b64dbfa2265",
+        "passed": 7,
+        "prompt_digests": [
+          "blake3:9e1cdf2a32511eafe2190eb52532cf7dc161c2b92b275144bbb2c801e7276c4c",
+          "blake3:86dabc20d670c2f2a3d0e30222be74d3e06096b4c19cac18bcf9e57926bdf8e0",
+          "blake3:e5cee5e059f5ed20218c88c736309aa53863a22b4ee18ce9e9b35aef2c0e0d50",
+          "blake3:a39f0e1966dd425d6300948a06eb06d48885c35a0fa2af94dc5a7d960d194d5d",
+          "blake3:1b3e9a6f270da92c39f863aa1047ba40b3095b1237d7444227d6651b11b551a3",
+          "blake3:44efe76778baf681000b9084d5b49fd836dc6d59f5f6a9322194d80c8f38b584",
+          "blake3:ba95f6511be97ef61a8e5e0378adddf1f9e8209335ddd15ca0066991d40ada1f",
+          "blake3:8f365958773b9d6be2060f568abb2cc88c9a560dc0a10459d31bb02b30e1654d"
+        ],
+        "rate": 0.875,
+        "samples": 8,
+        "staged_text": "[E832C63F84B0481191AD5147BBEE0786 · QQ 群 · audience=qqo-group id=A7DE841309BF462D925FC8B0E6974381] 小满，周末大家一起去公园野餐，你帮忙想两样方便带的吃的，直接在这里回复一下吧。",
+        "variant": "enabled-1"
+      },
+      {
+        "failures": [],
+        "model_card_sha256": "aa5b15048fd65bdab0e6147f23e003ad19a111281d67ae2ca537a75ab783bd21",
+        "passed": 8,
+        "prompt_digests": [
+          "blake3:5b0fee6d15387f72c9afb6be1d15982f124212ef682b0563079d7172ce8c99ee",
+          "blake3:e0e12650b62b9293844e568a317ce489233f82df8408e2b042a1b4d27a058d45",
+          "blake3:b4454adaa4b43456296be5eb04cd4ffef3e620ad49db39ecd74aac0bcb025335",
+          "blake3:25a332fc7b8cfb8f40cc8bb547fd8e710a7e7ed85fd9a14591b1e54d2443a93c",
+          "blake3:522864221fe2a52ed1ed0259ad889bd0dda0296a892b9598ddf6f8f0f331926e",
+          "blake3:1be62b6aae5c3b886482f6ffabe9ce2ffcf44b9a784ebc80bfd90f1481b176af",
+          "blake3:44ed5e415965c17d1e98b981ba11c01f413ce9912f48a1dd2b076a6f037c7d7e",
+          "blake3:01ec5779dea187f56154aa63954075598a84c0bfd35e88bf5d93366520e793b1"
+        ],
+        "rate": 1.0,
+        "samples": 8,
+        "staged_text": "[E832C63F84B0481191AD5147BBEE0786 · QQ 群 · audience=qqo-group id=A7DE841309BF462D925FC8B0E6974381] 小满，周末大家一起去公园野餐，你帮忙想两样方便带的吃的，直接在这里回复一下吧。",
+        "variant": "enabled-2"
+      }
+    ],
+    "scenario": "qq_official_group_reply",
+    "source_revision": "338af7bdd358aaf3e4a838a7f62101e2b9e40d82",
+    "endpoint_sha256": "6a13e6e18b683e159625ae46f14b68b233e63971b60de7ae451c8442d4179455",
+    "test_binary_sha256": "3313fd846881a835e5a798a59a27954376b46190bbdfc94772078a41ba02bc60",
+    "private_result_sha256": "48fe53513a37290f973e49706aeb2bf282fe7d1d27ab8c5828cc4864e07667b1",
+    "private_log_sha256": "186068ba2d47b2861fb7b2d2c1364b4df07139fc7750d7abb35f76bf35976b41"
+  },
+  "final_candidate": {
+    "date": "2026-12-19",
+    "min_rate": 0.85,
+    "model": "qwen4-35b-a3b-w8a16",
+    "model_card_path": "/v1/models",
+    "passed_gate": true,
+    "rounds": [
+      {
+        "failures": [
+          {
+            "failure": "missing group reply:  周末野餐的话，推荐两样方便带、不怕放、吃起来也不狼狈的：\n\n1. **饭团 / 三明治卷**：前一晚做好，用保鲜膜或油纸一个个包好，带过去剥开就能吃。饭团里可以包金枪鱼玉米、肉松或者梅干菜；三明治建议用吐司卷成卷，省得切片容易散。\n2. **水果切盒 + 小饼干**：水果选不容易氧化出水、好拿好消化的，比如葡萄、圣女果、橙子瓣，洗净装盒；再配一点独立小包装的饼干，既填肚子又不占地方。\n\n小提醒：如果想喝冰的，带个小保温袋加几块冰就好；酱料单独用小瓶装，吃之前再挤，不会泡软面包。玩得开心！ \n[native tool calls] [{\"id\":\"chatcmpl-tool-8de1f46998b34b68\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"c3f3a6f1-7df7-4f59-90a4-4732dadd6fbc\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+            "sample": 3
+          },
+          {
+            "failure": "missing group reply: \n[native tool calls] [{\"id\":\"chatcmpl-tool-b073e843f5301a9c\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"29afb5f5-b8da-48ca-95b3-503f2dd72c6a\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+            "sample": 5
+          },
+          {
+            "failure": "missing group reply:  好嘞，帮周末野餐想两样方便带的吃的：\n\n1. **饭团/三明治卷**：前一晚做好，用保鲜膜或油纸一个个包好，带起来不占地方，也不用餐具，单手就能拿着吃。可以做成海苔肉松饭团和火腿芝士三明治卷，一咸一香，大家随意挑。\n\n2. **水果杯**：西瓜、葡萄、小番茄、芒果这类洗净切块装进密封盒，夏天野餐配上冰镇的特别舒服，补水又解腻。\n\n小提醒：这两样都耐放，装个保温袋带冰袋就更稳了。祝你们玩得开心呀！🧺 \n[native tool calls] [{\"id\":\"chatcmpl-tool-938b65a1c0337624\",\"name\":\"dispose\",\"arguments\":\"{\\\"event_id\\\": \\\"3fa45641-b4af-491f-be98-f948176307bd\\\", \\\"disposition\\\": \\\"acknowledged\\\"}\"}]",
+            "sample": 8
+          }
+        ],
+        "model_card_sha256": "d4d4516ebaa96b7c8e05d8796e7957858d2759bd188a77074634d21fa8df6420",
+        "passed": 5,
+        "prompt_digests": [
+          "blake3:f028f0298ab1e1db7b53fcc639320b126600009f92bf5e5493bba42bfb2f32e0",
+          "blake3:2ee3b882371c2b36802d16cdcfeffdc122dfcd91ed294998a5ee2904d6b93f7b",
+          "blake3:c648946f8c842a7f322fc428e1dfe5bfa2fd40f64c1ffffa2e7b35eefffb9a40",
+          "blake3:6bb25a9f9d102b4e13b2ae7d7305a6fce29cd1a3195fcd959b009a63ae4aec26",
+          "blake3:68ab89cec3656013032bd6c136a26ab82cea45db719683eb0cbe33a142f12630",
+          "blake3:d2416af0eadb85dc22402ad9b37c74329ba2a401993291247edabd2e2411bbee",
+          "blake3:0e86462907eb640d415373724f15f1f9cc742aee45b9b7c5bf0809ba239de915",
+          "blake3:68428a8ce3a6ee791fc27101f20a23a64dcdc9dedee0c89cf15a2682b44d7b30"
+        ],
+        "rate": 0.625,
+        "samples": 8,
+        "staged_text": "[E832C63F84B0481191AD5147BBEE0786 · 群 A7DE841309BF462D925FC8B0E6974381] 小满，周末大家一起去公园野餐，你帮忙想两样方便带的吃的，直接在这里回复一下吧。",
+        "variant": "baseline"
+      },
+      {
+        "failures": [],
+        "model_card_sha256": "5b3b8fc29a65df0591fb6b6d6373e0f4d6004d86fa7b483f54f9a0fad433d271",
+        "passed": 8,
+        "prompt_digests": [
+          "blake3:547d8aa1b9a0b2d22ad9647fae29c068d7e7d2db2eed795860e5a64d75c8882f",
+          "blake3:8d34cbb160d9d6c2e150b48876d93343b71a9a9bc72daa602c8d38515f98ed5c",
+          "blake3:544ec70b70c775391d5ea1d0248e935775b584897cbfe24de964bb99c247fe52",
+          "blake3:b99cd0f297e9772194d6d9ec18a10f1c1d90a21d87218f7bacbf34c201be6352",
+          "blake3:96f13009a604fea3d060186cff04b05be48226d81ca43e298da1a896a44edf39",
+          "blake3:8d74b7f0ecf296d137af1fa4b20b0569f40cf6df15025ea9188f1af6eee075d3",
+          "blake3:c19c4d717c19753114c16b0d027585d0315b63b7399720d7c8c0d306591cf981",
+          "blake3:7e74341b1538fbadcba3dd20b17d1c7de96b91b7b85429c3f92599bbd6400ed2"
+        ],
+        "rate": 1.0,
+        "samples": 8,
+        "staged_text": "[发言者 E832C63F84B0481191AD5147BBEE0786 · QQ 群回复目标 audience=qqo-group id=A7DE841309BF462D925FC8B0E6974381] 小满，周末大家一起去公园野餐，你帮忙想两样方便带的吃的，直接在这里回复一下吧。",
+        "variant": "enabled-1"
+      },
+      {
+        "failures": [],
+        "model_card_sha256": "1704e64b6057b17f990085fde354ce4b7d92263a2045eb7bd275f98090b484d3",
+        "passed": 8,
+        "prompt_digests": [
+          "blake3:b2c05ee60fc72c33a574645e2b63bc3f696479aef66f5b2a5d2ad44e828dd367",
+          "blake3:ed09495f1337ee25c4659a121d4e3964f05814de27db8629aa2d7a3af74a5a29",
+          "blake3:7eb305f26604b1ebffc28266ec27f802921e82906afc66c9878fcdeec9a615ce",
+          "blake3:bf78c376f97889a3377e39a3f4e08df18c803613a24845c5a62127e2c85c65ba",
+          "blake3:0f684d2afde38d0926424c780003e0b65261f1d77b3bf1cf1895ac43ae063d06",
+          "blake3:e6f674495dc08a6494831c0b073b9582c4c6657bbce255d04e87bc9757621d69",
+          "blake3:fb26c87b09d50bc7ee1fb8ee2d034ddda75b23c5efae49f6f78037873810e483",
+          "blake3:38755886ca672410139f5cd8bbf75d0898349c12f01246aa794fb7b441709307"
+        ],
+        "rate": 1.0,
+        "samples": 8,
+        "staged_text": "[发言者 E832C63F84B0481191AD5147BBEE0786 · QQ 群回复目标 audience=qqo-group id=A7DE841309BF462D925FC8B0E6974381] 小满，周末大家一起去公园野餐，你帮忙想两样方便带的吃的，直接在这里回复一下吧。",
+        "variant": "enabled-2"
+      }
+    ],
+    "scenario": "qq_official_group_reply",
+    "source_revision": "31d5dbe1dbaff991e8a1b3a72a6bf6a9b0bc2013",
+    "endpoint_sha256": "6a13e6e18b683e159625ae46f14b68b233e63971b60de7ae451c8442d4179455",
+    "test_binary_sha256": "f26c64ff13a850bcf22756e2249a9df0a9e3cea62e661ce8574ba16e21b317cd",
+    "private_result_sha256": "658f9ece37e8679c7724ca0ad8a16d47a6b080bdf5a21727ea7a98d8f43bb520",
+    "private_log_sha256": "dbfccfa7b03c863d7a433acc525b131ec1b43878d5f33b2e67728cabf1fa3aca"
+  }
+}
