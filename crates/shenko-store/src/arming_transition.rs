@@ -34,7 +34,10 @@ use crate::{
         NATIVE_SUBJECT_READ_SCHEMA,
         NativeReadSelector, PreparedTransition, RowTransition, RowTransitionInput, TableTransition,
     },
-    native_facts::{CanonicalFact, narrow_task_read, validate_task_read},
+    native_facts::{
+        CanonicalFact, NativeErrorDomain, column, narrow_task_read, same, source_error,
+        validate_task_read,
+    },
     store::storage_error,
 };
 
@@ -96,20 +99,6 @@ fn invalid(reason: impl std::fmt::Display) -> ShenkoError {
 
 fn conflict(reason: impl std::fmt::Display) -> ShenkoError {
     ShenkoError::conflict(format!("canonical native arm: {reason}"))
-}
-
-fn source_error(error: anyhow::Error) -> ShenkoError {
-    match error.downcast::<ShenkoError>() {
-        Ok(error) => error,
-        Err(error) if error.is::<rusqlite::Error>() || error.is::<serde_json::Error>() => {
-            storage_error(error)
-        }
-        Err(error) => conflict(error),
-    }
-}
-
-fn same(left: &impl Serialize, right: &impl Serialize) -> Result<bool, ShenkoError> {
-    Ok(serde_json::to_value(left)? == serde_json::to_value(right)?)
 }
 
 impl ArmPlan {
@@ -254,26 +243,11 @@ impl ArmPlan {
     }
 }
 
-fn column<'a>(
-    table: &TableTransition,
-    row: &'a [Cell],
-    name: &str,
-) -> Result<&'a Cell, ShenkoError> {
-    table
-        .before
-        .table
-        .columns
-        .iter()
-        .position(|column| column == name)
-        .and_then(|index| row.get(index))
-        .ok_or_else(|| invalid(format!("missing {}.{name}", table.before.table.name)))
-}
-
 fn json_row<T: serde::de::DeserializeOwned>(
     table: &TableTransition,
     row: &[Cell],
 ) -> Result<T, ShenkoError> {
-    let Cell::Text(data) = column(table, row, "data")? else {
+    let Cell::Text(data) = column(table, row, "data", invalid)? else {
         return Err(invalid("original row is not JSON"));
     };
     serde_json::from_str(data).map_err(invalid)
@@ -320,7 +294,7 @@ impl ArmTransition {
             .before
             .rows
             .values()
-            .filter(|row| column(table, row, id_column).is_ok_and(|cell| cell == &identity))
+            .filter(|row| column(table, row, id_column, invalid).is_ok_and(|cell| cell == &identity))
             .collect::<Vec<_>>();
         let [row] = rows.as_slice() else {
             return Err(invalid("missing unique original row"));
@@ -342,7 +316,7 @@ impl ArmTransition {
         }
         for row in operations.before.rows.values() {
             let original: OperationRecord = json_row(operations, row)?;
-            if column(operations, row, "operation_id")?
+            if column(operations, row, "operation_id", invalid)?
                 == &Cell::Text(plan.operation.operation_id.to_string())
                 || original.operation_id == plan.operation.operation_id
                 || (original.task_id == plan.task.task_id
@@ -360,7 +334,7 @@ impl ArmTransition {
         }
         for row in attempts.before.rows.values() {
             let original: AttemptRecord = json_row(attempts, row)?;
-            if column(attempts, row, "attempt_id")?
+            if column(attempts, row, "attempt_id", invalid)?
                 == &Cell::Text(plan.attempt.attempt_id.to_string())
                 || original.attempt_id == plan.attempt.attempt_id
                 || original.operation_id == plan.operation.operation_id
@@ -373,8 +347,8 @@ impl ArmTransition {
             return Err(invalid("publication arming has its own protocol"));
         }
         for row in intents.before.rows.values() {
-            if column(intents, row, "intent_id")? == &Cell::Text(plan.task.task_id.to_string())
-                && column(intents, row, "kind")? == &Cell::Text("publication".into())
+            if column(intents, row, "intent_id", invalid)? == &Cell::Text(plan.task.task_id.to_string())
+                && column(intents, row, "kind", invalid)? == &Cell::Text("publication".into())
             {
                 return Err(invalid("publication arming has its own protocol"));
             }
@@ -452,7 +426,7 @@ impl ArmTransition {
                             .before
                             .as_ref()
                             .ok_or_else(|| invalid("T1 cannot create a task"))?;
-                        if column(table, before, "task_id")?
+                        if column(table, before, "task_id", invalid)?
                             != &Cell::Text(task.task_id.to_string())
                         {
                             return Err(invalid("T1 changed another task"));
@@ -663,7 +637,9 @@ impl Store {
             let mut conn = crate::timing::measure("sqlite.mutex_wait", || self.ledger.conn.lock());
             let tx = crate::timing::immediate(&mut conn).map_err(storage_error)?;
             authority.check(&tx, self.capabilities.incarnation, Some(head.agent_id))?;
-            if !self.native_invocation_current_tx(&tx, &plan.task, &plan.invocation).map_err(source_error)? {
+            if !self.native_invocation_current_tx(&tx, &plan.task, &plan.invocation)
+                .map_err(|error| source_error(error, NativeErrorDomain::Arm))?
+            {
                 return Err(conflict("source invocation was fenced before preparation"));
             }
             if let Some(prepared) = crate::control_transition::prepared_transition_at(&tx, action_id, &input_digest)? { return Ok((prepared, false)); }
@@ -722,12 +698,13 @@ impl Store {
             return Err(conflict("subject changed before T1"));
         }
         let task = crate::child::read_task(tx, plan.task.task_id)
-            .map_err(source_error)?
+            .map_err(|error| source_error(error, NativeErrorDomain::Arm))?
             .ok_or_else(|| conflict("task disappeared before T1"))?;
         if !same(&task, &plan.task)? {
             return Err(conflict("task changed before T1"));
         }
-        crate::child::ensure_owner_active(tx, &task, head).map_err(source_error)?;
+        crate::child::ensure_owner_active(tx, &task, head)
+            .map_err(|error| source_error(error, NativeErrorDomain::Arm))?;
         let publication: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM subject_intents WHERE intent_id=?1 AND kind='publication')",
             [task.task_id.to_string()], |row| row.get(0)).map_err(storage_error)?;
         if publication {
@@ -754,7 +731,8 @@ impl Store {
             params![operation.operation_id.to_string(),i64::try_from(operation.record_revision.0).map_err(invalid)?,serde_json::to_string(&operation)?,sequence,created_at.to_rfc3339()]).map_err(storage_error)?;
         tx.execute("INSERT INTO attempts(attempt_id,operation_id,data,updated_commit_seq,created_at) VALUES(?1,?2,?3,?4,?5)",
             params![attempt.attempt_id.to_string(),operation.operation_id.to_string(),serde_json::to_string(&attempt)?,sequence,created_at.to_rfc3339()]).map_err(storage_error)?;
-        crate::child::write_task(tx, &task).map_err(source_error)?;
+        crate::child::write_task(tx, &task)
+            .map_err(|error| source_error(error, NativeErrorDomain::Arm))?;
         Ok((
             vec![
                 UpdatedEntity {
@@ -949,11 +927,11 @@ impl Store {
                             return Err(invalid("fresh T1 is not its original source ledger"));
                         }
                         let task = crate::child::read_task(&tx, transition.plan.task.task_id)
-                            .map_err(source_error)?
+                            .map_err(|error| source_error(error, NativeErrorDomain::Arm))?
                             .ok_or_else(|| conflict("current T1 task disappeared"))?;
                         if !self
                             .native_invocation_current_tx(&tx, &task, &transition.plan.invocation)
-                            .map_err(source_error)?
+                            .map_err(|error| source_error(error, NativeErrorDomain::Arm))?
                         {
                             return Err(conflict("current T1 invocation was fenced"));
                         }

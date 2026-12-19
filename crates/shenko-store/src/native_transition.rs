@@ -34,7 +34,10 @@ use crate::{
         NATIVE_SUBJECT_READ_SCHEMA, NativeAncestry, NativeReadSelector, PreparedTransition,
         RowTransition, RowTransitionInput, TableTransition,
     },
-    native_facts::{CanonicalFact, narrow_task_read, validate_task_read},
+    native_facts::{
+        CanonicalFact, NativeErrorDomain, column, narrow_task_read, same, source_error,
+        validate_task_read,
+    },
     store::{commit_error, storage_error},
 };
 
@@ -104,10 +107,6 @@ fn invalid(reason: impl std::fmt::Display) -> ShenkoError {
 
 fn conflict(reason: impl std::fmt::Display) -> ShenkoError {
     ShenkoError::conflict(format!("canonical native T2: {reason}"))
-}
-
-fn same(left: &impl Serialize, right: &impl Serialize) -> Result<bool, ShenkoError> {
-    Ok(serde_json::to_value(left)? == serde_json::to_value(right)?)
 }
 
 fn task_outcome(outcome: OperationOutcome) -> TaskOutcome {
@@ -275,21 +274,6 @@ impl NativeT2Plan {
     }
 }
 
-fn column<'a>(
-    table: &TableTransition,
-    row: &'a [Cell],
-    name: &str,
-) -> Result<&'a Cell, ShenkoError> {
-    table
-        .before
-        .table
-        .columns
-        .iter()
-        .position(|column| column == name)
-        .and_then(|index| row.get(index))
-        .ok_or_else(|| invalid(format!("missing {}.{name}", table.before.table.name)))
-}
-
 fn json<T: serde::de::DeserializeOwned>(cell: &Cell) -> Result<T, ShenkoError> {
     let Cell::Text(data) = cell else {
         return Err(invalid("original row is not JSON text"));
@@ -338,12 +322,12 @@ impl NativeT2Transition {
             .before
             .rows
             .values()
-            .filter(|row| column(table, row, id_column).is_ok_and(|cell| cell == &identity))
+            .filter(|row| column(table, row, id_column, invalid).is_ok_and(|cell| cell == &identity))
             .collect::<Vec<_>>();
         let [row] = originals.as_slice() else {
             return Err(invalid("missing unique original row identity"));
         };
-        let value: serde_json::Value = json(column(table, row, "data")?)?;
+        let value: serde_json::Value = json(column(table, row, "data", invalid)?)?;
         if value != serde_json::to_value(expected)? {
             return Err(invalid("original row differs from the admitted identity"));
         }
@@ -417,7 +401,7 @@ impl NativeT2Transition {
         let tasks = self.read_table("tasks")?;
         let mut unfinished = false;
         for row in tasks.before.rows.values() {
-            let task: TaskRecord = json(column(tasks, row, "data")?)?;
+            let task: TaskRecord = json(column(tasks, row, "data", invalid)?)?;
             unfinished |= task.owner
                 == (TaskOwner::Task {
                     id: plan.task.task_id,
@@ -444,7 +428,7 @@ impl NativeT2Transition {
                             .before
                             .as_ref()
                             .ok_or_else(|| invalid("T2 cannot create a task"))?;
-                        if column(table, before, "task_id")?
+                        if column(table, before, "task_id", invalid)?
                             != &Cell::Text(task.task_id.to_string())
                         {
                             return Err(invalid("T2 changed another task"));
@@ -550,18 +534,6 @@ fn result_cells(
     Ok(cells)
 }
 
-/// Logical precondition failures stay conflicts. SQLite/JSON failures retain
-/// their storage classification so the writer closes on uncertain settlement.
-fn source_error(error: anyhow::Error) -> ShenkoError {
-    match error.downcast::<ShenkoError>() {
-        Ok(error) => error,
-        Err(error) if error.is::<rusqlite::Error>() || error.is::<serde_json::Error>() => {
-            storage_error(error)
-        }
-        Err(error) => conflict(error),
-    }
-}
-
 impl Store {
     pub(crate) fn canonical_native_completion(
         &self,
@@ -580,7 +552,7 @@ impl Store {
             .ok_or_else(|| conflict("task missing"))?;
         let evidence = self
             .external_evidence(completion.receipt_id)
-            .map_err(source_error)?;
+            .map_err(|error| source_error(error, NativeErrorDomain::T2))?;
         let attempt_id = evidence
             .attempt_id
             .ok_or_else(|| conflict("original E1 has no attempt identity"))?;
@@ -589,8 +561,10 @@ impl Store {
             task,
             operation: self
                 .external_operation(completion.operation_id)
-                .map_err(source_error)?,
-            attempt: self.external_attempt(attempt_id).map_err(source_error)?,
+                .map_err(|error| source_error(error, NativeErrorDomain::T2))?,
+            attempt: self
+                .external_attempt(attempt_id)
+                .map_err(|error| source_error(error, NativeErrorDomain::T2))?,
             evidence,
             completion,
         };
@@ -695,7 +669,8 @@ impl Store {
             let mut conn = crate::timing::measure("sqlite.mutex_wait", || self.ledger.conn.lock());
             let tx = crate::timing::immediate(&mut conn).map_err(storage_error)?;
             authority.check(&tx, self.capabilities.incarnation, Some(head.agent_id))?;
-            self.check_dispatch_owner(&tx).map_err(source_error)?;
+            self.check_dispatch_owner(&tx)
+                .map_err(|error| source_error(error, NativeErrorDomain::T2))?;
             if let Some(prepared) = crate::control_transition::prepared_transition_at(&tx, action_id, &input_digest)? { return Ok(prepared); }
             // The local execution guard is checked in this transaction, outside
             // the shared read set. A follower never copies dispatcher ownership.
@@ -755,12 +730,13 @@ impl Store {
             return Err(conflict("subject predecessor changed before T2"));
         }
         let task = crate::child::read_task(tx, plan.task.task_id)
-            .map_err(source_error)?
+            .map_err(|error| source_error(error, NativeErrorDomain::T2))?
             .ok_or_else(|| conflict("task disappeared before T2"))?;
         if !same(&task, &plan.task)? {
             return Err(conflict("task changed before T2"));
         }
-        crate::child::ensure_owner_active(tx, &task, head).map_err(source_error)?;
+        crate::child::ensure_owner_active(tx, &task, head)
+            .map_err(|error| source_error(error, NativeErrorDomain::T2))?;
         for (sql, id, original) in [
             (
                 "SELECT data FROM operations WHERE operation_id=?1",
@@ -791,12 +767,14 @@ impl Store {
             }
         }
         let unfinished =
-            crate::child::unfinished_children(tx, task.task_id).map_err(source_error)?;
+            crate::child::unfinished_children(tx, task.task_id)
+                .map_err(|error| source_error(error, NativeErrorDomain::T2))?;
         if unfinished && matches!(&plan.phase, NativeT2Phase::Finish) {
             return Err(conflict("ordinary child changed before finish was frozen"));
         }
         let (task, result) = plan.projection(commit, at, unfinished)?;
-        crate::child::write_task(tx, &task).map_err(source_error)?;
+        crate::child::write_task(tx, &task)
+            .map_err(|error| source_error(error, NativeErrorDomain::T2))?;
         if let Some(result) = &result {
             let data = serde_json::to_string(result)?;
             let created_at = at.format("%Y-%m-%d %H:%M:%S").to_string();
@@ -917,7 +895,8 @@ impl Store {
                             self.capabilities.incarnation,
                             Some(admission.subject_id),
                         )?;
-                        self.check_dispatch_owner(&tx).map_err(source_error)?;
+                        self.check_dispatch_owner(&tx)
+                            .map_err(|error| source_error(error, NativeErrorDomain::T2))?;
                     }
                     NativeApplyMode::Prepared => authority.check(
                         &tx,
@@ -930,7 +909,7 @@ impl Store {
                 }
                 if transition.rows.schema_version == NATIVE_ANCESTRY_READ_SCHEMA {
                     crate::child::ensure_owner_active(&tx, &transition.plan.task, &transition.rows.original_head)
-                        .map_err(source_error)?;
+                        .map_err(|error| source_error(error, NativeErrorDomain::T2))?;
                 }
                 self.verify_native_continuation(
                     &tx,
