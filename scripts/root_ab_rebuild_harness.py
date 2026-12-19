@@ -60,9 +60,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
-import re
 import select
 import signal
 import sqlite3
@@ -77,6 +77,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote
 
+
+def _load_receipt_helpers():
+    """Load pure receipt helpers by file path so ``python3 -I`` still works."""
+    path = Path(__file__).with_name("root_ab_receipts.py")
+    spec = importlib.util.spec_from_file_location("root_ab_receipts", path)
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load root_ab_receipts.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_RECEIPTS = _load_receipt_helpers()
+
 # ---------------------------------------------------------------------------
 # Product constants: the on-disk names of the update contract.
 # ---------------------------------------------------------------------------
@@ -88,11 +102,11 @@ MUTATION_LOCK = ".shenko-installation-mutation.lock"
 RECOVERY_PROGRAMS = "recovery-programs"
 BUILD_OUTPUT_PARENT = ".shenko-builds"
 
-RECEIPT_KIND = "shenko_native_case_receipt"
-RECEIPT_SCHEMA = 1
-BINDING_KIND = "shenko_root_ab_rebuild_binding"
-BINDING_SCHEMA = 1
-SCOPES = ("native", "model", "failure", "recovery")
+RECEIPT_KIND = _RECEIPTS.RECEIPT_KIND
+RECEIPT_SCHEMA = _RECEIPTS.RECEIPT_SCHEMA
+BINDING_KIND = _RECEIPTS.BINDING_KIND
+BINDING_SCHEMA = _RECEIPTS.BINDING_SCHEMA
+SCOPES = _RECEIPTS.SCOPES
 
 # Installation-level entries that a recursive copy must never carry into a
 # generation slot (docs/specs/self-update.md: installation-level `versions`,
@@ -105,40 +119,26 @@ FORBIDDEN_SLOT_NAMES = {
 FORBIDDEN_SLOT_PREFIXES = (".update-control-", "update-handoff-",
                            ".shenko-stage-", ".object-", ".stream-")
 
-HEX64 = re.compile(r"^[0-9a-f]{64}$")
+HEX64 = _RECEIPTS.HEX64
 EXECUTABLE = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
 SCRIPTED_MODEL = "root-ab-scripted-transport"
 
-# The canonical admission contract requires these envelope fields; the unit
-# test checks that the published JSON schema lists exactly the same required
-# sets (a schema that silently omits a required field would be misleading).
-REQUIRED_RECEIPT_KEYS = (
-    "kind", "schema_version", "evidence_id", "candidate_commit", "status",
-    "source", "artifact", "build", "configuration", "environment",
-    "boundaries", "run", "cases",
-)
-REQUIRED_CASE_KEYS = ("case_id", "status", "observations")
-REQUIRED_OBSERVATION_KEYS = ("status", "checks", "output")
-REQUIRED_RUN_KEYS = ("started_unix_ms", "finished_unix_ms", "exit_code")
-REQUIRED_BINDING_KEYS = (
-    "kind", "schema_version", "evidence_id", "candidate_commit", "source",
-    "generations", "switch", "checks", "boundaries",
-)
-REQUIRED_GENERATION_KEYS = (
-    "generation", "build_id", "artifact", "slot", "activation", "selector",
-    "launch_receipts", "route", "build_observation",
-)
-SURFACE_KEYS = (
-    "generation", "build_artifact_generation", "build_observation_generation",
-    "activation_to_generation", "slot_manifest_generation", "route_generation",
-    "launch_receipt_generation", "head_generation", "selector_generation",
-    "build_id", "slot_dir", "slot_artifact_path", "manifest_artifact_path",
-    "route_artifact_path", "selector_revision", "selector_epoch", "slot_epoch",
-    "launch_receipt_revision", "launch_receipt_epoch", "head_epoch",
-)
-GENERATION_NAMED_SURFACES = tuple(
-    key for key in SURFACE_KEYS
-    if key.endswith("_generation") and key != "generation")
+REQUIRED_RECEIPT_KEYS = _RECEIPTS.REQUIRED_RECEIPT_KEYS
+REQUIRED_CASE_KEYS = _RECEIPTS.REQUIRED_CASE_KEYS
+REQUIRED_OBSERVATION_KEYS = _RECEIPTS.REQUIRED_OBSERVATION_KEYS
+REQUIRED_RUN_KEYS = _RECEIPTS.REQUIRED_RUN_KEYS
+REQUIRED_BINDING_KEYS = _RECEIPTS.REQUIRED_BINDING_KEYS
+REQUIRED_GENERATION_KEYS = _RECEIPTS.REQUIRED_GENERATION_KEYS
+SURFACE_KEYS = _RECEIPTS.SURFACE_KEYS
+GENERATION_NAMED_SURFACES = _RECEIPTS.GENERATION_NAMED_SURFACES
+
+generation_surface_checks = _RECEIPTS.generation_surface_checks
+binding_pair_checks = _RECEIPTS.binding_pair_checks
+validate_binding = _RECEIPTS.validate_binding
+assemble_case_output = _RECEIPTS.assemble_case_output
+assemble_case = _RECEIPTS.assemble_case
+assemble_receipt = _RECEIPTS.assemble_receipt
+assemble_source_document = _RECEIPTS.assemble_source_document
 
 
 class HarnessStop(Exception):
@@ -752,75 +752,6 @@ class ScriptedTransport:
 
 
 # ---------------------------------------------------------------------------
-# Binding evaluation. Pure functions so the unit test can drive every failure
-# mode with fixture dictionaries.
-# ---------------------------------------------------------------------------
-def generation_surface_checks(label: str, facts: dict) -> dict:
-    """Every generation-bound surface must name exactly this generation."""
-    generation = facts.get("generation")
-    checks = {"%s_generation_is_nonempty" % label: bool(generation)}
-    for key in GENERATION_NAMED_SURFACES:
-        checks["%s_%s" % (label, key)] = facts.get(key) == generation
-    return checks
-
-
-def _paths(facts: dict):
-    return [
-        ("artifact_path", facts.get("artifact_path")),
-        ("slot_artifact_path", facts.get("slot_artifact_path")),
-        ("manifest_artifact_path", facts.get("manifest_artifact_path")),
-        ("route_artifact_path", facts.get("route_artifact_path")),
-        ("slot_dir", facts.get("slot_dir")),
-    ]
-
-
-def binding_pair_checks(a: dict, b: dict) -> dict:
-    """Cross-generation checks: distinct identity, no crossover references."""
-    checks = {
-        "distinct_generations": bool(a.get("generation"))
-        and a.get("generation") != b.get("generation"),
-        "distinct_build_ids": bool(a.get("build_id"))
-        and a.get("build_id") != b.get("build_id"),
-        "distinct_slot_dirs": bool(a.get("slot_dir"))
-        and a.get("slot_dir") != b.get("slot_dir"),
-        "distinct_slot_artifact_paths": bool(a.get("slot_artifact_path"))
-        and a.get("slot_artifact_path") != b.get("slot_artifact_path"),
-        "selector_revision_advanced_by_one":
-            isinstance(a.get("selector_revision"), int)
-            and b.get("launch_receipt_revision") == a["selector_revision"] + 1,
-        "selector_epoch_advanced_by_one":
-            isinstance(a.get("selector_epoch"), int)
-            and b.get("launch_receipt_epoch") == a["selector_epoch"] + 1,
-        "b_head_binds_started_controller_epoch":
-            isinstance(b.get("launch_receipt_epoch"), int)
-            and b.get("head_epoch") == b.get("selector_epoch")
-            and b["head_epoch"] == b["launch_receipt_epoch"] + 1,
-        "b_manifest_artifact_inside_b_slot":
-            inside(b.get("manifest_artifact_path"), b.get("slot_dir")),
-        "b_route_artifact_inside_b_slot":
-            inside(b.get("route_artifact_path"), b.get("slot_dir")),
-        "b_selected_route_differs_from_a_slot_artifact":
-            bool(b.get("route_artifact_path"))
-            and os.path.realpath(b["route_artifact_path"])
-            != os.path.realpath(a.get("slot_artifact_path") or "/nonexistent"),
-    }
-    crossover = []
-    for label, facts, foreign in (("a", a, b), ("b", b, a)):
-        for name, path in _paths(facts):
-            if not isinstance(path, str) or not path:
-                continue
-            if foreign.get("slot_dir") and inside(path, foreign["slot_dir"]):
-                crossover.append("%s.%s names foreign slot" % (label, name))
-            if foreign.get("slot_artifact_path") and \
-                    os.path.realpath(path) == \
-                    os.path.realpath(foreign["slot_artifact_path"]):
-                crossover.append("%s.%s names foreign artifact" % (label, name))
-    checks["no_cross_generation_surface_reference"] = not crossover
-    checks["crossover_detail"] = tuple(crossover)
-    return checks
-
-
-# ---------------------------------------------------------------------------
 # Slot-tree observation.
 # ---------------------------------------------------------------------------
 def walk_tree(root) -> list[dict]:
@@ -917,207 +848,61 @@ def slot_tree_checks(a_slot, b_slot, *, b_artifact_path: Path,
     }
 
 
-# ---------------------------------------------------------------------------
-# Receipt assembly and mechanical validation.
-#
-# crates/shenko-evidence/src/receipt.rs is the admission contract: kind/schema,
-# evidence/candidate identity, passed status, digest-bound source/artifact
-# originals, non-empty build/configuration/environment, explicit boundaries, an
-# ordered successful run, unique passed cases and at least one scope
-# observation per case with an all-true check map and a digest-bound output.
-# This validator implements that contract and nothing more; it is not a truth
-# judge for the observed behaviour.
-# ---------------------------------------------------------------------------
-def _bound_file_errors(base: Path, binding, label: str, errors: list) -> None:
-    if not isinstance(binding, dict):
-        errors.append("%s is not a binding object" % label)
-        return
-    path, digest = binding.get("path"), binding.get("sha256")
-    if not isinstance(path, str) or not path.strip():
-        errors.append("%s has no path" % label)
-        return
-    if not is_hex64(digest):
-        errors.append("%s has no lowercase SHA-256" % label)
-        return
-    candidate = Path(path)
-    absolute = candidate if candidate.is_absolute() else base / candidate
-    if not absolute.is_file():
-        errors.append("%s is not a readable regular file: %s" % (label, absolute))
-        return
-    if file_sha256(absolute) != digest:
-        errors.append("%s SHA-256 mismatch: %s" % (label, absolute))
+def _receipt_file_facts(receipt, base: Path) -> dict[str, dict]:
+    """Resolve sealed receipt files for the pure validator.
+
+    Filesystem access stays here, at the harness boundary.  The receipt helper
+    receives only these observations and performs all mechanical checks without
+    opening paths or invoking runtime services.
+    """
+    facts = {}
+
+    def resolve(label: str, binding) -> None:
+        if not isinstance(binding, dict):
+            return
+        path = binding.get("path")
+        if not isinstance(path, str) or not path.strip():
+            return
+        candidate = Path(path)
+        absolute = candidate if candidate.is_absolute() else base / candidate
+        is_file = absolute.is_file()
+        facts[label] = {
+            "absolute_path": str(absolute),
+            "is_file": is_file,
+            "sha256": file_sha256(absolute) if is_file else None,
+        }
+
+    resolve("source", receipt.get("source"))
+    resolve("artifact", receipt.get("artifact"))
+    cases = receipt.get("cases")
+    if isinstance(cases, list):
+        for row in cases:
+            if not isinstance(row, dict):
+                continue
+            case_id = row.get("case_id")
+            observations = row.get("observations")
+            if not isinstance(case_id, str) or not isinstance(observations, dict):
+                continue
+            for scope, observation in observations.items():
+                if scope in SCOPES and isinstance(observation, dict):
+                    resolve("%s/%s output" % (case_id, scope),
+                            observation.get("output"))
+    ab = receipt.get("ab")
+    if isinstance(ab, dict):
+        resolve("ab.binding", ab.get("binding"))
+        if ab.get("rollback") is not None:
+            resolve("ab.rollback", ab.get("rollback"))
+    return facts
 
 
 def validate_receipt(receipt, base: Path, require_passed: bool = True) -> list[str]:
-    errors = []
-    if not isinstance(receipt, dict):
-        return ["receipt is not an object"]
-    for key in REQUIRED_RECEIPT_KEYS:
-        if key not in receipt:
-            errors.append("missing receipt field: %s" % key)
-    if receipt.get("kind") != RECEIPT_KIND:
-        errors.append("receipt kind is not %s" % RECEIPT_KIND)
-    if receipt.get("schema_version") != RECEIPT_SCHEMA:
-        errors.append("receipt schema_version is not 1")
-    for key in ("evidence_id", "candidate_commit"):
-        value = receipt.get(key)
-        if not isinstance(value, str) or not value.strip():
-            errors.append("%s is empty" % key)
-    status = receipt.get("status")
-    if status not in ("passed", "failed"):
-        errors.append("receipt status is not passed/failed")
-    if require_passed and status != "passed":
-        errors.append("receipt is not a passed observation")
-    _bound_file_errors(base, receipt.get("source"), "source", errors)
-    _bound_file_errors(base, receipt.get("artifact"), "artifact", errors)
-    for key in ("build", "configuration", "environment"):
-        value = receipt.get(key)
-        if not isinstance(value, dict) or not value:
-            errors.append("%s is not a non-empty object" % key)
-    boundaries = receipt.get("boundaries")
-    if not isinstance(boundaries, list):
-        errors.append("boundaries is not an array")
-    else:
-        for index, item in enumerate(boundaries):
-            if not isinstance(item, str) or not item.strip():
-                errors.append("boundary %d is not a non-empty string" % index)
-    run = receipt.get("run")
-    if not isinstance(run, dict):
-        errors.append("run is not an object")
-    else:
-        for key in REQUIRED_RUN_KEYS:
-            if key not in run:
-                errors.append("missing run field: %s" % key)
-        started, finished = run.get("started_unix_ms"), run.get("finished_unix_ms")
-        if not isinstance(started, int) or not isinstance(finished, int):
-            errors.append("run timestamps are not integers")
-        elif finished < started:
-            errors.append("run finished before it started")
-        code = run.get("exit_code")
-        if not isinstance(code, int):
-            errors.append("run exit_code is not an integer")
-        elif require_passed and code != 0:
-            errors.append("run exit_code is not zero")
-        if run.get("status") is not None and run.get("status") != status:
-            errors.append("run status disagrees with the receipt status")
-    cases = receipt.get("cases")
-    if not isinstance(cases, list):
-        errors.append("cases is not an array")
-        cases = []
-    if require_passed and not cases:
-        errors.append("receipt has no cases")
-    seen = set()
-    for row in cases:
-        if not isinstance(row, dict):
-            errors.append("case is not an object")
-            continue
-        for key in REQUIRED_CASE_KEYS:
-            if key not in row:
-                errors.append("missing case field: %s" % key)
-        case_id = row.get("case_id")
-        if not isinstance(case_id, str) or not case_id.strip():
-            errors.append("case has no case_id")
-            continue
-        if case_id in seen:
-            errors.append("duplicate case: %s" % case_id)
-        seen.add(case_id)
-        if require_passed and row.get("status") != "passed":
-            errors.append("case did not pass: %s" % case_id)
-        observations = row.get("observations")
-        if not isinstance(observations, dict) or not observations:
-            errors.append("case has no observations: %s" % case_id)
-            continue
-        for scope, observation in observations.items():
-            if scope not in SCOPES:
-                errors.append("%s: unknown observation scope %s" % (case_id, scope))
-                continue
-            if not isinstance(observation, dict):
-                errors.append("%s/%s is not an object" % (case_id, scope))
-                continue
-            for key in REQUIRED_OBSERVATION_KEYS:
-                if key not in observation:
-                    errors.append("%s/%s missing %s" % (case_id, scope, key))
-            checks = observation.get("checks")
-            if not isinstance(checks, dict) or not checks:
-                errors.append("%s/%s has no observed checks" % (case_id, scope))
-            elif not all(isinstance(value, bool) for value in checks.values()):
-                errors.append("%s/%s check map is not boolean" % (case_id, scope))
-            elif require_passed and not all(checks.values()):
-                errors.append("%s/%s contains a failed condition" % (case_id, scope))
-            if require_passed and observation.get("status") != "passed":
-                errors.append("%s/%s did not pass" % (case_id, scope))
-            _bound_file_errors(base, observation.get("output"),
-                               "%s/%s output" % (case_id, scope), errors)
-    ab = receipt.get("ab")
-    if ab is not None:
-        if not isinstance(ab, dict):
-            errors.append("ab extension is not an object")
-        else:
-            if ab.get("kind") != BINDING_KIND:
-                errors.append("ab extension kind is not %s" % BINDING_KIND)
-            _bound_file_errors(base, ab.get("binding"), "ab.binding", errors)
-            if ab.get("rollback") is not None:
-                _bound_file_errors(base, ab["rollback"], "ab.rollback", errors)
-    configuration = receipt.get("configuration")
-    if (require_passed and isinstance(configuration, dict)
-            and configuration.get("rollback_required")):
-        rollback = next((row for row in cases
-                         if isinstance(row, dict) and row.get("case_id") == "AB-10"), {})
-        observations = rollback.get("observations")
-        observation = (observations.get("recovery")
-                       if isinstance(observations, dict) else None)
-        observation = observation if isinstance(observation, dict) else {}
-        if (rollback.get("status") != "passed"
-                or observation.get("status") != "passed"):
-            errors.append("required B->A rollback observation AB-10 did not pass")
-        if not isinstance(ab, dict) or not ab.get("rollback"):
-            errors.append("required B->A rollback binding is missing")
-        elif ab["rollback"] != observation.get("output"):
-            errors.append("ab.rollback does not bind the AB-10 recovery observation")
-    return errors
-
-
-def validate_binding(binding, require_passed: bool = True) -> list[str]:
-    errors = []
-    if not isinstance(binding, dict):
-        return ["binding is not an object"]
-    for key in REQUIRED_BINDING_KEYS:
-        if key not in binding:
-            errors.append("missing binding field: %s" % key)
-    if binding.get("kind") != BINDING_KIND:
-        errors.append("binding kind is not %s" % BINDING_KIND)
-    if binding.get("schema_version") != BINDING_SCHEMA:
-        errors.append("binding schema_version is not 1")
-    for key in ("evidence_id", "candidate_commit"):
-        value = binding.get(key)
-        if not isinstance(value, str) or not value.strip():
-            errors.append("binding %s is empty" % key)
-    if not isinstance(binding.get("source"), dict):
-        errors.append("binding source is not an object")
-    generations = binding.get("generations")
-    if not isinstance(generations, dict):
-        errors.append("binding generations is not an object")
-        generations = {}
-    for label in ("a", "b"):
-        facts = generations.get(label)
-        if not isinstance(facts, dict):
-            errors.append("binding generations.%s is not an object" % label)
-            continue
-        for key in REQUIRED_GENERATION_KEYS:
-            if key not in facts:
-                errors.append("binding generations.%s missing %s" % (label, key))
-    if not isinstance(binding.get("switch"), dict):
-        errors.append("binding switch is not an object")
-    checks = binding.get("checks")
-    if not isinstance(checks, dict) or not checks:
-        errors.append("binding has no checks")
-    elif not all(isinstance(value, bool) for value in checks.values()):
-        errors.append("binding checks are not boolean")
-    elif require_passed and not all(checks.values()):
-        errors.append("binding contains a failed check")
-    if not isinstance(binding.get("boundaries"), list):
-        errors.append("binding boundaries is not an array")
-    return errors
+    """Preserve the public harness API while delegating pure validation."""
+    return _RECEIPTS.validate_receipt(
+        receipt,
+        require_passed=require_passed,
+        file_facts=_receipt_file_facts(receipt, base)
+        if isinstance(receipt, dict) else None,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2887,35 +2672,17 @@ class Harness:
                 continue
             observation = seal_file(
                 self.root, "cases/%s.%s.json" % (case.case_id, case.scope),
-                {"schema_version": 1, "case_id": case.case_id,
-                 "scope": case.scope, "checks": case.checks,
-                 "finished": case.finished,
-                 "checks_detail": case.detail, **case.notes})
-            cases.append({
-                "case_id": case.case_id,
-                "status": "passed" if case.completed() else "failed",
-                "observations": {case.scope: {
-                    "status": "passed" if case.completed() else "failed",
-                    "checks": dict(case.checks),
-                    "output": observation,
-                }},
-            })
-        source_document = {
-            "schema_version": 1,
-            "repo_root": str(self.source),
-            "candidate_commit": self.candidate_commit,
-            "binary": {"path": str(self.binary),
-                       "sha256": file_sha256(self.binary)},
-            "fingerprints": [
-                ((self._cache.get("a") or {}).get("_source_state")),
-                ((self._cache.get("b") or {}).get("_source_state")),
-            ],
-            "source_snapshot_frozen": False,
-            "boundaries": [
-                "git-tracked and non-ignored untracked regular files only",
-                "ignored files, environment and the compiler closure are not frozen",
-            ],
-        }
+                assemble_case_output(
+                    case.case_id, case.scope, case.checks, case.finished,
+                    case.detail, case.notes))
+            cases.append(assemble_case(
+                case.case_id, case.scope, case.checks, case.finished,
+                observation))
+        source_document = assemble_source_document(
+            str(self.source), self.candidate_commit,
+            {"path": str(self.binary), "sha256": file_sha256(self.binary)},
+            [((self._cache.get("a") or {}).get("_source_state")),
+             ((self._cache.get("b") or {}).get("_source_state"))])
         self.source_binding = seal_file(self.root, "source/source.json",
                                         source_document)
         artifact_path = Path(facts_b.get("slot_artifact_path")
@@ -2957,63 +2724,33 @@ class Harness:
                        "sha256": file_sha256(self.binary)},
         }
         facts_a = self._cache.get("a") or {}
-        receipt = {
-            "kind": RECEIPT_KIND,
-            "schema_version": RECEIPT_SCHEMA,
-            "evidence_id": self.evidence_id,
-            "candidate_commit": self.candidate_commit or "UNBOUND",
-            "status": status,
-            "source": self.source_binding,
-            "artifact": self.artifact_binding,
-            "build": {
-                "provider": "CargoBuildProvider through the product update service",
-                "generation_a": {
-                    "build_id": facts_a.get("build_id"),
-                    "generation": self.generation_a,
-                    "artifact_digest": facts_a.get("artifact_digest"),
-                    "artifact_sha256": facts_a.get("artifact_file_sha256"),
-                    "output_directory":
-                        (facts_a.get("output_layout") or {}).get("owned_directory"),
-                },
-                "generation_b": {
-                    "build_id": facts_b.get("build_id"),
-                    "generation": self.generation_b,
-                    "artifact_digest": facts_b.get("artifact_digest"),
-                    "artifact_sha256": facts_b.get("artifact_file_sha256"),
-                    "output_directory":
-                        (facts_b.get("output_layout") or {}).get("owned_directory"),
-                },
-            },
-            "configuration": configuration,
-            "environment": environment,
-            "boundaries": self._boundaries(),
-            "run": {
+        rollback = next((
+            case["observations"]["recovery"]["output"]
+            for case in cases if case["case_id"] == "AB-10"), None)
+        receipt = assemble_receipt(
+            status=status,
+            evidence_id=self.evidence_id,
+            candidate_commit=self.candidate_commit or "UNBOUND",
+            source_binding=self.source_binding,
+            artifact_binding=self.artifact_binding,
+            binding_binding=binding_binding,
+            configuration=configuration,
+            environment=environment,
+            boundaries=self._boundaries(),
+            run={
                 "started_unix_ms": self.started_ms,
                 "finished_unix_ms": self.finished_ms,
                 "exit_code": 0 if status == "passed" else 1,
                 "status": status,
             },
-            "cases": cases,
-            "ab": {
-                "kind": BINDING_KIND,
-                "schema_version": BINDING_SCHEMA,
-                "binding": binding_binding,
-                "rollback": next((
-                    case["observations"]["recovery"]["output"]
-                    for case in cases if case["case_id"] == "AB-10"), None),
-                "generation_a": self.generation_a,
-                "generation_b": self.generation_b,
-                "build_ids_distinct": bool(
-                    isinstance(facts_a.get("build_id"), str) and facts_a["build_id"]
-                    and isinstance(facts_b.get("build_id"), str) and facts_b["build_id"]
-                    and facts_a["build_id"] != facts_b["build_id"]),
-                "matched_source": bool(
-                    (facts_a.get("_source_state") or {}).get("fingerprint")
-                    and (facts_a.get("_source_state") or {}).get("fingerprint")
-                    == (facts_b.get("_source_state") or {}).get("fingerprint")),
-                "failures": list(self.failures),
-            },
-        }
+            cases=cases,
+            facts_a=facts_a,
+            facts_b=facts_b,
+            generation_a=self.generation_a,
+            generation_b=self.generation_b,
+            failures=self.failures,
+            rollback=rollback,
+        )
         errors = validate_receipt(receipt, self.root,
                                   require_passed=(status == "passed"))
         self.journal.emit("receipt_written", status=status, errors=errors,

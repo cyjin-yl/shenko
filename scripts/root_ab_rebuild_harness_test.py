@@ -4,6 +4,8 @@ import copy
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -16,6 +18,14 @@ SPEC.loader.exec_module(harness)
 
 
 class RootABRollbackChecks(unittest.TestCase):
+    def test_isolated_harness_help_loads_pure_receipt_helpers(self):
+        result = subprocess.run(
+            [sys.executable, "-I", str(Path(__file__).with_name(
+                "root_ab_rebuild_harness.py")), "--help"],
+            capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--binary", result.stdout)
+
     def test_failed_cli_keeps_initial_timeout_and_final_diagnostic(self):
         runner = harness.Harness.__new__(harness.Harness)
         raw = (b"Error: candidate build failed: command deadline elapsed\n"
@@ -303,6 +313,20 @@ class RootABRollbackChecks(unittest.TestCase):
             missing["cases"] = []
             self.assertTrue(any("AB-10" in error for error in
                                 harness.validate_receipt(missing, root)))
+            missing_field = copy.deepcopy(receipt)
+            del missing_field["candidate_commit"]
+            self.assertIn("missing receipt field: candidate_commit",
+                          harness.validate_receipt(missing_field, root))
+            mismatched_digest = copy.deepcopy(receipt)
+            mismatched_digest["source"]["sha256"] = "0" * 64
+            self.assertTrue(any("source SHA-256 mismatch" in error
+                                for error in harness.validate_receipt(
+                                    mismatched_digest, root)))
+            # The extracted validator remains filesystem-free when no resolved
+            # file facts are supplied. The harness adapter above adds digest
+            # verification for the legacy public API.
+            self.assertEqual(harness._RECEIPTS.validate_receipt(
+                mismatched_digest), [])
             wrong = copy.deepcopy(receipt)
             wrong["ab"]["rollback"] = binding
             self.assertIn("ab.rollback does not bind the AB-10 recovery observation",
