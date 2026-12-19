@@ -43,6 +43,35 @@ pub(crate) fn conflict(reason: impl std::fmt::Display) -> ShenkoError {
     ShenkoError::conflict(format!("direct native fact: {reason}"))
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum NativeErrorDomain {
+    Arm,
+    Claim,
+    Dispatch,
+    T2,
+}
+
+impl NativeErrorDomain {
+    fn conflict_prefix(self) -> &'static str {
+        match self {
+            Self::Arm => "canonical native arm",
+            Self::Claim => "canonical native claim",
+            Self::Dispatch => "canonical native dispatch",
+            Self::T2 => "canonical native T2",
+        }
+    }
+}
+
+pub(crate) fn source_error(error: anyhow::Error, domain: NativeErrorDomain) -> ShenkoError {
+    match error.downcast::<ShenkoError>() {
+        Ok(error) => error,
+        Err(error) if error.is::<rusqlite::Error>() || error.is::<serde_json::Error>() => {
+            storage_error(error)
+        }
+        Err(error) => ShenkoError::conflict(format!("{}: {error}", domain.conflict_prefix())),
+    }
+}
+
 pub(crate) fn same(left: &impl Serialize, right: &impl Serialize) -> Result<bool, ShenkoError> {
     Ok(serde_json::to_value(left)? == serde_json::to_value(right)?)
 }
@@ -64,11 +93,15 @@ pub(crate) fn typed_json(
     Ok(())
 }
 
-pub(crate) fn column<'a>(
+pub(crate) fn column<'a, F>(
     table: &TableTransition,
     row: &'a [Cell],
     name: &str,
-) -> Result<&'a Cell, ShenkoError> {
+    invalid_error: F,
+) -> Result<&'a Cell, ShenkoError>
+where
+    F: FnOnce(String) -> ShenkoError,
+{
     table
         .before
         .table
@@ -76,7 +109,7 @@ pub(crate) fn column<'a>(
         .iter()
         .position(|column| column == name)
         .and_then(|index| row.get(index))
-        .ok_or_else(|| invalid(format!("missing {}.{name}", table.before.table.name)))
+        .ok_or_else(|| invalid_error(format!("missing {}.{name}", table.before.table.name)))
 }
 
 /// A v3 direct native transition depends on the immutable authoring step,
@@ -102,10 +135,10 @@ pub(crate) fn validate_subject_read(
     }
     let row = table.before.rows.values().next()
         .ok_or_else(|| invalid("missing direct native creator row"))?;
-    let Cell::Text(data) = column(table, row, "data")? else {
+    let Cell::Text(data) = column(table, row, "data", invalid)? else {
         return Err(invalid("direct native creator is not JSON"));
     };
-    if column(table, row, "step_id")? != &Cell::Text(creator.step_id.to_string())
+    if column(table, row, "step_id", invalid)? != &Cell::Text(creator.step_id.to_string())
         || serde_json::from_str::<serde_json::Value>(data).map_err(invalid)?
             != serde_json::to_value(creator)?
     {
@@ -146,11 +179,11 @@ pub(crate) fn validate_task_read(
         .before
         .as_ref()
         .ok_or_else(|| invalid("direct action cannot create its task"))?;
-    let Cell::Text(data) = column(table, before, "data")? else {
+    let Cell::Text(data) = column(table, before, "data", invalid)? else {
         return Err(invalid("native task body is not JSON"));
     };
     if table.before.rows.get(&change.key) != Some(before)
-        || column(table, before, "task_id")? != &Cell::Text(task.task_id.to_string())
+        || column(table, before, "task_id", invalid)? != &Cell::Text(task.task_id.to_string())
         || serde_json::from_str::<serde_json::Value>(data).map_err(invalid)?
             != serde_json::to_value(task)?
     {
@@ -366,5 +399,93 @@ impl Store {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control_transition::{Image, Table};
+    use std::collections::BTreeMap;
+
+    fn table(columns: &[&str]) -> TableTransition {
+        TableTransition {
+            complete_read: false,
+            read_range: None,
+            read_selector: None,
+            before: Image {
+                table: Table {
+                    name: "tasks".into(),
+                    schema_digest: Digest::blake3(&b"test-schema"[..]),
+                    columns: columns.iter().map(|column| (*column).into()).collect(),
+                    key: vec![0],
+                    local_sequence: None,
+                },
+                rows: BTreeMap::new(),
+            },
+            changes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn column_reports_missing_fields_through_the_callers_domain() {
+        let table = table(&["task_id"]);
+        let row = [Cell::Text("task".into())];
+        let error = column(&table, &row[..], "data", |reason| {
+            ShenkoError::other(format!("invalid canonical native arm: {reason}"))
+        })
+        .expect_err("missing columns must be rejected");
+        assert!(matches!(
+            error,
+            ShenkoError::Other(message)
+                if message == "invalid canonical native arm: missing tasks.data"
+        ));
+    }
+
+    #[test]
+    fn same_compares_json_values_and_source_errors_keep_storage_classification()
+    -> Result<(), ShenkoError> {
+        assert!(same(
+            &serde_json::json!({"a": 1}),
+            &serde_json::json!({"a": 1})
+        )?);
+        assert!(!same(
+            &serde_json::json!({"a": 1}),
+            &serde_json::json!({"a": 2})
+        )?);
+
+        let invalid_json = serde_json::from_str::<serde_json::Value>("{")
+            .expect_err("invalid JSON");
+        assert!(matches!(
+            source_error(
+                anyhow::Error::new(invalid_json),
+                NativeErrorDomain::Dispatch
+            ),
+            ShenkoError::Storage(_)
+        ));
+        assert!(matches!(
+            source_error(
+                anyhow::Error::new(rusqlite::Error::InvalidQuery),
+                NativeErrorDomain::T2
+            ),
+            ShenkoError::Storage(_)
+        ));
+        Ok::<(), ShenkoError>(())
+    }
+
+    #[test]
+    fn source_errors_retain_each_native_domain_prefix() {
+        for (domain, prefix) in [
+            (NativeErrorDomain::Arm, "canonical native arm"),
+            (NativeErrorDomain::Claim, "canonical native claim"),
+            (NativeErrorDomain::Dispatch, "canonical native dispatch"),
+            (NativeErrorDomain::T2, "canonical native T2"),
+        ] {
+            let error = source_error(anyhow::anyhow!("source failed"), domain);
+            assert!(matches!(
+                error,
+                ShenkoError::Conflict(message) if message == format!("{prefix}: source failed")
+            ));
+        }
     }
 }
