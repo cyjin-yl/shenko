@@ -865,18 +865,18 @@ def _receipt_file_facts(receipt, base: Path) -> dict[str, dict]:
         path = binding.get("path")
         if not isinstance(path, str) or not path.strip():
             return
+        digest = binding.get("sha256")
+        # 在探测或读取绑定文件前拒绝非法摘要；适配器不得为不可能匹配的
+        # 摘要计算可能很大的完整文件哈希，格式错误由纯校验器报告。
+        if not _RECEIPTS.is_hex64(digest):
+            return
         candidate = Path(path)
         absolute = candidate if candidate.is_absolute() else base / candidate
         is_file = absolute.is_file()
-        digest = binding.get("sha256")
         facts[label] = {
             "absolute_path": str(absolute),
             "is_file": is_file,
-            # A malformed digest is rejected by the validator without
-            # consulting facts, so skip the read instead of hashing a
-            # potentially large file for nothing.
-            "sha256": file_sha256(absolute)
-            if is_file and _RECEIPTS.is_hex64(digest) else None,
+            "sha256": file_sha256(absolute) if is_file else None,
         }
 
     resolve("source", receipt.get("source"))

@@ -42,6 +42,29 @@ class RootABRollbackChecks(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("--binary", result.stdout)
 
+    def test_receipt_file_fact_gate_rejects_bad_digest_and_missing_fact(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source.json"
+            source.write_text('{"fixture": true}\n')
+            malformed = {
+                "source": {"path": source.name, "sha256": "not-a-sha256"},
+                "cases": [],
+            }
+            # 非法摘要在适配器解析阶段就被拒绝，不应读取完整文件或生成事实。
+            with mock.patch.object(harness, "file_sha256") as digest:
+                facts = harness._receipt_file_facts(malformed, root)
+            digest.assert_not_called()
+            self.assertNotIn("source", facts)
+            errors = harness._RECEIPTS.validate_receipt(
+                malformed, require_passed=False, file_facts=facts)
+            self.assertIn("source has no lowercase SHA-256", errors)
+
+        missing = {"source": {"path": "source.json", "sha256": "a" * 64}}
+        errors = harness._RECEIPTS.validate_receipt(
+            missing, require_passed=False, file_facts={})
+        self.assertIn("source has no caller-resolved file fact", errors)
+
     def test_failed_cli_keeps_initial_timeout_and_final_diagnostic(self):
         runner = harness.Harness.__new__(harness.Harness)
         raw = (b"Error: candidate build failed: command deadline elapsed\n"
