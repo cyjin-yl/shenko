@@ -20,7 +20,12 @@
 - **官方 QQ**：OpenAPI v2 + WebSocket 网关（Identify 的 `intents`）。
   支持发送和单聊、群聊撤回。服务群（`group_openid`）、单聊
   （`user_openid`）、频道（`channel_id`）三类受众，全部使用按应用下发的
-  OpenID——数值 QQ 号对官方机器人不可得，适配器绝不假装可得。
+  OpenID——数值 QQ 号对官方机器人不可得，适配器绝不假装可得。入站消息直接标出
+  `audience`（分别为 `qqo-group`、`qqo-private`、`qqo-channel`）和 `id`。
+  同一账号已见过的目标必须与原受众一致，冲突时拒绝发送。仅作为发言者出现的 ID
+  不能当作群或频道的会话 ID。重启和被动回复窗口过期
+  不改变受众。未见过的目标仍可按明确指定的类型主动发送。受众账本暂时不可读时，
+  尚未认领的发送保留待处理，恢复后重新核验。令牌和媒体准备完成后，发送前再次核对受众。
 - **微信 iLink**：`getupdates` 长轮询入站 + 每会话 `context_token`；媒体走
   AES-128-ECB 加密 CDN。**无 edit、无 retract、无 typing；只服务单聊**，
   协议没有群发，故不声明群能力。
@@ -97,8 +102,9 @@ napcat（QQ 私有协议，OneBot）由 ArchChannels 负责，不在本切片。
 - `HealthState` 在 connecting/ready/degraded/stopped 间迁移，记录
   `last_event_at`；健康经 `record_channel_fact` 上报。
 - QQ 按[调用指南](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/api-call-guide.html)和具体动作判断。HTTP 200 的[单聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html)、[群聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html)及[频道](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/message/send.html)发送须有非空 `id` 和 RFC3339 `timestamp`，可缺错误码。单独的零码不能证明已发出。[单聊撤回](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages_message_id.delete.html)和[群聊撤回](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages_message_id.delete.html)接受 HTTP 200 空响应、`{}` 或明确零码，也接受 HTTP 204 无包体。
-- QQ 同步响应中明确的非零 `err_code` 或 `code` 表示拒绝。异步审核、缺少动作证据、矛盾或畸形回执、非 2xx、断连均保留为未知，须对账，不能据此重发。受理只证明平台接单。
-  未知结果已有的 HTTP 状态、原响应和可用消息 ID 留在封存回执中供对账，不作为已发送的依据，不向界面或日志输出响应字段。发送结果未知时停止按会话撤回上一条消息，明确拒绝才保留原撤回目标。
+- QQ 发送仅将 HTTP 200、400、401、403、404、405、429 中可确认的请求、权限、目标、内容或配额拒绝记为失败。依据[业务错误码](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/api-call-guide.html)，不依据可变的错误文字。HTTP 400 的 `err_code=40022001`（频道不存在）可同时附带旧码 `code=11263`，保留两者并以 `err_code` 为准。明确拒绝的操作以失败、无效果结算，远端拒绝只证明请求已写出，本地拦截不声称已经写出。异步审核、去重、超时、断连、5xx、未识别的错误码、缺少动作证据、矛盾或畸形回执均保留为未知，须对账，不能据此重发。受理只证明平台接单。
+  获取令牌或仅上传文件（`srv_send_msg=false`）失败时，消息请求尚未发出。消息请求发出后，未知结果已有的 HTTP 状态、原响应和可用消息 ID 留在封存回执中供对账，不作为已发送的依据，不向界面或日志输出响应字段。发送结果未知时停止按会话撤回上一条消息，明确拒绝才保留原撤回目标。
+- 飞书和 iLink 消息接口的明确拒绝保留平台响应和业务码，记录请求已写出。账号、目标等本地校验失败没有远端观察。
 - 回执 `ChannelReceipt` 的受理判据由平台动作决定；**应答丢失
   （`Unknown`/传输超时）与明确拒绝（`Rejected`）严格区分**——拒绝=远端
   未发生，丢失=可能已执行，按 no-blind-replay 对账而非重发（R057）。

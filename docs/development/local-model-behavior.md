@@ -64,6 +64,18 @@ PR #515 的 2026-12-10 运行时决策实测记录在
 原始日志和私有 endpoint 不进入仓库。最终对照使用 `a9cea900` 的同一测试二进制：三个场景的
 `disabled` 均为 0/8，`enabled-1` 与 `enabled-2` 均为 8/8，六轮 enabled 全部达到 0.85 门槛。
 
+## QQ 官方群回复选参
+
+`group_reply_uses_the_inbound_audience` 让同一测试二进制先用旧消息头，再用标明发言者、
+`audience` 和 `id` 的消息头跑两轮。每个样本都通过真实 QQ 事件分类、主体步骤和原生
+工具解析。只接受发往原账号原群的一条非空回复，允许附带一次 `dispose`。
+设置 `SHENKO_QQ_BEHAVIOR_EVIDENCE` 指定输出文件，`SHENKO_SOURCE_REVISION` 标明源码版本。
+
+[2026-12-19 的对照](../evidence/local-model-behavior-2026-12-19-qq-official.json)
+保留两次测量的失败原文和逐轮模型卡摘要。第一版有一次将发言者 OpenID 当作群 ID。
+区分发言者与回复目标后，`31d5dbe1` 的旧消息头为 5/8，新消息头两轮均为 8/8。
+此场景只检验选参，未向 QQ 发送消息。
+
 ## 与具体模型解耦 / Model-agnostic
 
 评测不写死模型名、供应商或地址：
