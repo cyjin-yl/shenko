@@ -430,6 +430,69 @@ fn arm_only_first_claim_survives_sibling_claim_before_ordering() -> Result<()> {
 }
 
 #[test]
+fn dispatcher_preparation_joins_own_writer_after_host_stop() -> Result<()> {
+    let (fixture, store, _) = Fixture::seeded()?;
+    let authority = runtime(&fixture.0, &store)?;
+    let host = crate::runtime_host::HostStop::default();
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+        let mut joined = false;
+        let prepare = async {
+            // 先交出阻塞任务，等 host 关闭准入后才让它进入真实的 Store 预留路径。
+            let writer = store.clone();
+            let (release, wait) = mpsc::channel();
+            let task = tokio::task::spawn_blocking(move || {
+                wait.recv_timeout(Duration::from_secs(10))?;
+                writer.start_subject_dispatcher()
+            });
+            host.request();
+            authority.cancel.cancelled().await;
+            release.send(())?;
+            let result = task.await?;
+            joined = true;
+            assert!(result.as_ref().is_err_and(|error| error.downcast_ref::<ShenkoError>()
+                .is_some_and(|e| e.is_runtime_admission_closed_for(store.capabilities().incarnation))));
+            result
+        };
+        let ready = crate::runtime_start::await_dispatcher_preparation(
+            &host, &authority.cancel, &authority, &store, std::future::pending(), prepare,
+        ).await?;
+        assert!(joined && !ready);
+        authority.finish_result(Ok(()))
+    })
+}
+
+#[tokio::test]
+async fn dispatcher_preparation_preserves_unrelated_and_compound_failures() -> Result<()> {
+    let (fixture, store, _) = Fixture::seeded()?;
+    let host = crate::runtime_host::HostStop::default();
+    host.request();
+    let writer = store.capabilities().incarnation;
+    let closed = |writer_incarnation| ShenkoError::RuntimeAdmissionClosed { writer_incarnation };
+    let stop = |error: anyhow::Error| async {
+        let authority = RuntimeAuthority::attach(&fixture.0, &store, CancellationToken::new())?;
+        crate::runtime_start::await_dispatcher_preparation(
+            &host, &authority.cancel, &authority, &store, std::future::pending(), std::future::ready(Err(error)),
+        ).await
+    };
+    let other = EntityId::new();
+    let failure = stop(closed(other).into()).await.unwrap_err();
+    assert!(failure.downcast_ref::<ShenkoError>().is_some_and(|e| e.is_runtime_admission_closed_for(other)));
+    let compound = crate::runtime_host::with_cleanup(
+        Err(closed(writer).into()), Err(ShenkoError::storage("ledger failed").into()), "settlement",
+    ).unwrap_err();
+    let failure = stop(compound).await.unwrap_err();
+    assert!(format!("{failure:#}").contains("ledger failed"));
+    let authority = RuntimeAuthority::attach(&fixture.0, &store, CancellationToken::new())?;
+    authority.cancel.cancel();
+    let failure = crate::runtime_start::await_dispatcher_preparation(
+        &host, &authority.cancel, &authority, &store, std::future::pending(),
+        std::future::ready(Err(closed(writer).into())),
+    ).await.unwrap_err();
+    assert_eq!(failure.root_cause().to_string(), "runtime stopped during dispatcher recovery");
+    Ok(())
+}
+
+#[test]
 fn reserved_store_commit_and_ancestor_cancellation_fence_live_owners() -> Result<()> {
     let (fixture, store, agent, original_request) = Fixture::dispatched(true)?;
     let old = runtime(&fixture.0, &store)?;
