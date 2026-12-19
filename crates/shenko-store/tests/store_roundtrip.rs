@@ -1717,6 +1717,115 @@ fn pending_inbox_summary_counts_input_beyond_the_selector_page() -> Result<()> {
 }
 
 #[test]
+fn fresh_qq_official_input_precedes_aged_backlog_and_old_rows_still_rotate() -> Result<()> {
+    use chrono::Duration;
+    use shenko_types::{ids::EntityId, inbox::{InboxEvent, InboxEventKind}};
+
+    let (dir, store, agent) = initialized_subject();
+    let admit = |source: &str, index: usize, at: chrono::DateTime<chrono::Utc>| -> Result<EntityId> {
+        let id = EntityId::new();
+        let event = InboxEvent {
+            event_id: id,
+            kind: InboxEventKind::Message,
+            payload: serde_json::json!({"text": format!("{source} {index}")}),
+            source: source.into(),
+            created_at: at,
+        };
+        store.admit_inbox_event(id, agent, "message", source, &serde_json::to_value(&event)?)?;
+        Ok(id)
+    };
+    let mut napcat = Vec::new();
+    for index in 0..72 {
+        napcat.push(admit("napcat", index, chrono::Utc::now() - Duration::days(15))?);
+    }
+    let mut official = Vec::new();
+    for index in 0..72 {
+        official.push(admit("qqofficial", index, chrono::Utc::now() - Duration::days(15))?);
+    }
+    {
+        let conn = rusqlite::Connection::open(dir.join("head.db"))?;
+        conn.execute(
+            "UPDATE inbox_events SET created_at=datetime('now','-15 days')
+             WHERE agent_id=?1 AND kind='message'",
+            [agent.to_string()],
+        )?;
+    }
+
+    // The backlog reading still counts aged undisposed interactive input as
+    // waiting input; the freshness window only orders selection.
+    let waiting = store.pending_inbox_summary(agent)?;
+    let count = |source: &str| {
+        waiting
+            .iter()
+            .find(|summary| summary.source == source)
+            .map(|summary| (summary.fresh, summary.returning))
+    };
+    assert_eq!(count("napcat"), Some((72, 0)), "{waiting:?}");
+    assert_eq!(count("qqofficial"), Some((72, 0)), "{waiting:?}");
+
+    // No fresh input: the aged rows are still eligible and alternate by source.
+    let aged_page: Vec<EntityId> = store
+        .pending_inbox_events(agent, 64)?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(aged_page.len(), 64);
+    assert_eq!(aged_page[0], napcat[0]);
+    assert_eq!(aged_page[1], official[0]);
+    assert_eq!(aged_page[2], napcat[1]);
+    assert_eq!(aged_page[3], official[1]);
+    assert_eq!(aged_page.iter().filter(|id| napcat.contains(id)).count(), 32);
+    assert_eq!(aged_page.iter().filter(|id| official.contains(id)).count(), 32);
+    let conn = rusqlite::Connection::open(dir.join("head.db"))?;
+    let (rows, unconsumed): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), SUM(consumed=0) FROM inbox_events
+         WHERE agent_id=?1 AND kind='message'",
+        [agent.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!((rows, unconsumed), (144, 144), "selection must preserve history");
+    // Simulate handling the first page so the next read advances the backlog.
+    for id in &aged_page {
+        conn.execute(
+            "UPDATE inbox_events SET consumed=1 WHERE event_id=?1",
+            [id.to_string()],
+        )?;
+    }
+    drop(conn);
+    let next_aged: Vec<EntityId> = store
+        .pending_inbox_events(agent, 64)?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(next_aged.len(), 64);
+    assert!(next_aged.iter().all(|id| !aged_page.contains(id)));
+    assert_eq!(next_aged[0], napcat[32]);
+    assert_eq!(next_aged[1], official[32]);
+
+    // A fresh real-time QQ official message takes the first page ahead of
+    // the still-aged rows.
+    let fresh = admit("qqofficial", 1000, chrono::Utc::now())?;
+    let first_page = store.pending_inbox_events(agent, 64)?;
+    assert_eq!(first_page.len(), 64);
+    assert_eq!(first_page[0].0, fresh);
+    assert_eq!(
+        first_page[1..].iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        next_aged[..63],
+    );
+    let event: InboxEvent = serde_json::from_str(&first_page[0].1)?;
+    assert_eq!(event.event_id, fresh);
+    assert_eq!(event.source, "qqofficial");
+    let conn = rusqlite::Connection::open(dir.join("head.db"))?;
+    let rows: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM inbox_events WHERE agent_id=?1 AND kind='message'",
+        [agent.to_string()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(rows, 145, "aged originals remain durable after fresh selection");
+    Ok(())
+}
+
+#[test]
 fn pending_inbox_summary_evaluates_new_filters_before_any_selector_call() -> Result<()> {
     use shenko_store::message_filter::MessageFilterCandidate;
     use shenko_types::{ids::EntityId, inbox::{InboxEvent, InboxEventKind}};
