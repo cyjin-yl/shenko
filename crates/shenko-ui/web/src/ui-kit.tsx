@@ -82,7 +82,6 @@ export const MessageBubble = adapt(shenkoMessageBubble);
 export const ProtoButton = adapt(shadcnButton);
 export const ProtoTextarea = adapt(shadcnTextareaRoot);
 export const ScrollRoot = adapt(shadcnScrollAreaRoot);
-export const ScrollViewport = adapt(shadcnScrollAreaViewport);
 export const ScrollScrollbar = adapt(shadcnScrollAreaScrollbar);
 export const ScrollThumb = adapt(shadcnScrollAreaThumb);
 const asScrollViewport = defineAsHook(shadcnScrollAreaViewport);
