@@ -425,6 +425,45 @@ impl ContentStore {
         fs::read(&path).map_err(|e| ShenkoError::not_found(format!("cas read {digest}: {e}")))
     }
 
+    /// Find canonical digest strings in one object's bytes without
+    /// materializing the object. Reclamation uses this to preserve CAS graph
+    /// edges while keeping memory bounded by a fixed read buffer.
+    pub fn digest_matches(
+        &self,
+        object: &Digest,
+        needles: &[Digest],
+    ) -> Result<Vec<usize>, ShenkoError> {
+        if needles.is_empty() { return Ok(Vec::new()); }
+        let path = self.object_path(object)?;
+        let file = fs::File::open(path)
+            .map_err(|error| ShenkoError::storage(format!("CAS object scan: {error}")))?;
+        let needles: Vec<&[u8]> = needles.iter().map(|digest| digest.0.as_bytes()).collect();
+        let width = needles.iter().map(|needle| needle.len()).max().unwrap_or(0);
+        let mut reader = io::BufReader::new(file);
+        let mut bytes = [0u8; 64 * 1024];
+        let mut carry = Vec::with_capacity(width.saturating_sub(1));
+        let mut matches = Vec::new();
+        loop {
+            let read = reader.read(&mut bytes)
+                .map_err(|error| ShenkoError::storage(format!("CAS object scan: {error}")))?;
+            if read == 0 { return Ok(matches); }
+            carry.extend_from_slice(&bytes[..read]);
+            for (index, needle) in needles.iter().enumerate() {
+                if !matches.contains(&index)
+                    && carry.windows(needle.len()).any(|window| window == *needle)
+                {
+                    matches.push(index);
+                }
+            }
+            if matches.len() == needles.len() { return Ok(matches); }
+            let keep = width.saturating_sub(1);
+            if carry.len() > keep {
+                let split = carry.len() - keep;
+                carry.drain(..split);
+            }
+        }
+    }
+
     /// Audit a digest in this CAS with bounded streaming reads. The caller
     /// verifies the complete length/hash; no historical locator is followed.
     pub(crate) fn open_retained_object(&self, digest: &Digest) -> io::Result<fs::File> {
@@ -717,6 +756,19 @@ mod tests {
         };
         assert!(format!("{refused:#}").contains("digest/size mismatch"));
         assert_eq!(fs::read(&path)?, damaged);
+        Ok(())
+    }
+
+    #[test]
+    fn digest_matches_streams_cross_chunk_references() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let cas = ContentStore::new(directory.path().join("cas"))?;
+        let child = cas.seal_object(b"child", "text/plain", "test", "raw", 1)?.object;
+        let prefix = vec![b'x'; 65_500];
+        let mut payload = prefix;
+        payload.extend_from_slice(serde_json::to_string(&child)?.as_bytes());
+        let parent = cas.seal_object(&payload, "application/json", "test", "raw", 1)?.object;
+        assert_eq!(cas.digest_matches(&parent.digest, std::slice::from_ref(&child.digest))?, vec![0]);
         Ok(())
     }
 

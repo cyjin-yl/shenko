@@ -49,6 +49,17 @@ dropping a local future does not prove remote termination or release Unknown.
 
 同一优先级的新交互输入按来源轮流取件，来源内按入队顺序。已在 Planned 步暂存的原件占用该步的事件预算，重新投影与重开都沿用这些席位。
 
+实时交互输入优先于旧积压。未消费、无处置的 `message`/`media_priority` 行，其
+`inbox_events.created_at`（SQLite `datetime('now')` 的 UTC 整秒）不早于选择器
+当前 UTC 时间 `?2` 整秒减 3600 秒（恰好 3600 秒仍属新鲜，含边界）时进入新鲜
+优先道（priority 0）；无法解析的时间戳不进入该道。其余无处置的交互输入与
+attention/model-child 留在下一个优先道（priority 1），推迟输入及其他非交互
+事件保持原有较低优先道（priority 2）。旧的 `napcat`/`qqofficial` 积压不会被
+删除、消费或隔离：它们仍在 priority 1 合格并按来源轮转，在没有新鲜输入时继续
+推进。`consumed` 只是投递检查点而非确认：R0 预览中由 `?3` 恢复投递资格的原批次
+仍视为待投递，按原规则参与新鲜优先道。每个优先道内保持同一 priority 的来源轮转
+（`source_round`）与原有排序。
+
 Model/request failures stop one subject incarnation. Durable input, UI,
 configuration, queries and reconciliation keep their own lifetimes. Status
 reports the blocked reason; recovery reopens the existing step from new durable
@@ -503,7 +514,12 @@ Current disclosures:
 
 * **Backlog.** `perception.inbox-backlog` gives, per source, how much input the
   selector still considers waiting and how long the oldest has waited, and
-  states that unselected input is neither dropped nor handled.
+  states that unselected input is neither dropped nor handled. Its `fresh`
+  count includes every undisposed interactive row still waiting regardless of
+  age: the one-hour freshness lane only orders selection, so aged backlog is
+  still counted as waiting interactive input rather than as a returning
+  deferral or non-dialogue event. The model-facing reading therefore labels
+  this count as `交互 N 条`, not as newly arrived input.
 * **Re-presentation.** On `[本轮待处置事件]`, an event deferred earlier on this
   lineage is marked with the step that deferred it and whether the subject or
   the runtime deferred it (with the subject's own reason). The control protocol

@@ -334,6 +334,11 @@ pub struct SubjectHistoryInput {
 
 // 正常 S0 与 R0 的补写判断共用同一页；?3 是退休时恢复投递资格的原事件，?4 是页大小。
 // summary 只取完整 eligible，不经过分页 CTE，避免无界读数被 selector 的页大小截断。
+// 实时交互输入有独立优先道：仅未消费（含 ?3 恢复投递资格的原件）、未处置的
+// message/media_priority 且 created_at 不早于 ?2 当前 UTC 整秒减 3600 秒
+// （含边界）进入 priority 0；
+// 其余未处置交互与 attention/model-child 留在 priority 1；推迟与其他非交互
+// 保持原顺序在 priority 2。旧积压永不删除，只是落到较低优先道继续轮转。
 pub(super) const PENDING_INBOX_ELIGIBLE: &str = "WITH RECURSIVE
              lineage(branch_id, depth) AS (
                  SELECT h.branch_id, 0 FROM subject_branch_heads h WHERE h.agent_id=?1
@@ -374,10 +379,18 @@ pub(super) const PENDING_INBOX_ELIGIBLE: &str = "WITH RECURSIVE
                  WHERE agent_id=?1 ORDER BY created_seq DESC,intent_id DESC LIMIT 1
              ), eligible AS (
                  SELECT i.event_id, i.rowid AS queued, i.source, d.commit_seq,
-                        CASE WHEN (i.kind IN ('message','media_priority')
-                                   OR (i.kind='system_event' AND i.source IN ('subject-attention','model-child')))
-                             AND d.disposition IS NULL
-                             THEN 0 ELSE 1 END AS priority
+                        CASE
+                            WHEN i.kind IN ('message','media_priority')
+                                 AND (i.consumed=0 OR i.event_id IN (SELECT value FROM json_each(?3)))
+                                 AND d.disposition IS NULL
+                                 AND CAST(strftime('%s', i.created_at) AS INTEGER)
+                                     >= CAST(strftime('%s', ?2) AS INTEGER) - 3600
+                                THEN 0
+                            WHEN (i.kind IN ('message','media_priority')
+                                  OR (i.kind='system_event' AND i.source IN ('subject-attention','model-child')))
+                                 AND d.disposition IS NULL
+                                THEN 1
+                            ELSE 2 END AS priority
                  FROM effective_disp d CROSS JOIN inbox_events i ON i.event_id=d.event_id
              WHERE i.agent_id=?1
                AND (i.kind<>'system_event' OR i.source<>'commit-authority')
@@ -427,7 +440,7 @@ pub(super) const PENDING_INBOX_ELIGIBLE: &str = "WITH RECURSIVE
 ";
 
 pub(super) const PENDING_INBOX_PAGE_SUFFIX: &str = ", ranked AS (
-                 SELECT *, CASE WHEN priority=0 THEN
+                 SELECT *, CASE WHEN priority<=1 THEN
                      ROW_NUMBER() OVER (PARTITION BY priority,source ORDER BY queued)
                  ELSE 0 END AS source_round FROM eligible
              ), page AS (
@@ -438,7 +451,9 @@ pub(super) const PENDING_INBOX_PAGE_SUFFIX: &str = ", ranked AS (
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PendingSourceSummary {
     pub source: String,
-    /// Interactive input with no disposition yet.
+    /// Interactive input with no disposition yet, regardless of age. The
+    /// selector's one-hour freshness lane only orders selection; aged backlog
+    /// is still waiting interactive input, not a returning deferral.
     pub fresh: u64,
     /// Everything else still eligible: deferred input whose review time has
     /// come, and non-interactive events.
@@ -1335,7 +1350,10 @@ impl Store {
     ///
     /// Fresh interactive sources share the page in rounds, oldest first within each
     /// source. A busy group feed cannot fill every slot ahead of another source.
-    /// Deferred input rotates by its last
+    /// Recent real-time interaction (unconsumed undisposed `message`/`media_priority`
+    /// with SQLite `created_at` at most 3600 whole seconds before now) takes the
+    /// first lane; older unconsumed input remains eligible in the next lane and
+    /// keeps rotating per source. Deferred input rotates by its last
     /// presentation commit, so an undecided old message cannot monopolize S0.
     /// A source pause and an explicit review time are filtered before LIMIT;
     /// their originals stay durable and become visible when the pause ends.
@@ -1400,7 +1418,7 @@ impl Store {
         let mut stmt = conn
             .prepare_cached(&format!(
                 "{PENDING_INBOX_ELIGIBLE}
-            SELECT e.source, SUM(e.priority=0), SUM(e.priority<>0), MIN(i.created_at)
+            SELECT e.source, SUM(e.priority<=1), SUM(e.priority>1), MIN(i.created_at)
             FROM eligible e JOIN inbox_events i ON i.rowid=e.queued
             GROUP BY e.source ORDER BY e.source"
             ))
@@ -2011,5 +2029,79 @@ mod pending_page_plan {
         assert!(plan.iter().filter(|line| line.contains("SEARCH i ")).all(|line|
             line.contains("idx_inbox_agent (agent_id=? AND consumed=?)") || line.contains("(event_id=?)")), "{plan:#?}");
         assert!(plan.iter().any(|line| line.contains("idx_subject_event_dispositions_deferred")), "{plan:#?}");
+    }
+
+    /// The real-time lane compares UTC seconds from both SQLite datetime and
+    /// RFC3339 forms. Exactly 3600 seconds stays fresh; malformed timestamps
+    /// never qualify; a consumed row outside the restored preview is not
+    /// eligible, while a ?3-restored row keeps its delivery-ready lane.
+    #[test]
+    fn fresh_lane_handles_boundary_formats_and_unreadable_timestamps() {
+        let dir = std::env::temp_dir().join(format!(
+            "shenko-pending-fresh-{}",
+            shenko_types::ids::EntityId::new()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        drop(crate::Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap());
+        let conn = rusqlite::Connection::open(dir.join("shenko.db")).unwrap();
+        for (id, created_at, consumed) in [
+            ("fresh", "2026-12-19 07:30:00", 0),
+            ("boundary", "2026-12-19 07:00:00", 0),
+            ("aged-one-second", "2026-12-19 06:59:59", 0),
+            ("rfc3339-fresh", "2026-12-19T07:30:00+00:00", 0),
+            ("rfc3339-boundary", "2026-12-19T07:00:00Z", 0),
+            ("rfc3339-aged", "2026-12-18T08:00:00Z", 0),
+            ("invalid", "not-a-date", 0),
+            ("empty", "", 0),
+            ("consumed-fresh", "2026-12-19 07:59:59", 1),
+            ("consumed-only", "2026-12-19 07:59:59", 1),
+        ] {
+            conn.execute(
+                "INSERT INTO inbox_events
+                    (event_id,agent_id,kind,source,consumed,data,created_at)
+                 VALUES(?1,'a','message','napcat',?2,'{}',?3)",
+                rusqlite::params![id, consumed, created_at],
+            )
+            .unwrap();
+        }
+        let selected = r#"["consumed-fresh"]"#;
+        let mut stmt = conn
+            .prepare(&format!(
+                "{}{} SELECT event_id,priority FROM page",
+                super::PENDING_INBOX_ELIGIBLE,
+                super::PENDING_INBOX_PAGE_SUFFIX
+            ))
+            .unwrap();
+        let priorities: std::collections::HashMap<String, i64> = stmt
+            .query_map(
+                rusqlite::params!["a", "2026-12-19T08:00:00+00:00", selected, 32],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<(String, i64)>>>()
+            .unwrap()
+            .into_iter()
+            .collect();
+        for id in [
+            "fresh",
+            "boundary",
+            "rfc3339-fresh",
+            "rfc3339-boundary",
+            "consumed-fresh",
+        ] {
+            assert_eq!(priorities.get(id), Some(&0), "{id}: {priorities:?}");
+        }
+        for id in [
+            "aged-one-second",
+            "rfc3339-aged",
+            "invalid",
+            "empty",
+        ] {
+            assert_eq!(priorities.get(id), Some(&1), "{id}: {priorities:?}");
+        }
+        assert!(!priorities.contains_key("consumed-only"));
+        drop(stmt);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
