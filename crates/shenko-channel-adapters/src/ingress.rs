@@ -553,6 +553,41 @@ impl AdapterIngress {
         })
     }
 
+    /// A passive reply token expires. The audience recorded for an id does not.
+    pub(crate) fn index_reply_targets(&self) -> Result<(), String> {
+        self.mutate(|tx| {
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS adapter_ingress_reply_target ON adapter_ingress(
+                    json_extract(body, '$.envelope.reply_target.id'),
+                    json_extract(body, '$.envelope.reply_target.kind'))",
+            )
+            .map_err(sql)
+        })
+    }
+
+    /// Include acknowledged history and refuse ambiguous ids even when the
+    /// latest message happened to match. An unseen id can still be proactive.
+    pub(crate) fn conflicting_reply_kind(&self, id: &str, kind: &str) -> Result<Option<String>, String> {
+        let backend = self.backend.lock();
+        if backend.failed {
+            return Err("adapter ingress ledger unavailable for audience validation".into());
+        }
+        // Two index seeks avoid scanning the entire history of a busy group
+        // on every successful send (a single <> would scan all its messages).
+        backend.connection.prepare_cached(
+            "SELECT json_extract(body, '$.envelope.reply_target.kind') FROM adapter_ingress
+             WHERE json_extract(body, '$.envelope.reply_target.id')=?1
+               AND json_extract(body, '$.envelope.reply_target.kind')<?2
+             UNION ALL
+             SELECT json_extract(body, '$.envelope.reply_target.kind') FROM adapter_ingress
+             WHERE json_extract(body, '$.envelope.reply_target.id')=?1
+               AND json_extract(body, '$.envelope.reply_target.kind')>?2 LIMIT 1",
+        ).map_err(sql)?
+            .query_row(params![id, kind], |row| row.get(0))
+            .optional()
+            .map_err(sql)
+    }
+
     /// Read an original frame and envelope, without changing its identity or disposition.
     pub(crate) fn original_message(
         &self,

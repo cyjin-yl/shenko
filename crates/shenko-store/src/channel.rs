@@ -21,6 +21,7 @@ use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use shenko_types::channel::{ChannelDispatch, ChannelReceipt, UnknownChannelResponse};
 use shenko_types::commit::CommitRef;
+use shenko_types::evidence::ObservationLevel;
 use shenko_types::ids::{ControllerEpoch, EntityId, LedgerSeq, RecordRevision, TaskRevision};
 use shenko_types::object::{ArtifactRef, Digest, ObjectRef, SchemaRef, VersionedRef};
 use shenko_types::operation::{
@@ -688,25 +689,32 @@ impl Store {
         armed: &ArmedPublication,
         receipt: &ChannelReceipt,
     ) -> Result<()> {
-        let outcome = if receipt.accepted {
-            OperationOutcome::Succeeded
+        let (outcome, effect, level) = if receipt.accepted {
+            (OperationOutcome::Succeeded, EffectStatus::Complete, ObservationLevel::ProviderAccepted)
         } else {
-            OperationOutcome::Failed
+            // A refusal proves the request reached the transport, never acceptance.
+            (OperationOutcome::Failed, EffectStatus::None, ObservationLevel::TransportWritten)
         };
-        let effect = if receipt.accepted {
-            EffectStatus::Complete
-        } else {
-            EffectStatus::None
-        };
-        let evidence = self.publication_evidence(armed, receipt, Some(outcome), Some(effect))?;
-        self.record_external_evidence(
-            armed.operation_id,
-            armed.attempt_id,
-            evidence,
-            Some(outcome),
-            effect,
-        )?;
-        Ok(())
+        self.record_publication_evidence(armed, receipt, Some(level), Some(outcome), effect)
+    }
+
+    /// An armed adapter can refuse before sending. No provider observation
+    /// can be inferred from a locally constructed error receipt.
+    pub fn record_publication_refusal(&self, armed: &ArmedPublication, detail: &str) -> Result<()> {
+        self.record_publication_evidence(
+            armed,
+            &ChannelReceipt {
+                status: "rejected".into(),
+                retcode: -1,
+                accepted: false,
+                provider_message_id: None,
+                raw: serde_json::json!({"error": detail}),
+                observed_at: chrono::Utc::now(),
+            },
+            None,
+            Some(OperationOutcome::Failed),
+            EffectStatus::None,
+        )
     }
 
     /// E1: the answer is missing or inconclusive. Preserve any provider
@@ -731,7 +739,7 @@ impl Store {
             }
             None => (None, serde_json::json!({ "transport_error": detail })),
         };
-        let evidence = self.publication_evidence(
+        self.record_publication_evidence(
             armed,
             &ChannelReceipt {
                 status: "unknown".to_string(),
@@ -743,15 +751,8 @@ impl Store {
             },
             None,
             None,
-        )?;
-        self.record_external_evidence(
-            armed.operation_id,
-            armed.attempt_id,
-            evidence,
-            None,
             EffectStatus::Unknown,
-        )?;
-        Ok(())
+        )
     }
 
     /// 没有已安装通道能够承接的 publication 的持久证据。
@@ -1054,19 +1055,20 @@ impl Store {
         })
     }
 
-    fn publication_evidence(
+    fn record_publication_evidence(
         &self,
         armed: &ArmedPublication,
         receipt: &ChannelReceipt,
+        observation_level: Option<ObservationLevel>,
         outcome: Option<OperationOutcome>,
-        effect: Option<EffectStatus>,
-    ) -> Result<shenko_types::evidence::EvidenceReceipt> {
+        effect: EffectStatus,
+    ) -> Result<()> {
         let attempt = self.external_operation_attempt(armed.operation_id)?;
         let raw = self.seal_channel_json(
             "channel_publication_receipts",
             &serde_json::to_value(receipt)?,
         )?;
-        Ok(shenko_types::evidence::EvidenceReceipt {
+        let evidence = shenko_types::evidence::EvidenceReceipt {
             record_schema_version: 1,
             receipt_id: EntityId::new(),
             operation_id: Some(armed.operation_id),
@@ -1079,13 +1081,13 @@ impl Store {
             raw_ref: raw,
             decoder_ref: Some(attempt.implementation_ref.clone()),
             decode_status: shenko_types::evidence::DecodeStatus::Decoded,
-            observation_level: outcome.map(|_| {
-                shenko_types::evidence::ObservationLevel::ProviderAccepted
-            }),
+            observation_level,
             normalized_ref: None,
             observed_at: Some(receipt.observed_at),
             received_commit: armed.armed_commit,
-        })
+        };
+        self.record_external_evidence(armed.operation_id, armed.attempt_id, evidence, outcome, effect)?;
+        Ok(())
     }
 
     fn seal_channel_json(

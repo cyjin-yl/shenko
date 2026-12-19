@@ -28,6 +28,7 @@ fn plugin() -> QqOfficialChannel {
         api,
         HealthState::disabled("qq-official", "app", "test fixture"),
         ReplyContextCache::new(16, reply_window),
+        Arc::new(crate::AdapterIngress::in_memory("qq-official", "qq:app").unwrap()),
     )
 }
 
@@ -326,6 +327,7 @@ fn default_passive_reply_window_is_sixty_minutes_and_notes_match() {
         api,
         HealthState::disabled("qq-official", "app", "test fixture"),
         replies,
+        Arc::new(crate::AdapterIngress::in_memory("qq-official", "qq:app").unwrap()),
     );
 
     assert!(

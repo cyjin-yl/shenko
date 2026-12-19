@@ -2575,6 +2575,43 @@ fn publication_state(store: &Store, intent_id: shenko_types::ids::EntityId) -> S
 }
 
 #[test]
+fn publication_refusals_settle_without_claiming_provider_acceptance_or_rearming() -> Result<()> {
+    use shenko_types::channel::ChannelReceipt;
+    use shenko_types::evidence::ObservationLevel;
+    use shenko_types::operation::{EffectStatus, OperationOutcome, OperationState};
+
+    let (_dir, store, agent) = initialized_subject();
+    store.start_subject_dispatcher()?;
+    for level in [Some(ObservationLevel::TransportWritten), None] {
+        let intent = publication_intent();
+        let id = intent.intent_id;
+        commit_publication_step(&store, agent, &intent)?;
+        let armed = store.arm_publication(id, &publication_dispatch())?.unwrap();
+        if level.is_some() {
+            store.record_publication_receipt(&armed, &ChannelReceipt {
+                status: "400".into(),
+                retcode: 40022001,
+                accepted: false,
+                provider_message_id: None,
+                raw: serde_json::json!({"code":11263,"err_code":40022001}),
+                observed_at: chrono::Utc::now(),
+            })?;
+        } else {
+            store.record_publication_refusal(&armed, "audience changed")?;
+        }
+        store.reconcile_subject_publications()?;
+        let operation = store.external_operation(id)?;
+        assert_eq!(operation.state, OperationState::Resolved);
+        assert_eq!(operation.outcome, Some(OperationOutcome::Failed));
+        assert_eq!(operation.effect_status, EffectStatus::None);
+        assert_eq!(publication_state(&store, id), "settled");
+        assert_eq!(store.external_operation_evidence(id)?[0].observation_level, level);
+        assert!(store.arm_publication(id, &publication_dispatch())?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn unknown_publication_retains_private_response_after_reopen_without_rearming() -> Result<()> {
     use shenko_types::channel::{ChannelReceipt, UnknownChannelResponse};
     use shenko_types::operation::{EffectStatus, OperationState};

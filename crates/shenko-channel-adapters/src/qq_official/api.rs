@@ -46,12 +46,38 @@ pub enum MessageVerdict {
     Unknown(&'static str),
 }
 
+/// QQ's API call guide lists timeouts, deduplication and even successful
+/// submission for audit among the 400xxxxx codes. Only documented denials
+/// before a send qualify. Error text is mutable and never used as evidence.
+fn send_refusal(code: i64, body: &Value) -> bool {
+    matches!(code,
+        // Invalid request, credentials, permission or nonexistent recipient.
+        40011000..=40011003 | 40011005 | 40011007 | 40011020..=40011022
+        | 40011026..=40011029 | 40011032 | 40011035..=40011040
+        | 40012001 | 40012002 | 40012004..=40012011 | 40022001
+        // Unsupported payload, expired reply, audience restrictions or quota.
+        | 40034002 | 40034005..=40034013 | 40034024..=40034036
+        | 40034100..=40034103 | 40034105..=40034116 | 40034119
+        | 40034124..=40034128 | 40034130..=40034135 | 40034137..=40034140
+        | 40034142..=40034146 | 40054002..=40054004 | 40054007..=40054011 | 40054013
+    ) && body.as_object().is_some_and(|fields| fields.iter().all(|(key, value)| {
+        match key.as_str() {
+            "code" | "err_code" => true,
+            "message" | "msg" | "trace_id" => value.is_string(),
+            // Includes id, timestamp and data.message_audit. Never discard
+            // possible evidence of an accepted or still-pending message.
+            _ => false,
+        }
+    }))
+}
+
 /// Shared by message dispatch and independent OpenAPI acceptance probes.
 /// See the QQ API call guide and the send/DELETE schemas in channel-adapters.md.
 pub fn message_verdict(action: ChannelAction, status: u16, body: &Value) -> MessageVerdict {
     use MessageVerdict::{Accepted, Refused, Unknown};
 
-    if status != 200 && !(status == 204 && action == ChannelAction::Retract && body.is_null()) {
+    let client_error = action == ChannelAction::Send && matches!(status, 400 | 401 | 403 | 404 | 405 | 429);
+    if !client_error && status != 200 && !(status == 204 && action == ChannelAction::Retract && body.is_null()) {
         return Unknown("no synchronous success status for this action");
     }
     let mut code = None;
@@ -60,15 +86,24 @@ pub fn message_verdict(action: ChannelAction, status: u16, body: &Value) -> Mess
             let Some(value) = integer_field(body, key) else {
                 return Unknown("malformed platform code");
             };
-            if code.is_some_and(|other| other != value) {
-                return Unknown("conflicting platform codes");
+            if let Some(primary) = code {
+                // Current err_code and legacy code are different namespaces.
+                // QQ reports a missing guild as both a resource error and a
+                // legacy guild authorization check failure in the same 400.
+                if primary != value && !(client_error && status == 400 && (primary, value) == (40022001, 11263)) {
+                    return Unknown("conflicting platform codes");
+                }
+            } else {
+                code = Some(value);
             }
-            code = Some(value);
         }
     }
     let has_id = body["id"].as_str().is_some_and(|id| !id.trim().is_empty());
     match code {
-        Some(304023 | 304024) => return Unknown("message awaiting audit"),
+        Some(304023 | 304024 | 40034120) => return Unknown("message awaiting audit"),
+        Some(value) if value != 0 && action == ChannelAction::Send && !send_refusal(value, body) => {
+            return Unknown("no conclusive send refusal");
+        }
         Some(value) if value != 0 => {
             return if has_id {
                 Unknown("message id accompanied by a refusal")
@@ -76,6 +111,7 @@ pub fn message_verdict(action: ChannelAction, status: u16, body: &Value) -> Mess
                 Refused(value)
             };
         }
+        _ if client_error => return Unknown("client error without a refusal code"),
         _ => {}
     }
     match action {
@@ -299,7 +335,7 @@ impl QqOfficialApi {
             "{}/v2/users/{openid}/messages",
             self.config.api_base()
         );
-        self.send_message(&url, outbound, reply_to, msg_seq, None).await
+        self.send_message(&url, outbound, reply_to, msg_seq).await
     }
 
     /// Send one message to a group.
@@ -314,7 +350,7 @@ impl QqOfficialApi {
             "{}/v2/groups/{group_openid}/messages",
             self.config.api_base()
         );
-        self.send_message(&url, outbound, reply_to, msg_seq, None).await
+        self.send_message(&url, outbound, reply_to, msg_seq).await
     }
 
     /// Send one message to a guild channel.
@@ -328,7 +364,7 @@ impl QqOfficialApi {
             "{}/channels/{channel_id}/messages",
             self.config.api_base()
         );
-        self.send_message(&url, outbound, reply_to, 1, None).await
+        self.send_message(&url, outbound, reply_to, 1).await
     }
 
     /// Send one media message; the platform needs the `file_info` of an
@@ -359,17 +395,11 @@ impl QqOfficialApi {
         outbound: &crate::qq_official::outbound::OfficialOutbound,
         reply_to: Option<&str>,
         msg_seq: u32,
-        extra: Option<Value>,
     ) -> Result<ChannelReceipt, QqApiError> {
         // The plugin's own surface syntax already decided the message type,
         // the content field and the quoted message; the platform refuses a
         // body that carries both `content` and `markdown`.
         let mut body = outbound.wire_body();
-        if let Some(extra) = extra {
-            for (key, value) in extra.as_object().cloned().unwrap_or_default() {
-                body[key] = value;
-            }
-        }
         if let Some(reply) = reply_to {
             body["msg_id"] = Value::String(reply.to_string());
             body["msg_seq"] = json!(msg_seq);

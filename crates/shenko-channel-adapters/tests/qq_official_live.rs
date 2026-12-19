@@ -668,6 +668,7 @@ impl Interaction {
 
 fn resolve_interaction(
     channel: &QqOfficialChannel,
+    ledger: &shenko_channel_adapters::AdapterIngress,
     env: &LiveEnv,
 ) -> Result<Interaction, Box<dyn std::error::Error>> {
     if let Some(path) = &env.inbound_event {
@@ -692,6 +693,7 @@ fn resolve_interaction(
              single chat with {ENV_OPENID} instead",
             path.display()
         );
+        ledger.record(QQ_OFFICIAL_SOURCE, &envelope, &raw)?;
         let target = envelope.reply_target.ok_or_else(|| {
             format!(
                 "{} names no reply audience: this event cannot be answered",
@@ -760,6 +762,9 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
         "the configuration never renders the app secret"
     );
     let api = QqOfficialApi::new(Arc::clone(&config), http);
+    let ledger = Arc::new(shenko_channel_adapters::AdapterIngress::in_memory(
+        QQ_OFFICIAL_CHANNEL_ID, &account,
+    )?);
     let channel = QqOfficialChannel::new(
         Arc::clone(&config),
         api.clone(),
@@ -772,8 +777,9 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
             config.reply_context_capacity,
             Duration::from_secs(config.reply_window_seconds.max(1)),
         ),
+        ledger.clone(),
     );
-    let interaction = resolve_interaction(&channel, &env)?;
+    let interaction = resolve_interaction(&channel, &ledger, &env)?;
     // The same step the gateway performs when it classifies one inbound
     // message: remember the platform message id so a passive reply can carry
     // it. Nothing is invented when the platform gave none.
