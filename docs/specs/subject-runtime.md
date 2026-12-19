@@ -518,7 +518,8 @@ Current disclosures:
   count includes every undisposed interactive row still waiting regardless of
   age: the one-hour freshness lane only orders selection, so aged backlog is
   still counted as waiting interactive input rather than as a returning
-  deferral or non-dialogue event.
+  deferral or non-dialogue event. The model-facing reading therefore labels
+  this count as `交互 N 条`, not as newly arrived input.
 * **Re-presentation.** On `[本轮待处置事件]`, an event deferred earlier on this
   lineage is marked with the step that deferred it and whether the subject or
   the runtime deferred it (with the subject's own reason). The control protocol
