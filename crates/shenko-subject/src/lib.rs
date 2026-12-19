@@ -5,6 +5,7 @@ pub mod dispatch;
 pub mod inbox;
 mod attitude_application;
 mod authored_controls;
+mod child_receipt_verdicts;
 mod cognition_hooks;
 mod context_projection;
 mod interrupt_policy;
