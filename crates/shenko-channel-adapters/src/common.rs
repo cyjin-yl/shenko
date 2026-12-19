@@ -969,7 +969,136 @@ pub(crate) fn encode_url_component(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shenko_types::channel::AttachmentLocator;
+    use shenko_types::channel::{
+        AttachmentLocator, ChannelActor, ChannelContent, ChannelReplyTarget,
+    };
+
+    fn test_envelope(
+        display_name: Option<&str>,
+        body: &str,
+        reply_target: Option<ChannelReplyTarget>,
+        attachments: Vec<ChannelAttachment>,
+    ) -> ChannelEnvelope {
+        ChannelEnvelope {
+            schema_version: ADAPTER_ENVELOPE_SCHEMA_VERSION,
+            provider: "test".to_string(),
+            account: "test:account".to_string(),
+            tenant: None,
+            transport_identity_domain: "test".to_string(),
+            conversation: Some("conversation".to_string()),
+            thread: None,
+            message_id: "message".to_string(),
+            source_event_revision: None,
+            occurred_at: None,
+            received_at: chrono::Utc::now(),
+            actor: ChannelActor {
+                platform_id: "platform-user".to_string(),
+                display_name: display_name.map(str::to_owned),
+                alias: None,
+                person_ref: None,
+                role_grant_ref: None,
+                group_role: None,
+                own_account: Some(false),
+            },
+            content: ChannelContent {
+                text: body.to_string(),
+                segments: vec![],
+                mentions: vec![],
+                reply_to: None,
+            },
+            reply_target,
+            attachments,
+            raw_ref: None,
+        }
+    }
+
+    fn test_reply_target() -> ChannelReplyTarget {
+        ChannelReplyTarget {
+            kind: "reply-kind".to_string(),
+            id: "reply-id".to_string(),
+            label: "reply label".to_string(),
+            account: "test:account".to_string(),
+            tenant: None,
+            conversation: Some("conversation".to_string()),
+            shape: None,
+        }
+    }
+
+    fn staged_attachment(kind: &str, name: Option<&str>) -> ChannelAttachment {
+        ChannelAttachment {
+            attachment_id: format!("attachment-{kind}"),
+            kind: kind.to_string(),
+            name: name.map(str::to_owned),
+            mime: None,
+            bytes: None,
+            hash: None,
+            locator: AttachmentLocator {
+                kind: "url".to_string(),
+                host: None,
+                path: None,
+                url: Some("https://example.com/file".to_string()),
+                params: None,
+            },
+            object: None,
+            expires_at: None,
+        }
+    }
+
+    // Expected strings below lock the existing adapter-visible projection one
+    // field at a time.
+    #[test]
+    fn staged_message_trims_named_body_and_keeps_empty_prefix_rules() {
+        let envelope = test_envelope(Some("  Alice  "), "  hello  ", None, vec![]);
+        assert_eq!(staged_message(&envelope, None), "[Alice] hello");
+
+        let empty = test_envelope(Some("Alice"), " \n\t ", None, vec![]);
+        assert_eq!(staged_message(&empty, None), "[Alice] ");
+    }
+
+    #[test]
+    fn staged_message_uses_platform_id_and_attachment_kind_for_only_attachments() {
+        let envelope = test_envelope(
+            Some(" \t "),
+            " \n ",
+            None,
+            vec![
+                staged_attachment("image", Some("photo.jpg")),
+                staged_attachment("file", None),
+            ],
+        );
+        assert_eq!(
+            staged_message(&envelope, None),
+            "[platform-user] （附 photo.jpg、file）"
+        );
+    }
+
+    #[test]
+    fn staged_message_preserves_reply_label_without_platform_audience() {
+        let envelope = test_envelope(
+            Some("Alice"),
+            "reply body",
+            Some(test_reply_target()),
+            vec![],
+        );
+        assert_eq!(
+            staged_message(&envelope, None),
+            "[Alice · reply label] reply body"
+        );
+    }
+
+    #[test]
+    fn staged_message_preserves_audience_reply_fields_and_order() {
+        let envelope = test_envelope(
+            Some("Alice"),
+            "  body  ",
+            Some(test_reply_target()),
+            vec![],
+        );
+        assert_eq!(
+            staged_message(&envelope, Some("QQ 群")),
+            "[发言者 Alice · QQ 群回复目标 audience=reply-kind id=reply-id] body"
+        );
+    }
 
     fn test_attachment(bytes: Option<u64>) -> ChannelAttachment {
         ChannelAttachment {
