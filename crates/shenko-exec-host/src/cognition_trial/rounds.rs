@@ -440,7 +440,7 @@ fn finalize_round_report(input: RoundReportInput<'_>) -> SandboxRoundReport {
         started_at,
         finished_at,
         deadline_ms,
-        mut records,
+        records,
         artifacts,
         artifacts_root,
         failure,
