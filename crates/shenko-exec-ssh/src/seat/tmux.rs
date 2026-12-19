@@ -704,27 +704,6 @@ fn parse_nav_keys(payload: &str) -> Option<Vec<&'static str>> {
     Some(keys)
 }
 
-/// Match an allow/deny decision to an unambiguous single-shot option in a menu
-/// dialog (never escalating to session-wide or permanent rules).
-fn match_permission_option(options: &[SeatOption], allow: bool) -> Option<&SeatOption> {
-    let matches: Vec<&SeatOption> = options
-        .iter()
-        .filter(|option| {
-            let normalized = option.label.trim().to_ascii_lowercase();
-            if allow {
-                matches!(normalized.as_str(), "approve" | "yes" | "allow")
-            } else {
-                matches!(normalized.as_str(), "deny" | "no" | "reject" | "cancel")
-            }
-        })
-        .collect();
-    if matches.len() == 1 {
-        Some(matches[0])
-    } else {
-        None
-    }
-}
-
 /// Map a decision onto the narrowest terminal input that is justified by
 /// what was observed. `Ok(None)` means the mapping is not justified and the
 /// adapter must not type anything.
@@ -740,7 +719,8 @@ pub fn map_answer_to_terminal_input(
         if is_yes_no_prompt(&question.text) {
             return Ok(Some(if allow { "y".into() } else { "n".into() }));
         }
-        let Some(matched) = match_permission_option(&question.options, allow) else {
+        let Some(matched) = super::match_single_shot_permission_option(&question.options, allow)
+        else {
             return Ok(None);
         };
         Some(matched.option_id.clone())
