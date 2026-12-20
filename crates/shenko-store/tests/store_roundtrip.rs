@@ -6314,7 +6314,7 @@ fn ready_native_results_follow_lineage_from_a_settled_floor() {
 fn history_lookups_by_agent_and_task_use_indexes() {
     let dir = tmp_dir();
     let store = Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap();
-    assert_eq!(store.trajectory_revision(EntityId::new()).unwrap(), [0; 6]);
+    assert_eq!(store.trajectory_revision(shenko_types::ids::EntityId::new()).unwrap(), [0; 6]);
     drop(store);
     let conn = rusqlite::Connection::open(dir.join("shenko.db")).unwrap();
     let plan = |sql: &str| -> String {
