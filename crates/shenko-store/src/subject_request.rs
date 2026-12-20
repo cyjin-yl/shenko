@@ -46,6 +46,16 @@ pub enum InferenceReselection {
     RejectedCorrection,
 }
 
+/// Durable rejected-input constraint sealed by `SubjectContextReselection` for
+/// one `(branch_id, step_no)`. Callers with broker/binding knowledge scope
+/// `input_limit` to the physical model endpoint recorded in `input_plan_ref`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct RejectedInputConstraint {
+    pub input_limit: u32,
+    #[serde(default)]
+    pub input_plan_ref: Option<ObjectRef>,
+}
+
 pub(crate) fn step_has_effects(tx: &rusqlite::Transaction<'_>, step_id: EntityId) -> Result<bool, ShenkoError> {
     tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM subject_intents WHERE step_id=?1)
@@ -405,7 +415,10 @@ impl Store {
     }
 
     /// Survives restart and additional R0 replacements at this logical step.
-    pub fn rejected_input_limit(&self, step: &shenko_types::subject::SubjectStep) -> Result<Option<u32>, ShenkoError> {
+    pub fn rejected_input_constraint(
+        &self,
+        step: &shenko_types::subject::SubjectStep,
+    ) -> Result<Option<RejectedInputConstraint>, ShenkoError> {
         let reference: Option<String> = self.ledger.conn.lock().query_row(
             "SELECT json_extract(data,'$.retry_reason_ref') FROM subject_steps
              WHERE branch_id=?1 AND step_no=?2 AND state='retired'
@@ -413,10 +426,16 @@ impl Store {
             params![step.branch_id.0.to_string(), step.step_no], |row| row.get(0),
         ).optional().map_err(storage_error)?;
         let Some(reference) = reference else { return Ok(None) };
-        #[derive(serde::Deserialize)]
-        struct Budget { input_limit: u32 }
         let bytes = self.obligation_object_bytes(&serde_json::from_str(&reference)?).map_err(storage_error)?;
-        Ok(Some(serde_json::from_slice::<Budget>(&bytes)?.input_limit))
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    /// Survives restart and additional R0 replacements at this logical step.
+    pub fn rejected_input_limit(
+        &self,
+        step: &shenko_types::subject::SubjectStep,
+    ) -> Result<Option<u32>, ShenkoError> {
+        Ok(self.rejected_input_constraint(step)?.map(|constraint| constraint.input_limit))
     }
 
     /// 在单次写事务中重读全部原请求。有正文终局时让原接收路径优先处理。
