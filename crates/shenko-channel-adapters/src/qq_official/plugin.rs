@@ -24,7 +24,7 @@ use shenko_types::channel::{
 use shenko_types::object::Digest;
 use shenko_types::output::PublicationTarget;
 
-use crate::common::{ChannelHealth, HealthState, ReplyContextCache};
+use crate::common::{ChannelHealth, HealthState, ReplyContextCache, staged_message};
 use crate::ingress::SharedAdapterIngress;
 
 use super::api::{MediaScope, QqApiError, QqOfficialApi};
@@ -385,7 +385,7 @@ impl ChannelPlugin for QqOfficialChannel {
             self.kinds().iter().find(|kind| kind.tag == target.kind)
                 .map_or(target.label.as_str(), |kind| kind.audience)
         });
-        crate::common::staged_message(envelope, audience)
+        staged_message(envelope, audience)
     }
 
     fn resolve_reply(&self, kind: &str, id: &str) -> Option<PublicationTarget> {

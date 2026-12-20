@@ -25,10 +25,12 @@ use crate::{
     child::{COGNITION_IMPORTED, NATIVE_SETTLEMENT_ONLY, NativeDispatchTransition, memo_flag},
     control_transition::{
         Cell, MAX_IMAGE_BYTES, NATIVE_ANCESTRY_READ_SCHEMA, NativeAncestry, NativeReadSelector,
-        PreparedTransition, RowTransition, RowTransitionInput, TableTransition,
+        PreparedTransition, RowTransition, RowTransitionInput,
     },
-    native_facts::{validate_native_ancestry, validate_native_ancestry_envelope,
-        validate_native_ancestry_fences},
+    native_facts::{
+        NativeErrorDomain, column, same, source_error, validate_native_ancestry,
+        validate_native_ancestry_envelope, validate_native_ancestry_fences,
+    },
     store::storage_error,
 };
 
@@ -63,20 +65,6 @@ fn invalid(reason: impl std::fmt::Display) -> ShenkoError {
 
 fn conflict(reason: impl std::fmt::Display) -> ShenkoError {
     ShenkoError::conflict(format!("canonical native dispatch: {reason}"))
-}
-
-fn source_error(error: anyhow::Error) -> ShenkoError {
-    match error.downcast::<ShenkoError>() {
-        Ok(error) => error,
-        Err(error) if error.is::<rusqlite::Error>() || error.is::<serde_json::Error>() => {
-            storage_error(error)
-        }
-        Err(error) => conflict(error),
-    }
-}
-
-fn same(left: &impl Serialize, right: &impl Serialize) -> Result<bool, ShenkoError> {
-    Ok(serde_json::to_value(left)? == serde_json::to_value(right)?)
 }
 
 impl DispatchPlan {
@@ -157,21 +145,6 @@ impl DispatchPlan {
     }
 }
 
-fn column<'a>(
-    table: &TableTransition,
-    row: &'a [Cell],
-    name: &str,
-) -> Result<&'a Cell, ShenkoError> {
-    table
-        .before
-        .table
-        .columns
-        .iter()
-        .position(|column| column == name)
-        .and_then(|index| row.get(index))
-        .ok_or_else(|| invalid(format!("missing {}.{name}", table.before.table.name)))
-}
-
 impl DispatchTransition {
     fn original(
         &self,
@@ -200,12 +173,12 @@ impl DispatchTransition {
             .before
             .rows
             .values()
-            .filter(|row| column(table, row, id_column).is_ok_and(|cell| cell == &identity))
+            .filter(|row| column(table, row, id_column, invalid).is_ok_and(|cell| cell == &identity))
             .collect::<Vec<_>>();
         let [row] = originals.as_slice() else {
             return Err(invalid("missing unique original row"));
         };
-        let Cell::Text(data) = column(table, row, "data")? else {
+        let Cell::Text(data) = column(table, row, "data", invalid)? else {
             return Err(invalid("original row is not JSON"));
         };
         if serde_json::from_str::<serde_json::Value>(data).map_err(invalid)?
@@ -286,7 +259,7 @@ impl DispatchTransition {
                     .before
                     .as_ref()
                     .ok_or_else(|| invalid("dispatch cannot create a task"))?;
-                if column(table, before, "task_id")? != &Cell::Text(task.task_id.to_string()) {
+                if column(table, before, "task_id", invalid)? != &Cell::Text(task.task_id.to_string()) {
                     return Err(invalid("dispatch changed another task"));
                 }
                 let mut expected = table
@@ -402,7 +375,10 @@ impl Store {
             let mut conn = crate::timing::measure("sqlite.mutex_wait", || self.ledger.conn.lock());
             let tx = crate::timing::immediate(&mut conn).map_err(storage_error)?;
             authority.check(&tx, self.capabilities.incarnation, Some(head.agent_id))?;
-            if !self.native_invocation_current_tx(&tx, &plan.task, &plan.invocation).map_err(source_error)? {
+            if !self
+                .native_invocation_current_tx(&tx, &plan.task, &plan.invocation)
+                .map_err(|error| source_error(error, NativeErrorDomain::Dispatch))?
+            {
                 return Err(conflict("source invocation was fenced before preparation"));
             }
             if let Some(prepared) = crate::control_transition::prepared_transition_at(&tx, action_id, &input_digest)? {
@@ -457,12 +433,13 @@ impl Store {
             return Err(conflict("subject changed before dispatch"));
         }
         let task = crate::child::read_task(tx, plan.task.task_id)
-            .map_err(source_error)?
+            .map_err(|error| source_error(error, NativeErrorDomain::Dispatch))?
             .ok_or_else(|| conflict("task disappeared before dispatch"))?;
         if !same(&task, &plan.task)? {
             return Err(conflict("task changed before dispatch"));
         }
-        crate::child::ensure_owner_active(tx, &task, head).map_err(source_error)?;
+        crate::child::ensure_owner_active(tx, &task, head)
+            .map_err(|error| source_error(error, NativeErrorDomain::Dispatch))?;
         for (sql, id, original) in [
             (
                 "SELECT data FROM operations WHERE operation_id=?1",
@@ -490,7 +467,8 @@ impl Store {
             }
         }
         let task = plan.projection(commit)?;
-        crate::child::write_task(tx, &task).map_err(source_error)?;
+        crate::child::write_task(tx, &task)
+            .map_err(|error| source_error(error, NativeErrorDomain::Dispatch))?;
         Ok((
             vec![UpdatedEntity {
                 entity_id: task.task_id,
@@ -587,11 +565,11 @@ impl Store {
                             ));
                         }
                         let task = crate::child::read_task(&tx, transition.plan.task.task_id)
-                            .map_err(source_error)?
+                            .map_err(|error| source_error(error, NativeErrorDomain::Dispatch))?
                             .ok_or_else(|| conflict("current dispatch task disappeared"))?;
                         if !self
                             .native_invocation_current_tx(&tx, &task, &transition.plan.invocation)
-                            .map_err(source_error)?
+                            .map_err(|error| source_error(error, NativeErrorDomain::Dispatch))?
                         {
                             return Ok(NativeDispatchTransition::Fenced);
                         }
@@ -603,7 +581,7 @@ impl Store {
                         return Err(conflict("native dispatch subject predecessor differs"));
                     }
                     crate::child::ensure_owner_active(&tx, &transition.plan.task, &head)
-                        .map_err(source_error)?;
+                        .map_err(|error| source_error(error, NativeErrorDomain::Dispatch))?;
                 }
                 let local_commit =
                     CommitRef::new(self.ledger.ledger_id(), self.ledger.allocate_seq(&tx)?);

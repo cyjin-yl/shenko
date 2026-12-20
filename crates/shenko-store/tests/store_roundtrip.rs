@@ -6307,3 +6307,44 @@ fn ready_native_results_follow_lineage_from_a_settled_floor() {
     let (rows, _) = store.ready_native_result_page(agent, cursor.as_ref(), 8).unwrap();
     assert_eq!(ids(rows), [fifth]);
 }
+
+/// Per-call idempotency, per-task operation counts and the UI's per-second
+/// trajectory revision seek indexes instead of scanning history tables.
+#[test]
+fn history_lookups_by_agent_and_task_use_indexes() {
+    let dir = tmp_dir();
+    let store = Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap();
+    assert_eq!(store.trajectory_revision(shenko_types::ids::EntityId::new()).unwrap(), [0; 6]);
+    drop(store);
+    let conn = rusqlite::Connection::open(dir.join("shenko.db")).unwrap();
+    let plan = |sql: &str| -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let rows = stmt.query_map([], |r| r.get::<_, String>(3)).unwrap();
+        rows.collect::<rusqlite::Result<Vec<_>>>().unwrap().join(" | ")
+    };
+    for (sql, expected) in [
+        ("SELECT data FROM operations WHERE json_extract(data,'$.task_id')='t' AND json_extract(data,'$.logical_key')='k'",
+            &["idx_operations_task_key"][..]),
+        ("SELECT (SELECT COUNT(*) FROM operations o WHERE json_extract(o.data,'$.task_id')=+t.task_id) FROM tasks t WHERE json_extract(t.data,'$.agent_id')='a'",
+            &["idx_operations_task_key (<expr>=?)"][..]),
+        ("SELECT COALESCE(MAX(updated_commit_seq),0) FROM tasks WHERE json_extract(data,'$.agent_id')='a'",
+            &["idx_tasks_agent_revision"][..]),
+        ("SELECT COALESCE(MAX(updated_seq),0) FROM subject_intents WHERE agent_id='a'",
+            &["subject_intents_agent_revision"][..]),
+        ("SELECT COALESCE(MAX(commit_seq),0) FROM task_results WHERE agent_id='a'",
+            &["task_results_agent"][..]),
+        ("SELECT COALESCE(MAX((SELECT MAX(e.rowid) FROM session_events e WHERE e.session_id=r.session_id AND e.event_type='user')),0) FROM raw_sessions r WHERE r.agent_id='a'",
+            &["idx_raw_sessions_agent", "idx_session_events_user"][..]),
+        ("SELECT COALESCE(MAX(e.updated_commit_seq),0) FROM evidence_receipts e JOIN subject_intents i ON i.intent_id=e.operation_id WHERE i.agent_id='a' AND i.kind='publication'",
+            &["subject_intents_publication", "idx_evidence_operation"][..]),
+        ("SELECT COALESCE(MAX(updated_commit_seq),0) FROM subject_branch_heads WHERE agent_id='a'",
+            &["sqlite_autoindex_subject_branch_heads_1"][..]),
+    ] {
+        let plan = plan(sql);
+        for index in expected {
+            assert!(plan.contains(index), "{sql}\n  missing {index} in plan: {plan}");
+        }
+        assert!(!plan.contains("SCAN"), "{sql}\n  unexpected SCAN in plan: {plan}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
