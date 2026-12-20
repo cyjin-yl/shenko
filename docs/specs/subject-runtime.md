@@ -531,6 +531,17 @@ Current disclosures:
   writes for an event already settled earlier in the lineage is not recorded.
   That is journaled as a `disposition_not_recorded` fact after commit, not
   dropped with only a log line.
+* **Superseded reconciliation acknowledgements.** When a reconciliation case
+  carried in a step's S0 docket is already decided (`resolved` or
+  `acknowledged_unknown`) before S1 commits, the store keeps rejecting direct
+  acknowledgement writes against decided cases while the subject loop omits
+  the superseded entry from `unknown_acknowledgements` (with at most one
+  bounded retry on a concurrent S1 conflict) so the rest of the step commits
+  and the authoritative case state stands. The native tool result receipt
+  records `status: "already_decided"` with the current state (never an error
+  or unfinished call), and a `reconciliation_acknowledgement_superseded` fact
+  is journaled after commit. Duplicate `reconcile` controls naming the same
+  case in one step are still rejected as `CONTROL_PROTOCOL_INVALID`.
 * **Refused replies.** A publication refused while still `ready` appends its
   sealed reason as a `publication_refused` result fact, and history shows it as
   executed-and-failed rather than Unknown. It was certainly not sent.

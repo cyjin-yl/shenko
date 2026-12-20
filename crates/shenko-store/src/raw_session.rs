@@ -1938,6 +1938,38 @@ impl Store {
                     | OutputAction::Remember { .. } => continue,
                     OutputAction::ToolError { reason } => serde_json::json!({"status":"rejected", "reason":reason}),
                     OutputAction::Dispose { spec } => serde_json::json!({"commit":step.commit_ref, "disposition":decision.event_dispositions.iter().find(|d| d.event_id == spec.event_id)}),
+                    OutputAction::Reconcile { spec } => {
+                        if let Some(ack) = decision
+                            .unknown_acknowledgements
+                            .iter()
+                            .find(|ack| ack.acknowledgement_id == action)
+                        {
+                            serde_json::json!({
+                                "status": "acknowledged_unknown",
+                                "commit": step.commit_ref,
+                                "decision_ref": step.decision_ref,
+                                "case_id": ack.case_id,
+                                "acknowledgement_id": ack.acknowledgement_id,
+                            })
+                        } else {
+                            let current_state: Option<String> = tx
+                                .query_row(
+                                    "SELECT state FROM reconciliation_cases WHERE case_id=?1 AND agent_id=?2",
+                                    params![spec.case_id.to_string(), head.agent_id.to_string()],
+                                    |r| r.get(0),
+                                )
+                                .optional()
+                                .map_err(storage_error)?;
+                            serde_json::json!({
+                                "status": "already_decided",
+                                "commit": step.commit_ref,
+                                "decision_ref": step.decision_ref,
+                                "case_id": spec.case_id,
+                                "current_state": current_state,
+                                "reason": "reconciliation case was already decided before S1 commit; authoritative case state stands",
+                            })
+                        }
+                    }
                     OutputAction::Identity { .. } => {
                         let data: String = tx.query_row("SELECT data FROM subject_identity_receipts WHERE step_id=?1", [step.step_id.to_string()], |r| r.get(0)).map_err(storage_error)?;
                         serde_json::from_str(&data)?
