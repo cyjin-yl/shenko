@@ -301,6 +301,224 @@ fn legacy_zero_without_a_bound_raw_input_count_is_not_observed() {
 }
 
 #[test]
+fn anthropic_observed_input_tokens_substantiates_blocking_and_streamed_usage() {
+    use shenko_broker::compat::{AnthropicMessagesCompat, StreamAccumulator};
+    use shenko_broker::provider::AnthropicProvider;
+    use shenko_broker::stream::{BoundedStreamPublisher, SseFrame, StreamIdentity};
+
+    let (dir, store, _) = fixture();
+    let provider = AnthropicProvider::with_endpoint(
+        "offline-anthropic-key".into(),
+        "https://api.anthropic.com".into(),
+        "claude-opus-5-5",
+    );
+    let historical_binding = provider.binding();
+    let profile_provider = AnthropicProvider::with_endpoint(
+        "offline-anthropic-key".into(),
+        "https://api.anthropic.com".into(),
+        "claude-opus-5-5",
+    )
+    .with_compat(AnthropicMessagesCompat::default());
+    let profile_binding = profile_provider.binding();
+    let compat = profile_provider.profile().resolved_compat();
+
+    let make_outcome = |raw: String, usage: Option<serde_json::Value>| {
+        let result_ref = store
+            .cas
+            .seal_object(raw.as_bytes(), "application/json", "test", "raw", 1)
+            .unwrap()
+            .object;
+        SubjectModelOutcome {
+            schema_version: 2,
+            tool_calls: vec![],
+            request_id: EntityId::new(),
+            result_ref,
+            stop_reason: "end_turn".into(),
+            raw_response: raw,
+            usage,
+        }
+    };
+
+    // 1. Non-streaming single JSON response (with and without cache counters).
+    let blocking_plain = make_outcome(
+        r#"{"id":"msg_1","type":"message","usage":{"input_tokens":42,"output_tokens":9}}"#.into(),
+        Some(serde_json::json!({"input_tokens": 42, "output_tokens": 9})),
+    );
+    assert_eq!(
+        super::observed_input_tokens(&blocking_plain, Some(&historical_binding)),
+        Some(42)
+    );
+    assert_eq!(
+        super::observed_input_tokens(&blocking_plain, Some(&profile_binding)),
+        Some(42)
+    );
+
+    let blocking_cached = make_outcome(
+        r#"{"id":"msg_2","type":"message","usage":{"input_tokens":100,"cache_read_input_tokens":400,"cache_creation_input_tokens":50,"output_tokens":12}}"#.into(),
+        Some(serde_json::json!({
+            "input_tokens": 100,
+            "output_tokens": 12,
+            "cache_read_tokens": 400,
+            "cache_write_tokens": 50
+        })),
+    );
+    assert_eq!(
+        super::observed_input_tokens(&blocking_cached, Some(&historical_binding)),
+        Some(550)
+    );
+    assert_eq!(
+        super::observed_input_tokens(&blocking_cached, Some(&profile_binding)),
+        Some(550)
+    );
+
+    // 2. Streamed multi-frame Anthropic response produced via real broker StreamAccumulator:
+    //    `message_start` carries input + cache counters, `message_delta` carries output only.
+    let run_stream = |frames: &[(&str, &str)]| {
+        let mut acc = StreamAccumulator::for_profile(profile_provider.profile(), &compat);
+        let pub_sink = BoundedStreamPublisher::new(
+            EntityId::new(),
+            StreamIdentity::default(),
+            None,
+            None,
+        );
+        for (idx, (event, data)) in frames.iter().enumerate() {
+            let frame = SseFrame {
+                event: Some((*event).to_string()),
+                data: (*data).to_string(),
+            };
+            acc.push_frame(&frame, &pub_sink, idx as i64).unwrap();
+        }
+        let finished = acc.finish(Vec::new());
+        let usage = finished
+            .response
+            .usage
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .unwrap();
+        make_outcome(finished.response.raw_response, usage)
+    };
+
+    let streamed_start_cached = run_stream(&[
+        (
+            "message_start",
+            r#"{"type":"message_start","message":{"id":"msg_s1","usage":{"input_tokens":100,"cache_read_input_tokens":400,"cache_creation_input_tokens":50,"output_tokens":1}}}"#,
+        ),
+        (
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
+        ),
+        (
+            "message_delta",
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}"#,
+        ),
+        ("message_stop", r#"{"type":"message_stop"}"#),
+    ]);
+    assert_eq!(
+        super::observed_input_tokens(&streamed_start_cached, Some(&historical_binding)),
+        Some(550)
+    );
+    assert_eq!(
+        super::observed_input_tokens(&streamed_start_cached, Some(&profile_binding)),
+        Some(550)
+    );
+
+    // 3. Streamed multi-frame where `message_delta` updates `input_tokens` and
+    //    adds `cache_creation_input_tokens` while retaining `cache_read_input_tokens`
+    //    from `message_start`.
+    let streamed_merged = run_stream(&[
+        (
+            "message_start",
+            r#"{"type":"message_start","message":{"id":"msg_s2","usage":{"input_tokens":80,"cache_read_input_tokens":300,"output_tokens":1}}}"#,
+        ),
+        (
+            "message_delta",
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":120,"cache_creation_input_tokens":40,"output_tokens":15}}"#,
+        ),
+        ("message_stop", r#"{"type":"message_stop"}"#),
+    ]);
+    assert_eq!(
+        super::observed_input_tokens(&streamed_merged, Some(&historical_binding)),
+        Some(460)
+    );
+    assert_eq!(
+        super::observed_input_tokens(&streamed_merged, Some(&profile_binding)),
+        Some(460)
+    );
+
+    // Historical `data:`-prefixed SSE frame format is also accepted.
+    let mut sse_prefixed = streamed_merged.clone();
+    sse_prefixed.raw_response = streamed_merged
+        .raw_response
+        .lines()
+        .map(|line| format!("data: {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        super::observed_input_tokens(&sse_prefixed, Some(&historical_binding)),
+        Some(460)
+    );
+
+    // 4. Fail-closed boundaries: mismatched or fabricated counters must stay unknown.
+    let mut bad_input = streamed_merged.clone();
+    bad_input.usage = Some(serde_json::json!({
+        "input_tokens": 80,
+        "output_tokens": 15,
+        "cache_read_tokens": 300,
+        "cache_write_tokens": 40
+    }));
+    assert_eq!(
+        super::observed_input_tokens(&bad_input, Some(&historical_binding)),
+        None
+    );
+
+    let mut bad_cache = streamed_merged.clone();
+    bad_cache.usage = Some(serde_json::json!({
+        "input_tokens": 120,
+        "output_tokens": 15,
+        "cache_read_tokens": 301,
+        "cache_write_tokens": 40
+    }));
+    assert_eq!(
+        super::observed_input_tokens(&bad_cache, Some(&historical_binding)),
+        None
+    );
+
+    let missing_input = make_outcome(
+        concat!(
+            r#"{"type":"message_start","message":{"id":"msg_s3","usage":{"output_tokens":1}}}"#,
+            "\n",
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":15}}"#,
+        )
+        .into(),
+        Some(serde_json::json!({"input_tokens": 0, "output_tokens": 15})),
+    );
+    assert_eq!(
+        super::observed_input_tokens(&missing_input, Some(&historical_binding)),
+        None
+    );
+
+    // Declared profile counter paths govern `ProviderBinding::Profile`:
+    // mismatched or undeclared counters cannot substantiate normalized values.
+    let mut wrong_input_path = profile_provider.profile().clone();
+    wrong_input_path.usage.input_tokens_path = Some("usage.other".into());
+    assert_eq!(
+        super::observed_input_tokens(&streamed_merged, Some(&wrong_input_path.binding())),
+        None
+    );
+
+    let mut undeclared_cache_read = profile_provider.profile().clone();
+    undeclared_cache_read.usage.cache_read_tokens_path = None;
+    assert_eq!(
+        super::observed_input_tokens(&streamed_merged, Some(&undeclared_cache_read.binding())),
+        None
+    );
+
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn reopening_awaiting_model_keeps_original_request_blocked() {
     let (dir, store, agent) = fixture();
     let (head, mut step) = store.load_subject(agent).unwrap();

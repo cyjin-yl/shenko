@@ -184,21 +184,29 @@ fn same_physical_model_endpoint(
                 base_url: a,
                 model: am,
                 allow_invalid_certs: ac,
+                serializer_revision: ar,
                 ..
             },
             ProviderBinding::Local {
                 base_url: b,
                 model: bm,
                 allow_invalid_certs: bc,
+                serializer_revision: br,
                 ..
             },
-        ) => a.trim_end_matches('/') == b.trim_end_matches('/') && am == bm && ac == bc,
+        ) => {
+            a.trim_end_matches('/') == b.trim_end_matches('/')
+                && am == bm
+                && ac == bc
+                && ar == br
+        }
         (
             ProviderBinding::Anthropic {
                 base_url: a,
                 model: am,
                 api_version: av,
                 credential_fingerprint: af,
+                serializer_revision: ar,
                 ..
             },
             ProviderBinding::Anthropic {
@@ -206,6 +214,7 @@ fn same_physical_model_endpoint(
                 model: bm,
                 api_version: bv,
                 credential_fingerprint: bf,
+                serializer_revision: br,
                 ..
             },
         ) => {
@@ -213,21 +222,24 @@ fn same_physical_model_endpoint(
                 && am == bm
                 && av == bv
                 && af == bf
+                && ar == br
         }
         (
-            ProviderBinding::Profile { profile: a, .. },
-            ProviderBinding::Profile { profile: b, .. },
+            ProviderBinding::Profile {
+                profile: a,
+                prepared: ap,
+            },
+            ProviderBinding::Profile {
+                profile: b,
+                prepared: bp,
+            },
         ) => {
-            a.endpoint_origin.trim_end_matches('/') == b.endpoint_origin.trim_end_matches('/')
-                && a.model_id == b.model_id
-                && a.backend_family == b.backend_family
-                // Frozen originals carry the metering of the exact receiver:
-                // a different credential, transport or installed process on
-                // the same URL is a different receiver, so its image charge
-                // must be re-established, not inherited.
-                && a.transport == b.transport
-                && a.auth == b.auth
-                && a.process_generation == b.process_generation
+            // Frozen originals carry the metering of the exact receiver:
+            // any difference in the sealed profile (serializer, transport,
+            // auth, process generation, compat, etc.) or installed prepared
+            // implementation is a different receiver, so its image charge
+            // must be re-established, not inherited.
+            a.matches(b) && ap == bp
         }
         _ => false,
     }
@@ -2139,6 +2151,141 @@ pub(super) fn build_system_prompt(
     prompt.text
 }
 
+#[derive(Default)]
+struct AnthropicRawInputUsage {
+    input_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
+}
+
+impl AnthropicRawInputUsage {
+    fn merge(&mut self, reported: Self) {
+        self.input_tokens = reported.input_tokens.or(self.input_tokens);
+        self.cache_read_tokens = reported.cache_read_tokens.or(self.cache_read_tokens);
+        self.cache_write_tokens = reported.cache_write_tokens.or(self.cache_write_tokens);
+    }
+}
+
+fn optional_usage_u64(usage: &serde_json::Value, key: &str) -> Option<Option<u64>> {
+    match usage.get(key) {
+        None | Some(serde_json::Value::Null) => Some(None),
+        Some(value) => value.as_u64().map(Some),
+    }
+}
+
+fn extract_anthropic_frame_usage(
+    value: &serde_json::Value,
+    profile: Option<&shenko_broker::profile::ProviderProfile>,
+    allow_blocking: bool,
+) -> Option<AnthropicRawInputUsage> {
+    let scope = match value.get("type").and_then(serde_json::Value::as_str) {
+        Some("message_start") => value.get("message")?,
+        Some("message_delta") => value,
+        Some("message") if allow_blocking => value,
+        Some(_) => return None,
+        None => {
+            if value
+                .pointer("/message/usage")
+                .is_some_and(serde_json::Value::is_object)
+            {
+                value.get("message")?
+            } else if allow_blocking || value.get("usage").is_some_and(serde_json::Value::is_object)
+            {
+                value
+            } else {
+                return None;
+            }
+        }
+    };
+    if let Some(profile) = profile {
+        let mapped = profile.read_usage(scope);
+        let input_tokens = if profile.usage.input_tokens_path.is_some() {
+            mapped.input_tokens
+        } else {
+            scope
+                .pointer("/usage/input_tokens")
+                .and_then(serde_json::Value::as_u64)
+        };
+        let cache_read_tokens = if profile.usage.cache_read_tokens_path.is_some() {
+            mapped.cache_read_tokens
+        } else {
+            None
+        };
+        let cache_write_tokens = if profile.usage.cache_write_tokens_path.is_some() {
+            mapped.cache_write_tokens
+        } else {
+            None
+        };
+        Some(AnthropicRawInputUsage {
+            input_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+        })
+    } else {
+        let usage = scope.get("usage").filter(|v| v.is_object())?;
+        Some(AnthropicRawInputUsage {
+            input_tokens: usage.get("input_tokens").and_then(serde_json::Value::as_u64),
+            cache_read_tokens: usage
+                .get("cache_read_input_tokens")
+                .and_then(serde_json::Value::as_u64),
+            cache_write_tokens: usage
+                .get("cache_creation_input_tokens")
+                .and_then(serde_json::Value::as_u64),
+        })
+    }
+}
+
+fn anthropic_observed_input_tokens(
+    outcome: &shenko_types::subject::SubjectModelOutcome,
+    profile: Option<&shenko_broker::profile::ProviderProfile>,
+) -> Option<u32> {
+    let usage = outcome.usage.as_ref()?;
+    let normalized_input = usage.get("input_tokens")?.as_u64()?;
+    let normalized_cache_read = optional_usage_u64(usage, "cache_read_tokens")?;
+    let normalized_cache_write = optional_usage_u64(usage, "cache_write_tokens")?;
+
+    // Mirror the broker's blocking and streaming Anthropic Messages parsing
+    // (`parse_anthropic_messages_response`, `parse_anthropic_messages_frame`
+    // and `StreamAccumulator::push_frame` / `merge_usage`): single JSON reads
+    // `usage`, while streamed multi-frame raw responses merge `message_start`
+    // (`/message/usage`) and `message_delta` (`/usage`) in stream order.
+    let merged = if let Ok(value) = serde_json::from_str::<serde_json::Value>(&outcome.raw_response)
+    {
+        extract_anthropic_frame_usage(&value, profile, true)?
+    } else {
+        let mut acc = AnthropicRawInputUsage::default();
+        let mut saw_usage_frame = false;
+        for frame in shenko_types::subject::raw_response_frames(&outcome.raw_response) {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(frame) else {
+                continue;
+            };
+            if let Some(reported) = extract_anthropic_frame_usage(&value, profile, false) {
+                saw_usage_frame = true;
+                acc.merge(reported);
+            }
+        }
+        if !saw_usage_frame {
+            return None;
+        }
+        acc
+    };
+
+    if merged.input_tokens != Some(normalized_input)
+        || merged.cache_read_tokens != normalized_cache_read
+        || merged.cache_write_tokens != normalized_cache_write
+    {
+        return None;
+    }
+
+    // Anthropic Messages reports `cache_read_input_tokens` and
+    // `cache_creation_input_tokens` separately from `input_tokens`; total
+    // context input is their exact substantiated sum.
+    let total = normalized_input
+        .checked_add(normalized_cache_read.unwrap_or(0))?
+        .checked_add(normalized_cache_write.unwrap_or(0))?;
+    u32::try_from(total).ok()
+}
+
 fn observed_input_tokens(
     outcome: &shenko_types::subject::SubjectModelOutcome,
     binding: Option<&shenko_broker::request::ProviderBinding>,
@@ -2149,13 +2296,25 @@ fn observed_input_tokens(
     struct Response<T> { usage: Option<T> }
     #[derive(serde::Deserialize)]
     struct LocalUsage { prompt_tokens: Option<u64> }
-    #[derive(serde::Deserialize)]
-    struct AnthropicUsage { input_tokens: Option<u64> }
+
+    let binding = binding?;
+    match binding {
+        ProviderBinding::Anthropic { .. } => {
+            return anthropic_observed_input_tokens(outcome, None);
+        }
+        ProviderBinding::Profile { profile, .. }
+            if profile.api_protocol() == shenko_broker::compat::ApiProtocol::AnthropicMessages =>
+        {
+            return anthropic_observed_input_tokens(outcome, Some(profile));
+        }
+        ProviderBinding::Stub { .. } => return None,
+        ProviderBinding::Local { .. } | ProviderBinding::Profile { .. } => {}
+    }
 
     let normalized = outcome.usage.as_ref()?.get("input_tokens")?.as_u64()?;
     // Older normalized outcomes may contain a fabricated zero. Only the raw
     // field selected by the sealed S0 provider binding can substantiate it.
-    let raw = match binding? {
+    let raw = match binding {
         ProviderBinding::Local { .. } => {
             let prompt_tokens = |json: &str| {
                 serde_json::from_str::<Response<LocalUsage>>(json).ok()?.usage?.prompt_tokens
@@ -2165,9 +2324,6 @@ fn observed_input_tokens(
                     .rev().find_map(prompt_tokens)
             })?
         }
-        ProviderBinding::Anthropic { .. } => serde_json::from_str::<Response<AnthropicUsage>>(&outcome.raw_response)
-            .ok()?.usage?.input_tokens?,
-        ProviderBinding::Stub { .. } => return None,
         ProviderBinding::Profile { profile, .. } => {
             // Mirror the broker's per-frame normalization
             // (parse_openai_completions_usage): the frame-level usage object
@@ -2208,6 +2364,7 @@ fn observed_input_tokens(
                 shenko_types::subject::raw_response_frames(&outcome.raw_response).rev().find_map(count)
             })?
         }
+        ProviderBinding::Anthropic { .. } | ProviderBinding::Stub { .. } => unreachable!(),
     };
     if raw != normalized { return None; }
     u32::try_from(raw).ok()
