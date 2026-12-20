@@ -1170,6 +1170,10 @@ impl Broker {
             self.domain.apply_kv_capacity(entry.value, entry.provenance);
             adopted_kv = true;
         }
+        let bound_model = self
+            .registry
+            .primary_binding()
+            .map(|binding| binding.model().to_owned());
         if !adopted_kv
             && !self.explicit_kv_capacity_tokens
             && self.configured_kv_block_size.is_some()
@@ -1177,6 +1181,7 @@ impl Broker {
                 &snapshot.backend_family,
                 &snapshot.raw_evidence,
                 self.configured_kv_block_size,
+                bound_model.as_deref(),
             )
         {
             self.domain.apply_kv_capacity(Some(observed.tokens), observed.provenance);
@@ -3881,15 +3886,101 @@ mod tests {
         assert_eq!(domain.kv().capacity_units, Some(1_422_832), "unknown probe must not clear explicit Configured KV");
 
         // Without SHENKO_BROKER_KV_CAPACITY_TOKENS, SHENKO_BROKER_KV_BLOCK_SIZE combines with
-        // `onecat_kv_cache_blocks_total` during adopt_capabilities (and stays Unknown when unset).
+        // matching `onecat_kv_cache_blocks_total` during adopt_capabilities (foreign model ignored,
+        // unset block_size never guesses).
         let domain_blocks = default_domain(AdmissionController::new(2));
-        let (mut broker_blocks, _) = Broker::with_runtime(Arc::new(OfflineRuntime), Arc::clone(&domain_blocks))?;
-        broker_blocks.adopt_capabilities(&unknown_kv_snapshot);
+        let large_provider = crate::local_provider::LocalModelProvider::new(
+            "http://127.0.0.1:8000".into(),
+            "large".into(),
+        );
+        let (mut broker_blocks, _) = Broker::with_runtime(Arc::new(large_provider), Arc::clone(&domain_blocks))?;
+        let foreign_blocks_snapshot = BackendCapabilitySnapshot {
+            raw_evidence: vec![serde_json::json!({
+                PROBE_BODY_KEY: {
+                    "retained_lines": ["onecat_kv_cache_blocks_total{model=\"small\"} 1000"]
+                }
+            })],
+            ..unknown_kv_snapshot.clone()
+        };
+        broker_blocks.configured_kv_block_size = Some(16);
+        broker_blocks.adopt_capabilities(&foreign_blocks_snapshot);
+        assert_eq!(domain_blocks.kv().capacity_units, None, "foreign model block metric must not apply to bound model");
+
+        let matching_blocks_snapshot = BackendCapabilitySnapshot {
+            raw_evidence: vec![serde_json::json!({
+                PROBE_BODY_KEY: {
+                    "retained_lines": ["onecat_kv_cache_blocks_total{model=\"large\"} 1000"]
+                }
+            })],
+            ..unknown_kv_snapshot
+        };
+        broker_blocks.configured_kv_block_size = None;
+        broker_blocks.adopt_capabilities(&matching_blocks_snapshot);
         assert_eq!(domain_blocks.kv().capacity_units, None, "unset block_size must never guess");
         broker_blocks.configured_kv_block_size = Some(16);
-        broker_blocks.adopt_capabilities(&unknown_kv_snapshot);
+        broker_blocks.adopt_capabilities(&matching_blocks_snapshot);
         assert_eq!(domain_blocks.kv().capacity_units, Some(16_000));
         assert_eq!(domain_blocks.kv().provenance, CapacityProvenance::Configured);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn kv_capacity_discovery_notifies_budget_changed_and_wakes_cautious_queued_request() -> Result<()> {
+        use crate::admission::CapacityProvenance;
+
+        // C=2 with Unknown KV starts cautiously (max 1 concurrent request). Request 1 occupies
+        // the cautious slot while Request 2 queues; adopting Configured KV wakes Request 2 immediately.
+        let (provider, mut starts) = ControlledProvider::new();
+        let domain = default_domain(AdmissionController::new(2));
+        let (broker, handle) = Broker::with_runtime(provider.clone(), Arc::clone(&domain))?;
+        let run = tokio::spawn(broker.run());
+
+        let first = EntityId::new();
+        let (first_tx, first_rx) = oneshot::channel();
+        let second = EntityId::new();
+        let (second_tx, second_rx) = oneshot::channel();
+        for (request_id, result_tx) in [(first, first_tx), (second, second_tx)] {
+            handle.submit(InferenceRequest {
+                request_id,
+                agent_id: EntityId::new(),
+                conversation_id: EntityId::new(),
+                provider_binding: handle.binding().clone(),
+                priority: InferencePriority::Normal,
+                epoch: ControllerEpoch(1),
+                payload: InferencePayload {
+                    system_prompt: String::new(),
+                    messages: vec![InferenceMessage::text("user", "cautious wake fixture")],
+                    max_tokens: Some(16),
+                    tools: vec![],
+                    native_options: BTreeMap::new(),
+                },
+                result_tx,
+            })?;
+        }
+
+        let observed_first = ControlledProvider::next_start(&mut starts).await;
+        assert_eq!(observed_first.0, first);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), starts.recv())
+                .await
+                .is_err(),
+            "cautious start (unknown KV) must hold second request while first is active"
+        );
+
+        // Adopting Configured KV capacity fires domain.budget_changed() and wakes the queued request
+        // while the first request is still in flight.
+        assert!(domain.apply_kv_capacity(Some(1_422_832), CapacityProvenance::Configured));
+        let observed_second = tokio::time::timeout(Duration::from_secs(2), ControlledProvider::next_start(&mut starts))
+            .await
+            .expect("applying Configured KV capacity must wake the queued request immediately");
+        assert_eq!(observed_second.0, second);
+        assert_eq!(provider.max_active.load(Ordering::SeqCst), 2);
+
+        provider.gate.add_permits(2);
+        assert_eq!(first_rx.await?.status, InferenceStatus::Success);
+        assert_eq!(second_rx.await?.status, InferenceStatus::Success);
+        drop(handle);
+        tokio::time::timeout(Duration::from_secs(2), run).await??;
         Ok(())
     }
 }

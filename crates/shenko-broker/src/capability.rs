@@ -949,10 +949,21 @@ const ONECAT_REQUEST_METRICS: RequestMetricFamily = RequestMetricFamily {
     model_label: "model",
 };
 
+fn is_kv_metric_line(line: &str) -> bool {
+    matches!(
+        metric_line_name(line),
+        Some(KV_CACHE_CONFIG_METRIC | ONECAT_KV_BLOCKS_TOTAL_METRIC)
+    )
+}
+
 fn select_request_metric_family(document: &serde_json::Value) -> Option<RequestMetricFamily> {
     let mut has_onecat = false;
     for line in probe_body_lines(document) {
-        let (name, _, _) = metric_sample(line.trim())?;
+        let line = line.trim();
+        if is_kv_metric_line(line) {
+            continue;
+        }
+        let (name, _, _) = metric_sample(line)?;
         if matches!(name, RUNNING_REQUESTS | WAITING_REQUESTS) {
             return Some(VLLM_REQUEST_METRICS);
         }
@@ -985,6 +996,9 @@ fn idle_request_samples(document: &serde_json::Value, model: &str) -> Option<Vec
     let mut samples = Vec::new();
     for line in probe_body_lines(document) {
         let line = line.trim();
+        if is_kv_metric_line(line) {
+            continue;
+        }
         let (name, labels, tail) = metric_sample(line)?;
         let bit = if name == family.running {
             1u8
@@ -1018,6 +1032,9 @@ fn engine_wide_idle_request_samples(
     let mut samples = Vec::new();
     for line in probe_body_lines(document) {
         let line = line.trim();
+        if is_kv_metric_line(line) {
+            continue;
+        }
         let (name, labels, tail) = metric_sample(line)?;
         let bit = if name == family.running {
             1u8
@@ -1250,15 +1267,31 @@ pub fn discover_kv_capacity(
     None
 }
 
+fn has_authoritative_kv_surface(evidence: &[serde_json::Value]) -> bool {
+    evidence.iter().any(|document| {
+        document
+            .get("schema_version")
+            .and_then(serde_json::Value::as_str)
+            == Some("1cat-status/v1")
+            || probe_body_lines(document)
+                .into_iter()
+                .any(|line| metric_line_name(line.trim()) == Some(KV_CACHE_CONFIG_METRIC))
+    })
+}
+
 /// Discover the context-residency pool from what the backend reported itself,
 /// optionally combining `onecat_kv_cache_blocks_total` with an explicit
-/// deployment-configured `block_size` only when the engine did not report a
-/// direct KV pool figure (`vllm:cache_config_info`, `/v1/1cat/status`, SGLang,
-/// or llama.cpp). Never guesses `block_size` when unset.
+/// deployment-configured `block_size` only when the engine did not present an
+/// authoritative KV surface (`vllm:cache_config_info` or `/v1/1cat/status`).
+/// A malformed authoritative KV surface fails closed instead of falling back.
+/// When `bound_model` is provided, model-labelled `onecat_kv_cache_blocks_total`
+/// samples must match it exactly; unlabelled engine-global samples remain valid
+/// when unambiguous. Never guesses `block_size` when unset.
 pub fn discover_kv_capacity_with_block_size(
     family: &BackendFamily,
     evidence: &[serde_json::Value],
     configured_block_size: Option<u64>,
+    bound_model: Option<&str>,
 ) -> Option<ObservedKvCapacity> {
     if matches!(family, BackendFamily::Anthropic) {
         return None;
@@ -1266,9 +1299,12 @@ pub fn discover_kv_capacity_with_block_size(
     if let Some(figure) = discover_kv_capacity(family, evidence) {
         return Some(figure);
     }
+    if has_authoritative_kv_surface(evidence) {
+        return None;
+    }
     let block_size = configured_block_size.filter(|size| *size > 0)?;
     for document in evidence {
-        if let Some(figure) = onecat_blocks_kv_figure(document, block_size) {
+        if let Some(figure) = onecat_blocks_kv_figure(document, block_size, bound_model) {
             return Some(figure);
         }
     }
@@ -1298,6 +1334,7 @@ fn parse_positive_metric_u64(tail: &str) -> Option<u64> {
 fn onecat_blocks_kv_figure(
     document: &serde_json::Value,
     block_size: u64,
+    bound_model: Option<&str>,
 ) -> Option<ObservedKvCapacity> {
     let mut observed: Option<(u64, String)> = None;
     for line in probe_body_lines(document) {
@@ -1305,7 +1342,24 @@ fn onecat_blocks_kv_figure(
         if metric_line_name(line) != Some(ONECAT_KV_BLOCKS_TOTAL_METRIC) {
             continue;
         }
-        let (_, _, tail) = metric_sample(line)?;
+        let (_, labels, tail) = metric_sample(line)?;
+        let model_label = labels.iter().find(|(k, _)| *k == "model").map(|(_, v)| *v);
+        let model_name_label = labels
+            .iter()
+            .find(|(k, _)| *k == "model_name")
+            .map(|(_, v)| *v);
+        let labeled_model = match (model_label, model_name_label) {
+            (Some(a), Some(b)) if a != b => return None,
+            (Some(a), _) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(labeled) = labeled_model
+            && let Some(target) = bound_model
+            && labeled != target
+        {
+            continue;
+        }
         let blocks = parse_positive_metric_u64(tail)?;
         match &observed {
             None => observed = Some((blocks, line.to_owned())),
@@ -1615,6 +1669,26 @@ pub(crate) async fn metrics_evidence(
     }
 }
 
+fn evidence_indicates_onecat(evidence: &[serde_json::Value]) -> bool {
+    evidence.iter().any(|document| {
+        probe_body_lines(document).into_iter().any(|line| {
+            metric_line_name(line.trim()).is_some_and(|name| name.starts_with("onecat_"))
+        }) || document
+            .get("data")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row.get("owned_by")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|owner| {
+                            let lower = owner.to_ascii_lowercase();
+                            lower.contains("1cat") || lower.contains("onecat")
+                        })
+                })
+            })
+    })
+}
+
 /// Probe one HTTP inference backend's engine control plane directly in Rust:
 ///
 /// - `GET /v1/models` (model serving limits / metadata; Anthropic queries `?limit=1000`)
@@ -1700,7 +1774,8 @@ pub(crate) async fn probe_http_backend(
             || (matches!(
                 profile.backend_family,
                 BackendFamily::OpenAiCompatible | BackendFamily::Vllm
-            ) && discover_kv_capacity(&profile.backend_family, &evidence).is_none()))
+            ) && discover_kv_capacity(&profile.backend_family, &evidence).is_none()
+                && evidence_indicates_onecat(&evidence)))
         && let Ok(response) = crate::compat::apply_profile_auth(
             client.get(format!("{base_url}/v1/1cat/status")),
             profile,
@@ -2130,41 +2205,97 @@ mod tests {
         });
         assert!(discover_kv_capacity(&BackendFamily::OneCat, &[context_window_only]).is_none());
 
-        // `onecat_kv_cache_blocks_total` requires explicit block_size and never guesses when unset.
+        // `onecat_kv_cache_blocks_total` requires explicit block_size, matches bound_model,
+        // never guesses when unset, and never bypasses a malformed `1cat-status/v1` surface.
         let blocks_metrics = document(&[
             "onecat_kv_cache_blocks_total{model=\"qwen4-35b-a3b-cyber\"} 88927",
         ]);
-        assert!(discover_kv_capacity_with_block_size(&BackendFamily::OpenAiCompatible, std::slice::from_ref(&blocks_metrics), None).is_none());
+        assert!(discover_kv_capacity_with_block_size(
+            &BackendFamily::OpenAiCompatible,
+            std::slice::from_ref(&blocks_metrics),
+            None,
+            Some("qwen4-35b-a3b-cyber"),
+        ).is_none());
         let with_block = discover_kv_capacity_with_block_size(
             &BackendFamily::OpenAiCompatible,
             std::slice::from_ref(&blocks_metrics),
             Some(16),
+            Some("qwen4-35b-a3b-cyber"),
         )
-        .expect("explicit block_size + onecat_kv_cache_blocks_total should compute Configured capacity");
+        .expect("explicit block_size + matching onecat_kv_cache_blocks_total should compute Configured capacity");
         assert_eq!(with_block.tokens, 1_422_832);
         assert_eq!(with_block.provenance, CapacityProvenance::Configured);
+
+        // Foreign model block count must NOT apply to a different bound model.
+        let foreign_only = document(&["onecat_kv_cache_blocks_total{model=\"small\"} 1000"]);
+        assert!(discover_kv_capacity_with_block_size(
+            &BackendFamily::OneCat,
+            &[foreign_only],
+            Some(16),
+            Some("large"),
+        ).is_none());
+        // Engine-global unlabelled block metric works when unambiguous.
+        let global_blocks = document(&["onecat_kv_cache_blocks_total 500"]);
+        assert_eq!(
+            discover_kv_capacity_with_block_size(&BackendFamily::OneCat, &[global_blocks], Some(16), Some("large"))
+                .map(|o| o.tokens),
+            Some(8_000)
+        );
+        // Malformed `1cat-status/v1` must fail closed and NOT fall back to `onecat_kv_cache_blocks_total`.
+        let malformed_status = serde_json::json!({
+            "schema_version": "1cat-status/v1",
+            "kv": { "block_size": 16, "blocks_total": 88927, "capacity_tokens": 0 }
+        });
+        assert!(discover_kv_capacity_with_block_size(
+            &BackendFamily::OneCat,
+            &[malformed_status, blocks_metrics.clone()],
+            Some(16),
+            Some("qwen4-35b-a3b-cyber"),
+        ).is_none());
+
+        // Malformed KV block metric must NOT block valid paired-zero idle request release,
+        // while malformed request metrics still fail closed.
+        let malformed_kv_with_idle_req = document(&[
+            "onecat_kv_cache_blocks_total{model=\"a\",model=\"b\"} 88927",
+            "vllm:num_requests_running{model_name=\"model-b\",engine=\"0\"} 0.0",
+            "vllm:num_requests_waiting{model_name=\"model-b\",engine=\"0\"} 0.0",
+        ]);
+        assert!(idle_request_samples(&malformed_kv_with_idle_req, "model-b").is_some());
+        assert!(engine_wide_idle_request_samples(&malformed_kv_with_idle_req, "model-a").is_some());
 
         // Conflicting or duplicate-label block metrics fail closed.
         let conflicting = document(&[
             "onecat_kv_cache_blocks_total{model=\"a\"} 88927",
             "onecat_kv_cache_blocks_total{model=\"b\"} 40000",
         ]);
-        assert!(discover_kv_capacity_with_block_size(&BackendFamily::OneCat, &[conflicting], Some(16)).is_none());
+        assert!(discover_kv_capacity_with_block_size(&BackendFamily::OneCat, &[conflicting], Some(16), None).is_none());
         let dup_label = document(&[
             "onecat_kv_cache_blocks_total{model=\"a\",model=\"b\"} 88927",
         ]);
-        assert!(discover_kv_capacity_with_block_size(&BackendFamily::OneCat, &[dup_label], Some(16)).is_none());
+        assert!(discover_kv_capacity_with_block_size(&BackendFamily::OneCat, &[dup_label], Some(16), Some("a")).is_none());
     }
 
     #[tokio::test]
     async fn probe_http_backend_discovers_1cat_status_v1_and_ignores_404() {
-        use std::sync::{Arc, Mutex};
+        use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         use crate::registry::ProviderRuntime as _;
 
-        let status_reply = Arc::new(Mutex::new((
-            "200 OK",
-            serde_json::json!({
+        #[derive(Clone)]
+        struct ProbeMock {
+            models_body: String,
+            metrics_status: &'static str,
+            metrics_body: String,
+            status_code: &'static str,
+            status_body: String,
+        }
+
+        let mock = Arc::new(Mutex::new(ProbeMock {
+            models_body: r#"{"object":"list","data":[{"id":"qwen4","owned_by":"1cat-vllm","max_model_len":131072}]}"#.to_owned(),
+            metrics_status: "200 OK",
+            metrics_body: "onecat_kv_cache_blocks_total{model=\"qwen4\"} 88927\n".to_owned(),
+            status_code: "200 OK",
+            status_body: serde_json::json!({
                 "schema_version": "1cat-status/v1",
                 "effective_max_context": 131072,
                 "max_model_len": 131072,
@@ -2176,34 +2307,30 @@ mod tests {
                 }
             })
             .to_string(),
-        )));
+        }));
+        let status_hits = Arc::new(AtomicUsize::new(0));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server_state = Arc::clone(&status_reply);
+        let server_state = Arc::clone(&mock);
+        let server_hits = Arc::clone(&status_hits);
         let server = tokio::spawn(async move {
             loop {
                 let Ok((mut socket, _)) = listener.accept().await else { break };
                 let st = Arc::clone(&server_state);
+                let hits = Arc::clone(&server_hits);
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let Ok(n) = socket.read(&mut buf).await else { return };
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let first_line = req.lines().next().unwrap_or("");
+                    let snap = st.lock().unwrap().clone();
                     let (status, content_type, body) = if first_line.starts_with("GET /v1/models ") {
-                        (
-                            "200 OK",
-                            "application/json",
-                            r#"{"object":"list","data":[{"id":"qwen4","max_model_len":131072}]}"#.to_owned(),
-                        )
+                        ("200 OK", "application/json", snap.models_body)
                     } else if first_line.starts_with("GET /metrics ") {
-                        (
-                            "200 OK",
-                            "text/plain; version=0.0.4",
-                            "onecat_kv_cache_blocks_total{model=\"qwen4\"} 88927\n".to_owned(),
-                        )
+                        (snap.metrics_status, "text/plain; version=0.0.4", snap.metrics_body)
                     } else if first_line.starts_with("GET /v1/1cat/status ") {
-                        let (s, b) = st.lock().unwrap().clone();
-                        (s, "application/json", b)
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        (snap.status_code, "application/json", snap.status_body)
                     } else {
                         ("404 Not Found", "text/plain", "not found".to_owned())
                     };
@@ -2221,13 +2348,36 @@ mod tests {
         let kv = snapshot.capacity(CapacityPool::ContextKv).expect("ContextKv entry");
         assert_eq!(kv.value, Some(1_422_832));
         assert_eq!(kv.provenance, CapacityProvenance::Configured);
+        assert_eq!(status_hits.load(Ordering::SeqCst), 1);
 
-        // When /v1/1cat/status returns 404, probe still succeeds and leaves ContextKv Unknown (never uses max_model_len).
-        *status_reply.lock().unwrap() = ("404 Not Found", "not found".to_owned());
+        // Even when /metrics is 404, owned_by="1cat-vllm" still triggers /v1/1cat/status discovery.
+        mock.lock().unwrap().metrics_status = "404 Not Found";
+        let snapshot_owned_by = local.probe().await.expect("owned_by 1cat should still query status");
+        assert_eq!(snapshot_owned_by.capacity(CapacityPool::ContextKv).unwrap().value, Some(1_422_832));
+        assert_eq!(status_hits.load(Ordering::SeqCst), 2);
+
+        // When /v1/1cat/status returns 404 on a 1cat endpoint, probe still succeeds and leaves ContextKv Unknown.
+        {
+            let mut st = mock.lock().unwrap();
+            st.status_code = "404 Not Found";
+            st.status_body = "not found".to_owned();
+        }
         let snapshot_404 = local.probe().await.expect("probe with 404 /v1/1cat/status should still succeed");
         let kv_404 = snapshot_404.capacity(CapacityPool::ContextKv).expect("ContextKv entry");
         assert_eq!(kv_404.value, None);
         assert_eq!(kv_404.provenance, CapacityProvenance::Unknown);
+        assert_eq!(status_hits.load(Ordering::SeqCst), 3);
+
+        // Plain non-1cat OpenAI endpoint must NOT send GET /v1/1cat/status at all.
+        {
+            let mut st = mock.lock().unwrap();
+            st.models_body = r#"{"object":"list","data":[{"id":"qwen4","owned_by":"openai","max_model_len":131072}]}"#.to_owned();
+            st.metrics_status = "404 Not Found";
+            st.metrics_body.clear();
+        }
+        let snapshot_plain = local.probe().await.expect("plain OpenAI probe should succeed");
+        assert_eq!(snapshot_plain.capacity(CapacityPool::ContextKv).unwrap().value, None);
+        assert_eq!(status_hits.load(Ordering::SeqCst), 3, "non-1cat endpoint must not receive /v1/1cat/status");
 
         server.abort();
     }
