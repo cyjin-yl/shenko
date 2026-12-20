@@ -16,6 +16,7 @@ use shenko_types::ids::EntityId;
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::{FlushOutcome, MemoryBackend, StoreMemoryBackend};
+use crate::document::MemoryDocumentStore;
 use crate::knowledge::GitKnowledgeStore;
 
 /// How often the worker reconciles the durable pending queue when nothing
@@ -26,6 +27,9 @@ const DRAIN_INTERVAL: Duration = Duration::from_secs(5);
 /// The resident memory worker service.
 pub struct MemoryWorker {
     backend: Arc<StoreMemoryBackend>,
+    agent_id: EntityId,
+    store: Arc<Store>,
+    documents: Option<Arc<MemoryDocumentStore>>,
     stop: CancellationToken,
 }
 
@@ -38,6 +42,7 @@ impl MemoryWorker {
         agent_id: EntityId,
         store: Arc<Store>,
         knowledge: Option<Arc<GitKnowledgeStore>>,
+        documents: Option<Arc<MemoryDocumentStore>>,
     ) -> Self {
         let mut backend = StoreMemoryBackend::new(agent_id, Arc::clone(&store));
         if let Some(knowledge) = knowledge {
@@ -45,6 +50,9 @@ impl MemoryWorker {
         }
         Self {
             backend: Arc::new(backend),
+            agent_id,
+            store,
+            documents,
             stop: CancellationToken::new(),
         }
     }
@@ -55,9 +63,56 @@ impl MemoryWorker {
         Arc::clone(&self.backend)
     }
 
+    /// The document surface this worker publishes. `None` when the
+    /// installation has no managed memory repository yet.
+    pub fn documents(&self) -> Option<Arc<MemoryDocumentStore>> {
+        self.documents.clone()
+    }
+
     /// Reconcile the durable pending queue once. Returns the flush outcome.
     pub fn flush(&self) -> Result<FlushOutcome, anyhow::Error> {
         self.backend.flush()
+    }
+
+    /// Reconcile the durable document queue once: seed the default entry on a
+    /// first boot, publish accepted change intents, migrate a bounded page of
+    /// legacy entries and record what the worktree holds as candidates. Every
+    /// step is idempotent and a failure is recorded with its reason, never as
+    /// a commit.
+    pub fn flush_documents(&self) -> Result<(), anyhow::Error> {
+        let Some(documents) = &self.documents else { return Ok(()) };
+        let branch = self
+            .store
+            .current_subject_branch(self.agent_id)?
+            .unwrap_or_else(EntityId::nil);
+        documents.ensure_default_entry(self.agent_id, branch)?;
+        let published = documents.publish_pending(self.agent_id)?;
+        let migrated = documents.migrate_legacy_entries(self.agent_id, branch, 64)?;
+        // Observe this subject's managed memory directory, then admit the
+        // observation as the subject's own change under the reconciliation's
+        // durable operation provenance, and publish it through the same
+        // chain. The observation identity comes from the bytes observed, so a
+        // restart admits each change exactly once.
+        let admitted = if self
+            .store
+            .pending_memory_document_intents(self.agent_id, None, 1)?
+            .is_empty()
+        {
+            documents.candidate_worktree(self.agent_id, branch)?;
+            documents
+                .admit_observation(self.agent_id, branch, "managed-memory-observation")?
+                .is_some()
+        } else {
+            false
+        };
+        if published > 0 || migrated.migrated > 0 || admitted {
+            tracing::info!(
+                agent = %self.agent_id,
+                published, migrated = migrated.migrated, admitted,
+                "memory document surface reconciled"
+            );
+        }
+        Ok(())
     }
 
     /// Run the drain loop until the token is cancelled.
@@ -73,7 +128,11 @@ impl MemoryWorker {
                     // never occupies an async worker the subject shares, and
                     // stop at shutdown without waiting for it.
                     let worker = Arc::clone(&self);
-                    let pass = tokio::task::spawn_blocking(move || worker.flush());
+                    let pass = tokio::task::spawn_blocking(move || {
+                        let flush = worker.flush();
+                        let documents = worker.flush_documents();
+                        flush.and(documents)
+                    });
                     match stop.run_until_cancelled(pass).await {
                         None => break,
                         Some(Ok(Ok(_))) => {}
@@ -96,7 +155,12 @@ impl MemoryWorker {
 pub struct MemoryWorkerPlugin;
 
 impl Plugin for MemoryWorkerPlugin {
-    type Config = (EntityId, Arc<Store>, Option<Arc<GitKnowledgeStore>>);
+    type Config = (
+        EntityId,
+        Arc<Store>,
+        Option<Arc<GitKnowledgeStore>>,
+        Option<Arc<MemoryDocumentStore>>,
+    );
     type Input = Arc<MemoryWorker>;
     type PrepareError = std::convert::Infallible;
     type ApplyError = cordis_core::service::ServicePublishError;
@@ -105,8 +169,11 @@ impl Plugin for MemoryWorkerPlugin {
         std::borrow::Cow::Borrowed("shenko-memory-worker")
     }
 
-    fn prepare(&self, (agent_id, store, knowledge): Self::Config) -> Result<Self::Input, Self::PrepareError> {
-        Ok(Arc::new(MemoryWorker::new(agent_id, store, knowledge)))
+    fn prepare(
+        &self,
+        (agent_id, store, knowledge, documents): Self::Config,
+    ) -> Result<Self::Input, Self::PrepareError> {
+        Ok(Arc::new(MemoryWorker::new(agent_id, store, knowledge, documents)))
     }
 
     async fn apply(&self, ctx: Context, worker: &Self::Input) -> Result<(), Self::ApplyError> {

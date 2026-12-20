@@ -410,10 +410,11 @@ fn control(root: &Path, operation: &str, boundary: EntityId) -> Result<Value> {
     let stderr = prefix.with_extension("stderr");
     // Files keep the actual output without an unbounded pipe reader or a
     // full-pipe deadlock while this owner observes the process deadline.
+    let mut cli = command(root, "warn");
+    cli.arg("runtime").arg(operation);
+    if operation == "pause" { cli.arg("--request-id"); }
     let mut process = OwnedRuntime(
-        command(root, "warn")
-            .arg("runtime")
-            .arg(operation)
+        cli
             .arg(boundary.to_string())
             .stdout(Stdio::from(fs::File::create(&stdout)?))
             .stderr(Stdio::from(fs::File::create(&stderr)?))
@@ -932,12 +933,9 @@ impl Drop for RefusingObserver {
 /// original debt, and the refused request stays the only one this
 /// installation ever dispatched.
 ///
-/// Recovery itself is expected here: once the binding loses fresh model
-/// usability evidence the runtime authority requests reconstruction, so a
-/// replacement incarnation may start while the subject stays blocked. An
-/// owned stop must retain the refusal — a zero exit would erase it, exactly
-/// as `recovery_stop_during_owned_teardown` requires for a typed authority
-/// failure.
+/// The primary keeps its listener and original receipt until an owned stop.
+/// Count reconstructions only in this live primary. A recovery-only start
+/// may legitimately rebuild once when it gains evidence for a primary.
 #[test]
 fn provider_refusal_isolates_the_subject_without_replaying_the_request() -> Result<()> {
     let root = std::env::temp_dir().join(format!("shenko-refusal-isolation-{}", EntityId::new()));
@@ -976,25 +974,45 @@ fn provider_refusal_isolates_the_subject_without_replaying_the_request() -> Resu
         "a provider refusal closed the running installation"
     );
     // A refusal is evidence, not permission to resend.
-    thread::sleep(Duration::from_secs(5));
+    let pause = EntityId::new();
+    ensure!(control(&data_dir, "pause", pause)?["state"] == "requested");
+    for _ in 0..20 {
+        let _connection = TcpStream::connect(("127.0.0.1", port))?;
+        thread::sleep(Duration::from_millis(250));
+    }
+    let denied = wait_for_self(&mut runtime, port, Duration::from_secs(5), Some("blocked"))?;
+    ensure!(denied["blocked_reason"].as_str().is_some_and(|reason|
+        reason.contains("\"generation_blocked\":true") && reason.contains("Requested")), "{denied}");
+    ensure!(control(&data_dir, "resume", pause)?["state"] == "cancelled");
+    #[cfg(target_os = "linux")]
+    for task in fs::read_dir(format!("/proc/{}/task", runtime.0.id()))? {
+        if let Ok(name) = fs::read_to_string(task?.path().join("comm")) {
+            // Linux truncates the comm name at 15 bytes.
+            ensure!(!name.starts_with("shenko-runtime-"), "retired runtime still joining");
+        }
+    }
     ensure!(
         observer.requests.try_recv().is_err(),
         "the refused request was replayed while the subject was blocked"
     );
-    // The refusal stays a typed failure of this installation. An owned stop
-    // must retain it, and the host must still exit.
+    // The receipt below retains the typed rejection across an ordinary stop.
     runtime.signal_group(libc::SIGINT)?;
     let status = runtime
         .wait_for(Duration::from_secs(30))
         .with_context(|| runtime_log(&root, "refused"))?;
     ensure!(
-        !status.success() && status.code().is_some(),
-        "stop erased the retained refusal: {status}"
+        status.success(),
+        "a model refusal failed the installation: {status}"
     );
     let refused_log = fs::read_to_string(root.join("refused.log"))?;
+    let starts = refused_log.lines().filter(|line| {
+        line.contains("shenko::runtime_start") && line.contains("subject loop started")
+    }).count();
+    ensure!(starts == 1, "expected one live incarnation, got {starts}");
+    ensure!(refused_log.contains("PROVIDER_REJECTED"), "{refused_log}");
     ensure!(
-        refused_log.contains("PROVIDER_REJECTED"),
-        "the retained refusal was not reported: {refused_log}"
+        !refused_log.contains("reconstructing runtime from durable authority and branch facts"),
+        "the live primary reconstructed on model refusal: {refused_log}"
     );
     drop(runtime);
 
@@ -1020,19 +1038,7 @@ fn provider_refusal_isolates_the_subject_without_replaying_the_request() -> Resu
                 .any(|attempt| attempt.request_id == request_id),
             "the original refusal attempt disappeared"
         );
-        // Reconstruction may re-arm this step. Only a row that provably never
-        // passed the dispatch boundary is admissible, and the provider already
-        // proved no second request reached the wire.
-        for other in attempts
-            .iter()
-            .filter(|attempt| attempt.request_id != request_id)
-        {
-            ensure!(
-                other.state == shenko_store::subject_request::SubjectRequestState::Armed,
-                "recovery created a second dispatched attempt after the refusal: {:?}",
-                other.state
-            );
-        }
+        ensure!(attempts.len() == 1, "the closed gate admitted an extra attempt");
         let attempt = store
             .subject_request_attempt(request_id)?
             .context("refused request attempt")?;
@@ -1076,8 +1082,7 @@ fn provider_refusal_isolates_the_subject_without_replaying_the_request() -> Resu
         observer.requests.try_recv().is_err(),
         "reopening replayed the refused request"
     );
-    // The reopened installation retains the same typed failure, so its owned
-    // stop is observed rather than assumed to be clean.
+    ensure!(runtime_log(&root, "reopened").contains("capacity blocked"));
     reopened.signal_group(libc::SIGINT)?;
     reopened
         .wait_for(Duration::from_secs(30))

@@ -4,6 +4,8 @@ import copy
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -16,6 +18,53 @@ SPEC.loader.exec_module(harness)
 
 
 class RootABRollbackChecks(unittest.TestCase):
+    def test_isolated_harness_help_loads_pure_receipt_helpers(self):
+        result = subprocess.run(
+            [sys.executable, "-I", str(Path(__file__).with_name(
+                "root_ab_rebuild_harness.py")), "--help"],
+            capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--binary", result.stdout)
+
+    def test_symlinked_entrypoint_ignores_a_forged_helper_beside_the_link(self):
+        # Launch through a symlink: the helper must resolve next to the real
+        # script, never next to the link, where a forged same-named module
+        # could otherwise be loaded.
+        with tempfile.TemporaryDirectory() as temporary:
+            link_dir = Path(temporary)
+            (link_dir / "root_ab_receipts.py").write_text(
+                'raise RuntimeError("forged helper loaded")\n')
+            link = link_dir / "root_ab_rebuild_harness.py"
+            link.symlink_to(Path(__file__).with_name("root_ab_rebuild_harness.py"))
+            result = subprocess.run(
+                [sys.executable, "-I", str(link), "--help"],
+                capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("--binary", result.stdout)
+
+    def test_receipt_file_fact_gate_rejects_bad_digest_and_missing_fact(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source.json"
+            source.write_text('{"fixture": true}\n')
+            malformed = {
+                "source": {"path": source.name, "sha256": "not-a-sha256"},
+                "cases": [],
+            }
+            # 非法摘要在适配器解析阶段就被拒绝，不应读取完整文件或生成事实。
+            with mock.patch.object(harness, "file_sha256") as digest:
+                facts = harness._receipt_file_facts(malformed, root)
+            digest.assert_not_called()
+            self.assertNotIn("source", facts)
+            errors = harness._RECEIPTS.validate_receipt(
+                malformed, require_passed=False, file_facts=facts)
+            self.assertIn("source has no lowercase SHA-256", errors)
+
+        missing = {"source": {"path": "source.json", "sha256": "a" * 64}}
+        errors = harness._RECEIPTS.validate_receipt(
+            missing, require_passed=False, file_facts={})
+        self.assertIn("source has no caller-resolved file fact", errors)
+
     def test_failed_cli_keeps_initial_timeout_and_final_diagnostic(self):
         runner = harness.Harness.__new__(harness.Harness)
         raw = (b"Error: candidate build failed: command deadline elapsed\n"
@@ -303,6 +352,20 @@ class RootABRollbackChecks(unittest.TestCase):
             missing["cases"] = []
             self.assertTrue(any("AB-10" in error for error in
                                 harness.validate_receipt(missing, root)))
+            missing_field = copy.deepcopy(receipt)
+            del missing_field["candidate_commit"]
+            self.assertIn("missing receipt field: candidate_commit",
+                          harness.validate_receipt(missing_field, root))
+            mismatched_digest = copy.deepcopy(receipt)
+            mismatched_digest["source"]["sha256"] = "0" * 64
+            self.assertTrue(any("source SHA-256 mismatch" in error
+                                for error in harness.validate_receipt(
+                                    mismatched_digest, root)))
+            # The extracted validator remains filesystem-free when no resolved
+            # file facts are supplied. The harness adapter above adds digest
+            # verification for the legacy public API.
+            self.assertEqual(harness._RECEIPTS.validate_receipt(
+                mismatched_digest), [])
             wrong = copy.deepcopy(receipt)
             wrong["ab"]["rollback"] = binding
             self.assertIn("ab.rollback does not bind the AB-10 recovery observation",

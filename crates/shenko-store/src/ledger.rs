@@ -706,7 +706,9 @@ impl Ledger {
         if let Some((domain, _, _)) = &self.installation {
             let permit = permit.ok_or_else(|| ShenkoError::storage("installed mutation requires its physical permit"))?;
             permit.validate(domain).map_err(crate::store::storage_error)?;
-            if selected { self.check_selected_installation(permit)?; }
+            // A permit acquired just above was already checked against the
+            // selection under the same lock; only a borrowed one needs it.
+            if selected && owned.is_none() { self.check_selected_installation(permit)?; }
         }
         let mut open = self.mutation_open.lock();
         if !*open {

@@ -133,6 +133,7 @@ pub(crate) async fn dispatch(
                 "capabilities": view.capabilities,
                 "help": view.help,
                 "runtime_changes": changes,
+                "runtime_changes_dropped": supervisor.runtime.dropped_changes(),
                 "hook_dispatches": dispatches
                     .iter()
                     .map(|dispatch| serde_json::json!({
@@ -299,7 +300,7 @@ pub(crate) async fn dispatch(
             println!("Inference capacity: {:?}", model.capacity);
         }
 
-        Command::Check { retained_objects } => {
+        Command::Check { retained_objects, gc_objects } => {
             if retained_objects {
                 // The pointer only chooses the physical database to audit. Its
                 // path is reported; this does not assert active authority or
@@ -314,6 +315,12 @@ pub(crate) async fn dispatch(
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 anyhow::ensure!(report.complete,
                     "Store retention audit is incomplete; the report retains its gaps");
+                return Ok(());
+            }
+            if gc_objects {
+                let store = open_installation_store(&data_dir)?;
+                let report = store.reclaim_retired_objects(&shenko_store::ObjectGcPolicy::default())?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
             }
             info!(data_dir=%data_dir.display(), "check");

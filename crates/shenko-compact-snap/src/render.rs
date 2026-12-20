@@ -3,8 +3,9 @@
 //! Glyphs come from GNU Unifont (whole BMP: 8×16 halfwidth, 16×16 fullwidth),
 //! so Chinese, Latin, digits, paths and code share one legible grid. Each
 //! fullwidth glyph takes two cells. Characters outside the BMP (emoji, rare
-//! ideographs) have no glyph: they render as boxes and are counted, so such a
-//! record is reported unreadable rather than shipped as if legible.
+//! ideographs) have no glyph: callers replace them with the explicit ASCII
+//! marker [`escape`] before rendering, and a record whose glyph-less share is
+//! too high to read back as text is refused instead of shipped as if legible.
 const CELL_W: u32 = 8;
 const CELL_H: u32 = 16;
 const MISSING: unifont::Glyph = unifont::Glyph::Halfwidth([
@@ -24,6 +25,16 @@ pub struct Rendered {
 
 pub fn has_glyph(c: char) -> bool {
     unifont::get_glyph(c).is_some()
+}
+
+/// Explicit ASCII marker for one character the frame font has no glyph for.
+///
+/// The marker always renders, so a record keeps its shape and its reading
+/// order: an emoji becomes a readable `[U+1F449]` instead of a silent box,
+/// and nothing claims the glyph itself was shown. Pure ASCII, so Unifont
+/// draws every character of it.
+pub fn escape(c: char) -> String {
+    format!("[U+{:04X}]", c as u32)
 }
 
 /// Whether the bytes really are a PNG image.

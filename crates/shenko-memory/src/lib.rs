@@ -11,6 +11,8 @@
 pub mod backend;
 pub mod excerpt;
 pub mod knowledge;
+pub mod pinned;
+pub mod document;
 pub mod memory_store;
 pub mod intervention;
 pub mod intervention_runtime;
@@ -23,6 +25,10 @@ pub use backend::{
 };
 pub use excerpt::{excerpt_for, MatchExcerpt};
 pub use knowledge::GitKnowledgeStore;
+pub use document::{
+    MemoryDocumentChangeRequest, MemoryDocumentFileChange, MemoryDocumentHit, MemoryDocumentRead,
+    MemoryDocumentMigrationOutcome, MemoryDocumentPublishOutcome, MemoryDocumentStore,
+};
 pub use memory_store::{AcceptedRef, MemoryStore, ProcessOutcome, QueuedIntent};
 pub use worker::{MemoryWorker, MemoryWorkerPlugin};
 pub use intervention::*;

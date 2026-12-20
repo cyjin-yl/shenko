@@ -29,6 +29,53 @@ use shenko_types::subject::{
 use crate::session_events::{COLUMNS, StoredSessionEvent, parse_row, row};
 use crate::store::{Store, checked_head, checked_head_mode, read_step, storage_error, validate_step_binding};
 
+/// Bounds on the reasoning memo: verdict count and retained reasoning text.
+/// The memo is cleared when either is exceeded.
+const REASONING_MEMO_ENTRIES: usize = 16_384;
+const REASONING_MEMO_TEXT_BYTES: usize = 8 << 20;
+
+/// What an outcome digest's chat-only reasoning resolves to.
+#[derive(Clone)]
+enum ReasoningVerdict {
+    Absent,
+    /// The reasoning equals the sealed result text, which the reader passes.
+    Sealed,
+    /// The sealed text was blank; the extracted reasoning is kept.
+    Extracted(std::sync::Arc<str>),
+}
+
+#[derive(Default)]
+pub(crate) struct ReasoningMemo {
+    verdicts: std::collections::HashMap<shenko_types::object::Digest, ReasoningVerdict>,
+    text_bytes: usize,
+}
+
+impl ReasoningMemo {
+    fn get(&self, digest: &shenko_types::object::Digest, text: &str) -> Option<Option<String>> {
+        Some(match self.verdicts.get(digest)? {
+            ReasoningVerdict::Absent => None,
+            ReasoningVerdict::Sealed => Some(text.to_owned()),
+            ReasoningVerdict::Extracted(reasoning) => Some(reasoning.to_string()),
+        })
+    }
+
+    fn insert(&mut self, digest: shenko_types::object::Digest, text: &str, reasoning: Option<&str>) {
+        let verdict = match reasoning {
+            None => ReasoningVerdict::Absent,
+            Some(reasoning) if reasoning == text => ReasoningVerdict::Sealed,
+            Some(reasoning) => ReasoningVerdict::Extracted(reasoning.into()),
+        };
+        let bytes = match &verdict { ReasoningVerdict::Extracted(reasoning) => reasoning.len(), _ => 0 };
+        if self.verdicts.len() >= REASONING_MEMO_ENTRIES || self.text_bytes + bytes > REASONING_MEMO_TEXT_BYTES {
+            self.verdicts.clear();
+            self.text_bytes = 0;
+        }
+        if bytes <= REASONING_MEMO_TEXT_BYTES && self.verdicts.insert(digest, verdict).is_none() {
+            self.text_bytes += bytes;
+        }
+    }
+}
+
 /// One read-only input projection for both durable selection and volatile
 /// native-result wakes. Its time comes from the original T2 task fact, never
 /// from the current dispatcher/restart clock.
@@ -287,6 +334,11 @@ pub struct SubjectHistoryInput {
 
 // 正常 S0 与 R0 的补写判断共用同一页；?3 是退休时恢复投递资格的原事件，?4 是页大小。
 // summary 只取完整 eligible，不经过分页 CTE，避免无界读数被 selector 的页大小截断。
+// 实时交互输入有独立优先道：仅未消费（含 ?3 恢复投递资格的原件）、未处置的
+// message/media_priority 且 created_at 不早于 ?2 当前 UTC 整秒减 3600 秒
+// （含边界）进入 priority 0；
+// 其余未处置交互与 attention/model-child 留在 priority 1；推迟与其他非交互
+// 保持原顺序在 priority 2。旧积压永不删除，只是落到较低优先道继续轮转。
 pub(super) const PENDING_INBOX_ELIGIBLE: &str = "WITH RECURSIVE
              lineage(branch_id, depth) AS (
                  SELECT h.branch_id, 0 FROM subject_branch_heads h WHERE h.agent_id=?1
@@ -327,10 +379,18 @@ pub(super) const PENDING_INBOX_ELIGIBLE: &str = "WITH RECURSIVE
                  WHERE agent_id=?1 ORDER BY created_seq DESC,intent_id DESC LIMIT 1
              ), eligible AS (
                  SELECT i.event_id, i.rowid AS queued, i.source, d.commit_seq,
-                        CASE WHEN (i.kind IN ('message','media_priority')
-                                   OR (i.kind='system_event' AND i.source IN ('subject-attention','model-child')))
-                             AND d.disposition IS NULL
-                             THEN 0 ELSE 1 END AS priority
+                        CASE
+                            WHEN i.kind IN ('message','media_priority')
+                                 AND (i.consumed=0 OR i.event_id IN (SELECT value FROM json_each(?3)))
+                                 AND d.disposition IS NULL
+                                 AND CAST(strftime('%s', i.created_at) AS INTEGER)
+                                     >= CAST(strftime('%s', ?2) AS INTEGER) - 3600
+                                THEN 0
+                            WHEN (i.kind IN ('message','media_priority')
+                                  OR (i.kind='system_event' AND i.source IN ('subject-attention','model-child')))
+                                 AND d.disposition IS NULL
+                                THEN 1
+                            ELSE 2 END AS priority
                  FROM effective_disp d CROSS JOIN inbox_events i ON i.event_id=d.event_id
              WHERE i.agent_id=?1
                AND (i.kind<>'system_event' OR i.source<>'commit-authority')
@@ -380,7 +440,7 @@ pub(super) const PENDING_INBOX_ELIGIBLE: &str = "WITH RECURSIVE
 ";
 
 pub(super) const PENDING_INBOX_PAGE_SUFFIX: &str = ", ranked AS (
-                 SELECT *, CASE WHEN priority=0 THEN
+                 SELECT *, CASE WHEN priority<=1 THEN
                      ROW_NUMBER() OVER (PARTITION BY priority,source ORDER BY queued)
                  ELSE 0 END AS source_round FROM eligible
              ), page AS (
@@ -391,7 +451,9 @@ pub(super) const PENDING_INBOX_PAGE_SUFFIX: &str = ", ranked AS (
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PendingSourceSummary {
     pub source: String,
-    /// Interactive input with no disposition yet.
+    /// Interactive input with no disposition yet, regardless of age. The
+    /// selector's one-hour freshness lane only orders selection; aged backlog
+    /// is still waiting interactive input, not a returning deferral.
     pub fresh: u64,
     /// Everything else still eligible: deferred input whose review time has
     /// come, and non-interactive events.
@@ -410,6 +472,17 @@ pub struct SubjectContextRef {
     pub window_id: EntityId,
     pub window_generation: u64,
     pub model_generation: u64,
+    /// Execution-clock revision captured when the stable projection started.
+    /// Admission compares it against the live clock inside the seal
+    /// transaction. `None` marks a plan sealed by a binary without watermarks;
+    /// those keep the legacy global commit-log equation. Not canonical fact:
+    /// it stays out of transition inputs and replication projections.
+    // Omitted when absent so plans sealed by watermark-less binaries
+    // re-serialize byte-stably: the correction path compares raw
+    // `/context/source` JSON (context_correction.rs) and a trailing
+    // `null` would read as a changed seal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_revision: Option<u64>,
 }
 
 /// The canonical runtime feedback for a rejected control result.
@@ -983,8 +1056,7 @@ impl Store {
         Ok(())
     }
 
-    /// Global mutation boundary used by S0 to detect execution-ledger changes
-    /// even when they do not append a raw session event.
+    /// Global ledger provenance for S0 and the legacy admission boundary.
     pub fn current_commit_seq(&self) -> Result<u64, ShenkoError> {
         let conn = self.ledger.conn.lock();
         let seq: i64 = conn.query_row("SELECT COALESCE(MAX(seq),0) FROM commit_log", [], |row| row.get(0))
@@ -1002,11 +1074,11 @@ impl Store {
     ) -> Result<(), ShenkoError> {
         let object = step.input_plan_ref.as_ref()
             .ok_or_else(|| ShenkoError::conflict("S0 input plan missing"))?;
-        // Only identity, wait, binding, context source/profile and events are
-        // checked here; the sealed payload is skipped, not materialized.
-        let input = crate::sealed_json::select_fields(&self.cas.read_object(&object.digest)?, &[
+        // Skip the potentially large sealed provider payload.
+        let mut input = crate::sealed_json::select_fields(&self.cas.read_object(&object.digest)?, &[
             "schema_version", "step_id", "step_no", "semantic_wait", "provider_binding",
-            "context/source", "context/profile_digest", "events",
+            "context/source", "context/profile_digest", "events", "attention",
+            "reconciliation_docket", "obligations", "context/obligation_frontier_digest",
         ])?;
         if !crate::store::admitted_input_plan_schema(
             input.get("schema_version").and_then(serde_json::Value::as_u64),
@@ -1039,27 +1111,88 @@ impl Store {
             input.pointer("/context/source").cloned()
                 .ok_or_else(|| ShenkoError::conflict("S0 context source missing"))?
         )?;
-        let source_commit_seq: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(seq),0) FROM commit_log", [], |row| row.get(0),
-        ).map_err(storage_error)?;
-        if u64::try_from(source_commit_seq).ok() != Some(context.source_commit_seq) {
-            return Err(ShenkoError::ResnapshotRequired {
-                reason: "S0 execution evidence/source commit changed".into(),
-            });
+        // Admission watermark: plans sealed by this binary carry the
+        // execution-clock revision their projection started from. Any binding
+        // changed since then is stale execution evidence; a sealed revision
+        // above the live clock is a rollback and fails closed inside the tx
+        // read. Plans from older binaries carry None and keep the legacy
+        // global commit-log equation, which is never looser.
+        match context.execution_revision {
+            Some(revision) => {
+                let (current, _) = self.context_execution_changes_tx(tx, Some(revision))?;
+                if current != revision {
+                    return Err(ShenkoError::ResnapshotRequired {
+                        reason: format!("S0 execution facts changed since projection ({revision} to {current})"),
+                    });
+                }
+            }
+            None => {
+                let source_commit_seq: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(seq),0) FROM commit_log", [], |row| row.get(0),
+                ).map_err(storage_error)?;
+                if u64::try_from(source_commit_seq).ok() != Some(context.source_commit_seq) {
+                    return Err(ShenkoError::ResnapshotRequired {
+                        reason: "S0 execution evidence/source commit changed".into(),
+                    });
+                }
+            }
         }
-        if context.scope_id != EntityId(head.branch_id.0)
-            || context.input_raw_event_ids != staged_event_ids(tx, step.step_id)?
-        {
+        if context.scope_id != EntityId(head.branch_id.0) {
+            return Err(ShenkoError::conflict("S0 staged input scope changed"));
+        }
+        let staged = staged_event_ids(tx, step.step_id)?;
+        if !staged.starts_with(&context.input_raw_event_ids) {
             return Err(ShenkoError::conflict("S0 staged input scope/set changed"));
+        }
+        if staged.len() > context.input_raw_event_ids.len() {
+            return Err(ShenkoError::ResnapshotRequired {
+                reason: "S0 staged inputs appended during projection".into(),
+            });
         }
         let records = staged_inputs(tx, step.step_id)?;
         let originals = records.iter().map(|record| {
-            let data: serde_json::Value = serde_json::from_str(&record.data)?;
-            data.get("inbox_event").cloned()
+            let mut data: serde_json::Value = serde_json::from_str(&record.data)?;
+            data.get_mut("inbox_event").map(serde_json::Value::take)
                 .ok_or_else(|| ShenkoError::conflict("staged original inbox event missing"))
         }).collect::<Result<Vec<_>, ShenkoError>>()?;
         if input.get("events").and_then(serde_json::Value::as_array) != Some(&originals) {
             return Err(ShenkoError::conflict("S0 original inbox facts changed"));
+        }
+        // These reads precede projection and can move independently of the
+        // execution clock. Compare them in the same transaction as the CAS.
+        if context.execution_revision.is_some() {
+            let current_attention = Self::current_subject_attention_conn(tx, head.agent_id)?;
+            if serde_json::to_value(&current_attention)? != input["attention"] {
+                return Err(ShenkoError::ResnapshotRequired {
+                    reason: "S0 attention decision changed during projection".into(),
+                });
+            }
+            let current_docket = Self::open_reconciliation_docket_conn(
+                tx, head.agent_id, crate::reconcile::RECONCILIATION_DOCKET_ITEMS,
+            )?;
+            if serde_json::to_value(&current_docket)? != input["reconciliation_docket"] {
+                return Err(ShenkoError::ResnapshotRequired {
+                    reason: "S0 reconciliation docket changed during projection".into(),
+                });
+            }
+            let events = originals.into_iter().map(serde_json::from_value)
+                .collect::<Result<Vec<_>, _>>()?;
+            let current_frontier = Self::subject_obligation_frontier_conn(
+                tx, head.agent_id, step.step_no,
+                &crate::subject_state::obligation_references(&events),
+                crate::subject_state::OBLIGATION_FRONTIER_ITEMS,
+            )?;
+            // The budget may shorten only the displayed page. A settlement
+            // that shortens the live page must invalidate even its last item.
+            let shown: Vec<shenko_types::subject::PendingObligation> =
+                serde_json::from_value(input["obligations"].take())?;
+            if !current_frontier.obligations.starts_with(&shown)
+                || input["context"]["obligation_frontier_digest"] != current_frontier.digest()?.0
+            {
+                return Err(ShenkoError::ResnapshotRequired {
+                    reason: "S0 obligation frontier changed during projection".into(),
+                });
+            }
         }
         let leaf = crate::subject_branches::history_leaf_conn(tx, context.scope_id)?;
         let leaf = leaf.map(u64::try_from).transpose()
@@ -1095,7 +1228,13 @@ impl Store {
             || u64::try_from(generation).ok() != Some(context.model_generation)
             || stored_profile.as_deref() != Some(profile.0.as_str())
         {
-            return Err(ShenkoError::conflict("S0 history/window/model generation changed"));
+            // Retryable: history/window/model generation moved between
+            // projection and CAS (a bare leaf append lands here). That is a
+            // stale source, not a corrupt seal; a conflict would exit the
+            // subject loop instead of letting it reproject.
+            return Err(ShenkoError::ResnapshotRequired {
+                reason: "S0 history/window/model generation changed".into(),
+            });
         }
         Ok(())
     }
@@ -1211,7 +1350,10 @@ impl Store {
     ///
     /// Fresh interactive sources share the page in rounds, oldest first within each
     /// source. A busy group feed cannot fill every slot ahead of another source.
-    /// Deferred input rotates by its last
+    /// Recent real-time interaction (unconsumed undisposed `message`/`media_priority`
+    /// with SQLite `created_at` at most 3600 whole seconds before now) takes the
+    /// first lane; older unconsumed input remains eligible in the next lane and
+    /// keeps rotating per source. Deferred input rotates by its last
     /// presentation commit, so an undecided old message cannot monopolize S0.
     /// A source pause and an explicit review time are filtered before LIMIT;
     /// their originals stay durable and become visible when the pause ends.
@@ -1276,7 +1418,7 @@ impl Store {
         let mut stmt = conn
             .prepare_cached(&format!(
                 "{PENDING_INBOX_ELIGIBLE}
-            SELECT e.source, SUM(e.priority=0), SUM(e.priority<>0), MIN(i.created_at)
+            SELECT e.source, SUM(e.priority<=1), SUM(e.priority>1), MIN(i.created_at)
             FROM eligible e JOIN inbox_events i ON i.rowid=e.queued
             GROUP BY e.source ORDER BY e.source"
             ))
@@ -1659,8 +1801,13 @@ impl Store {
             || step.model_result_ref.as_ref() != Some(&fact.model_result_ref)
             || fact.model_result_ref.digest != shenko_types::object::Digest::blake3(text.as_bytes())
         { return Ok(None); }
-        let outcome = self.recorded_model_outcome(&step)?;
-        Ok(outcome.chat_reasoning_for_result(text))
+        // The outcome binds the result digest checked above, so its digest
+        // alone decides the verdict.
+        let outcome_digest = &fact.model_outcome_ref.digest;
+        if let Some(reasoning) = self.reasoning_memo.lock().get(outcome_digest, text) { return Ok(reasoning); }
+        let reasoning = self.recorded_model_outcome(&step)?.chat_reasoning_for_result(text);
+        self.reasoning_memo.lock().insert(outcome_digest.clone(), text, reasoning.as_deref());
+        Ok(reasoning)
     }
 
     /// Append the recorded model result of a step to the branch raw history.
@@ -1882,5 +2029,79 @@ mod pending_page_plan {
         assert!(plan.iter().filter(|line| line.contains("SEARCH i ")).all(|line|
             line.contains("idx_inbox_agent (agent_id=? AND consumed=?)") || line.contains("(event_id=?)")), "{plan:#?}");
         assert!(plan.iter().any(|line| line.contains("idx_subject_event_dispositions_deferred")), "{plan:#?}");
+    }
+
+    /// The real-time lane compares UTC seconds from both SQLite datetime and
+    /// RFC3339 forms. Exactly 3600 seconds stays fresh; malformed timestamps
+    /// never qualify; a consumed row outside the restored preview is not
+    /// eligible, while a ?3-restored row keeps its delivery-ready lane.
+    #[test]
+    fn fresh_lane_handles_boundary_formats_and_unreadable_timestamps() {
+        let dir = std::env::temp_dir().join(format!(
+            "shenko-pending-fresh-{}",
+            shenko_types::ids::EntityId::new()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        drop(crate::Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap());
+        let conn = rusqlite::Connection::open(dir.join("shenko.db")).unwrap();
+        for (id, created_at, consumed) in [
+            ("fresh", "2026-12-19 07:30:00", 0),
+            ("boundary", "2026-12-19 07:00:00", 0),
+            ("aged-one-second", "2026-12-19 06:59:59", 0),
+            ("rfc3339-fresh", "2026-12-19T07:30:00+00:00", 0),
+            ("rfc3339-boundary", "2026-12-19T07:00:00Z", 0),
+            ("rfc3339-aged", "2026-12-18T08:00:00Z", 0),
+            ("invalid", "not-a-date", 0),
+            ("empty", "", 0),
+            ("consumed-fresh", "2026-12-19 07:59:59", 1),
+            ("consumed-only", "2026-12-19 07:59:59", 1),
+        ] {
+            conn.execute(
+                "INSERT INTO inbox_events
+                    (event_id,agent_id,kind,source,consumed,data,created_at)
+                 VALUES(?1,'a','message','napcat',?2,'{}',?3)",
+                rusqlite::params![id, consumed, created_at],
+            )
+            .unwrap();
+        }
+        let selected = r#"["consumed-fresh"]"#;
+        let mut stmt = conn
+            .prepare(&format!(
+                "{}{} SELECT event_id,priority FROM page",
+                super::PENDING_INBOX_ELIGIBLE,
+                super::PENDING_INBOX_PAGE_SUFFIX
+            ))
+            .unwrap();
+        let priorities: std::collections::HashMap<String, i64> = stmt
+            .query_map(
+                rusqlite::params!["a", "2026-12-19T08:00:00+00:00", selected, 32],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<(String, i64)>>>()
+            .unwrap()
+            .into_iter()
+            .collect();
+        for id in [
+            "fresh",
+            "boundary",
+            "rfc3339-fresh",
+            "rfc3339-boundary",
+            "consumed-fresh",
+        ] {
+            assert_eq!(priorities.get(id), Some(&0), "{id}: {priorities:?}");
+        }
+        for id in [
+            "aged-one-second",
+            "rfc3339-aged",
+            "invalid",
+            "empty",
+        ] {
+            assert_eq!(priorities.get(id), Some(&1), "{id}: {priorities:?}");
+        }
+        assert!(!priorities.contains_key("consumed-only"));
+        drop(stmt);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

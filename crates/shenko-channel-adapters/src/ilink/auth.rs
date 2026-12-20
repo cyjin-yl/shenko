@@ -21,7 +21,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::common::{PlatformAnswer, PlatformHttp, text_field};
+use crate::common::{PlatformAnswer, PlatformHttp, encode_url_component, text_field};
 
 use super::config::ILinkConfig;
 
@@ -152,10 +152,10 @@ impl QrLogin {
         let mut url = format!(
             "{}/ilink/bot/get_qrcode_status?qrcode={}",
             self.config.base_url(),
-            encode_query(qrcode)
+            encode_url_component(qrcode)
         );
         if let Some(code) = verify_code {
-            url.push_str(&format!("&verify_code={}", encode_query(code)));
+            url.push_str(&format!("&verify_code={}", encode_url_component(code)));
         }
         let headers = self.headers();
         let answer = self.http.get_with_headers(&url, &headers).await;
@@ -244,16 +244,3 @@ async fn restrict(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Percent-encode a query parameter.
-fn encode_query(value: &str) -> String {
-    let mut encoded = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                encoded.push(byte as char);
-            }
-            other => encoded.push_str(&format!("%{other:02X}")),
-        }
-    }
-    encoded
-}

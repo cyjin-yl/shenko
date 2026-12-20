@@ -14,6 +14,7 @@ use shenko_types::cognitive_root::{
 use shenko_types::object::{Digest, ObjectRef, SchemaRef};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use crate::cas::ContentStore;
@@ -74,7 +75,7 @@ impl CasReadPin {
         }
         let file = options.open(&path)?;
         let pin = Self { file, path };
-        lock(&pin.file, LeaseMode::Shared, u64::MAX)?;
+        lock(&pin.file, LeaseMode::Shared, u64::MAX, None)?;
         serde_json::to_writer(&pin.file, &ReadPinRecord { schema_version: 1, pin_id, objects })?;
         ensure!(pin.file.metadata()?.len() <= MAX_READ_PIN_BYTES, "reader pin exceeds its metadata bound");
         Ok(pin)
@@ -269,9 +270,13 @@ pub struct CasWriteLease {
 impl CasWriteLease {
     /// Take the shared lease. A writer waits for it: reclamation is finite.
     pub fn acquire(cas_base: &Path) -> Result<Self> {
+        Self::acquire_gated(cas_base, None)
+    }
+
+    pub(crate) fn acquire_gated(cas_base: &Path, gate: Option<&ClosureGate<'_>>) -> Result<Self> {
         let identity = shenko_types::installation::InstallationDomain::open(&cas_base.canonicalize()?)?;
         let file = lease_file(cas_base)?;
-        lock(&file, LeaseMode::Shared, u64::MAX)?;
+        lock(&file, LeaseMode::Shared, u64::MAX, gate)?;
         let lease = Self { _file: file, identity };
         lease.validate_cas(cas_base)?;
         Ok(lease)
@@ -340,7 +345,7 @@ impl CasWriteFence {
     /// instead of waiting inside a task.
     pub fn acquire(cas_base: &Path, wait_ms: u64) -> Result<Self> {
         let file = lease_file(cas_base)?;
-        lock(&file, LeaseMode::Exclusive, wait_ms)?;
+        lock(&file, LeaseMode::Exclusive, wait_ms, None)?;
         Ok(Self { _file: file })
     }
 }
@@ -382,8 +387,8 @@ enum LeaseMode {
 ///
 /// `wait_ms == u64::MAX` uses the platform's blocking operation. Finite fences
 /// use nonblocking operations and preserve the collector's refusal deadline.
-fn lock(file: &fs::File, mode: LeaseMode, wait_ms: u64) -> Result<()> {
-    if wait_ms == u64::MAX {
+fn lock(file: &fs::File, mode: LeaseMode, wait_ms: u64, gate: Option<&ClosureGate<'_>>) -> Result<()> {
+    if wait_ms == u64::MAX && gate.is_none_or(|gate| gate.cancel.is_none()) {
         loop {
             let result = match mode {
                 LeaseMode::Shared => file.lock_shared(),
@@ -396,8 +401,9 @@ fn lock(file: &fs::File, mode: LeaseMode, wait_ms: u64) -> Result<()> {
             }
         }
     }
-    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let started = Instant::now();
     loop {
+        if let Some(gate) = gate { gate.check_cancelled()?; }
         let result = match mode {
             LeaseMode::Shared => file.try_lock_shared(),
             LeaseMode::Exclusive => file.try_lock(),
@@ -411,7 +417,7 @@ fn lock(file: &fs::File, mode: LeaseMode, wait_ms: u64) -> Result<()> {
                 bail!("CAS_ROOT_LEASE_UNAVAILABLE: content store write lease: {error}");
             }
         }
-        if Instant::now() >= deadline {
+        if started.elapsed() >= Duration::from_millis(wait_ms) {
             bail!(
                 "CAS_ROOT_OWNER_BUSY: a writer holds the content store's write lease; reclamation must not race it"
             );
@@ -455,6 +461,7 @@ pub fn referenced_objects(conn: &Connection, cas: &ContentStore) -> Result<RootO
     // Their original readers authenticate the SQL binding and CAS evidence
     // through this same excluded connection; no Store opening or recovery runs.
     roots.extend(crate::local_model_health::local_model_health_roots(conn, cas)?);
+    roots.extend(crate::memory_documents::memory_document_roots(conn, cas)?);
     if let Some(local) = crate::local_installation::read_provisioning(conn, cas)? {
         roots.push(local.home_manifest_ref);
     }
@@ -641,31 +648,6 @@ pub(crate) fn object_closure_with(
     object_closure_visit(cas, roots, &mut budget, ClosureVisitOptions::default(), on_verified)
 }
 
-/// Single-pass verified closure that retains verified raw bytes for callers
-/// (such as `Store::admission_objects`) that must ship verified objects
-/// without reading and BLAKE3-hashing the closure a second time. Every object
-/// is still verified; bytes of an object in `held` are not retained.
-pub(crate) fn object_closure_with_bytes(
-    cas: &ContentStore,
-    roots: Vec<ObjectRef>,
-    bytes_out: &mut HashMap<Digest, Vec<u8>>,
-    held: &HashSet<Digest>,
-    on_verified: impl FnMut(&ObjectRef, bool),
-) -> RootObjects {
-    let mut budget = ClosureBudget::default();
-    object_closure_visit(
-        cas,
-        roots,
-        &mut budget,
-        ClosureVisitOptions {
-            bytes_out: Some(bytes_out),
-            bytes_held: Some(held),
-            ..Default::default()
-        },
-        on_verified,
-    )
-}
-
 /// Rebuild a frozen inventory without promoting a later-arriving bare digest
 /// hint into an old snapshot. Typed ObjectRefs and schema-required children
 /// still traverse and verify normally, even when absent from this inventory.
@@ -690,6 +672,7 @@ pub(crate) fn object_closure_with_inventory_verified(
     roots: Vec<ObjectRef>,
     inventory: &BTreeSet<Digest>,
     verified_out: &mut HashMap<Digest, (u64, u8)>,
+    optional_out: &mut HashSet<Digest>,
     on_verified: impl FnMut(&ObjectRef, bool),
 ) -> RootObjects {
     object_closure_visit(
@@ -699,6 +682,33 @@ pub(crate) fn object_closure_with_inventory_verified(
         ClosureVisitOptions {
             optional_inventory: Some(inventory),
             verified_out: Some(verified_out),
+            optional_out: Some(optional_out),
+            ..Default::default()
+        },
+        on_verified,
+    )
+}
+
+/// The verified closure of these roots, retaining each verified object's
+/// `(bytes, expansion)` pair and every optional bare hint it traversed.
+/// An allowlist freezes which of those hints a scope proved: a publication
+/// that arrives after the seal cannot grow an already frozen scope.
+pub(crate) fn object_closure_verified(
+    cas: &ContentStore,
+    roots: Vec<ObjectRef>,
+    optional_inventory: Option<&BTreeSet<Digest>>,
+    verified_out: &mut HashMap<Digest, (u64, u8)>,
+    optional_out: &mut HashSet<Digest>,
+    on_verified: impl FnMut(&ObjectRef, bool),
+) -> RootObjects {
+    object_closure_visit(
+        cas,
+        roots,
+        &mut ClosureBudget::default(),
+        ClosureVisitOptions {
+            optional_inventory,
+            verified_out: Some(verified_out),
+            optional_out: Some(optional_out),
             ..Default::default()
         },
         on_verified,
@@ -713,9 +723,11 @@ pub(crate) fn object_closure_with_limits(
     roots: Vec<ObjectRef>,
     max_objects: usize,
     max_bytes: u64,
+    gate: ClosureGate<'_>,
     on_verified: impl FnMut(&ObjectRef, bool),
 ) -> Result<RootObjects> {
     let mut budget = ClosureBudget {
+        gate,
         limits: if max_objects == usize::MAX && max_bytes == u64::MAX { None } else { Some((max_objects, max_bytes)) },
         ..Default::default()
     };
@@ -727,6 +739,7 @@ pub(crate) fn object_closure_with_limits(
         on_verified,
     );
     if let Some(error) = budget.error { bail!(error); }
+    if let Some(stop) = budget.stopped { bail!(stop.message()); }
     Ok(closure)
 }
 
@@ -775,15 +788,17 @@ pub(crate) fn object_closure_increment_with_limits(
 }
 
 #[derive(Default)]
-struct ClosureBudget {
+struct ClosureBudget<'g> {
+    gate: ClosureGate<'g>,
     limits: Option<(usize, u64)>,
     objects: BTreeMap<Digest, u64>,
     typed_objects: BTreeSet<shenko_types::native_evidence::NativeEvidenceObjectIdentity>,
     bytes: u64,
     error: Option<&'static str>,
+    stopped: Option<ClosureStop>,
 }
 
-impl ClosureBudget {
+impl ClosureBudget<'_> {
     fn admit_typed(&mut self, object: &ObjectRef) -> bool {
         let Some((max_objects, _)) = self.limits else { return true; };
         let identity = shenko_types::native_evidence::NativeEvidenceObjectIdentity::from(object);
@@ -823,22 +838,134 @@ impl ClosureBudget {
 
 }
 
+/// Why a closure traversal stopped before exhausting its queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClosureStop {
+    /// The caller's cancellation predicate fired during traversal.
+    Cancelled,
+    /// The per-traversal wall-clock budget elapsed.
+    WallClockBudget,
+}
+
+impl ClosureStop {
+    fn message(self) -> &'static str {
+        match self {
+            ClosureStop::Cancelled => "CAS closure cancelled before completion",
+            ClosureStop::WallClockBudget => "CAS closure wall-clock budget exceeded",
+        }
+    }
+}
+
+/// An optional stop condition checked between objects and streaming reads.
+/// [`ClosureGate::default`] is the historical unbounded traversal:
+/// no predicate, no budget, identical behavior.
+#[derive(Clone, Copy, Default)]
+pub struct ClosureGate<'g> {
+    cancel: Option<&'g (dyn Fn() -> bool + 'g)>,
+    order_fence: Option<&'g parking_lot::Mutex<()>>,
+    /// Wall-clock budget for one traversal, measured from when that traversal
+    /// starts; every traversal of the same gate gets a fresh window.
+    budget: Option<Duration>,
+}
+
+impl<'g> ClosureGate<'g> {
+    /// `cancel` is polled during traversal; `budget` bounds one traversal's
+    /// wall-clock duration. Both are optional.
+    pub fn new(cancel: Option<&'g (dyn Fn() -> bool + 'g)>, budget: Option<Duration>) -> Self {
+        Self { cancel, budget, order_fence: None }
+    }
+
+    /// Serialize durable order allocation with a runtime's retirement fence.
+    /// The lease ends with the SQL transaction, before the long CAS traversal.
+    pub fn with_order_fence(mut self, fence: &'g parking_lot::Mutex<()>) -> Self {
+        self.order_fence = Some(fence);
+        self
+    }
+
+    pub(crate) fn reserve_order(&self) -> Option<parking_lot::MutexGuard<'_, ()>> {
+        self.order_fence.map(|fence| fence.lock())
+    }
+
+    pub(crate) fn check_cancelled(&self) -> Result<()> {
+        if self.cancel.is_some_and(|cancel| cancel()) { bail!(ClosureStop::Cancelled.message()); }
+        Ok(())
+    }
+
+    fn stopped(&self, started: Instant) -> Option<ClosureStop> {
+        if self.cancel.is_some_and(|cancel| cancel()) {
+            return Some(ClosureStop::Cancelled);
+        }
+        if self.budget.is_some_and(|budget| started.elapsed() >= budget) {
+            return Some(ClosureStop::WallClockBudget);
+        }
+        None
+    }
+}
+
+// Hash below the parser's buffer. Serde asks for single bytes and may stop
+// at the first syntax error. Only a complete, successful read proves custody.
+struct ClosureReader<'g> {
+    file: fs::File,
+    hash: blake3::Hasher,
+    bytes: u64,
+    gate: ClosureGate<'g>,
+    started: Instant,
+    stopped: Option<ClosureStop>,
+    failed: bool,
+}
+
+impl Read for ClosureReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(stop) = self.gate.stopped(self.started) {
+            self.stopped = Some(stop);
+            return Err(io::Error::other(stop.message()));
+        }
+        let n = self.file.read(buf).inspect_err(|error| {
+            self.failed |= error.kind() != io::ErrorKind::Interrupted;
+        })?;
+        self.hash.update(&buf[..n]);
+        self.bytes += n as u64;
+        Ok(n)
+    }
+}
+
+fn stream_object(
+    cas: &ContentStore, object: &ObjectRef, budget: &mut ClosureBudget<'_>, started: Instant,
+    scan: Option<(&mut Vec<ObjectRef>, &mut Vec<Digest>)>,
+) -> bool {
+    let Ok(file) = cas.open_retained_object(&object.digest) else { return false; };
+    let mut reader = ClosureReader {
+        file, hash: blake3::Hasher::new(), bytes: 0, gate: budget.gate, started,
+        stopped: None, failed: false,
+    };
+    if let Some((nested, external)) = scan {
+        let capacity = object.bytes.clamp(1, 64 * 1024) as usize;
+        // Read-ahead has already been hashed, so drain only the underlying
+        // unread suffix. A syntax error rolls back references, never bytes.
+        crate::cognition::collect_references_from_json_stream(
+            BufReader::with_capacity(capacity, &mut reader), nested, external,
+        );
+    }
+    let complete = !reader.failed && reader.stopped.is_none()
+        && io::copy(&mut reader, &mut io::sink()).is_ok();
+    budget.stopped = reader.stopped;
+    complete && reader.bytes == object.bytes
+        && object.digest.0.strip_prefix("blake3:") == Some(reader.hash.finalize().to_hex().as_str())
+}
+
 #[derive(Default)]
 struct ClosureVisitOptions<'a> {
     predecessors: Option<&'a BTreeSet<shenko_types::native_evidence::NativeEvidenceObjectIdentity>>,
     exact_aliases: bool,
     optional_inventory: Option<&'a BTreeSet<Digest>>,
+    optional_out: Option<&'a mut HashSet<Digest>>,
     verified_out: Option<&'a mut HashMap<Digest, (u64, u8)>>,
-    bytes_out: Option<&'a mut HashMap<Digest, Vec<u8>>>,
-    /// Objects whose bytes the caller already has elsewhere: still verified,
-    /// never retained in `bytes_out`.
-    bytes_held: Option<&'a HashSet<Digest>>,
 }
 
 fn object_closure_visit(
     cas: &ContentStore,
     roots: Vec<ObjectRef>,
-    budget: &mut ClosureBudget,
+    budget: &mut ClosureBudget<'_>,
     options: ClosureVisitOptions<'_>,
     mut on_verified: impl FnMut(&ObjectRef, bool),
 ) -> RootObjects {
@@ -846,13 +973,12 @@ fn object_closure_visit(
         predecessors,
         exact_aliases,
         optional_inventory,
+        mut optional_out,
         verified_out,
-        mut bytes_out,
-        bytes_held,
     } = options;
-    let held = |digest: &Digest| bytes_held.is_some_and(|held| held.contains(digest));
     let mut out = RootObjects::default();
     if !exact_aliases && !budget.queue(roots.len()) { return out; }
+    let started = Instant::now();
     // A later declared schema can reveal more roots than an earlier opaque
     // or generic JSON alias. Cache integrity and expansion authority separately.
     let mut verified: HashMap<Digest, (u64, u8)> = HashMap::new();
@@ -860,6 +986,10 @@ fn object_closure_visit(
     let mut seen_bare: HashSet<Digest> = HashSet::new();
     let mut queue: VecDeque<ObjectRef> = roots.into_iter().collect();
     while let Some(object) = queue.pop_front() {
+        if let Some(stop) = budget.gate.stopped(started) {
+            budget.stopped = Some(stop);
+            break;
+        }
         if exact_aliases {
             let identity = shenko_types::native_evidence::NativeEvidenceObjectIdentity::from(&object);
             if predecessors.is_some_and(|base| base.contains(&identity))
@@ -891,35 +1021,40 @@ fn object_closure_visit(
             continue;
         }
         if expansion == 0 {
-            if let Some(retained) = bytes_out.as_deref_mut().filter(|_| !held(&object.digest)) {
-                let bytes = match cas.read_object(&object.digest) {
-                    Ok(bytes) if bytes.len() as u64 == object.bytes
-                        && Digest::blake3(&bytes) == object.digest => bytes,
-                    _ => {
-                        out.missing.insert(object.digest);
-                        continue;
-                    }
-                };
-                retained.entry(object.digest.clone()).or_insert(bytes);
+            // Opaque artifacts may be large: verify through the existing
+            // streaming reader instead of allocating their full contents.
+            let valid = if budget.gate.cancel.is_none() && budget.gate.budget.is_none() {
+                cas.verified_object_path(&object).is_ok()
             } else {
-                // Opaque artifacts may be large: verify through the existing
-                // streaming reader instead of allocating their full contents.
-                if cas.verified_object_path(&object).is_err() {
-                    out.missing.insert(object.digest);
-                    continue;
-                }
+                stream_object(cas, &object, budget, started, None)
+            };
+            if !valid {
+                if budget.stopped.is_some() { break; }
+                out.missing.insert(object.digest);
+                continue;
             }
             on_verified(&object, false);
             out.digests.insert(object.digest.clone());
             verified.insert(object.digest, (object.bytes, 0));
             continue;
         }
-        let bytes = match cas.read_object(&object.digest) {
-            Ok(bytes) if bytes.len() as u64 == object.bytes
-                && Digest::blake3(&bytes) == object.digest => bytes,
-            _ => {
+        let mut nested = Vec::new();
+        let mut external = Vec::new();
+        let bytes = if expansion == 1 {
+            if !stream_object(cas, &object, budget, started, Some((&mut nested, &mut external))) {
+                if budget.stopped.is_some() { break; }
                 out.missing.insert(object.digest);
                 continue;
+            }
+            Vec::new()
+        } else {
+            match cas.read_object(&object.digest) {
+                Ok(bytes) if bytes.len() as u64 == object.bytes
+                    && Digest::blake3(&bytes) == object.digest => bytes,
+                _ => {
+                    out.missing.insert(object.digest);
+                    continue;
+                }
             }
         };
         if expansion == 1 {
@@ -932,9 +1067,6 @@ fn object_closure_visit(
             let already_json = if exact_aliases { entry.1 & 1 != 0 } else { entry.1 != 0 };
             entry.1 |= 1;
             if !already_json {
-                let mut nested: Vec<ObjectRef> = Vec::new();
-                let mut external: Vec<Digest> = Vec::new();
-                crate::cognition::collect_references_from_json_slice(&bytes, &mut nested, &mut external);
                 if dedup_queue {
                     for child in nested {
                         let child_exp = expansion_of(&child);
@@ -953,6 +1085,9 @@ fn object_closure_visit(
                             continue;
                         }
                         if let Some(child) = bare_object(cas, &digest) {
+                            if let Some(out) = optional_out.as_deref_mut() {
+                                out.insert(digest.clone());
+                            }
                             queue.push_back(child);
                         }
                     }
@@ -963,13 +1098,13 @@ fn object_closure_visit(
                             continue;
                         }
                         if let Some(child) = bare_object(cas, &digest) {
+                            if let Some(out) = optional_out.as_deref_mut() {
+                                out.insert(digest.clone());
+                            }
                             queue.push_back(child);
                         }
                     }
                 }
-            }
-            if let Some(retained) = bytes_out.as_deref_mut().filter(|_| !held(&object.digest)) {
-                retained.entry(object.digest).or_insert(bytes);
             }
             continue;
         }
@@ -983,9 +1118,6 @@ fn object_closure_visit(
         out.digests.insert(object.digest.clone());
         let entry = verified.entry(object.digest.clone()).or_insert((object.bytes, 0));
         entry.1 |= expansion;
-        if let Some(retained) = bytes_out.as_deref_mut().filter(|_| !held(&object.digest)) {
-            retained.entry(object.digest.clone()).or_insert(bytes);
-        }
         if expansion == 2 {
             match serde_json::from_value::<CognitiveRootContent>(json) {
                 Ok(content) if content.validate().is_ok() => {
@@ -1039,6 +1171,8 @@ fn object_closure_visit(
             queue.extend(json_object_references(&json));
         }
     }
+    // A final slow object (or an empty queue) must not escape the deadline.
+    if budget.stopped.is_none() { budget.stopped = budget.gate.stopped(started); }
     if let Some(dest) = verified_out {
         *dest = verified;
     }

@@ -19,6 +19,7 @@ use shenko_types::error::ShenkoError;
 use shenko_types::ids::{BranchId, EntityId};
 use shenko_types::inbox::{DND_ENDED_KIND, INTERRUPTION_PAGE_SIZE, SUBJECT_ATTENTION_SOURCE, InboxEvent, InboxEventKind};
 use shenko_types::subject::{AttentionPolicy, AttentionState, PendingObligation, StepDecision, SubjectBranchHead, SubjectStep, PolicyKind, ObligationTerminalChange, ObligationTerminalOutcome, ObligationTerminalReceipt, ObligationTerminalState};
+use shenko_types::task::TaskResult;
 use shenko_types::{commit::CommitRef, output::OutputAction};
 use std::collections::HashSet;
 
@@ -260,6 +261,39 @@ pub struct ObligationFrontier {
     pub obligations: Vec<PendingObligation>,
 }
 
+impl ObligationFrontier {
+    /// Bind the bounded page before the prompt budget removes any tail items.
+    pub fn digest(&self) -> Result<shenko_types::object::Digest, ShenkoError> {
+        Ok(shenko_types::object::Digest::blake3(&serde_json::to_vec(&(
+            self.total_open, self.rotation_start, &self.obligations,
+        ))?))
+    }
+}
+
+/// Default bounded page for the obligation frontier sealed into S0. The seal's
+/// admission check re-reads through the same constant so projection and CAS
+/// compare the identical page.
+pub const OBLIGATION_FRONTIER_ITEMS: usize = 12;
+
+/// Structured references only affect presentation of already-owned facts.
+/// They neither execute an action nor grant authority. Native task results
+/// have already been authenticated against T2 by stage_input above.
+pub fn obligation_references(events: &[InboxEvent]) -> Vec<EntityId> {
+    let mut ids = Vec::new();
+    for event in events {
+        let id = match (&event.kind, event.source.as_str()) {
+            (InboxEventKind::SelfWake, shenko_types::inbox::SUBJECT_WAKE_SOURCE) =>
+                event.payload.get("obligation_id").cloned(),
+            (InboxEventKind::TaskResult, "native-child") => serde_json::from_value::<TaskResult>(event.payload.clone()).ok()
+                .and_then(|result| result.result).and_then(|result| result.get("obligation_id").cloned()),
+            _ => None,
+        };
+        if let Some(id) = id.and_then(|id| serde_json::from_value::<EntityId>(id).ok())
+            && !ids.contains(&id) { ids.push(id); }
+    }
+    ids
+}
+
 type ObligationRow = (ObligationCursor, PendingObligation);
 
 fn obligation_rows(conn: &rusqlite::Connection, suffix: &str, params: impl rusqlite::Params)
@@ -291,12 +325,41 @@ impl Store {
         since: Option<u64>,
     ) -> Result<(u64, Vec<String>), ShenkoError> {
         let conn = self.ledger.conn.lock();
+        Self::execution_changes(&conn, since, false)
+    }
+
+    /// Admission-grade watermark read for the seal's CAS transaction, where
+    /// locking the connection directly would deadlock. Unlike the cache read,
+    /// a sealed watermark ABOVE the live clock fails closed: the execution
+    /// facts regressed (for example the database was restored from an older
+    /// copy), so the seal cannot be trusted to describe current facts.
+    pub fn context_execution_changes_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        since: Option<u64>,
+    ) -> Result<(u64, Vec<String>), ShenkoError> {
+        Self::execution_changes(tx, since, true)
+    }
+
+    fn execution_changes(
+        conn: &rusqlite::Connection,
+        since: Option<u64>,
+        fail_closed_on_rollback: bool,
+    ) -> Result<(u64, Vec<String>), ShenkoError> {
         let revision: u64 = conn.query_row(
             "SELECT revision FROM context_execution_clock WHERE singleton=1", [], |row| row.get(0),
         ).map_err(storage)?;
-        let Some(since) = since.filter(|since| *since <= revision) else {
+        let Some(since) = since.filter(|since| *since != revision) else {
             return Ok((revision, Vec::new()));
         };
+        if since > revision {
+            if fail_closed_on_rollback {
+                return Err(ShenkoError::ResnapshotRequired {
+                    reason: format!("execution clock rolled back below sealed watermark {since} (current {revision})"),
+                });
+            }
+            return Ok((revision, Vec::new()));
+        }
         let mut statement = conn.prepare(
             "SELECT binding_id FROM context_execution_revisions WHERE revision>?1 AND revision<=?2 ORDER BY revision,binding_id"
         ).map_err(storage)?;
@@ -439,24 +502,34 @@ impl Store {
     /// Every body stays intact in storage and available through keyset reads.
     pub fn subject_obligation_frontier(&self, agent_id: EntityId, turn: u64,
         preferred: &[EntityId], limit: usize) -> Result<ObligationFrontier, ShenkoError> {
-        let limit = limit.clamp(1, 50);
         let conn = self.ledger.conn.lock();
+        Self::subject_obligation_frontier_conn(&conn, agent_id, turn, preferred, limit)
+    }
+
+    /// Readable from an open transaction so the S0 seal can re-compare the
+    /// frontier without deadlocking on the connection.
+    pub(crate) fn subject_obligation_frontier_conn(
+        conn: &rusqlite::Connection,
+        agent_id: EntityId,
+        turn: u64,
+        preferred: &[EntityId], limit: usize) -> Result<ObligationFrontier, ShenkoError> {
+        let limit = limit.clamp(1, 50);
         let total_open: u64 = conn.query_row("SELECT COUNT(*) FROM subject_obligations WHERE agent_id=?1 AND state='open'",
             [agent_id.to_string()], |row| row.get(0)).map_err(storage)?;
         let rotation_start = if total_open == 0 { 0 } else { turn % total_open };
         let mut obligations = Vec::new();
         let mut seen = HashSet::new();
         for id in preferred.iter().take((limit / 4).max(1)) {
-            if let Some((owner, body, state)) = read_obligation(&conn, *id)?
+            if let Some((owner, body, state)) = read_obligation(conn, *id)?
                 && owner == agent_id && state == "open" && seen.insert(*id) {
                 obligations.push(body);
             }
         }
-        let mut rows = obligation_rows(&conn,
+        let mut rows = obligation_rows(conn,
             "WHERE agent_id=?1 AND state='open' ORDER BY created_seq,obligation_id LIMIT ?2 OFFSET ?3",
             params![agent_id.to_string(), limit as i64, rotation_start])?;
         if rows.len() < limit && rotation_start > 0 {
-            rows.extend(obligation_rows(&conn,
+            rows.extend(obligation_rows(conn,
                 "WHERE agent_id=?1 AND state='open' ORDER BY created_seq,obligation_id LIMIT ?2",
                 params![agent_id.to_string(), (limit - rows.len()) as i64])?);
         }
@@ -474,6 +547,15 @@ impl Store {
         agent_id: EntityId,
     ) -> Result<Option<AttentionPolicy>, ShenkoError> {
         let conn = self.ledger.conn.lock();
+        Self::current_subject_attention_conn(&conn, agent_id)
+    }
+
+    /// Readable from an open transaction so the S0 seal can re-compare the
+    /// attention decision without deadlocking on the connection.
+    pub(crate) fn current_subject_attention_conn(
+        conn: &rusqlite::Connection,
+        agent_id: EntityId,
+    ) -> Result<Option<AttentionPolicy>, ShenkoError> {
         let row: Option<CurrentAttentionRow> = conn
             .query_row(
                 "SELECT intent_id,step_id,state,sources,review_after,reason,phase,tasks,penetration
@@ -929,9 +1011,8 @@ impl Store {
                 .context("obligation creation step is absent")?;
             let creator: SubjectStep = serde_json::from_str(creator_row.value("data").context("creation step body missing")?)?;
             let decision_ref: ObjectRef = serde_json::from_str(row.value("decision_ref").context("creation decision missing")?)?;
-            ensure!(creator.state == SubjectStepState::Committed
-                && creator.step_id.to_string() == creator_row.key
-                && creator.commit_ref.context("creation commit missing")?.seq.0.to_string() == row.value("created_seq").unwrap_or_default(),
+            validate_obligation_step(creator_row, &creator)?;
+            ensure!(creator.commit_ref.context("creation commit missing")?.seq.0.to_string() == row.value("created_seq").unwrap_or_default(),
                 "obligation creation provenance differs from its committed step");
             let original = self.obligation_object_bytes(&decision_ref)?;
             let decision: StepDecision = if creator.decision_ref.as_ref() == Some(&decision_ref) {
@@ -976,14 +1057,13 @@ impl Store {
         // A recovery fork continues the same subject. An obligation created
         // before the fork stays the subject's own, and S1 settles it on the
         // child; "earlier" is therefore a position on the step's lineage.
-        let mut forks: HashMap<String, (String, u64)> = HashMap::new();
-        for row in rows.iter().filter(|row| row.table == "subject_branch_forks") {
-            let fork: crate::subject_branches::SubjectBranchFork =
-                serde_json::from_str(row.value("data").context("fork receipt missing")?)?;
-            ensure!(fork.branch_id.0.to_string() == row.key, "fork receipt names another branch");
-            forks.insert(row.key.clone(),
-                (fork.parent_head.branch_id.0.to_string(), fork.parent_head.committed_step_no));
-        }
+        let forks = if rows.iter().any(|row| row.table == "subject_branch_forks") {
+            crate::subject_branches::validate_branch_ancestry(rows)?.forks
+        } else {
+            HashMap::new()
+        };
+        // Many settlements can share a frozen prefix in this transaction.
+        let mut checked_forks = HashSet::new();
         let mut applied: HashMap<String, (ObligationTerminalState, BranchId, u64)> = HashMap::new();
         let mut rejected = Vec::new();
         let mut bound_intents = HashSet::new();
@@ -1026,6 +1106,7 @@ impl Store {
             }
             let requests = obligation_requests(&decision)?;
             if requests.is_empty() { continue; }
+            validate_obligation_step(step_row, &step)?;
             // Which decision schemas this build still admits is decided in
             // one place (`ADMITTED_DECISION_SCHEMA_VERSIONS`): a reader that
             // pins one version silently refuses every obligation the subject
@@ -1037,7 +1118,6 @@ impl Store {
             ensure!(crate::channel::ADMITTED_DECISION_SCHEMA_VERSIONS.contains(&decision.schema_version)
                 && decision.output.schema_version == crate::channel::output_schema_for(&decision.input_plan_ref)
                 && decision.step_id == step.step_id && decision.output.step_id == step.step_id
-                && step.step_id.to_string() == step_row.key
                 && decision.output.raw_ref == step.model_result_ref.clone().context("terminal step result missing")?
                 && decision.model_result_ref == step.model_result_ref
                 && Some(&decision.input_plan_ref) == step.input_plan_ref.as_ref(),
@@ -1051,7 +1131,8 @@ impl Store {
                 let target = change.obligation_id.to_string();
                 let projection = projections.get(target.as_str()).context("terminal policy has no obligation projection")?;
                 let (body, creator) = bodies.get(target.as_str()).context("terminal target has no creation body")?;
-                ensure!(lineage_precedes(&forks, (&creator.branch_id, creator.step_no), (&step.branch_id, step.step_no))?,
+                ensure!(lineage_precedes(&forks, &steps, &mut checked_forks,
+                    (&creator.branch_id, creator.step_no), (&step.branch_id, step.step_no))?,
                     "terminal target is not an earlier obligation of this subject");
                 let snapshot = sealed.iter().find(|item| item.obligation_id == change.obligation_id)
                     .context("terminal target is absent from its actual S0")?;
@@ -1095,7 +1176,8 @@ impl Store {
         for (id, state, branch, step_no) in rejected {
             let (applied_state, applied_branch, applied_step) = applied.get(&id)
                 .context("rejected terminal request lacks the earlier applied terminal fact")?;
-            ensure!(*applied_state == state && lineage_precedes(&forks, (applied_branch, *applied_step), (&branch, step_no))?,
+            ensure!(*applied_state == state && lineage_precedes(&forks, &steps, &mut checked_forks,
+                (applied_branch, *applied_step), (&branch, step_no))?,
                 "rejected terminal request lacks the earlier applied terminal fact");
         }
         for intent in intents.values().filter(|intent| intent.value("contract") == Some(OBLIGATION_TERMINAL_CONTRACT)
@@ -1119,23 +1201,36 @@ impl Store {
     }
 }
 
+fn validate_obligation_step(row: &crate::cognition_archive::CognitionRow, step: &SubjectStep) -> anyhow::Result<()> {
+    crate::subject_branches::validate_step_identity(row, step)?;
+    anyhow::ensure!(step.state == shenko_types::subject::SubjectStepState::Committed
+        && row.value("state") == Some("committed")
+        && row.value("step_no").and_then(|value| value.parse::<u64>().ok()) == Some(step.step_no),
+        "obligation step position or committed state differs from its row");
+    Ok(())
+}
+
 /// Whether `earlier` lies before `later` on `later`'s branch lineage: on the
 /// same branch at a lower step, or on an ancestor branch at or before the
-/// step that branch was forked at. `forks` maps a child branch to its parent
-/// and the parent's committed step at the fork, as `branch_lineage` reads them.
+/// step that branch was forked at.
 fn lineage_precedes(
-    forks: &std::collections::HashMap<String, (String, u64)>,
+    forks: &std::collections::HashMap<EntityId, crate::subject_branches::SubjectBranchFork>,
+    steps: &std::collections::HashMap<&str, &crate::cognition_archive::CognitionRow>,
+    checked_forks: &mut HashSet<EntityId>,
     earlier: (&BranchId, u64),
     later: (&BranchId, u64),
 ) -> anyhow::Result<bool> {
-    let target = earlier.0.0.to_string();
-    let mut branch = later.0.0.to_string();
+    let target = EntityId(earlier.0.0);
+    let mut branch = EntityId(later.0.0);
     if branch == target { return Ok(earlier.1 < later.1); }
     let mut visited = HashSet::new();
-    while let Some((parent, forked_at)) = forks.get(&branch) {
-        anyhow::ensure!(visited.insert(branch.clone()), "cyclic subject branch ancestry");
-        if *parent == target { return Ok(earlier.1 <= *forked_at); }
-        branch = parent.clone();
+    while let Some(fork) = forks.get(&branch) {
+        anyhow::ensure!(visited.insert(branch), "cyclic subject branch ancestry");
+        if checked_forks.insert(branch) {
+            fork.validate_steps(steps)?;
+        }
+        branch = EntityId(fork.parent_head.branch_id.0);
+        if branch == target { return Ok(earlier.1 <= fork.parent_head.committed_step_no); }
     }
     Ok(false)
 }

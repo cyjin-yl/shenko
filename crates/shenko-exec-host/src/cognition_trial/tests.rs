@@ -766,7 +766,7 @@ async fn a_timed_out_judge_retains_its_original_late_result_after_drain() -> Res
         "cognition-late-judge-raw-output", 1)?.object;
     let output = ParsedOutput { direct_input_ids: Vec::new(), schema_version: 1, step_id: EntityId::new(), raw_ref,
         text: text.into(), controls: Vec::new() };
-    let sample_ref = seal_trial_object(&store, &serde_json::json!({
+    let sample_ref = seal_cognition_json(&store, &serde_json::json!({
         "scope": "synthetic parsed output for broker-lifetime proof; no subject trial",
         "output": output,
     }), "cognition-late-judge-probe")?;

@@ -32,7 +32,9 @@ impl Store {
             let mut stmt = conn.prepare(
                 "SELECT m.entry_id FROM memory_entries m LEFT JOIN memory_git_ack p
                  ON p.entry_id=m.entry_id AND p.projected_revision=m.record_revision
+                 LEFT JOIN memory_document_migrations j ON j.entry_id=m.entry_id
                  WHERE m.agent_id=?1 AND (?2 IS NULL OR m.entry_id>?2)
+                   AND (j.state IS NULL OR j.state<>'migrated')
                    AND (p.entry_id IS NULL OR (p.state='failed'
                         AND p.last_attempt_ms + MIN(p.attempts,60)*1000<=?3))
                  ORDER BY m.entry_id LIMIT ?4") .map_err(db)?;

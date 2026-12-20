@@ -56,7 +56,7 @@ pub fn inbox_backlog_text(
         "[待处理输入] 截至 {at}（UTC），按选入规则仍在等你的输入共 {total} 条（含本轮可能选入的）："
     );
     for source in sources.iter().take(MAX_LISTED_SOURCES) {
-        text.push_str(&format!("\n- {}：新 {} 条", source.source, source.fresh));
+        text.push_str(&format!("\n- {}：交互 {} 条", source.source, source.fresh));
         if source.returning > 0 {
             text.push_str(&format!("，推迟后到期或非对话事件 {} 条", source.returning));
         }
@@ -131,15 +131,34 @@ mod tests {
         assert!(text.contains("共 4463 条"), "{text}");
         assert!(
             text.contains(
-                "napcat：新 3753 条，推迟后到期或非对话事件 708 条；最早一条已等 约 38 小时"
+                "napcat：交互 3753 条，推迟后到期或非对话事件 708 条；最早一条已等 约 38 小时"
             ),
             "{text}"
         );
         assert!(
-            text.contains("web_ui：新 2 条；最早一条已等 14 分钟"),
+            text.contains("web_ui：交互 2 条；最早一条已等 14 分钟"),
             "{text}"
         );
         assert!(text.contains("没有被丢弃"), "{text}");
         assert!(super::inbox_backlog_text(now, &[]).contains("没有其他输入在等你"));
+    }
+
+    #[test]
+    fn backlog_does_not_describe_aged_interactive_backlog_as_new() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-19T12:00:00Z")
+            .unwrap()
+            .to_utc();
+        let waiting = [shenko_store::PendingSourceSummary {
+            source: "qqofficial".into(),
+            fresh: 72,
+            returning: 0,
+            oldest_created_at: "2026-12-04 11:59:00".into(),
+        }];
+        let text = super::inbox_backlog_text(now, &waiting);
+        assert!(
+            text.contains("qqofficial：交互 72 条；最早一条已等 约 15 天"),
+            "{text}"
+        );
+        assert!(!text.contains("新 72 条"), "{text}");
     }
 }

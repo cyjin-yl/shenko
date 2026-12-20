@@ -207,7 +207,7 @@ impl Adapters {
         let mut feishu = None;
 
         if let Some(config) = deps.qq.clone() {
-            let http = PlatformHttp::new()?;
+            let http = PlatformHttp::single_attempt(Duration::from_secs(60))?;
             let account = config.account_scope();
             let health = HealthState::new(ChannelHealth::new(
                 QQ_OFFICIAL_CHANNEL_ID,
@@ -220,13 +220,15 @@ impl Adapters {
                 Duration::from_secs(config.reply_window_seconds),
             );
             let api = QqOfficialApi::new(config.clone(), http);
+            let ledger = open_ledger(&deps.data_dir, QQ_OFFICIAL_CHANNEL_ID, &account)?;
+            ledger.index_reply_targets()?;
             let plugin = Arc::new(QqOfficialChannel::new(
                 config.clone(),
                 api.clone(),
                 health.clone(),
                 replies.clone(),
+                ledger.clone(),
             ));
-            let ledger = open_ledger(&deps.data_dir, QQ_OFFICIAL_CHANNEL_ID, &account)?;
             observations.push(AdapterObservation {
                 channel: QQ_OFFICIAL_CHANNEL_ID.to_string(),
                 account: account.clone(),

@@ -19,8 +19,9 @@
 use anyhow::{Context as _, Result, ensure};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use shenko_types::channel::{ChannelDispatch, ChannelReceipt};
+use shenko_types::channel::{ChannelDispatch, ChannelReceipt, UnknownChannelResponse};
 use shenko_types::commit::CommitRef;
+use shenko_types::evidence::ObservationLevel;
 use shenko_types::ids::{ControllerEpoch, EntityId, LedgerSeq, RecordRevision, TaskRevision};
 use shenko_types::object::{ArtifactRef, Digest, ObjectRef, SchemaRef, VersionedRef};
 use shenko_types::operation::{
@@ -688,28 +689,36 @@ impl Store {
         armed: &ArmedPublication,
         receipt: &ChannelReceipt,
     ) -> Result<()> {
-        let outcome = if receipt.accepted {
-            OperationOutcome::Succeeded
+        let (outcome, effect, level) = if receipt.accepted {
+            (OperationOutcome::Succeeded, EffectStatus::Complete, ObservationLevel::ProviderAccepted)
         } else {
-            OperationOutcome::Failed
+            // A refusal proves the request reached the transport, never acceptance.
+            (OperationOutcome::Failed, EffectStatus::None, ObservationLevel::TransportWritten)
         };
-        let effect = if receipt.accepted {
-            EffectStatus::Complete
-        } else {
-            EffectStatus::None
-        };
-        let evidence = self.publication_evidence(armed, receipt, Some(outcome), Some(effect))?;
-        self.record_external_evidence(
-            armed.operation_id,
-            armed.attempt_id,
-            evidence,
-            Some(outcome),
-            effect,
-        )?;
-        Ok(())
+        self.record_publication_evidence(armed, receipt, Some(level), Some(outcome), effect)
     }
 
-    /// E1: the transport lost the answer. The external effect is unknown.
+    /// An armed adapter can refuse before sending. No provider observation
+    /// can be inferred from a locally constructed error receipt.
+    pub fn record_publication_refusal(&self, armed: &ArmedPublication, detail: &str) -> Result<()> {
+        self.record_publication_evidence(
+            armed,
+            &ChannelReceipt {
+                status: "rejected".into(),
+                retcode: -1,
+                accepted: false,
+                provider_message_id: None,
+                raw: serde_json::json!({"error": detail}),
+                observed_at: chrono::Utc::now(),
+            },
+            None,
+            Some(OperationOutcome::Failed),
+            EffectStatus::None,
+        )
+    }
+
+    /// E1: the answer is missing or inconclusive. Preserve any provider
+    /// evidence in the sealed receipt without asserting an observation level.
     ///
     /// The operation stays reconciling. Nothing is resent automatically: the
     /// subject or a delegated worker decides after looking at the platform.
@@ -717,28 +726,33 @@ impl Store {
         &self,
         armed: &ArmedPublication,
         detail: &str,
+        response: Option<Box<UnknownChannelResponse>>,
     ) -> Result<()> {
-        let evidence = self.publication_evidence(
+        let (provider_message_id, raw) = match response {
+            Some(response) => {
+                let mut raw = serde_json::json!({
+                    "detail": detail,
+                    "http_status": response.http_status,
+                });
+                raw["response"] = response.raw;
+                (response.provider_message_id, raw)
+            }
+            None => (None, serde_json::json!({ "transport_error": detail })),
+        };
+        self.record_publication_evidence(
             armed,
             &ChannelReceipt {
                 status: "unknown".to_string(),
                 retcode: -1,
-                provider_message_id: None,
-                raw: serde_json::json!({ "transport_error": detail }),
+                provider_message_id,
+                raw,
                 observed_at: chrono::Utc::now(),
                 accepted: false,
             },
             None,
             None,
-        )?;
-        self.record_external_evidence(
-            armed.operation_id,
-            armed.attempt_id,
-            evidence,
-            None,
             EffectStatus::Unknown,
-        )?;
-        Ok(())
+        )
     }
 
     /// 没有已安装通道能够承接的 publication 的持久证据。
@@ -1041,19 +1055,20 @@ impl Store {
         })
     }
 
-    fn publication_evidence(
+    fn record_publication_evidence(
         &self,
         armed: &ArmedPublication,
         receipt: &ChannelReceipt,
+        observation_level: Option<ObservationLevel>,
         outcome: Option<OperationOutcome>,
-        effect: Option<EffectStatus>,
-    ) -> Result<shenko_types::evidence::EvidenceReceipt> {
+        effect: EffectStatus,
+    ) -> Result<()> {
         let attempt = self.external_operation_attempt(armed.operation_id)?;
         let raw = self.seal_channel_json(
             "channel_publication_receipts",
             &serde_json::to_value(receipt)?,
         )?;
-        Ok(shenko_types::evidence::EvidenceReceipt {
+        let evidence = shenko_types::evidence::EvidenceReceipt {
             record_schema_version: 1,
             receipt_id: EntityId::new(),
             operation_id: Some(armed.operation_id),
@@ -1066,13 +1081,13 @@ impl Store {
             raw_ref: raw,
             decoder_ref: Some(attempt.implementation_ref.clone()),
             decode_status: shenko_types::evidence::DecodeStatus::Decoded,
-            observation_level: outcome.map(|_| {
-                shenko_types::evidence::ObservationLevel::ProviderAccepted
-            }),
+            observation_level,
             normalized_ref: None,
             observed_at: Some(receipt.observed_at),
             received_commit: armed.armed_commit,
-        })
+        };
+        self.record_external_evidence(armed.operation_id, armed.attempt_id, evidence, outcome, effect)?;
+        Ok(())
     }
 
     fn seal_channel_json(
@@ -1360,9 +1375,17 @@ fn publication_parent_authority(
 }
 
 /// The rows of a table that still hold a legacy publication target.
+/// Publication intents whose target has no `schema_version` yet. Current
+/// targets always serialize it, so they are filtered here instead of being
+/// re-read and parsed on every open. A payload that is not valid JSON still
+/// reaches the Rust parser and fails there, as before.
 fn legacy_publication_rows(conn: &rusqlite::Connection) -> Result<Vec<String>> {
     let mut statement = conn.prepare(
-        "SELECT intent_id FROM subject_intents WHERE kind='publication' AND payload LIKE '%\"target\":%'",
+        "SELECT intent_id FROM subject_intents WHERE kind='publication' AND payload LIKE '%\"target\":%'
+           AND CASE WHEN json_valid(payload)
+                    THEN json_type(payload,'$.target') IS NOT NULL
+                         AND json_type(payload,'$.target.schema_version') IS NULL
+                    ELSE 1 END",
     )?;
     Ok(statement
         .query_map([], |row| row.get::<_, String>(0))?
@@ -1458,11 +1481,15 @@ fn migrate_decision_objects(store: &Store,
     custody: &crate::roots::CasWriteLease, permit: Option<&shenko_types::installation::InstallationPermit>) -> Result<usize> {
     let steps: Vec<(String, String)> = {
         let conn = store.ledger.conn.lock();
+        // Runs on every Store open. A decision sealed at a schema newer than
+        // the legacy one already carries versioned targets, so only legacy
+        // (or unlabelled) decisions are loaded and read from CAS.
         let mut statement = conn.prepare(
-            "SELECT step_id,data FROM subject_steps WHERE state='committed' ORDER BY step_no",
+            "SELECT step_id,data FROM subject_steps WHERE state='committed'
+              AND COALESCE(json_extract(data,'$.decision_ref.codec.major'),0)<=?1 ORDER BY step_no",
         )?;
         statement
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .query_map([LEGACY_DECISION_SCHEMA_VERSION], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     let mut migrated = 0usize;
@@ -1471,6 +1498,9 @@ fn migrate_decision_objects(store: &Store,
         let Some(decision_ref) = step.decision_ref.clone() else {
             continue;
         };
+        if decision_ref.codec.major > LEGACY_DECISION_SCHEMA_VERSION {
+            continue;
+        }
         let bytes = match store.cas.read_object(&decision_ref.digest) {
             Ok(bytes) => bytes,
             Err(_) => continue,
@@ -1612,5 +1642,25 @@ pub(crate) fn rewrite_legacy_targets(decision: &mut serde_json::Value) {
         if output.get("schema_version").and_then(|v| v.as_u64()) == Some(4) {
             output.insert("schema_version".to_string(), serde_json::json!(5));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn open_scan_selects_only_unversioned_publication_targets() -> anyhow::Result<()> {
+        let conn = rusqlite::Connection::open_in_memory()?;
+        conn.execute_batch(
+            r#"CREATE TABLE subject_intents(intent_id TEXT, kind TEXT, payload TEXT);
+               INSERT INTO subject_intents VALUES
+                 ('legacy','publication','{"target":{"kind":"qq_group","id":7}}'),
+                 ('current','publication','{"target":{"schema_version":3,"kind":"qq_group","id":"7"}}'),
+                 ('broken','publication','{"target":'),
+                 ('other','reply','{"target":{"kind":"qq_group","id":7}}');"#,
+        )?;
+        let mut rows = super::legacy_publication_rows(&conn)?;
+        rows.sort();
+        assert_eq!(rows, ["broken", "legacy"]);
+        Ok(())
     }
 }

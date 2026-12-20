@@ -66,6 +66,11 @@ pub struct Store {
     /// The last cognition fingerprint and what it covered. Process-local:
     /// a new handle recomputes once.
     pub(crate) cognition_fingerprint_memo: Mutex<Option<crate::cognition::FingerprintMemo>>,
+    /// Chat-only reasoning verdicts by model outcome digest. A history read
+    /// classifies every assistant item; the outcome object (with the raw
+    /// provider response) is content-addressed, so its verdict never changes
+    /// and need not be re-read and re-parsed.
+    pub(crate) reasoning_memo: Mutex<crate::raw_session::ReasoningMemo>,
 }
 
 /// Acquire before any enclosing installation/Node/SQLite reservation, and
@@ -250,6 +255,7 @@ impl Store {
             semantic_wait_clock: Mutex::new(WaitClock::new()),
             error_journal_dropped: AtomicU64::new(0),
             cognition_fingerprint_memo: Mutex::new(None),
+            reasoning_memo: Mutex::new(Default::default()),
         };
         // Explicit migration of the sealed publication targets. It never
         // aborts the open: a record that cannot be converted stays
@@ -640,7 +646,15 @@ impl Store {
         let mut next = step;
         next.retry_reason_ref = Some(evidence_ref);
         next.record_revision = RecordRevision(expected_revision.0 + 1);
-        self.upsert_step(&next, head, expected_revision)?;
+        if matches!(new_evidence.fact, shenko_types::subject::InferenceRetryFact::OperatorReconciled { .. }) {
+            let authority = self.reserve_operator_reconciliation()?;
+            authority.with_mutation(&self.ledger,
+                || self.try_upsert_step(&next, head, expected_revision, None, None, &authority),
+                |e| matches!(e, ShenkoError::Storage(_)),
+            )?;
+        } else {
+            self.upsert_step(&next, head, expected_revision)?;
+        }
         Ok(next)
     }
 
@@ -704,8 +718,7 @@ impl Store {
             return Err(ShenkoError::conflict("retry requires a new identity and conclusive evidence for the original request"));
         }
         let authority = self.reserve_admission(expected_head, crate::authority::AdmissionPosition {
-            key: format!("step/{}/request-after/{}", step.step_id,
-                previous.active_request_id.unwrap_or_else(EntityId::nil)),
+            key: crate::authority::request_position(&previous), arm_request_id: Some(attempt.request_id),
             aliases: vec![format!("step/{}/revision/{}", step.step_id, previous.record_revision.0)],
             attempt_id: Some(attempt.attempt_id), expected_steps: vec![previous], ..Default::default()
         },
@@ -2061,6 +2074,11 @@ impl Store {
         let mut query = conn.prepare(
             "SELECT step_id,step_no,data FROM subject_steps
              WHERE branch_id=?1 AND json_extract(data,'$.input_plan_ref') IS NOT NULL
+               AND NOT EXISTS(
+                   SELECT 1 FROM subject_input_retirements r
+                    WHERE r.step_id=subject_steps.step_id
+                      AND r.digest=json_extract(subject_steps.data,'$.input_plan_ref.digest')
+               )
              ORDER BY step_no,step_id",
         ).map_err(storage_error)?;
         let mut rows = query.query([branch_id.0.to_string()]).map_err(storage_error)?;
@@ -2787,8 +2805,15 @@ pub(crate) fn read_step(
         )
         .optional()
         .map_err(storage_error)?;
-    json.map(|json| serde_json::from_str(&json).map_err(ShenkoError::from))
-        .transpose()
+    let Some(json) = json else { return Ok(None); };
+    let mut step: SubjectStep = serde_json::from_str(&json)?;
+    let retired: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM subject_input_retirements WHERE step_id=?1 AND digest=?2)",
+        params![step.step_id.to_string(), step.input_plan_ref.as_ref().map(|object| object.digest.0.clone())],
+        |row| row.get(0),
+    ).map_err(storage_error)?;
+    if retired { step.input_plan_ref = None; }
+    Ok(Some(step))
 }
 
 pub(crate) fn checked_head(

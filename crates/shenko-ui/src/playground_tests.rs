@@ -15,6 +15,45 @@ use tower::ServiceExt;
 
 const COUNTER: &[u8] = include_bytes!("../tests/fixtures/playground-counter.wat");
 
+#[cfg(unix)]
+#[test]
+fn directory_identity_follows_the_inode_across_links_and_replacement() -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    let root = std::env::temp_dir().join(format!("shenko-playground-identity-{}", Uuid::new_v4()));
+    let dir = root.join("current");
+    let link = root.join("link");
+    fs::create_dir_all(&dir)?;
+    symlink("current", &link)?;
+    let metadata = fs::metadata(&dir)?;
+    let original = directory_identity(&dir);
+    let encoded = format!("dir:{}:{}", metadata.dev(), metadata.ino());
+    assert_eq!(original, Digest::blake3(encoded.as_bytes()));
+    assert_eq!(directory_identity(&link), original);
+
+    // Keep the old directory alive so the filesystem cannot reuse its inode.
+    let old = root.join("old");
+    fs::rename(&dir, &old)?;
+    fs::create_dir(&dir)?;
+    assert_eq!(directory_identity(&old), original);
+    assert_ne!(directory_identity(&dir), original);
+    fs::remove_dir_all(root)
+}
+
+#[test]
+fn missing_paths_and_regular_files_share_the_missing_directory_digest() -> io::Result<()> {
+    let root = std::env::temp_dir().join(format!("shenko-playground-missing-{}", Uuid::new_v4()));
+    fs::create_dir(&root)?;
+    let path = root.join("entry");
+    let missing = Digest::blake3(b"missing-directory");
+    assert_eq!(directory_identity(&path), missing);
+    fs::write(&path, b"content")?;
+    assert_eq!(directory_identity(&path), missing);
+    #[cfg(not(unix))]
+    assert_eq!(directory_identity(&root), missing);
+    fs::remove_dir_all(root)
+}
+
 fn fixture(label: &str) -> (PathBuf, Arc<Store>, EntityId) {
     let root = std::env::temp_dir().join(format!("shenko-playground-{label}-{}", Uuid::new_v4()));
     fs::create_dir_all(&root).unwrap();

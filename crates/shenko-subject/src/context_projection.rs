@@ -17,6 +17,7 @@ use crate::cognition_hooks::{CognitionDecisions, resolve_cognition};
 use crate::loop_runner::{
     SubjectLoopState, SystemPrompt, append_step_context, stable_system_prompt_with_frame,
 };
+use crate::observability::LogSite;
 
 #[path = "subject_attachment.rs"]
 mod subject_attachment;
@@ -30,18 +31,41 @@ pub const IDLE_CONTINUATION_PROMPT: &str = "[运行时连续思考提示；不�
 
 /// Project advertised limits into the input budget left after output is reserved.
 /// Unknown provider context stays unknown; callers reject an exhausted budget.
+///
+/// The projected budget keeps an admission margin below the advertised limit.
+/// The heuristic estimator (one token per CJK character, one per four other
+/// characters) systematically undercounts tool declarations, native
+/// tool-call/tool-result JSON, JSON escapes and per-message framing, so a
+/// payload that estimates at the advertised limit still arrives above it: the
+/// production local binding admitted an estimated 155,479 budget tokens where
+/// the engine counted 194,797 input tokens over a 180,000-token ceiling (and
+/// an earlier step 171,808 estimated against 225,806 counted). Every budget
+/// gate therefore sees only this fraction of the remaining context, and the
+/// rest stays headroom the heuristic estimator cannot observe.
+const INPUT_ADMISSION_MARGIN_NUM: u32 = 7;
+const INPUT_ADMISSION_MARGIN_DEN: u32 = 10;
+
+fn admit_context(available: u32) -> u32 {
+    available * INPUT_ADMISSION_MARGIN_NUM / INPUT_ADMISSION_MARGIN_DEN
+}
+
 pub fn input_model_caps(
     capabilities: &ProviderCapabilities,
     reserved_output_tokens: u32,
 ) -> Option<ModelCaps> {
-    capabilities.max_context_tokens.filter(|limit| *limit > 0).map(|max_context| ModelCaps {
-        model_id: capabilities.binding.model().into(),
-        max_context: max_context.saturating_sub(reserved_output_tokens),
-        vision: capabilities.vision.map(|vision| VisionCaps {
-            max_image_context: vision.max_image_context.saturating_sub(reserved_output_tokens),
-            patch_px: vision.patch_px,
-            max_images_per_request: vision.max_images_per_request,
-        }),
+    capabilities.max_context_tokens.filter(|limit| *limit > 0).map(|max_context| {
+        let max_context = admit_context(max_context.saturating_sub(reserved_output_tokens));
+        ModelCaps {
+            model_id: capabilities.binding.model().into(),
+            max_context,
+            vision: capabilities.vision.map(|vision| VisionCaps {
+                // The image envelope is counted from the real patch geometry,
+                // not from the text heuristic, so it keeps the full room.
+                max_image_context: vision.max_image_context.saturating_sub(reserved_output_tokens),
+                patch_px: vision.patch_px,
+                max_images_per_request: vision.max_images_per_request,
+            }),
+        }
     })
 }
 
@@ -178,6 +202,8 @@ pub(super) struct FrozenCorrectionObservation {
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct FrozenContextInput {
     pub source: SubjectContextRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obligation_frontier_digest: Option<Digest>,
     pub profile_digest: Digest,
     pub capabilities: Option<Arc<ProviderCapabilities>>,
     pub observed_input_tokens: Option<u32>,
@@ -327,7 +353,8 @@ struct PreparationBaseline {
 
 enum PreparationFailure {
     Policy(shenko_context_policy::PrepareError),
-    ObservationMoved { before: u64, after: u64 },
+    /// An execution fact the worker read changed before it finished.
+    ObservationMoved,
 }
 
 type PreparationResult =
@@ -348,6 +375,23 @@ impl Drop for ContextPreparer {
     }
 }
 
+/// Reports a blocking worker's completion. `JoinHandle::abort` cannot preempt a
+/// `spawn_blocking` closure, so without this line a preparer that ran to the
+/// end after its owner was dropped is never observed at all.
+#[must_use]
+struct PreparerCompletion {
+    started: std::time::Instant,
+    leaf: Option<u64>,
+}
+
+impl Drop for PreparerCompletion {
+    fn drop(&mut self) {
+        let elapsed_ms = self.started.elapsed().as_millis() as u64;
+        tracing::info!(elapsed_ms, leaf = ?self.leaf,
+            "context preparer finished on its blocking worker; an abort cannot preempt it");
+    }
+}
+
 fn launch_context_preparer(
     registry: &Arc<shenko_context_policy::PolicyRegistry>,
     store: Arc<Store>,
@@ -358,13 +402,17 @@ fn launch_context_preparer(
 ) -> ContextPreparer {
     let registry = Arc::clone(registry);
     let used_tokens = source.used_tokens;
+    // The heavy work itself is a subject phase, not a Store one: a window that
+    // timed out here was invisible while the subject waited for it.
+    let worker_leaf = source.leaf;
     let task = tokio::task::spawn_blocking(move || {
+        let _work = shenko_store::timing::Phase::new("subject.preparer_work");
+        let _completion = PreparerCompletion { started: std::time::Instant::now(), leaf: worker_leaf };
         let policy_error = |error| {
             PreparationFailure::Policy(shenko_context_policy::PrepareError::Storage(
                 storage_message(error),
             ))
         };
-        let before = store.current_commit_seq().map_err(policy_error)?;
         let history = StoreHistory::with_cache(Arc::clone(&store), scope_id, Arc::new(estimate_tokens), cache)
             .with_native_reasoning(source.native_history_reasoning);
         // Build the call metadata in the owned background worker before the
@@ -379,12 +427,25 @@ fn launch_context_preparer(
                 leaf: source.leaf,
             },
             calls: parking_lot::Mutex::new(HashMap::new()),
+            moved: std::sync::atomic::AtomicBool::new(false),
         };
         let candidate = registry.prepare_candidate(&observed, &caps, used_tokens);
-        let after = store.current_commit_seq().map_err(policy_error)?;
-        if before != after {
-            return Err(PreparationFailure::ObservationMoved { before, after });
+        // The prefix through `leaf` is immutable raw history; only the call
+        // statuses it carries can move. Re-reading them after the run proves
+        // every status the worker used still holds, so the observation is the
+        // state now. Writes elsewhere in the ledger (other subjects, ingress,
+        // this subject's own S0) do not touch it and must not discard it.
+        if let Some(leaf) = source.leaf
+            && let Err(error) = observed.call_items(leaf)
+            && !observed.moved.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(PreparationFailure::Policy(
+                shenko_context_policy::PrepareError::Storage(error)));
         }
+        if observed.moved.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(PreparationFailure::ObservationMoved);
+        }
+        let before = store.current_commit_seq().map_err(policy_error)?;
         tracing::debug!(source_commit_seq = before, leaf = ?source.leaf,
             call_observations = observed.calls.lock().len(),
             "context policy prepared against a stable execution observation");
@@ -426,6 +487,98 @@ pub(super) async fn wait_for_context_preparer(
         _ = cancel.cancelled() => { state.context_preparer.take(); }
         result = &mut preparer.task => { preparer.completed = Some(result); }
     }
+}
+
+/// What one bounded wait for the owned context preparer concluded.
+///
+/// Every variant leaves the durable step exactly as it was: this wait never
+/// seals an S0, never admits a request and never changes a gate.
+pub(super) enum PreparerWait {
+    /// The worker finished, had already finished, or was never started.
+    Settled,
+    /// The subject was cancelled; the worker was released, as it always is.
+    Cancelled,
+    /// No candidate within the watchdog deadline. The worker keeps running and
+    /// stays owned, so the next projection can still adopt its result; the step
+    /// is re-run after the backoff. The waited span is reported by the wait
+    /// itself, which is the only place that knows it.
+    Expired,
+}
+
+/// Wait for the owned context preparer under a wall-time bound.
+///
+/// The unbounded wait above is correct for a correction boundary that is
+/// already holding a recorded result. On the S0 path it is a blind spot: the
+/// heavy work runs on `spawn_blocking`, which `JoinHandle::abort` cannot
+/// preempt, so nothing observes a worker that never finishes.
+///
+/// This adds only an ending. It never cancels the runtime, never calls
+/// `request_recovery`, and never tears the subject down; it reports what it
+/// waited for and returns a retryable outcome, so the outer loop runs the same
+/// Planned step again.
+pub(super) async fn wait_for_context_preparer_bounded(
+    state: &mut SubjectLoopState,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> PreparerWait {
+    if cancel.is_cancelled() {
+        state.context_preparer.take();
+        return PreparerWait::Cancelled;
+    }
+    let Some(preparer) = state.context_preparer.as_mut() else {
+        return PreparerWait::Settled;
+    };
+    // A projection consumes a stored result; awaiting it twice would panic.
+    if preparer.completed.is_some() {
+        return PreparerWait::Settled;
+    }
+    let watchdog = state.context_preparer_watchdog;
+    let started = std::time::Instant::now();
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => { state.context_preparer.take(); return PreparerWait::Cancelled; }
+        // The underscore prefix is the select! convention this codebase uses:
+        // the macro's expansion rebinds the poll output, and an unprefixed name
+        // is a redundant binding that the forced lint reports.
+        _result = &mut preparer.task => {
+            preparer.completed = Some(_result);
+            state.context_preparer_backoff = std::time::Duration::ZERO;
+            return PreparerWait::Settled;
+        }
+        _ = tokio::time::sleep(watchdog.timeout) => {}
+    }
+    let waited = started.elapsed();
+    let step_no = state.step.step_no;
+    let step_id = state.step.step_id;
+    let step_state = state.step.state;
+    let (worker_leaf, worker_used_tokens, worker_max_context) = state
+        .context_preparer
+        .as_ref()
+        .map(|preparer| {
+            (Some(preparer.source.leaf), preparer.source.used_tokens, preparer.source.caps.max_context)
+        })
+        .unwrap_or((None, 0, 0));
+    tracing::warn!(
+        seq = step_no,
+        %step_id,
+        ?step_state,
+        waited_ms = waited.as_millis() as u64,
+        timeout_ms = watchdog.timeout.as_millis() as u64,
+        ?worker_leaf,
+        worker_used_tokens,
+        worker_max_context,
+        "context preparer exceeded its watchdog deadline; the step stays Planned and is re-run after a backoff"
+    );
+    // Keep the worker and its result: a candidate that arrives later is still
+    // adopted against the same bounded history, so the retry makes progress
+    // instead of discarding work that already ran.
+    let backoff = state.context_preparer_backoff;
+    state.context_preparer_backoff = watchdog.next_backoff(backoff);
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => { state.context_preparer.take(); return PreparerWait::Cancelled; }
+        _ = tokio::time::sleep(backoff) => {}
+    }
+    PreparerWait::Expired
 }
 
 /// Bound the append-only source before selecting/projecting a window. A later
@@ -483,6 +636,7 @@ fn storage_message(error: impl std::fmt::Display) -> StorageError {
 struct RecordingHistory<'a> {
     history: BoundedHistory<'a>,
     calls: parking_lot::Mutex<HashMap<EntityId, (ItemRef, CallStatus)>>,
+    moved: std::sync::atomic::AtomicBool,
 }
 
 impl RecordingHistory<'_> {
@@ -494,6 +648,7 @@ impl RecordingHistory<'_> {
         let mut calls = self.calls.lock();
         match calls.get(&item.at.event_id) {
             Some(previous) if *previous != (item.at, status) => {
+                self.moved.store(true, std::sync::atomic::Ordering::Relaxed);
                 return Err(storage_message(
                     "execution state changed during policy preparation",
                 ));
@@ -1144,6 +1299,7 @@ fn project_payload(
             projection.extend(fresh_items.range(from..=to).map(|(_, item)| Projected::Event(item.clone())));
         }
     }
+    let projection = fold_runtime_error_facts(projection);
     let fresh_set: std::collections::HashSet<_> = fresh_ids.iter().copied().collect();
     let mut missing = fresh_set.clone();
     for item in &projection {
@@ -1426,6 +1582,9 @@ pub(super) struct StableProjection {
     payload: InferencePayload,
     unfinished_call_ids: Vec<String>,
     source_commit_seq: u64,
+    /// Execution-clock revision captured before projection; the admission
+    /// watermark sealed into SubjectContextRef.
+    execution_revision: u64,
     payload_layout: FrozenPayloadLayout,
 }
 
@@ -1438,9 +1597,10 @@ pub(super) fn project_payload_stable(
     fresh_ids: &[EntityId],
     options: PayloadProjectionOptions<'_>,
 ) -> Result<StableProjection, ShenkoError> {
-    // The revision is acquired BEFORE any execution-status read. Equality
-    // after projection is what permits this exact revision to enter the seal.
+    // Preserve the global sequence as provenance. Only execution movement
+    // invalidates the projection here and at admission.
     let source_commit_seq = store.current_commit_seq()?;
+    let (execution_revision, _) = store.context_execution_changes(None)?;
     let ProjectedPayload {
         payload,
         unfinished_call_ids,
@@ -1454,7 +1614,7 @@ pub(super) fn project_payload_stable(
         fresh_ids,
         options,
     )?;
-    if store.current_commit_seq()? != source_commit_seq {
+    if store.context_execution_changes(None)?.0 != execution_revision {
         return Err(ShenkoError::ResnapshotRequired {
             reason: "execution facts changed during projection".into(),
         });
@@ -1463,6 +1623,7 @@ pub(super) fn project_payload_stable(
         payload,
         unfinished_call_ids,
         source_commit_seq,
+        execution_revision,
         payload_layout,
     })
 }
@@ -1539,6 +1700,11 @@ fn preparation_reservation(
 
 /// 根据已经渲染的历史与实际剩余空间按比例收紧策略容量。即便超额大于
 /// 剩余历史预算，只要不可压缩材料还能装下，就允许策略尝试较小的非零窗口。
+///
+/// 只在额外轮次调用：首轮已经由 `preparation_reservation` 给出不可压缩
+/// 材料预留后的剩余容量（策略的 mandatory keeps 就在窗口内，按比例再缩会
+/// 直接否认一个装得下的窗口）。额外轮次的场景是"已采纳窗口仍使完整载荷
+/// 超限"，此时才按已渲染历史与剩余空间收敛。
 fn tighten_history_budget(caps: &mut ModelCaps, charged: u32, immutable: u32, limit: u32) {
     let used = u64::from(charged.saturating_sub(immutable).max(1));
     let room = u64::from(limit.saturating_sub(immutable));
@@ -1573,6 +1739,10 @@ fn select_context_window(
     request: WindowRequest<'_>,
     mut recompactions: u32,
 ) -> Result<WindowSelection, ShenkoError> {
+    // One phase for the whole selection: policy adoption, an existing worker's
+    // result and a new worker's launch. A step that never adopted a window was
+    // invisible here, so this is the first thing the subject path reports.
+    let _selection = shenko_store::timing::Phase::new("subject.context_select");
     let WindowRequest { native_history_reasoning, boundary, caps, preparation_caps, trigger: trigger_budget_input_tokens, input_limit, additional } = request;
     let Some(caps) = caps else {
         return Ok(WindowSelection {
@@ -1648,11 +1818,19 @@ fn select_context_window(
                 result
             }
             Ok(Err(PreparationFailure::Policy(error))) => Err(error),
-            Ok(Err(PreparationFailure::ObservationMoved { before, after })) => {
+            Ok(Err(PreparationFailure::ObservationMoved)) => {
+                // A moved call status discards the worker's candidate and the
+                // step is silently re-projected. At debug level this is
+                // invisible in a production `info` log, which is exactly the
+                // shape of the silent spin this PR exists to make visible.
+                if let Some(suppressed) =
+                    state.log_throttle.admit(LogSite::ObservationMoved, std::time::Instant::now())
+                {
+                    tracing::info!(seq = state.step.step_no, %suppressed,
+                        "context worker observed a moved call status and published no candidate; the step is re-projected");
+                }
                 return Err(ShenkoError::ResnapshotRequired {
-                    reason: format!(
-                        "policy worker observed ledger movement {before}->{after}; no candidate published or request sealed",
-                    ),
+                    reason: "a call status the policy worker read changed during preparation; no candidate published or request sealed".into(),
                 });
             }
             Err(error) => {
@@ -1757,6 +1935,19 @@ fn select_context_window(
             }
         }
     };
+    // A step that returns Preparing re-runs unchanged after the wait, so an
+    // unbounded chain of them is the shape of a silent spin. Report it, bounded
+    // per interval, with whether this call launched the worker or is still
+    // holding the one from the previous step.
+    if matches!(selection, ContextSelection::Preparing { .. })
+        && let Some(suppressed) =
+            state.log_throttle.admit(LogSite::Preparing, std::time::Instant::now())
+    {
+        tracing::info!(seq = state.step.step_no, %suppressed,
+            worker_owned = state.context_preparer.is_some(),
+            used_tokens = trigger_budget_input_tokens,
+            "context window not adopted yet; the step waits for its preparer");
+    }
     Ok(WindowSelection {
         selection,
         preparation_error,
@@ -2072,6 +2263,8 @@ pub(super) fn prepare_corrected_context(
             if oversized && immutable >= limit {
                 return Err(ShenkoError::conflict(format!("correction immutable input budget {immutable} exhausts available context {limit}; original result retained; no dispatch")));
             }
+            // The first attempt gets the room the immutable material leaves;
+            // only an additional round tightens proportionally.
             let additional = oversized && (reproject || recompactions > 0);
             if additional { tighten_history_budget(&mut preparation_caps, budget, immutable, limit); }
             let selected = select_context_window(state, &history, &mut window, WindowRequest {
@@ -2120,27 +2313,10 @@ pub(super) fn prepare_corrected_context(
     Ok(Some((payload, context)))
 }
 
-const OBLIGATION_FRONTIER_ITEMS: usize = 12;
 const OBLIGATION_FRONTIER_BYTES: usize = 8 * 1024;
 
-/// Structured references only affect presentation of already-owned facts.
-/// They neither execute an action nor grant authority. Native task results
-/// have already been authenticated against T2 by stage_input above.
-fn obligation_references(events: &[InboxEvent]) -> Vec<EntityId> {
-    let mut ids = Vec::new();
-    for event in events {
-        let id = match (&event.kind, event.source.as_str()) {
-            (InboxEventKind::SelfWake, shenko_types::inbox::SUBJECT_WAKE_SOURCE) =>
-                event.payload.get("obligation_id").cloned(),
-            (InboxEventKind::TaskResult, "native-child") => TaskResult::deserialize(&event.payload).ok()
-                .and_then(|result| result.result).and_then(|result| result.get("obligation_id").cloned()),
-            _ => None,
-        };
-        if let Some(id) = id.and_then(|id| serde_json::from_value::<EntityId>(id).ok())
-            && !ids.contains(&id) { ids.push(id); }
-    }
-    ids
-}
+// The frontier page size and reference extraction live in the store, so the
+// S0 seal's CAS transaction re-reads through the exact same criterion.
 
 /// The seal retains each selected original body. The model receives bounded
 /// previews with exact identities/digests and can retrieve the whole record;
@@ -2276,7 +2452,9 @@ fn prepare_context_inner(
     // applicable it adds no text at all.
     let attitude_application = crate::attitude_application::prepare(state, state.step.step_no)?;
     let mut frontier = state.store.subject_obligation_frontier(state.agent_id, state.step.step_no,
-        &obligation_references(&recovered), OBLIGATION_FRONTIER_ITEMS)?;
+        &shenko_store::subject_state::obligation_references(&recovered),
+        shenko_store::subject_state::OBLIGATION_FRONTIER_ITEMS)?;
+    let obligation_frontier_digest = frontier.digest()?;
     // The once-per-window reminder is READ here and answered by the commit of
     // the request that carries it. Reading it twice is idempotent.
     state.pending_reminder = state.context_registry.pending_rollover_reminder();
@@ -2381,7 +2559,7 @@ fn prepare_context_inner(
     // this subject. The compiled sentence stays as the fallback.
     let idle_text = state.idle_perception_with(decisions.idle.as_ref());
     let turn_boundary = if !recovered.is_empty() && state.require_output_end {
-        format!("{FRESH_TURN_BOUNDARY}\n写完可见正文和本轮所有工具调用后，最后单独一行写 {} 表示已经写完。结束行从行首开始，放在代码块和引用之外。", shenko_types::output::TURN_END)
+        format!("{FRESH_TURN_BOUNDARY}\n本轮可见正文的最后一行必须是单独一行 {} ：先写完正文，单独一行给出结束行，再发起本轮的工具调用。同一次回复的正文总是排在工具调用之前，结束行也写在调用之前。结束行从行首开始，放在代码块和引用之外。", shenko_types::output::TURN_END)
     } else {
         FRESH_TURN_BOUNDARY.to_owned()
     };
@@ -2419,9 +2597,10 @@ fn prepare_context_inner(
     let mut adopted = switched && window.policy_id.is_some();
     let mut trigger_at_entry = None;
     let (payload, estimated_input_tokens, selected_budget_input_tokens,
-        budget_provenance, unfinished_call_ids, source_commit_seq, payload_layout) = loop {
+        budget_provenance, unfinished_call_ids, source_commit_seq, execution_revision,
+        payload_layout) = loop {
         let StableProjection { mut payload, unfinished_call_ids,
-            source_commit_seq, mut payload_layout, .. } = project_payload_stable(
+            source_commit_seq, execution_revision, mut payload_layout } = project_payload_stable(
             &state.store, scope_id, (&window, registry.ledger()), &history, stable.text.clone(), &input_raw_event_ids,
             PayloadProjectionOptions { caps: caps.as_ref(), max_tokens, idle_text: recovered.is_empty().then_some(idle_text.as_str()), message_timestamps: true, native_history_reasoning, native_history_tools: true },
         )?;
@@ -2452,16 +2631,35 @@ fn prepare_context_inner(
         let overflow = caps.as_ref().zip(limit).filter(|(_, limit)| budget > *limit);
         let oversized = overflow.is_some();
         if !adopted || oversized {
-            let preparation_caps = if let Some((caps, limit)) = overflow.filter(|_| adopted || recompactions > 0) {
+            // The policy window is the only compressible part of this
+            // request, so the capacity offered to a strategy is the admitted
+            // context minus the immutable material the sealed payload keeps
+            // outside the window (system prompt, tool envelope, fresh input,
+            // contributions and the live tail): whatever the installed trigger
+            // says, the payload that follows an adoption is that material plus
+            // the new window plus the tail, and offering the whole admitted
+            // context instead asks for a window that cannot fit once the
+            // material is charged again.
+            let preparation_caps = if let Some((caps, limit)) = caps.as_ref().zip(limit) {
                 let (mut tighter, immutable) = preparation_reservation(caps, &payload, &payload_layout, declared)?;
                 if immutable >= limit {
                     return Err(ShenkoError::conflict(format!("immutable input budget {immutable} exhausts available context {limit}; no dispatch")));
                 }
-                tighten_history_budget(&mut tighter, budget, immutable, limit);
+                // The first attempt gets the room itself: the mandatory
+                // keeps a strategy cannot compress (the system prefix, every
+                // unfinished call unit, the range pointers) are part of the
+                // window, and a proportional shrink of the whole capacity
+                // denies a window that does fit. Only an additional round —
+                // one whose adopted window still left the sealed payload
+                // oversized — tightens proportionally.
+                if adopted || recompactions > 0 {
+                    tighten_history_budget(&mut tighter, budget, immutable, limit);
+                }
                 Some(tighter)
             } else { None };
+            let additional = preparation_caps.is_some() && (adopted || recompactions > 0);
             let selected = select_context_window(state, &history, &mut window, WindowRequest {
-                native_history_reasoning, boundary, caps: caps.as_ref(), preparation_caps: preparation_caps.as_ref(), trigger, input_limit: limit, additional: preparation_caps.is_some(),
+                native_history_reasoning, boundary, caps: caps.as_ref(), preparation_caps: preparation_caps.as_ref(), trigger, input_limit: limit, additional,
             }, recompactions)?;
             selection = selected.selection;
             recompactions = selected.recompactions;
@@ -2483,7 +2681,7 @@ fn prepare_context_inner(
         let mut sections = stable.sections;
         sections.append(&mut payload_layout.system_sections);
         payload_layout.system_sections = sections;
-        break (payload, Some(final_estimate), budget, provenance, unfinished_call_ids, source_commit_seq, payload_layout);
+        break (payload, Some(final_estimate), budget, provenance, unfinished_call_ids, source_commit_seq, execution_revision, payload_layout);
     };
     Ok(Some(PreparedContextInput {
         offered_tools,
@@ -2496,7 +2694,9 @@ fn prepare_context_inner(
         context: FrozenContextInput {
             source: SubjectContextRef { scope_id, source_commit_seq,
                 leaf_seq: history.leaf, input_raw_event_ids,
-                window_id: window.id, window_generation: window.generation, model_generation },
+                window_id: window.id, window_generation: window.generation, model_generation,
+                execution_revision: Some(execution_revision) },
+            obligation_frontier_digest: Some(obligation_frontier_digest),
             profile_digest, capabilities: state.context_model_capabilities().clone(),
             observed_input_tokens,
             estimated_input_tokens,
@@ -2510,4 +2710,43 @@ fn prepare_context_inner(
             payload_layout: Some(payload_layout), correction_observation: None,
         },
     }))
+}
+
+/// Consecutive retry-journal facts become one bounded observation. The raw
+/// rows are untouched and addressable by the printed range; only their repeated
+/// request payload is folded, so a refusal loop cannot enlarge the immutable
+/// live tail without bound.
+fn fold_runtime_error_facts(projection: Vec<Projected>) -> Vec<Projected> {
+    let mut folded = Vec::with_capacity(projection.len());
+    let mut errors = Vec::<HistoryItem>::new();
+    let flush = |folded: &mut Vec<Projected>, errors: &mut Vec<HistoryItem>| {
+        let Some(first) = errors.first() else { return };
+        let Some(last) = errors.last() else { return };
+        let item = first.clone();
+        if errors.len() == 1 {
+            folded.push(Projected::Event(item));
+        } else {
+            let text = format!(
+                "[{} consecutive runtime_error facts, seq {}..={}; raw rows remain readable through history tools; latest fact follows]\n{}",
+                errors.len(), first.at.seq, last.at.seq, last.text
+            );
+            folded.push(Projected::Note { from: first.at.seq, to: last.at.seq, text });
+        }
+        errors.clear();
+    };
+    for projected in projection {
+        match projected {
+            Projected::Event(item)
+                if matches!(&item.kind, ItemKind::Other { event_type, .. } if event_type == "runtime_error") =>
+            {
+                errors.push(item);
+            }
+            other => {
+                flush(&mut folded, &mut errors);
+                folded.push(other);
+            }
+        }
+    }
+    flush(&mut folded, &mut errors);
+    folded
 }

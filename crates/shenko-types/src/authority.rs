@@ -126,6 +126,17 @@ pub trait CommitAuthorityProvider: Send + Sync {
     fn acquire(&self, grant: Option<&CommitAuthorityGrant>)
         -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError>;
 
+    /// Reserve the current writer for the operator's DispatchLost receipt.
+    /// An adapter may omit its model check only. The Store checks this stamp
+    /// and incarnation inside the receipt transaction just like any other write.
+    fn acquire_operator_reconciliation(&self, permit: Option<crate::installation::InstallationPermit>)
+        -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+        match permit {
+            Some(permit) => self.acquire_installed(None, permit),
+            None => self.acquire(None),
+        }
+    }
+
     /// Transfer the original physical permit into the source guard. An
     /// installed provider with its own database must override this method and
     /// borrow the permit for initialization/reservation, never reacquire it.
@@ -141,6 +152,30 @@ pub fn authority_fenced(reason: impl Into<String>) -> ShenkoError {
     ProtocolError::new("runtime_authority_fenced", ErrorScope::Writer,
         RetryStrategy::AfterReconcile)
         .with_details(serde_json::json!({"reason": reason.into()})).into()
+}
+
+/// A refusal raised by the model-evidence gate: the configured binding lost
+/// fresh usability evidence, so new work is not admitted. The code stays
+/// `runtime_authority_fenced` because Store's storage-failure, prepared-step
+/// debt and external dedup predicates all match on code; the scope is `Task`
+/// so the refusal never escalates through the Writer-scope installation
+/// recovery predicate, and `details["gate"]` marks it machine-readably as a
+/// before-any-send refusal. Only this constructor writes the gate marker;
+/// `authority_fenced` reasons may also mean "possibly already sent".
+pub fn model_evidence_fenced(reason: impl Into<String>) -> ShenkoError {
+    ProtocolError::new("runtime_authority_fenced", ErrorScope::Task,
+        RetryStrategy::AfterReconcile)
+        .with_details(serde_json::json!({"reason": reason.into(), "gate": "model_eligibility"})).into()
+}
+
+/// True when a fenced error was produced by the model-evidence gate itself
+/// (`details["gate"] == "model_eligibility"`). Never match on the reason
+/// text: other authority fences (e.g. a historical dispatch grant that
+/// remains an original unknown attempt) carry no such guarantee.
+pub fn is_model_evidence_fenced(error: &ShenkoError) -> bool {
+    matches!(error, ShenkoError::Protocol(error)
+        if error.code == "runtime_authority_fenced"
+        && error.details.get("gate").and_then(serde_json::Value::as_str) == Some("model_eligibility"))
 }
 
 pub fn is_authority_fenced(error: &ShenkoError) -> bool {

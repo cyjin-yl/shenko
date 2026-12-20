@@ -138,21 +138,6 @@ impl Fixture {
             .expect("retained version")
     }
 
-    /// The sealed bytes one admitted task names as its frozen input.
-    fn input_ref(&self, value: &serde_json::Value) -> ObjectRef {
-        self.store
-            .cas
-            .seal_object(
-                &serde_json::to_vec(value).expect("input json"),
-                "application/json",
-                "native-cognition",
-                "fixture-input",
-                1,
-            )
-            .expect("sealed input")
-            .object
-    }
-
     fn result_of(&self, operation_id: EntityId) -> serde_json::Value {
         let evidence = self
             .store
@@ -207,7 +192,7 @@ impl Fixture {
 
     /// Run one authored write through the write child and return its result.
     async fn write_request(&self, input: serde_json::Value) -> Result<serde_json::Value> {
-        let input_ref = self.input_ref(&input);
+        let input_ref = seal_cognition_json(&self.store, &input, "fixture-input")?;
         let descriptor = self.write.descriptor()?;
         let (task, invocation) = self.task(&descriptor, &input_ref);
         let operation = self
@@ -317,10 +302,7 @@ impl Fixture {
             input["enable"] = serde_json::json!(enable);
         }
         let frozen = self.judge.freeze(input.clone()).expect("judge freeze");
-        let input_ref = self
-            .judge
-            .seal(&frozen, "cognition-judge-frozen-input")
-            .expect("judge seal");
+        let input_ref = seal_cognition_json(&self.store, &frozen, "cognition-judge-frozen-input")?;
         let descriptor = self.judge.descriptor()?;
         let (task, invocation) = self.task(&descriptor, &input_ref);
         let operation = self
@@ -353,10 +335,7 @@ impl Fixture {
             input["notes"] = serde_json::json!("fixture judgement reason");
         }
         let frozen = self.judge.freeze(input.clone()).expect("judge freeze");
-        let input_ref = self
-            .judge
-            .seal(&frozen, "cognition-judge-frozen-input")
-            .expect("judge seal");
+        let input_ref = seal_cognition_json(&self.store, &frozen, "cognition-judge-frozen-input")?;
         let descriptor = self.judge.descriptor()?;
         let (task, invocation) = self.task(&descriptor, &input_ref);
         let native = self.native(task.clone(), invocation, input);

@@ -39,9 +39,9 @@ use shenko_types::{
 };
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     convert::Infallible,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 /// A slow child may keep a bounded number of managed executions alive; the
@@ -65,8 +65,23 @@ enum WorkerJob {
 
 struct Worker {
     task_id: EntityId,
+    claim: Arc<OnceLock<ManagedClaim>>,
     cancellation: tokio_util::sync::CancellationToken,
     handle: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ManagedClaim {
+    task_id: EntityId,
+    invocation_id: EntityId,
+    operation_id: EntityId,
+}
+
+impl From<&NativeTaskClaim> for ManagedClaim {
+    fn from(claim: &NativeTaskClaim) -> Self {
+        Self { task_id: claim.task.task_id, invocation_id: claim.invocation.invocation_id,
+            operation_id: claim.operation_id }
+    }
 }
 
 /// In-memory worker bookkeeping: live handles and shutdown state. Durable
@@ -75,6 +90,7 @@ struct Worker {
 #[derive(Default)]
 struct Executions {
     workers: HashMap<EntityId, Worker>,
+    finished: VecDeque<ManagedClaim>,
     /// Once closed no new claim or worker may be created; Cordis teardown sets
     /// this before joining in-flight workers so `stop()` is the barrier.
     closed: bool,
@@ -604,6 +620,7 @@ impl NativeChildService {
         let this = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
+            this.reconcile_finished()?;
             let upper = if fresh_round { this.store.native_task_scan_upper()? } else { upper };
             this.scan_once(after, upper, fresh_round, PAGE)
         })
@@ -699,22 +716,40 @@ impl NativeChildService {
                 .collect()
         };
         for worker in finished {
-            match worker.handle.await {
-                Ok(()) => {}
-                Err(error) => {
-                    tracing::warn!(task_id=%worker.task_id, %error, "managed native execution lost; parking for reconciliation");
-                    if let Ok(task) = self.store.external_task(worker.task_id) {
-                        park_managed(
-                            &self.store,
-                            &task,
-                            "reconciling",
-                            "managed execution ended without a durable settlement; reconcile original evidence",
-                            true,
-                        );
-                    }
-                }
+            if let Err(error) = worker.handle.await {
+                tracing::warn!(task_id=%worker.task_id, %error, "managed native execution lost; checking its claim");
+            }
+            if let Some(claim) = worker.claim.get() {
+                self.executions.lock().finished.push_back(*claim);
             }
         }
+    }
+
+    /// A successful join doesn't prove T2 or even the fallback park committed.
+    /// Keep the exact invocation through another model fence. No live sibling
+    /// or later claim is eligible for this recovery pass.
+    fn reconcile_finished(&self) -> Result<()> {
+        // run_lock serializes passes. Leave the front in place on error so a
+        // repeated model fence cannot lose this claim or the rest of the queue.
+        let count = self.executions.lock().finished.len().min(MAX_INFLIGHT_EXECUTIONS);
+        for _ in 0..count {
+            let claim = self.executions.lock().finished[0];
+            let task = self.store.external_task(claim.task_id)?;
+            let retry = task.abort_request.is_none()
+                && matches!(task.state, TaskState::Running { invocation_id, .. } if invocation_id == claim.invocation_id)
+                && memo_uuid(&task, NATIVE_OPERATION_ID) == Some(claim.operation_id)
+                && !self.store.park_native_task(task.task_id, task.record_revision, "reconciling",
+                    "managed execution ended without a durable settlement; reconcile original evidence", true)?
+                // For this running invocation an unchanged revision means an
+                // inactive owner. Leave its durable operation to branch recovery.
+                && self.store.external_task(claim.task_id)?.record_revision != task.record_revision;
+            let mut executions = self.executions.lock();
+            executions.finished.pop_front();
+            if retry {
+                executions.finished.push_back(claim);
+            }
+        }
+        Ok(())
     }
 
     /// Whether this task may own a worker right now. `AlreadyManaged` is a
@@ -757,10 +792,12 @@ impl NativeChildService {
             WorkerJob::Settle { .. } => tokio_util::sync::CancellationToken::new(),
         };
         let worker_cancellation = cancellation.clone();
+        let claim = Arc::new(OnceLock::new());
+        let owned = claim.clone();
         let handle = tokio::spawn(async move {
-            drive_execution(store, registered, job, worker_cancellation).await;
+            drive_execution(store, registered, job, worker_cancellation, &owned).await;
         });
-        executions.workers.insert(task_id, Worker { task_id, cancellation, handle });
+        executions.workers.insert(task_id, Worker { task_id, claim, cancellation, handle });
         true
     }
 
@@ -794,6 +831,7 @@ impl NativeChildService {
         // must not need or acquire that durable authority.
         if reactivating {
             self.store.recover_native_tasks()?;
+            self.executions.lock().finished.clear();
         }
         let mut executions = self.executions.lock();
         executions.closed = false;
@@ -1565,6 +1603,10 @@ impl NativeChildService {
     fn settle_without_worker(&self, claim: &NativeTaskClaim, operation: &OperationRecord) -> Result<Visit> {
         let settled = match self.store.complete_native_task(claim, operation) {
             Ok(settled) => settled,
+            Err(error) if crate::dispatch::deferred_by_model_gate(&error) => {
+                self.executions.lock().finished.push_back(claim.into());
+                return Err(error);
+            }
             Err(error) if error.downcast_ref::<shenko_types::error::ShenkoError>()
                 .is_some_and(|error| error.is_control_preparation_changed_for(claim.task.agent_id)) =>
             {
@@ -1727,9 +1769,11 @@ async fn drive_execution(
     registered: RegisteredHandler,
     job: WorkerJob,
     cancellation: tokio_util::sync::CancellationToken,
+    owned: &OnceLock<ManagedClaim>,
 ) {
     match job {
         WorkerJob::Execute { claim, invocation } => {
+            owned.get_or_init(|| (&claim).into());
             let task_id = invocation.task.task_id;
             let agent_id = invocation.task.agent_id;
             let operation = match execute_native_handler_with_contracts(
@@ -1920,6 +1964,7 @@ async fn drive_execution(
                     return;
                 }
             };
+            owned.get_or_init(|| (&claim).into());
             match store.complete_native_task(&claim, &operation) {
                 Ok(Some(_)) | Ok(None) => {}
                 Err(error) => {

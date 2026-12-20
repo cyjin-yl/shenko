@@ -83,6 +83,7 @@ dirs-next = "2"
 libc = "0.2"
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 shenko-store = { path = "../../crates/shenko-store", features = ["test-support"] }
 russh = { workspace = true }
 async-trait = { workspace = true }

@@ -28,6 +28,7 @@ fn plugin() -> QqOfficialChannel {
         api,
         HealthState::disabled("qq-official", "app", "test fixture"),
         ReplyContextCache::new(16, reply_window),
+        Arc::new(crate::AdapterIngress::in_memory("qq-official", "qq:app").unwrap()),
     )
 }
 
@@ -231,8 +232,10 @@ async fn send_media_and_guild_channel_endpoints_match_official_paths() {
                 r#"{"code":0,"access_token":"mock-qq-token","expires_in":7200}"#
             } else if path.ends_with("/files") {
                 r#"{"file_info":"fi-123","ttl":3600}"#
+            } else if path.ends_with("/typing") {
+                r#"{"err_code":0}"#
             } else {
-                r#"{"id":"msg-ok","err_code":0}"#
+                r#"{"id":"msg-ok","timestamp":"2026-07-21T10:30:00+08:00"}"#
             };
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -256,21 +259,17 @@ async fn send_media_and_guild_channel_endpoints_match_official_paths() {
         .expect("upload_media");
     assert_eq!(uploaded.file_info, "fi-123");
 
-    api.send_media(&group_scope, &uploaded.file_info, Some("in-1"), 1)
-        .await
-        .expect("send_media group");
-    let user_scope = crate::qq_official::api::MediaScope::User("u1".to_string());
-    api.send_media(&user_scope, &uploaded.file_info, None, 1)
-        .await
-        .expect("send_media user");
-
-    let outbound = crate::qq_official::outbound::build_outbound(
-        "hello guild",
-        crate::qq_official::outbound::OutboundScope::Channel,
-    );
-    api.send_channel("ch1", &outbound, Some("in-2"))
-        .await
-        .expect("send_channel");
+    use crate::qq_official::outbound::{OutboundScope, build_outbound};
+    let media = serde_json::json!({"msg_type":7, "media":{"file_info": uploaded.file_info}});
+    let outbound = build_outbound("hello guild", OutboundScope::Channel);
+    for (scope, id, body, reply) in [
+        (OutboundScope::Group, "g1", media.clone(), Some("in-1")),
+        (OutboundScope::Private, "u1", media, None),
+        (OutboundScope::Channel, "ch1", outbound.wire_body(), Some("in-2")),
+    ] {
+        let message = api.prepare_message(scope, id, body, reply, 1).await.unwrap();
+        assert!(message.post().await.unwrap().accepted);
+    }
     api.typing("ch1").await.expect("typing");
     server.await.expect("server done");
 
@@ -324,6 +323,7 @@ fn default_passive_reply_window_is_sixty_minutes_and_notes_match() {
         api,
         HealthState::disabled("qq-official", "app", "test fixture"),
         replies,
+        Arc::new(crate::AdapterIngress::in_memory("qq-official", "qq:app").unwrap()),
     );
 
     assert!(

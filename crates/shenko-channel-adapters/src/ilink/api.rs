@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::common::{PlatformAnswer, PlatformHttp};
+use crate::common::{PlatformAnswer, PlatformHttp, encode_url_component};
 
 use super::config::ILinkConfig;
 
@@ -149,11 +149,14 @@ impl ILinkApi {
     }
 
     /// `POST` an authenticated JSON request.
-    async fn post(&self, path: &str, body: &Value) -> Result<Value, ILinkError> {
+    async fn request(&self, path: &str, body: &Value) -> Result<PlatformAnswer, ILinkError> {
         let url = format!("{}{path}", self.config.base_url());
         let headers = self.headers()?;
-        let answer = self.http.post_json_with_headers(&url, &headers, body).await;
-        match answer {
+        Ok(self.http.post_json_with_headers(&url, &headers, body).await)
+    }
+
+    async fn post(&self, path: &str, body: &Value) -> Result<Value, ILinkError> {
+        match self.request(path, body).await? {
             PlatformAnswer::Answered { body, .. } => {
                 let ret = body.get("ret").and_then(Value::as_i64);
                 if let Some(ret) = ret {
@@ -216,25 +219,9 @@ impl ILinkApi {
         context_token: Option<&str>,
         client_id: &str,
         text: &str,
-    ) -> Result<Value, ILinkError> {
-        let mut message = json!({
-            "from_user_id": "",
-            "to_user_id": to_user_id,
-            "client_id": client_id,
-            "message_type": 2,
-            "message_state": 2,
-            "item_list": [
-                { "type": 1, "text_item": { "text": crate::surface::plain_body(text) } }
-            ],
-        });
-        if let Some(token) = context_token {
-            message["context_token"] = Value::String(token.to_string());
-        }
-        let body = json!({
-            "msg": message,
-            "base_info": self.config.base_info(),
-        });
-        self.post("/ilink/bot/sendmessage", &body).await
+    ) -> Result<PlatformAnswer, ILinkError> {
+        let item = json!({"type": 1, "text_item": {"text": crate::surface::plain_body(text)}});
+        self.send_item(to_user_id, context_token, client_id, &item).await
     }
 
     /// Send one item into a conversation.
@@ -242,13 +229,13 @@ impl ILinkApi {
     /// The item is the provider's own message item, e.g. an `image_item`
     /// that carries the encrypted CDN descriptor of an uploaded file. The
     /// bytes were uploaded separately.
-    pub async fn send_media(
+    pub async fn send_item(
         &self,
         to_user_id: &str,
         context_token: Option<&str>,
         client_id: &str,
         item: &Value,
-    ) -> Result<Value, ILinkError> {
+    ) -> Result<PlatformAnswer, ILinkError> {
         let mut message = json!({
             "from_user_id": "",
             "to_user_id": to_user_id,
@@ -264,7 +251,7 @@ impl ILinkApi {
             "msg": message,
             "base_info": self.config.base_info(),
         });
-        self.post("/ilink/bot/sendmessage", &body).await
+        self.request("/ilink/bot/sendmessage", &body).await
     }
 
     /// Ask the provider for a typing ticket.
@@ -388,7 +375,7 @@ impl ILinkApi {
         format!(
             "{}/download?encrypted_query_param={}",
             self.config.cdn_base_url(),
-            urlencoding(encrypt_query_param)
+            encode_url_component(encrypt_query_param)
         )
     }
 }
@@ -402,20 +389,6 @@ pub struct Updates {
     pub next_cursor: Option<String>,
     /// The long-poll timeout the provider suggests.
     pub long_poll_timeout_ms: u64,
-}
-
-/// Percent-encode a query parameter.
-fn urlencoding(value: &str) -> String {
-    let mut encoded = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                encoded.push(byte as char);
-            }
-            other => encoded.push_str(&format!("%{other:02X}")),
-        }
-    }
-    encoded
 }
 
 /// The timeout the provider's long poll should use.

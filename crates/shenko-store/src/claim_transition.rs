@@ -38,7 +38,7 @@ use crate::{
         NativeReadSelector, PreparedTransition, RowTransition, RowTransitionInput,
         SCOPED_READ_RANGE_SCHEMA, TableTransition,
     },
-    native_facts::CanonicalFact,
+    native_facts::{CanonicalFact, NativeErrorDomain, column, same, source_error},
     store::storage_error,
 };
 
@@ -90,20 +90,6 @@ fn invalid(reason: impl std::fmt::Display) -> ShenkoError {
 
 fn conflict(reason: impl std::fmt::Display) -> ShenkoError {
     ShenkoError::conflict(format!("canonical native claim: {reason}"))
-}
-
-fn source_error(error: anyhow::Error) -> ShenkoError {
-    match error.downcast::<ShenkoError>() {
-        Ok(error) => error,
-        Err(error) if error.is::<rusqlite::Error>() || error.is::<serde_json::Error>() => {
-            storage_error(error)
-        }
-        Err(error) => conflict(error),
-    }
-}
-
-fn same(left: &impl Serialize, right: &impl Serialize) -> Result<bool, ShenkoError> {
-    Ok(serde_json::to_value(left)? == serde_json::to_value(right)?)
 }
 
 fn admission_type(reference: &ObjectRef) -> Result<(), ShenkoError> {
@@ -257,26 +243,11 @@ impl ClaimPlan {
     }
 }
 
-fn column<'a>(
-    table: &TableTransition,
-    row: &'a [Cell],
-    name: &str,
-) -> Result<&'a Cell, ShenkoError> {
-    table
-        .before
-        .table
-        .columns
-        .iter()
-        .position(|column| column == name)
-        .and_then(|index| row.get(index))
-        .ok_or_else(|| invalid(format!("missing {}.{name}", table.before.table.name)))
-}
-
 fn json_row<T: serde::de::DeserializeOwned>(
     table: &TableTransition,
     row: &[Cell],
 ) -> Result<T, ShenkoError> {
-    let Cell::Text(data) = column(table, row, "data")? else {
+    let Cell::Text(data) = column(table, row, "data", invalid)? else {
         return Err(invalid("row is not JSON"));
     };
     serde_json::from_str(data).map_err(invalid)
@@ -316,7 +287,8 @@ impl ClaimTransition {
             return Err(invalid(format!("incomplete {name} dependency")));
         }
         let mut rows = table.before.rows.values().filter(|row| {
-            column(table, row, id_column).is_ok_and(|value| value == &Cell::Text(id.to_string()))
+            column(table, row, id_column, invalid)
+                .is_ok_and(|value| value == &Cell::Text(id.to_string()))
         });
         let row = rows
             .next()
@@ -374,7 +346,9 @@ impl ClaimTransition {
         }
         let operation_id = native_claim_ids(&plan.task).0;
         for row in operations.before.rows.values() {
-            if column(operations, row, "operation_id")? == &Cell::Text(operation_id.to_string()) {
+            if column(operations, row, "operation_id", invalid)?
+                == &Cell::Text(operation_id.to_string())
+            {
                 return Err(invalid("first claim already has an original operation"));
             }
         }
@@ -394,7 +368,8 @@ impl ClaimTransition {
             .as_ref()
             .ok_or_else(|| invalid("claim cannot create a task"))?;
         if tasks.before.rows.get(&change.key) != Some(before)
-            || column(tasks, before, "task_id")? != &Cell::Text(plan.task.task_id.to_string())
+            || column(tasks, before, "task_id", invalid)?
+                != &Cell::Text(plan.task.task_id.to_string())
             || json_row::<serde_json::Value>(tasks, before)? != serde_json::to_value(&plan.task)?
         {
             return Err(invalid(
@@ -664,7 +639,7 @@ impl Store {
             .iter()
             .filter(|change| {
                 change.after.as_ref().is_some_and(|after| {
-                    column(tasks, after, "task_id")
+                    column(tasks, after, "task_id", invalid)
                         .is_ok_and(|id| id == &Cell::Text(task.task_id.to_string()))
                 })
             })
@@ -786,7 +761,7 @@ impl Store {
             root,
             creator,
             implementation_artifact: self.retained_native_implementation(&implementation)
-                .map_err(source_error)?,
+                .map_err(|error| source_error(error, NativeErrorDomain::Claim))?,
             implementation,
             invocation,
             birth,
@@ -842,7 +817,8 @@ impl Store {
             let mut conn = crate::timing::measure("sqlite.mutex_wait", || self.ledger.conn.lock());
             let tx = crate::timing::immediate(&mut conn).map_err(storage_error)?;
             authority.check(&tx, self.capabilities.incarnation, Some(head.agent_id))?;
-            self.check_dispatch_owner(&tx).map_err(source_error)?;
+            self.check_dispatch_owner(&tx)
+                .map_err(|error| source_error(error, NativeErrorDomain::Claim))?;
             self.validate_local_claim_birth(&tx, &plan.task, &plan.birth)?;
             if let Some(prepared) = crate::control_transition::prepared_transition_at(&tx, action_id, &input_digest)? {
                 return Ok((prepared, false));
@@ -897,12 +873,13 @@ impl Store {
             return Err(conflict("subject changed before claim"));
         }
         let task = crate::child::read_task(tx, plan.task.task_id)
-            .map_err(source_error)?
+            .map_err(|error| source_error(error, NativeErrorDomain::Claim))?
             .ok_or_else(|| conflict("task disappeared before claim"))?;
         if !same(&task, &plan.task)? {
             return Err(conflict("Pending task changed before claim"));
         }
-        crate::child::ensure_owner_active(tx, &task, head).map_err(source_error)?;
+        crate::child::ensure_owner_active(tx, &task, head)
+            .map_err(|error| source_error(error, NativeErrorDomain::Claim))?;
         let raw: String = tx
             .query_row(
                 "SELECT data FROM subject_steps WHERE step_id=?1",
@@ -925,7 +902,8 @@ impl Store {
             return Err(conflict("first claim already has an original operation"));
         }
         let claimed = plan.projection(commit, created_at)?;
-        crate::child::write_task(tx, &claimed.task).map_err(source_error)?;
+        crate::child::write_task(tx, &claimed.task)
+            .map_err(|error| source_error(error, NativeErrorDomain::Claim))?;
         Ok((
             vec![UpdatedEntity {
                 entity_id: task.task_id,
@@ -1040,7 +1018,8 @@ impl Store {
                             self.capabilities.incarnation,
                             Some(admission.subject_id),
                         )?;
-                        self.check_dispatch_owner(&tx).map_err(source_error)?;
+                        self.check_dispatch_owner(&tx)
+                            .map_err(|error| source_error(error, NativeErrorDomain::Claim))?;
                         if transition.rows.source_ledger_id != self.ledger.ledger_id()
                             || transition.plan.invocation.node_id != self.ledger.ledger_id()
                             || transition.plan.invocation.worker_id != self.capabilities.incarnation

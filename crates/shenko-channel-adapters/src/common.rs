@@ -20,7 +20,8 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 
 use shenko_types::channel::{
-    AttachmentBytes, AttachmentError, ChannelAttachment, ResolvedAttachment, MAX_ATTACHMENT_BYTES,
+    AttachmentBytes, AttachmentError, ChannelAttachment, ChannelEnvelope, ChannelError, ChannelReceipt,
+    MAX_ATTACHMENT_BYTES, ResolvedAttachment, UnknownChannelResponse,
 };
 
 /// The envelope format this adapter family produces.
@@ -28,6 +29,32 @@ use shenko_types::channel::{
 /// Bumped only when the meaning of an envelope field changes. The core reads
 /// the version, so an older sealed envelope is still recognisable.
 pub const ADAPTER_ENVELOPE_SCHEMA_VERSION: u32 = 1;
+
+/// Render the speaker, optional reply label and body. If the connector
+/// supplies an audience name, expose the native send arguments alongside it.
+pub fn staged_message(envelope: &ChannelEnvelope, audience: Option<&str>) -> String {
+    let who = envelope.actor.display_name.as_deref().map(str::trim)
+        .filter(|name| !name.is_empty()).unwrap_or(&envelope.actor.platform_id);
+    let mut text = match (&envelope.reply_target, audience) {
+        (Some(target), Some(name)) => format!(
+            "[发言者 {who} · {name}回复目标 audience={} id={}] ", target.kind, target.id
+        ),
+        (Some(target), None) => format!("[{who} · {}] ", target.label),
+        (None, _) => format!("[{who}] "),
+    };
+    text.push_str(envelope.content.text.trim());
+    if !envelope.attachments.is_empty() {
+        text.push_str("（附 ");
+        for (index, attachment) in envelope.attachments.iter().enumerate() {
+            if index != 0 {
+                text.push('、');
+            }
+            text.push_str(attachment.name.as_deref().unwrap_or(&attachment.kind));
+        }
+        text.push('）');
+    }
+    text
+}
 
 /// The connector's health, as observed by this runtime.
 ///
@@ -176,9 +203,8 @@ impl Default for TokenCache {
 
 /// How a platform answered one request.
 ///
-/// The distinction matters: `Rejected` means the platform answered and refused
-/// (nothing happened at the far end), while `Unknown` means the answer was
-/// lost and the request MAY have been executed.
+/// `Rejected` records a non-2xx HTTP answer. Only the action's own protocol
+/// can decide whether that answer rules out an effect (a 503 cannot).
 #[derive(Debug, Clone)]
 pub enum PlatformAnswer {
     /// The platform answered with a body.
@@ -188,7 +214,7 @@ pub enum PlatformAnswer {
         /// The decoded body.
         body: Value,
     },
-    /// The platform answered with a refusal.
+    /// The platform answered with a non-success HTTP status.
     Rejected {
         /// The HTTP status code.
         status: u16,
@@ -211,6 +237,43 @@ impl PlatformAnswer {
     pub fn is_answered(&self) -> bool {
         !matches!(self, PlatformAnswer::Unknown { .. })
     }
+
+    /// For actions whose provider contract defines a numeric zero as success.
+    /// Keep the full response on both sides of the verdict. Auth and upload
+    /// requests are prerequisites and never pass through this boundary.
+    pub(crate) fn action_receipt(
+        self,
+        channel: &str,
+        code_field: &str,
+        message_id: impl FnOnce(&Value) -> Option<String>,
+    ) -> Result<ChannelReceipt, ChannelError> {
+        let (status, body) = match self {
+            Self::Answered { status, body } | Self::Rejected { status, body, .. } => (status, body),
+            Self::Unknown { detail } => return Err(ChannelError::Unknown {
+                channel: channel.into(), detail, response: None,
+            }),
+        };
+        let id = message_id(&body);
+        let (accepted, retcode) = match (status, body.get(code_field).and_then(Value::as_i64)) {
+            (200..=299, Some(0)) => (true, 0),
+            (200 | 400..=407 | 409..=499, Some(code)) if code != 0 && id.is_none() => (false, code),
+            _ => return Err(ChannelError::Unknown {
+                channel: channel.into(),
+                detail: format!("HTTP {status}: inconclusive action response"),
+                response: Some(Box::new(UnknownChannelResponse {
+                    http_status: status, provider_message_id: id, raw: body,
+                })),
+            }),
+        };
+        Ok(ChannelReceipt {
+            status: if accepted { "ok" } else { "failed" }.into(),
+            retcode,
+            accepted,
+            provider_message_id: id,
+            raw: body,
+            observed_at: Utc::now(),
+        })
+    }
 }
 
 /// A small HTTP helper shared by the three adapters.
@@ -220,6 +283,7 @@ impl PlatformAnswer {
 #[derive(Clone)]
 pub struct PlatformHttp {
     client: reqwest::Client,
+    single_attempt: bool,
 }
 
 impl PlatformHttp {
@@ -230,14 +294,29 @@ impl PlatformHttp {
 
     /// Build a client with an explicit overall request timeout.
     pub fn with_timeout(timeout: Duration) -> Result<Self, String> {
+        Self::build(timeout, false)
+    }
+
+    /// For effects that cannot be replayed even through a 307/308 redirect.
+    pub fn single_attempt(timeout: Duration) -> Result<Self, String> {
+        Self::build(timeout, true)
+    }
+
+    fn build(timeout: Duration, single_attempt: bool) -> Result<Self, String> {
         let connect = timeout.min(Duration::from_secs(10));
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .connect_timeout(connect)
             .timeout(timeout)
-            .user_agent("shenko-channel-adapters/1")
+            .user_agent("shenko-channel-adapters/1");
+        if single_attempt {
+            builder = builder
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never());
+        }
+        let client = builder
             .build()
             .map_err(|error| format!("http client build failed: {error}"))?;
-        Ok(Self { client })
+        Ok(Self { client, single_attempt })
     }
 
     /// The underlying client, for multipart uploads.
@@ -371,7 +450,21 @@ impl PlatformHttp {
                 };
             }
         };
-        let body = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+        let body = match serde_json::from_slice::<Value>(&bytes) {
+            // A bodyless DELETE can be conclusive. Keep undecodable replies
+            // and literal null distinct from an empty body for reconciliation.
+            Err(_) | Ok(Value::Null) if self.single_attempt && !bytes.is_empty() => {
+                use base64::Engine;
+                match std::str::from_utf8(&bytes) {
+                    Ok(text) => serde_json::json!({"raw_text": text}),
+                    Err(_) => serde_json::json!({
+                        "raw_base64": base64::engine::general_purpose::STANDARD.encode(&bytes)
+                    }),
+                }
+            }
+            Ok(body) => body,
+            Err(_) => Value::Null,
+        };
         if (200..300).contains(&status) {
             return PlatformAnswer::Answered { status, body };
         }
@@ -390,6 +483,16 @@ impl PlatformHttp {
             body,
         }
     }
+}
+
+/// Install a process-wide rustls crypto provider if none is installed yet.
+///
+/// The dependency graph enables both `ring` (through `reqwest`) and
+/// `aws-lc-rs` (through `tokio-tungstenite`'s rustls roots feature), so rustls
+/// refuses to pick one on its own and panics on the first `wss://` connect
+/// unless a provider is installed. Idempotent: a second call is a no-op.
+pub fn ensure_tls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 /// Strip anything that could carry a credential out of a transport error.
@@ -499,10 +602,41 @@ impl ReplyContextCache {
 
     /// Remember the last inbound context of one conversation.
     pub fn record(&self, conversation: &str, context: ReplyContext) {
-        if conversation.is_empty() {
+        self.insert_locked(&mut self.inner.lock(), conversation, context);
+    }
+
+    /// A replay can fill a missing slot only. A newly admitted message can
+    /// replace a live slot unless its platform timestamp is older.
+    pub(crate) fn record_ordered(&self, conversation: &str, context: ReplyContext, replay: bool) {
+        let now = Utc::now();
+        if (now - context.at)
+            .to_std()
+            .is_ok_and(|age| age > self.window)
+        {
             return;
         }
         let mut guard = self.inner.lock();
+        if guard.get(conversation).is_some_and(|current| {
+            current.at > context.at
+                || (replay
+                    && !(now - current.at)
+                        .to_std()
+                        .is_ok_and(|age| age > self.window))
+        }) {
+            return;
+        }
+        self.insert_locked(&mut guard, conversation, context);
+    }
+
+    fn insert_locked(
+        &self,
+        guard: &mut HashMap<String, ReplyContext>,
+        conversation: &str,
+        context: ReplyContext,
+    ) {
+        if conversation.is_empty() {
+            return;
+        }
         guard.insert(conversation.to_string(), context);
         while guard.len() > self.capacity {
             let oldest = guard
@@ -810,10 +944,161 @@ pub fn mime_for_name(name: &str) -> Option<String> {
     Some(mime.to_string())
 }
 
+/// Percent-encode one UTF-8 URL path segment or query value.
+///
+/// Only ASCII letters, digits and `-_.~` stay literal. Every other byte,
+/// including a `%` from an already encoded value, becomes uppercase `%HH`.
+pub(crate) fn encode_url_component(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char);
+            }
+            other => {
+                encoded.push('%');
+                encoded.push(HEX[usize::from(other >> 4)] as char);
+                encoded.push(HEX[usize::from(other & 0x0f)] as char);
+            }
+        }
+    }
+    encoded
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shenko_types::channel::AttachmentLocator;
+    use shenko_types::channel::{
+        AttachmentLocator, ChannelActor, ChannelContent, ChannelReplyTarget,
+    };
+
+    fn test_envelope(
+        display_name: Option<&str>,
+        body: &str,
+        reply_target: Option<ChannelReplyTarget>,
+        attachments: Vec<ChannelAttachment>,
+    ) -> ChannelEnvelope {
+        ChannelEnvelope {
+            schema_version: ADAPTER_ENVELOPE_SCHEMA_VERSION,
+            provider: "test".to_string(),
+            account: "test:account".to_string(),
+            tenant: None,
+            transport_identity_domain: "test".to_string(),
+            conversation: Some("conversation".to_string()),
+            thread: None,
+            message_id: "message".to_string(),
+            source_event_revision: None,
+            occurred_at: None,
+            received_at: chrono::Utc::now(),
+            actor: ChannelActor {
+                platform_id: "platform-user".to_string(),
+                display_name: display_name.map(str::to_owned),
+                alias: None,
+                person_ref: None,
+                role_grant_ref: None,
+                group_role: None,
+                own_account: Some(false),
+            },
+            content: ChannelContent {
+                text: body.to_string(),
+                segments: vec![],
+                mentions: vec![],
+                reply_to: None,
+            },
+            reply_target,
+            attachments,
+            raw_ref: None,
+        }
+    }
+
+    fn test_reply_target() -> ChannelReplyTarget {
+        ChannelReplyTarget {
+            kind: "reply-kind".to_string(),
+            id: "reply-id".to_string(),
+            label: "reply label".to_string(),
+            account: "test:account".to_string(),
+            tenant: None,
+            conversation: Some("conversation".to_string()),
+            shape: None,
+        }
+    }
+
+    fn staged_attachment(kind: &str, name: Option<&str>) -> ChannelAttachment {
+        ChannelAttachment {
+            attachment_id: format!("attachment-{kind}"),
+            kind: kind.to_string(),
+            name: name.map(str::to_owned),
+            mime: None,
+            bytes: None,
+            hash: None,
+            locator: AttachmentLocator {
+                kind: "url".to_string(),
+                host: None,
+                path: None,
+                url: Some("https://example.com/file".to_string()),
+                params: None,
+            },
+            object: None,
+            expires_at: None,
+        }
+    }
+
+    // Expected strings below lock the existing adapter-visible projection one
+    // field at a time.
+    #[test]
+    fn staged_message_trims_named_body_and_keeps_empty_prefix_rules() {
+        let envelope = test_envelope(Some("  Alice  "), "  hello  ", None, vec![]);
+        assert_eq!(staged_message(&envelope, None), "[Alice] hello");
+
+        let empty = test_envelope(Some("Alice"), " \n\t ", None, vec![]);
+        assert_eq!(staged_message(&empty, None), "[Alice] ");
+    }
+
+    #[test]
+    fn staged_message_uses_platform_id_and_attachment_kind_for_only_attachments() {
+        let envelope = test_envelope(
+            Some(" \t "),
+            " \n ",
+            None,
+            vec![
+                staged_attachment("image", Some("photo.jpg")),
+                staged_attachment("file", None),
+            ],
+        );
+        assert_eq!(
+            staged_message(&envelope, None),
+            "[platform-user] （附 photo.jpg、file）"
+        );
+    }
+
+    #[test]
+    fn staged_message_preserves_reply_label_without_platform_audience() {
+        let envelope = test_envelope(
+            Some("Alice"),
+            "reply body",
+            Some(test_reply_target()),
+            vec![],
+        );
+        assert_eq!(
+            staged_message(&envelope, None),
+            "[Alice · reply label] reply body"
+        );
+    }
+
+    #[test]
+    fn staged_message_preserves_audience_reply_fields_and_order() {
+        let envelope = test_envelope(
+            Some("Alice"),
+            "  body  ",
+            Some(test_reply_target()),
+            vec![],
+        );
+        assert_eq!(
+            staged_message(&envelope, Some("QQ 群")),
+            "[发言者 Alice · QQ 群回复目标 audience=reply-kind id=reply-id] body"
+        );
+    }
 
     fn test_attachment(bytes: Option<u64>) -> ChannelAttachment {
         ChannelAttachment {
@@ -906,5 +1191,20 @@ mod tests {
     #[test]
     fn mime_for_name_unknown_extension() {
         assert_eq!(mime_for_name("data.xyz"), None);
+    }
+
+    #[test]
+    fn url_component_encoding_matches_the_byte_for_byte_contract() {
+        for (input, expected) in [
+            ("", ""),
+            ("azAZ09", "azAZ09"),
+            ("-_.~", "-_.~"),
+            (" ", "%20"),
+            ("+/%?&=", "%2B%2F%25%3F%26%3D"),
+            ("中文", "%E4%B8%AD%E6%96%87"),
+            ("%2F", "%252F"),
+        ] {
+            assert_eq!(encode_url_component(input), expected, "input: {input:?}");
+        }
     }
 }

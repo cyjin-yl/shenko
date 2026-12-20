@@ -429,6 +429,14 @@ fn activate_environment_in_transaction(
 impl Node {
     // ---------------------------------------------------- environment -----
 
+    /// A cheap token that changes whenever this Node file was written, by
+    /// this connection (`total_changes`) or by any other (`data_version`).
+    /// Pollers compare it before re-running a full projection.
+    pub fn change_token(&self) -> Result<(i64, u64)> {
+        let data_version: i64 = self.conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        Ok((data_version, self.conn.total_changes()))
+    }
+
     /// The active environment selector, if any. Read-only: an installation
     /// that never activated a generation reports `None` and is not mutated.
     pub fn environment_selector(&self) -> Result<Option<EnvironmentSelector>> {

@@ -314,7 +314,23 @@ struct RuntimeState {
     providers: BTreeMap<String, ProviderEntry>,
     capabilities: BTreeMap<String, CapabilityEntry>,
     help: BTreeMap<String, HelpEntry>,
-    changes: Vec<RuntimeChange>,
+    changes: std::collections::VecDeque<RuntimeChange>,
+    changes_dropped: u64,
+}
+
+/// Bound on the undrained change log. Only a one-shot discovery drains it;
+/// a long-lived daemon keeps the newest changes and counts the rest, like
+/// the hook queue, instead of growing with every re-registration.
+const MAX_RUNTIME_CHANGES: usize = 1024;
+
+impl RuntimeState {
+    fn record_change(&mut self, change: RuntimeChange) {
+        if self.changes.len() >= MAX_RUNTIME_CHANGES {
+            self.changes.pop_front();
+            self.changes_dropped += 1;
+        }
+        self.changes.push_back(change);
+    }
 }
 
 /// The live plugin runtime registry.
@@ -370,7 +386,12 @@ impl PluginRuntime {
 
     /// The observed changes since the last drain.
     pub fn drain_changes(&self) -> Vec<RuntimeChange> {
-        std::mem::take(&mut self.state.write().changes)
+        std::mem::take(&mut self.state.write().changes).into()
+    }
+
+    /// How many changes were dropped because the undrained log was full.
+    pub fn dropped_changes(&self) -> u64 {
+        self.state.read().changes_dropped
     }
 
     /// Produce the capability-changed event of one capability.
@@ -432,7 +453,7 @@ impl PluginRuntime {
         state
             .providers
             .insert(registration.provider_id.clone(), ProviderEntry { view, epoch });
-        state.changes.push(RuntimeChange::ProviderRegistered {
+        state.record_change(RuntimeChange::ProviderRegistered {
             provider_id: registration.provider_id.clone(),
             provider_kind: kind,
             version,
@@ -454,7 +475,7 @@ impl PluginRuntime {
             return false;
         }
         state.providers.remove(&handle.provider_id);
-        state.changes.push(RuntimeChange::ProviderWithdrawn {
+        state.record_change(RuntimeChange::ProviderWithdrawn {
             provider_id: handle.provider_id.clone(),
         });
         state.revision += 1;
@@ -470,7 +491,7 @@ impl PluginRuntime {
         if state.providers.remove(provider_id).is_none() {
             return false;
         }
-        state.changes.push(RuntimeChange::ProviderWithdrawn {
+        state.record_change(RuntimeChange::ProviderWithdrawn {
             provider_id: provider_id.to_owned(),
         });
         state.revision += 1;
@@ -495,7 +516,7 @@ impl PluginRuntime {
         entry.view.health = health;
         state.revision += 1;
         state.capability_revision += 1;
-        state.changes.push(RuntimeChange::ProviderHealthChanged {
+        state.record_change(RuntimeChange::ProviderHealthChanged {
             provider_id: provider_id.to_owned(),
             health,
         });
@@ -534,7 +555,7 @@ impl PluginRuntime {
             registration.capability_id.clone(),
             CapabilityEntry { view, epoch },
         );
-        state.changes.push(RuntimeChange::CapabilityRegistered {
+        state.record_change(RuntimeChange::CapabilityRegistered {
             capability_id: registration.capability_id.clone(),
             version,
             provider_id,
@@ -593,7 +614,7 @@ impl PluginRuntime {
         state.capabilities.remove(&handle.capability_id);
         state.revision += 1;
         state.capability_revision += 1;
-        state.changes.push(RuntimeChange::CapabilityWithdrawn {
+        state.record_change(RuntimeChange::CapabilityWithdrawn {
             capability_id: handle.capability_id.clone(),
         });
         let revision = state.revision;

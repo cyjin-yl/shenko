@@ -77,6 +77,7 @@ pub const ARCHIVE_SCHEMA: u32 = 17;
 pub(crate) const ROOT_FACT_SCHEMA: u32 = 14;
 const DIRECT_COMPLETION_SCHEMA: u32 = 15;
 pub(crate) const PAGED_INVENTORY_SCHEMA: u32 = 16;
+pub(crate) const DELTA_SCOPE_SCHEMA: u32 = 17;
 
 pub(crate) const ROOT_FACT_CLASSES: &[&str] = &[
     "evidence_receipt_conflicts", "cognitive_root_nodes", "cognitive_root_requests",
@@ -100,10 +101,15 @@ pub(crate) fn validate_manifest_schema(manifest: &CognitionManifest) -> Result<(
     let paged = manifest.objects.iter().any(|object|
         object.codec.name == crate::control_predecessor::ROOT_CODEC
             && object.codec.major == crate::control_predecessor::PAGED_INVENTORY_MAJOR);
+    let scoped = manifest.objects.iter().any(|object|
+        object.codec.name == crate::control_predecessor::ROOT_CODEC
+        && object.codec.major == crate::control_predecessor::DELTA_MAJOR);
     let publication = manifest.objects.iter().any(|object|
         crate::arming_transition::uses_publication_predicate(&object.codec));
     ensure!(manifest.schema >= PAGED_INVENTORY_SCHEMA || !paged,
         "schema-{} archive cannot carry control predecessor codec 3", manifest.schema);
+    ensure!(manifest.schema >= DELTA_SCOPE_SCHEMA || !scoped,
+        "schema-{} archive cannot carry control predecessor codec 4", manifest.schema);
     ensure!(manifest.schema >= 16 || !publication,
         "schema-{} archive cannot carry native arm codec 8/9", manifest.schema);
     ensure!(manifest.schema != 16 || !(paged && publication),

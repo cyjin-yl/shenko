@@ -18,7 +18,7 @@ use shenko_store::Store;
 use shenko_types::{
     authority::{
         CommitAdmission, CommitAuthorityGrant, CommitAuthorityGuard, CommitAuthorityProvider,
-        CommitAuthorityStamp, authority_fenced,
+        CommitAuthorityStamp, authority_fenced, model_evidence_fenced,
     },
     error::ShenkoError,
     ids::{BranchId, EntityId},
@@ -61,7 +61,7 @@ pub(crate) fn observation_failure(error: anyhow::Error) -> anyhow::Error {
     error.context(RuntimeObservationFailure)
 }
 
-fn has_storage_failure(error: &anyhow::Error) -> bool {
+pub(crate) fn has_storage_failure(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<ShenkoError>()
         .is_some_and(|error| matches!(error, ShenkoError::Storage(_)))
@@ -137,8 +137,10 @@ impl RuntimeAuthority {
 
     fn require_model_eligibility(&self) -> Result<(), ShenkoError> {
         if !self.model_is_eligible() {
-            self.request_recovery("the configured binding lost fresh model usability evidence");
-            return Err(authority_fenced("model usability evidence is absent or expired"));
+            // The gate only withholds new work: a live runtime parks and
+            // rechecks eligibility instead of tearing the runtime down.
+            return Err(model_evidence_fenced(
+                "model usability evidence is absent or expired"));
         }
         Ok(())
     }
@@ -192,9 +194,12 @@ impl RuntimeAuthority {
             let current_branch = grant.admission.branch_id.0 == snapshot.identity.branch_id.0;
             let outcome = match store.settled_control_recovery(&grant)? {
                 Some(outcome) => outcome,
-                None => match node.admission_objects(&grant.admission.payload_ref) {
-                    Ok(objects) => store.recover_control_admission(&grant, &objects, selected_here && current_branch)?,
-                    Err(error) => store.retain_unreadable_control_admission(&grant, error)?,
+                None => match store.reconcile_unreplayable_control_admission(&grant) {
+                    Ok(Some(outcome)) => outcome,
+                    Ok(None) | Err(_) => match node.admission_objects(&grant.admission.payload_ref) {
+                        Ok(objects) => store.recover_control_admission(&grant, &objects, selected_here && current_branch)?,
+                        Err(error) => store.retain_unreadable_control_admission(&grant, error)?,
+                    },
                 },
             };
             if outcome == shenko_store::ControlRecoveryOutcome::ReconciliationRequired && current_branch {
@@ -427,20 +432,24 @@ impl CommitAuthorityProvider for RuntimeAuthority {
             .store
             .upgrade()
             .ok_or_else(|| authority_fenced("authority Store was disposed"))?;
-        // The closure spans the whole cognition snapshot. Carry only the
-        // bytes this Node does not hold yet; it verifies the closure itself.
+        // The predecessor carries this action's own read scope, so its closure
+        // is bounded by that scope. Carry only the bytes this Node does not
+        // hold yet, learned by one point lookup per object instead of scanning
+        // the Node's whole object table; it verifies the closure itself.
+        let missing = store
+            .admission_missing_objects(&admission.payload_ref)
+            .map_err(|error| self.failure(error, term))?;
         let held = Node::open(&self.data_dir.join("node"))
-            .and_then(|node| node.object_digests())
+            .and_then(|node| node.held_object_digests(&missing))
             .map_err(|error| self.failure(error, term))?;
         let objects = store
-            .admission_objects_excluding(&admission.payload_ref, &held)
+            .stream_admission_objects(&admission.payload_ref, &held)
             .map_err(|error| self.failure(error, term))?;
-        drop(held);
         let grant = crate::node_sync::commit_admission(
             &self.data_dir,
             &store,
             admission,
-            objects.into_iter().map(Ok),
+            objects,
             &self.cancel,
         )
         .map_err(|error| self.failure(error, term))?;
@@ -466,22 +475,28 @@ impl CommitAuthorityProvider for RuntimeAuthority {
         &self,
         grant: Option<&CommitAuthorityGrant>,
     ) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
-        self.acquire_reserved(grant, None)
+        self.acquire_reserved(grant, None, false)
     }
 
     fn acquire_installed(&self, grant: Option<&CommitAuthorityGrant>,
         permit: shenko_types::installation::InstallationPermit,
     ) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
-        self.acquire_reserved(grant, Some(permit))
+        self.acquire_reserved(grant, Some(permit), false)
+    }
+
+    fn acquire_operator_reconciliation(&self, permit: Option<shenko_types::installation::InstallationPermit>)
+        -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+        self.acquire_reserved(None, permit, true)
     }
 }
 
 impl RuntimeAuthority {
     fn acquire_reserved(&self, grant: Option<&CommitAuthorityGrant>,
         permit: Option<shenko_types::installation::InstallationPermit>,
+        operator_reconciliation: bool,
     ) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
         let replay_requested = grant.is_some_and(|grant| grant.replayed);
-        if !replay_requested {
+        if !replay_requested && !operator_reconciliation {
             self.require_model_eligibility()?;
         }
         let path = self.data_dir.join("node");
@@ -502,7 +517,6 @@ impl RuntimeAuthority {
         // A stamp-less guard permits only the Store's separately checked
         // canonical materialization, never a fresh mutation or external send.
         if replay_requested && !self.model_is_eligible() {
-            self.request_recovery("the configured binding lost fresh model usability evidence");
             return Ok(Box::new(ReservedAuthority {
                 _reservation: reservation,
                 stamp: None,

@@ -1028,6 +1028,8 @@ fn competing_s1_rejects_stale_writer_without_partial_commit() -> Result<()> {
 #[test]
 fn frozen_control_predecessor_keeps_original_optional_object_membership() -> Result<()> {
     use shenko_types::{authority::CommitAdmission, ids::EntityId, object::Digest};
+    // The scoped predecessor codec a current capture seals.
+    const DELTA_MAJOR_SCHEMA: u32 = 4;
 
     // The real d16 failure named a not-yet-published child input by a nested
     // contract_digest. Publishing those exact bytes later grew an older
@@ -1037,8 +1039,16 @@ fn frozen_control_predecessor_keeps_original_optional_object_membership() -> Res
     let bootstrap = serde_json::to_vec(&serde_json::json!({"contract_digest": future_digest}))?;
     let (dir, store, agent) = initialized_subject_with_bootstrap_event(&bootstrap);
     let bootstrap_ref = store.cas.seal_object(&bootstrap, "application/json", "test", "raw", 1)?.object;
-    let (head, _) = store.load_subject(agent)?;
-    let frozen = store.prepare_control_predecessor(&head)?;
+    let (head, planned) = store.load_subject(agent)?;
+    // The scope names the head's registered successor step, so a legacy
+    // re-seal of these same rows still satisfies that reader's
+    // whole-library branch gate.
+    // The subject root task owns the bootstrap event object as its frozen
+    // input, so its row belongs to this action's read scope.
+    let root_task = store.get_task(head.subject_root_task_id)?.context("subject root task")?;
+    let frozen = store.prepare_control_predecessor_for_admission(
+        &head, std::slice::from_ref(&root_task), std::slice::from_ref(&planned),
+    )?;
     let admission = CommitAdmission {
         schema_version: 1, subject_id: agent, branch_id: head.branch_id.clone(),
         conflict_key: "frozen-optional-membership".into(), conflict_aliases: Vec::new(),
@@ -1047,35 +1057,42 @@ fn frozen_control_predecessor_keeps_original_optional_object_membership() -> Res
         controller_epoch: head.controller_epoch, software_generation: head.software_generation.clone(),
         operation_id: None, attempt_id: None, payload_ref: frozen.clone(),
     };
-    let before = store.inspect_control_predecessor(&frozen, &admission)?;
+    let before = store.inspect_control_predecessor_for_admission(
+        &frozen, &admission, std::slice::from_ref(&root_task), std::slice::from_ref(&planned),
+    )?;
     let original_root = store.cas.read_object(&frozen.digest)?;
 
-    // Codec 3 pages the frozen inventory; this small one fits in one page.
-    // Codec 2 kept the same sorted list inline in its root and keeps its reader.
-    let mut inline: serde_json::Value = serde_json::from_slice(&original_root)?;
-    let tree = inline.as_object_mut().context("predecessor root")?.remove("inventory").context("paged inventory")?;
-    let tree: shenko_types::object::ObjectRef = serde_json::from_value(tree)?;
-    let page: serde_json::Value = serde_json::from_slice(&store.cas.read_object(&tree.digest)?)?;
-    assert_eq!((page["kind"].as_str(), page["children"].as_array().map(Vec::len)), (Some("inventory"), Some(0)));
-    let mut listed: Vec<Digest> = serde_json::from_value(page["entries"].clone())?;
-    listed.sort();
-    assert_eq!(listed.len() as u64, inline["object_count"].as_u64().context("object count")?);
-    inline["object_inventory"] = serde_json::to_value(&listed)?;
-    inline["schema_version"] = 2.into();
-    let inline_ref = store.cas.seal_object(&serde_json::to_vec(&inline)?, "application/json",
-        "commit-authority", "store-control-predecessor", 2)?.object;
-    assert_eq!(store.inspect_control_predecessor(&inline_ref, &admission)?.fingerprint, before.fingerprint);
-    // A paged inventory that claims one more object than its pages hold is refused.
+    // A scoped root freezes the optional bare hints its closure followed:
+    // this one followed none, because the object was never published.
+    let inline: serde_json::Value = serde_json::from_slice(&original_root)?;
+    assert_eq!(inline["schema_version"], serde_json::json!(DELTA_MAJOR_SCHEMA),
+        "a current capture seals the scoped predecessor codec");
+    assert_eq!(inline.get("inventory"), None, "a scoped root carries no paged inventory");
+    assert_eq!(inline.get("object_inventory"), None, "a scoped root freezes no inline inventory");
+    let listed = inline["object_count"].as_u64().context("object count")?;
+    let frozen_hints: Vec<Digest> = serde_json::from_value(inline["optional"].clone())?;
+    assert!(frozen_hints.is_empty(), "an unpublished optional object is not part of the frozen scope");
+    // A scoped root that claims one more object than its closure proved is refused.
     let mut short: serde_json::Value = serde_json::from_slice(&original_root)?;
-    short["object_count"] = (listed.len() + 1).into();
+    short["object_count"] = (listed + 1).into();
     let short = store.cas.seal_object(&serde_json::to_vec(&short)?, "application/json",
-        "commit-authority", "store-control-predecessor", 3)?.object;
-    assert!(store.inspect_control_predecessor(&short, &admission).is_err());
+        "commit-authority", "store-control-predecessor", DELTA_MAJOR_SCHEMA)?.object;
+    assert!(store.inspect_control_predecessor_for_admission(&short, &admission, std::slice::from_ref(&root_task), std::slice::from_ref(&planned)).is_err());
+    // The optional hints a scoped root froze are part of that proof: an
+    // unordered list is refused rather than silently reordered.
+    let mut unordered: serde_json::Value = serde_json::from_slice(&original_root)?;
+    unordered["optional"] = serde_json::to_value(vec![Digest::blake3(b"second"), Digest::blake3(b"first")])?;
+    let unordered = store.cas.seal_object(&serde_json::to_vec(&unordered)?, "application/json",
+        "commit-authority", "store-control-predecessor", DELTA_MAJOR_SCHEMA)?.object;
+    assert!(store.inspect_control_predecessor_for_admission(&unordered, &admission, std::slice::from_ref(&root_task), std::slice::from_ref(&planned)).is_err());
 
     // This explicit legacy fixture uses only schema-12-representable facts.
     // It is not a writer downgrade. The old codec keeps its original reader.
     let mut legacy = inline;
-    legacy.as_object_mut().unwrap().remove("object_inventory");
+    let legacy = legacy.as_object_mut().unwrap();
+    legacy.remove("touched");
+    legacy.remove("optional");
+    legacy.remove("direct_target");
     legacy["schema_version"] = 1.into();
     legacy["manifest"]["schema"] = 12.into();
     legacy["manifest"]["fact_classes"].as_array_mut().context("predecessor fact classes")?
@@ -1085,42 +1102,43 @@ fn frozen_control_predecessor_keeps_original_optional_object_membership() -> Res
         )));
     let legacy = store.cas.seal_object(&serde_json::to_vec(&legacy)?, "application/json",
         "commit-authority", "store-control-predecessor", 1)?.object;
-    assert_eq!(store.inspect_control_predecessor(&legacy, &admission)?.fingerprint, before.fingerprint);
+    assert_eq!(store.inspect_control_predecessor_for_admission(&legacy, &admission, std::slice::from_ref(&root_task), std::slice::from_ref(&planned))?.fingerprint, before.fingerprint);
 
     let published = store.cas.seal_object(future_bytes, "application/json", "model-child", "frozen-input", 1)?.object;
     assert_eq!(published.digest, future_digest);
-    let after = store.inspect_control_predecessor(&frozen, &admission)
+    let after = store.inspect_control_predecessor_for_admission(&frozen, &admission, std::slice::from_ref(&root_task), std::slice::from_ref(&planned))
         .context("late optional publication must not grow an already frozen predecessor")?;
     assert_eq!(after.fingerprint, before.fingerprint);
     assert_eq!(store.cas.read_object(&frozen.digest)?, original_root);
-    assert_eq!(frozen.codec.major, 3);
-    assert_eq!(store.inspect_control_predecessor(&inline_ref, &admission)?.fingerprint, before.fingerprint);
-    assert!(store.inspect_control_predecessor(&legacy, &admission).is_err(),
-        "do not reinterpret the legacy live-discovery inventory as codec 2");
+    assert_eq!(frozen.codec.major, 4);
+    assert!(store.inspect_control_predecessor_for_admission(&legacy, &admission, std::slice::from_ref(&root_task), std::slice::from_ref(&planned)).is_err(),
+        "a scoped root re-sealed as legacy codec 1 is refused: its closure omits the now-published optional object");
 
     // A later capture really includes the now-published optional object.
     // Its loss cannot be excused using the earlier capture's exclusion.
-    let later = store.prepare_control_predecessor(&head)?;
-    let later_before = store.inspect_control_predecessor(&later, &admission)?;
+    let later = store.prepare_control_predecessor_for_admission(
+        &head, std::slice::from_ref(&root_task), std::slice::from_ref(&planned),
+    )?;
+    let later_before = store.inspect_control_predecessor_for_admission(&later, &admission, std::slice::from_ref(&root_task), std::slice::from_ref(&planned))?;
     assert_ne!(later_before.fingerprint, before.fingerprint);
     drop(store);
     let reopened = Store::open(dir.join("head.db"), dir.join("cas"))?;
-    assert_eq!(reopened.inspect_control_predecessor(&frozen, &admission)?.fingerprint, before.fingerprint);
+    assert_eq!(reopened.inspect_control_predecessor_for_admission(&frozen, &admission, std::slice::from_ref(&root_task), std::slice::from_ref(&planned))?.fingerprint, before.fingerprint);
     let path = reopened.cas.verified_object_path(&published)?;
     std::fs::write(&path, vec![b'!'; future_bytes.len()])?;
-    assert!(reopened.inspect_control_predecessor(&later, &admission).is_err());
-    assert_eq!(reopened.inspect_control_predecessor(&frozen, &admission)?.fingerprint, before.fingerprint);
+    assert!(reopened.inspect_control_predecessor_for_admission(&later, &admission, std::slice::from_ref(&root_task), std::slice::from_ref(&planned)).is_err());
+    assert_eq!(reopened.inspect_control_predecessor_for_admission(&frozen, &admission, std::slice::from_ref(&root_task), std::slice::from_ref(&planned))?.fingerprint, before.fingerprint);
     std::fs::write(path, future_bytes)?;
-    assert_eq!(reopened.inspect_control_predecessor(&later, &admission)?.fingerprint, later_before.fingerprint);
+    assert_eq!(reopened.inspect_control_predecessor_for_admission(&later, &admission, std::slice::from_ref(&root_task), std::slice::from_ref(&planned))?.fingerprint, later_before.fingerprint);
 
     // The allowlist restricts bare hints only. A required typed object still
     // fails full integrity verification; neither snapshot can omit it.
     let bootstrap_path = reopened.cas.verified_object_path(&bootstrap_ref)?;
     std::fs::write(&bootstrap_path, vec![b'?'; bootstrap.len()])?;
-    assert!(reopened.inspect_control_predecessor(&frozen, &admission).is_err());
-    assert!(reopened.inspect_control_predecessor(&later, &admission).is_err());
+    assert!(reopened.inspect_control_predecessor_for_admission(&frozen, &admission, std::slice::from_ref(&root_task), std::slice::from_ref(&planned)).is_err());
+    assert!(reopened.inspect_control_predecessor_for_admission(&later, &admission, std::slice::from_ref(&root_task), std::slice::from_ref(&planned)).is_err());
     std::fs::write(bootstrap_path, &bootstrap)?;
-    assert_eq!(reopened.inspect_control_predecessor(&frozen, &admission)?.fingerprint, before.fingerprint);
+    assert_eq!(reopened.inspect_control_predecessor_for_admission(&frozen, &admission, std::slice::from_ref(&root_task), std::slice::from_ref(&planned))?.fingerprint, before.fingerprint);
     Ok(())
 }
 
@@ -1695,6 +1713,115 @@ fn pending_inbox_summary_counts_input_beyond_the_selector_page() -> Result<()> {
     assert_eq!(count(&waiting, "web_ui"), Some((3, 0)), "{waiting:?}");
     assert_eq!(store.pending_inbox_events(agent, 2)?.len(), 2);
     assert_eq!(store.pending_inbox_summary(agent)?, waiting);
+    Ok(())
+}
+
+#[test]
+fn fresh_qq_official_input_precedes_aged_backlog_and_old_rows_still_rotate() -> Result<()> {
+    use chrono::Duration;
+    use shenko_types::{ids::EntityId, inbox::{InboxEvent, InboxEventKind}};
+
+    let (dir, store, agent) = initialized_subject();
+    let admit = |source: &str, index: usize, at: chrono::DateTime<chrono::Utc>| -> Result<EntityId> {
+        let id = EntityId::new();
+        let event = InboxEvent {
+            event_id: id,
+            kind: InboxEventKind::Message,
+            payload: serde_json::json!({"text": format!("{source} {index}")}),
+            source: source.into(),
+            created_at: at,
+        };
+        store.admit_inbox_event(id, agent, "message", source, &serde_json::to_value(&event)?)?;
+        Ok(id)
+    };
+    let mut napcat = Vec::new();
+    for index in 0..72 {
+        napcat.push(admit("napcat", index, chrono::Utc::now() - Duration::days(15))?);
+    }
+    let mut official = Vec::new();
+    for index in 0..72 {
+        official.push(admit("qqofficial", index, chrono::Utc::now() - Duration::days(15))?);
+    }
+    {
+        let conn = rusqlite::Connection::open(dir.join("head.db"))?;
+        conn.execute(
+            "UPDATE inbox_events SET created_at=datetime('now','-15 days')
+             WHERE agent_id=?1 AND kind='message'",
+            [agent.to_string()],
+        )?;
+    }
+
+    // The backlog reading still counts aged undisposed interactive input as
+    // waiting input; the freshness window only orders selection.
+    let waiting = store.pending_inbox_summary(agent)?;
+    let count = |source: &str| {
+        waiting
+            .iter()
+            .find(|summary| summary.source == source)
+            .map(|summary| (summary.fresh, summary.returning))
+    };
+    assert_eq!(count("napcat"), Some((72, 0)), "{waiting:?}");
+    assert_eq!(count("qqofficial"), Some((72, 0)), "{waiting:?}");
+
+    // No fresh input: the aged rows are still eligible and alternate by source.
+    let aged_page: Vec<EntityId> = store
+        .pending_inbox_events(agent, 64)?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(aged_page.len(), 64);
+    assert_eq!(aged_page[0], napcat[0]);
+    assert_eq!(aged_page[1], official[0]);
+    assert_eq!(aged_page[2], napcat[1]);
+    assert_eq!(aged_page[3], official[1]);
+    assert_eq!(aged_page.iter().filter(|id| napcat.contains(id)).count(), 32);
+    assert_eq!(aged_page.iter().filter(|id| official.contains(id)).count(), 32);
+    let conn = rusqlite::Connection::open(dir.join("head.db"))?;
+    let (rows, unconsumed): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), SUM(consumed=0) FROM inbox_events
+         WHERE agent_id=?1 AND kind='message'",
+        [agent.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!((rows, unconsumed), (144, 144), "selection must preserve history");
+    // Simulate handling the first page so the next read advances the backlog.
+    for id in &aged_page {
+        conn.execute(
+            "UPDATE inbox_events SET consumed=1 WHERE event_id=?1",
+            [id.to_string()],
+        )?;
+    }
+    drop(conn);
+    let next_aged: Vec<EntityId> = store
+        .pending_inbox_events(agent, 64)?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(next_aged.len(), 64);
+    assert!(next_aged.iter().all(|id| !aged_page.contains(id)));
+    assert_eq!(next_aged[0], napcat[32]);
+    assert_eq!(next_aged[1], official[32]);
+
+    // A fresh real-time QQ official message takes the first page ahead of
+    // the still-aged rows.
+    let fresh = admit("qqofficial", 1000, chrono::Utc::now())?;
+    let first_page = store.pending_inbox_events(agent, 64)?;
+    assert_eq!(first_page.len(), 64);
+    assert_eq!(first_page[0].0, fresh);
+    assert_eq!(
+        first_page[1..].iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        next_aged[..63],
+    );
+    let event: InboxEvent = serde_json::from_str(&first_page[0].1)?;
+    assert_eq!(event.event_id, fresh);
+    assert_eq!(event.source, "qqofficial");
+    let conn = rusqlite::Connection::open(dir.join("head.db"))?;
+    let rows: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM inbox_events WHERE agent_id=?1 AND kind='message'",
+        [agent.to_string()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(rows, 145, "aged originals remain durable after fresh selection");
     Ok(())
 }
 
@@ -2445,6 +2572,97 @@ fn publication_state(store: &Store, intent_id: shenko_types::ids::EntityId) -> S
         .find(|intent| intent.intent_id == intent_id)
         .expect("the admitted publication intent is readable")
         .state
+}
+
+#[test]
+fn publication_refusals_settle_without_claiming_provider_acceptance_or_rearming() -> Result<()> {
+    use shenko_types::channel::ChannelReceipt;
+    use shenko_types::evidence::ObservationLevel;
+    use shenko_types::operation::{EffectStatus, OperationOutcome, OperationState};
+
+    let (_dir, store, agent) = initialized_subject();
+    store.start_subject_dispatcher()?;
+    for level in [Some(ObservationLevel::TransportWritten), None] {
+        let intent = publication_intent();
+        let id = intent.intent_id;
+        commit_publication_step(&store, agent, &intent)?;
+        let armed = store.arm_publication(id, &publication_dispatch())?.unwrap();
+        if level.is_some() {
+            store.record_publication_receipt(&armed, &ChannelReceipt {
+                status: "400".into(),
+                retcode: 40022001,
+                accepted: false,
+                provider_message_id: None,
+                raw: serde_json::json!({"code":11263,"err_code":40022001}),
+                observed_at: chrono::Utc::now(),
+            })?;
+        } else {
+            store.record_publication_refusal(&armed, "audience changed")?;
+        }
+        store.reconcile_subject_publications()?;
+        let operation = store.external_operation(id)?;
+        assert_eq!(operation.state, OperationState::Resolved);
+        assert_eq!(operation.outcome, Some(OperationOutcome::Failed));
+        assert_eq!(operation.effect_status, EffectStatus::None);
+        assert_eq!(publication_state(&store, id), "settled");
+        assert_eq!(store.external_operation_evidence(id)?[0].observation_level, level);
+        assert!(store.arm_publication(id, &publication_dispatch())?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn unknown_publication_retains_private_response_after_reopen_without_rearming() -> Result<()> {
+    use shenko_types::channel::{ChannelReceipt, UnknownChannelResponse};
+    use shenko_types::operation::{EffectStatus, OperationState};
+
+    let (dir, store, agent) = initialized_subject();
+    store.start_subject_dispatcher()?;
+    let intent = publication_intent();
+    let id = intent.intent_id;
+    commit_publication_step(&store, agent, &intent)?;
+    let armed = store.arm_publication(id, &publication_dispatch())?.unwrap();
+    let raw =
+        serde_json::json!({"id":"private-id", "trace_id":"private-trace", "timestamp":"invalid"});
+    store.record_publication_unknown(
+        &armed,
+        "incomplete answer",
+        Some(Box::new(UnknownChannelResponse {
+            http_status: 200,
+            provider_message_id: Some("private-id".into()),
+            raw: raw.clone(),
+        })),
+    )?;
+    drop(store);
+
+    let store = Store::open(dir.join("head.db"), dir.join("cas"))?;
+    store.start_subject_dispatcher()?;
+    store.reconcile_subject_publications()?;
+    let operation = store.external_operation(id)?;
+    assert_eq!(operation.state, OperationState::Reconciling);
+    assert_eq!(operation.effect_status, EffectStatus::Unknown);
+    assert_eq!(operation.outcome, None);
+    assert!(
+        store
+            .arm_publication(id, &publication_dispatch())?
+            .is_none()
+    );
+    assert_eq!(store.external_operation_attempts(id)?.len(), 1);
+    let evidence = store.external_operation_evidence(id)?;
+    assert_eq!(evidence.len(), 1);
+    assert_eq!(evidence[0].attempt_id, Some(armed.attempt_id));
+    assert!(evidence[0].observation_level.is_none());
+    let receipt: ChannelReceipt =
+        serde_json::from_slice(&store.cas.read_object(&evidence[0].raw_ref.digest)?)?;
+    assert_eq!(receipt.status, "unknown");
+    assert!(!receipt.accepted);
+    assert_eq!(receipt.provider_message_id.as_deref(), Some("private-id"));
+    assert_eq!(receipt.raw["http_status"], 200);
+    assert_eq!(receipt.raw["response"], raw);
+    let visible = store.channel_conversation_messages(agent, 10)?;
+    assert!(visible.iter().any(|m| m.message_id == id.to_string()));
+    assert!(!serde_json::to_string(&visible)?.contains("private-"));
+    Ok(())
 }
 
 #[test]
@@ -3534,6 +3752,66 @@ fn canonical_s1_conflicting_readset_and_partial_sql_fault_never_publish_a_receip
     Ok(())
 }
 
+#[test]
+fn control_recovery_rejects_a_mismatched_controller_epoch_before_replay_or_debt() -> Result<()> {
+    let (_dir, source, agent) = initialized_subject();
+    let chosen = canonical_source(&source, agent, true)?;
+    let (head, first) = source.load_subject(agent)?;
+    let result = recorded_result(&source, &head, first)?;
+    let next = shenko_types::ids::EntityId::new();
+    let step = committed_candidate(&source, result, next);
+    assert!(source.commit_step_and_advance_head(&step, &head, next).is_err());
+    let mut grant = chosen.lock().clone().context("chosen S1")?;
+    let objects = source.admission_objects(&grant.admission.payload_ref)?;
+    grant.admission.controller_epoch.0 += 1;
+
+    let fast = source.reconcile_unreplayable_control_admission(&grant).err()
+        .context("fast recovery accepted a different controller epoch")?;
+    let full = source.recover_control_admission(&grant, &objects, true).err()
+        .context("full recovery accepted a different controller epoch")?;
+    assert!(fast.to_string().contains("immutable admission"), "{fast}");
+    assert!(full.to_string().contains("immutable admission"), "{full}");
+    assert!(source.pending_control_reconciliations(agent)?.is_empty());
+    assert_eq!(source.load_subject(agent)?.0.next_step_id, head.next_step_id);
+    Ok(())
+}
+
+#[test]
+fn unreplayable_control_action_records_debt_without_reading_predecessor_closure() -> Result<()> {
+    use shenko_store::ControlRecoveryOutcome;
+    use shenko_types::object::Digest;
+    let (_dir, source, agent) = initialized_subject();
+    let chosen = canonical_source(&source, agent, true)?;
+    let (head, first) = source.load_subject(agent)?;
+    let result = recorded_result(&source, &head, first)?;
+    let next = shenko_types::ids::EntityId::new();
+    let publication = publication_intent();
+    let step = committed_candidate_with(&source, result, next, vec![publication]);
+    assert!(source.commit_step_and_advance_head(&step, &head, next).is_err());
+    let original = chosen.lock().clone().context("chosen S1")?;
+    assert_eq!(source.reconcile_unreplayable_control_admission(&original)?, None);
+    let mut envelope: serde_json::Value = serde_json::from_slice(
+        &source.cas.read_object(&original.admission.payload_ref.digest)?)?;
+    envelope["action"] = serde_json::json!({
+        "kind": "native.park",
+        "detail": {"reason": "test"},
+        "task_id": null,
+    });
+    envelope["predecessor_ref"]["digest"] = serde_json::to_value(Digest::blake3(b"absent predecessor"))?;
+    let payload = source.cas.seal_object(
+        &serde_json::to_vec(&envelope)?, "application/json", "commit-authority", "commit-admission", 1,
+    )?.object;
+    let mut grant = original;
+    grant.admission.payload_ref = payload;
+    assert_eq!(
+        source.reconcile_unreplayable_control_admission(&grant)?,
+        Some(ControlRecoveryOutcome::ReconciliationRequired),
+    );
+    assert_eq!(source.pending_control_reconciliations(agent)?.len(), 1);
+    assert!(!source.control_admission_applied_here(&grant.admission)?);
+    Ok(())
+}
+
 /// One real S1 sequence with the installed authority fixture: unrelated large
 /// history and large complete read ranges permit a bounded canonical result;
 /// oversized actual deltas use the separate original-plan capacity consumers.
@@ -3626,7 +3904,7 @@ fn canonical_s1_capacity_is_local_to_captured_rows_and_retains_the_decision() ->
 #[test]
 fn chosen_s1_recovers_with_typed_and_legacy_root_predecessors() -> Result<()> {
     use shenko_store::ControlRecoveryOutcome;
-    use shenko_types::{authority::CommitAuthorityGrant, ids::EntityId, object::Digest};
+    use shenko_types::{authority::CommitAuthorityGrant, ids::EntityId};
 
     for legacy_root in [false, true] {
         let installation = tempfile::tempdir()?;
@@ -3635,18 +3913,28 @@ fn chosen_s1_recovers_with_typed_and_legacy_root_predecessors() -> Result<()> {
         let agent = initialize_subject_in(&source, b"chosen S1 predecessor recovery");
         let chosen = canonical_source(&source, agent, true)?;
         let (head, planned) = source.load_subject(agent)?;
+        let result = recorded_result(&source, &head, planned)?;
+        let next = EntityId::new();
+        let step = committed_candidate(&source, result, next);
+        let error = source.commit_step_and_advance_head(&step, &head, next).unwrap_err();
+        assert!(error.to_string().contains("fixture lost chosen reply"), "{error}");
+        assert_eq!(serde_json::to_value(source.load_subject(agent)?.0)?, serde_json::to_value(&head)?);
+        assert!(source.get_step(&head.branch_id, next)?.is_none());
+
         let legacy_predecessor = if legacy_root {
-            let root = source.prepare_control_predecessor(&head)?;
+            // A root an older build sealed, over this action's own read
+            // scope. Its legacy reader still expects the whole-library
+            // gates, so the scope names the head's registered successor:
+            // the step this S1 action commits.
+            let previous = source.get_step(&head.branch_id, step.step_id)?
+                .context("committed step absent from its scope")?;
+            let root = source.prepare_control_predecessor_for_admission(
+                &head, &[], std::slice::from_ref(&previous))?;
             let mut legacy: serde_json::Value = serde_json::from_slice(&source.cas.read_object(&root.digest)?)?;
-            let tree = legacy.as_object_mut().context("predecessor root")?
-                .remove("inventory").context("paged inventory")?;
-            let tree: shenko_types::object::ObjectRef = serde_json::from_value(tree)?;
-            let page: serde_json::Value = serde_json::from_slice(&source.cas.read_object(&tree.digest)?)?;
-            let mut listed: Vec<Digest> = serde_json::from_value(page["entries"].clone())?;
-            listed.sort();
-            legacy["object_inventory"] = serde_json::to_value(&listed)?;
-            legacy["schema_version"] = 2.into();
             legacy.as_object_mut().unwrap().remove("object_inventory");
+            legacy.as_object_mut().unwrap().remove("touched");
+            legacy.as_object_mut().unwrap().remove("optional");
+            legacy.as_object_mut().unwrap().remove("direct_target");
             legacy["schema_version"] = 1.into();
             legacy["manifest"]["schema"] = 12.into();
             legacy["manifest"]["fact_classes"].as_array_mut().context("predecessor fact classes")?
@@ -3657,13 +3945,6 @@ fn chosen_s1_recovers_with_typed_and_legacy_root_predecessors() -> Result<()> {
             Some(source.cas.seal_object(&serde_json::to_vec(&legacy)?, "application/json",
                 "commit-authority", "store-control-predecessor", 1)?.object)
         } else { None };
-        let result = recorded_result(&source, &head, planned)?;
-        let next = EntityId::new();
-        let step = committed_candidate(&source, result, next);
-        let error = source.commit_step_and_advance_head(&step, &head, next).unwrap_err();
-        assert!(error.to_string().contains("fixture lost chosen reply"), "{error}");
-        assert_eq!(serde_json::to_value(source.load_subject(agent)?.0)?, serde_json::to_value(&head)?);
-        assert!(source.get_step(&head.branch_id, next)?.is_none());
 
         let mut grant = chosen.lock().clone().context("retained chosen S1 grant")?;
         if let Some(predecessor) = legacy_predecessor {
@@ -3754,6 +4035,7 @@ fn s1_capacity_original_plan_commits(retained_rows: bool, lose_reply: bool) -> R
         assert!(source.get_step(&head.branch_id, next)?.is_none());
         assert_eq!(conn.query_row("SELECT length(CAST(payload AS BLOB)) FROM capacity_delta", [], |row| row.get::<_, i64>(0))?, bytes);
         assert!(!source.control_admission_applied_here(&grant.admission)?);
+        assert_eq!(source.reconcile_unreplayable_control_admission(&grant)?, None);
         let objects = source.admission_objects(&grant.admission.payload_ref)?;
         assert_eq!(source.recover_control_admission(&grant, &objects, true)?, ControlRecoveryOutcome::RecoveredOriginal);
         source.load_subject(agent)?.0.committed_at

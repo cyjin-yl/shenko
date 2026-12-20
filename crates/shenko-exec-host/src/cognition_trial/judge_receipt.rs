@@ -70,7 +70,7 @@ impl JudgeReceiptSink {
             journal_id: format!("cognition-trial-judge/{}", request.request_id),
             request_ref: None, request_commit: None, result_ref: None, result_commit: None,
         });
-        identity.request_ref = Some(seal_trial_object(&store, &RequestEnvelope {
+        identity.request_ref = Some(seal_cognition_json(&store, &RequestEnvelope {
             schema_version: 1, request_id: request.request_id,
             agent_id: request.agent_id, conversation_id: request.conversation_id,
             provider_binding: &request.provider_binding, priority: &request.priority,
@@ -105,7 +105,7 @@ impl JudgeReceiptSink {
         ensure!(result.request_id == self.identity.request_id
             && result.effective.matches_seal(&self.binding, &self.payload),
             "judge result differs from its frozen request");
-        let result_ref = seal_trial_object(&self.store, result, "cognition-trial-judge-result")?;
+        let result_ref = seal_cognition_json(&self.store, result, "cognition-trial-judge-result")?;
         let terminal = TerminalReceipt {
             request_id: self.identity.request_id,
             request_ref: self.identity.request_ref.clone().context("judge request is not sealed")?,

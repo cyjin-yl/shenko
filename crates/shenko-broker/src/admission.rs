@@ -135,3 +135,44 @@ impl Drop for AdmissionGuard {
         // local cancellation is not proof that the remote request stopped.
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An armed request recovered without terminal evidence is debt: its
+    /// retained charge occupies the slot, and only matching evidence returns
+    /// it. A local cancellation without evidence never does.
+    #[test]
+    fn retained_unknown_debt_blocks_dispatch_until_evidence_releases_it() {
+        let controller = AdmissionController::new(1);
+        let debt = controller.recover_unknown();
+        assert_eq!(controller.active_count(), 1);
+        assert!(
+            controller.try_admit().is_none(),
+            "a retained unknown charge blocks the dispatch slot"
+        );
+        debt.release_terminal();
+        assert_eq!(controller.active_count(), 0, "evidence returns the charge");
+        let worker = controller.try_admit().expect("release restores dispatch");
+        assert_eq!(controller.active_count(), 1);
+        worker.release_never_dispatched();
+        assert_eq!(controller.active_count(), 0);
+    }
+
+    /// The gate counts every retained charge exactly: full cap denies, one
+    /// release frees one slot, and the cap holds again after reuse.
+    #[test]
+    fn the_configured_cap_counts_every_retained_charge_exactly() {
+        let controller = AdmissionController::new(2);
+        let first = controller.try_admit().expect("first slot");
+        let second = controller.try_admit().expect("second slot");
+        assert!(controller.try_admit().is_none(), "two retained charges fill the cap");
+        first.release_terminal();
+        let third = controller.try_admit().expect("a released slot is reusable");
+        assert!(controller.try_admit().is_none(), "the cap holds again after reuse");
+        second.release_terminal();
+        third.release_terminal();
+        assert_eq!(controller.active_count(), 0);
+    }
+}
