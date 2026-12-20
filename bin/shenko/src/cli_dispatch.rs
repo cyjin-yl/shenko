@@ -16,6 +16,26 @@ use crate::cli_tools::tool_command;
 use crate::runtime_bootstrap::{create_data_directory_async, open_installation_store};
 use crate::runtime_plugins::{install_native_definitions, spawn_media_services};
 
+pub(crate) fn reconcile_qq_unknown_cli(
+    data_dir: &std::path::Path,
+) -> Result<crate::runtime_publications::QqUnknownReconcileReport> {
+    crate::runtime_bootstrap::create_data_directory(data_dir)?;
+    let canonical = data_dir.canonicalize()?;
+    // Acquire the advisory directory lock when the installation is stopped so
+    // we can run the same bounded publication-settlement pass as startup
+    // without stealing dispatch ownership from a live runtime.
+    let owner = crate::runtime_owner::RuntimeOwner::try_acquire(&canonical).ok();
+    let store = open_installation_store(&canonical)?;
+    let mut report =
+        crate::runtime_publications::reconcile_qq_official_unknown_receipts(&store)?;
+    if owner.is_some() && store.get_existing_agent_id()?.is_some() {
+        store.start_subject_dispatcher()?;
+        crate::runtime_publications::settle_reconciled_publications(&store, report.settled)?;
+        report.intents_settled = true;
+    }
+    Ok(report)
+}
+
 pub(crate) fn configured_ssh_public_identity_output(command: &Command) -> Result<Option<String>> {
     let Command::SshPublicIdentity { installation, target } = command else { return Ok(None); };
     let observed = shenko_exec_ssh::NativeSshFileTargetConfig::inspect_public_identity(installation, target)?;
@@ -331,9 +351,7 @@ pub(crate) async fn dispatch(
                 return Ok(());
             }
             if reconcile_qq_unknown {
-                let store = open_installation_store(&data_dir)?;
-                let report =
-                    crate::runtime_publications::reconcile_qq_official_unknown_receipts(&store)?;
+                let report = reconcile_qq_unknown_cli(&data_dir)?;
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
             }

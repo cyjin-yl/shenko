@@ -269,6 +269,20 @@ pub(crate) struct QqUnknownReconcileReport {
     pub(crate) settled: usize,
     pub(crate) unchanged: usize,
     pub(crate) settled_operation_ids: Vec<shenko_types::ids::EntityId>,
+    pub(crate) intents_settled: bool,
+}
+
+/// Run `Store::reconcile_subject_publications()` in bounded 32-row passes
+/// covering at least `settled` newly resolved operations.
+pub(crate) fn settle_reconciled_publications(
+    store: &shenko_store::Store,
+    settled: usize,
+) -> Result<()> {
+    let settlement_passes = settled.div_ceil(32).max(1);
+    for _ in 0..settlement_passes {
+        store.reconcile_subject_publications()?;
+    }
+    Ok(())
 }
 
 /// Deterministically re-evaluate historical `Reconciling / Unknown`
@@ -283,20 +297,24 @@ pub(crate) struct QqUnknownReconcileReport {
 pub(crate) fn reconcile_qq_official_unknown_receipts(
     store: &shenko_store::Store,
 ) -> Result<QqUnknownReconcileReport> {
+    reconcile_qq_official_unknown_receipts_with_page_limit(store, 64)
+}
+
+fn reconcile_qq_official_unknown_receipts_with_page_limit(
+    store: &shenko_store::Store,
+    page_limit: usize,
+) -> Result<QqUnknownReconcileReport> {
     use shenko_channel_adapters::qq_official::{
         api::reevaluate_unknown_send_refusal, events::QQ_OFFICIAL_CHANNEL_ID,
     };
 
-    const PAGE_LIMIT: usize = 64;
-    const MAX_PAGES: usize = 256;
-
     let mut report = QqUnknownReconcileReport::default();
-    let mut cursor = None;
-    for _ in 0..MAX_PAGES {
+    let mut cursor: Option<shenko_store::channel::ReconcilingChannelCursor> = None;
+    loop {
         let page = store.reconciling_channel_publications(
             QQ_OFFICIAL_CHANNEL_ID,
             cursor,
-            PAGE_LIMIT,
+            page_limit,
         )?;
         for candidate in page.items {
             report.scanned += 1;
@@ -329,8 +347,7 @@ pub(crate) fn reconcile_qq_official_unknown_receipts(
             };
             let operation_id = candidate.operation.operation_id;
             let settled = store.record_publication_reevaluated_refusal(
-                operation_id,
-                candidate.attempt.attempt_id,
+                &candidate,
                 &original.receipt,
                 &refusal,
             )?;
@@ -359,6 +376,23 @@ pub(crate) fn reconcile_qq_official_unknown_receipts(
         let Some(next_cursor) = page.next_cursor else {
             break;
         };
+        if let Some(prev) = cursor
+            && (next_cursor.updated_commit_seq, next_cursor.operation_id.to_string())
+                <= (prev.updated_commit_seq, prev.operation_id.to_string())
+        {
+            tracing::error!(
+                prev_seq = prev.updated_commit_seq,
+                prev_op = %prev.operation_id,
+                next_seq = next_cursor.updated_commit_seq,
+                next_op = %next_cursor.operation_id,
+                "qq-official unknown receipt reconciliation cursor failed to advance strictly"
+            );
+            anyhow::bail!(
+                "qq-official unknown receipt reconciliation cursor did not advance strictly: {:?} -> {:?}",
+                prev,
+                next_cursor
+            );
+        }
         cursor = Some(next_cursor);
     }
     if report.settled > 0 {
@@ -855,6 +889,316 @@ mod qq_unknown_reconcile_tests {
             assert_eq!(cases.len(), 1);
             assert_eq!(cases[0].state, ReconciliationState::Open);
         }
+
+        drop(store);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn cli_reconcile_qq_unknown_settles_intents_tasks_cases_and_tool_results() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-qq400-cli-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let qq_400_id = {
+            let store = Arc::new(crate::runtime_bootstrap::open_installation_store(&dir)?);
+            let agent = init_subject(&store)?;
+            store.start_subject_dispatcher()?;
+            let id = commit_publication_intent(
+                &store,
+                agent,
+                PublicationTarget::new(
+                    QQ_OFFICIAL_CHANNEL_ID,
+                    "qqo-channel",
+                    "ch-cli-400",
+                    "qq:102000001",
+                ),
+                "cli reconcile check",
+            )?;
+            let armed = store.arm_publication(id, &qq_send_dispatch("ch-cli-400"))?.unwrap();
+            store.record_publication_unknown(
+                &armed,
+                "Send HTTP 400: conflicting platform codes",
+                Some(Box::new(UnknownChannelResponse {
+                    http_status: 400,
+                    provider_message_id: None,
+                    raw: serde_json::json!({
+                        "code": 11263,
+                        "err_code": 40022001,
+                        "message": "channel not found",
+                        "trace_id": "trace-cli-400"
+                    }),
+                })),
+            )?;
+            store.reconcile_subject_publications()?;
+            id
+        };
+
+        // Verify CLI argument parsing allows `--channels-config` (or SHENKO_CHANNELS_CONFIG)
+        // to be present during plain `check` and `check --reconcile-qq-unknown`.
+        {
+            use clap::Parser as _;
+            let plain = crate::cli::Cli::try_parse_from([
+                "shenko",
+                "check",
+                "--channels-config",
+                "/tmp/channels.json",
+            ])?;
+            assert!(matches!(
+                plain.command,
+                crate::Command::Check {
+                    archive_unwired_inbox: false,
+                    reconcile_qq_unknown: false,
+                    channels_config: Some(_),
+                    ..
+                }
+            ));
+            let reconcile_cli = crate::cli::Cli::try_parse_from([
+                "shenko",
+                "check",
+                "--reconcile-qq-unknown",
+                "--channels-config",
+                "/tmp/channels.json",
+            ])?;
+            assert!(matches!(
+                reconcile_cli.command,
+                crate::Command::Check {
+                    archive_unwired_inbox: false,
+                    reconcile_qq_unknown: true,
+                    channels_config: Some(_),
+                    ..
+                }
+            ));
+        }
+
+        // Run the CLI entrypoint directly against the stopped installation directory.
+        let report = crate::cli_dispatch::reconcile_qq_unknown_cli(&dir)?;
+        assert_eq!(report.settled, 1);
+        assert_eq!(report.settled_operation_ids, vec![qq_400_id]);
+        assert!(report.intents_settled);
+
+        // Reopen and verify operation, reconciliation_cases, task, subject_intents, and tool_result are all settled.
+        let store = crate::runtime_bootstrap::open_installation_store(&dir)?;
+        let op = store.get_operation(qq_400_id)?.unwrap();
+        assert_eq!(op.state, OperationState::Resolved);
+        assert_eq!(op.outcome, Some(OperationOutcome::Failed));
+        assert_eq!(op.effect_status, EffectStatus::None);
+
+        let cases = store.reconciliation_cases_for_operation(qq_400_id)?;
+        assert_eq!(cases.len(), 1);
+        assert_eq!(cases[0].state, ReconciliationState::Resolved);
+
+        let task = store.external_task(qq_400_id)?;
+        assert!(matches!(task.state, TaskState::Terminal { .. }));
+
+        let intent_state = store
+            .committed_intents(Some("publication"), None, 16)?
+            .into_iter()
+            .find(|intent| intent.intent_id == qq_400_id)
+            .expect("settled qq 400 publication intent must be readable")
+            .state;
+        assert_eq!(intent_state, "settled");
+
+        let db_path = dir.join(shenko_update::SLOT_DB_FILENAME);
+        let conn = rusqlite::Connection::open(db_path)?;
+        let receipt_tool_results: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM session_events
+             WHERE event_type='tool_result'
+               AND json_extract(data,'$.intent_id')=?1
+               AND json_extract(data,'$.evidence.kind')='publication_receipt'",
+            [qq_400_id.to_string()],
+            |row| row.get(0),
+        )?;
+        drop(conn);
+        assert_eq!(receipt_tool_results, 1);
+
+        drop(store);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_qq_unknown_paginates_past_unchanged_prefix_without_starvation() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-qq400-page-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let store = Arc::new(shenko_store::Store::open(dir.join("store.db"), dir.join("cas"))?);
+        let agent = init_subject(&store)?;
+        store.start_subject_dispatcher()?;
+
+        // Seed 5 unchanged HTTP 500 operations first so they span multiple pages when page_limit = 2.
+        let mut uncertain_ids = Vec::new();
+        for idx in 0..5 {
+            let channel_id = format!("ch-500-{idx}");
+            let id = commit_publication_intent(
+                &store,
+                agent,
+                PublicationTarget::new(
+                    QQ_OFFICIAL_CHANNEL_ID,
+                    "qqo-channel",
+                    &channel_id,
+                    "qq:102000001",
+                ),
+                "still uncertain",
+            )?;
+            let armed = store.arm_publication(id, &qq_send_dispatch(&channel_id))?.unwrap();
+            store.record_publication_unknown(
+                &armed,
+                "Send HTTP 500: upstream error",
+                Some(Box::new(UnknownChannelResponse {
+                    http_status: 500,
+                    provider_message_id: None,
+                    raw: serde_json::json!({"err_code": 40022001, "message": "server error"}),
+                })),
+            )?;
+            uncertain_ids.push(id);
+        }
+
+        // Seed 2 deterministically refusable HTTP 400 operations AFTER the multi-page unchanged prefix.
+        let mut refusable_ids = Vec::new();
+        for idx in 0..2 {
+            let channel_id = format!("ch-400-tail-{idx}");
+            let id = commit_publication_intent(
+                &store,
+                agent,
+                PublicationTarget::new(
+                    QQ_OFFICIAL_CHANNEL_ID,
+                    "qqo-channel",
+                    &channel_id,
+                    "qq:102000001",
+                ),
+                "tail 400",
+            )?;
+            let armed = store.arm_publication(id, &qq_send_dispatch(&channel_id))?.unwrap();
+            store.record_publication_unknown(
+                &armed,
+                "Send HTTP 400: conflicting platform codes",
+                Some(Box::new(UnknownChannelResponse {
+                    http_status: 400,
+                    provider_message_id: None,
+                    raw: serde_json::json!({
+                        "code": 11263,
+                        "err_code": 40022001,
+                        "message": "channel not found",
+                        "trace_id": format!("trace-tail-{idx}")
+                    }),
+                })),
+            )?;
+            refusable_ids.push(id);
+        }
+        store.reconcile_subject_publications()?;
+
+        // Walk with page_limit = 2 (4 pages total); tail HTTP 400s must NOT be starved by the unchanged prefix.
+        let report = reconcile_qq_official_unknown_receipts_with_page_limit(&store, 2)?;
+        assert_eq!(report.scanned, 7);
+        assert_eq!(report.unchanged, 5);
+        assert_eq!(report.settled, 2);
+        assert_eq!(report.settled_operation_ids, refusable_ids);
+        settle_reconciled_publications(&store, report.settled)?;
+
+        for id in &refusable_ids {
+            let op = store.get_operation(*id)?.unwrap();
+            assert_eq!(op.state, OperationState::Resolved);
+            assert_eq!(op.outcome, Some(OperationOutcome::Failed));
+            assert_eq!(op.effect_status, EffectStatus::None);
+        }
+        for id in &uncertain_ids {
+            let op = store.get_operation(*id)?.unwrap();
+            assert_eq!(op.state, OperationState::Reconciling);
+            assert_eq!(op.effect_status, EffectStatus::Unknown);
+        }
+
+        // Second pass traverses the remaining 5 unchanged operations cleanly and settles 0.
+        let again = reconcile_qq_official_unknown_receipts_with_page_limit(&store, 2)?;
+        assert_eq!(again.scanned, 5);
+        assert_eq!(again.unchanged, 5);
+        assert_eq!(again.settled, 0);
+
+        drop(store);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn stale_reevaluation_is_rejected_when_late_provider_message_id_arrives() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-qq400-cas-race-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let store = Arc::new(shenko_store::Store::open(dir.join("store.db"), dir.join("cas"))?);
+        let agent = init_subject(&store)?;
+        store.start_subject_dispatcher()?;
+
+        let op_id = commit_publication_intent(
+            &store,
+            agent,
+            PublicationTarget::new(
+                QQ_OFFICIAL_CHANNEL_ID,
+                "qqo-channel",
+                "ch-cas-race",
+                "qq:102000001",
+            ),
+            "race check",
+        )?;
+        let armed = store.arm_publication(op_id, &qq_send_dispatch("ch-cas-race"))?.unwrap();
+        store.record_publication_unknown(
+            &armed,
+            "Send HTTP 400: conflicting platform codes",
+            Some(Box::new(UnknownChannelResponse {
+                http_status: 400,
+                provider_message_id: None,
+                raw: serde_json::json!({
+                    "code": 11263,
+                    "err_code": 40022001,
+                    "message": "channel not found",
+                    "trace_id": "trace-race-1"
+                }),
+            })),
+        )?;
+
+        // Scan while only the legacy 400 receipt exists.
+        let page = store.reconciling_channel_publications(QQ_OFFICIAL_CHANNEL_ID, None, 16)?;
+        assert_eq!(page.items.len(), 1);
+        let stale_candidate = &page.items[0];
+        let original = &stale_candidate.unknown_receipts[0];
+        let refusal = shenko_channel_adapters::qq_official::api::reevaluate_unknown_send_refusal(
+            stale_candidate.action,
+            &original.response,
+            original.observed_at,
+        )
+        .expect("initial scan yields deterministic refusal");
+
+        // Before the refusal commits, a late uncertain receipt carrying a provider message id arrives.
+        // The operation remains Reconciling / Unknown, but its revision and evidence inventory advance.
+        store.record_publication_unknown(
+            &armed,
+            "Send HTTP 200: message id accompanied by inconclusive metadata",
+            Some(Box::new(UnknownChannelResponse {
+                http_status: 200,
+                provider_message_id: Some("qq-msg-late-1".to_string()),
+                raw: serde_json::json!({
+                    "id": "qq-msg-late-1",
+                    "trace_id": "trace-race-late"
+                }),
+            })),
+        )?;
+
+        // Stale refusal write must be rejected by revision + receipt-inventory CAS.
+        let settled = store.record_publication_reevaluated_refusal(
+            stale_candidate,
+            &original.receipt,
+            &refusal,
+        )?;
+        assert!(!settled, "stale refusal must not overwrite an operation after new evidence arrived");
+        let op = store.get_operation(op_id)?.unwrap();
+        assert_eq!(op.state, OperationState::Reconciling);
+        assert_eq!(op.effect_status, EffectStatus::Unknown);
+        assert_eq!(op.outcome, None);
+        assert_eq!(store.external_operation_evidence(op_id)?.len(), 2);
+
+        // A fresh re-evaluation pass also keeps the operation Reconciling / Unknown.
+        let fresh = reconcile_qq_official_unknown_receipts(&store)?;
+        assert_eq!(fresh.settled, 0);
+        assert_eq!(fresh.unchanged, 1);
+        let op_after = store.get_operation(op_id)?.unwrap();
+        assert_eq!(op_after.state, OperationState::Reconciling);
+        assert_eq!(op_after.effect_status, EffectStatus::Unknown);
 
         drop(store);
         std::fs::remove_dir_all(&dir)?;

@@ -136,9 +136,10 @@ fn validate_unwired_sources(sources: &[&str]) -> Result<Vec<String>, ShenkoError
 }
 
 impl Store {
-    /// Archive pending `inbox_events` (`kind = 'message'`) belonging to
-    /// `unwired_sources` in bounded transactions so the subject's main inbox
-    /// selector skips them without deleting originals or fabricating replies.
+    /// Archive pending interactive `inbox_events` (`kind IN ('message', 'media_priority')`)
+    /// belonging to `unwired_sources` in bounded transactions so the subject's
+    /// main inbox selector skips them without deleting originals or fabricating
+    /// replies.
     ///
     /// Idempotent: re-running with the same sources archives zero additional
     /// rows and writes nothing.
@@ -185,7 +186,7 @@ impl Store {
                              SELECT i.event_id, i.source
                              FROM inbox_events i
                              WHERE i.agent_id=?1
-                               AND i.kind='message'
+                               AND i.kind IN ('message','media_priority')
                                AND i.source IN (SELECT value FROM json_each(?2))
                                AND NOT EXISTS (
                                    SELECT 1 FROM inbox_unwired_channel_archives u
@@ -465,7 +466,33 @@ mod tests {
 
         let napcat_1 = admit_message(&store, agent, "napcat", "old napcat 1");
         let napcat_2 = admit_message(&store, agent, "napcat", "old napcat 2");
+        let napcat_media_priority = EntityId::new();
+        store
+            .retain_inbox_event(
+                agent,
+                &InboxEvent {
+                    event_id: napcat_media_priority,
+                    kind: InboxEventKind::MediaPriority,
+                    payload: serde_json::json!({ "text": "stale napcat media priority" }),
+                    created_at: chrono::Utc::now(),
+                    source: "napcat".to_string(),
+                },
+            )
+            .unwrap();
         let qqofficial_1 = admit_message(&store, agent, "qqofficial", "active qq official");
+        let qqofficial_media_priority = EntityId::new();
+        store
+            .retain_inbox_event(
+                agent,
+                &InboxEvent {
+                    event_id: qqofficial_media_priority,
+                    kind: InboxEventKind::MediaPriority,
+                    payload: serde_json::json!({ "text": "active qq official media priority" }),
+                    created_at: chrono::Utc::now(),
+                    source: "qqofficial".to_string(),
+                },
+            )
+            .unwrap();
         let web_1 = admit_message(&store, agent, "web_ui", "active web ui");
         let encounter_1 = admit_message(&store, agent, "encounter", "active encounter");
 
@@ -487,28 +514,31 @@ mod tests {
         let report = store
             .archive_unwired_channel_inbox(agent, &["napcat"], 1)
             .unwrap();
-        assert_eq!(report.archived, 2);
-        assert_eq!(report.batches, 2);
-        assert_eq!(report.per_source.get("napcat"), Some(&2));
+        assert_eq!(report.archived, 3);
+        assert_eq!(report.batches, 3);
+        assert_eq!(report.per_source.get("napcat"), Some(&3));
         assert_eq!(report.reason, ARCHIVED_UNWIRED_CHANNEL_REASON);
 
-        // Pending inbox & summary exclude archived napcat and immediately serve active sources.
+        // Pending inbox & summary exclude archived napcat (both message and media_priority)
+        // and immediately serve active sources.
         let pending = store.pending_inbox_events(agent, 32).unwrap();
         let pending_ids: Vec<EntityId> = pending.iter().map(|(id, _)| *id).collect();
         assert!(!pending_ids.contains(&napcat_1));
         assert!(!pending_ids.contains(&napcat_2));
+        assert!(!pending_ids.contains(&napcat_media_priority));
         assert!(pending_ids.contains(&qqofficial_1));
+        assert!(pending_ids.contains(&qqofficial_media_priority));
         assert!(pending_ids.contains(&web_1));
         assert!(pending_ids.contains(&encounter_1));
         assert!(pending_ids.contains(&authority_id));
 
         let summary = store.pending_inbox_summary(agent).unwrap();
         assert!(summary.iter().all(|s| s.source != "napcat"));
-        assert!(summary.iter().any(|s| s.source == "qqofficial" && s.fresh == 1));
+        assert!(summary.iter().any(|s| s.source == "qqofficial" && s.fresh == 2));
         assert!(summary.iter().any(|s| s.source == "web_ui" && s.fresh == 1));
 
         // Original inbox_events rows remain intact, unconsumed, read-only queryable, with no fake dispositions.
-        for id in [napcat_1, napcat_2] {
+        for id in [napcat_1, napcat_2, napcat_media_priority] {
             let orig = store.inbox_event_original(agent, id).unwrap().unwrap();
             assert_eq!(orig.source, "napcat");
             assert_eq!(store.event_disposition_commit(agent, id).unwrap(), None);
@@ -527,16 +557,17 @@ mod tests {
         let all_originals = store.inbox_events_after(agent, None, 32).unwrap();
         assert!(all_originals.iter().any(|(id, _)| *id == napcat_1));
         assert!(all_originals.iter().any(|(id, _)| *id == napcat_2));
+        assert!(all_originals.iter().any(|(id, _)| *id == napcat_media_priority));
 
         // Audit helpers report archived napcat events.
         let archive_summary = store.archived_unwired_inbox_summary(agent).unwrap();
         assert_eq!(archive_summary.len(), 1);
         assert_eq!(archive_summary[0].source, "napcat");
-        assert_eq!(archive_summary[0].count, 2);
+        assert_eq!(archive_summary[0].count, 3);
         let archived_rows = store
             .archived_unwired_inbox_events(agent, Some("napcat"), 16)
             .unwrap();
-        assert_eq!(archived_rows.len(), 2);
+        assert_eq!(archived_rows.len(), 3);
         assert!(archived_rows.iter().all(|row| row.reason == ARCHIVED_UNWIRED_CHANNEL_REASON));
 
         // Idempotent re-run writes nothing.

@@ -227,8 +227,9 @@ pub enum Command {
         #[arg(long)]
         archive_unwired_inbox: bool,
         /// Channel adapter config file naming wired external channels for
-        /// `--archive-unwired-inbox`.
-        #[arg(long, env = "SHENKO_CHANNELS_CONFIG", requires = "archive_unwired_inbox")]
+        /// `--archive-unwired-inbox`. Ignored by other `check` modes so having
+        /// `SHENKO_CHANNELS_CONFIG` set in the environment never blocks `check`.
+        #[arg(long, env = "SHENKO_CHANNELS_CONFIG")]
         channels_config: Option<PathBuf>,
         /// Explicitly mark an external channel inbox source as wired for
         /// `--archive-unwired-inbox` (repeatable, e.g. `--wired-source qqofficial`).
