@@ -8,7 +8,7 @@ use shenko_kernel::hooks::{
     HookPointId, HookRegistry, HookResult, HookSpec, STANDARD_HOOK_POINT_MAJOR,
 };
 use shenko_store::store::Store;
-use shenko_types::error::ShenkoError;
+use shenko_types::error::{ErrorScope, ProtocolError, RetryStrategy, ShenkoError};
 use shenko_types::{commit::CommitRef, ids::*, subject::*};
 use shenko_types::{operation::OperationRecord, task::*};
 use std::{path::PathBuf, sync::Arc};
@@ -2895,6 +2895,7 @@ fn execution_commit_during_projection_is_rejected() {
             message_timestamps: true,
             native_history_reasoning: false,
             native_history_tools: false,
+            max_fresh_input_tokens: None,
         },
     );
     project().expect("a concurrent log-only commit must not invalidate the projection");
@@ -3225,6 +3226,348 @@ async fn oversized_fresh_batch_stays_pending_across_reopen() -> anyhow::Result<(
     }
     drop(offline);
     Ok(())
+}
+
+/// 生产死锁的回归：一批大图让 fresh input 单独超出可用上下文。fresh 原始
+/// 图像是不可压缩材料（位于每个策略窗口之外），门必须通过省略超出剩余
+/// 空间的最早 fresh 图像并重新投影来恢复，而不是永久 `no dispatch`。
+#[tokio::test]
+async fn immutable_fresh_image_overrun_recovers_by_omitting_oldest_images() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let (offline, handle) = shenko_broker::broker::Broker::offline()?;
+    let max_context_tokens = 20_480_u32;
+    let max_tokens = 64_u64;
+    // 输入准入保留 (context - reserved output) 的 7/10；带图像时可用上下
+    // 文取 image_request_context。
+    let admitted = ((u64::from(max_context_tokens) - max_tokens) * 7 / 10) as u32;
+    let capabilities = shenko_broker::request::ProviderCapabilities {
+        binding: handle.binding().clone(),
+        max_context_tokens: Some(max_context_tokens),
+        vision: Some(shenko_broker::request::ProviderVisionCaps {
+            max_image_context: max_context_tokens,
+            patch_px: 14,
+            max_images_per_request: Some(5),
+        }),
+    };
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle)
+        .with_model_capabilities(Some(capabilities));
+    subject.max_tokens = Some(max_tokens);
+    // 六张 840x840 图像按 patch_px 14 各计 60*60 = 3600 tokens：21600
+    // tokens 的 fresh 视觉材料单独超出准入的 14291，且 fresh 原始体位于
+    // 每个策略窗口之外。
+    let mut events = Vec::new();
+    for index in 0..6_u8 {
+        let attachment = store
+            .seal_web_attachment(&image_png(840, 840, index), &format!("p{index}.png"), "image/png")
+            .unwrap();
+        let mut event = message(&format!("图片事件 {index}"));
+        event.payload["attachment_refs"] = serde_json::json!([attachment]);
+        admit_web_event(&store, agent, &format!("img-overrun-{index}"), &event);
+        events.push(event);
+    }
+    let prepared = crate::context_projection::prepare_context(&mut subject, &events)
+        .expect("immutable image overrun must recover by omitting older images")
+        .expect("the reduced fresh material must fit the admitted context");
+    assert_eq!(prepared.events.len(), 6, "every pending input stays presented");
+    let image_count = prepared
+        .payload
+        .messages
+        .iter()
+        .flat_map(|message| &message.parts)
+        .filter(|part| part.is_image())
+        .count();
+    assert!(
+        (1..6).contains(&image_count),
+        "some but not all fresh images must survive: {image_count}"
+    );
+    let message_with = |needle: &str| {
+        prepared
+            .payload
+            .messages
+            .iter()
+            .find(|message| {
+                message.parts.iter().any(|part| {
+                    matches!(part, shenko_broker::request::InferencePart::Text { text } if text.contains(needle))
+                })
+            })
+            .unwrap_or_else(move || panic!("event text {needle} must be presented"))
+    };
+    assert!(
+        !message_with("图片事件 0").parts.iter().any(|part| part.is_image()),
+        "the oldest fresh image must be omitted"
+    );
+    assert!(
+        message_with("图片事件 5").parts.iter().any(|part| part.is_image()),
+        "the newest fresh image must be retained"
+    );
+    assert!(
+        prepared
+            .payload
+            .messages
+            .iter()
+            .flat_map(|message| &message.parts)
+            .any(|part| matches!(part, shenko_broker::request::InferencePart::Text { text } if text.contains("本轮可用输入预算"))),
+        "budget omission notice must be present"
+    );
+    // 预算门未被弱化：投影估算保持在准入上下文之内。
+    assert!(
+        prepared.context.estimated_input_tokens.unwrap_or(u32::MAX) <= admitted,
+        "projected estimate must stay within the admitted budget"
+    );
+    drop(offline);
+    Ok(())
+}
+
+/// 「store 变化必须重算」：图像预算决策是投影期产物，必须从当前 store
+/// 重新推导。首批大图恢复后追加第二批，下一次投影必须针对全部暂存输入
+/// 重算——保留集反映新的材料（最新图像来自第二批），首批的“最新”不再
+/// 保留，而不是沿用上一次投影的决策。
+#[tokio::test]
+async fn image_budget_recomputes_when_new_inputs_change_the_store() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let (offline, handle) = shenko_broker::broker::Broker::offline()?;
+    let max_context_tokens = 20_480_u32;
+    let max_tokens = 64_u64;
+    let admitted = ((u64::from(max_context_tokens) - max_tokens) * 7 / 10) as u32;
+    let capabilities = shenko_broker::request::ProviderCapabilities {
+        binding: handle.binding().clone(),
+        max_context_tokens: Some(max_context_tokens),
+        vision: Some(shenko_broker::request::ProviderVisionCaps {
+            max_image_context: max_context_tokens,
+            patch_px: 14,
+            max_images_per_request: Some(5),
+        }),
+    };
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle)
+        .with_model_capabilities(Some(capabilities));
+    subject.max_tokens = Some(max_tokens);
+    let image_events = |base: u8| -> Vec<shenko_types::inbox::InboxEvent> {
+        (0..6_u8)
+            .map(|index| {
+                let id = base + index;
+                let attachment = store
+                    .seal_web_attachment(&image_png(840, 840, id), &format!("p{id}.png"), "image/png")
+                    .unwrap();
+                let mut event = message(&format!("图片事件 {id}"));
+                event.payload["attachment_refs"] = serde_json::json!([attachment]);
+                admit_web_event(&store, agent, &format!("img-recompute-{id}"), &event);
+                event
+            })
+            .collect()
+    };
+    let first_batch = image_events(0);
+    let first = crate::context_projection::prepare_context(&mut subject, &first_batch)
+        .expect("first batch must recover by omitting older images")
+        .expect("the reduced fresh material must fit the admitted context");
+    assert_eq!(first.events.len(), 6);
+    // 第二批到达：store 变化（追加暂存输入），下一次投影必须重算。
+    let second_batch = image_events(6);
+    let second = crate::context_projection::prepare_context(&mut subject, &second_batch)
+        .expect("the enlarged batch must recover by omitting older images")
+        .expect("the reduced fresh material must fit the admitted context");
+    assert_eq!(second.events.len(), 12, "every pending input stays presented");
+    let message_with = |needle: &str| {
+        second
+            .payload
+            .messages
+            .iter()
+            .find(|message| {
+                message.parts.iter().any(|part| {
+                    matches!(part, shenko_broker::request::InferencePart::Text { text } if text.contains(needle))
+                })
+            })
+            .unwrap_or_else(|| panic!("event text {needle} must be presented"))
+    };
+    // 重算证明：首批的“最新”（图片事件 5）在扩大的批次中不再保留，而
+    // 新的最新（图片事件 11）被保留——决策来自当前 store，不是缓存。
+    assert!(
+        !message_with("图片事件 5").parts.iter().any(|part| part.is_image()),
+        "the first batch's newest image must be recomputed out"
+    );
+    assert!(
+        message_with("图片事件 11").parts.iter().any(|part| part.is_image()),
+        "the new newest image must be retained"
+    );
+    assert!(
+        second.context.estimated_input_tokens.unwrap_or(u32::MAX) <= admitted,
+        "projected estimate must stay within the admitted budget"
+    );
+    // 恢复只发生在投影层：暂存输入仍 verbatim，没有密封或处置。
+    assert_eq!(subject.step.state, SubjectStepState::Planned);
+    for event in second.events.iter().chain(first_batch.iter()) {
+        assert!(
+            store
+                .event_disposition_commit(agent, event.event_id)
+                .unwrap()
+                .is_none()
+        );
+    }
+    drop(offline);
+    Ok(())
+}
+
+/// 「correction + window reproject」：父 S0 以 fresh-image 预算封存（省略最早
+/// fresh 图片）后，若窗口变化触发纠错重投影，project_correction 必须沿用父预算、
+/// 复现同一省略集合；否则会把已省略的旧图重新装回，改变父 seal 的
+/// vision_tokens/fresh_input_tokens，可能再次超出 image_request_context 或使纠错
+/// 以 no dispatch/original result retained 失败。
+#[tokio::test]
+async fn correction_window_reproject_reuses_parent_fresh_image_omission() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let (offline, handle) = shenko_broker::broker::Broker::offline()?;
+    let max_context_tokens = 20_480_u32;
+    let max_tokens = 64_u64;
+    let capabilities = shenko_broker::request::ProviderCapabilities {
+        binding: handle.binding().clone(),
+        max_context_tokens: Some(max_context_tokens),
+        vision: Some(shenko_broker::request::ProviderVisionCaps {
+            max_image_context: max_context_tokens,
+            patch_px: 14,
+            max_images_per_request: Some(5),
+        }),
+    };
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle)
+        .with_model_capabilities(Some(capabilities));
+    subject.max_tokens = Some(max_tokens);
+    // 六张 840x840 图像（patch_px 14，各 3600 tokens）的 fresh 视觉材料单独超出准入
+    // 预算，prepare_context 必须省略最早图片恢复。
+    let mut events = Vec::new();
+    for index in 0..6_u8 {
+        let attachment = store
+            .seal_web_attachment(&image_png(840, 840, index), &format!("p{index}.png"), "image/png")
+            .unwrap();
+        let mut event = message(&format!("图片事件 {index}"));
+        event.payload["attachment_refs"] = serde_json::json!([attachment]);
+        admit_web_event(&store, agent, &format!("img-corr-{index}"), &event);
+        events.push(event);
+    }
+    let prepared = crate::context_projection::prepare_context(&mut subject, &events)
+        .expect("oversized fresh images must recover by omission")
+        .expect("the reduced fresh material must fit");
+    let parent_payload = prepared.payload;
+    let mut parent_context = prepared.context;
+    let parent_layout = parent_context
+        .payload_layout
+        .as_ref()
+        .expect("seal records layout");
+    assert!(
+        parent_layout.max_fresh_input_tokens.is_some(),
+        "the parent seal must record the fresh-image budget it applied"
+    );
+    let parent_vision = parent_layout.vision_tokens;
+    let parent_image_count = parent_payload
+        .messages
+        .iter()
+        .flat_map(|message| &message.parts)
+        .filter(|part| part.is_image())
+        .count();
+    assert!(
+        (1..6).contains(&parent_image_count),
+        "the parent must have omitted some but not all fresh images: {parent_image_count}"
+    );
+
+    // 模拟窗口变化：父记录的窗口与当前已提交窗口不同，纠错必须重投影。（生产中这
+    // 发生在父 seal 之后又提交了新的策略窗口。）
+    parent_context.source.window_id = EntityId::new();
+    // execute_step 在密封 S0 时写入；仅 prepare_context 不会。
+    subject.step.context_revision = Some(0);
+
+    let raw_ref = store
+        .cas
+        .seal_object(b"{}", "application/json", "test", "raw", 1)
+        .unwrap()
+        .object;
+    let outcome = SubjectModelOutcome {
+        schema_version: 2,
+        tool_calls: vec![],
+        request_id: EntityId::new(),
+        result_ref: raw_ref.clone(),
+        stop_reason: "stop".into(),
+        raw_response: "{}".into(),
+        usage: None,
+    };
+    let rejection = ControlOutputRejection {
+        schema_version: 3,
+        supersedes_step_id: EntityId::new(),
+        replacement_step_id: EntityId::new(),
+        request_id: EntityId::new(),
+        input_plan_ref: raw_ref.clone(),
+        model_result_ref: raw_ref.clone(),
+        model_outcome_ref: raw_ref.clone(),
+        error: ProtocolError {
+            code: "CONTROL_PROTOCOL_INVALID".into(),
+            scope: ErrorScope::Call,
+            retry: RetryStrategy::SameKey,
+            operation_id: None,
+            commit_ref: None,
+            details: serde_json::json!({}),
+        },
+        correction: None,
+    };
+    let prepared_correction = crate::context_projection::prepare_corrected_context(
+        &mut subject,
+        crate::context_projection::CorrectionInput {
+            parent_step_id: EntityId::new(),
+            parent_ref: &raw_ref,
+            parent_payload: &parent_payload,
+            parent_context: &parent_context,
+            contribution_tokens: 0,
+            observed_input_tokens: None,
+            raw_output: "修正输出",
+            outcome: &outcome,
+            rejection: &rejection,
+        },
+    )
+    .expect("a correction whose window changed must reproject, not deadlock");
+    let (corrected_payload, corrected_context) =
+        prepared_correction.expect("the reprojection must fit the admitted context");
+
+    // 重投影必须复现父 seal 的省略：fresh 视觉计费不变，已省略的旧图不被装回。
+    let corrected_layout = corrected_context
+        .payload_layout
+        .as_ref()
+        .expect("correction records layout");
+    assert_eq!(
+        corrected_layout.max_fresh_input_tokens,
+        parent_layout.max_fresh_input_tokens,
+        "reproject must reuse the parent's fresh-image budget"
+    );
+    assert_eq!(
+        corrected_layout.vision_tokens, parent_vision,
+        "reproject must reproduce the parent's fresh-image charge, not reload omitted images"
+    );
+    let corrected_image_count = corrected_payload
+        .messages
+        .iter()
+        .flat_map(|message| &message.parts)
+        .filter(|part| part.is_image())
+        .count();
+    assert_eq!(
+        corrected_image_count, parent_image_count,
+        "reproject must not reload the images the parent seal omitted"
+    );
+    drop(offline);
+    Ok(())
+}
+
+fn image_png(width: u32, height: u32, seed: u8) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&vec![seed; (width as usize) * (height as usize) * 4])
+            .unwrap();
+    }
+    bytes
 }
 
 #[tokio::test]
