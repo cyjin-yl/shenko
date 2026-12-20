@@ -275,12 +275,19 @@ record/wire schema **1**. Existing databases first undergo an immutable/read-onl
 application/schema/installation preflight: even WAL sidecar creation or journal
 recovery is not allowed for an unknown database. If an interrupted DELETE-mode
 migration makes that view inconsistent, Node serializes cooperating initializers,
-captures the database and optional journal under SQLite's own exclusive lock,
-then lets SQLite recover only a private copy before repeating the full fingerprint
-and identity check. Staged recovery refuses WAL, extension loading and paths
-outside its temporary files, including a referenced super-journal; it never
-promotes that copy over the original. A second content/presence check precedes
-ordinary SQLite recovery and locked migration of an admitted original. The lock
+acquires SQLite's own exclusive lock on the main database, stages only the hot
+rollback journal into a private temporary directory, and exposes the main
+database through a private copy-on-write overlay VFS backed by the locked
+source handle before repeating the full fingerprint and identity check. Clean
+blocks read directly through the locked SQLite source without copying the main
+database into temporary storage; rollback writes and truncations spill only
+dirty 4 KiB blocks into the private stage. Staged recovery refuses WAL,
+extension loading and paths outside its temporary files, including a referenced
+super-journal; it never promotes the overlay over the original. A second
+metadata/identity check on the locked main file (`dev`, `ino`, `size`, `nlink`,
+`mtime`, `ctime`, and `SQLITE_FCNTL_HAS_MOVED`), a full journal digest recheck,
+and WAL/SHM absence verification precede ordinary SQLite recovery and locked
+migration of an admitted original. The lock
 handoff to the original pager is not atomic against a hostile actor replacing
 files in the private data directory; this does not add inode confinement. The
 exceptional recovery path does not process WAL/SHM sidecars. Admission requires
@@ -292,7 +299,7 @@ crafted super-journal name cannot direct ordinary recovery outside the private
 directory. A journal SQLite ignores (removed by a concurrent normal commit,
 empty, or with the zeroed header of a writer stopped before its first sync)
 leaves the main file exactly as the pager reads it, so admission validates it
-in place without copying the database. The fingerprint rejects any trigger or
+in place without staging a recovery view. The fingerprint rejects any trigger or
 view by case-insensitive object type: SQLite reserves the `sqlite_` name prefix
 and compares schema types case-insensitively, so a name-filtered, lower-case
 comparison alone could hide one. Single-link checks cover ordinary hardlink

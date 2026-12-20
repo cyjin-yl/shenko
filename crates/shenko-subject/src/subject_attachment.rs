@@ -286,6 +286,19 @@ impl<'a> AttachmentProjection<'a> {
     }
 }
 
+/// Bounded static re-validation of an image already frozen in a payload.
+/// The magic bytes pick the validator, exactly like admission; the result
+/// is the (width, height) pair a rebinding may re-charge against.
+pub fn revalidated_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        validated_png(bytes)
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        validated_jpeg(bytes)
+    } else {
+        None
+    }
+}
+
 /// Bounded static JPEG structural validator: verifies SOI (`FF D8`), a valid
 /// SOF frame header with non-zero dimensions fitting within the decoded raster
 /// byte cap, and EOI (`FF D9`) without allocating decoded pixels.

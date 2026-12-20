@@ -112,7 +112,7 @@ fn gated_export_and_fingerprint_cancellation_leaves_next_pass_consistent() -> Re
         .cognition_fingerprint_with_gate(&Default::default(), Some(&expired))
         .unwrap_err();
     assert!(error.to_string().contains("budget"), "{error:#}");
-    assert!(store.cognition_fingerprint_memo.lock().is_none());
+    assert!(store.cognition_fingerprint_memo.lock().is_empty());
     assert_eq!(order()?, before + 1);
     assert_eq!(store.current_commit_seq()?, high_water);
     drop(CasWriteFence::acquire(store.cas.base(), 0)?);

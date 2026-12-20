@@ -1572,34 +1572,8 @@ pub(crate) fn capabilities_from_snapshot(
         }
     }
     if let Some(mut capabilities) = capabilities {
-        if matches!(binding, ProviderBinding::Local { .. }) {
-            let max_ctx_env = std::env::var("SHENKO_LOCAL_MODEL_MAX_CONTEXT_TOKENS").ok();
-            capabilities.max_context_tokens = clamp_local_max_context_from(
-                capabilities.max_context_tokens,
-                max_ctx_env.as_deref(),
-            )
+        apply_local_limits(&mut capabilities, |key| std::env::var(key).ok())
             .map_err(|error| InvalidModelMetadata(error.to_string()))?;
-
-            let max_images_env = std::env::var("SHENKO_LOCAL_MODEL_MAX_IMAGES_PER_REQUEST").ok();
-            if capabilities.vision.is_none() {
-                let patch_env = std::env::var("SHENKO_LOCAL_MODEL_VISION_PATCH_PX").ok();
-                let max_img_env =
-                    std::env::var("SHENKO_LOCAL_MODEL_VISION_MAX_IMAGE_CONTEXT").ok();
-                capabilities.vision = parse_local_vision_caps_from(
-                    patch_env.as_deref(),
-                    max_img_env.as_deref(),
-                    max_images_env.as_deref(),
-                    capabilities.max_context_tokens,
-                )
-                .map_err(|error| InvalidModelMetadata(error.to_string()))?;
-            } else if let Some(vision) = capabilities.vision.as_mut()
-                && vision.max_images_per_request.is_none()
-            {
-                vision.max_images_per_request =
-                    parse_local_max_images_per_request(max_images_env.as_deref())
-                        .map_err(|error| InvalidModelMetadata(error.to_string()))?;
-            }
-        }
         return Ok(capabilities);
     }
     Err(ProtocolError::new(
@@ -1607,6 +1581,59 @@ pub(crate) fn capabilities_from_snapshot(
         ErrorScope::Request,
         RetryStrategy::NewRevision,
     ).with_details(serde_json::json!({ "model": binding.model(), "has_more": has_more })).into())
+}
+
+fn apply_local_limits(caps: &mut ProviderCapabilities, get: impl Fn(&str) -> Option<String>) -> Result<()> {
+    let endpoint = match &caps.binding {
+        ProviderBinding::Local { base_url, .. } => base_url,
+        ProviderBinding::Profile { profile, .. }
+            if matches!(profile.backend_family, crate::profile::BackendFamily::Vllm | crate::profile::BackendFamily::OpenAiCompatible)
+                && matches!(profile.api_protocol(), crate::ApiProtocol::OpenAiCompletions | crate::ApiProtocol::OpenAiResponses) => &profile.endpoint_origin,
+        _ => return Ok(()),
+    };
+    // An unset SHENKO_LOCAL_MODEL means the default local model: from_env
+    // falls back to DEFAULT_MODEL, and with_compat seals that same identity
+    // into a profile envelope, so both binding kinds fall back identically.
+    let configured_model = get("SHENKO_LOCAL_MODEL");
+    let model = configured_model.as_deref().or(Some(crate::local_provider::DEFAULT_MODEL));
+    let configured_url = get("SHENKO_LOCAL_MODEL_URL");
+    let url = configured_url.as_deref()
+        .map(str::trim)
+        .filter(|url| !url.trim_end_matches('/').is_empty());
+    // A local binding IS the local runtime: without the URL variable it
+    // stands as the local declaration, so its limits still apply. With the
+    // variable present — for either binding kind — the configured endpoint
+    // and model must match exactly before local limits carry over, so a
+    // remote profile never inherits local configuration.
+    let scoped = match (&caps.binding, url) {
+        (ProviderBinding::Local { .. }, None) => true,
+        (_, Some(url)) => url.trim_end_matches('/') == endpoint.trim_end_matches('/')
+            && model == Some(caps.binding.model()),
+        (_, None) => false,
+    };
+    if !scoped {
+        return Ok(());
+    }
+    caps.max_context_tokens = clamp_local_max_context_from(
+        caps.max_context_tokens, get("SHENKO_LOCAL_MODEL_MAX_CONTEXT_TOKENS").as_deref(),
+    )?;
+    // A profile's image permissions and count limits come from its own
+    // metadata. A local text ceiling grants no permission to send originals.
+    if matches!(caps.binding, ProviderBinding::Local { .. }) {
+        let max_images = get("SHENKO_LOCAL_MODEL_MAX_IMAGES_PER_REQUEST");
+        if let Some(vision) = caps.vision.as_mut() {
+            if vision.max_images_per_request.is_none() {
+                vision.max_images_per_request = parse_local_max_images_per_request(max_images.as_deref())?;
+            }
+        } else {
+            caps.vision = parse_local_vision_caps_from(
+                get("SHENKO_LOCAL_MODEL_VISION_PATCH_PX").as_deref(),
+                get("SHENKO_LOCAL_MODEL_VISION_MAX_IMAGE_CONTEXT").as_deref(),
+                max_images.as_deref(), caps.max_context_tokens,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Conservative default per-request image ceiling for local OpenAI-compatible
@@ -1628,8 +1655,9 @@ fn parse_local_max_images_per_request(raw: Option<&str>) -> Result<Option<u32>> 
 }
 
 /// Optional effective local context ceiling (`SHENKO_LOCAL_MODEL_MAX_CONTEXT_TOKENS`).
-/// Clamps observed `max_context_tokens` down to `min(observed, cap)` so
-/// `budget-compact` compacts cleanly below the coherent serving ceiling.
+/// A known serving limit is only narrowed by the ceiling (the smaller value
+/// wins); when the served limit is unknown, the configured ceiling itself is
+/// the explicit effective limit.
 fn clamp_local_max_context_from(
     observed: Option<u32>,
     cap_raw: Option<&str>,
@@ -1641,7 +1669,7 @@ fn clamp_local_max_context_from(
         .parse()
         .map_err(|_| anyhow!("SHENKO_LOCAL_MODEL_MAX_CONTEXT_TOKENS must be a positive integer"))?;
     ensure!(cap > 0, "SHENKO_LOCAL_MODEL_MAX_CONTEXT_TOKENS must be >= 1");
-    Ok(Some(observed.map_or(cap, |obs| obs.min(cap))))
+    Ok(Some(observed.map_or(cap, |limit| limit.min(cap))))
 }
 
 /// Optional explicit operator-declared vision envelope for local OpenAI-compatible
@@ -3298,12 +3326,107 @@ mod tests {
         assert!(parse_local_vision_caps_from(None, Some("65536"), None, Some(409600)).is_err());
         assert!(parse_local_vision_caps_from(Some("28"), Some("65536"), Some("-1"), Some(409600)).is_err());
 
-        // Effective local context ceiling clamps min(observed, cap).
         assert_eq!(clamp_local_max_context_from(Some(409600), None).unwrap(), Some(409600));
         assert_eq!(clamp_local_max_context_from(Some(409600), Some("131072")).unwrap(), Some(131072));
         assert_eq!(clamp_local_max_context_from(Some(65536), Some("131072")).unwrap(), Some(65536));
         assert_eq!(clamp_local_max_context_from(None, Some("131072")).unwrap(), Some(131072));
         assert!(clamp_local_max_context_from(Some(409600), Some("0")).is_err());
         assert!(clamp_local_max_context_from(Some(409600), Some("bad")).is_err());
+    }
+
+    #[test]
+    fn local_limits_follow_the_selected_endpoint_and_model() -> Result<()> {
+        use crate::local_provider::LocalModelProvider;
+        let local = LocalModelProvider::new("http://localhost:8000/".into(), "selected".into());
+        let apply = |binding, limit| {
+            let mut caps = ProviderCapabilities { binding, max_context_tokens: Some(limit), vision: None };
+            apply_local_limits(&mut caps, |key| Some(match key {
+                "SHENKO_LOCAL_MODEL_URL" => "http://localhost:8000",
+                "SHENKO_LOCAL_MODEL" => "selected",
+                "SHENKO_LOCAL_MODEL_MAX_CONTEXT_TOKENS" => "220000",
+                "SHENKO_LOCAL_MODEL_VISION_PATCH_PX" => "14",
+                _ => return None,
+            }.to_owned()))?;
+            Ok::<_, anyhow::Error>(caps)
+        };
+        let caps = apply(local.binding(), 65_536)?;
+        assert_eq!(caps.max_context_tokens, Some(65_536));
+        assert_eq!(caps.vision.unwrap().max_image_context, 65_536);
+        let mut profile = local.profile().clone();
+        profile.backend_family = crate::profile::BackendFamily::Vllm;
+        profile.transport = crate::profile::TransportKind::Stdio;
+        let caps = apply(profile.binding(), 262_144)?;
+        assert_eq!(caps.max_context_tokens, Some(220_000));
+        assert_eq!(caps.vision, None);
+        let other = apply(profile.with_model("other").binding(), 262_144)?;
+        assert_eq!(other.max_context_tokens, Some(262_144));
+        assert_eq!(other.vision, None);
+        Ok(())
+    }
+
+    #[test]
+    fn local_limits_reach_default_model_profiles_and_direct_local_bindings() -> Result<()> {
+        use crate::local_provider::LocalModelProvider;
+        // from_env without SHENKO_LOCAL_MODEL seals DEFAULT_MODEL into the
+        // provider; with_compat then presents it as a profile envelope. The
+        // local context ceiling must still clamp it.
+        let local = LocalModelProvider::new(
+            "http://localhost:8000".into(),
+            crate::local_provider::DEFAULT_MODEL.to_string(),
+        );
+        let profile = local.profile().clone();
+        let mut caps = ProviderCapabilities {
+            binding: profile.binding(),
+            max_context_tokens: Some(262_144),
+            vision: None,
+        };
+        apply_local_limits(&mut caps, |key| Some(match key {
+            "SHENKO_LOCAL_MODEL_URL" => "http://localhost:8000",
+            "SHENKO_LOCAL_MODEL_MAX_CONTEXT_TOKENS" => "220000",
+            _ => return None,
+        }.to_owned()))?;
+        assert_eq!(caps.max_context_tokens, Some(220_000));
+        // The same profile behind a different endpoint keeps its own limits.
+        let mut caps = ProviderCapabilities {
+            binding: profile.binding(),
+            max_context_tokens: Some(262_144),
+            vision: None,
+        };
+        apply_local_limits(&mut caps, |key| Some(match key {
+            "SHENKO_LOCAL_MODEL_URL" => "http://remote:9999",
+            "SHENKO_LOCAL_MODEL_MAX_CONTEXT_TOKENS" => "220000",
+            _ => return None,
+        }.to_owned()))?;
+        assert_eq!(caps.max_context_tokens, Some(262_144));
+        assert_eq!(caps.vision, None);
+        // A directly constructed local binding declares the local runtime
+        // itself. Without the URL variable its known limit still narrows and
+        // its declared vision still receives the default image count.
+        let binding = ProviderBinding::Local {
+            base_url: "http://localhost:8000".into(),
+            model: "fixture".into(),
+            allow_invalid_certs: false,
+            serializer_revision: 1,
+            default_max_tokens: 4096,
+            request_timeout_ms: None,
+        };
+        let mut caps = ProviderCapabilities {
+            binding,
+            max_context_tokens: Some(65_536),
+            vision: Some(ProviderVisionCaps {
+                max_image_context: 32_768,
+                patch_px: 28,
+                max_images_per_request: None,
+            }),
+        };
+        apply_local_limits(&mut caps, |key| match key {
+            "SHENKO_LOCAL_MODEL_MAX_CONTEXT_TOKENS" => Some("220000".into()),
+            _ => None,
+        })?;
+        assert_eq!(caps.max_context_tokens, Some(65_536));
+        let vision = caps.vision.unwrap();
+        assert_eq!(vision.max_image_context, 32_768);
+        assert_eq!(vision.max_images_per_request, Some(5));
+        Ok(())
     }
 }

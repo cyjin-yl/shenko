@@ -830,7 +830,7 @@ async fn runtime_reconciled_retry_rebinds_s0_across_local_timeout_and_max_tokens
     let mut diff_model_input = rebound_input;
     let other_binding =
         LocalModelProvider::new("http://127.0.0.1:1".into(), "other-model".into()).binding();
-    super::super::rebind_reconciled_input(&mut diff_model_input, &other_binding, None, None);
+    super::super::rebind_reconciled_input(&mut diff_model_input, &other_binding, None, None, None).unwrap();
     assert_eq!(
         diff_model_input.provider_binding.as_ref(),
         Some(&other_binding)
@@ -3579,6 +3579,139 @@ async fn provider_input_rejections_fail_closed_without_input_reselection() {
 }
 
 #[tokio::test]
+async fn rejected_correction_reopens_with_smaller_input_and_commits_once() -> anyhow::Result<()> {
+    run_rejected_correction(false).await
+}
+
+#[tokio::test]
+async fn rejected_correction_cannot_replan_twice_after_reopen() -> anyhow::Result<()> {
+    run_rejected_correction(true).await
+}
+
+async fn run_rejected_correction(reject_again: bool) -> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    let event = message("first input");
+    let fresh = message("intervene after refusal");
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let (tx, mut wires) = tokio::sync::mpsc::unbounded_channel();
+    let mut script = vec![
+        ("200 OK", chat_body("[end]\ninvalid continuation", &[])),
+        ("400 Bad Request", r#"{"error":{"message":"input at least 262145 tokens exceeds 262144"}}"#.into()),
+    ];
+    if reject_again {
+        script.extend_from_within(..);
+    } else {
+        let dispositions = [event.event_id, fresh.event_id].map(|id| (
+            "dispose", serde_json::json!({"event_id":id, "disposition":"acknowledged"}),
+        ));
+        script.push(("200 OK", chat_body("done\n[end]", &dispositions)));
+    }
+    let server = tokio::spawn(serve(listener, "correction", script, tx));
+    let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint, "correction".into()), 1)?;
+    let worker = tokio::spawn(broker.run());
+    let make_subject = |store| -> anyhow::Result<_> {
+        let subject = state(store, agent)?.with_broker(handle.clone()).with_output_end_required(true)
+            .with_model_capabilities(Some(ProviderCapabilities {
+                binding: handle.binding().clone(), max_context_tokens: Some(220_000), vision: None,
+            })).with_max_tokens(None);
+        subject.context_registry.install(super::OfferedCapacityPolicy::new().0).unwrap();
+        Ok(subject)
+    };
+    let mut subject = make_subject(store.clone())?;
+    store.append_subject_raw_fact(&subject.head, EntityId::new(), "assistant",
+        &serde_json::json!({"v":1,"text":"旧".repeat(100_000)}))?;
+    admit_web_event(&store, agent, "first", &event);
+    let cancel = CancellationToken::new();
+    let original = subject.step.step_id;
+    assert!(execute_step(1, std::slice::from_ref(&event), &mut subject, &cancel).await?.is_none());
+    let parent = store.get_step(&subject.head.branch_id, original)?.unwrap();
+    let rejection: ControlOutputRejection = serde_json::from_slice(&super::super::read_sealed(
+        &store, parent.retry_reason_ref.as_ref().unwrap())?)?;
+    assert_eq!(rejection.error.code, "CONTROL_PROTOCOL_INVALID");
+    let original_input = super::super::frozen_input(&store, &parent)?;
+    assert_eq!(original_input.context.reserved_output_tokens, 8_192);
+    let first = wires.recv().await.unwrap();
+    let err = execute_step(1, &[], &mut subject, &cancel).await.unwrap_err();
+    assert!(matches!(err, shenko_types::error::ShenkoError::Protocol(ref p) if p.details["http_status"] == 400));
+    let rejected = wires.recv().await.unwrap();
+    let failed = subject.step.clone();
+    assert_eq!(failed.state, SubjectStepState::RetryPending);
+    let old = super::super::frozen_input(&store, &failed)?;
+    assert!(old.context.correction_observation.is_some());
+    assert_eq!(old.context.reserved_output_tokens, original_input.context.reserved_output_tokens);
+    let original_estimate = original_input.context.estimated_input_tokens.unwrap();
+    let correction_estimate = old.context.estimated_input_tokens.unwrap();
+    assert!(correction_estimate > original_estimate);
+    assert!(old.context.budget_input_tokens.unwrap() <= 148_265);
+    assert!(rejected.to_string().len() > first.to_string().len());
+    drop((subject, store));
+    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+    admit_web_event(&store, agent, "fresh", &fresh);
+    let subject = make_subject(store.clone())?;
+    let mut task = tokio::spawn(super::super::run_subject_loop(subject, cancel.clone()));
+    if reject_again {
+        let error = tokio::time::timeout(Duration::from_secs(10), task).await??.unwrap_err();
+        assert!(matches!(error, shenko_types::error::ShenkoError::Protocol(ref p) if p.details["http_status"] == 400));
+        let revised = wires.try_recv()?;
+        assert!(revised.to_string().len() < first.to_string().len());
+        let second_correction = wires.try_recv()?;
+        assert_ne!(second_correction, rejected);
+        let (_, blocked) = store.load_subject(agent)?;
+        assert_eq!(blocked.state, SubjectStepState::RetryPending);
+        assert_ne!(blocked.step_id, failed.step_id);
+        drop(store);
+        let reopened = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+        let again = make_subject(reopened.clone())?;
+        assert!(tokio::time::timeout(Duration::from_secs(5), super::super::run_subject_loop(again, cancel)).await?.is_err());
+        assert_eq!(reopened.load_subject(agent)?.1.step_id, blocked.step_id);
+        assert_eq!(reopened.subject_request_attempts_for_step(agent, blocked.step_id)?.len(), 1);
+        assert!(wires.try_recv().is_err());
+        server.abort();
+        worker.abort();
+        return Ok(());
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if store.load_subject(agent)?.0.committed_step_no >= 1 { break; }
+            tokio::select! {
+                _result = &mut task => anyhow::bail!("stopped before S1: {_result:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {},
+            }
+        }
+        anyhow::Ok(())
+    }).await??;
+    cancel.cancel();
+    task.await??;
+    let revised = wires.recv().await.unwrap().to_string();
+    assert!(revised.contains("first input") && revised.contains("intervene after refusal"));
+    // R0 already recorded this output and its rejection in history. A new
+    // S0 must not append the failed correction a second time.
+    assert_eq!(revised.matches("invalid continuation").count(), 1);
+    assert!(revised.contains("CONTROL_PROTOCOL_INVALID"));
+    assert!(revised.len() < rejected.to_string().len());
+    let (head, next) = store.load_subject(agent)?;
+    let committed = store.get_step(&head.branch_id, head.committed_step_id.unwrap())?.unwrap();
+    let new = super::super::frozen_input(&store, &committed)?;
+    assert!(new.context.correction_observation.is_none());
+    let revised_budget = new.context.budget_input_tokens.unwrap();
+    assert!(revised_budget < original_estimate);
+    assert_ne!(new.request_id, old.request_id);
+    assert_eq!(store.rejected_input_limit(&next)?, None);
+    eprintln!("synthetic original={original_estimate} correction={correction_estimate} replanned={revised_budget}");
+    let retired = store.get_step(&failed.branch_id, failed.step_id)?.unwrap();
+    assert_eq!(retired.state, SubjectStepState::Retired);
+    assert_eq!(retired.input_plan_ref, failed.input_plan_ref);
+    assert_eq!(store.subject_request_attempts_for_step(agent, failed.step_id)?.len(), 1);
+    assert_eq!(store.event_disposition_commit(agent, event.event_id)?, Some(head.committed_at));
+    assert_eq!(store.event_disposition_commit(agent, fresh.event_id)?, Some(head.committed_at));
+    assert!(store.committed_intents(None, None, 10)?.is_empty());
+    server.abort();
+    worker.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn http_400_rejection_records_reconcilable_dispatch_lost_and_reseals_under_image_cap() {
     fn tiny_png(seed: u8) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -3845,4 +3978,252 @@ async fn http_400_rejection_records_reconcilable_dispatch_lost_and_reseals_under
             .vision_tokens
             > 0
     );
+}
+
+#[tokio::test]
+async fn frozen_image_rebind_rejects_serializer_revision_and_prepared_generation_changes() {
+    use shenko_broker::profile::native_backends;
+    use shenko_types::generation::{PreparedRole, SealedGenerationBinding};
+    use shenko_types::object::{ArtifactRef, Digest, SchemaRef, VersionedRef};
+
+    fn tiny_png() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 14, 14);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&vec![42_u8; 14 * 14 * 4]).unwrap();
+        }
+        bytes
+    }
+
+    fn prepared_generation(tag: &[u8]) -> SealedGenerationBinding {
+        let digest = Digest::blake3(tag);
+        SealedGenerationBinding::compiled(
+            PreparedRole::Provider,
+            VersionedRef {
+                artifact: ArtifactRef {
+                    digest: digest.clone(),
+                    locator: "native:fixture".into(),
+                },
+                symbol: "fixture.provider".into(),
+                schema: SchemaRef {
+                    name: "fixture/provider".into(),
+                    major: 1,
+                    digest,
+                },
+            },
+            Digest::blake3(b"descriptor"),
+            Digest::blake3(b"closure"),
+        )
+    }
+
+    let (dir, store, agent) = fixture();
+    let attachment = store
+        .seal_web_attachment(&tiny_png(), "isolated.png", "image/png")
+        .unwrap();
+    let mut event = super::message("看下这张原图");
+    event.payload["attachment_refs"] = serde_json::json!([attachment]);
+    super::admit_web_event(&store, agent, "rebind-isolation-img", &event);
+
+    let local_provider = LocalModelProvider::new(
+        "http://127.0.0.1:18080".into(),
+        "vision-isolation-fixture".into(),
+    );
+    let local_binding = local_provider.binding();
+    let vision_caps = |binding: ProviderBinding| ProviderCapabilities {
+        binding,
+        max_context_tokens: Some(131_072),
+        vision: Some(ProviderVisionCaps {
+            max_image_context: 131_072,
+            patch_px: 14,
+            max_images_per_request: Some(5),
+        }),
+    };
+    let (_broker, handle) = Broker::with_local_provider(local_provider, 1).unwrap();
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle)
+        .with_model_capabilities(Some(vision_caps(local_binding.clone())));
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    execute_step(1, &[event], &mut subject, &cancel)
+        .await
+        .unwrap();
+    let load_base_input = || super::super::frozen_input(&store, &subject.step).unwrap();
+    assert!(
+        load_base_input()
+            .payload
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .any(|p| p.is_image()),
+        "sealed step input must contain the frozen image"
+    );
+
+    // 1. Local: timeout-only change on the same serializer_revision succeeds;
+    //    changing serializer_revision on the same URL/model must refuse image reuse.
+    let mut local_same_rev = load_base_input();
+    let mut upgraded_timeout = local_binding.clone();
+    if let ProviderBinding::Local {
+        ref mut request_timeout_ms,
+        ..
+    } = upgraded_timeout
+    {
+        *request_timeout_ms = Some(600_000);
+    }
+    super::super::rebind_reconciled_input(
+        &mut local_same_rev,
+        &upgraded_timeout,
+        None,
+        None,
+        None,
+    )
+    .expect("timeout-only Local upgrade with same serializer_revision may keep frozen image");
+
+    let mut local_diff_rev_input = load_base_input();
+    let mut local_diff_rev = local_binding.clone();
+    if let ProviderBinding::Local {
+        ref mut serializer_revision,
+        ..
+    } = local_diff_rev
+    {
+        *serializer_revision += 1;
+    }
+    let err = super::super::rebind_reconciled_input(
+        &mut local_diff_rev_input,
+        &local_diff_rev,
+        None,
+        Some(&vision_caps(local_diff_rev.clone())),
+        None,
+    )
+    .expect_err("Local serializer_revision change must reject frozen image rebind");
+    assert!(
+        err.to_string().contains("frozen images cannot be rebound"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Anthropic: changing serializer_revision on the same endpoint/model/account
+    //    must refuse image reuse, while default_max_tokens-only update succeeds.
+    let anthropic_old = ProviderBinding::Anthropic {
+        base_url: "https://api.anthropic.com".into(),
+        model: "claude-opus-5-5".into(),
+        api_version: "2026-10-21".into(),
+        credential_fingerprint: Some(Digest::blake3(b"account-a").0),
+        serializer_revision: 3,
+        default_max_tokens: 8192,
+    };
+    let make_anthropic_input = || {
+        let mut input = load_base_input();
+        input.provider_binding = Some(anthropic_old.clone());
+        input.context.capabilities = Some(Arc::new(vision_caps(anthropic_old.clone())));
+        input
+    };
+
+    let mut anthropic_same_rev_input = make_anthropic_input();
+    let mut anthropic_same_rev = anthropic_old.clone();
+    if let ProviderBinding::Anthropic {
+        ref mut default_max_tokens,
+        ..
+    } = anthropic_same_rev
+    {
+        *default_max_tokens = 16_384;
+    }
+    super::super::rebind_reconciled_input(
+        &mut anthropic_same_rev_input,
+        &anthropic_same_rev,
+        None,
+        None,
+        None,
+    )
+    .expect("default_max_tokens-only Anthropic change with same serializer_revision succeeds");
+
+    let mut anthropic_input = make_anthropic_input();
+    let mut anthropic_diff_rev = anthropic_old;
+    if let ProviderBinding::Anthropic {
+        ref mut serializer_revision,
+        ..
+    } = anthropic_diff_rev
+    {
+        *serializer_revision = 4;
+    }
+    let err = super::super::rebind_reconciled_input(
+        &mut anthropic_input,
+        &anthropic_diff_rev,
+        None,
+        Some(&vision_caps(anthropic_diff_rev.clone())),
+        None,
+    )
+    .expect_err("Anthropic serializer_revision change must reject frozen image rebind");
+    assert!(
+        err.to_string().contains("frozen images cannot be rebound"),
+        "unexpected error: {err}"
+    );
+
+    // 3. Profile: changing `prepared` generation or profile `serializer_revision`
+    //    on identical endpoint/model/auth/process_generation must refuse image reuse.
+    let profile = native_backends::vllm(
+        "http://127.0.0.1:18080",
+        "vision-isolation-fixture",
+        "fixture-domain",
+    );
+    let profile_prepared_a = ProviderBinding::Profile {
+        profile: profile.clone(),
+        prepared: Some(prepared_generation(b"prepared-v1")),
+    };
+    let profile_prepared_b = ProviderBinding::Profile {
+        profile: profile.clone(),
+        prepared: Some(prepared_generation(b"prepared-v2")),
+    };
+    let profile_unprepared = ProviderBinding::Profile {
+        profile: profile.clone(),
+        prepared: None,
+    };
+    let mut profile_diff_serializer = profile;
+    profile_diff_serializer.serializer_revision += 1;
+    let profile_diff_rev_binding = ProviderBinding::Profile {
+        profile: profile_diff_serializer,
+        prepared: Some(prepared_generation(b"prepared-v1")),
+    };
+
+    let make_profile_input = || {
+        let mut input = load_base_input();
+        input.provider_binding = Some(profile_prepared_a.clone());
+        input.context.capabilities = Some(Arc::new(vision_caps(profile_prepared_a.clone())));
+        input
+    };
+
+    let mut same_profile_input = make_profile_input();
+    super::super::rebind_reconciled_input(
+        &mut same_profile_input,
+        &profile_prepared_a,
+        None,
+        Some(&vision_caps(profile_prepared_a.clone())),
+        None,
+    )
+    .expect("identical Profile and prepared generation may re-seal capabilities");
+
+    for (label, candidate) in [
+        ("different prepared generation", profile_prepared_b),
+        ("prepared removed", profile_unprepared),
+        ("profile serializer_revision changed", profile_diff_rev_binding),
+    ] {
+        let mut attempt_input = make_profile_input();
+        let err = super::super::rebind_reconciled_input(
+            &mut attempt_input,
+            &candidate,
+            None,
+            Some(&vision_caps(candidate.clone())),
+            None,
+        )
+        .expect_err(label);
+        assert!(
+            err.to_string().contains("frozen images cannot be rebound"),
+            "{label}: unexpected error: {err}"
+        );
+    }
+
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
 }
