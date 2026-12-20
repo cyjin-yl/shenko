@@ -37,14 +37,13 @@ impl RuntimeConsumers {
         // unknown receipts requires no model inference or model-health gate.
         // Run it before waiting on `gate` so degraded/no-model startups still
         // settle historical E1 receipts and reconciliation cases immediately.
-        let qq_settled = {
+        {
             let store = Arc::clone(store);
-            tokio::task::spawn_blocking(move || {
+            let _ = tokio::task::spawn_blocking(move || {
                 crate::runtime_publications::reconcile_qq_official_unknown_receipts(&store)
             })
-            .await??
-            .settled
-        };
+            .await??;
+        }
         loop {
             gate.wait_until_eligible(store, agent, live, cancel).await?;
             if cancel.is_cancelled() { return Ok(()); }
@@ -53,7 +52,7 @@ impl RuntimeConsumers {
             let result = tokio::task::spawn_blocking(move || -> Result<()> {
                 store.start_subject_dispatcher()?;
                 store.settle_subject_memory()?;
-                crate::runtime_publications::settle_reconciled_publications(&store, qq_settled)?;
+                crate::runtime_publications::settle_reconciled_publications(&store)?;
                 native.recover()?;
                 Ok(())
             }).await?;

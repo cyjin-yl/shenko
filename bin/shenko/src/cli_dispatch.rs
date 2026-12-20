@@ -21,19 +21,61 @@ pub(crate) fn reconcile_qq_unknown_cli(
 ) -> Result<crate::runtime_publications::QqUnknownReconcileReport> {
     crate::runtime_bootstrap::create_data_directory(data_dir)?;
     let canonical = data_dir.canonicalize()?;
-    // Acquire the advisory directory lock when the installation is stopped so
-    // we can run the same bounded publication-settlement pass as startup
-    // without stealing dispatch ownership from a live runtime.
-    let owner = crate::runtime_owner::RuntimeOwner::try_acquire(&canonical).ok();
+    // Acquire the advisory directory lock before opening or mutating the store
+    // so offline reconciliation never races a live runtime owning this
+    // installation.
+    let _owner = crate::runtime_owner::RuntimeOwner::try_acquire(&canonical).with_context(|| {
+        format!(
+            "refusing --reconcile-qq-unknown while another Shenko runtime owns {}",
+            canonical.display()
+        )
+    })?;
     let store = open_installation_store(&canonical)?;
     let mut report =
         crate::runtime_publications::reconcile_qq_official_unknown_receipts(&store)?;
-    if owner.is_some() && store.get_existing_agent_id()?.is_some() {
+    if store.get_existing_agent_id()?.is_some() {
         store.start_subject_dispatcher()?;
-        crate::runtime_publications::settle_reconciled_publications(&store, report.settled)?;
+        crate::runtime_publications::settle_reconciled_publications(&store)?;
         report.intents_settled = true;
     }
     Ok(report)
+}
+
+pub(crate) fn archive_unwired_inbox_cli(
+    data_dir: &std::path::Path,
+    channels_config: Option<PathBuf>,
+    wired_source: Vec<String>,
+) -> Result<shenko_store::UnwiredChannelArchiveReport> {
+    anyhow::ensure!(
+        channels_config.is_some() || !wired_source.is_empty(),
+        "--archive-unwired-inbox requires --channels-config <path> and/or --wired-source <source> so active channels are never archived"
+    );
+    let mut wired = std::collections::BTreeSet::new();
+    if let Some(path) = channels_config {
+        let file = shenko_channel_adapters::AdapterConfigFile::load(&path)
+            .map_err(|error| anyhow::anyhow!(error))?;
+        for source in file.wired_sources() {
+            wired.insert(source.to_string());
+        }
+    }
+    for source in wired_source {
+        let trimmed = source.trim();
+        anyhow::ensure!(!trimmed.is_empty(), "--wired-source must not be empty");
+        wired.insert(trimmed.to_string());
+    }
+    crate::runtime_bootstrap::create_data_directory(data_dir)?;
+    let canonical = data_dir.canonicalize()?;
+    let _owner = crate::runtime_owner::RuntimeOwner::try_acquire(&canonical).with_context(|| {
+        format!(
+            "refusing --archive-unwired-inbox while another Shenko runtime owns {}",
+            canonical.display()
+        )
+    })?;
+    let store = open_installation_store(&canonical)?;
+    let agent_id = store
+        .get_existing_agent_id()?
+        .ok_or_else(|| anyhow::anyhow!("no instance yet; run `shenko start` first"))?;
+    runtime_channels::archive_unwired_channel_inbox(&store, agent_id, &wired)
 }
 
 pub(crate) fn configured_ssh_public_identity_output(command: &Command) -> Result<Option<String>> {
@@ -356,29 +398,7 @@ pub(crate) async fn dispatch(
                 return Ok(());
             }
             if archive_unwired_inbox {
-                anyhow::ensure!(
-                    channels_config.is_some() || !wired_source.is_empty(),
-                    "--archive-unwired-inbox requires --channels-config <path> and/or --wired-source <source> so active channels are never archived"
-                );
-                let mut wired = std::collections::BTreeSet::new();
-                if let Some(path) = channels_config {
-                    let file = shenko_channel_adapters::AdapterConfigFile::load(&path)
-                        .map_err(|error| anyhow::anyhow!(error))?;
-                    for source in file.wired_sources() {
-                        wired.insert(source.to_string());
-                    }
-                }
-                for source in wired_source {
-                    let trimmed = source.trim();
-                    anyhow::ensure!(!trimmed.is_empty(), "--wired-source must not be empty");
-                    wired.insert(trimmed.to_string());
-                }
-                let store = open_installation_store(&data_dir)?;
-                let agent_id = store
-                    .get_existing_agent_id()?
-                    .ok_or_else(|| anyhow::anyhow!("no instance yet; run `shenko start` first"))?;
-                let report =
-                    runtime_channels::archive_unwired_channel_inbox(&store, agent_id, &wired)?;
+                let report = archive_unwired_inbox_cli(&data_dir, channels_config, wired_source)?;
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
             }

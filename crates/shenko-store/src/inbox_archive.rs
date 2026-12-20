@@ -39,9 +39,6 @@ pub const DEFAULT_ARCHIVE_BATCH_SIZE: usize = 512;
 /// Maximum allowed batch size per transaction.
 const MAX_ARCHIVE_BATCH_SIZE: usize = 2048;
 
-/// Upper bound on batches per invocation (512 * 1024 = 524,288 rows).
-const MAX_ARCHIVE_BATCHES: usize = 1024;
-
 /// Core, internal, UI and always-wired sources that must NEVER be archived as
 /// unwired external channel backlog.
 pub const RESERVED_INTERNAL_INBOX_SOURCES: &[&str] = &[
@@ -167,7 +164,7 @@ impl Store {
         }
         let sources_json = serde_json::to_string(&sources)?;
         let agent_str = agent_id.to_string();
-        for _ in 0..MAX_ARCHIVE_BATCHES {
+        loop {
             let batch_counts: BTreeMap<String, u64> = self
                 .ledger
                 .with_mutation(

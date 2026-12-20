@@ -272,17 +272,33 @@ pub(crate) struct QqUnknownReconcileReport {
     pub(crate) intents_settled: bool,
 }
 
-/// Run `Store::reconcile_subject_publications()` in bounded 32-row passes
-/// covering at least `settled` newly resolved operations.
-pub(crate) fn settle_reconciled_publications(
-    store: &shenko_store::Store,
-    settled: usize,
-) -> Result<()> {
-    let settlement_passes = settled.div_ceil(32).max(1);
-    for _ in 0..settlement_passes {
-        store.reconcile_subject_publications()?;
+/// Drain `Store::reconcile_subject_publications_batch()` in bounded 32-row
+/// transactions until no unsettled publication intents remain on the active
+/// branch head.
+///
+/// Guarded against non-convergence: if the same intent ID keeps reappearing
+/// more than twice within a single drain call, abort with an error rather than
+/// spinning forever.
+pub(crate) fn settle_reconciled_publications(store: &shenko_store::Store) -> Result<usize> {
+    let mut seen_passes: std::collections::HashMap<shenko_types::ids::EntityId, usize> =
+        std::collections::HashMap::new();
+    let mut total_projected = 0usize;
+    loop {
+        let projected = store.reconcile_subject_publications_batch()?;
+        if projected.is_empty() {
+            return Ok(total_projected);
+        }
+        total_projected += projected.len();
+        for id in projected {
+            let count = seen_passes.entry(id).or_insert(0);
+            *count += 1;
+            if *count > 2 {
+                anyhow::bail!(
+                    "publication settlement did not converge for intent {id} after {count} passes"
+                );
+            }
+        }
     }
-    Ok(())
 }
 
 /// Deterministically re-evaluate historical `Reconciling / Unknown`
@@ -899,10 +915,40 @@ mod qq_unknown_reconcile_tests {
     fn cli_reconcile_qq_unknown_settles_intents_tasks_cases_and_tool_results() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("shenko-qq400-cli-{}", EntityId::new()));
         std::fs::create_dir_all(&dir)?;
-        let qq_400_id = {
+        let (agent_id, qq_400_id, napcat_event_id) = {
             let store = Arc::new(crate::runtime_bootstrap::open_installation_store(&dir)?);
             let agent = init_subject(&store)?;
             store.start_subject_dispatcher()?;
+
+            // Seed 34 older publication operations whose subject_intents rows are
+            // still pending settlement (ordered ahead of `qq_400_id` by
+            // `updated_seq`), verifying that CLI settlement drains past the
+            // 32-row batch boundary rather than stopping after 1 pass.
+            for idx in 0..34 {
+                let channel_id = format!("ch-cli-backlog-{idx}");
+                let older_id = commit_publication_intent(
+                    &store,
+                    agent,
+                    PublicationTarget::new(
+                        QQ_OFFICIAL_CHANNEL_ID,
+                        "qqo-channel",
+                        &channel_id,
+                        "qq:102000001",
+                    ),
+                    &format!("older pending publication {idx}"),
+                )?;
+                let armed = store.arm_publication(older_id, &qq_send_dispatch(&channel_id))?.unwrap();
+                store.record_publication_unknown(
+                    &armed,
+                    "Send HTTP 500: server error",
+                    Some(Box::new(UnknownChannelResponse {
+                        http_status: 500,
+                        provider_message_id: None,
+                        raw: serde_json::json!({ "message": "internal server error" }),
+                    })),
+                )?;
+            }
+
             let id = commit_publication_intent(
                 &store,
                 agent,
@@ -929,8 +975,21 @@ mod qq_unknown_reconcile_tests {
                     }),
                 })),
             )?;
-            store.reconcile_subject_publications()?;
-            id
+
+            // Retain one unwired `napcat` inbox event so we also verify
+            // `--archive-unwired-inbox` refuses concurrent live-owner mutation.
+            let napcat_id = EntityId::new();
+            store.retain_inbox_event(
+                agent,
+                &shenko_types::inbox::InboxEvent {
+                    event_id: napcat_id,
+                    kind: shenko_types::inbox::InboxEventKind::Message,
+                    payload: serde_json::json!({ "text": "legacy napcat msg" }),
+                    created_at: chrono::Utc::now(),
+                    source: "napcat".to_string(),
+                },
+            )?;
+            (agent, id, napcat_id)
         };
 
         // Verify CLI argument parsing allows `--channels-config` (or SHENKO_CHANNELS_CONFIG)
@@ -970,11 +1029,44 @@ mod qq_unknown_reconcile_tests {
             ));
         }
 
+        // While a live runtime holds `RuntimeOwner`, BOTH offline maintenance
+        // CLI paths must refuse execution without mutating the store.
+        {
+            let _live_owner = crate::runtime_owner::RuntimeOwner::try_acquire(&dir)?;
+            assert!(
+                crate::cli_dispatch::reconcile_qq_unknown_cli(&dir).is_err(),
+                "reconcile_qq_unknown_cli must fail when another runtime owns the directory"
+            );
+            assert!(
+                crate::cli_dispatch::archive_unwired_inbox_cli(
+                    &dir,
+                    None,
+                    vec!["qqofficial".to_string()],
+                )
+                .is_err(),
+                "archive_unwired_inbox_cli must fail when another runtime owns the directory"
+            );
+            let inspect = crate::runtime_bootstrap::open_installation_store(&dir)?;
+            let untouched_op = inspect.get_operation(qq_400_id)?.unwrap();
+            assert_eq!(untouched_op.state, OperationState::Reconciling);
+            assert_eq!(untouched_op.effect_status, EffectStatus::Unknown);
+            assert!(inspect.archived_unwired_inbox_summary(agent_id)?.is_empty());
+        }
+
         // Run the CLI entrypoint directly against the stopped installation directory.
         let report = crate::cli_dispatch::reconcile_qq_unknown_cli(&dir)?;
         assert_eq!(report.settled, 1);
         assert_eq!(report.settled_operation_ids, vec![qq_400_id]);
         assert!(report.intents_settled);
+
+        // Also run `--archive-unwired-inbox` once stopped and verify it archives napcat.
+        let archive_report = crate::cli_dispatch::archive_unwired_inbox_cli(
+            &dir,
+            None,
+            vec!["qqofficial".to_string()],
+        )?;
+        assert_eq!(archive_report.archived, 1);
+        assert_eq!(archive_report.per_source.get("napcat"), Some(&1));
 
         // Reopen and verify operation, reconciliation_cases, task, subject_intents, and tool_result are all settled.
         let store = crate::runtime_bootstrap::open_installation_store(&dir)?;
@@ -991,12 +1083,13 @@ mod qq_unknown_reconcile_tests {
         assert!(matches!(task.state, TaskState::Terminal { .. }));
 
         let intent_state = store
-            .committed_intents(Some("publication"), None, 16)?
+            .committed_intents(Some("publication"), None, 64)?
             .into_iter()
             .find(|intent| intent.intent_id == qq_400_id)
             .expect("settled qq 400 publication intent must be readable")
             .state;
         assert_eq!(intent_state, "settled");
+        assert!(store.inbox_event_original(agent_id, napcat_event_id)?.is_some());
 
         let db_path = dir.join(shenko_update::SLOT_DB_FILENAME);
         let conn = rusqlite::Connection::open(db_path)?;
@@ -1092,7 +1185,7 @@ mod qq_unknown_reconcile_tests {
         assert_eq!(report.unchanged, 5);
         assert_eq!(report.settled, 2);
         assert_eq!(report.settled_operation_ids, refusable_ids);
-        settle_reconciled_publications(&store, report.settled)?;
+        settle_reconciled_publications(&store)?;
 
         for id in &refusable_ids {
             let op = store.get_operation(*id)?.unwrap();

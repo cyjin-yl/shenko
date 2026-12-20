@@ -1496,6 +1496,13 @@ impl Store {
     /// becomes `unknown`, and it stays unknown until a receipt or a
     /// reconciliation settles it.
     pub fn reconcile_subject_publications(&self) -> Result<()> {
+        self.reconcile_subject_publications_batch().map(|_| ())
+    }
+
+    /// Reconcile one bounded batch (up to 32 rows ordered by `updated_seq`) of
+    /// `subject_intents` publication rows against their E1 `operations` state,
+    /// returning the `EntityId`s whose `subject_intents` rows were updated.
+    pub fn reconcile_subject_publications_batch(&self) -> Result<Vec<EntityId>> {
         let mut outcomes = std::collections::HashMap::new();
         let changed = {
                 let conn = self.ledger.conn.lock();
@@ -1590,7 +1597,7 @@ impl Store {
                 && !outcomes.get(&operation.operation_id).is_some_and(|(revision, _)| *revision == operation.record_revision)
             { None } else { Some(Ok(row)) }
         }).collect::<Result<Vec<_>>>()?;
-        if proposed.is_empty() { return Ok(()); }
+        if proposed.is_empty() { return Ok(Vec::new()); }
         let key = shenko_types::object::Digest::blake3(&serde_json::to_vec(&proposed)?);
         let mut position = crate::authority::AdmissionPosition { key: format!("publication/settlement/{key}"), ..Default::default() };
         let mut subject = None;
@@ -1629,10 +1636,11 @@ impl Store {
                     Ok((id.clone(), data.clone()))
                 }).collect::<Result<Vec<_>>>()?;
                 if rows.is_empty() {
-                    return Ok(());
+                    return Ok(Vec::new());
                 }
                 let seq = self.ledger.allocate_seq(&tx)?;
                 let commit = CommitRef::new(self.ledger.ledger_id(), seq);
+                let mut projected = Vec::with_capacity(rows.len());
                 for (id, data) in rows {
                     let operation: OperationRecord = serde_json::from_str(&data)?;
                     let resolved = operation.state == OperationState::Resolved;
@@ -1654,6 +1662,7 @@ impl Store {
                             result
                         ],
                     )?;
+                    projected.push(operation.operation_id);
                     if resolved {
                         let task: Option<String> = tx
                             .query_row(
@@ -1706,7 +1715,7 @@ impl Store {
                 self.intent_log(&tx, commit)?;
                 tx.commit()?;
                 authority.materialized();
-                Ok(())
+                Ok(projected)
             },
             |error: &anyhow::Error| {
                 error.is::<rusqlite::Error>()
