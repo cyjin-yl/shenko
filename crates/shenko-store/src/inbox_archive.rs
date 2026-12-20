@@ -164,11 +164,52 @@ impl Store {
         }
         let sources_json = serde_json::to_string(&sources)?;
         let agent_str = agent_id.to_string();
+        // Capture a fixed startup snapshot upper bound (`MAX(rowid)`) so live
+        // receive-only ingress arriving concurrently during startup can never
+        // keep this bounded-batch archival loop running indefinitely, while
+        // still draining 100% of historical backlog present at invocation time.
+        let max_rowid: i64 = {
+            let conn = self.ledger.conn.lock();
+            conn.query_row(
+                "SELECT COALESCE(MAX(rowid), 0) FROM inbox_events WHERE agent_id=?1",
+                [&agent_str],
+                |row| row.get(0),
+            )
+            .map_err(|error| ShenkoError::storage(format!("{error:#}")))?
+        };
+        if max_rowid == 0 {
+            return Ok(report);
+        }
+        self.archive_unwired_channel_inbox_up_to(
+            &agent_str,
+            &sources_json,
+            batch_size,
+            max_rowid,
+            &mut report,
+        )?;
+        Ok(report)
+    }
+
+    fn archive_unwired_channel_inbox_up_to(
+        &self,
+        agent_str: &str,
+        sources_json: &str,
+        batch_size: usize,
+        max_rowid: i64,
+        report: &mut UnwiredChannelArchiveReport,
+    ) -> Result<(), ShenkoError> {
+        struct ArchiveBatchOutcome {
+            counts: BTreeMap<String, u64>,
+            selected: usize,
+            last_rowid: Option<i64>,
+        }
+
+        let mut cursor_rowid: i64 = 0;
         loop {
-            let batch_counts: BTreeMap<String, u64> = self
+            let outcome: ArchiveBatchOutcome = self
                 .ledger
                 .with_mutation(
-                    || -> anyhow::Result<BTreeMap<String, u64>> {
+                    || -> anyhow::Result<ArchiveBatchOutcome> {
                         let mut conn = self.ledger.conn.lock();
                         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                         let mut stmt = tx.prepare_cached(
@@ -180,9 +221,11 @@ impl Store {
                                  JOIN lineage l ON f.branch_id = l.branch_id
                                  WHERE l.depth < 64
                              )
-                             SELECT i.event_id, i.source
+                             SELECT i.rowid, i.event_id, i.source
                              FROM inbox_events i
                              WHERE i.agent_id=?1
+                               AND i.rowid > ?3
+                               AND i.rowid <= ?4
                                AND i.kind IN ('message','media_priority')
                                AND i.source IN (SELECT value FROM json_each(?2))
                                AND NOT EXISTS (
@@ -212,23 +255,41 @@ impl Store {
                                    ) = 1
                                )
                              ORDER BY i.rowid
-                             LIMIT ?3",
+                             LIMIT ?5",
                         )?;
                         let rows = stmt
                             .query_map(
-                                params![&agent_str, &sources_json, batch_size as i64],
-                                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                                params![
+                                    agent_str,
+                                    sources_json,
+                                    cursor_rowid,
+                                    max_rowid,
+                                    batch_size as i64,
+                                ],
+                                |row| {
+                                    Ok((
+                                        row.get::<_, i64>(0)?,
+                                        row.get::<_, String>(1)?,
+                                        row.get::<_, String>(2)?,
+                                    ))
+                                },
                             )?
                             .collect::<rusqlite::Result<Vec<_>>>()?;
                         drop(stmt);
+                        let selected = rows.len();
+                        let last_rowid = rows.last().map(|(rowid, _, _)| *rowid);
                         if rows.is_empty() {
-                            return Ok(BTreeMap::new());
+                            return Ok(ArchiveBatchOutcome {
+                                counts: BTreeMap::new(),
+                                selected: 0,
+                                last_rowid: None,
+                            });
                         }
                         let seq = self.ledger.allocate_seq(&tx)?;
                         let now = chrono::Utc::now().to_rfc3339();
                         let mut counts = BTreeMap::new();
                         let mut written = 0usize;
-                        for (event_id, source) in &rows {
+                        for (_, event_id, source) in &rows {
                             let changed = tx.execute(
                                 "INSERT INTO inbox_unwired_channel_archives
                                      (event_id, agent_id, source, state, reason, archived_at, archived_seq, updated_seq)
@@ -241,7 +302,7 @@ impl Store {
                                  WHERE inbox_unwired_channel_archives.state<>'archived'",
                                 params![
                                     event_id,
-                                    &agent_str,
+                                    agent_str,
                                     source,
                                     ARCHIVED_UNWIRED_CHANNEL_REASON,
                                     &now,
@@ -257,25 +318,37 @@ impl Store {
                             self.ledger.record_commit(&tx, seq, written)?;
                         }
                         tx.commit()?;
-                        Ok(counts)
+                        Ok(ArchiveBatchOutcome {
+                            counts,
+                            selected,
+                            last_rowid,
+                        })
                     },
                     |error| error.is::<rusqlite::Error>(),
                 )
                 .map_err(|error| ShenkoError::storage(format!("{error:#}")))?;
-            let batch_total: u64 = batch_counts.values().sum();
-            if batch_total == 0 {
+            let Some(next_rowid) = outcome.last_rowid else {
                 break;
+            };
+            if next_rowid <= cursor_rowid {
+                return Err(ShenkoError::storage(format!(
+                    "unwired inbox archive cursor failed to advance past rowid {cursor_rowid}"
+                )));
             }
-            report.batches += 1;
-            report.archived += batch_total;
-            for (source, count) in batch_counts {
-                *report.per_source.entry(source).or_insert(0) += count;
+            cursor_rowid = next_rowid;
+            let batch_total: u64 = outcome.counts.values().sum();
+            if batch_total > 0 {
+                report.batches += 1;
+                report.archived += batch_total;
+                for (source, count) in outcome.counts {
+                    *report.per_source.entry(source).or_insert(0) += count;
+                }
             }
-            if (batch_total as usize) < batch_size {
+            if outcome.selected < batch_size || cursor_rowid >= max_rowid {
                 break;
             }
         }
-        Ok(report)
+        Ok(())
     }
 
     /// Read-only per-source summary of archived unwired-channel inbox events.
@@ -573,6 +646,50 @@ mod tests {
             .unwrap();
         assert_eq!(second.archived, 0);
         assert_eq!(second.batches, 0);
+
+        // Snapshot upper-bound check: rows arriving after the captured
+        // `MAX(rowid)` snapshot (e.g. concurrent receive-only ingress) do not
+        // extend an in-progress archival pass.
+        let snapshot_max_rowid: i64 = store
+            .ledger
+            .conn
+            .lock()
+            .query_row(
+                "SELECT COALESCE(MAX(rowid), 0) FROM inbox_events WHERE agent_id=?1",
+                [agent.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let late_napcat = admit_message(&store, agent, "napcat", "arrived after snapshot");
+        let mut bounded_report = UnwiredChannelArchiveReport {
+            agent_id: agent,
+            reason: ARCHIVED_UNWIRED_CHANNEL_REASON.to_string(),
+            archived: 0,
+            per_source: BTreeMap::new(),
+            batches: 0,
+        };
+        store
+            .archive_unwired_channel_inbox_up_to(
+                &agent.to_string(),
+                r#"["napcat"]"#,
+                1,
+                snapshot_max_rowid,
+                &mut bounded_report,
+            )
+            .unwrap();
+        assert_eq!(bounded_report.archived, 0);
+        assert!(
+            store
+                .pending_inbox_events(agent, 32)
+                .unwrap()
+                .iter()
+                .any(|(id, _)| *id == late_napcat)
+        );
+        // A fresh invocation captures the new snapshot and archives it cleanly.
+        let third = store
+            .archive_unwired_channel_inbox(agent, &["napcat"], 1)
+            .unwrap();
+        assert_eq!(third.archived, 1);
 
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
