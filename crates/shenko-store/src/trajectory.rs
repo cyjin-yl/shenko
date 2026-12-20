@@ -403,7 +403,7 @@ fn summary_with_extras(
                         result_preview = Some(truncate_chars(r, 200));
                     }
                 }
-                "failed" | "blocked" => {
+                "failed" | "blocked" | "undelivered" => {
                     outcome = Some("failed".to_string());
                     if let Some(ref r) = extras.intent_result_ref
                         && !r.trim().is_empty()

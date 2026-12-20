@@ -261,3 +261,61 @@ async fn snapcompact_renders_frames_and_uninstalls_independently() {
     assert_eq!(reopened.model_generation().unwrap(), 1);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn snapcompact_compacts_unknown_calls_with_recoverable_pointer_note() {
+    let history = MemoryHistory::new();
+    history.append(ItemKind::System, "system prompt", 100);
+    for n in 0..40 {
+        history.append(ItemKind::User, format!("step {n}: inspect logs"), 200);
+        let status = if n == 10 {
+            shenko_context_policy::CallStatus::Unknown
+        } else {
+            shenko_context_policy::CallStatus::Executed { ok: true }
+        };
+        history.append(
+            ItemKind::ToolCall {
+                call_id: format!("c{n}"),
+                tool: "send_channel_message".into(),
+                args_ref: format!("ledger://call/c{n}"),
+                status,
+            },
+            "dispatch channel message",
+            40,
+        );
+        if n != 10 {
+            history.append(
+                ItemKind::ToolResult { call_id: format!("c{n}"), status },
+                "x".repeat(400),
+                120,
+            );
+        }
+    }
+    let items = history.snapshot();
+    let unknown_seq = items.iter().find_map(|item| match &item.kind {
+        ItemKind::ToolCall { call_id, .. } if call_id == "c10" => Some(item.at.seq),
+        _ => None,
+    }).unwrap();
+    let used: u32 = items.iter().map(|i| i.tokens).sum();
+    let prepared = SnapCompact::new(SnapConfig::default())
+        .prepare(&ContextInput {
+            base: WindowBase {
+                source_window: EntityId::nil(),
+                leaf_seq: items.last().unwrap().at.seq,
+                model_generation: 0,
+                policy_epoch: 0,
+            },
+            items: &items,
+            caps: &VISION,
+            used_tokens: used,
+            rollover: false,
+        })
+        .unwrap();
+    assert!(prepared.carried_calls.is_empty(), "Unknown call is not kept verbatim as mandatory");
+    assert!(!prepared.entries.iter().any(|e| matches!(e, WindowEntry::Verbatim { at, .. } if at.seq == unknown_seq)));
+    let pointer = prepared.entries.iter().find_map(|e| match e {
+        WindowEntry::Pointer { note, .. } if note.contains("call_id=c10") => Some(note.as_str()),
+        _ => None,
+    }).expect("frame pointer carries recoverable Unknown call reference");
+    assert!(pointer.contains(&format!("seq={unknown_seq}")) && pointer.contains("status=Unknown"), "{pointer}");
+}

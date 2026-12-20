@@ -726,7 +726,8 @@ fn covered_raw_events(entries: &[WindowEntry]) -> u64 {
     covered.len() as u64
 }
 
-/// How many calls the committed window still shows as unresolved.
+/// How many calls the committed window still shows as actively pending
+/// (`Pending`) and therefore retained verbatim as whole units.
 ///
 /// The durable fact is the call-state baseline the window committed with;
 /// this count is derived from it, so it never becomes a second truth about
@@ -735,7 +736,7 @@ fn open_calls(states: &CallStates) -> u32 {
     states
         .values()
         .filter_map(|entries| entries.last().map(|(_, status)| *status))
-        .filter(|status| !status.is_resolved())
+        .filter(|status| status.requires_verbatim())
         .count() as u32
 }
 
@@ -913,6 +914,7 @@ mod tests {
             ("settled", CallStatus::Executed { ok: true }),
             ("pending", CallStatus::Pending),
             ("unknown", CallStatus::Unknown),
+            ("ack_unknown", CallStatus::AcknowledgedUnknown),
             ("cancelled", CallStatus::Cancelled),
             ("failed", CallStatus::Executed { ok: false }),
         ] {

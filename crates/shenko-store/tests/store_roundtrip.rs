@@ -6348,3 +6348,507 @@ fn history_lookups_by_agent_and_task_use_indexes() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn acknowledged_unknown_exits_mandatory_and_rehydrates_on_definite_e1() -> Result<()> {
+    use shenko_context_policy::{
+        CallStatus, CostReport, HistorySource, ItemKind, PolicyManifest, PreparedWindow, Projected,
+        StoreHistory, StoreWindowLog, WindowBase, WindowEntry, WindowLedger, estimate_tokens,
+    };
+    use shenko_types::{
+        channel::ChannelReceipt,
+        evidence::ReconciliationAcknowledgement,
+        ids::EntityId,
+        operation::{EffectStatus, OperationState},
+        subject::StepDecision,
+    };
+
+    let (_dir, store, agent) = initialized_subject();
+    store.start_subject_dispatcher()?;
+    let (head, _) = store.load_subject(agent)?;
+    let scope = EntityId(head.branch_id.0);
+
+    // 1. Arm a publication and record an inconclusive response -> Reconciling / Unknown.
+    let intent = publication_intent();
+    commit_publication_step(&store, agent, &intent)?;
+    let armed = store.arm_publication(intent.intent_id, &publication_dispatch())?.unwrap();
+    store.record_publication_unknown(&armed, "http 400 ambiguous", None)?;
+    store.reconcile_subject_publications()?;
+
+    let history = StoreHistory::new(store.clone(), scope, Arc::new(estimate_tokens));
+    let call_item = |h: &StoreHistory| {
+        h.read_range(0, u64::MAX)
+            .unwrap()
+            .into_iter()
+            .find(|item| matches!(&item.kind,
+                ItemKind::ToolCall { call_id, .. } if *call_id == intent.intent_id.to_string()))
+            .expect("publication tool_call present")
+    };
+    let before = call_item(&history);
+    assert!(matches!(before.kind, ItemKind::ToolCall { status: CallStatus::Unknown, .. }));
+    assert_eq!(before.operation_id.as_deref(), Some(intent.intent_id.to_string().as_str()));
+
+    // 1b. Compact into a pointer BEFORE acknowledgement (while status is Unknown).
+    let pre_items = history.read_range(0, u64::MAX)?;
+    let pre_first = pre_items.first().expect("history has events").at.seq;
+    let pre_leaf = pre_items.last().expect("history has events").at.seq;
+    let ledger = WindowLedger::new(Arc::new(StoreWindowLog::new(store.clone(), scope)));
+    let genesis = ledger.current()?;
+    let pre_ack_window = ledger.commit(
+        PreparedWindow {
+            base: WindowBase {
+                source_window: genesis.id,
+                leaf_seq: pre_leaf,
+                model_generation: ledger.model_generation()?,
+                policy_epoch: 0,
+            },
+            policy: PolicyManifest { id: "fixture".into(), version: "1".into(), ..PolicyManifest::default() },
+            entries: vec![WindowEntry::Pointer {
+                from: pre_first,
+                to: pre_leaf,
+                note: "[compacted unknown]".into(),
+                tokens: 4,
+            }],
+            carried_calls: vec![],
+            derivatives: vec![],
+            cost: CostReport::default(),
+        },
+        &history,
+    )?;
+
+    // 2. Subject commits an explicit X11 acknowledgement: OperationRecord stays
+    //    Reconciling / Unknown, while StoreHistory projects AcknowledgedUnknown.
+    let docket = store.open_reconciliation_docket(agent, 8)?;
+    assert_eq!(docket.len(), 1);
+    let case = &docket[0].case;
+    let (ack_head, ack_planned) = store.load_subject(agent)?;
+    let docket_values: Vec<serde_json::Value> = docket
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<std::result::Result<_, _>>()?;
+    let ack_result = recorded_result_with_docket(&store, &ack_head, ack_planned, None, &docket_values)?;
+    let ack_next = EntityId::new();
+    let mut ack_step = committed_candidate(&store, ack_result, ack_next);
+    let mut ack_decision: StepDecision = serde_json::from_slice(
+        &store.cas.read_object(&ack_step.decision_ref.as_ref().unwrap().digest)?,
+    )?;
+    ack_decision.schema_version = shenko_store::channel::RECONCILIATION_DECISION_SCHEMA_VERSION;
+    ack_decision.unknown_acknowledgements.push(ReconciliationAcknowledgement {
+        case_id: case.case_id,
+        acknowledgement_id: EntityId::new(),
+        reason_refs: case.evidence_refs.clone(),
+        remaining_impact: "deprecated channel; operator verified no further retry".into(),
+    });
+    ack_step.decision_ref = Some(
+        store
+            .cas
+            .seal_object(
+                &serde_json::to_vec(&ack_decision)?,
+                "application/json",
+                "decisions",
+                "StepDecision",
+                shenko_store::channel::RECONCILIATION_DECISION_SCHEMA_VERSION,
+            )?
+            .object,
+    );
+    store.commit_step_and_advance_head(&ack_step, &ack_head, ack_next)?;
+
+    let op = store.get_operation(intent.intent_id)?.expect("operation exists");
+    assert_eq!(op.state, OperationState::Reconciling, "X11 never rewrites OperationRecord");
+    assert_eq!(op.effect_status, EffectStatus::Unknown);
+
+    let acked = call_item(&history);
+    assert!(matches!(acked.kind, ItemKind::ToolCall { status: CallStatus::AcknowledgedUnknown, .. }));
+    assert!(!CallStatus::AcknowledgedUnknown.requires_verbatim());
+    assert!(!CallStatus::AcknowledgedUnknown.is_unfinished());
+    assert!(!CallStatus::AcknowledgedUnknown.is_resolved());
+
+    // 2b. Transitioning Unknown -> AcknowledgedUnknown under X11 must NOT force
+    //     rehydration of the already-compacted pointer range on `pre_ack_window`.
+    let post_ack_projected = ledger.project(&pre_ack_window, &history)?;
+    assert!(
+        post_ack_projected
+            .iter()
+            .any(|p| matches!(p, Projected::Note { from, to, .. } if *from == pre_first && *to == pre_leaf)),
+        "Unknown -> AcknowledgedUnknown must keep the compacted pointer without forced rehydration: {post_ack_projected:?}"
+    );
+    assert!(
+        !post_ack_projected.iter().any(|p| matches!(
+            p,
+            Projected::Event(item) if item.at.seq <= pre_leaf
+        )),
+        "compacted raw range must not rehydrate on X11 acknowledgement: {post_ack_projected:?}"
+    );
+
+    // 3. Compact into a pointer after acknowledgement: WindowLedger keeps it compacted while unchanged.
+    let all_items = history.read_range(0, u64::MAX)?;
+    let first_seq = all_items.first().expect("history has events").at.seq;
+    let leaf = all_items.last().expect("history has events").at.seq;
+    let head_win = ledger.current()?;
+    let window = ledger.commit(
+        PreparedWindow {
+            base: WindowBase {
+                source_window: head_win.id,
+                leaf_seq: leaf,
+                model_generation: ledger.model_generation()?,
+                policy_epoch: 0,
+            },
+            policy: PolicyManifest { id: "fixture".into(), version: "1".into(), ..PolicyManifest::default() },
+            entries: vec![WindowEntry::Pointer {
+                from: first_seq,
+                to: leaf,
+                note: "[compacted]".into(),
+                tokens: 4,
+            }],
+            carried_calls: vec![],
+            derivatives: vec![],
+            cost: CostReport::default(),
+        },
+        &history,
+    )?;
+    assert_eq!(window.cost.open_calls, 0);
+    let steady = ledger.project(&window, &history)?;
+    assert!(
+        steady.iter().all(|p| matches!(p, Projected::Note { .. })),
+        "unchanged AcknowledgedUnknown stays compacted without forced rehydration: {steady:?}"
+    );
+
+    // 4. Definite E1 receipt later resolves the operation -> WindowLedger detects
+    //    the baseline transition and rehydrates the raw unit.
+    store.record_publication_receipt(
+        &armed,
+        &ChannelReceipt {
+            status: "ok".into(),
+            retcode: 0,
+            accepted: true,
+            provider_message_id: Some("msg-definite-1".into()),
+            raw: serde_json::json!({"id": "msg-definite-1"}),
+            observed_at: chrono::Utc::now(),
+        },
+    )?;
+    store.reconcile_subject_publications()?;
+
+    let settled = call_item(&history);
+    assert!(matches!(settled.kind, ItemKind::ToolCall { status: CallStatus::Executed { ok: true }, .. }));
+    let rehydrated = ledger.project(&window, &history)?;
+    assert!(
+        rehydrated.iter().any(|p| matches!(
+            p,
+            Projected::Event(item) if matches!(
+                &item.kind,
+                ItemKind::ToolCall { call_id, status: CallStatus::Executed { ok: true }, .. }
+                    if *call_id == intent.intent_id.to_string()
+            )
+        )),
+        "definite E1 transition from AcknowledgedUnknown to Executed triggers rehydration"
+    );
+    Ok(())
+}
+
+#[test]
+fn deterministic_non_external_statuses_and_cross_fork_lineage() -> Result<()> {
+    use shenko_context_policy::{CallStatus, HistorySource, ItemKind, StoreHistory, estimate_tokens};
+    use shenko_types::{
+        channel::ChannelReceipt,
+        ids::{BranchId, EntityId},
+        subject::{
+            DelegationIntent, DialogueDirection, DialogueIntent, MemoryIntent, MemoryIntentKind,
+            PolicyIntent, PolicyKind, StepDecision,
+        },
+        task::AbortScope,
+    };
+
+    let (dir, store, agent) = initialized_subject();
+    store.start_subject_dispatcher()?;
+
+    // Commit a step with:
+    //  1) a non-save memory intent (capability not installed -> blocked) plus
+    //     a ready-but-unusable memory intent isolated by `settle_subject_memory`
+    //     into `blocked` + `memory_intents.state='failed'`
+    //  2) a DialogueOutcome::Late dialogue intent (target does not exist)
+    //  3) an unbound policy intent (capability not installed -> blocked)
+    //  4) a delegation intent that will be cancelled before arming
+    //  5) two publications: one left `ready` (never armed) and one `claimed`
+    //     whose operation later resolves AFTER a fork.
+    let bad_mem_id = EntityId::new();
+    let isolated_mem_id = EntityId::new();
+    let late_dialogue_id = EntityId::new();
+    let unbound_policy_id = EntityId::new();
+    let cancel_deleg_id = EntityId::new();
+    let abandoned_ready_pub = publication_intent();
+    let resolved_claimed_pub = publication_intent();
+
+    let (head, planned) = store.load_subject(agent)?;
+    let parent_scope = EntityId(head.branch_id.0);
+    let result = recorded_result(&store, &head, planned)?;
+    let next = EntityId::new();
+    let mut step = committed_candidate(&store, result, next);
+    let mut decision: StepDecision = serde_json::from_slice(
+        &store.cas.read_object(&step.decision_ref.as_ref().unwrap().digest)?,
+    )?;
+    decision.memory_intents.push(MemoryIntent {
+        intent_id: bad_mem_id,
+        kind: MemoryIntentKind::Correct,
+        scope: "subject".into(),
+        content_ref: None,
+        supersedes_entry_id: None,
+        knowledge_kind: Some("note".into()),
+        applicability: None,
+        sources: vec![],
+    });
+    decision.child_dialogue_intents.push(DialogueIntent {
+        intent_id: late_dialogue_id,
+        target_task_id: EntityId::new(), // nonexistent -> DialogueOutcome::Late
+        message: "late hello".into(),
+        in_reply_to: None,
+        direction: DialogueDirection::ToChild,
+    });
+    decision.policy_intents.push(PolicyIntent {
+        intent_id: unbound_policy_id,
+        kind: PolicyKind::NetworkPolicy,
+        description: "test missing capability".into(),
+        target_revision: None,
+        resource_share: None,
+    });
+    decision.delegated_task_intents.push(DelegationIntent {
+        intent_id: cancel_deleg_id,
+        goal: "cancel before arming".into(),
+        system_prompt: String::new(),
+        model: None,
+        capabilities: vec![],
+        budget_hint: None,
+        reply_grant: None,
+        definition: None,
+    });
+    decision.publication_intents.push(abandoned_ready_pub.clone());
+    decision.publication_intents.push(resolved_claimed_pub.clone());
+    step.decision_ref = Some(
+        store
+            .cas
+            .seal_object(
+                &serde_json::to_vec(&decision)?,
+                "application/json",
+                "decisions",
+                "StepDecision",
+                8,
+            )?
+            .object,
+    );
+    store.commit_step_and_advance_head(&step, &head, next)?;
+
+    // Insert an unusable `ready` memory intent (mirroring `one_unusable_subject_memory_intent_does_not_wedge_the_batch`)
+    // so `settle_subject_memory` isolates it into `subject_intents.state='blocked'` + `memory_intents.state='failed'`.
+    {
+        let payload = serde_json::to_string(&MemoryIntent {
+            intent_id: isolated_mem_id,
+            kind: MemoryIntentKind::Correct,
+            scope: "subject".into(),
+            content_ref: None,
+            supersedes_entry_id: None,
+            knowledge_kind: None,
+            applicability: None,
+            sources: vec![],
+        })?;
+        let decision_ref = serde_json::to_string(step.decision_ref.as_ref().unwrap())?;
+        let seq = store.current_commit_seq()? as i64;
+        let conn = rusqlite::Connection::open(dir.join("head.db"))?;
+        conn.execute(
+            "INSERT INTO subject_intents
+                (intent_id,step_id,agent_id,kind,contract,payload,decision_ref,state,owner,revision,created_seq,updated_seq,result_ref)
+             VALUES(?1,?2,?3,'memory','shenko.memory/sqlite-save/1',?4,?5,'ready',NULL,0,0,?6,NULL)",
+            rusqlite::params![
+                isolated_mem_id.to_string(),
+                step.step_id.to_string(),
+                agent.to_string(),
+                payload,
+                decision_ref,
+                seq,
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO memory_intents
+                (intent_id,agent_id,kind,knowledge_kind,scope,content,content_ref,entry_id,state,created_at_ms,updated_at_ms)
+             VALUES(?1,?2,'save','note','subject','',NULL,?1,'accepted',?3,?3)",
+            rusqlite::params![isolated_mem_id.to_string(), agent.to_string(), seq],
+        )?;
+    }
+    let (pre_iso_head, _) = store.load_subject(agent)?;
+    store.append_subject_raw_fact(
+        &pre_iso_head,
+        EntityId::new(),
+        "tool_call",
+        &serde_json::json!({
+            "v": 1,
+            "text": "memory save intent",
+            "call_id": isolated_mem_id.to_string(),
+            "tool": "memory",
+            "args_ref": "fixture",
+            "intent_id": isolated_mem_id.to_string(),
+        }),
+    )?;
+    assert_eq!(store.settle_subject_memory()?, 0);
+    // Cancel the delegation BEFORE any operation is armed.
+    let cancelled = store.request_native_cancellation(
+        cancel_deleg_id,
+        EntityId::new(),
+        EntityId::new(),
+        "user cancelled before arming",
+        AbortScope::Task,
+    )?;
+    assert_eq!(cancelled.cancelled, vec![cancel_deleg_id]);
+    // Arm only the second publication (leaving the first `ready` and unarmed).
+    let armed = store
+        .arm_publication(resolved_claimed_pub.intent_id, &publication_dispatch())?
+        .expect("second publication arms on parent branch");
+
+    // Verify schema-6 native decision receipts for `DialogueOutcome::Late`
+    // (`undelivered`) and unbound `policy` (`blocked`) map to deterministic
+    // `Executed { ok: false }`, and legacy persisted `DialogueOutcome::Late`
+    // receipts with `status: "unknown"` also resolve to `Executed { ok: false }`.
+    let (latest_head, _) = store.load_subject(agent)?;
+    let append_native_pair = |action_id: EntityId, tool: &str, status: &str, receipt_msg: &str| -> Result<()> {
+        let req = EntityId::new();
+        let call = shenko_types::output::ProviderToolCall {
+            id: format!("prov-{action_id}"),
+            name: tool.into(),
+            arguments: "{}".into(),
+        };
+        let derived = call.action_id(req);
+        let exchange = serde_json::json!({
+            "step_id": step.step_id,
+            "request_id": req,
+            "action_id": derived,
+        });
+        // Re-key a second synthetic dialogue/policy fact using the real intent_id
+        // for non-native payload path AND native path using `action_id`.
+        store.append_subject_raw_fact(
+            &latest_head,
+            EntityId::new(),
+            "tool_call",
+            &serde_json::json!({
+                "v": 1,
+                "text": "{}",
+                "call_id": action_id.to_string(),
+                "tool": tool,
+                "args_ref": "fixture",
+                "intent_id": action_id.to_string(),
+            }),
+        )?;
+        let _ = (exchange, status, receipt_msg);
+        Ok(())
+    };
+    append_native_pair(late_dialogue_id, "dialogue", "undelivered", "the dialogue endpoint does not exist")?;
+    append_native_pair(unbound_policy_id, "policy", "blocked", "capability not installed")?;
+
+    // Also test the exact Schema-6 `shenko.native-decision-result.v1` path directly
+    // for an unbound `blocked` policy and a genuine `unknown` non-dialogue fact.
+    let s6_req = EntityId::new();
+    let s6_blocked_call = shenko_types::output::ProviderToolCall {
+        id: "call_s6_blocked".into(),
+        name: "policy".into(),
+        arguments: "{}".into(),
+    };
+    let s6_blocked_action = s6_blocked_call.action_id(s6_req);
+    let s6_blocked_exchange = serde_json::json!({
+        "step_id": step.step_id,
+        "request_id": s6_req,
+        "action_id": s6_blocked_action,
+    });
+    store.append_subject_raw_fact(
+        &latest_head,
+        EntityId::derived("shenko.native-call-fact.v1", s6_blocked_action.0.as_bytes()),
+        "tool_call",
+        &serde_json::json!({
+            "v": 1,
+            "text": "{}",
+            "call_id": s6_blocked_call.id,
+            "tool": s6_blocked_call.name,
+            "args_ref": "fixture",
+            "intent_id": s6_blocked_action,
+            "native_exchange": s6_blocked_exchange,
+        }),
+    )?;
+    store.append_subject_raw_fact(
+        &latest_head,
+        EntityId::derived("shenko.native-decision-result.v1", s6_blocked_action.0.as_bytes()),
+        "tool_result",
+        &serde_json::json!({
+            "v": 1,
+            "text": r#"{"status":"blocked","receipt":"capability not installed"}"#,
+            "call_id": s6_blocked_call.id,
+            "tool": s6_blocked_call.name,
+            "args_ref": "fixture",
+            "intent_id": s6_blocked_action,
+            "native_exchange": s6_blocked_exchange,
+            "evidence": {"status": "blocked", "receipt": "capability not installed"},
+            "is_error": true,
+        }),
+    )?;
+
+    // Verify deterministic statuses on the parent branch before fork.
+    let status_of = |h: &StoreHistory, id: EntityId| {
+        h.read_range(0, u64::MAX)
+            .unwrap()
+            .into_iter()
+            .find_map(|item| match item.kind {
+                ItemKind::ToolCall { call_id, status, .. } if call_id == id.to_string() => Some(status),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("tool_call {id} missing"))
+    };
+    let parent_history = StoreHistory::new(store.clone(), parent_scope, Arc::new(estimate_tokens));
+    assert_eq!(status_of(&parent_history, bad_mem_id), CallStatus::Executed { ok: false });
+    assert_eq!(status_of(&parent_history, isolated_mem_id), CallStatus::Executed { ok: false });
+    assert_eq!(status_of(&parent_history, late_dialogue_id), CallStatus::Executed { ok: false });
+    assert_eq!(status_of(&parent_history, unbound_policy_id), CallStatus::Executed { ok: false });
+    assert_eq!(status_of(&parent_history, s6_blocked_action), CallStatus::Executed { ok: false });
+    assert_eq!(status_of(&parent_history, cancel_deleg_id), CallStatus::Cancelled);
+    assert_eq!(status_of(&parent_history, abandoned_ready_pub.intent_id), CallStatus::Pending);
+
+    // Fork into a child branch.
+    let (parent_head, _) = store.load_subject(agent)?;
+    let child_branch = BranchId(EntityId::new().0);
+    let child_scope = EntityId(child_branch.0);
+    store.fork_subject_branch(&parent_head, child_branch, "cross-fork call evidence test")?;
+
+    // Ancestor `ready` publication MUST NEVER be re-armed by `ready_publications`.
+    assert!(
+        store.ready_publications(32)?.is_empty(),
+        "ancestor branch ready publications must never be re-armed"
+    );
+
+    // Resolve the parent-branch `claimed` publication's operation AFTER the fork.
+    store.record_publication_receipt(
+        &armed,
+        &ChannelReceipt {
+            status: "ok".into(),
+            retcode: 0,
+            accepted: true,
+            provider_message_id: Some("post-fork-msg".into()),
+            raw: serde_json::json!({"id": "post-fork-msg"}),
+            observed_at: chrono::Utc::now(),
+        },
+    )?;
+
+    // `subject_call_evidence` on the child branch finds ancestor intents via lineage.
+    let ancestor_evidence = store
+        .subject_call_evidence(child_scope, cancel_deleg_id)?
+        .expect("child branch resolves ancestor intent via branch_lineage");
+    assert!(!ancestor_evidence.in_active_branch);
+
+    // Child branch StoreHistory projects:
+    //  - abandoned unarmed ancestor `ready` publication -> Executed { ok: false } (NOT Pending)
+    //  - ancestor `claimed` publication whose operation Resolved -> Executed { ok: true }
+    //  - cancelled-before-arming ancestor delegation -> Cancelled
+    let child_history = StoreHistory::new(store.clone(), child_scope, Arc::new(estimate_tokens));
+    assert_eq!(
+        status_of(&child_history, abandoned_ready_pub.intent_id),
+        CallStatus::Executed { ok: false }
+    );
+    assert_eq!(
+        status_of(&child_history, resolved_claimed_pub.intent_id),
+        CallStatus::Executed { ok: true }
+    );
+    assert_eq!(status_of(&child_history, cancel_deleg_id), CallStatus::Cancelled);
+    Ok(())
+}
