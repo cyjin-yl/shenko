@@ -1046,7 +1046,9 @@ fn model_absent_from_models_list(
     document: &serde_json::Value,
     original_model: &str,
 ) -> Option<Vec<String>> {
-    if document.get("has_more").and_then(serde_json::Value::as_bool) == Some(true) {
+    if let Some(has_more) = document.get("has_more")
+        && has_more != &serde_json::Value::Bool(false)
+    {
         return None;
     }
     let rows = document.get("data").and_then(serde_json::Value::as_array)?;
@@ -1748,9 +1750,20 @@ mod tests {
             "model-a",
         ).is_none());
         assert!(model_absent_from_models_list(
-            &serde_json::json!({"object": "list", "data": [{"id": "model-b"}], "has_more": true}),
+            &serde_json::json!({"object": "list", "data": [{"id": "model-b"}], "has_more": false}),
             "model-a",
-        ).is_none());
+        ).is_some());
+        for bad_has_more in [
+            serde_json::json!(true),
+            serde_json::json!("true"),
+            serde_json::Value::Null,
+            serde_json::json!(1),
+        ] {
+            assert!(model_absent_from_models_list(
+                &serde_json::json!({"object": "list", "data": [{"id": "model-b"}], "has_more": bad_has_more}),
+                "model-a",
+            ).is_none());
+        }
         assert!(model_absent_from_models_list(
             &serde_json::json!({"object": "list", "data": [{"id": ""}]}),
             "model-a",

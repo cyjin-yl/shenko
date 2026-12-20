@@ -1267,12 +1267,28 @@ impl Broker {
         Ok(())
     }
 
-    /// 解析归属到同一物理域的已安装 runtime（按规范化 endpoint origin 去重）。
-    /// 没有已安装 runtime 的独立恢复域（如仅保留债务的隔离域）返回空列表，
+    /// 解析同一物理域内全部待探测的已安装 runtime（按规范化 endpoint origin 去重）。
+    /// 先保留与原绑定精确匹配或同计算端点的 runtime，再合并归属到同一 `domain_id`
+    /// 的其余独立端点：即使原绑定精确命中某个空闲副本，只要同域其他副本仍在运行，
+    /// 仍会一并探测并 fail-closed。没有已安装 runtime 的独立恢复域返回空列表，
     /// 绝不拿其他物理域的 `/metrics` 释放该域欠账。
-    fn domain_probe_runtimes(&self, domain_id: &str) -> Vec<Arc<dyn ProviderRuntime>> {
+    fn probe_runtimes_for_debt(
+        &self,
+        original: &ProviderBinding,
+        domain_id: &str,
+    ) -> Vec<Arc<dyn ProviderRuntime>> {
         let mut by_origin: std::collections::BTreeMap<String, Arc<dyn ProviderRuntime>> =
             std::collections::BTreeMap::new();
+        if let Some(direct) = self.registry.runtime_for(original).or_else(|| {
+            self.registry
+                .installed_bindings()
+                .into_iter()
+                .find(|b| same_compute_endpoint(b, original))
+                .and_then(|b| self.registry.runtime_for(&b))
+        }) {
+            let origin = normalize_legacy_endpoint(&direct.profile().endpoint_origin).to_owned();
+            by_origin.insert(origin, direct);
+        }
         for binding in self.registry.installed_bindings() {
             let Some(runtime) = self.registry.runtime_for(&binding) else { continue };
             let Ok(resolved) = self.domains.resolve(runtime.profile()) else { continue };
@@ -1324,18 +1340,7 @@ impl Broker {
         let mut groups: IdleProbeGroups = HashMap::new();
         for (id, domain_id, source) in pending {
             let original = source.binding();
-            let runtimes = self
-                .registry
-                .runtime_for(original)
-                .or_else(|| {
-                    self.registry
-                        .installed_bindings()
-                        .into_iter()
-                        .find(|b| same_compute_endpoint(b, original))
-                        .and_then(|b| self.registry.runtime_for(&b))
-                })
-                .map(|runtime| vec![runtime])
-                .unwrap_or_else(|| self.domain_probe_runtimes(&domain_id));
+            let runtimes = self.probe_runtimes_for_debt(original, &domain_id);
             if runtimes.is_empty() {
                 continue;
             }
@@ -3699,9 +3704,16 @@ mod tests {
 
         let (broker, handle) = Broker::with_registry(registry, Arc::clone(&domain))?;
         handle.domains().bind_recovery_origin("https://old-shared.example:8446", &domain_id)?;
-        let debt_id = EntityId::new();
+        let shared_payload = InferencePayload {
+            system_prompt: String::new(),
+            messages: vec![InferenceMessage::text("user", "old")],
+            max_tokens: Some(16),
+            tools: vec![],
+            native_options: BTreeMap::new(),
+        };
+        let alias_debt_id = EntityId::new();
         handle.register_recovered(Arc::new(RecordingReceipt {
-            request_id: debt_id,
+            request_id: alias_debt_id,
             binding: ProviderBinding::Local {
                 base_url: "https://old-shared.example:8446".into(),
                 model: "model-a".into(),
@@ -3710,19 +3722,20 @@ mod tests {
                 default_max_tokens: crate::request::DEFAULT_MAX_TOKENS,
                 request_timeout_ms: None,
             },
-            payload: InferencePayload {
-                system_prompt: String::new(),
-                messages: vec![InferenceMessage::text("user", "old")],
-                max_tokens: Some(16),
-                tools: vec![],
-                native_options: BTreeMap::new(),
-            },
+            payload: shared_payload.clone(),
+            results: Mutex::new(Vec::new()),
+        }))?;
+        let exact_debt_id = EntityId::new();
+        handle.register_recovered(Arc::new(RecordingReceipt {
+            request_id: exact_debt_id,
+            binding: handle.binding().with_model("model-a")?,
+            payload: shared_payload,
             results: Mutex::new(Vec::new()),
         }))?;
 
         let run = tokio::spawn(broker.run());
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(domain.quarantined_debt().len(), 1, "one busy endpoint in domain must hold the debt");
+        assert_eq!(domain.quarantined_debt().len(), 2, "one busy endpoint in domain must hold both alias and exact debts");
 
         // Flip second endpoint to idle; the next periodic check (2s) must release it.
         busy_b.store(false, Ordering::Release);
