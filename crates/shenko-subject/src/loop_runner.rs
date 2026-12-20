@@ -3342,12 +3342,28 @@ async fn execute_step_with_hooks(
         }
         // Accepting an unknown effect may only name a case this step was
         // actually shown, and may only cite evidence that case carries
-        // (X11). Anything else is an invalid control, not a
-        // runtime failure.
+        // (X11). Duplicate controls for one case are rejected before checking
+        // live store state so malformed duplicate controls are never silently
+        // merged. Anything else is an invalid control, not a runtime failure.
+        let mut seen_reconcile_cases = std::collections::HashSet::new();
         for control in &output.controls {
             let OutputAction::Reconcile { spec } = &control.action else {
                 continue;
             };
+            if !seen_reconcile_cases.insert(spec.case_id) {
+                return Err(ShenkoError::Protocol(
+                    shenko_types::error::ProtocolError::new(
+                        "CONTROL_PROTOCOL_INVALID",
+                        shenko_types::error::ErrorScope::Request,
+                        shenko_types::error::RetryStrategy::NewRevision,
+                    )
+                    .with_details(serde_json::json!({
+                        "line": control.spans.first().map(|span| span.line),
+                        "reason": "duplicate reconcile control for one case",
+                        "case_id": spec.case_id,
+                    })),
+                ));
+            }
             let Some(entry) = input
                 .reconciliation_docket
                 .iter()
@@ -3505,6 +3521,10 @@ async fn execute_step_with_hooks(
     let mut unknown_acknowledgements: Vec<
         shenko_types::evidence::ReconciliationAcknowledgement,
     > = vec![];
+    let mut superseded_acknowledgements: Vec<(
+        EntityId,
+        shenko_types::evidence::ReconciliationState,
+    )> = vec![];
     let mut attention_policy: Option<AttentionPolicy> = None;
     let mut steer_specs = vec![];
     for control in &output.controls {
@@ -3632,14 +3652,33 @@ async fn execute_step_with_hooks(
                 });
             }
             OutputAction::Reconcile { spec } => {
-                unknown_acknowledgements.push(
-                    shenko_types::evidence::ReconciliationAcknowledgement {
-                        case_id: spec.case_id,
-                        acknowledgement_id: control.action_id,
-                        reason_refs: spec.reason_refs.clone(),
-                        remaining_impact: spec.remaining_impact.clone(),
-                    },
-                );
+                match store.reconciliation_case(spec.case_id)? {
+                    Some(case)
+                        if matches!(
+                            case.state,
+                            shenko_types::evidence::ReconciliationState::Resolved
+                                | shenko_types::evidence::ReconciliationState::AcknowledgedUnknown
+                        ) =>
+                    {
+                        superseded_acknowledgements.push((spec.case_id, case.state));
+                        warn!(
+                            seq,
+                            case_id = %spec.case_id,
+                            current_state = ?case.state,
+                            "skipping reconciliation acknowledgement for case already decided after S0 seal"
+                        );
+                    }
+                    _ => {
+                        unknown_acknowledgements.push(
+                            shenko_types::evidence::ReconciliationAcknowledgement {
+                                case_id: spec.case_id,
+                                acknowledgement_id: control.action_id,
+                                reason_refs: spec.reason_refs.clone(),
+                                remaining_impact: spec.remaining_impact.clone(),
+                            },
+                        );
+                    }
+                }
             }
             _ => {}
         }
@@ -3770,7 +3809,7 @@ async fn execute_step_with_hooks(
     // Schema 8 (versioned PublicationTarget only) is still admitted by the
     // Store, so already sealed decisions keep their meaning. See
     // shenko_store::channel::DECISION_SCHEMA_VERSION.
-    let decision = StepDecision {
+    let mut decision = StepDecision {
         schema_version: shenko_store::channel::DECISION_SCHEMA_VERSION,
         step_id,
         output: output.clone(),
@@ -3811,6 +3850,54 @@ async fn execute_step_with_hooks(
         let _s1 = shenko_store::timing::Phase::new("subject.s1_commit");
         store.commit_step_and_advance_head(&step, &state.head, next_step_id)
     };
+    // Close the TOCTOU window between the pre-S1 case read and the SQLite
+    // transaction with a single bounded retry if a reconciliation case settled
+    // concurrently before S1 acquired the write lock.
+    let committed = match committed {
+        Err(ShenkoError::Conflict(err)) if !decision.unknown_acknowledgements.is_empty() => {
+            let mut remaining = Vec::with_capacity(decision.unknown_acknowledgements.len());
+            let mut newly_superseded = false;
+            for ack in &decision.unknown_acknowledgements {
+                match store.reconciliation_case(ack.case_id)? {
+                    Some(case)
+                        if matches!(
+                            case.state,
+                            shenko_types::evidence::ReconciliationState::Resolved
+                                | shenko_types::evidence::ReconciliationState::AcknowledgedUnknown
+                        ) =>
+                    {
+                        superseded_acknowledgements.push((ack.case_id, case.state));
+                        newly_superseded = true;
+                        warn!(
+                            seq,
+                            case_id = %ack.case_id,
+                            current_state = ?case.state,
+                            "skipping reconciliation acknowledgement for case already decided after S0 seal"
+                        );
+                    }
+                    _ => remaining.push(ack.clone()),
+                }
+            }
+            if newly_superseded {
+                decision.unknown_acknowledgements = remaining;
+                let decision_bytes = serde_json::to_vec(&decision)?;
+                step.decision_ref = Some(seal_step_object(
+                    &store,
+                    seq,
+                    &decision_bytes,
+                    "application/json",
+                    "decisions",
+                    "StepDecision",
+                    shenko_store::channel::DECISION_SCHEMA_VERSION,
+                )?);
+                let _s1_retry = shenko_store::timing::Phase::new("subject.s1_commit");
+                store.commit_step_and_advance_head(&step, &state.head, next_step_id)
+            } else {
+                Err(ShenkoError::Conflict(err))
+            }
+        }
+        other => other,
+    };
     match committed {
         Ok(receipt) => {
             // 只在提交明确成功后采用内存状态并发布。
@@ -3839,6 +3926,33 @@ async fn execute_step_with_hooks(
                         step_no: Some(seq),
                         task_id: None,
                         extra: serde_json::json!({ "event_ids": unrecorded_dispositions }),
+                    },
+                );
+            }
+            if !superseded_acknowledgements.is_empty() {
+                superseded_acknowledgements.sort_by_key(|(case_id, _)| *case_id);
+                superseded_acknowledgements.dedup_by_key(|(case_id, _)| *case_id);
+                let cases: Vec<serde_json::Value> = superseded_acknowledgements
+                    .iter()
+                    .map(|(case_id, current_state)| {
+                        serde_json::json!({
+                            "case_id": case_id,
+                            "current_state": current_state,
+                        })
+                    })
+                    .collect();
+                store.journal_runtime_error(
+                    state.agent_id,
+                    shenko_store::RuntimeErrorContext {
+                        kind: "reconciliation_acknowledgement_superseded".into(),
+                        source_module: module_path!().into(),
+                        message: format!(
+                            "step {seq}: your acknowledgement of {} reconciliation case(s) was skipped because each was already decided before S1 committed. The authoritative case state stands; the rest of the step was committed.",
+                            superseded_acknowledgements.len()
+                        ),
+                        step_no: Some(seq),
+                        task_id: None,
+                        extra: serde_json::json!({ "cases": cases }),
                     },
                 );
             }

@@ -10209,3 +10209,463 @@ async fn a_starved_capacity_refuses_exactly_as_production_reported_it() -> anyho
     assert_eq!(committed.cost.open_calls, 15);
     Ok(())
 }
+
+async fn open_publication_reconciliation_case(
+    store: &Arc<Store>,
+    subject: &mut SubjectLoopState,
+    label: &str,
+) -> (shenko_store::channel::ArmedPublication, shenko_types::evidence::ReconciliationCase) {
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let seq = subject.step.step_no;
+    execute_step(seq, &[], subject, &cancelled).await.unwrap();
+    let sealed = super::frozen_input(store, &subject.step).unwrap();
+    let channel_tool = sealed
+        .offered_tools
+        .as_ref()
+        .expect("native tools offered")
+        .iter()
+        .find(|tool| matches!(tool.executor, shenko_types::tool::ToolExecutor::Channel { .. }))
+        .expect("qq channel tool offered")
+        .name
+        .clone();
+    let content = format!("publication {label}");
+    let body = chat_body(
+        &format!("seed publication {label}"),
+        &[(
+            channel_tool.as_str(),
+            serde_json::json!({"audience": "group", "id": "123456789", "text": content}),
+        )],
+    );
+    record_result_with_response(store, subject, &format!("seed publication {label}"), &body);
+    let open = tokio_util::sync::CancellationToken::new();
+    execute_step(seq, &[], subject, &open)
+        .await
+        .unwrap()
+        .expect("seed publication step committed");
+
+    let intent_id = store
+        .ready_publications(16)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.content == content)
+        .expect("seeded publication intent ready")
+        .intent_id;
+
+    let dispatch = shenko_types::channel::ChannelDispatch {
+        channel: "qq".into(),
+        action: shenko_types::channel::ChannelAction::Send,
+        platform_action: "send_group_msg".into(),
+        params: serde_json::json!({"group_id": "123456789", "message": content}),
+        account: "qq:10001".into(),
+        tenant: None,
+        conversation: Some("group:123456789".into()),
+        attachments: vec![],
+        contract_digest: shenko_types::object::Digest::blake3(b"shenko.channel/qq/test/1"),
+        acceptance_predicate: "onebot_retcode_zero".into(),
+        echo: None,
+    };
+    let armed = store
+        .arm_publication(intent_id, &dispatch)
+        .unwrap()
+        .expect("publication armed");
+    store
+        .record_publication_unknown(&armed, &format!("http 400 ambiguous ({label})"), None)
+        .unwrap();
+    store.reconcile_subject_publications().unwrap();
+    let case = store
+        .open_reconciliation_docket(subject.agent_id, 16)
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.case.operation_id == armed.operation_id)
+        .expect("open reconciliation case in docket")
+        .case;
+    (armed, case)
+}
+
+fn resolve_publication_with_e1(
+    store: &Store,
+    armed: &shenko_store::channel::ArmedPublication,
+    provider_msg_id: &str,
+) {
+    store
+        .record_publication_receipt(
+            armed,
+            &shenko_types::channel::ChannelReceipt {
+                status: "ok".into(),
+                retcode: 0,
+                accepted: true,
+                provider_message_id: Some(provider_msg_id.into()),
+                raw: serde_json::json!({"id": provider_msg_id}),
+                observed_at: chrono::Utc::now(),
+            },
+        )
+        .unwrap();
+    store.reconcile_subject_publications().unwrap();
+}
+
+#[tokio::test]
+async fn resolved_reconciliation_case_before_s1_commits_cleanly_without_downgrading() {
+    use shenko_context_policy::{CallStatus, HistorySource, ItemKind, StoreHistory, estimate_tokens};
+    use shenko_types::evidence::ReconciliationState;
+
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher().unwrap();
+    let mut subject = state(store.clone(), agent).unwrap();
+    let (armed_a, case_a) = open_publication_reconciliation_case(&store, &mut subject, "case-a").await;
+    assert_eq!(case_a.state, ReconciliationState::Open);
+
+    let sibling_event = message("sibling input to dispose alongside reconcile");
+    admit_web_event(&store, agent, "reconcile-sibling", &sibling_event);
+
+    // Seal S0 while Case A is still open.
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let target_seq = subject.step.step_no;
+    execute_step(target_seq, std::slice::from_ref(&sibling_event), &mut subject, &cancelled)
+        .await
+        .unwrap();
+    let sealed = super::frozen_input(&store, &subject.step).unwrap();
+    assert!(sealed.offered_tools.is_some());
+    assert!(sealed
+        .reconciliation_docket
+        .iter()
+        .any(|entry| entry.case.case_id == case_a.case_id));
+
+    // Before S1 commits, conclusive E1 evidence resolves Case A.
+    resolve_publication_with_e1(&store, &armed_a, "msg-e1-resolved-a");
+    assert_eq!(
+        store.reconciliation_case(case_a.case_id).unwrap().unwrap().state,
+        ReconciliationState::Resolved
+    );
+
+    // Model emits `reconcile` for Case A alongside a sibling `dispose`.
+    let body = chat_body(
+        "Acknowledged reconciliation case and disposed sibling event.",
+        &[
+            (
+                "reconcile",
+                serde_json::json!({
+                    "case_id": case_a.case_id,
+                    "reason_refs": case_a.evidence_refs,
+                    "remaining_impact": "still uncertain from S0 view; continuing",
+                }),
+            ),
+            (
+                "dispose",
+                serde_json::json!({
+                    "event_id": sibling_event.event_id,
+                    "disposition": "acknowledged",
+                }),
+            ),
+        ],
+    );
+    record_result_with_response(
+        &store,
+        &mut subject,
+        "Acknowledged reconciliation case and disposed sibling event.",
+        &body,
+    );
+
+    let open = tokio_util::sync::CancellationToken::new();
+    let committed = execute_step(target_seq, std::slice::from_ref(&sibling_event), &mut subject, &open)
+        .await
+        .expect("S1 must commit cleanly even when Case A resolved after S0");
+    assert!(committed.is_some(), "step must commit and advance");
+    assert_eq!(subject.step.step_no, target_seq + 1);
+
+    // Case A remains Resolved (never overwritten to AcknowledgedUnknown).
+    assert_eq!(
+        store.reconciliation_case(case_a.case_id).unwrap().unwrap().state,
+        ReconciliationState::Resolved
+    );
+    // Sibling disposition committed normally.
+    assert!(
+        store
+            .event_disposition_commit(agent, sibling_event.event_id)
+            .unwrap()
+            .is_some(),
+        "sibling disposition must commit"
+    );
+
+    // Native tool_result receipt records `already_decided` / `resolved` / `is_error == false`.
+    let session_id = EntityId(subject.head.branch_id.0);
+    let events = store.session_events_range(session_id, 0, i64::MAX).unwrap();
+    let reconcile_result = events
+        .iter()
+        .filter(|event| event.event_type == "tool_result")
+        .filter_map(|event| serde_json::from_str::<serde_json::Value>(&event.data).ok())
+        .find(|row| row["tool"].as_str() == Some("reconcile"))
+        .expect("reconcile tool_result fact must exist");
+    assert_eq!(reconcile_result["is_error"], serde_json::json!(false));
+    assert_eq!(
+        reconcile_result["evidence"]["status"].as_str(),
+        Some("already_decided")
+    );
+    assert_eq!(
+        reconcile_result["evidence"]["current_state"].as_str(),
+        Some("resolved")
+    );
+    assert_eq!(
+        reconcile_result["evidence"]["case_id"].as_str(),
+        Some(case_a.case_id.to_string().as_str())
+    );
+    let reconcile_call_id = reconcile_result["intent_id"]
+        .as_str()
+        .expect("reconcile intent_id")
+        .to_owned();
+
+    // Runtime error journal contains `reconciliation_acknowledgement_superseded`.
+    let runtime_errors = store.recent_runtime_errors(agent, 20).unwrap();
+    let superseded = runtime_errors
+        .iter()
+        .find(|err| err.kind.as_deref() == Some("reconciliation_acknowledgement_superseded"))
+        .expect("reconciliation_acknowledgement_superseded runtime_error must be journaled");
+    assert_eq!(superseded.step_no, Some(target_seq));
+    let cases = superseded
+        .extra
+        .as_ref()
+        .and_then(|extra| extra["cases"].as_array())
+        .expect("extra.cases array");
+    assert_eq!(cases.len(), 1);
+    assert_eq!(
+        cases[0]["case_id"].as_str(),
+        Some(case_a.case_id.to_string().as_str())
+    );
+    assert_eq!(cases[0]["current_state"].as_str(), Some("resolved"));
+
+    // StoreHistory projects the native reconcile call as resolved and never unfinished.
+    let history = StoreHistory::new(store.clone(), session_id, Arc::new(estimate_tokens));
+    let items = history.read_range(0, u64::MAX).unwrap();
+    let call_statuses: Vec<CallStatus> = items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ItemKind::ToolCall { call_id, status, .. } if call_id == &reconcile_call_id => Some(*status),
+            ItemKind::ToolResult { call_id, status } if call_id == &reconcile_call_id => Some(*status),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(call_statuses.len(), 2, "both tool_call and tool_result must be present");
+    for status in call_statuses {
+        assert!(status.is_resolved(), "reconcile call must be resolved, got {status:?}");
+        assert!(!status.is_unfinished(), "reconcile call must not be unfinished, got {status:?}");
+    }
+
+    // Seal next S0 and confirm `unfinished_call_ids` does not contain the reconcile call.
+    execute_step(target_seq + 1, &[], &mut subject, &cancelled).await.unwrap();
+    let next_input = super::frozen_input(&store, &subject.step).unwrap();
+    assert!(
+        !next_input.context.unfinished_call_ids.contains(&reconcile_call_id),
+        "already_decided reconcile call must never stay in unfinished_call_ids: {:?}",
+        next_input.context.unfinished_call_ids
+    );
+}
+
+#[tokio::test]
+async fn mixed_reconciliation_docket_skips_resolved_and_acknowledges_open() {
+    use shenko_context_policy::{CallStatus, HistorySource, ItemKind, StoreHistory, estimate_tokens};
+    use shenko_types::evidence::ReconciliationState;
+
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher().unwrap();
+    let mut subject = state(store.clone(), agent).unwrap();
+    let (armed_a, case_a) = open_publication_reconciliation_case(&store, &mut subject, "mixed-a").await;
+    let (_armed_b, case_b) = open_publication_reconciliation_case(&store, &mut subject, "mixed-b").await;
+
+    // Seal S0 with both Case A and Case B open in the docket.
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let target_seq = subject.step.step_no;
+    execute_step(target_seq, &[], &mut subject, &cancelled).await.unwrap();
+    let sealed = super::frozen_input(&store, &subject.step).unwrap();
+    assert!(sealed.reconciliation_docket.iter().any(|e| e.case.case_id == case_a.case_id));
+    assert!(sealed.reconciliation_docket.iter().any(|e| e.case.case_id == case_b.case_id));
+
+    // Case A resolves via E1 before S1; Case B stays Open.
+    resolve_publication_with_e1(&store, &armed_a, "msg-e1-mixed-a");
+    assert_eq!(
+        store.reconciliation_case(case_a.case_id).unwrap().unwrap().state,
+        ReconciliationState::Resolved
+    );
+    assert_eq!(
+        store.reconciliation_case(case_b.case_id).unwrap().unwrap().state,
+        ReconciliationState::Open
+    );
+
+    let body = chat_body(
+        "Acknowledged both cases from docket.",
+        &[
+            (
+                "reconcile",
+                serde_json::json!({
+                    "case_id": case_a.case_id,
+                    "reason_refs": case_a.evidence_refs,
+                    "remaining_impact": "case A uncertain at S0",
+                }),
+            ),
+            (
+                "reconcile",
+                serde_json::json!({
+                    "case_id": case_b.case_id,
+                    "reason_refs": case_b.evidence_refs,
+                    "remaining_impact": "case B uncertain; continuing",
+                }),
+            ),
+        ],
+    );
+    record_result_with_response(&store, &mut subject, "Acknowledged both cases from docket.", &body);
+
+    let open = tokio_util::sync::CancellationToken::new();
+    let committed = execute_step(target_seq, &[], &mut subject, &open)
+        .await
+        .expect("mixed docket step must commit S1");
+    assert!(committed.is_some());
+    assert_eq!(subject.step.step_no, target_seq + 1);
+
+    // Case A stays Resolved; Case B transitions to AcknowledgedUnknown.
+    assert_eq!(
+        store.reconciliation_case(case_a.case_id).unwrap().unwrap().state,
+        ReconciliationState::Resolved
+    );
+    assert_eq!(
+        store.reconciliation_case(case_b.case_id).unwrap().unwrap().state,
+        ReconciliationState::AcknowledgedUnknown
+    );
+
+    // Verify both native tool_result receipts in raw_session.
+    let session_id = EntityId(subject.head.branch_id.0);
+    let events = store.session_events_range(session_id, 0, i64::MAX).unwrap();
+    let reconcile_results: Vec<serde_json::Value> = events
+        .iter()
+        .filter(|event| event.event_type == "tool_result")
+        .filter_map(|event| serde_json::from_str::<serde_json::Value>(&event.data).ok())
+        .filter(|row| row["tool"].as_str() == Some("reconcile"))
+        .collect();
+    assert_eq!(reconcile_results.len(), 2);
+
+    let res_a = reconcile_results
+        .iter()
+        .find(|row| row["evidence"]["case_id"].as_str() == Some(case_a.case_id.to_string().as_str()))
+        .expect("Case A tool_result");
+    assert_eq!(res_a["is_error"], serde_json::json!(false));
+    assert_eq!(res_a["evidence"]["status"].as_str(), Some("already_decided"));
+    assert_eq!(res_a["evidence"]["current_state"].as_str(), Some("resolved"));
+
+    let res_b = reconcile_results
+        .iter()
+        .find(|row| row["evidence"]["case_id"].as_str() == Some(case_b.case_id.to_string().as_str()))
+        .expect("Case B tool_result");
+    assert_eq!(res_b["is_error"], serde_json::json!(false));
+    assert_eq!(
+        res_b["evidence"]["status"].as_str(),
+        Some("acknowledged_unknown")
+    );
+    assert!(res_b["evidence"]["acknowledgement_id"].as_str().is_some());
+
+    // Runtime error journal lists only Case A.
+    let runtime_errors = store.recent_runtime_errors(agent, 20).unwrap();
+    let superseded = runtime_errors
+        .iter()
+        .find(|err| err.kind.as_deref() == Some("reconciliation_acknowledgement_superseded"))
+        .expect("superseded runtime_error journaled");
+    let cases = superseded.extra.as_ref().unwrap()["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 1);
+    assert_eq!(
+        cases[0]["case_id"].as_str(),
+        Some(case_a.case_id.to_string().as_str())
+    );
+
+    // Neither reconcile call is unfinished in StoreHistory.
+    let history = StoreHistory::new(store.clone(), session_id, Arc::new(estimate_tokens));
+    let items = history.read_range(0, u64::MAX).unwrap();
+    for res in [&res_a, &res_b] {
+        let id = res["intent_id"].as_str().unwrap();
+        let statuses: Vec<CallStatus> = items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                ItemKind::ToolCall { call_id, status, .. } if call_id == id => Some(*status),
+                ItemKind::ToolResult { call_id, status } if call_id == id => Some(*status),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(statuses.len(), 2);
+        assert!(statuses.iter().all(|s| s.is_resolved() && !s.is_unfinished()));
+    }
+}
+
+#[tokio::test]
+async fn duplicate_reconcile_control_for_one_case_is_rejected_even_if_resolved() {
+    use shenko_types::evidence::ReconciliationState;
+
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher().unwrap();
+    let mut subject = state(store.clone(), agent).unwrap();
+    let (armed_a, case_a) = open_publication_reconciliation_case(&store, &mut subject, "dup-a").await;
+
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let target_seq = subject.step.step_no;
+    execute_step(target_seq, &[], &mut subject, &cancelled).await.unwrap();
+
+    // Resolve Case A before S1 to prove duplicate rejection runs before live store checks.
+    resolve_publication_with_e1(&store, &armed_a, "msg-e1-dup-a");
+    assert_eq!(
+        store.reconciliation_case(case_a.case_id).unwrap().unwrap().state,
+        ReconciliationState::Resolved
+    );
+
+    let rejected_step_id = subject.step.step_id;
+    let branch_id = subject.head.branch_id.clone();
+    let body = chat_body(
+        "Duplicate reconcile calls.",
+        &[
+            (
+                "reconcile",
+                serde_json::json!({
+                    "case_id": case_a.case_id,
+                    "reason_refs": case_a.evidence_refs,
+                    "remaining_impact": "first",
+                }),
+            ),
+            (
+                "reconcile",
+                serde_json::json!({
+                    "case_id": case_a.case_id,
+                    "reason_refs": case_a.evidence_refs,
+                    "remaining_impact": "second",
+                }),
+            ),
+        ],
+    );
+    record_result_with_response(&store, &mut subject, "Duplicate reconcile calls.", &body);
+
+    let open = tokio_util::sync::CancellationToken::new();
+    let committed = execute_step(target_seq, &[], &mut subject, &open)
+        .await
+        .expect("duplicate reconcile control must route through R0 rejection, not crash");
+    assert!(committed.is_none(), "rejected step must not commit");
+
+    let retired = store.get_step(&branch_id, rejected_step_id).unwrap().unwrap();
+    assert_eq!(retired.state, SubjectStepState::Retired);
+    let rejection: ControlOutputRejection = serde_json::from_slice(
+        &super::read_sealed(&store, retired.retry_reason_ref.as_ref().unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rejection.error.code, "CONTROL_PROTOCOL_INVALID");
+    assert_eq!(
+        rejection.error.details["reason"].as_str(),
+        Some("duplicate reconcile control for one case")
+    );
+    assert_eq!(
+        store.reconciliation_case(case_a.case_id).unwrap().unwrap().state,
+        ReconciliationState::Resolved
+    );
+    assert!(
+        !store
+            .recent_runtime_errors(agent, 20)
+            .unwrap()
+            .iter()
+            .any(|err| err.kind.as_deref() == Some("reconciliation_acknowledgement_superseded")),
+        "rejected step must not emit superseded acknowledgement journal"
+    );
+}

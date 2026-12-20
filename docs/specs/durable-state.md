@@ -1129,3 +1129,7 @@ tmux send-keys、按回车确认、任意 shell、无端到端幂等承诺的消
 3. **物理写封闭与禁止隐式读**：保留 `preupdate_hook` 物理写约束，并拒绝任何经由触发器或视图间接读取已收窄表的路径；
 4. **显式版本升级**：新增收窄读见证必须同步升级对应的行 schema / codec / `ARCHIVE_SCHEMA` 版本，旧 reader 在发布前 fail-closed 拒绝，历史 codec 保持原整表见证语义；
 5. **围栏与幂等零削弱**：不削弱 `subject_authority_bindings`、`authority.bound`/epoch/generation 核对、`subject_branch_heads`，以及每项动作自身的确定性 `commit-authority-admission-v1` 幂等键与本地 `control_materializations` 核对。
+
+## 实现记录：S0→S1 并发已决对账案例处理（2026-12-20）
+
+遵循 X11，存储层（`Store::commit_step_and_advance_head` 与 `acknowledge_unknown_effect`）继续严格拒绝任何直接携带已决（`resolved` 或 `acknowledged_unknown`）对账案例的 `unknown_acknowledgements` 提交（返回 `conflict: reconciliation case is already decided`），绝不将 `resolved` 降级为 `acknowledged_unknown`。当某案例在 S0 封印时处于未决状态，但在该步 S1 提交前已由确定 E1 证据或先前提交决定时，主体运行时先做协议校验（包括拒绝同一步对同一 `case_id` 的重复 `reconcile` 控制），随后在 S1 组装阶段及一次有界并发冲突重试中跳过该过期确认并保留原 `decision.output` 不可变；原生工具回执明确写入 `status: "already_decided"` 与当前权威状态（非错误、非未完成调用），并在提交后写入 `reconciliation_acknowledgement_superseded` 运行时记录，使同一步其余动作正常推进。这些实现记录不改变上方迁移保存的合同原文。

@@ -6852,3 +6852,97 @@ fn deterministic_non_external_statuses_and_cross_fork_lineage() -> Result<()> {
     assert_eq!(status_of(&child_history, cancel_deleg_id), CallStatus::Cancelled);
     Ok(())
 }
+
+/// X11 strictness preserved in `shenko-store`: a direct S1 commit carrying an
+/// `unknown_acknowledgements` entry for a case already decided (`resolved`)
+/// MUST still fail with `conflict: reconciliation case is already decided`.
+#[test]
+fn direct_commit_step_with_resolved_reconciliation_case_still_conflicts() -> Result<()> {
+    use shenko_types::{
+        channel::ChannelReceipt,
+        error::ShenkoError,
+        evidence::{ReconciliationAcknowledgement, ReconciliationState},
+        ids::EntityId,
+        subject::StepDecision,
+    };
+
+    let (_dir, store, agent) = initialized_subject();
+    store.start_subject_dispatcher()?;
+
+    // Open a reconciliation case via real publication unknown E1 evidence.
+    let intent = publication_intent();
+    commit_publication_step(&store, agent, &intent)?;
+    let armed = store.arm_publication(intent.intent_id, &publication_dispatch())?.unwrap();
+    store.record_publication_unknown(&armed, "http 400 ambiguous", None)?;
+    store.reconcile_subject_publications()?;
+
+    let docket = store.open_reconciliation_docket(agent, 8)?;
+    assert_eq!(docket.len(), 1);
+    let case = &docket[0].case;
+    assert_eq!(case.state, ReconciliationState::Open);
+
+    // Seal S0 while the case is still open.
+    let (ack_head, ack_planned) = store.load_subject(agent)?;
+    let docket_values: Vec<serde_json::Value> = docket
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<std::result::Result<_, _>>()?;
+    let ack_result = recorded_result_with_docket(&store, &ack_head, ack_planned, None, &docket_values)?;
+
+    // Resolve the case to `resolved` via conclusive E1 evidence before S1 commits.
+    store.record_publication_receipt(
+        &armed,
+        &ChannelReceipt {
+            status: "ok".into(),
+            retcode: 0,
+            accepted: true,
+            provider_message_id: Some("msg-resolved-before-s1".into()),
+            raw: serde_json::json!({"id": "msg-resolved-before-s1"}),
+            observed_at: chrono::Utc::now(),
+        },
+    )?;
+    store.reconcile_subject_publications()?;
+    assert_eq!(
+        store.reconciliation_case(case.case_id)?.unwrap().state,
+        ReconciliationState::Resolved
+    );
+
+    // Direct S1 commit carrying `unknown_acknowledgements` for that resolved case must fail.
+    let ack_next = EntityId::new();
+    let mut ack_step = committed_candidate(&store, ack_result, ack_next);
+    let mut ack_decision: StepDecision = serde_json::from_slice(
+        &store.cas.read_object(&ack_step.decision_ref.as_ref().unwrap().digest)?,
+    )?;
+    ack_decision.schema_version = shenko_store::channel::RECONCILIATION_DECISION_SCHEMA_VERSION;
+    ack_decision.unknown_acknowledgements.push(ReconciliationAcknowledgement {
+        case_id: case.case_id,
+        acknowledgement_id: EntityId::new(),
+        reason_refs: case.evidence_refs.clone(),
+        remaining_impact: "stale acknowledgement against resolved case".into(),
+    });
+    ack_step.decision_ref = Some(
+        store
+            .cas
+            .seal_object(
+                &serde_json::to_vec(&ack_decision)?,
+                "application/json",
+                "decisions",
+                "StepDecision",
+                shenko_store::channel::RECONCILIATION_DECISION_SCHEMA_VERSION,
+            )?
+            .object,
+    );
+    let err = store
+        .commit_step_and_advance_head(&ack_step, &ack_head, ack_next)
+        .expect_err("direct S1 commit with already-resolved reconciliation case must fail");
+    assert!(
+        matches!(&err, ShenkoError::Conflict(msg) if msg.contains("reconciliation case is already decided")),
+        "expected conflict 'reconciliation case is already decided', got {err:?}"
+    );
+    assert_eq!(
+        store.reconciliation_case(case.case_id)?.unwrap().state,
+        ReconciliationState::Resolved,
+        "resolved case must remain resolved"
+    );
+    Ok(())
+}
