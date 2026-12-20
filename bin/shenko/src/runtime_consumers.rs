@@ -41,7 +41,12 @@ impl RuntimeConsumers {
             let result = tokio::task::spawn_blocking(move || -> Result<()> {
                 store.start_subject_dispatcher()?;
                 store.settle_subject_memory()?;
-                store.reconcile_subject_publications()?;
+                let qq_reconciled =
+                    crate::runtime_publications::reconcile_qq_official_unknown_receipts(&store)?;
+                let settlement_passes = (qq_reconciled.settled.div_ceil(32)).max(1);
+                for _ in 0..settlement_passes {
+                    store.reconcile_subject_publications()?;
+                }
                 native.recover()?;
                 Ok(())
             }).await?;

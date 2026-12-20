@@ -731,6 +731,10 @@ impl Store {
                        )
                        AND (i.kind<>'system_event' OR i.source<>'commit-authority')
                        AND NOT EXISTS (
+                           SELECT 1 FROM inbox_unwired_channel_archives u
+                           WHERE u.agent_id=i.agent_id AND u.event_id=i.event_id
+                             AND u.state='archived')
+                       AND NOT EXISTS (
                            SELECT 1 FROM web_input_withdrawals w
                            WHERE w.agent_id=i.agent_id AND w.event_id=i.event_id
                              AND w.result='\"withdrawn_before_presentation\"')

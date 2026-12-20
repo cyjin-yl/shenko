@@ -356,6 +356,10 @@ pub(super) const PENDING_INBOX_ELIGIBLE: &str = "WITH RECURSIVE
              candidates(event_id) AS (
                  SELECT i.event_id FROM inbox_events i INDEXED BY idx_inbox_agent
                  WHERE i.agent_id=?1 AND i.consumed=0
+                   AND NOT EXISTS (
+                       SELECT 1 FROM inbox_unwired_channel_archives u
+                       WHERE u.agent_id=i.agent_id AND u.event_id=i.event_id AND u.state='archived'
+                   )
                  UNION
                  SELECT value FROM json_each(?3)
                  UNION
@@ -401,6 +405,10 @@ pub(super) const PENDING_INBOX_ELIGIBLE: &str = "WITH RECURSIVE
                AND NOT EXISTS (
                    SELECT 1 FROM message_filter_events f
                    WHERE f.agent_id=i.agent_id AND f.event_id=i.event_id AND f.state='quarantined'
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM inbox_unwired_channel_archives u
+                   WHERE u.agent_id=i.agent_id AND u.event_id=i.event_id AND u.state='archived'
                )
                AND NOT EXISTS (
                    SELECT 1 FROM web_input_withdrawals w

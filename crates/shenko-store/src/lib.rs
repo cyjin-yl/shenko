@@ -111,6 +111,11 @@ pub use receipt_admission::{ConflictIdentity, EvidenceReceiptConflict};
 pub mod child;
 pub use child::{NativeResultCursor, NativeResultPage, NativeTaskClaim, TaskCancellation};
 pub mod message_filter;
+pub mod inbox_archive;
+pub use inbox_archive::{
+    ARCHIVED_UNWIRED_CHANNEL_REASON, ArchivedUnwiredInboxEvent, ArchivedUnwiredSourceSummary,
+    DEFAULT_ARCHIVE_BATCH_SIZE, RESERVED_INTERNAL_INBOX_SOURCES, UnwiredChannelArchiveReport,
+};
 mod model_child_budget;
 pub use model_child_budget::{ModelChildBudgetExceeded, ModelChildBudgetUsage};
 

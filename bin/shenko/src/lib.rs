@@ -217,6 +217,23 @@ pub enum Command {
         /// root objects under the Store's bounded CAS fence.
         #[arg(long)]
         gc_objects: bool,
+        /// Deterministically re-evaluate historical `Reconciling / Unknown`
+        /// `qq-official` publication receipts under current refusal rules.
+        #[arg(long)]
+        reconcile_qq_unknown: bool,
+        /// Archive pending inbox backlog from unwired external channel adapters
+        /// without deleting originals or fabricating replies. Requires
+        /// `--channels-config` and/or `--wired-source` to name active channels.
+        #[arg(long)]
+        archive_unwired_inbox: bool,
+        /// Channel adapter config file naming wired external channels for
+        /// `--archive-unwired-inbox`.
+        #[arg(long, env = "SHENKO_CHANNELS_CONFIG", requires = "archive_unwired_inbox")]
+        channels_config: Option<PathBuf>,
+        /// Explicitly mark an external channel inbox source as wired for
+        /// `--archive-unwired-inbox` (repeatable, e.g. `--wired-source qqofficial`).
+        #[arg(long, requires = "archive_unwired_inbox")]
+        wired_source: Vec<String>,
     },
     /// Print version info
     Version,

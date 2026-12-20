@@ -300,7 +300,14 @@ pub(crate) async fn dispatch(
             println!("Inference capacity: {:?}", model.capacity);
         }
 
-        Command::Check { retained_objects, gc_objects } => {
+        Command::Check {
+            retained_objects,
+            gc_objects,
+            reconcile_qq_unknown,
+            archive_unwired_inbox,
+            channels_config,
+            wired_source,
+        } => {
             if retained_objects {
                 // The pointer only chooses the physical database to audit. Its
                 // path is reported; this does not assert active authority or
@@ -320,6 +327,40 @@ pub(crate) async fn dispatch(
             if gc_objects {
                 let store = open_installation_store(&data_dir)?;
                 let report = store.reclaim_retired_objects(&shenko_store::ObjectGcPolicy::default())?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+            if reconcile_qq_unknown {
+                let store = open_installation_store(&data_dir)?;
+                let report =
+                    crate::runtime_publications::reconcile_qq_official_unknown_receipts(&store)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+            if archive_unwired_inbox {
+                anyhow::ensure!(
+                    channels_config.is_some() || !wired_source.is_empty(),
+                    "--archive-unwired-inbox requires --channels-config <path> and/or --wired-source <source> so active channels are never archived"
+                );
+                let mut wired = std::collections::BTreeSet::new();
+                if let Some(path) = channels_config {
+                    let file = shenko_channel_adapters::AdapterConfigFile::load(&path)
+                        .map_err(|error| anyhow::anyhow!(error))?;
+                    for source in file.wired_sources() {
+                        wired.insert(source.to_string());
+                    }
+                }
+                for source in wired_source {
+                    let trimmed = source.trim();
+                    anyhow::ensure!(!trimmed.is_empty(), "--wired-source must not be empty");
+                    wired.insert(trimmed.to_string());
+                }
+                let store = open_installation_store(&data_dir)?;
+                let agent_id = store
+                    .get_existing_agent_id()?
+                    .ok_or_else(|| anyhow::anyhow!("no instance yet; run `shenko start` first"))?;
+                let report =
+                    runtime_channels::archive_unwired_channel_inbox(&store, agent_id, &wired)?;
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
             }

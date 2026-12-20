@@ -104,6 +104,7 @@ napcat（QQ 私有协议，OneBot）由 ArchChannels 负责，不在本切片。
 - QQ 按[调用指南](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/api-call-guide.html)和具体动作判断。HTTP 200 的[单聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html)、[群聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html)及[频道](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/message/send.html)发送须有非空 `id` 和 RFC3339 `timestamp`，可缺错误码。单独的零码不能证明已发出。[单聊撤回](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages_message_id.delete.html)和[群聊撤回](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages_message_id.delete.html)接受 HTTP 200 空响应、`{}` 或明确零码，也接受 HTTP 204 无包体。
 - QQ 发送仅将 HTTP 200、400、401、403、404、405、429 中可确认的请求、权限、目标、内容或配额拒绝记为失败。依据[业务错误码](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/api-call-guide.html)，不依据可变的错误文字。HTTP 400 的 `err_code=40022001`（频道不存在）可同时附带旧码 `code=11263`，保留两者并以 `err_code` 为准。明确拒绝的操作以失败、无效果结算，远端拒绝只证明请求已写出，本地拦截不声称已经写出。异步审核、去重、超时、断连、5xx、未识别的错误码、缺少动作证据、矛盾或畸形回执均保留为未知，须对账，不能据此重发。受理只证明平台接单。
   获取令牌或仅上传文件（`srv_send_msg=false`）失败时，消息请求尚未发出。消息请求发出后，未知结果已有的 HTTP 状态、原响应和可用消息 ID 留在封存回执中供对账，不作为已发送的依据，不向界面或日志输出响应字段。发送结果未知时停止按会话撤回上一条消息，明确拒绝才保留原撤回目标。
+- 历史封存的 `qq-official` 发送未知回执（`operations` 为 `Reconciling / Unknown` 且 `evidence_receipts` 含封存的 `UnknownChannelResponse`）在启动对账及 `shenko check --reconcile-qq-unknown` 时只读重评：仅当现行 `message_verdict(Send, http_status, raw)` 确定性返回 `MessageVerdict::Refused`（例如历史 HTTP 400 同时含 `err_code=40022001` 与旧 `code=11263`）且无消息 ID 或矛盾回执时，保留原回执不删改，追加一条确定性 E1 拒绝回执（`ObservationLevel::TransportWritten`）将操作结算为 `Resolved / Failed / EffectStatus::None`，并关闭关联对账单、由 `reconcile_subject_publications()` 结算任务与意图。仍为未知、超时、空体、5xx 或非 `qq-official` 操作绝不改写。
 - 飞书和 iLink 消息接口的明确拒绝保留平台响应和业务码，记录请求已写出。账号、目标等本地校验失败没有远端观察。
 - 回执 `ChannelReceipt` 的受理判据由平台动作决定；**应答丢失
   （`Unknown`/传输超时）与明确拒绝（`Rejected`）严格区分**——拒绝=远端
@@ -135,6 +136,7 @@ channel id：`qq-official` / `ilink` / `feishu`；source 标签：`qqofficial` /
   为传输侧，保守按未知处理）。
 - 传输错误经 `redact_transport_error` 去凭证（reqwest 会把带 token 的 URL
   嵌进错误串，只留 scheme+host）。
+- **未装配外部渠道入站积压归档（本地非破坏性治理）**：运行时在安装完所有已配置渠道后（或显式执行 `shenko check --archive-unwired-inbox --channels-config ... / --wired-source ...` 时），仅针对**显式外部渠道适配器白名单**（`napcat` / `qqofficial` / `ilink` / `feishu` / `discord`）中**当前未装配**的来源，按有界批次在本地 `inbox_unwired_channel_archives` 表记录 `state='archived', reason='archived_unwired_channel'`，使主循环入站选入与待处理统计跳过这些已失去回复能力的旧积压。Store 层同时拒绝任何内部/核心来源（`web_ui`、`commit-authority`、`commit-authority-reconciliation`、`native-child`、`encounter`、`system` 等）及当前已装配渠道。归档绝不删除或改写 `inbox_events` 原件（连 `consumed` 亦不伪造），不伪造 S1 处置或回复回执；所有原始事件仍可通过 `inbox_event_original` / `inbox_events_after` 只读查询，且重复执行幂等。
 
 ## 验证状态（诚实登记）
 

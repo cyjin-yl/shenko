@@ -1,10 +1,23 @@
 //! Configured channel registry, capability disclosure and shared admission facts.
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result};
 
 use crate::{runtime_adapters, runtime_encounter, runtime_napcat};
 use crate::runtime_napcat::NapCatOptions;
+
+/// Explicit allowlist of optional external IM channel adapter `inbox_events.source`
+/// labels. Only sources in this list that are absent from the runtime's wired
+/// channel set are eligible for unwired-channel inbox archival. Internal/core
+/// sources (`web_ui`, `commit-authority`, `commit-authority-reconciliation`,
+/// `native-child`, `encounter`, `system`, etc.) are never in this list.
+pub(crate) const KNOWN_EXTERNAL_CHANNEL_SOURCES: &[&str] = &[
+    shenko_channel_napcat::QQ_SOURCE,
+    shenko_channel_adapters::qq_official::events::QQ_OFFICIAL_SOURCE,
+    shenko_channel_adapters::ilink::events::ILINK_SOURCE,
+    shenko_channel_adapters::feishu::events::FEISHU_SOURCE,
+    shenko_channel_adapters::discord_live::DISCORD_SOURCE,
+];
 
 pub(crate) struct ChannelConfig {
     pub(crate) napcat: NapCatOptions,
@@ -15,8 +28,15 @@ pub(crate) struct ChannelConfig {
 
 pub(crate) struct ChannelServices {
     pub(crate) registry: shenko_types::channel::ChannelRegistry,
+    wired_sources: BTreeSet<String>,
     _napcat_queries: Vec<cordis_core::FiberHandle>,
     _encounter_listener: Option<cordis_core::FiberHandle>,
+}
+
+impl ChannelServices {
+    pub(crate) fn wired_sources(&self) -> &BTreeSet<String> {
+        &self.wired_sources
+    }
 }
 
 /// The composed channel installation inputs. Grouping them keeps the
@@ -45,6 +65,7 @@ pub(crate) async fn install(input: ChannelInstall<'_>) -> Result<ChannelServices
     // register into this registry once their connector exists.
     let mut channel_registry = shenko_types::channel::ChannelRegistry::new();
 
+    let napcat_wired = config.napcat.napcat.is_some() || config.napcat.napcat_cli_url.is_some();
     let napcat_queries = runtime_napcat::install(runtime_napcat::NapCatInstall {
         supervisor, store, data_dir, agent_id, subject_inbox,
         channel_registry: &mut channel_registry, consumer_cancel, options: config.napcat,
@@ -60,6 +81,15 @@ pub(crate) async fn install(input: ChannelInstall<'_>) -> Result<ChannelServices
         supervisor, store, data_dir, agent_id, subject_inbox,
         registry: &mut channel_registry, consumer_cancel, lan_port: config.encounter_lan,
     }).await?;
+    let mut wired_sources = BTreeSet::new();
+    for plugin in channel_registry.plugins() {
+        for source in plugin.sources() {
+            wired_sources.insert(source.clone());
+        }
+    }
+    if napcat_wired {
+        wired_sources.insert(shenko_channel_napcat::QQ_SOURCE.to_string());
+    }
     // Every installed channel declares what its platform can really
     // do, and the runtime records that declaration as a durable fact
     // the subject can read (RT19). The table comes
@@ -88,9 +118,64 @@ pub(crate) async fn install(input: ChannelInstall<'_>) -> Result<ChannelServices
 
     Ok(ChannelServices {
         registry: channel_registry,
+        wired_sources,
         _napcat_queries: napcat_queries,
         _encounter_listener: encounter_listener,
     })
+}
+
+/// Return the known external channel adapter sources that are NOT wired in this
+/// runtime. Internal/core sources and currently wired channels are never returned.
+pub(crate) fn unwired_external_channel_sources(
+    wired_sources: &BTreeSet<String>,
+) -> Vec<&'static str> {
+    KNOWN_EXTERNAL_CHANNEL_SOURCES
+        .iter()
+        .copied()
+        .filter(|source| !wired_sources.contains(*source))
+        .collect()
+}
+
+/// Archive pending inbox backlog from unwired external channel adapters in
+/// bounded batches, logging counts and recording auditable channel facts when
+/// events are archived.
+pub(crate) fn archive_unwired_channel_inbox(
+    store: &shenko_store::Store,
+    agent_id: shenko_types::ids::EntityId,
+    wired_sources: &BTreeSet<String>,
+) -> Result<shenko_store::UnwiredChannelArchiveReport> {
+    let unwired = unwired_external_channel_sources(wired_sources);
+    let report = store.archive_unwired_channel_inbox(
+        agent_id,
+        &unwired,
+        shenko_store::DEFAULT_ARCHIVE_BATCH_SIZE,
+    )?;
+    if report.archived > 0 {
+        tracing::info!(
+            archived = report.archived,
+            batches = report.batches,
+            per_source = ?report.per_source,
+            wired_sources = ?wired_sources,
+            "archived unwired external channel inbox backlog"
+        );
+        for (source, count) in &report.per_source {
+            if let Err(error) = store.record_channel_fact(&shenko_store::channel::NewChannelFact {
+                channel: source.clone(),
+                account: "unwired".to_string(),
+                kind: "unwired_inbox_archive".to_string(),
+                state: "archived".to_string(),
+                subject_ref: Some(agent_id.to_string()),
+                detail: serde_json::json!({
+                    "source": source,
+                    "archived_count": count,
+                    "reason": shenko_store::ARCHIVED_UNWIRED_CHANNEL_REASON,
+                }),
+            }) {
+                tracing::warn!(err=%error, source, "unwired inbox archive channel fact not recorded");
+            }
+        }
+    }
+    Ok(report)
 }
 
 /// Resolve one classified envelope's attachment locators through the owning
@@ -244,6 +329,185 @@ mod tests {
         pace.acked();
         pace.finished();
         assert!(pace.due(&store)?, "a pass that acknowledged something repeats at once");
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    fn init_subject_for_test(store: &shenko_store::store::Store) -> anyhow::Result<shenko_types::ids::EntityId> {
+        use shenko_types::{
+            commit::CommitRef,
+            ids::*,
+            subject::{
+                GenesisRef, SubjectBranchHead, SubjectGenesis, SubjectMode, SubjectStep,
+                SubjectStepState,
+            },
+            task::TaskRecord,
+        };
+        let agent_id = EntityId::new();
+        let branch_id = BranchId::new();
+        let genesis_id = EntityId::new();
+        let first_step_id = EntityId::new();
+        let ledger_id = store.ledger.ledger_id();
+        let dummy = store
+            .cas
+            .seal_object(b"{}", "application/json", "genesis", "json", 1)?
+            .object;
+        let commit = CommitRef::new(ledger_id, LedgerSeq(0));
+        let genesis = SubjectGenesis {
+            genesis_id,
+            subject_id: agent_id,
+            bootstrap_id: EntityId::new(),
+            launch_id: EntityId::new(),
+            seed_manifest_ref: dummy.clone(),
+            initial_profile_ref: dummy.clone(),
+            home_manifest_ref: dummy.clone(),
+            bootstrap_event_ref: dummy.clone(),
+            created_commit: commit,
+        };
+        let head = SubjectBranchHead {
+            branch_origin: None,
+            agent_id,
+            branch_id: branch_id.clone(),
+            subject_root_task_id: EntityId::new(),
+            controller_epoch: ControllerEpoch(1),
+            software_generation: RuntimeGeneration::default(),
+            genesis_ref: GenesisRef { ledger_id, genesis_id },
+            committed_step_no: 0,
+            committed_step_id: None,
+            committed_at: commit,
+            next_step_id: first_step_id,
+            mode: SubjectMode::Active,
+            mode_reason_ref: None,
+            record_revision: RecordRevision(0),
+        };
+        let first_step = SubjectStep {
+            step_id: first_step_id,
+            branch_id,
+            step_no: 1,
+            expected_parent_commit: commit,
+            controller_epoch: ControllerEpoch(1),
+            software_generation: RuntimeGeneration::default(),
+            state: SubjectStepState::Planned,
+            input_plan_ref: None,
+            context_revision: None,
+            active_request_id: None,
+            active_attempt_id: None,
+            model_result_ref: None,
+            model_outcome_ref: None,
+            decision_ref: None,
+            commit_ref: None,
+            retry_reason_ref: None,
+            record_revision: RecordRevision(0),
+            created_by_step_id: None,
+        };
+        let root_task =
+            TaskRecord::subject_root(head.subject_root_task_id, agent_id, dummy, commit);
+        store.initialize_genesis(&genesis, &head, &first_step, &root_task)?;
+        Ok(agent_id)
+    }
+
+    #[test]
+    fn archives_napcat_backlog_when_only_qqofficial_is_wired_and_is_idempotent() -> anyhow::Result<()> {
+        use std::collections::BTreeSet;
+        use shenko_types::{
+            ids::EntityId,
+            inbox::{InboxEvent, InboxEventKind},
+        };
+
+        let dir = std::env::temp_dir().join(format!("shenko-unwired-runtime-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let store = shenko_store::store::Store::open(dir.join("store.db"), dir.join("cas"))?;
+        let agent = init_subject_for_test(&store)?;
+
+        let admit = |kind: InboxEventKind, source: &str, text: &str| -> anyhow::Result<EntityId> {
+            let id = EntityId::new();
+            store.retain_inbox_event(
+                agent,
+                &InboxEvent {
+                    event_id: id,
+                    kind,
+                    payload: serde_json::json!({ "text": text }),
+                    created_at: chrono::Utc::now(),
+                    source: source.to_string(),
+                },
+            )?;
+            Ok(id)
+        };
+
+        let napcat_id = admit(InboxEventKind::Message, "napcat", "stale napcat")?;
+        let qqofficial_id = admit(InboxEventKind::Message, "qqofficial", "live qq official")?;
+        let web_id = admit(InboxEventKind::Message, "web_ui", "live web ui")?;
+        let encounter_id = admit(InboxEventKind::Message, "encounter", "live encounter")?;
+        let authority_id = admit(InboxEventKind::SystemEvent, "commit-authority", "ctrl")?;
+        let native_child_id = admit(InboxEventKind::SystemEvent, "native-child", "child")?;
+
+        let wired = BTreeSet::from(["qqofficial".to_string(), "encounter".to_string()]);
+        let report = super::archive_unwired_channel_inbox(&store, agent, &wired)?;
+        assert_eq!(report.archived, 1);
+        assert_eq!(report.per_source.get("napcat"), Some(&1));
+
+        let pending: Vec<EntityId> = store
+            .pending_inbox_events(agent, 32)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert!(!pending.contains(&napcat_id));
+        assert!(pending.contains(&qqofficial_id));
+        assert!(pending.contains(&web_id));
+        assert!(pending.contains(&encounter_id));
+        assert!(pending.contains(&native_child_id));
+        // commit-authority is preserved untouched in inbox_events (never archived)
+        assert!(store.inbox_event_original(agent, authority_id)?.is_some());
+        assert!(store.inbox_event_original(agent, napcat_id)?.is_some());
+        assert_eq!(store.event_disposition_commit(agent, napcat_id)?, None);
+
+        // Idempotent on restart/re-run.
+        let again = super::archive_unwired_channel_inbox(&store, agent, &wired)?;
+        assert_eq!(again.archived, 0);
+
+        drop(store);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn never_archives_napcat_when_napcat_channel_is_wired() -> anyhow::Result<()> {
+        use std::collections::BTreeSet;
+        use shenko_types::{
+            ids::EntityId,
+            inbox::{InboxEvent, InboxEventKind},
+        };
+
+        let dir = std::env::temp_dir().join(format!("shenko-wired-napcat-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let store = shenko_store::store::Store::open(dir.join("store.db"), dir.join("cas"))?;
+        let agent = init_subject_for_test(&store)?;
+
+        let napcat_id = EntityId::new();
+        store.retain_inbox_event(
+            agent,
+            &InboxEvent {
+                event_id: napcat_id,
+                kind: InboxEventKind::Message,
+                payload: serde_json::json!({ "text": "active napcat message" }),
+                created_at: chrono::Utc::now(),
+                source: "napcat".to_string(),
+            },
+        )?;
+
+        let wired = BTreeSet::from(["napcat".to_string(), "qqofficial".to_string()]);
+        assert!(!super::unwired_external_channel_sources(&wired).contains(&"napcat"));
+        let report = super::archive_unwired_channel_inbox(&store, agent, &wired)?;
+        assert_eq!(report.archived, 0);
+        assert!(store.archived_unwired_inbox_summary(agent)?.is_empty());
+        assert!(
+            store
+                .pending_inbox_events(agent, 16)?
+                .iter()
+                .any(|(id, _)| *id == napcat_id)
+        );
+
+        drop(store);
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
