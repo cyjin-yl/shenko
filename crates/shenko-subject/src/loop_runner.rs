@@ -173,7 +173,7 @@ fn read_sealed(
     Ok(bytes)
 }
 
-fn same_physical_model_endpoint(
+pub(crate) fn same_physical_model_endpoint(
     old: &shenko_broker::request::ProviderBinding,
     new: &shenko_broker::request::ProviderBinding,
 ) -> bool {
@@ -242,6 +242,55 @@ fn same_physical_model_endpoint(
             a.matches(b) && ap == bp
         }
         _ => false,
+    }
+}
+
+/// Scope a sealed `SubjectContextReselection.input_limit` to the physical model
+/// endpoint that actually rejected the input. Fails closed (conservatively
+/// retaining `input_limit`) whenever the current binding or the rejected plan's
+/// `provider_binding` is absent or unreadable.
+pub(crate) fn scoped_rejected_input_limit(
+    store: &shenko_store::store::Store,
+    step: &SubjectStep,
+    current_binding: Option<&shenko_broker::request::ProviderBinding>,
+) -> Result<Option<u32>, ShenkoError> {
+    let Some(constraint) = store.rejected_input_constraint(step)? else {
+        return Ok(None);
+    };
+    let Some(current_binding) = current_binding else {
+        return Ok(Some(constraint.input_limit));
+    };
+    let Some(plan_ref) = constraint.input_plan_ref.as_ref() else {
+        return Ok(Some(constraint.input_limit));
+    };
+    #[derive(serde::Deserialize)]
+    struct SealedPlanBinding {
+        #[serde(default)]
+        provider_binding: Option<shenko_broker::request::ProviderBinding>,
+    }
+    let Ok(bytes) = read_sealed(store, plan_ref) else {
+        warn!(
+            step_id = %step.step_id,
+            step_no = step.step_no,
+            "failed to read rejected input plan; keeping rejected input_limit fail-closed"
+        );
+        return Ok(Some(constraint.input_limit));
+    };
+    let Ok(plan) = serde_json::from_slice::<SealedPlanBinding>(&bytes) else {
+        warn!(
+            step_id = %step.step_id,
+            step_no = step.step_no,
+            "failed to parse provider_binding from rejected input plan; keeping rejected input_limit fail-closed"
+        );
+        return Ok(Some(constraint.input_limit));
+    };
+    let Some(rejected_binding) = plan.provider_binding.as_ref() else {
+        return Ok(Some(constraint.input_limit));
+    };
+    if same_physical_model_endpoint(rejected_binding, current_binding) {
+        Ok(Some(constraint.input_limit))
+    } else {
+        Ok(None)
     }
 }
 
@@ -399,10 +448,11 @@ fn rebind_reconciled_input(
     let previous = input.context.estimated_input_tokens.unwrap_or(estimate);
     let budget = input.context.budget_input_tokens.unwrap_or(previous)
         .saturating_add(estimate.saturating_sub(previous)).max(estimate);
-    // The persistent per-(branch, step) rejected-input limit bounds any
-    // re-seal's complete estimate exactly as it bounds a freshly prepared
-    // input: a re-bind refreshes the receiver, it does not outrun a sealed
-    // rejection.
+    // The endpoint-scoped persistent per-(branch, step) rejected-input limit
+    // bounds any re-seal's complete estimate on the same physical model
+    // endpoint exactly as it bounds a freshly prepared input: a re-bind
+    // refreshes the receiver, it does not outrun a sealed rejection on the
+    // same endpoint.
     if persistent_limit.is_some_and(|limit| estimate > limit) {
         return Err(ShenkoError::conflict("rebound input exceeds the persistent rejected-input limit"));
     }
@@ -830,7 +880,9 @@ fn retry_continuation(
                 {
                     return Err(ShenkoError::conflict("rejection does not match the active sealed request"));
                 }
-                if state.store.rejected_input_limit(&step)?.is_some() {
+                // Enforce the once-per-(branch, step) automatic reselection cap
+                // unconditionally, even after switching to another model endpoint.
+                if state.store.rejected_input_constraint(&step)?.is_some() {
                     return Ok(RetryDecision::Stopped(ShenkoError::conflict("provider rejected the replanned input; no further automatic reselection")));
                 }
                 if input.context.correction_observation.is_some() {
@@ -2817,7 +2869,7 @@ async fn execute_step_with_hooks(
                     configured_broker.binding(),
                     state.max_tokens,
                     state.model_capabilities.as_deref(),
-                    store.rejected_input_limit(&step)?,
+                    scoped_rejected_input_limit(&store, &step, Some(configured_broker.binding()))?,
                 )?;
                 let rebound_ref = seal_step_object(
                     &store,
@@ -2848,7 +2900,7 @@ async fn execute_step_with_hooks(
                             configured_broker.binding(),
                             state.max_tokens,
                             state.model_capabilities.as_deref(),
-                            store.rejected_input_limit(&step)?,
+                            scoped_rejected_input_limit(&store, &step, Some(configured_broker.binding()))?,
                         )?;
                         let rebound_ref = seal_step_object(
                             &store,
