@@ -61,6 +61,11 @@ pub(crate) fn archive_unwired_inbox_cli(
     for source in wired_source {
         let trimmed = source.trim();
         anyhow::ensure!(!trimmed.is_empty(), "--wired-source must not be empty");
+        anyhow::ensure!(
+            runtime_channels::KNOWN_EXTERNAL_CHANNEL_SOURCES.contains(&trimmed),
+            "unknown --wired-source `{trimmed}`; expected one of: {}",
+            runtime_channels::KNOWN_EXTERNAL_CHANNEL_SOURCES.join(", ")
+        );
         wired.insert(trimmed.to_string());
     }
     crate::runtime_bootstrap::create_data_directory(data_dir)?;

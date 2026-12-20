@@ -65,7 +65,6 @@ pub(crate) async fn install(input: ChannelInstall<'_>) -> Result<ChannelServices
     // register into this registry once their connector exists.
     let mut channel_registry = shenko_types::channel::ChannelRegistry::new();
 
-    let napcat_wired = config.napcat.napcat.is_some() || config.napcat.napcat_cli_url.is_some();
     let napcat_queries = runtime_napcat::install(runtime_napcat::NapCatInstall {
         supervisor, store, data_dir, agent_id, subject_inbox,
         channel_registry: &mut channel_registry, consumer_cancel, options: config.napcat,
@@ -81,15 +80,7 @@ pub(crate) async fn install(input: ChannelInstall<'_>) -> Result<ChannelServices
         supervisor, store, data_dir, agent_id, subject_inbox,
         registry: &mut channel_registry, consumer_cancel, lan_port: config.encounter_lan,
     }).await?;
-    let mut wired_sources = BTreeSet::new();
-    for plugin in channel_registry.plugins() {
-        for source in plugin.sources() {
-            wired_sources.insert(source.clone());
-        }
-    }
-    if napcat_wired {
-        wired_sources.insert(shenko_channel_napcat::QQ_SOURCE.to_string());
-    }
+    let wired_sources = wired_sources_from_registry(&channel_registry);
     // Every installed channel declares what its platform can really
     // do, and the runtime records that declaration as a durable fact
     // the subject can read (RT19). The table comes
@@ -122,6 +113,22 @@ pub(crate) async fn install(input: ChannelInstall<'_>) -> Result<ChannelServices
         _napcat_queries: napcat_queries,
         _encounter_listener: encounter_listener,
     })
+}
+
+/// Collect the durable inbox source labels owned by registered reply channel
+/// plugins. Receive-only ingress (such as `--napcat-cli-url` without a NapCat
+/// connector) deliberately skips plugin registration and is therefore never
+/// classified as wired.
+pub(crate) fn wired_sources_from_registry(
+    registry: &shenko_types::channel::ChannelRegistry,
+) -> BTreeSet<String> {
+    let mut wired_sources = BTreeSet::new();
+    for plugin in registry.plugins() {
+        for source in plugin.sources() {
+            wired_sources.insert(source.clone());
+        }
+    }
+    wired_sources
 }
 
 /// Return the known external channel adapter sources that are NOT wired in this
@@ -472,7 +479,6 @@ mod tests {
 
     #[test]
     fn never_archives_napcat_when_napcat_channel_is_wired() -> anyhow::Result<()> {
-        use std::collections::BTreeSet;
         use shenko_types::{
             ids::EntityId,
             inbox::{InboxEvent, InboxEventKind},
@@ -495,7 +501,17 @@ mod tests {
             },
         )?;
 
-        let wired = BTreeSet::from(["napcat".to_string(), "qqofficial".to_string()]);
+        // Receive-only ingress (no NapCat reply plugin registered in
+        // `ChannelRegistry`) must classify `napcat` as unwired; registering
+        // `NapCatChannel` makes `napcat` wired so its messages are never archived.
+        let receive_only =
+            super::wired_sources_from_registry(&shenko_types::channel::ChannelRegistry::new());
+        assert!(super::unwired_external_channel_sources(&receive_only).contains(&"napcat"));
+
+        let mut wired =
+            super::wired_sources_from_registry(&shenko_channel_napcat::qq_test_registry());
+        wired.insert("qqofficial".to_string());
+        assert!(wired.contains("napcat"));
         assert!(!super::unwired_external_channel_sources(&wired).contains(&"napcat"));
         let report = super::archive_unwired_channel_inbox(&store, agent, &wired)?;
         assert_eq!(report.archived, 0);

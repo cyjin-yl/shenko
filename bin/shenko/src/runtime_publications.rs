@@ -1059,6 +1059,18 @@ mod qq_unknown_reconcile_tests {
         assert_eq!(report.settled_operation_ids, vec![qq_400_id]);
         assert!(report.intents_settled);
 
+        // Reject unknown/mistyped `--wired-source` labels so a typo like
+        // `qqoffical` can never silently archive an active channel.
+        assert!(
+            crate::cli_dispatch::archive_unwired_inbox_cli(
+                &dir,
+                None,
+                vec!["qqoffical".to_string()],
+            )
+            .is_err(),
+            "archive_unwired_inbox_cli must reject unknown --wired-source labels"
+        );
+
         // Also run `--archive-unwired-inbox` once stopped and verify it archives napcat.
         let archive_report = crate::cli_dispatch::archive_unwired_inbox_cli(
             &dir,
