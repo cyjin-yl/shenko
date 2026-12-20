@@ -44,7 +44,7 @@ fn served_llama_context_is_observed_and_invalid_limits_never_become_unknown() ->
         let (broker, handle) = Broker::with_local_provider(provider, 1)?;
         let fixture = tokio::spawn(async move {
             for metadata in [actual, training_only, conflicting, zero] {
-                for path in ["/v1/models", "/metrics"] {
+                for path in ["/v1/models", "/metrics", "/v1/1cat/status"] {
                     let (mut stream, _) = tokio::time::timeout(
                         std::time::Duration::from_secs(5), listener.accept(),
                     ).await??;

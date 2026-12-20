@@ -945,6 +945,8 @@ pub struct Broker {
     kv: Arc<KvAllocator>,
     error_sink: ErrorSinkCell,
     health_observer: crate::health::HealthObserverCell,
+    explicit_kv_capacity_tokens: bool,
+    configured_kv_block_size: Option<u64>,
     stop: tokio_util::sync::CancellationToken,
 }
 
@@ -965,7 +967,26 @@ impl Broker {
             Err(std::env::VarError::NotPresent) => parse_broker_max_concurrent(None)?,
             Err(_) => anyhow::bail!("SHENKO_BROKER_MAX_CONCURRENT must be valid UTF-8"),
         };
-        let (broker, handle) = Self::with_runtime(match runtime { Some(runtime) => runtime, None => env_runtime()? }, default_domain(admission))?;
+        let kv_capacity_tokens = match std::env::var("SHENKO_BROKER_KV_CAPACITY_TOKENS") {
+            Ok(raw) => parse_broker_kv_capacity_tokens(Some(&raw))?,
+            Err(std::env::VarError::NotPresent) => parse_broker_kv_capacity_tokens(None)?,
+            Err(_) => anyhow::bail!("SHENKO_BROKER_KV_CAPACITY_TOKENS must be valid UTF-8"),
+        };
+        let kv_block_size = match std::env::var("SHENKO_BROKER_KV_BLOCK_SIZE") {
+            Ok(raw) => parse_broker_kv_block_size(Some(&raw))?,
+            Err(std::env::VarError::NotPresent) => parse_broker_kv_block_size(None)?,
+            Err(_) => anyhow::bail!("SHENKO_BROKER_KV_BLOCK_SIZE must be valid UTF-8"),
+        };
+        let domain = default_domain(admission);
+        if let Some(tokens) = kv_capacity_tokens {
+            domain.apply_kv_capacity(Some(tokens), crate::admission::CapacityProvenance::Configured);
+        }
+        let (mut broker, handle) = Self::with_runtime(
+            match runtime { Some(runtime) => runtime, None => env_runtime()? },
+            domain,
+        )?;
+        broker.explicit_kv_capacity_tokens = kv_capacity_tokens.is_some();
+        broker.configured_kv_block_size = kv_block_size;
         if let Some(raw) = std::env::var_os("SHENKO_RECOVERY_DOMAINS") {
             let aliases: std::collections::BTreeMap<String, String> = serde_json::from_str(
                 raw.to_str().ok_or_else(|| anyhow!("SHENKO_RECOVERY_DOMAINS must be UTF-8"))?,
@@ -1074,6 +1095,8 @@ impl Broker {
                 kv: Arc::clone(&kv),
                 error_sink: Arc::clone(&error_sink),
                 health_observer: Arc::clone(&health_observer),
+                explicit_kv_capacity_tokens: false,
+                configured_kv_block_size: None,
                 stop: stop.clone(),
             },
             BrokerHandle {
@@ -1140,8 +1163,23 @@ impl Broker {
         self.domain.adopt_probed_capability_declaration(
             ProviderCapabilityDeclaration::from_snapshot(snapshot),
         );
-        if let Some(entry) = snapshot.capacity(CapacityPool::ContextKv) {
+        let mut adopted_kv = false;
+        if let Some(entry) = snapshot.capacity(CapacityPool::ContextKv)
+            && entry.value.is_some()
+        {
             self.domain.apply_kv_capacity(entry.value, entry.provenance);
+            adopted_kv = true;
+        }
+        if !adopted_kv
+            && !self.explicit_kv_capacity_tokens
+            && self.configured_kv_block_size.is_some()
+            && let Some(observed) = crate::capability::discover_kv_capacity_with_block_size(
+                &snapshot.backend_family,
+                &snapshot.raw_evidence,
+                self.configured_kv_block_size,
+            )
+        {
+            self.domain.apply_kv_capacity(Some(observed.tokens), observed.provenance);
         }
         let mut identity = ResidencyIdentity::from_snapshot(snapshot);
         identity.engine_identity = Some(self.domain.identity().engine_identity);
@@ -1812,19 +1850,39 @@ fn env_runtime() -> Result<Arc<dyn ProviderRuntime>> {
     Ok(Arc::new(OfflineRuntime))
 }
 
+fn parse_positive_broker_u64(name: &str, raw: Option<&str>) -> Result<Option<u64>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    let value: u64 = trimmed
+        .parse()
+        .map_err(|_| anyhow!("{name} must be a positive integer, got {raw:?}"))?;
+    ensure!(value >= 1, "{name} must be >= 1");
+    Ok(Some(value))
+}
+
 /// Parse an optional `SHENKO_BROKER_MAX_CONCURRENT` value into the broker's
 /// software compute admission budget. Unset keeps the nominal estimated budget;
 /// zero or malformed values fail construction loudly.
 fn parse_broker_max_concurrent(raw: Option<&str>) -> Result<AdmissionController> {
-    let Some(raw) = raw else {
-        return Ok(AdmissionController::nominal());
-    };
-    let trimmed = raw.trim();
-    let max: u64 = trimmed
-        .parse()
-        .map_err(|_| anyhow!("SHENKO_BROKER_MAX_CONCURRENT must be a positive integer, got {raw:?}"))?;
-    ensure!(max >= 1, "SHENKO_BROKER_MAX_CONCURRENT must be >= 1");
-    Ok(AdmissionController::new(max))
+    match parse_positive_broker_u64("SHENKO_BROKER_MAX_CONCURRENT", raw)? {
+        Some(max) => Ok(AdmissionController::new(max)),
+        None => Ok(AdmissionController::nominal()),
+    }
+}
+
+/// Parse an optional `SHENKO_BROKER_KV_CAPACITY_TOKENS` value into an explicit
+/// `Configured` KV residency pool size in tokens. Unset leaves the pool
+/// unknown until observed; zero or malformed values fail construction loudly.
+fn parse_broker_kv_capacity_tokens(raw: Option<&str>) -> Result<Option<u64>> {
+    parse_positive_broker_u64("SHENKO_BROKER_KV_CAPACITY_TOKENS", raw)
+}
+
+/// Parse an optional `SHENKO_BROKER_KV_BLOCK_SIZE` value (tokens per KV block).
+/// Unset disables block-size derivation; zero or malformed values fail loudly.
+fn parse_broker_kv_block_size(raw: Option<&str>) -> Result<Option<u64>> {
+    parse_positive_broker_u64("SHENKO_BROKER_KV_BLOCK_SIZE", raw)
 }
 
 /// The default physical domain of an unclassified deployment.
@@ -3757,6 +3815,81 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(3), run).await??;
         srv_a.abort();
         srv_b.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn broker_kv_capacity_and_block_size_config_unlock_admission_and_reject_invalid() -> Result<()> {
+        use crate::admission::CapacityProvenance;
+        use crate::capability::{
+            BackendCapabilitySnapshot, CapacityEntry, CapacityUnit, PROBE_BODY_KEY,
+        };
+
+        assert_eq!(parse_broker_kv_capacity_tokens(None)?, None);
+        assert_eq!(parse_broker_kv_capacity_tokens(Some(" 1422832 "))?, Some(1_422_832));
+        assert!(parse_broker_kv_capacity_tokens(Some("0")).is_err());
+        assert!(parse_broker_kv_capacity_tokens(Some("")).is_err());
+        assert!(parse_broker_kv_capacity_tokens(Some("abc")).is_err());
+
+        assert_eq!(parse_broker_kv_block_size(None)?, None);
+        assert_eq!(parse_broker_kv_block_size(Some(" 16 "))?, Some(16));
+        assert!(parse_broker_kv_block_size(Some("0")).is_err());
+        assert!(parse_broker_kv_block_size(Some("-4")).is_err());
+
+        // Explicit SHENKO_BROKER_KV_CAPACITY_TOKENS lifts capacity_unknown(), disables cautious start,
+        // allows concurrent admission (active >= 1), and survives probes that report no KV capacity.
+        let domain = default_domain(AdmissionController::new(2));
+        domain.apply_kv_capacity(Some(1_422_832), CapacityProvenance::Configured);
+        let (mut broker, handle) = Broker::with_runtime(Arc::new(OfflineRuntime), Arc::clone(&domain))?;
+        broker.explicit_kv_capacity_tokens = true;
+
+        let diag = handle.capacity_diagnostics();
+        assert_eq!(diag[0].kv_capacity.value, Some(1_422_832));
+        assert_eq!(diag[0].kv_capacity.provenance, CapacityProvenance::Configured);
+        assert!(!diag[0].cautious_start.pending && !diag[0].cautious_start.active && !diag[0].cautious_start.window_expired);
+
+        let g1 = domain.try_admit().expect("first slot admitted");
+        let g2 = domain.try_admit().expect("second concurrent slot admitted without cautious cap");
+        drop((g1, g2));
+
+        let unknown_kv_snapshot = BackendCapabilitySnapshot {
+            capability_id: "fixture/1".into(),
+            provider_implementation_digest: "fixture".into(),
+            backend_family: crate::profile::BackendFamily::OpenAiCompatible,
+            backend_build: None,
+            transport: crate::profile::TransportKind::HttpJson,
+            configuration_digest: None,
+            engine_incarnation: None,
+            model_fingerprint: None,
+            tokenizer_fingerprint: None,
+            template_fingerprint: None,
+            toolset_digest: None,
+            operations: Vec::new(),
+            capacities: vec![CapacityEntry {
+                pool: CapacityPool::ContextKv,
+                unit: CapacityUnit::Tokens,
+                value: None,
+                provenance: CapacityProvenance::Unknown,
+            }],
+            raw_evidence: vec![serde_json::json!({
+                PROBE_BODY_KEY: {
+                    "retained_lines": ["onecat_kv_cache_blocks_total{model=\"qwen\"} 1000"]
+                }
+            })],
+        };
+        broker.adopt_capabilities(&unknown_kv_snapshot);
+        assert_eq!(domain.kv().capacity_units, Some(1_422_832), "unknown probe must not clear explicit Configured KV");
+
+        // Without SHENKO_BROKER_KV_CAPACITY_TOKENS, SHENKO_BROKER_KV_BLOCK_SIZE combines with
+        // `onecat_kv_cache_blocks_total` during adopt_capabilities (and stays Unknown when unset).
+        let domain_blocks = default_domain(AdmissionController::new(2));
+        let (mut broker_blocks, _) = Broker::with_runtime(Arc::new(OfflineRuntime), Arc::clone(&domain_blocks))?;
+        broker_blocks.adopt_capabilities(&unknown_kv_snapshot);
+        assert_eq!(domain_blocks.kv().capacity_units, None, "unset block_size must never guess");
+        broker_blocks.configured_kv_block_size = Some(16);
+        broker_blocks.adopt_capabilities(&unknown_kv_snapshot);
+        assert_eq!(domain_blocks.kv().capacity_units, Some(16_000));
+        assert_eq!(domain_blocks.kv().provenance, CapacityProvenance::Configured);
         Ok(())
     }
 }
