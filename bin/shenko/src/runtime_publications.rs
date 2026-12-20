@@ -785,7 +785,27 @@ mod qq_unknown_reconcile_tests {
             })),
         )?;
 
-        // 5. Deprecated NapCat send_group_msg unknown operation (non-qq-official)
+        // 5. Mixed evidence: one well-formed HTTP 400 plus one receipt missing
+        //    http_status/response must be treated as ambiguous and stay Unknown.
+        let qq_mixed_id = commit_publication_intent(
+            &store,
+            agent,
+            PublicationTarget::new(QQ_OFFICIAL_CHANNEL_ID, "qqo-channel", "ch-mixed", "qq:102000001"),
+            "hello mixed",
+        )?;
+        let armed_mixed = store.arm_publication(qq_mixed_id, &qq_send_dispatch("ch-mixed"))?.unwrap();
+        store.record_publication_unknown(
+            &armed_mixed,
+            "Send HTTP 400: conflicting platform codes",
+            Some(Box::new(UnknownChannelResponse {
+                http_status: 400,
+                provider_message_id: None,
+                raw: legacy_400_body.clone(),
+            })),
+        )?;
+        store.record_publication_unknown(&armed_mixed, "subsequent receipt without http_status", None)?;
+
+        // 6. Deprecated NapCat send_group_msg unknown operation (non-qq-official)
         let napcat_id = commit_publication_intent(
             &store,
             agent,
@@ -893,6 +913,13 @@ mod qq_unknown_reconcile_tests {
         store.reconcile_subject_publications()?;
         assert_eq!(store.external_operation_evidence(qq_400_id)?.len(), 2);
         assert_eq!(store.get_operation(qq_400_id)?.unwrap().record_revision, op_400.record_revision);
+
+        // Verify mixed well-formed + malformed/response-less receipt stayed Reconciling / Unknown untouched.
+        let op_mixed = store.get_operation(qq_mixed_id)?.unwrap();
+        assert_eq!(op_mixed.state, OperationState::Reconciling);
+        assert_eq!(op_mixed.effect_status, EffectStatus::Unknown);
+        assert_eq!(op_mixed.outcome, None);
+        assert_eq!(store.external_operation_evidence(qq_mixed_id)?.len(), 2);
 
         // Verify all uncertain / non-qq-official operations stay Reconciling / Unknown untouched.
         for untouched_id in [qq_500_id, qq_timeout_id, qq_empty_id, napcat_id] {
@@ -1297,10 +1324,11 @@ mod qq_unknown_reconcile_tests {
         assert_eq!(op.outcome, None);
         assert_eq!(store.external_operation_evidence(op_id)?.len(), 2);
 
-        // A fresh re-evaluation pass also keeps the operation Reconciling / Unknown.
+        // A fresh re-evaluation pass skips the ambiguous candidate (carrying a
+        // provider_message_id) at the store scan layer and keeps it Reconciling / Unknown.
         let fresh = reconcile_qq_official_unknown_receipts(&store)?;
         assert_eq!(fresh.settled, 0);
-        assert_eq!(fresh.unchanged, 1);
+        assert_eq!(fresh.scanned, 0);
         let op_after = store.get_operation(op_id)?.unwrap();
         assert_eq!(op_after.state, OperationState::Reconciling);
         assert_eq!(op_after.effect_status, EffectStatus::Unknown);

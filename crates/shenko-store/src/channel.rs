@@ -1314,7 +1314,8 @@ impl Store {
             let mut ambiguous = false;
             for receipt in &all_receipts {
                 if receipt.producer_schema_version.as_deref() != Some("channel_receipt") {
-                    continue;
+                    ambiguous = true;
+                    break;
                 }
                 if receipt.attempt_id != Some(attempt.attempt_id) {
                     ambiguous = true;
@@ -1331,6 +1332,7 @@ impl Store {
                 if channel_receipt.status != "unknown"
                     || channel_receipt.accepted
                     || receipt.observation_level.is_some()
+                    || channel_receipt.provider_message_id.is_some()
                 {
                     ambiguous = true;
                     break;
@@ -1341,10 +1343,12 @@ impl Store {
                     .and_then(serde_json::Value::as_u64)
                     .and_then(|s| u16::try_from(s).ok())
                 else {
-                    continue;
+                    ambiguous = true;
+                    break;
                 };
                 let Some(response_body) = channel_receipt.raw.get("response").cloned() else {
-                    continue;
+                    ambiguous = true;
+                    break;
                 };
                 let observed_at = channel_receipt.observed_at;
                 unknown_receipts.push(SealedUnknownChannelReceipt {
