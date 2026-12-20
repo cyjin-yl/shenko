@@ -402,7 +402,7 @@ impl StoreHistory {
                 || (!is_call && (event.event_type != "tool_result" || payload.is_error.is_none() || payload.evidence.is_none())) {
                 return Err(storage("native history fact differs from its call identity"));
             }
-            Some(NativeToolFact { exchange, provider_id: call.id, name: call.name, is_error: payload.is_error })
+            Some(Box::new(NativeToolFact { exchange, provider_id: call.id, name: call.name, is_error: payload.is_error }))
         } else { None };
         let assistant_request = (event.event_type == "assistant").then_some(payload.request_id).flatten();
         let pair_id = native_tool.as_ref().map(|fact| fact.exchange.action_id.to_string()).or(payload.call_id);

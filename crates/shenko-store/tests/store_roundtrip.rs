@@ -6388,6 +6388,34 @@ fn acknowledged_unknown_exits_mandatory_and_rehydrates_on_definite_e1() -> Resul
     assert!(matches!(before.kind, ItemKind::ToolCall { status: CallStatus::Unknown, .. }));
     assert_eq!(before.operation_id.as_deref(), Some(intent.intent_id.to_string().as_str()));
 
+    // 1b. Compact into a pointer BEFORE acknowledgement (while status is Unknown).
+    let pre_items = history.read_range(0, u64::MAX)?;
+    let pre_first = pre_items.first().expect("history has events").at.seq;
+    let pre_leaf = pre_items.last().expect("history has events").at.seq;
+    let ledger = WindowLedger::new(Arc::new(StoreWindowLog::new(store.clone(), scope)));
+    let genesis = ledger.current()?;
+    let pre_ack_window = ledger.commit(
+        PreparedWindow {
+            base: WindowBase {
+                source_window: genesis.id,
+                leaf_seq: pre_leaf,
+                model_generation: ledger.model_generation()?,
+                policy_epoch: 0,
+            },
+            policy: PolicyManifest { id: "fixture".into(), version: "1".into(), ..PolicyManifest::default() },
+            entries: vec![WindowEntry::Pointer {
+                from: pre_first,
+                to: pre_leaf,
+                note: "[compacted unknown]".into(),
+                tokens: 4,
+            }],
+            carried_calls: vec![],
+            derivatives: vec![],
+            cost: CostReport::default(),
+        },
+        &history,
+    )?;
+
     // 2. Subject commits an explicit X11 acknowledgement: OperationRecord stays
     //    Reconciling / Unknown, while StoreHistory projects AcknowledgedUnknown.
     let docket = store.open_reconciliation_docket(agent, 8)?;
@@ -6435,11 +6463,27 @@ fn acknowledged_unknown_exits_mandatory_and_rehydrates_on_definite_e1() -> Resul
     assert!(!CallStatus::AcknowledgedUnknown.is_unfinished());
     assert!(!CallStatus::AcknowledgedUnknown.is_resolved());
 
-    // 3. Compact into a pointer: WindowLedger keeps it compacted while unchanged.
+    // 2b. Transitioning Unknown -> AcknowledgedUnknown under X11 must NOT force
+    //     rehydration of the already-compacted pointer range on `pre_ack_window`.
+    let post_ack_projected = ledger.project(&pre_ack_window, &history)?;
+    assert!(
+        post_ack_projected
+            .iter()
+            .any(|p| matches!(p, Projected::Note { from, to, .. } if *from == pre_first && *to == pre_leaf)),
+        "Unknown -> AcknowledgedUnknown must keep the compacted pointer without forced rehydration: {post_ack_projected:?}"
+    );
+    assert!(
+        !post_ack_projected.iter().any(|p| matches!(
+            p,
+            Projected::Event(item) if item.at.seq <= pre_leaf
+        )),
+        "compacted raw range must not rehydrate on X11 acknowledgement: {post_ack_projected:?}"
+    );
+
+    // 3. Compact into a pointer after acknowledgement: WindowLedger keeps it compacted while unchanged.
     let all_items = history.read_range(0, u64::MAX)?;
     let first_seq = all_items.first().expect("history has events").at.seq;
     let leaf = all_items.last().expect("history has events").at.seq;
-    let ledger = WindowLedger::new(Arc::new(StoreWindowLog::new(store.clone(), scope)));
     let head_win = ledger.current()?;
     let window = ledger.commit(
         PreparedWindow {

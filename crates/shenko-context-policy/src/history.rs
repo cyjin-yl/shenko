@@ -118,7 +118,7 @@ pub struct NativeToolFact {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_tool: Option<NativeToolFact>,
+    pub native_tool: Option<Box<NativeToolFact>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant_request: Option<EntityId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -186,7 +186,21 @@ pub(crate) struct CallComparison {
 impl CallComparison {
     pub(crate) fn observe(&mut self, baseline: Option<&[(u64, CallStatus)]>, seq: u64,
         status: CallStatus, is_call: bool) {
-        self.changed |= baseline.and_then(|states| states.get(self.observed)) != Some(&(seq, status));
+        // X11 acknowledgement (`Unknown` -> `AcknowledgedUnknown`) records the
+        // subject's decision in the live tail without changing the underlying
+        // `OperationRecord` (`Reconciling / Unknown`), so it must not force
+        // rehydration of an already-compacted pointer range. Any definite E1
+        // transition (or a new open case `AcknowledgedUnknown` -> `Unknown`)
+        // still marks the call changed and triggers rehydration.
+        let matched = match baseline.and_then(|states| states.get(self.observed)) {
+            Some(&(base_seq, base_status)) if base_seq == seq => {
+                base_status == status
+                    || (base_status == CallStatus::Unknown
+                        && status == CallStatus::AcknowledgedUnknown)
+            }
+            _ => false,
+        };
+        self.changed |= !matched;
         self.observed += 1;
         self.has_call |= is_call;
         self.has_pending |= status.requires_verbatim();
