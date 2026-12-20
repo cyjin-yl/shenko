@@ -208,12 +208,13 @@ struct IdleObservation {
 type Accounting = Arc<Mutex<HashMap<EntityId, AccountedRequest>>>;
 type RecoverySources = Arc<Mutex<HashMap<EntityId, Arc<dyn InferenceRecoverySource>>>>;
 
-/// The pending probe groups of one check: the runtime that answers a distinct
-/// endpoint/model, and the debts whose observation it carries back.
-type IdleProbeGroups = HashMap<(String, String), (
-    Arc<dyn crate::registry::ProviderRuntime>,
+/// The pending probe groups of one check: the runtime(s) that answer a distinct
+/// endpoint set / model, and the debts whose observation they carry back.
+type IdleProbeGroup = (
+    Vec<Arc<dyn crate::registry::ProviderRuntime>>,
     Vec<(EntityId, Arc<dyn InferenceRecoverySource>)>,
-)>;
+);
+type IdleProbeGroups = HashMap<(String, String), IdleProbeGroup>;
 type DomainKvAllocators = Arc<Mutex<HashMap<String, Arc<KvAllocator>>>>;
 
 fn lock_broker_state<'a, T>(state: &'a Mutex<T>, name: &str) -> Result<MutexGuard<'a, T>> {
@@ -936,6 +937,7 @@ pub struct Broker {
     idle_samples: mpsc::UnboundedSender<IdleObservation>,
     idle_observations: mpsc::UnboundedReceiver<IdleObservation>,
     domain: Arc<ResourceDomain>,
+    domains: Arc<ResourceDomainRegistry>,
     registry: Arc<ProviderRegistry>,
     accounting: Accounting,
     recovery_sources: RecoverySources,
@@ -1064,6 +1066,7 @@ impl Broker {
                 idle_samples,
                 idle_observations,
                 domain: Arc::clone(&domain),
+                domains: Arc::clone(&domains),
                 registry: Arc::clone(&registry),
                 accounting: Arc::clone(&accounting),
                 recovery_sources: Arc::clone(&recovery_sources),
@@ -1264,6 +1267,24 @@ impl Broker {
         Ok(())
     }
 
+    /// 解析归属到同一物理域的已安装 runtime（按规范化 endpoint origin 去重）。
+    /// 没有已安装 runtime 的独立恢复域（如仅保留债务的隔离域）返回空列表，
+    /// 绝不拿其他物理域的 `/metrics` 释放该域欠账。
+    fn domain_probe_runtimes(&self, domain_id: &str) -> Vec<Arc<dyn ProviderRuntime>> {
+        let mut by_origin: std::collections::BTreeMap<String, Arc<dyn ProviderRuntime>> =
+            std::collections::BTreeMap::new();
+        for binding in self.registry.installed_bindings() {
+            let Some(runtime) = self.registry.runtime_for(&binding) else { continue };
+            let Ok(resolved) = self.domains.resolve(runtime.profile()) else { continue };
+            if resolved.identity().domain_id != domain_id {
+                continue;
+            }
+            let origin = normalize_legacy_endpoint(&runtime.profile().endpoint_origin).to_owned();
+            by_origin.entry(origin).or_insert(runtime);
+        }
+        by_origin.into_values().collect()
+    }
+
     /// 观察前固定原请求和读取者。网络观测本身在调度循环之外执行：一个不可达
     /// 或缓慢的引擎不得拖慢其他域的提交、结算与停止处理；采样沿通道送回，按与
     /// 原来逐字相同的再校验结算。每个域的欠账都按自己的域探测：一个没人排队的
@@ -1287,21 +1308,50 @@ impl Broker {
         let pending = {
             let Ok(accounting) = self.accounting.lock() else { return };
             let Ok(sources) = self.recovery_sources.lock() else { return };
-            accounting.iter().filter(|(_, e)| matches!(e.charge, RequestCharge::Unknown(_)))
-                .filter_map(|(id, _)| sources.get(id).map(|s| (*id, s.clone()))).collect::<Vec<_>>()
+            accounting
+                .iter()
+                .filter(|(_, e)| matches!(e.charge, RequestCharge::Unknown(_)))
+                .filter_map(|(id, e)| {
+                    sources
+                        .get(id)
+                        .map(|s| (*id, e.resources.domain.identity().domain_id, s.clone()))
+                })
+                .collect::<Vec<_>>()
         };
-        // One probe per distinct endpoint/model, so a shared engine behind many
-        // debts is read once per check, never once per debt, and a slow probe
-        // does not overlap with the next periodic check.
+        // One probe per distinct endpoint set / model, so a shared engine
+        // behind many debts is read once per check, never once per debt, and a
+        // slow probe does not overlap with the next periodic check.
         let mut groups: IdleProbeGroups = HashMap::new();
-        for (id, source) in pending {
+        for (id, domain_id, source) in pending {
             let original = source.binding();
-            let Some(runtime) = self.registry.runtime_for(original).or_else(|| self.registry.installed_bindings().into_iter()
-                .find(|b| same_compute_endpoint(b, original)).and_then(|b| self.registry.runtime_for(&b))) else { continue };
-            let key = (runtime.profile().endpoint_origin.clone(), original.model().to_owned());
-            groups.entry(key).or_insert_with(|| (runtime, Vec::new())).1.push((id, source));
+            let runtimes = self
+                .registry
+                .runtime_for(original)
+                .or_else(|| {
+                    self.registry
+                        .installed_bindings()
+                        .into_iter()
+                        .find(|b| same_compute_endpoint(b, original))
+                        .and_then(|b| self.registry.runtime_for(&b))
+                })
+                .map(|runtime| vec![runtime])
+                .unwrap_or_else(|| self.domain_probe_runtimes(&domain_id));
+            if runtimes.is_empty() {
+                continue;
+            }
+            let endpoint_key = runtimes
+                .iter()
+                .map(|runtime| normalize_legacy_endpoint(&runtime.profile().endpoint_origin))
+                .collect::<Vec<_>>()
+                .join("\0");
+            let key = (endpoint_key, original.model().to_owned());
+            groups
+                .entry(key)
+                .or_insert_with(|| (runtimes, Vec::new()))
+                .1
+                .push((id, source));
         }
-        for (key, (runtime, debts)) in groups {
+        for (key, (runtimes, debts)) in groups {
             let flight = {
                 let Ok(mut active) = in_flight.lock() else { return };
                 if !active.insert(key.clone()) {
@@ -1321,7 +1371,16 @@ impl Broker {
                     _ = stop.cancelled() => None,
                     _outcome = tokio::time::timeout(
                         std::time::Duration::from_secs(3),
-                        runtime.idle_compute_evidence(&model),
+                        async move {
+                            let mut combined = Vec::new();
+                            for runtime in runtimes {
+                                let Some(samples) = runtime.idle_compute_evidence(&model).await else {
+                                    return None;
+                                };
+                                combined.extend(samples);
+                            }
+                            (!combined.is_empty()).then_some(combined)
+                        },
                     ) => _outcome.ok().flatten(),
                 };
                 if let Some(samples) = observed {
@@ -3427,6 +3486,256 @@ mod tests {
         let vision = caps.vision.unwrap();
         assert_eq!(vision.max_image_context, 32_768);
         assert_eq!(vision.max_images_per_request, Some(5));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn alias_mapped_unknown_debt_releases_via_domain_runtime_without_touching_isolated_domain() -> Result<()> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let Ok(n) = socket.read(&mut buf).await else { return };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (status, content_type, body) = if first_line.starts_with("GET /metrics ") {
+                        (
+                            "200 OK",
+                            "text/plain; version=0.0.4",
+                            concat!(
+                                "vllm:num_requests_running{model_name=\"model-b\",engine=\"0\"} 0.0\n",
+                                "vllm:num_requests_waiting{model_name=\"model-b\",engine=\"0\"} 0.0\n",
+                            ),
+                        )
+                    } else if first_line.starts_with("GET /v1/models ") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            r#"{"object":"list","data":[{"id":"model-b"}]}"#,
+                        )
+                    } else if first_line.starts_with("POST /v1/chat/completions ") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            r#"{"id":"chat-1","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#,
+                        )
+                    } else {
+                        ("404 Not Found", "text/plain", "not found")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let provider = crate::local_provider::LocalModelProvider::new(
+            format!("http://{addr}"),
+            "model-b".into(),
+        );
+        let (broker, handle) = Broker::with_local_provider(provider, 1)?;
+        let primary_domain = handle.domain().identity().domain_id;
+        handle.domains().bind_recovery_origin("https://legacy-alias.example:8446", &primary_domain)?;
+        handle.domains().bind_recovery_origin("https://isolated-host.example:8446", "magpie-step-5")?;
+
+        let legacy_payload = InferencePayload {
+            system_prompt: String::new(),
+            messages: vec![InferenceMessage::text("user", "old")],
+            max_tokens: Some(16),
+            tools: vec![],
+            native_options: BTreeMap::new(),
+        };
+        let alias_debt_id = EntityId::new();
+        let alias_source = Arc::new(RecordingReceipt {
+            request_id: alias_debt_id,
+            binding: ProviderBinding::Local {
+                base_url: "https://legacy-alias.example:8446".into(),
+                model: "model-a".into(),
+                allow_invalid_certs: false,
+                serializer_revision: 5,
+                default_max_tokens: crate::request::DEFAULT_MAX_TOKENS,
+                request_timeout_ms: None,
+            },
+            payload: legacy_payload.clone(),
+            results: Mutex::new(Vec::new()),
+        });
+        let isolated_debt_id = EntityId::new();
+        let isolated_source = Arc::new(RecordingReceipt {
+            request_id: isolated_debt_id,
+            binding: ProviderBinding::Local {
+                base_url: "https://isolated-host.example:8446".into(),
+                model: "model-a".into(),
+                allow_invalid_certs: false,
+                serializer_revision: 5,
+                default_max_tokens: crate::request::DEFAULT_MAX_TOKENS,
+                request_timeout_ms: None,
+            },
+            payload: legacy_payload,
+            results: Mutex::new(Vec::new()),
+        });
+        handle.register_recovered(alias_source)?;
+        handle.register_recovered(isolated_source)?;
+        assert_eq!(handle.domain().quarantined_debt().len(), 1);
+
+        let fresh_id = EntityId::new();
+        let (result_tx, result_rx) = oneshot::channel();
+        handle.submit(InferenceRequest {
+            request_id: fresh_id,
+            agent_id: EntityId::new(),
+            conversation_id: EntityId::new(),
+            provider_binding: handle.binding().clone(),
+            priority: InferencePriority::Normal,
+            epoch: ControllerEpoch(1),
+            payload: InferencePayload {
+                system_prompt: String::new(),
+                messages: vec![InferenceMessage::text("user", "fresh after idle release")],
+                max_tokens: Some(16),
+                tools: vec![],
+                native_options: BTreeMap::new(),
+            },
+            result_tx,
+        })?;
+
+        let run = tokio::spawn(broker.run());
+        let fresh = tokio::time::timeout(Duration::from_secs(5), result_rx)
+            .await
+            .expect("alias-mapped debt should release via domain runtime so fresh work runs")?;
+        assert_eq!(fresh.status, InferenceStatus::Success);
+        assert_eq!(handle.domain().quarantined_debt().len(), 0);
+
+        let handoff = handle.quiesce_for_handoff().await?;
+        let requests = handoff["requests"].as_array().expect("handoff requests");
+        let alias_entry = requests
+            .iter()
+            .find(|r| r["request_id"].as_str() == Some(&alias_debt_id.to_string()))
+            .expect("alias debt must remain recorded as unknown");
+        assert_eq!(alias_entry["state"], serde_json::json!("unknown"));
+        assert_eq!(alias_entry["charged"], serde_json::json!(false));
+        let evidence = alias_entry["idle_compute_evidence"]
+            .as_array()
+            .expect("alias debt should carry idle_compute_evidence");
+        assert!(evidence.iter().any(|v| v.as_str().is_some_and(|s| s.contains("/v1/models") && s.contains("model-a"))));
+
+        let isolated_entry = requests
+            .iter()
+            .find(|r| r["request_id"].as_str() == Some(&isolated_debt_id.to_string()))
+            .expect("isolated domain debt must remain recorded");
+        assert_eq!(isolated_entry["state"], serde_json::json!("unknown"));
+        assert_eq!(isolated_entry["charged"], serde_json::json!(true));
+        assert!(isolated_entry["idle_compute_evidence"].is_null());
+
+        handle.request_stop();
+        tokio::time::timeout(Duration::from_secs(3), run).await??;
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn same_domain_multi_endpoint_idle_probe_fails_closed_when_one_endpoint_is_busy() -> Result<()> {
+        use std::sync::atomic::AtomicBool;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        async fn spawn_metrics_server(busy: Arc<AtomicBool>) -> Result<(String, tokio::task::JoinHandle<()>)> {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else { break };
+                    let busy = Arc::clone(&busy);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = socket.read(&mut buf).await else { return };
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first_line = req.lines().next().unwrap_or("");
+                        let running = u8::from(busy.load(Ordering::Acquire));
+                        let (content_type, body) = if first_line.starts_with("GET /metrics ") {
+                            (
+                                "text/plain; version=0.0.4",
+                                format!(
+                                    "vllm:num_requests_running{{model_name=\"model-b\",engine=\"0\"}} {running}.0\nvllm:num_requests_waiting{{model_name=\"model-b\",engine=\"0\"}} 0.0\n"
+                                ),
+                            )
+                        } else {
+                            (
+                                "application/json",
+                                r#"{"object":"list","data":[{"id":"model-b"}]}"#.to_owned(),
+                            )
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            Ok((format!("http://{addr}"), handle))
+        }
+
+        let busy_a = Arc::new(AtomicBool::new(false));
+        let busy_b = Arc::new(AtomicBool::new(true));
+        let (url_a, srv_a) = spawn_metrics_server(Arc::clone(&busy_a)).await?;
+        let (url_b, srv_b) = spawn_metrics_server(Arc::clone(&busy_b)).await?;
+
+        let domain = default_domain(AdmissionController::new(1));
+        let domain_id = domain.identity().domain_id;
+        let registry = Arc::new(ProviderRegistry::new());
+        let rt_a = Arc::new(crate::native_provider::NativeBackendProvider::new(
+            crate::profile::native_backends::vllm(&url_a, "model-b", &domain_id),
+            None,
+        )?);
+        let mut prof_b = crate::profile::native_backends::vllm(&url_b, "model-b", &domain_id);
+        prof_b.profile_id = "native.vllm.replica2".into();
+        let rt_b = Arc::new(crate::native_provider::NativeBackendProvider::new(prof_b, None)?);
+        registry.install(rt_a);
+        registry.install(rt_b);
+
+        let (broker, handle) = Broker::with_registry(registry, Arc::clone(&domain))?;
+        handle.domains().bind_recovery_origin("https://old-shared.example:8446", &domain_id)?;
+        let debt_id = EntityId::new();
+        handle.register_recovered(Arc::new(RecordingReceipt {
+            request_id: debt_id,
+            binding: ProviderBinding::Local {
+                base_url: "https://old-shared.example:8446".into(),
+                model: "model-a".into(),
+                allow_invalid_certs: false,
+                serializer_revision: 5,
+                default_max_tokens: crate::request::DEFAULT_MAX_TOKENS,
+                request_timeout_ms: None,
+            },
+            payload: InferencePayload {
+                system_prompt: String::new(),
+                messages: vec![InferenceMessage::text("user", "old")],
+                max_tokens: Some(16),
+                tools: vec![],
+                native_options: BTreeMap::new(),
+            },
+            results: Mutex::new(Vec::new()),
+        }))?;
+
+        let run = tokio::spawn(broker.run());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(domain.quarantined_debt().len(), 1, "one busy endpoint in domain must hold the debt");
+
+        // Flip second endpoint to idle; the next periodic check (2s) must release it.
+        busy_b.store(false, Ordering::Release);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !domain.quarantined_debt().is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(domain.quarantined_debt().len(), 0, "all endpoints idle must release the domain debt");
+
+        handle.request_stop();
+        tokio::time::timeout(Duration::from_secs(3), run).await??;
+        srv_a.abort();
+        srv_b.abort();
         Ok(())
     }
 }

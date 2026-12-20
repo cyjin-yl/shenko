@@ -923,28 +923,75 @@ pub const KV_CACHE_CONFIG_METRIC: &str = "vllm:cache_config_info";
 pub const KV_METRICS: &[&str] = &[KV_CACHE_CONFIG_METRIC];
 const RUNNING_REQUESTS: &str = "vllm:num_requests_running";
 const WAITING_REQUESTS: &str = "vllm:num_requests_waiting";
+const ONECAT_RUNNING_REQUESTS: &str = "onecat_requests_running";
+const ONECAT_WAITING_REQUESTS: &str = "onecat_requests_waiting";
 
-/// 只接受同一次采样里成对的 running/waiting 零值。带 `model_name`
+#[derive(Clone, Copy)]
+struct RequestMetricFamily {
+    running: &'static str,
+    waiting: &'static str,
+    model_label: &'static str,
+}
+
+const VLLM_REQUEST_METRICS: RequestMetricFamily = RequestMetricFamily {
+    running: RUNNING_REQUESTS,
+    waiting: WAITING_REQUESTS,
+    model_label: "model_name",
+};
+
+const ONECAT_REQUEST_METRICS: RequestMetricFamily = RequestMetricFamily {
+    running: ONECAT_RUNNING_REQUESTS,
+    waiting: ONECAT_WAITING_REQUESTS,
+    model_label: "model",
+};
+
+fn select_request_metric_family(document: &serde_json::Value) -> Option<RequestMetricFamily> {
+    let mut has_onecat = false;
+    for line in probe_body_lines(document) {
+        let (name, _, _) = metric_sample(line.trim())?;
+        if matches!(name, RUNNING_REQUESTS | WAITING_REQUESTS) {
+            return Some(VLLM_REQUEST_METRICS);
+        }
+        if matches!(name, ONECAT_RUNNING_REQUESTS | ONECAT_WAITING_REQUESTS) {
+            has_onecat = true;
+        }
+    }
+    has_onecat.then_some(ONECAT_REQUEST_METRICS)
+}
+
+fn parse_metric_zero_sample(tail: &str) -> Option<f64> {
+    let mut fields = tail.split_whitespace();
+    let sample = fields.next()?.parse::<f64>().ok()?;
+    if let Some(timestamp) = fields.next() {
+        timestamp.parse::<i64>().ok()?;
+    }
+    if fields.next().is_some() {
+        return None;
+    }
+    Some(sample)
+}
+
+/// 只接受同一次采样里成对的 running/waiting 零值。带 `model_name`（或 1Cat 的 `model`）
 /// 标签的计量只描述它自己那个模型，没有该标签的计量计的是整个 engine
 /// 副本——那是引擎自报的在途计算，同样是本 adapter 的闲置证据。
 /// 缺项、重复项、无效值、非零值或别的模型的数据都不能解除本请求的占用。
 fn idle_request_samples(document: &serde_json::Value, model: &str) -> Option<Vec<String>> {
+    let family = select_request_metric_family(document)?;
     let mut engines = std::collections::BTreeMap::new();
     let mut samples = Vec::new();
     for line in probe_body_lines(document) {
         let line = line.trim();
         let (name, labels, tail) = metric_sample(line)?;
-        let bit = match name { RUNNING_REQUESTS => 1u8, WAITING_REQUESTS => 2, _ => continue };
-        let mut fields = tail.split_whitespace();
-        let sample = fields.next()?.parse::<f64>().ok()?;
-        if let Some(timestamp) = fields.next() {
-            timestamp.parse::<i64>().ok()?;
-        }
-        if fields.next().is_some() {
-            return None;
-        }
+        let bit = if name == family.running {
+            1u8
+        } else if name == family.waiting {
+            2u8
+        } else {
+            continue;
+        };
+        let sample = parse_metric_zero_sample(tail)?;
         let label = |key: &str| labels.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
-        if let Some(labeled) = label("model_name") && labeled != model { continue; }
+        if let Some(labeled) = label(family.model_label) && labeled != model { continue; }
         let seen = engines.entry(label("engine").unwrap_or("")).or_insert(0u8);
         if *seen & bit != 0 || sample != 0.0 { return None; }
         *seen |= bit;
@@ -953,12 +1000,135 @@ fn idle_request_samples(document: &serde_json::Value, model: &str) -> Option<Vec
     (!engines.is_empty() && engines.values().all(|bits| *bits == 3)).then_some(samples)
 }
 
+/// 当物理引擎已切换到其他模型、原模型不再出现在 `/metrics` 的模型标签中时，
+/// 要求本次 `/metrics` 至少包含一对有效的 running/waiting 样本，且**全部**在服
+/// `(model, engine)` 对均严格成对为 0（无任何在途/排队请求、无缺项/重复项）。
+/// 若原模型仍出现在 `/metrics` 中，则不适用跨模型分支（返回 `None`）。
+/// 本函数只是双重证据的第一步，调用方仍须读取 `/v1/models` 证实原模型已卸载。
+fn engine_wide_idle_request_samples(
+    document: &serde_json::Value,
+    original_model: &str,
+) -> Option<Vec<String>> {
+    let family = select_request_metric_family(document)?;
+    let mut pairs = std::collections::BTreeMap::new();
+    let mut samples = Vec::new();
+    for line in probe_body_lines(document) {
+        let line = line.trim();
+        let (name, labels, tail) = metric_sample(line)?;
+        let bit = if name == family.running {
+            1u8
+        } else if name == family.waiting {
+            2u8
+        } else {
+            continue;
+        };
+        let sample = parse_metric_zero_sample(tail)?;
+        let label = |key: &str| labels.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+        let labeled_model = label(family.model_label);
+        if labeled_model == Some(original_model) {
+            return None;
+        }
+        let seen = pairs
+            .entry((labeled_model, label("engine").unwrap_or("")))
+            .or_insert(0u8);
+        if *seen & bit != 0 || sample != 0.0 {
+            return None;
+        }
+        *seen |= bit;
+        samples.push(line.to_owned());
+    }
+    (!pairs.is_empty() && pairs.values().all(|bits| *bits == 3)).then_some(samples)
+}
+
+/// 校验 `/v1/models` 返回的非空完整模型列表，证实 `original_model` 当前未加载。
+/// 列表为空、截断（`has_more: true`）、结构非法或仍包含原模型时均 fail-closed 返回 `None`。
+fn model_absent_from_models_list(
+    document: &serde_json::Value,
+    original_model: &str,
+) -> Option<Vec<String>> {
+    if document.get("has_more").and_then(serde_json::Value::as_bool) == Some(true) {
+        return None;
+    }
+    let rows = document.get("data").and_then(serde_json::Value::as_array)?;
+    if rows.is_empty() {
+        return None;
+    }
+    let mut loaded = std::collections::BTreeSet::new();
+    for row in rows {
+        let id = row
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.trim().is_empty())?;
+        if id == original_model {
+            return None;
+        }
+        loaded.insert(id.to_owned());
+    }
+    (!loaded.is_empty()).then(|| loaded.into_iter().collect())
+}
+
+fn format_unloaded_model_evidence(
+    models_path: &str,
+    original_model: &str,
+    loaded_models: &[String],
+) -> String {
+    const MAX_DISPLAY: usize = 16;
+    let listed = if loaded_models.len() <= MAX_DISPLAY {
+        loaded_models.join(", ")
+    } else {
+        format!(
+            "{}, ... (+{} more)",
+            loaded_models[..MAX_DISPLAY].join(", "),
+            loaded_models.len() - MAX_DISPLAY
+        )
+    };
+    format!("{models_path}: model={original_model:?} not loaded; active_models=[{listed}]")
+}
+
+async fn fetch_models_document(
+    client: &reqwest::Client,
+    profile: &ProviderProfile,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Option<(&'static str, serde_json::Value)> {
+    let protocol = profile.api_protocol();
+    let models_path = crate::model_catalog::models_path(protocol);
+    let url = format!("{}{models_path}", base_url.trim_end_matches('/'));
+    let mut req = crate::compat::apply_profile_auth(client.get(url), profile, api_key);
+    if protocol == crate::ApiProtocol::AnthropicMessages {
+        req = req.query(&[("limit", "1000")]);
+    } else if protocol == crate::ApiProtocol::GoogleGenerativeAi {
+        req = req.query(&[("pageSize", "1000")]);
+    }
+    let response = req.send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let value = crate::model_catalog::directory_json(response, 4 * 1024 * 1024).await.ok()?;
+    let normalized = if protocol == crate::ApiProtocol::GoogleGenerativeAi {
+        crate::model_catalog::normalized_google_list(&value).ok()?
+    } else {
+        value
+    };
+    Some((models_path, normalized))
+}
+
 pub(crate) async fn idle_compute_evidence(client: &reqwest::Client, profile: &ProviderProfile,
     base_url: &str, api_key: Option<&str>, model: &str) -> Option<Vec<String>> {
+    if matches!(profile.backend_family, BackendFamily::Anthropic) {
+        return None;
+    }
     let document = metrics_evidence(client, base_url, |builder| {
         crate::compat::apply_profile_auth(builder, profile, api_key)
     }).await;
-    idle_request_samples(&document, model)
+    if let Some(samples) = idle_request_samples(&document, model) {
+        return Some(samples);
+    }
+    let mut samples = engine_wide_idle_request_samples(&document, model)?;
+    let (models_path, models_doc) = fetch_models_document(client, profile, base_url, api_key).await?;
+    let loaded_models = model_absent_from_models_list(&models_doc, model)?;
+    samples.push(format_unloaded_model_evidence(models_path, model, &loaded_models));
+    Some(samples)
 }
 
 /// One residency-affecting native option of the sealed wire, and the operation
@@ -1267,7 +1437,16 @@ pub(crate) async fn metrics_evidence(
                         .lines()
                         .filter(|line| {
                             metric_line(line.trim())
-                                .is_some_and(|(name, _)| KV_METRICS.contains(&name) || matches!(name, RUNNING_REQUESTS | WAITING_REQUESTS))
+                                .is_some_and(|(name, _)| {
+                                    KV_METRICS.contains(&name)
+                                        || matches!(
+                                            name,
+                                            RUNNING_REQUESTS
+                                                | WAITING_REQUESTS
+                                                | ONECAT_RUNNING_REQUESTS
+                                                | ONECAT_WAITING_REQUESTS
+                                        )
+                                })
                         })
                         .collect();
                     serde_json::json!({
@@ -1512,5 +1691,191 @@ mod tests {
             &waiting(Some("fixture"), Some("1"), "2"),
         ]);
         assert!(idle_request_samples(&mixed, "fixture").is_none());
+    }
+
+    /// Cross-model switch idle checks require every served model/engine pair to
+    /// be strictly 0/0, original model absent from `/metrics`, and a complete
+    /// non-empty `/v1/models` list proving the original model is unloaded.
+    /// 1Cat `onecat_requests_*` metrics work only when `vllm:num_requests_*` is
+    /// absent; a busy `vllm:*` figure never falls back to 1Cat.
+    #[test]
+    fn cross_model_switch_and_onecat_idle_samples_require_strict_evidence() {
+        let switched_idle = document(&[
+            &gauge(Some("model-b"), Some("0"), "0.0"),
+            &waiting(Some("model-b"), Some("0"), "0.0"),
+            &gauge(Some("model-c"), Some("0"), "0.0"),
+            &waiting(Some("model-c"), Some("0"), "0.0"),
+        ]);
+        assert!(idle_request_samples(&switched_idle, "model-a").is_none());
+        let samples = engine_wide_idle_request_samples(&switched_idle, "model-a")
+            .expect("all active models paired at zero should pass step 1");
+        assert_eq!(samples.len(), 4);
+
+        let switched_busy = document(&[
+            &gauge(Some("model-b"), Some("0"), "1.0"),
+            &waiting(Some("model-b"), Some("0"), "0.0"),
+        ]);
+        assert!(engine_wide_idle_request_samples(&switched_busy, "model-a").is_none());
+
+        let switched_missing_pair = document(&[
+            &gauge(Some("model-b"), Some("0"), "0.0"),
+            &waiting(Some("model-b"), Some("0"), "0.0"),
+            &gauge(Some("model-c"), Some("0"), "0.0"),
+        ]);
+        assert!(engine_wide_idle_request_samples(&switched_missing_pair, "model-a").is_none());
+
+        let original_still_in_metrics = document(&[
+            &gauge(Some("model-a"), Some("0"), "0.0"),
+            &gauge(Some("model-b"), Some("0"), "0.0"),
+            &waiting(Some("model-b"), Some("0"), "0.0"),
+        ]);
+        assert!(engine_wide_idle_request_samples(&original_still_in_metrics, "model-a").is_none());
+
+        // `/v1/models` validation: fail closed on empty, truncated, malformed, or still loaded.
+        assert_eq!(
+            model_absent_from_models_list(
+                &serde_json::json!({"object": "list", "data": [{"id": "model-b"}]}),
+                "model-a",
+            ),
+            Some(vec!["model-b".to_owned()])
+        );
+        assert!(model_absent_from_models_list(
+            &serde_json::json!({"object": "list", "data": [{"id": "model-a"}, {"id": "model-b"}]}),
+            "model-a",
+        ).is_none());
+        assert!(model_absent_from_models_list(
+            &serde_json::json!({"object": "list", "data": []}),
+            "model-a",
+        ).is_none());
+        assert!(model_absent_from_models_list(
+            &serde_json::json!({"object": "list", "data": [{"id": "model-b"}], "has_more": true}),
+            "model-a",
+        ).is_none());
+        assert!(model_absent_from_models_list(
+            &serde_json::json!({"object": "list", "data": [{"id": ""}]}),
+            "model-a",
+        ).is_none());
+
+        // 1Cat metrics work when vllm:* is absent, but busy vllm:* takes strict precedence.
+        let onecat_only = document(&[
+            "onecat_requests_running{model=\"model-b\"} 0",
+            "onecat_requests_waiting{model=\"model-b\"} 0",
+        ]);
+        assert!(idle_request_samples(&onecat_only, "model-b").is_some());
+        assert!(engine_wide_idle_request_samples(&onecat_only, "model-a").is_some());
+
+        let vllm_busy_with_onecat_zero = document(&[
+            &gauge(Some("model-b"), Some("0"), "1"),
+            &waiting(Some("model-b"), Some("0"), "0"),
+            "onecat_requests_running{model=\"model-b\"} 0",
+            "onecat_requests_waiting{model=\"model-b\"} 0",
+        ]);
+        assert!(idle_request_samples(&vllm_busy_with_onecat_zero, "model-b").is_none());
+        assert!(engine_wide_idle_request_samples(&vllm_busy_with_onecat_zero, "model-a").is_none());
+    }
+
+    #[tokio::test]
+    async fn idle_compute_evidence_over_http_handles_model_switch_and_native_provider() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use crate::registry::ProviderRuntime as _;
+
+        #[derive(Clone)]
+        struct MockState {
+            metrics: String,
+            models_status: &'static str,
+            models_body: String,
+        }
+
+        let state = Arc::new(Mutex::new(MockState {
+            metrics: concat!(
+                "vllm:num_requests_running{model_name=\"model-b\",engine=\"0\"} 0.0\n",
+                "vllm:num_requests_waiting{model_name=\"model-b\",engine=\"0\"} 0.0\n",
+            )
+            .to_owned(),
+            models_status: "200 OK",
+            models_body: r#"{"object":"list","data":[{"id":"model-b"}]}"#.to_owned(),
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_state = Arc::clone(&state);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let st = Arc::clone(&server_state);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = socket.read(&mut buf).await else { return };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let snap = st.lock().unwrap().clone();
+                    let (status, content_type, body) = if first_line.starts_with("GET /metrics ") {
+                        ("200 OK", "text/plain; version=0.0.4", snap.metrics)
+                    } else if first_line.starts_with("GET /v1/models ") {
+                        (snap.models_status, "application/json", snap.models_body)
+                    } else {
+                        ("404 Not Found", "text/plain", "not found".to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let base_url = format!("http://{addr}");
+        let local = crate::local_provider::LocalModelProvider::new(base_url.clone(), "model-b".into());
+        let native = crate::native_provider::NativeBackendProvider::new(
+            crate::profile::native_backends::vllm(&base_url, "model-b", "fixture-domain"),
+            None,
+        )
+        .unwrap();
+
+        // 1. Model B idle 0/0 and /v1/models excludes model-a -> releases with dual evidence on both providers.
+        for samples in [
+            local.idle_compute_evidence("model-a").await.expect("local provider should confirm switched idle"),
+            native.idle_compute_evidence("model-a").await.expect("native provider should confirm switched idle"),
+        ] {
+            assert!(samples.iter().any(|s| s.contains("vllm:num_requests_running")));
+            assert!(samples.iter().any(|s| s.contains("vllm:num_requests_waiting")));
+            assert!(samples.iter().any(|s| s.contains("/v1/models") && s.contains("model-a") && s.contains("model-b")));
+        }
+
+        // 2. Model B busy (running=1) -> must NOT release.
+        state.lock().unwrap().metrics = concat!(
+            "vllm:num_requests_running{model_name=\"model-b\",engine=\"0\"} 1.0\n",
+            "vllm:num_requests_waiting{model_name=\"model-b\",engine=\"0\"} 0.0\n",
+        )
+        .to_owned();
+        assert!(local.idle_compute_evidence("model-a").await.is_none());
+        assert!(native.idle_compute_evidence("model-a").await.is_none());
+
+        // 3. Model B idle 0/0, but /v1/models still lists model-a -> must NOT release.
+        {
+            let mut st = state.lock().unwrap();
+            st.metrics = concat!(
+                "vllm:num_requests_running{model_name=\"model-b\",engine=\"0\"} 0.0\n",
+                "vllm:num_requests_waiting{model_name=\"model-b\",engine=\"0\"} 0.0\n",
+            )
+            .to_owned();
+            st.models_body = r#"{"object":"list","data":[{"id":"model-a"},{"id":"model-b"}]}"#.to_owned();
+        }
+        assert!(local.idle_compute_evidence("model-a").await.is_none());
+
+        // 4. /v1/models empty list -> must NOT release.
+        state.lock().unwrap().models_body = r#"{"object":"list","data":[]}"#.to_owned();
+        assert!(local.idle_compute_evidence("model-a").await.is_none());
+
+        // 5. /v1/models HTTP 500 -> must NOT release.
+        {
+            let mut st = state.lock().unwrap();
+            st.models_status = "500 Internal Server Error";
+            st.models_body = "boom".to_owned();
+        }
+        assert!(local.idle_compute_evidence("model-a").await.is_none());
+
+        server.abort();
     }
 }
