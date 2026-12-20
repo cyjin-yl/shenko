@@ -156,6 +156,43 @@ pub struct ArmedPublication {
     pub armed_commit: CommitRef,
 }
 
+/// One sealed inconclusive channel receipt extracted read-only from CAS.
+#[derive(Debug, Clone)]
+pub struct SealedUnknownChannelReceipt {
+    pub receipt: shenko_types::evidence::EvidenceReceipt,
+    pub response: UnknownChannelResponse,
+    pub observed_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Cursor position into [`Store::reconciling_channel_publications`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReconcilingChannelCursor {
+    pub updated_commit_seq: u64,
+    pub operation_id: EntityId,
+}
+
+/// One reconciling external channel publication operation with unknown effect
+/// and its read-only sealed inconclusive response receipts.
+#[derive(Debug, Clone)]
+pub struct ReconcilingChannelPublication {
+    pub operation: OperationRecord,
+    pub attempt: AttemptRecord,
+    pub all_receipts: Vec<shenko_types::evidence::EvidenceReceipt>,
+    pub channel: String,
+    pub action: shenko_types::channel::ChannelAction,
+    pub platform_action: String,
+    pub account: String,
+    pub unknown_receipts: Vec<SealedUnknownChannelReceipt>,
+    pub cursor: ReconcilingChannelCursor,
+}
+
+/// One bounded cursor page returned by [`Store::reconciling_channel_publications`].
+#[derive(Debug, Clone)]
+pub struct ReconcilingChannelPublicationPage {
+    pub items: Vec<ReconcilingChannelPublication>,
+    pub next_cursor: Option<ReconcilingChannelCursor>,
+}
+
 /// What the committed facts allow for one publication intent.
 ///
 /// Only `Arm` authorizes the caller to touch the network. `Deferred` changes
@@ -1107,6 +1144,354 @@ impl Store {
             .object)
     }
 
+    fn read_verified_channel_json(&self, reference: &ObjectRef) -> Result<serde_json::Value> {
+        let bytes = self.cas.read_object(&reference.digest)?;
+        ensure!(
+            bytes.len() as u64 == reference.bytes
+                && Digest::blake3(&bytes) == reference.digest,
+            "sealed channel evidence closure mismatch"
+        );
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    /// Read a bounded cursor page of `Reconciling / Unknown` external channel
+    /// publication operations for `channel` along with any sealed
+    /// `UnknownChannelResponse` payloads preserved in their `evidence_receipts`.
+    ///
+    /// Strictly read-only: never mutates operations, attempts, receipts or CAS.
+    pub fn reconciling_channel_publications(
+        &self,
+        channel: &str,
+        after: Option<ReconcilingChannelCursor>,
+        limit: usize,
+    ) -> Result<ReconcilingChannelPublicationPage> {
+        ensure!(!channel.is_empty(), "channel id must not be empty");
+        ensure!(limit > 0 && limit <= 256, "reconciling page limit must be 1..=256");
+        let prefix = format!("channel.{channel}.");
+        let after_seq = after.map(|c| i64::try_from(c.updated_commit_seq)).transpose()?;
+        let after_id = after.map(|c| c.operation_id.to_string());
+        struct SnapshotRow {
+            op_id_str: String,
+            op_data: String,
+            updated_seq: i64,
+            attempts: Vec<String>,
+            receipts: Vec<String>,
+        }
+        // Read operations, attempts, and evidence_receipts in one consistent
+        // SQLite snapshot so `record_revision` and the full evidence inventory
+        // match the exact same point in time for later CAS validation.
+        let (rows, next_cursor) = {
+            let mut conn = self.ledger.conn.lock();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let op_rows: Vec<(String, String, i64)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT operation_id, data, updated_commit_seq
+                     FROM operations
+                     WHERE json_extract(data,'$.state')='reconciling'
+                       AND json_extract(data,'$.effect_status')='unknown'
+                       AND json_extract(data,'$.outcome') IS NULL
+                       AND COALESCE(json_extract(data,'$.outcome_conflict'),0)=0
+                       AND substr(json_extract(data,'$.operation_name'), 1, length(?1))=?1
+                       AND (?2 IS NULL OR updated_commit_seq > ?2 OR (updated_commit_seq = ?2 AND operation_id > ?3))
+                     ORDER BY updated_commit_seq, operation_id
+                     LIMIT ?4",
+                )?;
+                stmt.query_map(
+                    params![prefix, after_seq, after_id, i64::try_from(limit)?],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let next_cursor = if op_rows.len() == limit {
+                op_rows
+                    .last()
+                    .map(|(id, _, seq)| -> Result<ReconcilingChannelCursor> {
+                        Ok(ReconcilingChannelCursor {
+                            updated_commit_seq: u64::try_from(*seq)?,
+                            operation_id: id.parse()?,
+                        })
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
+            let mut att_stmt =
+                tx.prepare("SELECT data FROM attempts WHERE operation_id=?1 ORDER BY rowid")?;
+            let mut rec_stmt = tx.prepare(
+                "SELECT data FROM evidence_receipts WHERE operation_id=?1 ORDER BY rowid",
+            )?;
+            let mut snapshot = Vec::with_capacity(op_rows.len());
+            for (op_id_str, op_data, updated_seq) in op_rows {
+                let attempts = att_stmt
+                    .query_map([&op_id_str], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let receipts = rec_stmt
+                    .query_map([&op_id_str], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                snapshot.push(SnapshotRow {
+                    op_id_str,
+                    op_data,
+                    updated_seq,
+                    attempts,
+                    receipts,
+                });
+            }
+            drop(att_stmt);
+            drop(rec_stmt);
+            tx.commit()?;
+            (snapshot, next_cursor)
+        };
+        let expected_locator = format!("channel:{channel}");
+        let mut results = Vec::new();
+        for row in rows {
+            let SnapshotRow {
+                op_id_str,
+                op_data,
+                updated_seq,
+                attempts: attempt_rows,
+                receipts: receipt_rows,
+            } = row;
+            let Ok(operation) = serde_json::from_str::<OperationRecord>(&op_data) else {
+                continue;
+            };
+            if operation.state != OperationState::Reconciling
+                || operation.effect_status != EffectStatus::Unknown
+                || operation.outcome.is_some()
+                || operation.outcome_conflict
+                || operation.contract_ref.receipt_reader_ref.artifact.locator != expected_locator
+            {
+                continue;
+            }
+            let Ok(input) = self.read_verified_channel_json(&operation.final_input_ref) else {
+                continue;
+            };
+            if input.get("channel").and_then(serde_json::Value::as_str) != Some(channel) {
+                continue;
+            }
+            let Ok(action) = input
+                .get("action")
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("missing channel action"))
+                .and_then(|v| Ok(serde_json::from_value::<shenko_types::channel::ChannelAction>(v)?))
+            else {
+                continue;
+            };
+            let Some(platform_action) = input
+                .get("platform_action")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let Some(account) = input
+                .get("account")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let Ok(attempts) = attempt_rows
+                .into_iter()
+                .map(|d| serde_json::from_str::<AttemptRecord>(&d))
+                .collect::<serde_json::Result<Vec<_>>>()
+            else {
+                continue;
+            };
+            let Ok([attempt]) = <[AttemptRecord; 1]>::try_from(attempts) else {
+                continue;
+            };
+            if attempt.dispatch_stage == AttemptDispatchStage::Ended {
+                continue;
+            }
+            let Ok(all_receipts) = receipt_rows
+                .into_iter()
+                .map(|d| serde_json::from_str::<shenko_types::evidence::EvidenceReceipt>(&d))
+                .collect::<serde_json::Result<Vec<_>>>()
+            else {
+                continue;
+            };
+            let mut unknown_receipts = Vec::new();
+            let mut ambiguous = false;
+            for receipt in &all_receipts {
+                if receipt.producer_schema_version.as_deref() != Some("channel_receipt") {
+                    ambiguous = true;
+                    break;
+                }
+                if receipt.attempt_id != Some(attempt.attempt_id) {
+                    ambiguous = true;
+                    break;
+                }
+                let Ok(value) = self.read_verified_channel_json(&receipt.raw_ref) else {
+                    ambiguous = true;
+                    break;
+                };
+                let Ok(channel_receipt) = serde_json::from_value::<ChannelReceipt>(value) else {
+                    ambiguous = true;
+                    break;
+                };
+                if channel_receipt.status != "unknown"
+                    || channel_receipt.accepted
+                    || receipt.observation_level.is_some()
+                    || channel_receipt.provider_message_id.is_some()
+                {
+                    ambiguous = true;
+                    break;
+                }
+                let Some(http_status) = channel_receipt
+                    .raw
+                    .get("http_status")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|s| u16::try_from(s).ok())
+                else {
+                    ambiguous = true;
+                    break;
+                };
+                let Some(response_body) = channel_receipt.raw.get("response").cloned() else {
+                    ambiguous = true;
+                    break;
+                };
+                let observed_at = channel_receipt.observed_at;
+                unknown_receipts.push(SealedUnknownChannelReceipt {
+                    receipt: receipt.clone(),
+                    response: UnknownChannelResponse {
+                        http_status,
+                        provider_message_id: channel_receipt.provider_message_id,
+                        raw: response_body,
+                    },
+                    observed_at,
+                });
+            }
+            if ambiguous || unknown_receipts.is_empty() {
+                continue;
+            }
+            let cursor = ReconcilingChannelCursor {
+                updated_commit_seq: u64::try_from(updated_seq)?,
+                operation_id: op_id_str.parse()?,
+            };
+            results.push(ReconcilingChannelPublication {
+                operation,
+                attempt,
+                all_receipts,
+                channel: channel.to_string(),
+                action,
+                platform_action,
+                account,
+                unknown_receipts,
+                cursor,
+            });
+        }
+        Ok(ReconcilingChannelPublicationPage {
+            items: results,
+            next_cursor,
+        })
+    }
+
+    /// Append a deterministic E1 refusal receipt derived from re-evaluating an
+    /// already-sealed inconclusive channel response, atomically fenced against
+    /// the scanned operation revision and evidence inventory.
+    ///
+    /// The original `EvidenceReceipt` and its CAS payload are preserved
+    /// untouched. Appending this receipt transitions the operation to
+    /// `Resolved / Failed / EffectStatus::None` and closes any associated
+    /// `reconciliation_cases` in the same E1 transaction. Returns `Ok(true)` if
+    /// this call newly settled the operation, or `Ok(false)` if the operation
+    /// or its evidence changed after scanning (caller should re-scan).
+    pub fn record_publication_reevaluated_refusal(
+        &self,
+        candidate: &ReconcilingChannelPublication,
+        original_receipt: &shenko_types::evidence::EvidenceReceipt,
+        refusal_receipt: &ChannelReceipt,
+    ) -> Result<bool> {
+        ensure!(
+            !refusal_receipt.accepted && refusal_receipt.provider_message_id.is_none(),
+            "reevaluated refusal receipt must be unaccepted with no provider message id"
+        );
+        let operation_id = candidate.operation.operation_id;
+        let attempt_id = candidate.attempt.attempt_id;
+        if candidate.operation.state != OperationState::Reconciling
+            || candidate.operation.effect_status != EffectStatus::Unknown
+            || candidate.operation.outcome.is_some()
+            || candidate.operation.outcome_conflict
+            || candidate.attempt.dispatch_stage == AttemptDispatchStage::Ended
+        {
+            return Ok(false);
+        }
+        let raw = self.seal_channel_json(
+            "channel_publication_receipts",
+            &serde_json::to_value(refusal_receipt)?,
+        )?;
+        let receipt_id = EntityId::derived(
+            "shenko.channel.reevaluated_refusal.v1",
+            format!(
+                "{operation_id}:{attempt_id}:{}:{}",
+                original_receipt.receipt_id, refusal_receipt.retcode
+            )
+            .as_bytes(),
+        );
+        let evidence = shenko_types::evidence::EvidenceReceipt {
+            record_schema_version: 1,
+            receipt_id,
+            operation_id: Some(operation_id),
+            attempt_id: Some(attempt_id),
+            source_id: original_receipt.source_id.clone(),
+            source_instance_id: original_receipt.source_instance_id.clone(),
+            source_event_key: Some(format!(
+                "reevaluate-unknown-refusal:{}",
+                original_receipt.receipt_id
+            )),
+            producer_epoch: Some(candidate.attempt.epoch.0),
+            producer_schema_version: Some("channel_receipt".to_string()),
+            raw_ref: raw,
+            decoder_ref: Some(candidate.attempt.implementation_ref.clone()),
+            decode_status: shenko_types::evidence::DecodeStatus::Decoded,
+            observation_level: Some(ObservationLevel::TransportWritten),
+            normalized_ref: None,
+            observed_at: Some(refusal_receipt.observed_at),
+            received_commit: candidate.attempt.armed_commit,
+        };
+        // Atomically verify inside the IMMEDIATE E1 transaction that the
+        // operation's `record_revision`, attempt, and complete receipt
+        // inventory for this source have not changed since scanning. Any late
+        // receipt (e.g. carrying a provider_message_id) causes `Ok(None)`.
+        let own_receipts: Vec<_> = candidate
+            .all_receipts
+            .iter()
+            .filter(|r| r.operation_id == Some(operation_id) && r.attempt_id == Some(attempt_id))
+            .cloned()
+            .collect();
+        let own_source = crate::external::ExternalEvidenceSource {
+            operation: candidate.operation.clone(),
+            attempt: candidate.attempt.clone(),
+            receipts: own_receipts,
+        };
+        let scope = crate::external::ExternalReceiptScope {
+            operation_id,
+            source_id: &original_receipt.source_id,
+        };
+        let fold = crate::external::ExternalEvidenceFold {
+            expected_revision: candidate.operation.record_revision,
+            terminal_content_conflict: false,
+            source_operation: None,
+            source_reads: std::slice::from_ref(&own_source),
+            receipt_scopes: std::slice::from_ref(&scope),
+        };
+        let Some(settled) = self.record_external_evidence_if_current(
+            operation_id,
+            attempt_id,
+            evidence,
+            Some(OperationOutcome::Failed),
+            EffectStatus::None,
+            fold,
+        )?
+        else {
+            return Ok(false);
+        };
+        Ok(settled.state == OperationState::Resolved
+            && settled.outcome == Some(OperationOutcome::Failed)
+            && settled.effect_status == EffectStatus::None
+            && settled.record_revision > candidate.operation.record_revision)
+    }
+
     /// E1 remains append-only and independent. A CURRENT dispatcher derives T2
     /// progress from it; a late callback itself does not advance the task.
     ///
@@ -1115,6 +1500,13 @@ impl Store {
     /// becomes `unknown`, and it stays unknown until a receipt or a
     /// reconciliation settles it.
     pub fn reconcile_subject_publications(&self) -> Result<()> {
+        self.reconcile_subject_publications_batch().map(|_| ())
+    }
+
+    /// Reconcile one bounded batch (up to 32 rows ordered by `updated_seq`) of
+    /// `subject_intents` publication rows against their E1 `operations` state,
+    /// returning the `EntityId`s whose `subject_intents` rows were updated.
+    pub fn reconcile_subject_publications_batch(&self) -> Result<Vec<EntityId>> {
         let mut outcomes = std::collections::HashMap::new();
         let changed = {
                 let conn = self.ledger.conn.lock();
@@ -1209,7 +1601,7 @@ impl Store {
                 && !outcomes.get(&operation.operation_id).is_some_and(|(revision, _)| *revision == operation.record_revision)
             { None } else { Some(Ok(row)) }
         }).collect::<Result<Vec<_>>>()?;
-        if proposed.is_empty() { return Ok(()); }
+        if proposed.is_empty() { return Ok(Vec::new()); }
         let key = shenko_types::object::Digest::blake3(&serde_json::to_vec(&proposed)?);
         let mut position = crate::authority::AdmissionPosition { key: format!("publication/settlement/{key}"), ..Default::default() };
         let mut subject = None;
@@ -1248,10 +1640,11 @@ impl Store {
                     Ok((id.clone(), data.clone()))
                 }).collect::<Result<Vec<_>>>()?;
                 if rows.is_empty() {
-                    return Ok(());
+                    return Ok(Vec::new());
                 }
                 let seq = self.ledger.allocate_seq(&tx)?;
                 let commit = CommitRef::new(self.ledger.ledger_id(), seq);
+                let mut projected = Vec::with_capacity(rows.len());
                 for (id, data) in rows {
                     let operation: OperationRecord = serde_json::from_str(&data)?;
                     let resolved = operation.state == OperationState::Resolved;
@@ -1273,6 +1666,7 @@ impl Store {
                             result
                         ],
                     )?;
+                    projected.push(operation.operation_id);
                     if resolved {
                         let task: Option<String> = tx
                             .query_row(
@@ -1325,7 +1719,7 @@ impl Store {
                 self.intent_log(&tx, commit)?;
                 tx.commit()?;
                 authority.materialized();
-                Ok(())
+                Ok(projected)
             },
             |error: &anyhow::Error| {
                 error.is::<rusqlite::Error>()

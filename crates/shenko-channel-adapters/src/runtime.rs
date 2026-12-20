@@ -143,6 +143,21 @@ impl AdapterConfigFile {
             feishu: self.feishu.map(Arc::new),
         }
     }
+
+    /// The `inbox_events.source` labels wired by this configuration file.
+    pub fn wired_sources(&self) -> Vec<&'static str> {
+        let mut sources = Vec::new();
+        if self.qq_official.is_some() {
+            sources.push(crate::qq_official::events::QQ_OFFICIAL_SOURCE);
+        }
+        if self.ilink.is_some() {
+            sources.push(crate::ilink::events::ILINK_SOURCE);
+        }
+        if self.feishu.is_some() {
+            sources.push(crate::feishu::events::FEISHU_SOURCE);
+        }
+        sources
+    }
 }
 
 /// One configured platform's monitor, kept so ingress can be spawned.

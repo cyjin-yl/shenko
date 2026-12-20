@@ -340,6 +340,18 @@ pub(crate) async fn start(
         subject_inbox: &subject_inbox, self_knowledge: Some(&self_knowledge),
         consumer_cancel, config: channels,
     }).await?;
+    // Archive any historical pending inbox backlog from known external channel
+    // adapters that are NOT wired in this runtime before the subject loop
+    // selects its first inbox page. Originals remain intact and read-only.
+    {
+        let archive_store = Arc::clone(&store);
+        let wired_sources = channel_services.wired_sources().clone();
+        tokio::task::spawn_blocking(move || {
+            runtime_channels::archive_unwired_channel_inbox(&archive_store, agent_id, &wired_sources)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("unwired channel inbox archival task failed: {error}"))??;
+    }
 
     // Built after any connector-scoped handler install so the sealed
     // tool contract advertises exactly the installed definitions.

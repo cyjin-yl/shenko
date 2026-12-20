@@ -167,6 +167,9 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     // quarantine facts. Additive: originals stay in inbox_events and a rule
     // can be disabled or its quarantined events released without deletion.
     conn.execute_batch(crate::message_filter::SCHEMA)?;
+    // Installation-local non-destructive archival of pending inbox backlog
+    // belonging to unwired external channel adapters. Additive, own table only.
+    conn.execute_batch(crate::inbox_archive::SCHEMA)?;
     // Evidence-based forgetting (SPEC §51.7): append-only evidence and
     // receipt records plus the local deduplication key. Additive, own tables
     // only; the durable deletion tombstone uses the replicated

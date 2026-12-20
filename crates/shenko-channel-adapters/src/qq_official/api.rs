@@ -136,6 +136,35 @@ pub fn message_verdict(action: ChannelAction, status: u16, body: &Value) -> Mess
     }
 }
 
+/// Deterministically re-evaluate a previously sealed inconclusive QQ Official
+/// send response under the current platform verdict rules.
+///
+/// Returns `Some(ChannelReceipt)` **only** when the current verdict proves an
+/// explicit pre-delivery platform refusal (`MessageVerdict::Refused`). Every
+/// uncertain, malformed, non-send, message-id-bearing or accepted-looking
+/// response returns `None` so an uncertain external effect is never fabricated
+/// into a failure or silently promoted to delivery.
+pub fn reevaluate_unknown_send_refusal(
+    action: ChannelAction,
+    response: &UnknownChannelResponse,
+    observed_at: chrono::DateTime<chrono::Utc>,
+) -> Option<ChannelReceipt> {
+    if action != ChannelAction::Send || response.provider_message_id.is_some() {
+        return None;
+    }
+    match message_verdict(ChannelAction::Send, response.http_status, &response.raw) {
+        MessageVerdict::Refused(code) => Some(ChannelReceipt {
+            status: response.http_status.to_string(),
+            retcode: code,
+            accepted: false,
+            provider_message_id: None,
+            raw: response.raw.clone(),
+            observed_at,
+        }),
+        MessageVerdict::Accepted { .. } | MessageVerdict::Unknown(_) => None,
+    }
+}
+
 fn message_receipt(
     action: ChannelAction,
     answer: PlatformAnswer,
@@ -634,4 +663,89 @@ pub fn sha1_hex(bytes: &[u8]) -> String {
     use sha1::Digest as _;
     let digest = sha1::Sha1::digest(bytes);
     hex::encode(digest)
+}
+
+#[cfg(test)]
+mod reevaluate_tests {
+    use super::*;
+
+    #[test]
+    fn reevaluate_unknown_send_refusal_settles_only_conclusive_send_refusals() {
+        let observed_at = chrono::DateTime::parse_from_rfc3339("2026-12-19T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        // Historical QQ Official HTTP 400 carrying both err_code=40022001 and legacy code=11263.
+        let legacy_400 = UnknownChannelResponse {
+            http_status: 400,
+            provider_message_id: None,
+            raw: json!({
+                "code": 11263,
+                "err_code": 40022001,
+                "message": "channel does not exist",
+                "trace_id": "trace-400"
+            }),
+        };
+        let refusal = reevaluate_unknown_send_refusal(ChannelAction::Send, &legacy_400, observed_at)
+            .expect("legacy HTTP 400 40022001+11263 must deterministically re-evaluate to refusal");
+        assert_eq!(refusal.status, "400");
+        assert_eq!(refusal.retcode, 40022001);
+        assert!(!refusal.accepted);
+        assert_eq!(refusal.provider_message_id, None);
+        assert_eq!(refusal.raw, legacy_400.raw);
+        assert_eq!(refusal.observed_at, observed_at);
+
+        // Truly uncertain or non-send responses must NEVER become refusals.
+        let uncertain_cases = [
+            (
+                ChannelAction::Send,
+                UnknownChannelResponse {
+                    http_status: 500,
+                    provider_message_id: None,
+                    raw: json!({"err_code": 40022001, "message": "server error"}),
+                },
+            ),
+            (
+                ChannelAction::Send,
+                UnknownChannelResponse {
+                    http_status: 400,
+                    provider_message_id: None,
+                    raw: json!({}),
+                },
+            ),
+            (
+                ChannelAction::Send,
+                UnknownChannelResponse {
+                    http_status: 400,
+                    provider_message_id: None,
+                    raw: json!({"err_code": 304023, "message": "awaiting audit"}),
+                },
+            ),
+            (
+                ChannelAction::Send,
+                UnknownChannelResponse {
+                    http_status: 400,
+                    provider_message_id: Some("msg-1".into()),
+                    raw: json!({"err_code": 40022001, "code": 11263}),
+                },
+            ),
+            (
+                ChannelAction::Send,
+                UnknownChannelResponse {
+                    http_status: 200,
+                    provider_message_id: None,
+                    raw: json!({"id": "msg-2", "timestamp": "2026-12-19T10:00:00Z"}),
+                },
+            ),
+            (ChannelAction::Retract, legacy_400),
+        ];
+        for (action, response) in uncertain_cases {
+            assert!(
+                reevaluate_unknown_send_refusal(action, &response, observed_at).is_none(),
+                "must stay unknown for action={action:?} status={} body={}",
+                response.http_status,
+                response.raw
+            );
+        }
+    }
 }

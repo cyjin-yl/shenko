@@ -16,6 +16,73 @@ use crate::cli_tools::tool_command;
 use crate::runtime_bootstrap::{create_data_directory_async, open_installation_store};
 use crate::runtime_plugins::{install_native_definitions, spawn_media_services};
 
+pub(crate) fn reconcile_qq_unknown_cli(
+    data_dir: &std::path::Path,
+) -> Result<crate::runtime_publications::QqUnknownReconcileReport> {
+    crate::runtime_bootstrap::create_data_directory(data_dir)?;
+    let canonical = data_dir.canonicalize()?;
+    // Acquire the advisory directory lock before opening or mutating the store
+    // so offline reconciliation never races a live runtime owning this
+    // installation.
+    let _owner = crate::runtime_owner::RuntimeOwner::try_acquire(&canonical).with_context(|| {
+        format!(
+            "refusing --reconcile-qq-unknown while another Shenko runtime owns {}",
+            canonical.display()
+        )
+    })?;
+    let store = open_installation_store(&canonical)?;
+    let mut report =
+        crate::runtime_publications::reconcile_qq_official_unknown_receipts(&store)?;
+    if store.get_existing_agent_id()?.is_some() {
+        store.start_subject_dispatcher()?;
+        crate::runtime_publications::settle_reconciled_publications(&store)?;
+        report.intents_settled = true;
+    }
+    Ok(report)
+}
+
+pub(crate) fn archive_unwired_inbox_cli(
+    data_dir: &std::path::Path,
+    channels_config: Option<PathBuf>,
+    wired_source: Vec<String>,
+) -> Result<shenko_store::UnwiredChannelArchiveReport> {
+    anyhow::ensure!(
+        channels_config.is_some() || !wired_source.is_empty(),
+        "--archive-unwired-inbox requires --channels-config <path> and/or --wired-source <source> so active channels are never archived"
+    );
+    let mut wired = std::collections::BTreeSet::new();
+    if let Some(path) = channels_config {
+        let file = shenko_channel_adapters::AdapterConfigFile::load(&path)
+            .map_err(|error| anyhow::anyhow!(error))?;
+        for source in file.wired_sources() {
+            wired.insert(source.to_string());
+        }
+    }
+    for source in wired_source {
+        let trimmed = source.trim();
+        anyhow::ensure!(!trimmed.is_empty(), "--wired-source must not be empty");
+        anyhow::ensure!(
+            runtime_channels::KNOWN_EXTERNAL_CHANNEL_SOURCES.contains(&trimmed),
+            "unknown --wired-source `{trimmed}`; expected one of: {}",
+            runtime_channels::KNOWN_EXTERNAL_CHANNEL_SOURCES.join(", ")
+        );
+        wired.insert(trimmed.to_string());
+    }
+    crate::runtime_bootstrap::create_data_directory(data_dir)?;
+    let canonical = data_dir.canonicalize()?;
+    let _owner = crate::runtime_owner::RuntimeOwner::try_acquire(&canonical).with_context(|| {
+        format!(
+            "refusing --archive-unwired-inbox while another Shenko runtime owns {}",
+            canonical.display()
+        )
+    })?;
+    let store = open_installation_store(&canonical)?;
+    let agent_id = store
+        .get_existing_agent_id()?
+        .ok_or_else(|| anyhow::anyhow!("no instance yet; run `shenko start` first"))?;
+    runtime_channels::archive_unwired_channel_inbox(&store, agent_id, &wired)
+}
+
 pub(crate) fn configured_ssh_public_identity_output(command: &Command) -> Result<Option<String>> {
     let Command::SshPublicIdentity { installation, target } = command else { return Ok(None); };
     let observed = shenko_exec_ssh::NativeSshFileTargetConfig::inspect_public_identity(installation, target)?;
@@ -300,7 +367,14 @@ pub(crate) async fn dispatch(
             println!("Inference capacity: {:?}", model.capacity);
         }
 
-        Command::Check { retained_objects, gc_objects } => {
+        Command::Check {
+            retained_objects,
+            gc_objects,
+            reconcile_qq_unknown,
+            archive_unwired_inbox,
+            channels_config,
+            wired_source,
+        } => {
             if retained_objects {
                 // The pointer only chooses the physical database to audit. Its
                 // path is reported; this does not assert active authority or
@@ -320,6 +394,16 @@ pub(crate) async fn dispatch(
             if gc_objects {
                 let store = open_installation_store(&data_dir)?;
                 let report = store.reclaim_retired_objects(&shenko_store::ObjectGcPolicy::default())?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+            if reconcile_qq_unknown {
+                let report = reconcile_qq_unknown_cli(&data_dir)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+            if archive_unwired_inbox {
+                let report = archive_unwired_inbox_cli(&data_dir, channels_config, wired_source)?;
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
             }
