@@ -524,8 +524,9 @@ impl Store {
             "SELECT (SELECT COALESCE(MAX(updated_commit_seq),0) FROM tasks WHERE json_extract(data,'$.agent_id')=?1),
                     (SELECT COALESCE(MAX(updated_seq),0) FROM subject_intents WHERE agent_id=?1),
                     (SELECT COALESCE(MAX(commit_seq),0) FROM task_results WHERE agent_id=?1),
-                    (SELECT COALESCE(MAX(e.rowid),0) FROM session_events e JOIN raw_sessions r USING(session_id)
-                     WHERE r.agent_id=?1 AND e.event_type='user'),
+                    (SELECT COALESCE(MAX((SELECT MAX(e.rowid) FROM session_events e
+                     WHERE e.session_id=r.session_id AND e.event_type='user')),0)
+                     FROM raw_sessions r WHERE r.agent_id=?1),
                     (SELECT COALESCE(MAX(e.updated_commit_seq),0) FROM evidence_receipts e JOIN subject_intents i
                      ON i.intent_id=e.operation_id WHERE i.agent_id=?1 AND i.kind='publication'),
                     (SELECT COALESCE(MAX(updated_commit_seq),0) FROM subject_branch_heads WHERE agent_id=?1)",
@@ -552,7 +553,7 @@ impl Store {
             let mut stmt = conn.prepare(
                 "SELECT t.task_id, t.data, t.created_at, json_extract(h.data,'$.subject_root_task_id'), \
                         i.kind, t.title, i.payload, i.state, i.result_ref, tr.data, \
-                        (SELECT COUNT(*) FROM operations o WHERE json_extract(o.data,'$.task_id')=t.task_id) \
+                        (SELECT COUNT(*) FROM operations o WHERE json_extract(o.data,'$.task_id')=+t.task_id) \
                  FROM tasks t \
                  LEFT JOIN subject_branch_heads h ON h.agent_id=json_extract(t.data,'$.agent_id') \
                  LEFT JOIN subject_intents i ON i.intent_id=t.task_id AND i.agent_id=json_extract(t.data,'$.agent_id') \
@@ -598,7 +599,7 @@ impl Store {
                 .query_row(
                     "SELECT t.task_id, t.data, t.created_at, json_extract(h.data,'$.subject_root_task_id'), \
                             i.kind, i.step_id, i.decision_ref, t.title, i.payload, i.state, i.result_ref, tr.data, \
-                            (SELECT COUNT(*) FROM operations o WHERE json_extract(o.data,'$.task_id')=t.task_id) \
+                            (SELECT COUNT(*) FROM operations o WHERE json_extract(o.data,'$.task_id')=+t.task_id) \
                      FROM tasks t \
                      LEFT JOIN subject_branch_heads h ON h.agent_id=json_extract(t.data,'$.agent_id') \
                      LEFT JOIN subject_intents i ON i.intent_id=t.task_id AND i.agent_id=json_extract(t.data,'$.agent_id') \
@@ -640,7 +641,7 @@ impl Store {
             let mut stmt = conn.prepare(
                 "SELECT t.task_id, t.data, t.created_at, json_extract(h.data,'$.subject_root_task_id'), \
                         i.kind, t.title, i.payload, i.state, i.result_ref, tr.data, \
-                        (SELECT COUNT(*) FROM operations o WHERE json_extract(o.data,'$.task_id')=t.task_id) \
+                        (SELECT COUNT(*) FROM operations o WHERE json_extract(o.data,'$.task_id')=+t.task_id) \
                  FROM tasks t \
                  LEFT JOIN subject_branch_heads h ON h.agent_id=json_extract(t.data,'$.agent_id') \
                  LEFT JOIN subject_intents i ON i.intent_id=t.task_id AND i.agent_id=json_extract(t.data,'$.agent_id') \
