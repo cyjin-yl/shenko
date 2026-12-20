@@ -514,9 +514,29 @@ fn move_split_retire_and_refused_destinations_keep_one_identity() -> Result<()> 
     assert_eq!(revisions[0].path, "topic/a.md");
     assert_eq!(revisions[1].path, "archive/a.md");
 
+    // Moving to a lexicographically later path lists the source removal before
+    // the destination addition; it must still resolve as one move without
+    // emitting an intermediate retirement revision.
+    std::fs::remove_file(fixture.repo().join("archive/a.md"))?;
+    fixture.write_worktree("topic/z.md", &renamed_bytes)?;
+    let receipt = fixture.subject_edit()?;
+    assert_eq!(receipt.op, "move");
+    assert_eq!(receipt.documents.len(), 1);
+    assert!(!receipt.documents[0].retired);
+    let moved_again = fixture
+        .documents
+        .read_current(fixture.agent, document_id.to_string().as_str())?
+        .context("the forward-moved document must stay live")?;
+    assert_eq!(moved_again.record.path, "topic/z.md");
+    assert!(!moved_again.record.retired);
+    assert_eq!(moved_again.record.revision, 3);
+    let revisions = fixture.documents.revisions(document_id)?;
+    assert_eq!(revisions.len(), 3, "forward move must add exactly one revision");
+    assert_eq!(revisions[2].path, "topic/z.md");
+
     // A split: neither part claims the source's identity, so the split is two
     // new documents and the source document is retired.
-    std::fs::remove_file(fixture.repo().join("archive/a.md"))?;
+    std::fs::remove_file(fixture.repo().join("topic/z.md"))?;
     fixture.write_worktree("archive/a-part-1.md", "# a part 1\n\n拆分出来的第一份\n".as_bytes())?;
     fixture.write_worktree("archive/a-part-2.md", "# a part 2\n\n拆分出来的第二份\n".as_bytes())?;
     let receipt = fixture.subject_edit()?;
@@ -530,16 +550,25 @@ fn move_split_retire_and_refused_destinations_keep_one_identity() -> Result<()> 
     assert!(parts.contains(&"archive/a-part-2.md".to_string()));
     // The source identity is retired: the default surface does not return it,
     // its bytes stay readable, and the parts are independent documents.
-    assert!(fixture.documents.read_current(fixture.agent, "archive/a.md")?.is_none());
+    assert!(fixture.documents.read_current(fixture.agent, "topic/z.md")?.is_none());
     let retired = fixture.documents.list(fixture.agent, true)?;
     assert!(retired.iter().any(|document| document.document_id == document_id && document.retired));
     let source_revisions = fixture.documents.revisions(document_id)?;
-    assert_eq!(source_revisions.len(), 2, "the source keeps its own history");
+    assert_eq!(source_revisions.len(), 3, "the source keeps its own history");
     let part_one = fixture
         .documents
         .read_current(fixture.agent, "archive/a-part-1.md")?
         .context("the first split part must be readable")?;
     assert_ne!(part_one.record.document_id, document_id, "a split creates new identities");
+    // Republishing identical bytes must neither fabricate an empty Git commit
+    // nor invent a duplicate revision row.
+    let head_before_noop = fixture.head()?;
+    let commits_before_noop = fixture.commit_count()?;
+    let unchanged_text = std::str::from_utf8(&part_one.body)?.to_string();
+    fixture.publish_change("revise", vec![Fixture::content("archive/a-part-1.md", &unchanged_text)])?;
+    assert_eq!(fixture.head()?, head_before_noop, "no-op publish must keep HEAD");
+    assert_eq!(fixture.commit_count()?, commits_before_noop, "no-op publish must not add a commit");
+    assert_eq!(fixture.documents.revisions(part_one.record.document_id)?.len(), 1);
     let part_two = fixture
         .documents
         .read_current(fixture.agent, "archive/a-part-2.md")?
