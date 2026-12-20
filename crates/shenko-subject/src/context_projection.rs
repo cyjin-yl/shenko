@@ -15,7 +15,8 @@ use shenko_types::{error::ShenkoError, ids::EntityId, object::Digest, task::Task
 use shenko_types::inbox::{InboxEvent, InboxEventKind};
 use crate::cognition_hooks::{CognitionDecisions, resolve_cognition};
 use crate::loop_runner::{
-    SubjectLoopState, SystemPrompt, append_step_context, stable_system_prompt_with_frame,
+    SubjectLoopState, SystemPrompt, append_step_context, scoped_rejected_input_limit,
+    stable_system_prompt_with_frame,
 };
 use crate::observability::LogSite;
 
@@ -78,15 +79,17 @@ pub fn input_model_caps(
 /// exceeds the heuristic estimate.
 struct StepInputCaps {
     /// Caps the projection and the policy window fit against: the admitted
-    /// model budget narrowed by the persistent rejected-input limit, when a
-    /// sealed rejection narrowed this step.
+    /// model budget narrowed by the endpoint-scoped persistent rejected-input
+    /// limit, when a sealed rejection narrowed this step on the same physical
+    /// model endpoint.
     caps: Option<ModelCaps>,
     /// The admitted model budget without the persistent limit. The
     /// calibrated charge is bounded by this alone.
     budget: Option<ModelCaps>,
-    /// The persistent rejected-input limit for this (branch, step), sealed
-    /// from the smallest complete estimate in the correction chain. Bounds
-    /// the complete estimate; `None` when no rejection narrowed this step.
+    /// The endpoint-scoped persistent rejected-input limit for this
+    /// (branch, step), sealed from the smallest complete estimate in the
+    /// correction chain. Bounds the complete estimate; `None` when no
+    /// rejection narrowed this step for the current physical model endpoint.
     persistent_limit: Option<u32>,
 }
 
@@ -96,7 +99,11 @@ fn step_input_caps(
     reserved: u32,
 ) -> Result<StepInputCaps, ShenkoError> {
     let budget = capabilities.and_then(|provider| input_model_caps(provider, reserved));
-    let Some(limit) = state.store.rejected_input_limit(&state.step)? else {
+    let Some(limit) = scoped_rejected_input_limit(
+        &state.store,
+        &state.step,
+        capabilities.map(|provider| &provider.binding),
+    )? else {
         return Ok(StepInputCaps { caps: budget.clone(), budget, persistent_limit: None });
     };
     let mut caps = budget.clone().ok_or_else(|| ShenkoError::conflict("replanning needs a known context limit"))?;

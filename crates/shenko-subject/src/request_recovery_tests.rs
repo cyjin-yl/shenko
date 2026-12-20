@@ -4227,3 +4227,811 @@ async fn frozen_image_rebind_rejects_serializer_revision_and_prepared_generation
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+fn seed_retired_context_reselection(
+    dir: &std::path::Path,
+    store: &Store,
+    step: &SubjectStep,
+    input_limit: u32,
+    input_plan_ref: Option<shenko_types::object::ObjectRef>,
+) {
+    let evidence = serde_json::json!({
+        "schema_version": 1,
+        "reason": "provider rejected pinned correction",
+        "step_id": EntityId::new(),
+        "next_step_id": step.step_id,
+        "input_plan_ref": input_plan_ref,
+        "prior_retry_reason_ref": null,
+        "requests": [],
+        "input_limit": input_limit,
+    });
+    let retry_reason_ref = store
+        .cas
+        .seal_object(
+            &serde_json::to_vec(&evidence).unwrap(),
+            "application/json",
+            "inference_recovery",
+            "SubjectContextReselection",
+            1,
+        )
+        .unwrap()
+        .object;
+    let mut retired = step.clone();
+    retired.step_id = EntityId::new();
+    retired.state = SubjectStepState::Retired;
+    retired.record_revision = RecordRevision(retired.record_revision.0 + 1);
+    retired.input_plan_ref = input_plan_ref;
+    retired.retry_reason_ref = Some(retry_reason_ref);
+    let conn = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+    conn.execute(
+        "INSERT INTO subject_steps (step_id, branch_id, step_no, state, record_revision, data, updated_commit_seq)
+         VALUES (?1, ?2, ?3, 'retired', ?4, ?5, 999)",
+        rusqlite::params![
+            retired.step_id.to_string(),
+            retired.branch_id.0.to_string(),
+            retired.step_no as i64,
+            retired.record_revision.0 as i64,
+            serde_json::to_string(&retired).unwrap(),
+        ],
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn rejected_correction_model_switch_lifts_input_limit_and_commits_once() -> anyhow::Result<()> {
+    run_rejected_correction_model_switch(false).await
+}
+
+#[tokio::test]
+async fn rejected_correction_model_switch_still_enforces_single_reselection_cap() -> anyhow::Result<()> {
+    run_rejected_correction_model_switch(true).await
+}
+
+async fn run_rejected_correction_model_switch(reject_on_model_b: bool) -> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    let event = message("first input");
+    // Fresh immutable input larger than model A's sealed rejected input_limit,
+    // reproducing the production lockout where the old model's input_limit
+    // leaves no room for the replanned step even with compaction installed.
+    let fresh = message(&"新".repeat(5_000));
+
+    // Model A (old 262k model) produces invalid control, then 400s the pinned correction.
+    let listener_a = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint_a = format!("http://{}", listener_a.local_addr()?);
+    let (tx_a, mut wires_a) = tokio::sync::mpsc::unbounded_channel();
+    let script_a = vec![
+        ("200 OK", chat_body("[end]\ninvalid continuation", &[])),
+        (
+            "400 Bad Request",
+            r#"{"error":{"message":"input exceeds model A context"}}"#.into(),
+        ),
+    ];
+    let server_a = tokio::spawn(serve(listener_a, "qwen4-35b-a3b-w8a16", script_a, tx_a));
+    let (broker_a, handle_a) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint_a.clone(), "qwen4-35b-a3b-w8a16".into()),
+        1,
+    )?;
+    let worker_a = tokio::spawn(broker_a.run());
+
+    let make_subject_a = |store: Arc<Store>| -> anyhow::Result<SubjectLoopState> {
+        let subject = state(store, agent)?
+            .with_broker(handle_a.clone())
+            .with_output_end_required(true)
+            .with_model_capabilities(Some(ProviderCapabilities {
+                binding: handle_a.binding().clone(),
+                max_context_tokens: Some(262_000),
+                vision: None,
+            }))
+            .with_max_tokens(None);
+        subject
+            .context_registry
+            .install(super::OfferedCapacityPolicy::new().0)
+            .unwrap();
+        Ok(subject)
+    };
+
+    let mut subject = make_subject_a(store.clone())?;
+    admit_web_event(&store, agent, "first", &event);
+    let cancel = CancellationToken::new();
+    assert!(
+        execute_step(1, std::slice::from_ref(&event), &mut subject, &cancel)
+            .await?
+            .is_none()
+    );
+    let _first = wires_a.recv().await.unwrap();
+    let err = execute_step(1, &[], &mut subject, &cancel).await.unwrap_err();
+    assert!(
+        matches!(err, shenko_types::error::ShenkoError::Protocol(ref p) if p.details["http_status"] == 400)
+    );
+    let _rejected = wires_a.recv().await.unwrap();
+    assert_eq!(subject.step.state, SubjectStepState::RetryPending);
+    let failed_step = subject.step.clone();
+    drop((subject, store));
+
+    // Reopen on Model A with the large fresh message: Model A atomically retires
+    // the rejected step into SubjectContextReselection (writing old input_limit),
+    // then refuses preparation of the replacement step because the immutable input
+    // exceeds Model A's sealed input_limit.
+    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+    admit_web_event(&store, agent, "fresh", &fresh);
+    let subject_a = make_subject_a(store.clone())?;
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        super::super::run_subject_loop(subject_a, cancel.clone()),
+    )
+    .await?
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("exhausts available context"),
+        "expected Model A to be locked out by its own rejected input_limit, got: {err}"
+    );
+    let (_, replanned_step) = store.load_subject(agent)?;
+    assert_eq!(replanned_step.state, SubjectStepState::Planned);
+    assert_ne!(replanned_step.step_id, failed_step.step_id);
+    let constraint = store
+        .rejected_input_constraint(&replanned_step)?
+        .expect("SubjectContextReselection must record RejectedInputConstraint");
+    assert_eq!(constraint.input_plan_ref, failed_step.input_plan_ref);
+    let old_input_limit = constraint.input_limit;
+
+    // Switch to Model B (400k model, different model ID on local endpoint).
+    let listener_b = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint_b = format!("http://{}", listener_b.local_addr()?);
+    let (tx_b, mut wires_b) = tokio::sync::mpsc::unbounded_channel();
+    let script_b = if reject_on_model_b {
+        vec![
+            ("200 OK", chat_body("[end]\ninvalid continuation", &[])),
+            (
+                "400 Bad Request",
+                r#"{"error":{"message":"model B rejected correction"}}"#.into(),
+            ),
+        ]
+    } else {
+        let dispositions = [event.event_id, fresh.event_id].map(|id| {
+            (
+                "dispose",
+                serde_json::json!({"event_id": id, "disposition": "acknowledged"}),
+            )
+        });
+        vec![("200 OK", chat_body("done on model B\n[end]", &dispositions))]
+    };
+    let server_b = tokio::spawn(serve(listener_b, "qwen4-35b-a3b-cyber", script_b, tx_b));
+    let (broker_b, handle_b) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint_b, "qwen4-35b-a3b-cyber".into()),
+        1,
+    )?;
+    let worker_b = tokio::spawn(broker_b.run());
+
+    // Endpoint-scoped check: Model A is still clamped; Model B is unlocked.
+    assert_eq!(
+        super::super::scoped_rejected_input_limit(&store, &replanned_step, Some(handle_a.binding()))?,
+        Some(old_input_limit)
+    );
+    assert_eq!(
+        super::super::scoped_rejected_input_limit(&store, &replanned_step, Some(handle_b.binding()))?,
+        None
+    );
+
+    let make_subject_b = |store: Arc<Store>| -> anyhow::Result<SubjectLoopState> {
+        let subject = state(store, agent)?
+            .with_broker(handle_b.clone())
+            .with_output_end_required(true)
+            .with_model_capabilities(Some(ProviderCapabilities {
+                binding: handle_b.binding().clone(),
+                max_context_tokens: Some(400_000),
+                vision: None,
+            }))
+            .with_max_tokens(None);
+        subject
+            .context_registry
+            .install(super::OfferedCapacityPolicy::new().0)
+            .unwrap();
+        Ok(subject)
+    };
+
+    let subject_b = make_subject_b(store.clone())?;
+    let mut task = tokio::spawn(super::super::run_subject_loop(subject_b, cancel.clone()));
+    if reject_on_model_b {
+        let error = tokio::time::timeout(Duration::from_secs(10), task)
+            .await??
+            .unwrap_err();
+        assert!(
+            matches!(error, shenko_types::error::ShenkoError::Protocol(ref p) if p.details["http_status"] == 400)
+        );
+        let first_b = wires_b.try_recv()?;
+        assert!(first_b.to_string().contains("first input"));
+        let correction_b = wires_b.try_recv()?;
+        assert!(correction_b.to_string().contains("CONTROL_PROTOCOL_INVALID"));
+        let (_, blocked) = store.load_subject(agent)?;
+        assert_eq!(blocked.state, SubjectStepState::RetryPending);
+        let sealed_b = super::super::frozen_input(&store, &blocked)?;
+        assert!(
+            sealed_b.context.estimated_input_tokens.unwrap() > old_input_limit,
+            "Model B must have lifted Model A's old input_limit={old_input_limit}"
+        );
+        assert!(sealed_b.context.correction_observation.is_some());
+        drop(store);
+
+        // Reopen on Model B: the once-per-(branch, step) reselection cap must
+        // still stop a second automatic reselection even after switching models.
+        let reopened = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+        let again = make_subject_b(reopened.clone())?;
+        let stop_err = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::super::run_subject_loop(again, cancel),
+        )
+        .await?
+        .unwrap_err();
+        assert!(
+            stop_err.to_string().contains("no further automatic reselection"),
+            "unexpected reopen error on Model B: {stop_err}"
+        );
+        assert_eq!(reopened.load_subject(agent)?.1.step_id, blocked.step_id);
+        assert_eq!(
+            reopened
+                .subject_request_attempts_for_step(agent, blocked.step_id)?
+                .len(),
+            1
+        );
+        assert!(wires_b.try_recv().is_err());
+        server_a.abort();
+        worker_a.abort();
+        server_b.abort();
+        worker_b.abort();
+        return Ok(());
+    }
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if store.load_subject(agent)?.0.committed_step_no >= 1 {
+                break;
+            }
+            tokio::select! {
+                _result = &mut task => anyhow::bail!("stopped before S1 on Model B: {_result:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {},
+            }
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    cancel.cancel();
+    task.await??;
+
+    let wire_b = wires_b.recv().await.unwrap().to_string();
+    assert!(wire_b.contains("first input") && wire_b.contains(&"新".repeat(64)));
+    let (head, next) = store.load_subject(agent)?;
+    assert_eq!(head.committed_step_no, 1);
+    let committed = store
+        .get_step(&head.branch_id, head.committed_step_id.unwrap())?
+        .unwrap();
+    let sealed_b = super::super::frozen_input(&store, &committed)?;
+    let estimate_b = sealed_b.context.estimated_input_tokens.unwrap();
+    assert!(
+        estimate_b > old_input_limit,
+        "Model B committed estimate ({estimate_b}) should exceed Model A's lifted input_limit ({old_input_limit})"
+    );
+    assert_eq!(store.rejected_input_limit(&next)?, None);
+    assert_eq!(
+        store.event_disposition_commit(agent, event.event_id)?,
+        Some(head.committed_at)
+    );
+    assert_eq!(
+        store.event_disposition_commit(agent, fresh.event_id)?,
+        Some(head.committed_at)
+    );
+
+    server_a.abort();
+    worker_a.abort();
+    server_b.abort();
+    worker_b.abort();
+    Ok(())
+}
+
+#[test]
+fn scoped_rejected_input_limit_fails_closed_when_binding_unresolvable() {
+    let model_a = LocalModelProvider::new(
+        "http://127.0.0.1:18080".into(),
+        "qwen4-35b-a3b-w8a16".into(),
+    )
+    .binding();
+    let model_b = LocalModelProvider::new(
+        "http://127.0.0.1:18080".into(),
+        "qwen4-35b-a3b-cyber".into(),
+    )
+    .binding();
+    let model_a_timeout = LocalModelProvider::new(
+        "http://127.0.0.1:18080".into(),
+        "qwen4-35b-a3b-w8a16".into(),
+    )
+    .with_request_timeout_ms(600_000)
+    .unwrap()
+    .binding();
+    let mut model_a_diff_rev = model_a.clone();
+    if let ProviderBinding::Local {
+        ref mut serializer_revision,
+        ..
+    } = model_a_diff_rev
+    {
+        *serializer_revision += 1;
+    }
+
+    // 1. Missing input_plan_ref in SubjectContextReselection -> fail closed.
+    {
+        let (dir, store, agent) = fixture();
+        let (_, step) = store.load_subject(agent).unwrap();
+        seed_retired_context_reselection(&dir, &store, &step, 89_441, None);
+        assert_eq!(
+            super::super::scoped_rejected_input_limit(&store, &step, Some(&model_b)).unwrap(),
+            Some(89_441)
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // 2. input_plan_ref present, but plan has provider_binding: null -> fail closed.
+    {
+        let (dir, store, agent) = fixture();
+        let (_, step) = store.load_subject(agent).unwrap();
+        let plan_ref = store
+            .cas
+            .seal_object(
+                br#"{"schema_version":18,"provider_binding":null}"#,
+                "application/json",
+                "input_plans",
+                "subject_step_input",
+                18,
+            )
+            .unwrap()
+            .object;
+        seed_retired_context_reselection(&dir, &store, &step, 89_441, Some(plan_ref));
+        assert_eq!(
+            super::super::scoped_rejected_input_limit(&store, &step, Some(&model_b)).unwrap(),
+            Some(89_441)
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // 3. input_plan_ref points to corrupt / unreadable plan bytes -> fail closed.
+    {
+        let (dir, store, agent) = fixture();
+        let (_, step) = store.load_subject(agent).unwrap();
+        let corrupt_plan_ref = store
+            .cas
+            .seal_object(
+                b"not-valid-json",
+                "application/json",
+                "input_plans",
+                "subject_step_input",
+                18,
+            )
+            .unwrap()
+            .object;
+        seed_retired_context_reselection(&dir, &store, &step, 89_441, Some(corrupt_plan_ref));
+        assert_eq!(
+            super::super::scoped_rejected_input_limit(&store, &step, Some(&model_b)).unwrap(),
+            Some(89_441)
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // 4. Valid provider_binding on rejected plan: None binding & same physical
+    //    endpoint keep limit; different model or serializer_revision lifts it.
+    {
+        let (dir, store, agent) = fixture();
+        let (_, step) = store.load_subject(agent).unwrap();
+        let plan_bytes = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 18,
+            "provider_binding": model_a,
+        }))
+        .unwrap();
+        let plan_ref = store
+            .cas
+            .seal_object(
+                &plan_bytes,
+                "application/json",
+                "input_plans",
+                "subject_step_input",
+                18,
+            )
+            .unwrap()
+            .object;
+        seed_retired_context_reselection(&dir, &store, &step, 89_441, Some(plan_ref));
+        assert_eq!(
+            super::super::scoped_rejected_input_limit(&store, &step, None).unwrap(),
+            Some(89_441)
+        );
+        assert_eq!(
+            super::super::scoped_rejected_input_limit(&store, &step, Some(&model_a)).unwrap(),
+            Some(89_441)
+        );
+        assert_eq!(
+            super::super::scoped_rejected_input_limit(&store, &step, Some(&model_a_timeout)).unwrap(),
+            Some(89_441)
+        );
+        assert_eq!(
+            super::super::scoped_rejected_input_limit(&store, &step, Some(&model_b)).unwrap(),
+            None
+        );
+        assert_eq!(
+            super::super::scoped_rejected_input_limit(&store, &step, Some(&model_a_diff_rev)).unwrap(),
+            None
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // 5. Cross-endpoint chain with an unreadable ancestor on the rejecting
+    //    endpoint must fail closed to constraint.input_limit.
+    {
+        let (dir, store, agent) = fixture();
+        let (_, step) = store.load_subject(agent).unwrap();
+        let corrupt_ancestor_ref = store
+            .cas
+            .seal_object(
+                b"corrupt-ancestor-json",
+                "application/json",
+                "input_plans",
+                "subject_step_input",
+                18,
+            )
+            .unwrap()
+            .object;
+        let child_bytes = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 18,
+            "provider_binding": model_b,
+            "context": {
+                "estimated_input_tokens": 120_000,
+                "correction_observation": {
+                    "parent_input_ref": corrupt_ancestor_ref,
+                }
+            }
+        }))
+        .unwrap();
+        let child_ref = store
+            .cas
+            .seal_object(
+                &child_bytes,
+                "application/json",
+                "input_plans",
+                "subject_step_input",
+                18,
+            )
+            .unwrap()
+            .object;
+        seed_retired_context_reselection(&dir, &store, &step, 49_999, Some(child_ref));
+        assert_eq!(
+            super::super::scoped_rejected_input_limit(&store, &step, Some(&model_b)).unwrap(),
+            Some(49_999)
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn reconciled_rebind_scopes_rejected_input_limit_to_physical_endpoint() -> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    let (_broker_a, handle_a) = Broker::with_local_provider(
+        LocalModelProvider::new(
+            "http://127.0.0.1:18080".into(),
+            "qwen4-35b-a3b-w8a16".into(),
+        ),
+        1,
+    )?;
+    let mut subject = state(store.clone(), agent)?
+        .with_broker(handle_a.clone())
+        .with_output_end_required(true)
+        .with_model_capabilities(Some(ProviderCapabilities {
+            binding: handle_a.binding().clone(),
+            max_context_tokens: Some(262_000),
+            vision: None,
+        }))
+        .with_max_tokens(None);
+    let attempt = arm(&mut subject).await;
+    store.mark_subject_request_dispatched(attempt.request_id)?;
+    assert!(
+        execute_step(1, &[], &mut subject, &CancellationToken::new())
+            .await?
+            .is_none()
+    );
+    assert_eq!(subject.step.state, SubjectStepState::RetryPending);
+    // Explicit operator reconciliation transitions DispatchLost -> OperatorReconciled,
+    // so step_retry_is_reconciled(&store, &reconciled_step) is true.
+    let reconciled_step = store.reconcile_subject_dispatch_debt(
+        agent,
+        "operator confirmed prior vLLM dispatch terminated",
+    )?;
+    assert_eq!(reconciled_step.state, SubjectStepState::RetryPending);
+    let sealed_input = super::super::frozen_input(&store, &reconciled_step)?;
+    let estimate = sealed_input.context.estimated_input_tokens.unwrap();
+    let tight_limit = estimate.saturating_sub(10).max(1);
+    assert!(estimate > tight_limit);
+
+    // Seed a SubjectContextReselection from Model A whose input_limit is below
+    // this reconciled step's complete estimate.
+    seed_retired_context_reselection(
+        &dir,
+        &store,
+        &reconciled_step,
+        tight_limit,
+        reconciled_step.input_plan_ref.clone(),
+    );
+
+    // 1. Same physical endpoint capability reseal (same binding, updated live
+    //    max_context_tokens) must still enforce tight_limit.
+    let mut same_caps_subject = state(store.clone(), agent)?
+        .with_broker(handle_a.clone())
+        .with_model_capabilities(Some(ProviderCapabilities {
+            binding: handle_a.binding().clone(),
+            max_context_tokens: Some(300_000),
+            vision: None,
+        }))
+        .with_max_tokens(None);
+    let err = execute_step(1, &[], &mut same_caps_subject, &CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("rebound input exceeds the persistent rejected-input limit"),
+        "same-endpoint capability reseal should still be bounded: {err}"
+    );
+
+    // 2. Same physical endpoint via non-endpoint binding diff (timeout-only
+    //    update, forcing the for_binding Err -> rebind branch) must still enforce
+    //    tight_limit.
+    let (_broker_a_timeout, handle_a_timeout) = Broker::with_local_provider(
+        LocalModelProvider::new(
+            "http://127.0.0.1:18080".into(),
+            "qwen4-35b-a3b-w8a16".into(),
+        )
+        .with_request_timeout_ms(600_000)?,
+        1,
+    )?;
+    let mut same_endpoint_rebind = state(store.clone(), agent)?
+        .with_broker(handle_a_timeout.clone())
+        .with_model_capabilities(Some(ProviderCapabilities {
+            binding: handle_a_timeout.binding().clone(),
+            max_context_tokens: Some(300_000),
+            vision: None,
+        }))
+        .with_max_tokens(None);
+    let err = execute_step(1, &[], &mut same_endpoint_rebind, &CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("rebound input exceeds the persistent rejected-input limit"),
+        "same-endpoint timeout rebind should still be bounded: {err}"
+    );
+
+    // 3. Cross physical endpoint rebind to Model B must lift Model A's
+    //    rejected input_limit, re-seal, dispatch, and commit S1.
+    let listener_b = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint_b = format!("http://{}", listener_b.local_addr()?);
+    let (tx_b, mut wires_b) = tokio::sync::mpsc::unbounded_channel();
+    let server_b = tokio::spawn(serve(
+        listener_b,
+        "qwen4-35b-a3b-cyber",
+        vec![("200 OK", chat_body("rebound on model B\n[end]", &[]))],
+        tx_b,
+    ));
+    let (broker_b, handle_b) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint_b, "qwen4-35b-a3b-cyber".into()),
+        1,
+    )?;
+    let worker_b = tokio::spawn(broker_b.run());
+
+    let mut cross_endpoint_subject = state(store.clone(), agent)?
+        .with_broker(handle_b.clone())
+        .with_model_capabilities(Some(ProviderCapabilities {
+            binding: handle_b.binding().clone(),
+            max_context_tokens: Some(400_000),
+            vision: None,
+        }))
+        .with_max_tokens(None);
+    execute_step(1, &[], &mut cross_endpoint_subject, &CancellationToken::new()).await?;
+    assert!(wires_b.try_recv().is_ok());
+    let (head, _) = store.load_subject(agent)?;
+    assert_eq!(head.committed_step_no, 1);
+
+    server_b.abort();
+    worker_b.abort();
+    drop(store);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_correction_cross_endpoint_chain_filters_limit_by_endpoint() -> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    let event = message("first input");
+    // Fresh input that exceeds Model A's smaller parent estimate (E_A - 1)
+    // while staying strictly below Model B's own rejected correction estimate (E_B - 1).
+    let fresh = message(&"新".repeat(2_000));
+
+    // Model A succeeds with a large invalid control output so the pinned
+    // correction estimate (E_B) is significantly larger than Model A's original
+    // estimate (E_A).
+    let listener_a = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint_a = format!("http://{}", listener_a.local_addr()?);
+    let (tx_a, mut wires_a) = tokio::sync::mpsc::unbounded_channel();
+    let long_invalid = format!("[end]\n{}", "错".repeat(5_000));
+    let server_a = tokio::spawn(serve(
+        listener_a,
+        "qwen4-35b-a3b-w8a16",
+        vec![("200 OK", chat_body(&long_invalid, &[]))],
+        tx_a,
+    ));
+    let (broker_a, handle_a) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint_a, "qwen4-35b-a3b-w8a16".into()),
+        1,
+    )?;
+    let worker_a = tokio::spawn(broker_a.run());
+
+    let mut subject_a = state(store.clone(), agent)?
+        .with_broker(handle_a.clone())
+        .with_output_end_required(true)
+        .with_model_capabilities(Some(ProviderCapabilities {
+            binding: handle_a.binding().clone(),
+            max_context_tokens: Some(262_000),
+            vision: None,
+        }))
+        .with_max_tokens(None);
+    subject_a
+        .context_registry
+        .install(super::OfferedCapacityPolicy::new().0)
+        .unwrap();
+    admit_web_event(&store, agent, "first", &event);
+
+    let cancel = CancellationToken::new();
+    let original_step_id = subject_a.step.step_id;
+    assert!(
+        execute_step(1, std::slice::from_ref(&event), &mut subject_a, &cancel)
+            .await?
+            .is_none()
+    );
+    let _wire_a = wires_a.recv().await.unwrap();
+    let parent_step = store.get_step(&subject_a.head.branch_id, original_step_id)?.unwrap();
+    let parent_input = super::super::frozen_input(&store, &parent_step)?;
+    let estimate_a = parent_input.context.estimated_input_tokens.unwrap();
+
+    // Seal & arm the pinned correction on Model A, then interrupt & reconcile
+    // it so the next execution rebinds the pinned correction onto Model B
+    // (creating a real A -> B correction chain).
+    let attempt = arm(&mut subject_a).await;
+    store.mark_subject_request_dispatched(attempt.request_id)?;
+    assert!(
+        execute_step(1, &[], &mut subject_a, &cancel)
+            .await?
+            .is_none()
+    );
+    assert_eq!(subject_a.step.state, SubjectStepState::RetryPending);
+    let reconciled = store.reconcile_subject_dispatch_debt(
+        agent,
+        "operator confirmed model A correction terminated before switching to model B",
+    )?;
+    assert_eq!(reconciled.state, SubjectStepState::RetryPending);
+    drop(subject_a);
+
+    // Model B receives the rebound correction (estimate_b > estimate_a) and
+    // rejects it with HTTP 400, then accepts the replanned step on Model B.
+    let listener_b = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint_b = format!("http://{}", listener_b.local_addr()?);
+    let (tx_b, mut wires_b) = tokio::sync::mpsc::unbounded_channel();
+    let dispositions = [event.event_id, fresh.event_id].map(|id| {
+        (
+            "dispose",
+            serde_json::json!({"event_id": id, "disposition": "acknowledged"}),
+        )
+    });
+    let server_b = tokio::spawn(serve(
+        listener_b,
+        "qwen4-35b-a3b-cyber",
+        vec![
+            (
+                "400 Bad Request",
+                r#"{"error":{"message":"model B rejected rebound correction"}}"#.into(),
+            ),
+            ("200 OK", chat_body("committed on model B\n[end]", &dispositions)),
+        ],
+        tx_b,
+    ));
+    let (broker_b, handle_b) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint_b, "qwen4-35b-a3b-cyber".into()),
+        1,
+    )?;
+    let worker_b = tokio::spawn(broker_b.run());
+
+    let make_subject_b = |store: Arc<Store>| -> anyhow::Result<SubjectLoopState> {
+        let subject = state(store, agent)?
+            .with_broker(handle_b.clone())
+            .with_output_end_required(true)
+            .with_model_capabilities(Some(ProviderCapabilities {
+                binding: handle_b.binding().clone(),
+                max_context_tokens: Some(400_000),
+                vision: None,
+            }))
+            .with_max_tokens(None);
+        subject
+            .context_registry
+            .install(super::OfferedCapacityPolicy::new().0)
+            .unwrap();
+        Ok(subject)
+    };
+
+    let mut subject_b = make_subject_b(store.clone())?;
+    let err = execute_step(1, &[], &mut subject_b, &cancel).await.unwrap_err();
+    assert!(
+        matches!(err, shenko_types::error::ShenkoError::Protocol(ref p) if p.details["http_status"] == 400)
+    );
+    let _rejected_b = wires_b.recv().await.unwrap();
+    let rejected_step_b = subject_b.step.clone();
+    let sealed_b_rejected = super::super::frozen_input(&store, &rejected_step_b)?;
+    let estimate_b = sealed_b_rejected.context.estimated_input_tokens.unwrap();
+    assert!(
+        estimate_b > estimate_a + 3_000,
+        "expected rebound correction on Model B ({estimate_b}) to exceed Model A parent ({estimate_a})"
+    );
+    drop((subject_b, store));
+
+    // Reopen on Model B with the fresh input: Model B triggers
+    // SubjectContextReselection (whose raw store input_limit is estimate_a - 1),
+    // but scoped_rejected_input_limit filters the chain by endpoint B so B is
+    // constrained by estimate_b - 1 (not A's estimate_a - 1) and commits S1.
+    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+    admit_web_event(&store, agent, "fresh", &fresh);
+    let subject_b = make_subject_b(store.clone())?;
+    let mut task = tokio::spawn(super::super::run_subject_loop(subject_b, cancel.clone()));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if store.load_subject(agent)?.0.committed_step_no >= 1 {
+                break;
+            }
+            tokio::select! {
+                _result = &mut task => anyhow::bail!("Model B stopped before S1: {_result:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {},
+            }
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    cancel.cancel();
+    task.await??;
+
+    let _wire_b_committed = wires_b.recv().await.unwrap();
+    let (head, _) = store.load_subject(agent)?;
+    assert_eq!(head.committed_step_no, 1);
+    let committed = store
+        .get_step(&head.branch_id, head.committed_step_id.unwrap())?
+        .unwrap();
+    // Raw store constraint still holds the cross-chain minimum (estimate_a - 1),
+    // while endpoint-scoped lookup for Model B returns estimate_b - 1 and for
+    // Model A (non-rejecting endpoint) returns None.
+    assert_eq!(store.rejected_input_limit(&committed)?, Some(estimate_a - 1));
+    assert_eq!(
+        super::super::scoped_rejected_input_limit(&store, &committed, Some(handle_b.binding()))?,
+        Some(estimate_b - 1)
+    );
+    assert_eq!(
+        super::super::scoped_rejected_input_limit(&store, &committed, Some(handle_a.binding()))?,
+        None
+    );
+    let committed_input = super::super::frozen_input(&store, &committed)?;
+    let committed_estimate = committed_input.context.estimated_input_tokens.unwrap();
+    assert!(
+        committed_estimate >= estimate_a && committed_estimate < estimate_b,
+        "Model B committed estimate ({committed_estimate}) must exceed Model A's limit ({}) while respecting Model B's limit ({})",
+        estimate_a - 1,
+        estimate_b - 1
+    );
+
+    server_a.abort();
+    worker_a.abort();
+    server_b.abort();
+    worker_b.abort();
+    drop(store);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
