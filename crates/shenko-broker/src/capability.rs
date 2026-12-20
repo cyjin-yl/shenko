@@ -933,18 +933,20 @@ fn idle_request_samples(document: &serde_json::Value, model: &str) -> Option<Vec
     let mut samples = Vec::new();
     for line in probe_body_lines(document) {
         let line = line.trim();
-        let (name, labels) = metric_line(line)?;
+        let (name, labels, tail) = metric_sample(line)?;
         let bit = match name { RUNNING_REQUESTS => 1u8, WAITING_REQUESTS => 2, _ => continue };
-        // The sample value follows the label set; on an unlabelled gauge —
-        // one engine-wide figure — it follows the metric name.
-        let value = match line.find('}') {
-            Some(close) => line[close + 1..].trim(),
-            None => line[name.len()..].trim(),
-        };
+        let mut fields = tail.split_whitespace();
+        let sample = fields.next()?.parse::<f64>().ok()?;
+        if let Some(timestamp) = fields.next() {
+            timestamp.parse::<i64>().ok()?;
+        }
+        if fields.next().is_some() {
+            return None;
+        }
         let label = |key: &str| labels.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
         if let Some(labeled) = label("model_name") && labeled != model { continue; }
         let seen = engines.entry(label("engine").unwrap_or("")).or_insert(0u8);
-        if *seen & bit != 0 || value.parse::<f64>().ok()? != 0.0 { return None; }
+        if *seen & bit != 0 || sample != 0.0 { return None; }
         *seen |= bit;
         samples.push(line.to_owned());
     }
@@ -1102,23 +1104,46 @@ fn prometheus_kv_figure(document: &serde_json::Value) -> Option<ObservedKvCapaci
 ///
 /// A line that does not parse is skipped: a partially understood metrics
 /// document leaves the pool unknown rather than guessed.
-fn metric_line(line: &str) -> Option<(&str, Vec<(&str, &str)>)> {
-    let (name, rest) = match line.find('{') {
-        Some(index) => (&line[..index], Some(&line[index + 1..])),
+fn unquoted_closing_brace(text: &str) -> Option<usize> {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, character) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '}' if !in_quotes => return Some(index),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn metric_sample(line: &str) -> Option<(&str, Vec<(&str, &str)>, &str)> {
+    let (name, labels, tail) = match line.find('{') {
+        Some(index) => {
+            let name = &line[..index];
+            let rest = &line[index + 1..];
+            let close = unquoted_closing_brace(rest)?;
+            let labels = split_labels(&rest[..close])?;
+            (name, labels, rest[close + 1..].trim())
+        }
         None => {
             let end = line.find(char::is_whitespace).unwrap_or(line.len());
-            (&line[..end], None)
+            (&line[..end], Vec::new(), line[end..].trim())
         }
     };
     if name.is_empty() {
         return None;
     }
-    let mut labels = Vec::new();
-    if let Some(rest) = rest {
-        let close = rest.find('}')?;
-        labels = split_labels(&rest[..close])?;
-    }
-    Some((name, labels))
+    Some((name, labels, tail))
+}
+
+fn metric_line(line: &str) -> Option<(&str, Vec<(&str, &str)>)> {
+    metric_sample(line).map(|(name, labels, _)| (name, labels))
 }
 
 /// Split a Prometheus label set into its key/value pairs.
@@ -1158,7 +1183,8 @@ fn split_labels(text: &str) -> Option<Vec<(&str, &str)>> {
         rest = tail[close + 1..].trim_start();
         rest = match rest.strip_prefix(',') {
             Some(rest) => rest.trim_start(),
-            None => break,
+            None if rest.is_empty() => break,
+            None => return None,
         };
     }
     Some(labels)
@@ -1419,6 +1445,18 @@ mod tests {
             &waiting(Some("other"), Some("0"), "0"),
         ]);
         assert!(idle_request_samples(&document, "fixture").is_some());
+        // Optional Prometheus sample timestamps and `}` inside quoted labels
+        // must parse cleanly without stranding unknown compute occupancy.
+        let timestamped_and_braced = self::document(&[
+            &gauge(Some("fixture}v2"), Some("0"), "0.0 1734567890123"),
+            &waiting(Some("fixture}v2"), Some("0"), "0 1734567890123"),
+        ]);
+        assert!(idle_request_samples(&timestamped_and_braced, "fixture}v2").is_some());
+        let malformed_tail = self::document(&[
+            &gauge(Some("fixture"), Some("0"), "0.0 1734567890123 extra"),
+            &waiting(Some("fixture"), Some("0"), "0"),
+        ]);
+        assert!(idle_request_samples(&malformed_tail, "fixture").is_none());
     }
 
     /// An engine-scoped gauge counts the whole engine replica: its paired

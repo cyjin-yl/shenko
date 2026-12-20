@@ -179,22 +179,16 @@ impl GitKnowledgeStore {
     fn sync_entry_locked(&self, entry: &MemoryEntry) -> Result<(String, String)> {
         let path = self.entry_path(entry);
         let body = render_entry(entry);
-        let absolute = self.root.join(&path);
-        if let Some(parent) = absolute.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        let pinned = crate::pinned::PinnedParent::open(&self.root, Path::new(&path), true)
+            .with_context(|| format!("pin parent directory for memory projection {path}"))?
+            .ok_or_else(|| anyhow::anyhow!("missing parent directory for memory projection {path}"))?;
         // This is a projection of committed memory, not an import channel.
         // Preserve a divergent working/index candidate instead of silently
         // overwriting it. An exact candidate may be a previous interrupted
         // projection; retrying those same bytes is safe.
-        let existing = match std::fs::symlink_metadata(&absolute) {
-            Ok(metadata) => {
-                ensure!(metadata.is_file(), "memory projection is not a regular file: {path}");
-                Some(std::fs::read(&absolute)?)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        };
+        let existing = pinned
+            .read_regular()
+            .with_context(|| format!("memory projection is not a regular file: {path}"))?;
         let indexed = self.run_git(&["ls-files", "--stage", "--", &path])?;
         let indexed = if indexed.is_empty() {
             None
@@ -216,7 +210,7 @@ impl GitKnowledgeStore {
         };
         ensure!(safe, "memory projection conflict at {path}: divergent working or staged candidate retained");
         if !unchanged {
-            std::fs::write(&absolute, &body)?;
+            pinned.write_staged(body.as_bytes())?;
         }
         self.run_git(&["add", "--", &path])?;
         let status = self.run_git(&["status", "--porcelain", "--", &path])?;
@@ -302,13 +296,12 @@ impl GitKnowledgeStore {
             "key_handle": key_handle.unwrap_or(""),
         });
         let name = format!("objects/{}.json", object.digest.0.replace(':', "-"));
-        let absolute = self.root.join(&name);
-        if let Some(parent) = absolute.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        let pinned = crate::pinned::PinnedParent::open(&self.root, Path::new(&name), true)
+            .with_context(|| format!("pin parent directory for object pointer {name}"))?
+            .ok_or_else(|| anyhow::anyhow!("missing parent directory for object pointer {name}"))?;
         let body = serde_json::to_string_pretty(&pointer)?;
-        if std::fs::read_to_string(&absolute).ok().as_deref() != Some(body.as_str()) {
-            std::fs::write(&absolute, &body)?;
+        if pinned.read_regular()?.as_deref() != Some(body.as_bytes()) {
+            pinned.write_staged(body.as_bytes())?;
         }
         Ok(name)
     }
@@ -382,33 +375,58 @@ impl GitKnowledgeStore {
         changes: &[DocumentTreeChange<'_>],
         message: &str,
     ) -> Result<Option<String>> {
+        struct TempIndex(PathBuf);
+        impl Drop for TempIndex {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
         if changes.is_empty() {
             return Ok(None);
         }
         let head = self.head_or_empty()?;
-        let index = std::env::temp_dir().join(format!("shenko-doc-index-{}", EntityId::new()));
-        let _ = std::fs::remove_file(&index);
-        let staged = self.stage_tree_changes(&index, changes, &head)?;
+        if head.is_empty() && changes.iter().all(|change| change.bytes.is_none()) {
+            return Ok(None);
+        }
+        let index = TempIndex(std::env::temp_dir().join(format!(
+            "shenko-doc-index-{}",
+            EntityId::new()
+        )));
+        let _ = std::fs::remove_file(&index.0);
+        let staged = self.stage_tree_changes(&index.0, changes, &head)?;
         let committed = if staged.is_empty() {
-            head.clone()
+            head
         } else {
-            let tree = self.run_git_indexed(&index, &["write-tree"])?.trim().to_string();
-            let mut args: Vec<&str> = vec!["commit-tree", &tree];
-            if !head.is_empty() {
-                args.extend(["-p", &head]);
+            let tree = self.run_git_indexed(&index.0, &["write-tree"])?.trim().to_string();
+            let head_tree = (!head.is_empty())
+                .then(|| {
+                    self.run_git_command(&[
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        &format!("{head}^{{tree}}"),
+                    ])
+                })
+                .transpose()?;
+            if head_tree.as_deref().map(str::trim) == Some(tree.as_str()) {
+                head
+            } else {
+                let mut args: Vec<&str> = vec!["commit-tree", &tree];
+                if !head.is_empty() {
+                    args.extend(["-p", &head]);
+                }
+                args.extend(["-m", message]);
+                let commit = self.run_git_command(&args)?.trim().to_string();
+                ensure!(!commit.is_empty(), "memory document commit-tree produced no commit");
+                self.move_head(&commit)?;
+                commit
             }
-            args.extend(["-m", message]);
-            let commit = self.run_git_command(&args)?.trim().to_string();
-            ensure!(!commit.is_empty(), "memory document commit-tree produced no commit");
-            self.move_head(&commit)?;
-            commit
         };
         // The public index follows the commit for exactly these paths, so the
         // repository reports no divergence this publication did not write.
         if !staged.is_empty() {
             self.heal_published_index(changes)?;
         }
-        let _ = std::fs::remove_file(&index);
         Ok(Some(committed))
     }
 
@@ -710,15 +728,18 @@ mod tests {
     /// A/B rebuild refuses in the B slot (AB-07).
     #[test]
     fn open_leaves_no_executable_hook_samples() {
-        let root=native_root("hooks");
-        let knowledge=root.join("knowledge");
-        GitKnowledgeStore::open(knowledge.clone()).unwrap();
-        let hooks=knowledge.join(".git").join("hooks");
-        let seeded:Vec<String>=std::fs::read_dir(&hooks).map(|entries|entries
-            .filter_map(|entry|entry.ok())
-            .map(|entry|entry.file_name().to_string_lossy().into_owned())
-            .collect()).unwrap_or_default();
-        assert!(seeded.is_empty(),"git init seeded hook samples: {seeded:?}");
+        let root = native_root("hooks");
+        let knowledge = root.join("knowledge");
+        let store = GitKnowledgeStore::open(knowledge.clone()).unwrap();
+        assert!(!knowledge.join(".git").exists(), "worktree must not embed .git");
+        let hooks = store.git_dir().join("hooks");
+        assert!(hooks.is_dir(), "relocated git_dir must contain its empty hooks directory");
+        let seeded: Vec<String> = std::fs::read_dir(&hooks)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(seeded.is_empty(), "git init seeded hook samples: {seeded:?}");
     }
 
     #[test]
@@ -788,6 +809,26 @@ mod tests {
             [other.entry_id.to_string()])?;
         assert_eq!(git.sync_pending(&store, agent)?, 1);
         assert!(store.pending_memory_git_page(agent, None, 10)?.is_empty());
+
+        #[cfg(unix)]
+        {
+            let outside = root.join("outside-target");
+            std::fs::create_dir_all(&outside)?;
+            std::os::unix::fs::symlink(&outside, git.root.join("objects"))?;
+            let object = shenko_types::object::ObjectRef {
+                digest: shenko_types::object::Digest::blake3(b"attachment"),
+                bytes: 10,
+                store_namespace: "cas".to_string(),
+            };
+            assert!(
+                git.record_pointer(&object, None).is_err(),
+                "record_pointer must refuse a symlinked objects directory"
+            );
+            assert!(
+                std::fs::read_dir(&outside)?.next().is_none(),
+                "symlinked objects directory must not receive writes"
+            );
+        }
         Ok(())
     }
 

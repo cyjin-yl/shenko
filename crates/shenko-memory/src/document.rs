@@ -313,9 +313,6 @@ impl MemoryDocumentStore {
                     .ok_or_else(|| {
                         anyhow!("document retirement names no current document: {}", change.path)
                     })?;
-                // A path this same change set republishes under the same
-                // identity is vacated by a move, not retired by a forget.
-                let moved = identities.contains(&record.document_id);
                 resolved.push(shenko_store::MemoryDocumentResolvedChange {
                     path: change.path.clone(),
                     document_id: record.document_id.to_string(),
@@ -324,7 +321,7 @@ impl MemoryDocumentStore {
                     base_path: None,
                     base_occupant: Some(record.document_id.to_string()),
                     content_digest: None,
-                    retires: !moved,
+                    retires: true,
                 });
                 continue;
             };
@@ -414,6 +411,17 @@ impl MemoryDocumentStore {
                 content_digest: Some(final_digest),
                 retires: change.retired,
             });
+        }
+        // A path vacated by a move is only distinguishable from a retirement
+        // after every addition in the change set has claimed its identity,
+        // regardless of whether the removal appeared before or after the new
+        // destination path.
+        let claimed: std::collections::HashSet<String> =
+            identities.iter().map(std::string::ToString::to_string).collect();
+        for item in &mut resolved {
+            if item.content_digest.is_none() {
+                item.retires = !claimed.contains(&item.document_id);
+            }
         }
         Ok(resolved)
     }

@@ -79,6 +79,25 @@ impl PinnedParent {
         Ok(Some(bytes))
     }
 
+    /// Read a regular file at this pinned path, returning `None` only when
+    /// absent and rejecting a symlink or non-regular entry without following it.
+    pub(crate) fn read_regular(&self) -> io::Result<Option<Vec<u8>>> {
+        let mut file = match self.open_child(&self.name, libc::O_RDONLY | libc::O_NOFOLLOW) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "memory path is not a regular file",
+            ));
+        }
+        let mut bytes = Vec::new();
+        io::Read::read_to_end(&mut file, &mut bytes)?;
+        Ok(Some(bytes))
+    }
+
     /// Replace the path with `bytes` through one staging rename. The staging
     /// name belongs to this surface alone: a file left there by an interrupted
     /// publication is removed first, so a crash never blocks the next one, and

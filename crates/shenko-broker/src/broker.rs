@@ -1268,7 +1268,22 @@ impl Broker {
     /// 或缓慢的引擎不得拖慢其他域的提交、结算与停止处理；采样沿通道送回，按与
     /// 原来逐字相同的再校验结算。每个域的欠账都按自己的域探测：一个没人排队的
     /// 失败域也不该挡住其他域的准入与释放（docs/specs/inference.md 的隔离要求）。
-    async fn observe_blocked_compute(&self) {
+    async fn observe_blocked_compute(
+        &self,
+        workers: &tokio_util::task::TaskTracker,
+        in_flight: &Arc<Mutex<std::collections::HashSet<(String, String)>>>,
+    ) {
+        struct IdleProbeFlight {
+            in_flight: Arc<Mutex<std::collections::HashSet<(String, String)>>>,
+            key: (String, String),
+        }
+        impl Drop for IdleProbeFlight {
+            fn drop(&mut self) {
+                if let Ok(mut active) = self.in_flight.lock() {
+                    active.remove(&self.key);
+                }
+            }
+        }
         let pending = {
             let Ok(accounting) = self.accounting.lock() else { return };
             let Ok(sources) = self.recovery_sources.lock() else { return };
@@ -1276,7 +1291,8 @@ impl Broker {
                 .filter_map(|(id, _)| sources.get(id).map(|s| (*id, s.clone()))).collect::<Vec<_>>()
         };
         // One probe per distinct endpoint/model, so a shared engine behind many
-        // debts is read once per check, never once per debt.
+        // debts is read once per check, never once per debt, and a slow probe
+        // does not overlap with the next periodic check.
         let mut groups: IdleProbeGroups = HashMap::new();
         for (id, source) in pending {
             let original = source.binding();
@@ -1285,11 +1301,29 @@ impl Broker {
             let key = (runtime.profile().endpoint_origin.clone(), original.model().to_owned());
             groups.entry(key).or_insert_with(|| (runtime, Vec::new())).1.push((id, source));
         }
-        for ((_, model), (runtime, debts)) in groups {
+        for (key, (runtime, debts)) in groups {
+            let flight = {
+                let Ok(mut active) = in_flight.lock() else { return };
+                if !active.insert(key.clone()) {
+                    continue;
+                }
+                IdleProbeFlight {
+                    in_flight: Arc::clone(in_flight),
+                    key: key.clone(),
+                }
+            };
+            let (_, model) = key;
             let sample_tx = self.idle_samples.clone();
-            tokio::spawn(async move {
-                let observed = tokio::time::timeout(std::time::Duration::from_secs(3),
-                    runtime.idle_compute_evidence(&model)).await.ok().flatten();
+            let stop = self.stop.clone();
+            workers.spawn(async move {
+                let _flight = flight;
+                let observed = tokio::select! {
+                    _ = stop.cancelled() => None,
+                    outcome = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        runtime.idle_compute_evidence(&model),
+                    ) => outcome.ok().flatten(),
+                };
                 if let Some(samples) = observed {
                     for (request_id, source) in debts {
                         let _ = sample_tx.send(IdleObservation { request_id, source, samples: samples.clone() });
@@ -1324,6 +1358,7 @@ impl Broker {
         let mut inflight = 0_u64;
         let mut prefer_input = false;
         let workers = tokio_util::task::TaskTracker::new();
+        let in_flight_idle_probes = Arc::new(Mutex::new(std::collections::HashSet::new()));
         let mut stopping = false;
         let mut next_compute_check = tokio::time::Instant::now();
         enum Event {
@@ -1445,7 +1480,7 @@ impl Broker {
             // Unknown debt is repaid only by real evidence; the idle-evidence
             // probe must not depend on queued work, because the retained
             // charge itself blocks the domain's next admission.
-            let needs_compute_check = self.accounting.lock().is_ok_and(|accounting|
+            let needs_compute_check = !stopping && self.accounting.lock().is_ok_and(|accounting|
                 accounting.values().any(|entry| matches!(entry.charge, RequestCharge::Unknown(_))));
             let event = if prefer_input {
                 tokio::select! {
@@ -1495,7 +1530,7 @@ impl Broker {
                     }
                 }
                 Event::CheckUnknownCompute => {
-                    self.observe_blocked_compute().await;
+                    self.observe_blocked_compute(&workers, &in_flight_idle_probes).await;
                     next_compute_check = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
                 }
                 Event::AccountingChanged => {}
