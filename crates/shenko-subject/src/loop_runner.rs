@@ -246,9 +246,12 @@ pub(crate) fn same_physical_model_endpoint(
 }
 
 /// Scope a sealed `SubjectContextReselection.input_limit` to the physical model
-/// endpoint that actually rejected the input. Fails closed (conservatively
-/// retaining `input_limit`) whenever the current binding or the rejected plan's
-/// `provider_binding` is absent or unreadable.
+/// endpoint that actually rejected the input. When the rejected correction's
+/// ancestor chain spans multiple physical endpoints, only sealed estimates from
+/// the rejecting endpoint bound subsequent attempts on that endpoint; switching
+/// to another physical endpoint lifts the limit altogether. Fails closed
+/// (conservatively retaining `constraint.input_limit`) whenever the current
+/// binding or any required plan metadata in the chain is absent or unreadable.
 pub(crate) fn scoped_rejected_input_limit(
     store: &shenko_store::store::Store,
     step: &SubjectStep,
@@ -260,15 +263,32 @@ pub(crate) fn scoped_rejected_input_limit(
     let Some(current_binding) = current_binding else {
         return Ok(Some(constraint.input_limit));
     };
-    let Some(plan_ref) = constraint.input_plan_ref.as_ref() else {
+    let Some(root_ref) = constraint.input_plan_ref.as_ref() else {
         return Ok(Some(constraint.input_limit));
     };
     #[derive(serde::Deserialize)]
-    struct SealedPlanBinding {
+    struct SealedChainOrigin {
+        parent_input_ref: ObjectRef,
+    }
+    #[derive(serde::Deserialize, Default)]
+    struct SealedChainContext {
+        #[serde(default)]
+        correction_observation: Option<SealedChainOrigin>,
+        #[serde(default)]
+        estimated_input_tokens: Option<u32>,
+    }
+    #[derive(serde::Deserialize)]
+    struct SealedChainPlan {
         #[serde(default)]
         provider_binding: Option<shenko_broker::request::ProviderBinding>,
+        #[serde(default)]
+        context: SealedChainContext,
     }
-    let Ok(bytes) = read_sealed(store, plan_ref) else {
+    let read_plan = |plan_ref: &ObjectRef| -> Option<SealedChainPlan> {
+        let bytes = read_sealed(store, plan_ref).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    };
+    let Some(root) = read_plan(root_ref) else {
         warn!(
             step_id = %step.step_id,
             step_no = step.step_no,
@@ -276,21 +296,59 @@ pub(crate) fn scoped_rejected_input_limit(
         );
         return Ok(Some(constraint.input_limit));
     };
-    let Ok(plan) = serde_json::from_slice::<SealedPlanBinding>(&bytes) else {
-        warn!(
-            step_id = %step.step_id,
-            step_no = step.step_no,
-            "failed to parse provider_binding from rejected input plan; keeping rejected input_limit fail-closed"
-        );
+    let Some(rejected_binding) = root.provider_binding.as_ref() else {
         return Ok(Some(constraint.input_limit));
     };
-    let Some(rejected_binding) = plan.provider_binding.as_ref() else {
+    if !same_physical_model_endpoint(rejected_binding, current_binding) {
+        return Ok(None);
+    }
+
+    // Current binding is the rejecting physical endpoint. Walk the bounded
+    // correction chain so an ancestor sealed on a different physical endpoint
+    // does not clamp this endpoint below its own smallest sealed estimate.
+    let Some(mut smallest_on_endpoint) = root.context.estimated_input_tokens else {
         return Ok(Some(constraint.input_limit));
     };
-    if same_physical_model_endpoint(rejected_binding, current_binding) {
-        Ok(Some(constraint.input_limit))
+    let mut saw_other_endpoint = false;
+    let mut next_parent = root.context.correction_observation;
+    let mut depth = 0u32;
+    while let Some(origin) = next_parent {
+        depth += 1;
+        if depth > shenko_types::subject::MAX_PINNED_CONTROL_CORRECTIONS {
+            return Ok(Some(constraint.input_limit));
+        }
+        let Some(ancestor) = read_plan(&origin.parent_input_ref) else {
+            warn!(
+                step_id = %step.step_id,
+                step_no = step.step_no,
+                "failed to read ancestor input plan in rejected correction chain; keeping rejected input_limit fail-closed"
+            );
+            return Ok(Some(constraint.input_limit));
+        };
+        let Some(ancestor_binding) = ancestor.provider_binding.as_ref() else {
+            return Ok(Some(constraint.input_limit));
+        };
+        if same_physical_model_endpoint(ancestor_binding, current_binding) {
+            let Some(ancestor_estimate) = ancestor.context.estimated_input_tokens else {
+                return Ok(Some(constraint.input_limit));
+            };
+            smallest_on_endpoint = smallest_on_endpoint.min(ancestor_estimate);
+        } else {
+            saw_other_endpoint = true;
+        }
+        next_parent = ancestor.context.correction_observation;
+    }
+
+    let Some(endpoint_limit) = smallest_on_endpoint
+        .checked_sub(1)
+        .filter(|limit| *limit > 0)
+    else {
+        return Ok(Some(constraint.input_limit));
+    };
+    if saw_other_endpoint {
+        Ok(Some(endpoint_limit))
     } else {
-        Ok(None)
+        Ok(Some(endpoint_limit.min(constraint.input_limit)))
     }
 }
 
