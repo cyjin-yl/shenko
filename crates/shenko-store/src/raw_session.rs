@@ -1944,7 +1944,7 @@ impl Store {
                 row["text"] = receipt.to_string().into();
                 row["evidence"] = receipt;
                 let failed = matches!(control.action, OutputAction::ToolError { .. })
-                    || matches!(row["evidence"]["status"].as_str(), Some("blocked" | "unknown"))
+                    || matches!(row["evidence"]["status"].as_str(), Some("blocked" | "unknown" | "undelivered"))
                     || row.pointer("/evidence/outcome/kind").is_some_and(|v| v == "conflict")
                     || row.pointer("/evidence/receipt/outcome/outcome").is_some_and(|v| v == "rejected");
                 row["is_error"] = failed.into();

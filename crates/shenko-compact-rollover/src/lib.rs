@@ -45,10 +45,10 @@ use std::sync::Arc;
 
 use cordis_core::{Context, InjectSpec, Plugin, Service};
 use shenko_context_policy::{
-    Availability, CONTRACT_VERSION, ContextInput, ContextPolicy, CostReport, ItemKind,
+    Availability, CONTRACT_VERSION, ContextInput, ContextPolicy, CostReport, HistoryItem, ItemKind,
     ModelCaps, NoteRevision, NotesJournal, PolicyError, PolicyManifest, PolicyRegistry,
     PreparedWindow, TriggerInput, WindowEntry, estimate_tokens, install_on, unit_is_unfinished,
-    units, unresolved_calls,
+    units, unknown_call_pointer_suffix, unresolved_calls,
 };
 
 pub mod notebook_task;
@@ -158,8 +158,15 @@ fn pointer_note(from: u64, to: u64) -> String {
 /// One entry per run keeps coverage exact: `from..=to` is the raw range this
 /// entry stands for, so no entry claims events another entry already shows and
 /// a later rehydration of a changed call can restore exactly this run.
-fn stand_in(from: u64, to: u64) -> WindowEntry {
-    let pointer = pointer_note(from, to);
+fn stand_in(slice: &[HistoryItem]) -> WindowEntry {
+    let from = slice.first().map_or(0, |item| item.at.seq);
+    let to = slice.last().map_or(from, |item| item.at.seq);
+    let pointer = match unknown_call_pointer_suffix(slice) {
+        Some(suffix) => format!(
+            "[history seq {from}..={to} left this window{suffix}; the raw events stay readable by seq or event id through history.query]"
+        ),
+        None => pointer_note(from, to),
+    };
     let tokens = estimate_tokens(&pointer);
     WindowEntry::Pointer { from, to, note: pointer, tokens }
 }
@@ -223,13 +230,13 @@ impl ContextPolicy for NotesRollover {
                 items[range].iter().map(|item| WindowEntry::Verbatim { at: item.at, tokens: item.tokens }),
             );
         };
-        let flush = |entries: &mut Vec<WindowEntry>, run: Option<(u64, u64)>| {
-            if let Some((from, to)) = run {
-                entries.push(stand_in(from, to));
+        let flush = |entries: &mut Vec<WindowEntry>, run: Option<(usize, usize)>| {
+            if let Some((start, end)) = run {
+                entries.push(stand_in(&items[start..end]));
             }
         };
         let mut entries = Vec::new();
-        let mut dropped: Option<(u64, u64)> = None;
+        let mut dropped: Option<(usize, usize)> = None;
         for (index, unit) in units.iter().enumerate() {
             let keep = index < system_units
                 || index >= keep_from
@@ -238,8 +245,7 @@ impl ContextPolicy for NotesRollover {
                 flush(&mut entries, dropped.take());
                 verbatim(&mut entries, unit.clone());
             } else {
-                let (first, last) = (items[unit.start].at.seq, items[unit.end - 1].at.seq);
-                dropped = Some(dropped.map_or((first, last), |(from, _)| (from, last)));
+                dropped = Some(dropped.map_or((unit.start, unit.end), |(start, _)| (start, unit.end)));
             }
         }
         flush(&mut entries, dropped.take());

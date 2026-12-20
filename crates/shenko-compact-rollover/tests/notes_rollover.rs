@@ -24,7 +24,7 @@ fn history(turns: usize, open: Option<&str>) -> MemoryHistory {
     for n in 0..turns {
         let call = format!("c{n}");
         let status = if open == Some(call.as_str()) {
-            CallStatus::Unknown
+            CallStatus::Pending
         } else {
             CallStatus::Executed { ok: true }
         };
@@ -438,4 +438,70 @@ fn a_dropped_candidate_leaves_the_request_pending_for_the_next_boundary() {
         armed.request_id,
         "a dropped candidate must not consume the request"
     );
+}
+
+#[test]
+fn rollover_compacts_unknown_to_recoverable_pointer_and_isolates_pending_from_resolved_span() {
+    let history = MemoryHistory::new();
+    history.append(ItemKind::System, "system prompt", 50);
+    // Old unacknowledged Unknown call
+    history.append(
+        ItemKind::ToolCall {
+            call_id: "ext-unknown".into(),
+            tool: "send_channel_message".into(),
+            args_ref: "ledger://call/ext-unknown".into(),
+            status: CallStatus::Unknown,
+        },
+        "send message",
+        400,
+    );
+    // Long resolved delegation enclosing ordinary chat + one tiny Pending call
+    history.append(
+        ItemKind::ToolCall {
+            call_id: "outer-deleg".into(),
+            tool: "delegate".into(),
+            args_ref: "ledger://call/outer-deleg".into(),
+            status: CallStatus::Executed { ok: true },
+        },
+        "delegate start",
+        50,
+    );
+    for n in 0..6 {
+        history.append(ItemKind::User, format!("interleaved chat {n}"), 150);
+    }
+    let pending_ref = history.append(
+        ItemKind::ToolCall {
+            call_id: "inner-pending".into(),
+            tool: "shell".into(),
+            args_ref: "ledger://call/inner-pending".into(),
+            status: CallStatus::Pending,
+        },
+        "running command",
+        30,
+    );
+    for n in 0..6 {
+        history.append(ItemKind::User, format!("interleaved chat after {n}"), 150);
+    }
+    history.append(
+        ItemKind::ToolResult {
+            call_id: "outer-deleg".into(),
+            status: CallStatus::Executed { ok: true },
+        },
+        "delegate result",
+        50,
+    );
+    history.append(ItemKind::User, "latest message", 40);
+
+    let notes: Arc<dyn NotesJournal> = Arc::new(MemoryNotesJournal::new(EntityId::new()));
+    let prepared = prepare(&strategy(notes, 1), &history, false).unwrap();
+    assert_eq!(prepared.carried_calls, vec!["inner-pending".to_string()]);
+    let kept = kept_seqs(&prepared.entries);
+    assert!(kept.contains(&pending_ref.seq), "active Pending call stays verbatim");
+    assert!(!kept.contains(&1), "Unknown call is compacted rather than pinned verbatim");
+    assert!(!kept.contains(&3), "interleaved ordinary chat inside resolved delegation is compressed");
+    let pointer_note = prepared.entries.iter().find_map(|entry| match entry {
+        WindowEntry::Pointer { note, .. } if note.contains("ext-unknown") => Some(note.as_str()),
+        _ => None,
+    }).expect("Unknown call compacted to recoverable pointer");
+    assert!(pointer_note.contains("seq=1") && pointer_note.contains("status=Unknown"), "{pointer_note}");
 }

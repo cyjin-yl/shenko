@@ -16,7 +16,7 @@ use shenko_context_policy::{
     Availability, CONTRACT_VERSION, ContextInput, ContextPolicy, CostReport, Derivative,
     HistoryItem, ItemKind, ModelCaps, PolicyError, PolicyManifest, PolicyRegistry,
     PreparedWindow, TriggerInput, WindowEntry, estimate_tokens, install_on, unit_is_unfinished,
-    units, unresolved_calls,
+    units, unknown_call_pointer_suffix, unresolved_calls,
 };
 
 pub mod render;
@@ -305,10 +305,16 @@ impl ContextPolicy for SnapCompact {
             // Glyph-less characters replaced by explicit markers: the frame
             // names what it could not draw instead of boxing it silently.
             cost.unrenderable_chars += substituted;
-            let note = format!(
-                "[seq {from}..={to} shown as {} rendered frame(s): a lossy derivative of bounded text, not the raw record; read raw events by seq or event id through the history tools]",
-                frames.pngs.len()
-            );
+            let note = match unknown_call_pointer_suffix(&archived) {
+                Some(suffix) => format!(
+                    "[seq {from}..={to} shown as {} rendered frame(s): a lossy derivative of bounded text, not the raw record{suffix}; read raw events by seq or event id through the history tools]",
+                    frames.pngs.len()
+                ),
+                None => format!(
+                    "[seq {from}..={to} shown as {} rendered frame(s): a lossy derivative of bounded text, not the raw record; read raw events by seq or event id through the history tools]",
+                    frames.pngs.len()
+                ),
+            };
             let tokens = estimate_tokens(&note);
             entries.push(WindowEntry::Pointer { from, to, note, tokens });
             for frame in frames.pngs {

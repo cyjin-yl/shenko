@@ -18,18 +18,37 @@ pub struct ItemRef {
 }
 
 /// Execution-ledger status of a tool call. Only the ledger may change it; a
-/// window must never present Pending/Unknown/Cancelled as success.
+/// window must never present Pending/Unknown/AcknowledgedUnknown/Cancelled as success.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CallStatus {
     Pending,
     Executed { ok: bool },
     Cancelled,
     Unknown,
+    /// Subject explicitly acknowledged this unknown external effect (X11);
+    /// the operation stays Reconciling / Unknown and is not rewritten as failed
+    /// or succeeded, but the call exits mandatory verbatim retention.
+    AcknowledgedUnknown,
 }
 
 impl CallStatus {
     pub fn is_resolved(self) -> bool {
         matches!(self, Self::Executed { .. } | Self::Cancelled)
+    }
+
+    /// Only actively executing calls (`Prepared` / `InFlight`) must stay
+    /// verbatim as whole units during compaction. Unacknowledged `Unknown`
+    /// calls may be replaced by compact recoverable reference pointers, and
+    /// `AcknowledgedUnknown` (X11) is compressible too.
+    pub fn requires_verbatim(self) -> bool {
+        matches!(self, Self::Pending)
+    }
+
+    /// Calls that remain unfinished and unacknowledged (`Pending` or `Unknown`).
+    /// `AcknowledgedUnknown` is excluded because the subject explicitly
+    /// accepted the unknown external effect under X11.
+    pub fn is_unfinished(self) -> bool {
+        matches!(self, Self::Pending | Self::Unknown)
     }
 
     /// Status as the execution ledger records it (X03), which
@@ -99,9 +118,11 @@ pub struct NativeToolFact {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_tool: Option<NativeToolFact>,
+    pub native_tool: Option<Box<NativeToolFact>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant_request: Option<EntityId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
     pub at: ItemRef,
     pub kind: ItemKind,
     pub text: String,
@@ -157,6 +178,7 @@ impl<'a> CallBaseline<'a> {
 pub(crate) struct CallComparison {
     observed: usize,
     has_call: bool,
+    has_pending: bool,
     resolved: bool,
     changed: bool,
 }
@@ -164,16 +186,33 @@ pub(crate) struct CallComparison {
 impl CallComparison {
     pub(crate) fn observe(&mut self, baseline: Option<&[(u64, CallStatus)]>, seq: u64,
         status: CallStatus, is_call: bool) {
-        self.changed |= baseline.and_then(|states| states.get(self.observed)) != Some(&(seq, status));
+        // X11 acknowledgement (`Unknown` -> `AcknowledgedUnknown`) records the
+        // subject's decision in the live tail without changing the underlying
+        // `OperationRecord` (`Reconciling / Unknown`), so it must not force
+        // rehydration of an already-compacted pointer range. Any definite E1
+        // transition (or a new open case `AcknowledgedUnknown` -> `Unknown`)
+        // still marks the call changed and triggers rehydration.
+        let matched = match baseline.and_then(|states| states.get(self.observed)) {
+            Some(&(base_seq, base_status)) if base_seq == seq => {
+                base_status == status
+                    || (base_status == CallStatus::Unknown
+                        && status == CallStatus::AcknowledgedUnknown)
+            }
+            _ => false,
+        };
+        self.changed |= !matched;
         self.observed += 1;
         self.has_call |= is_call;
+        self.has_pending |= status.requires_verbatim();
         self.resolved |= status.is_resolved();
     }
 
     /// A call needs its raw unit back when its facts moved since the window
-    /// was cut, or when it is still unresolved.
+    /// was cut, or when it is still actively pending (`Pending`). Unchanged
+    /// `Unknown` and `AcknowledgedUnknown` calls that were compacted into
+    /// pointers stay compacted until their ledger status transitions.
     pub(crate) fn requires_restore(&self, baseline: Option<&[(u64, CallStatus)]>) -> bool {
-        self.changed || (self.has_call && !self.resolved)
+        self.changed || (self.has_call && self.has_pending && !self.resolved)
             || baseline.is_none_or(|states| states.len() != self.observed)
     }
 }
@@ -253,7 +292,15 @@ impl MemoryHistory {
     pub fn append(&self, kind: ItemKind, text: impl Into<String>, tokens: u32) -> ItemRef {
         let mut items = self.items.write();
         let at = ItemRef { seq: items.len() as u64, event_id: EntityId::new() };
-        items.push(HistoryItem { at, kind, text: text.into(), tokens, native_tool: None, assistant_request: None });
+        items.push(HistoryItem {
+            at,
+            kind,
+            text: text.into(),
+            tokens,
+            native_tool: None,
+            assistant_request: None,
+            operation_id: None,
+        });
         at
     }
 
@@ -290,57 +337,226 @@ impl HistorySource for MemoryHistory {
     }
 }
 
-/// Split items into indivisible units: a tool call, its result and everything
-/// interleaved between them form one unit, so no window cuts a call in half.
-pub fn units(items: &[HistoryItem]) -> Vec<Range<usize>> {
-    let mut result_at = HashMap::new();
-    for (i, item) in items.iter().enumerate() {
-        if let ItemKind::ToolResult { call_id, .. } = &item.kind {
-            result_at.insert(call_id.as_str(), i);
+fn coalesce_index_spans(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    spans.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        if let Some(last) = out.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+            continue;
         }
-    }
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < items.len() {
-        let mut end = i;
-        let mut j = i;
-        while j <= end {
-            if let ItemKind::ToolCall { call_id, .. } = &items[j].kind {
-                if let Some(&r) = result_at.get(call_id.as_str()) {
-                    end = end.max(r);
-                }
-            }
-            j += 1;
-        }
-        out.push(i..end + 1);
-        i = end + 1;
+        out.push((start, end));
     }
     out
 }
 
-/// Calls whose outcome is not yet resolved by the execution ledger.
-pub fn unresolved_calls(items: &[HistoryItem]) -> HashSet<String> {
-    let mut resolved = HashSet::new();
-    for item in items {
+fn overlaps_any(spans: &[(usize, usize)], start: usize, end: usize) -> bool {
+    let idx = spans.partition_point(|(_, span_end)| *span_end < start);
+    spans.get(idx).is_some_and(|(span_start, _)| *span_start <= end)
+}
+
+#[derive(Default)]
+struct CallSpanInfo {
+    first_call: Option<usize>,
+    last_result: Option<usize>,
+    resolved: bool,
+    has_pending: bool,
+    has_unknown: bool,
+    positions: Vec<usize>,
+}
+
+/// Split items into indivisible units without transitive span amplification:
+///
+/// - Actively `Pending` calls keep their own `[ToolCall .. ToolResult]` unit
+///   intact and mandatory.
+/// - `Unknown` calls keep their own span unless they cross a `Pending` call.
+/// - Resolved (`Executed` / `Cancelled`) and `AcknowledgedUnknown` calls keep
+///   their `[ToolCall .. ToolResult]` unit intact ONLY when it does not cross
+///   an interior `Pending` or `Unknown` call; otherwise the outer resolved
+///   delegation is decoupled so interleaved ordinary chat and the resolved
+///   delegation stay compressible rather than being pinned as `mandatory`.
+pub fn units(items: &[HistoryItem]) -> Vec<Range<usize>> {
+    let mut calls: HashMap<&str, CallSpanInfo> = HashMap::new();
+    for (i, item) in items.iter().enumerate() {
         match &item.kind {
-            ItemKind::ToolResult { call_id, status } | ItemKind::ToolCall { call_id, status, .. }
-                if status.is_resolved() =>
-            {
-                resolved.insert(call_id.clone());
+            ItemKind::ToolCall { call_id, status, .. } => {
+                let info = calls.entry(call_id.as_str()).or_default();
+                info.first_call.get_or_insert(i);
+                info.resolved |= status.is_resolved();
+                info.has_pending |= status.requires_verbatim();
+                info.has_unknown |= matches!(status, CallStatus::Unknown);
+                info.positions.push(i);
+            }
+            ItemKind::ToolResult { call_id, status } => {
+                let info = calls.entry(call_id.as_str()).or_default();
+                info.last_result = Some(i);
+                info.resolved |= status.is_resolved();
+                info.has_pending |= status.requires_verbatim();
+                info.has_unknown |= matches!(status, CallStatus::Unknown);
+                info.positions.push(i);
             }
             _ => {}
         }
     }
-    items
-        .iter()
-        .filter_map(|item| match &item.kind {
-            ItemKind::ToolCall { call_id, .. } if !resolved.contains(call_id) => Some(call_id.clone()),
-            _ => None,
-        })
+
+    let mut tier1_barriers = Vec::new();
+    let mut tier1_spans = Vec::new();
+    let mut tier2_calls = Vec::new();
+    let mut tier3_spans = Vec::new();
+
+    for info in calls.values() {
+        let Some(first) = info.first_call else { continue };
+        let multi = info.last_result.filter(|&last| last > first).map(|last| (first, last));
+        if !info.resolved && info.has_pending {
+            if let Some(span) = multi {
+                tier1_spans.push(span);
+                tier1_barriers.push(span);
+            }
+            for &pos in &info.positions {
+                tier1_barriers.push((pos, pos));
+            }
+        } else if !info.resolved && info.has_unknown {
+            tier2_calls.push((multi, &info.positions));
+        } else if let Some(span) = multi {
+            tier3_spans.push(span);
+        }
+    }
+
+    let t1_barriers = coalesce_index_spans(tier1_barriers);
+    let mut t12_barriers = t1_barriers.clone();
+    let mut kept_spans = tier1_spans;
+
+    for (multi, positions) in tier2_calls {
+        if let Some((start, end)) = multi
+            && !overlaps_any(&t1_barriers, start, end)
+        {
+            kept_spans.push((start, end));
+            t12_barriers.push((start, end));
+        }
+        for &pos in positions {
+            t12_barriers.push((pos, pos));
+        }
+    }
+    let t12_barriers = coalesce_index_spans(t12_barriers);
+
+    for (start, end) in tier3_spans {
+        if !overlaps_any(&t12_barriers, start, end) {
+            kept_spans.push((start, end));
+        }
+    }
+
+    let merged = coalesce_index_spans(kept_spans);
+    let mut out = Vec::with_capacity(items.len());
+    let mut span_idx = 0;
+    let mut i = 0;
+    while i < items.len() {
+        if let Some(&(start, end)) = merged.get(span_idx)
+            && i == start
+        {
+            out.push(start..end + 1);
+            i = end + 1;
+            span_idx += 1;
+        } else {
+            out.push(i..i + 1);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Calls that are still actively executing (`Pending`) and must therefore be
+/// retained verbatim as whole units during compaction.
+pub fn unresolved_calls(items: &[HistoryItem]) -> HashSet<String> {
+    let mut resolved = HashSet::new();
+    let mut has_call = HashSet::new();
+    let mut has_pending = HashSet::new();
+    for item in items {
+        match &item.kind {
+            ItemKind::ToolCall { call_id, status, .. } => {
+                has_call.insert(call_id.as_str());
+                if status.is_resolved() {
+                    resolved.insert(call_id.as_str());
+                }
+                if status.requires_verbatim() {
+                    has_pending.insert(call_id.as_str());
+                }
+            }
+            ItemKind::ToolResult { call_id, status } => {
+                if status.is_resolved() {
+                    resolved.insert(call_id.as_str());
+                }
+                if status.requires_verbatim() {
+                    has_pending.insert(call_id.as_str());
+                }
+            }
+            _ => {}
+        }
+    }
+    has_call
+        .into_iter()
+        .filter(|id| has_pending.contains(id) && !resolved.contains(id))
+        .map(str::to_owned)
         .collect()
 }
 
-/// Whether a unit holds any unresolved call and must therefore stay verbatim.
+/// Maximum number of individual unacknowledged `Unknown` call references
+/// listed in one compacted pointer note so the pointer stays bounded even
+/// across large failure bursts.
+const MAX_UNKNOWN_REFS_PER_POINTER: usize = 16;
+
+/// Compact, recoverable pointer suffix describing any unacknowledged
+/// `CallStatus::Unknown` calls inside a compacted slice (`call_id`,
+/// `operation_id` when known, event `seq`, `status=Unknown`, and query note).
+/// Returns `None` when the slice contains no unacknowledged `Unknown` calls.
+pub fn unknown_call_pointer_suffix(items: &[HistoryItem]) -> Option<String> {
+    let mut resolved_or_pending = HashSet::new();
+    for item in items {
+        match &item.kind {
+            ItemKind::ToolCall { call_id, status, .. } | ItemKind::ToolResult { call_id, status }
+                if status.is_resolved() || status.requires_verbatim() =>
+            {
+                resolved_or_pending.insert(call_id.as_str());
+            }
+            _ => {}
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut refs: Vec<(&str, Option<&str>, u64)> = Vec::new();
+    for item in items {
+        let call_id = match &item.kind {
+            ItemKind::ToolCall { call_id, status: CallStatus::Unknown, .. }
+            | ItemKind::ToolResult { call_id, status: CallStatus::Unknown } => call_id.as_str(),
+            _ => continue,
+        };
+        if resolved_or_pending.contains(call_id) || !seen.insert(call_id) {
+            continue;
+        }
+        refs.push((call_id, item.operation_id.as_deref(), item.at.seq));
+    }
+    if refs.is_empty() {
+        return None;
+    }
+    let total = refs.len();
+    let mut parts: Vec<String> = refs
+        .into_iter()
+        .take(MAX_UNKNOWN_REFS_PER_POINTER)
+        .map(|(call_id, op_id, seq)| match op_id {
+            Some(op) => format!("call_id={call_id} operation_id={op} seq={seq} status=Unknown"),
+            None => format!("call_id={call_id} seq={seq} status=Unknown"),
+        })
+        .collect();
+    if total > MAX_UNKNOWN_REFS_PER_POINTER {
+        parts.push(format!("+{} more unknown call(s)", total - MAX_UNKNOWN_REFS_PER_POINTER));
+    }
+    Some(format!(
+        "; unresolved unknown call(s) compacted to recoverable refs: [{}]; inspect raw events via history tools and effect state via reconciliation docket/tools",
+        parts.join(", ")
+    ))
+}
+
+/// Whether a unit holds any actively pending call and must therefore stay verbatim.
 pub fn unit_is_unfinished(items: &[HistoryItem], unresolved: &HashSet<String>) -> bool {
     items.iter().any(|item| match &item.kind {
         ItemKind::ToolCall { call_id, .. } | ItemKind::ToolResult { call_id, .. } => {
@@ -371,5 +587,82 @@ mod tests {
         assert_eq!(status(S::Resolved, Some(O::Cancelled), false, E::Partial), CallStatus::Unknown);
         assert_eq!(status(S::Resolved, Some(O::Interrupted), false, E::None), CallStatus::Unknown);
         assert_eq!(status(S::Resolved, None, false, E::None), CallStatus::Unknown);
+    }
+
+    #[test]
+    fn units_decouples_pending_and_unknown_from_enclosing_resolved_delegation() {
+        let history = MemoryHistory::new();
+        history.append(ItemKind::System, "system", 20); // seq 0
+        // Long resolved async delegation spanning seq 1..=11
+        history.append(ItemKind::ToolCall {
+            call_id: "deleg-1".into(),
+            tool: "delegate".into(),
+            args_ref: "args".into(),
+            status: CallStatus::Executed { ok: true },
+        }, "start long delegation", 40); // seq 1
+        history.append(ItemKind::User, "chat before pending", 500); // seq 2
+        history.append(ItemKind::Assistant { cancelled: false }, "reply before pending", 500); // seq 3
+        // Small Pending call without ToolResult at seq 4
+        history.append(ItemKind::ToolCall {
+            call_id: "pending-small".into(),
+            tool: "send_msg".into(),
+            args_ref: "args".into(),
+            status: CallStatus::Pending,
+        }, "tiny pending call", 30); // seq 4
+        history.append(ItemKind::User, "chat between", 500); // seq 5
+        // Small Unknown call without ToolResult at seq 6
+        history.append(ItemKind::ToolCall {
+            call_id: "unknown-small".into(),
+            tool: "send_msg".into(),
+            args_ref: "args".into(),
+            status: CallStatus::Unknown,
+        }, "tiny unknown call", 30); // seq 6
+        history.append(ItemKind::User, "chat after", 500); // seq 7
+        // Pending call with its own ToolResult spanning seq 8..=9
+        history.append(ItemKind::ToolCall {
+            call_id: "pending-pair".into(),
+            tool: "exec".into(),
+            args_ref: "args".into(),
+            status: CallStatus::Pending,
+        }, "pair call", 30); // seq 8
+        history.append(ItemKind::ToolResult {
+            call_id: "pending-pair".into(),
+            status: CallStatus::Pending,
+        }, "pair intermediate", 30); // seq 9
+        history.append(ItemKind::Assistant { cancelled: false }, "ordinary reply", 500); // seq 10
+        history.append(ItemKind::ToolResult {
+            call_id: "deleg-1".into(),
+            status: CallStatus::Executed { ok: true },
+        }, "delegation finished", 40); // seq 11
+        // Independent resolved call pair after seq 11 stays whole (seq 12..=13).
+        history.append(ItemKind::ToolCall {
+            call_id: "clean-resolved".into(),
+            tool: "read".into(),
+            args_ref: "args".into(),
+            status: CallStatus::Executed { ok: true },
+        }, "read file", 20); // seq 12
+        history.append(ItemKind::ToolResult {
+            call_id: "clean-resolved".into(),
+            status: CallStatus::Executed { ok: true },
+        }, "file content", 20); // seq 13
+
+        let items = history.snapshot();
+        let u = units(&items);
+        let unresolved = unresolved_calls(&items);
+        assert!(unresolved.contains("pending-small"));
+        assert!(unresolved.contains("pending-pair"));
+        assert!(!unresolved.contains("unknown-small"));
+        assert!(!unresolved.contains("deleg-1"));
+
+        // Resolved delegation 1..=11 was decoupled rather than swallowing seq 2..10.
+        assert!(u.contains(&(4..5)), "singleton pending call stays its own unit: {u:?}");
+        assert!(u.contains(&(8..10)), "pending call with its own result stays whole: {u:?}");
+        assert!(u.contains(&(12..14)), "unrelated resolved call pair stays whole: {u:?}");
+        let mandatory_seqs: Vec<u64> = u.iter()
+            .filter(|range| unit_is_unfinished(&items[(*range).clone()], &unresolved))
+            .flat_map(|range| items[range.clone()].iter().map(|i| i.at.seq))
+            .collect();
+        assert_eq!(mandatory_seqs, vec![4, 8, 9],
+            "only the active Pending units are mandatory; resolved delegation and ordinary chat stay compressible");
     }
 }
