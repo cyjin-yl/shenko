@@ -1343,6 +1343,9 @@ fn split_labels(text: &str) -> Option<Vec<(&str, &str)>> {
     while !rest.is_empty() {
         let (key, tail) = rest.split_once('=')?;
         let key = key.trim();
+        if key.is_empty() || labels.iter().any(|(existing, _)| *existing == key) {
+            return None;
+        }
         let tail = tail.trim_start();
         let mut chars = tail.char_indices();
         if chars.next().map(|(_, character)| character) != Some('"') {
@@ -1429,6 +1432,21 @@ fn json_kv_figure(document: &serde_json::Value) -> Option<ObservedKvCapacity> {
 /// residency figure can be derived from — verbatim, because they are the
 /// evidence — together with the total line count so a reader can see that the
 /// body was filtered rather than truncated.
+fn request_metric_line_name(line: &str) -> Option<&str> {
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let end = line
+        .find(|c: char| c == '{' || c.is_whitespace())
+        .unwrap_or(line.len());
+    let name = &line[..end];
+    matches!(
+        name,
+        RUNNING_REQUESTS | WAITING_REQUESTS | ONECAT_RUNNING_REQUESTS | ONECAT_WAITING_REQUESTS
+    )
+    .then_some(name)
+}
+
 pub(crate) async fn metrics_evidence(
     client: &reqwest::Client,
     base_url: &str,
@@ -1450,17 +1468,10 @@ pub(crate) async fn metrics_evidence(
                     let retained_lines: Vec<&str> = text
                         .lines()
                         .filter(|line| {
-                            metric_line(line.trim())
-                                .is_some_and(|(name, _)| {
-                                    KV_METRICS.contains(&name)
-                                        || matches!(
-                                            name,
-                                            RUNNING_REQUESTS
-                                                | WAITING_REQUESTS
-                                                | ONECAT_RUNNING_REQUESTS
-                                                | ONECAT_WAITING_REQUESTS
-                                        )
-                                })
+                            let trimmed = line.trim();
+                            request_metric_line_name(trimmed).is_some()
+                                || metric_line(trimmed)
+                                    .is_some_and(|(name, _)| KV_METRICS.contains(&name))
                         })
                         .collect();
                     serde_json::json!({
@@ -1744,6 +1755,20 @@ mod tests {
             &waiting(Some("model-b"), Some("0"), "0.0"),
         ]);
         assert!(engine_wide_idle_request_samples(&original_still_in_metrics, "model-a").is_none());
+
+        // Duplicate Prometheus label keys are malformed and must fail closed.
+        let duplicate_model_label = document(&[
+            "vllm:num_requests_running{model_name=\"model-b\",model_name=\"model-a\",engine=\"0\"} 0.0",
+            "vllm:num_requests_waiting{model_name=\"model-b\",engine=\"0\"} 0.0",
+        ]);
+        assert!(idle_request_samples(&duplicate_model_label, "model-b").is_none());
+        assert!(engine_wide_idle_request_samples(&duplicate_model_label, "model-a").is_none());
+        let duplicate_engine_label = document(&[
+            "vllm:num_requests_running{model_name=\"model-b\",engine=\"0\",engine=\"1\"} 0.0",
+            "vllm:num_requests_waiting{model_name=\"model-b\",engine=\"0\"} 0.0",
+        ]);
+        assert!(idle_request_samples(&duplicate_engine_label, "model-b").is_none());
+        assert!(engine_wide_idle_request_samples(&duplicate_engine_label, "model-a").is_none());
 
         // `/v1/models` validation: fail closed on empty, truncated, malformed, or still loaded.
         assert_eq!(
