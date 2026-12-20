@@ -249,14 +249,21 @@ impl ResourceDomain {
         provenance: CapacityProvenance,
     ) -> bool {
         let Some(capacity_units) = capacity_units else { return false };
-        let mut kv = self.kv.write();
-        if kv.capacity_units.is_some()
-            && provenance_strength(&kv.provenance) > provenance_strength(&provenance)
-        {
-            return false;
+        let changed = {
+            let mut kv = self.kv.write();
+            if kv.capacity_units.is_some()
+                && provenance_strength(&kv.provenance) > provenance_strength(&provenance)
+            {
+                return false;
+            }
+            let changed = kv.capacity_units != Some(capacity_units) || kv.provenance != provenance;
+            kv.capacity_units = Some(capacity_units);
+            kv.provenance = provenance;
+            changed
+        };
+        if changed {
+            self.budget_changed.notify_one();
         }
-        kv.capacity_units = Some(capacity_units);
-        kv.provenance = provenance;
         true
     }
 
