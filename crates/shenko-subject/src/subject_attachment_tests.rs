@@ -391,7 +391,19 @@ fn subject_attachment_image_budget_and_exact_provider_binding_reject_before_seal
         }),
         ..caps(binding)
     }));
-    assert!(prepare_context(&mut subject, &[event.clone()]).is_err());
+    // The image alone exceeds the narrowed image budget: fresh material is
+    // immutable (it sits outside every policy window), so the gate recovers
+    // by omitting the over-budget image and reprojecting instead of
+    // deadlocking with a permanent `no dispatch`. The before-seal guarantee
+    // is unchanged: nothing is sealed or disposed by preparation.
+    let recovered = prepare_context(&mut subject, &[event.clone()])
+        .expect("an image over the narrowed image budget must recover by omission")
+        .expect("the reduced fresh material must fit the admitted context");
+    assert_eq!(
+        image_count(&recovered.payload),
+        0,
+        "the over-budget image must be omitted from the recovered payload"
+    );
     assert!(
         store
             .load_subject(agent)

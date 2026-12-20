@@ -1283,6 +1283,10 @@ pub(super) struct PayloadProjectionOptions<'a> {
     pub(super) message_timestamps: bool,
     pub(super) native_history_reasoning: bool,
     pub(super) native_history_tools: bool,
+    /// Upper bound for the complete fresh-input charge (fresh text plus
+    /// retained fresh vision). `None` leaves the fresh material
+    /// unconstrained beyond the per-request image count cap.
+    pub(super) max_fresh_input_tokens: Option<u32>,
 }
 
 /// Reserve context headroom for model output. When `max_tokens` is explicitly
@@ -1323,7 +1327,7 @@ fn project_payload(
     fresh_ids: &[EntityId],
     options: PayloadProjectionOptions<'_>,
 ) -> Result<ProjectedPayload, ShenkoError> {
-    let PayloadProjectionOptions { caps, max_tokens, idle_text, message_timestamps, native_history_reasoning, native_history_tools } = options;
+    let PayloadProjectionOptions { caps, max_tokens, idle_text, message_timestamps, native_history_reasoning, native_history_tools, max_fresh_input_tokens } = options;
     let system_prefix_bytes = base_system_prompt.len() as u64;
     let mut system_prompt = base_system_prompt;
     let mut system_sections = Vec::new();
@@ -1344,7 +1348,7 @@ fn project_payload(
         fresh_items.insert(item.at.seq, item);
     }
     let mut fresh_text_tokens = 0_u32;
-    let fresh_vision_tokens;
+    let mut fresh_vision_tokens;
     let mut counted_fresh = std::collections::BTreeSet::new();
     let mut projection = Vec::new();
     for projected in ledger.project(window, history).map_err(storage)? {
@@ -1505,6 +1509,17 @@ fn project_payload(
             .try_fold(0_u32, |tokens, (_, _, _, _, charge)| tokens.checked_add(*charge))
             .ok_or_else(|| ShenkoError::conflict("fresh image charge overflow"))?;
     }
+    if let Some(budget) = max_fresh_input_tokens {
+        fresh_vision_tokens = enforce_fresh_input_token_budget(
+            &mut messages,
+            &emitted_images,
+            fresh_text_tokens,
+            fresh_vision_tokens,
+            budget,
+            &mut frame_tokens,
+            &mut attachment_tokens,
+        );
+    }
     if counted_fresh.len() != fresh_ids.len() {
         return Err(ShenkoError::conflict(
             "pending raw input image charge differs from its first presentation; no dispatch",
@@ -1542,6 +1557,62 @@ fn omitted_image_notice(max_images: u32, omitted: usize) -> String {
     format!(
         "[历史图片未内联] 目标推理引擎单次请求最多允许 {max_images} 张图片，本轮已保留最新 {max_images} 张，共省略较早的 {omitted} 张图片以防超限报错；原始附件摘要见相邻文字标注；这些较早的图片本轮看不到。"
     )
+}
+
+/// Fresh-input budget notice: a burst of large images made the fresh
+/// material alone exceed the admitted context. Unlike the per-request
+/// count cap, the omitted count depends on token charge, so the notice
+/// states the mechanism without counts.
+fn omitted_image_budget_notice() -> &'static str {
+    "[历史图片未内联] 本轮可用输入预算不足以完整容纳全部图片输入；已省略部分较早的图片以防超限报错；原始附件摘要见相邻文字标注；这些图片本轮看不到。"
+}
+
+/// Omits the oldest still-present fresh images (in place, with the same
+/// notice mechanism as the per-request count cap) until the complete fresh
+/// charge (`fresh_text_tokens + retained fresh vision charge`) fits
+/// `budget`. Historical image charges stay with the replaceable history
+/// and never count toward the budget. Returns the retained fresh vision
+/// charge; each dropped charge is replaced by its notice estimate.
+fn enforce_fresh_input_token_budget(
+    messages: &mut [InferenceMessage],
+    emitted_images: &[(usize, usize, bool, bool, u32)],
+    fresh_text_tokens: u32,
+    mut fresh_vision_tokens: u32,
+    budget: u32,
+    frame_tokens: &mut u32,
+    attachment_tokens: &mut u32,
+) -> u32 {
+    if fresh_text_tokens.saturating_add(fresh_vision_tokens) <= budget {
+        return fresh_vision_tokens;
+    }
+    let notice = omitted_image_budget_notice();
+    let notice_tokens = estimate_tokens(notice);
+    for &(msg_idx, part_idx, is_frame, fresh, charge) in emitted_images {
+        if fresh_text_tokens.saturating_add(fresh_vision_tokens) <= budget {
+            // Every retained fresh image is already charged; stopping here
+            // keeps the newest images within the budget.
+            break;
+        }
+        if !fresh {
+            continue;
+        }
+        if let Some(part) = messages
+            .get_mut(msg_idx)
+            .and_then(|message| message.parts.get_mut(part_idx))
+            && part.is_image()
+        {
+            *part = InferencePart::Text { text: notice.to_string() };
+            fresh_vision_tokens = fresh_vision_tokens
+                .saturating_sub(charge)
+                .saturating_add(notice_tokens);
+            if is_frame {
+                *frame_tokens = frame_tokens.saturating_sub(charge);
+            } else {
+                *attachment_tokens = attachment_tokens.saturating_sub(charge);
+            }
+        }
+    }
+    fresh_vision_tokens
 }
 
 /// Enforce `max_images_per_request` across all projected messages, keeping the
@@ -2075,6 +2146,7 @@ fn project_correction(
             message_timestamps: parent_layout.message_timestamps,
             native_history_reasoning: parent_layout.native_history_reasoning,
             native_history_tools: parent_layout.native_history_tools,
+            max_fresh_input_tokens: None,
         },
     )?;
     if payload.system_prompt != parent_payload.system_prompt {
@@ -2304,7 +2376,7 @@ pub(super) fn prepare_corrected_context(
                     &store, parent_context.source.scope_id, (&window, registry.ledger()), &history,
                     parent_payload.system_prompt[..prefix_end].to_owned(),
                     &parent_context.source.input_raw_event_ids,
-                    PayloadProjectionOptions { caps: Some(caps), max_tokens: parent_payload.max_tokens, idle_text: None, message_timestamps: parent_layout.message_timestamps, native_history_reasoning: parent_layout.native_history_reasoning, native_history_tools: parent_layout.native_history_tools },
+                    PayloadProjectionOptions { caps: Some(caps), max_tokens: parent_payload.max_tokens, idle_text: None, message_timestamps: parent_layout.message_timestamps, native_history_reasoning: parent_layout.native_history_reasoning, native_history_tools: parent_layout.native_history_tools, max_fresh_input_tokens: None },
                 )?;
                 if fresh.payload.system_prompt != parent_payload.system_prompt
                     || fresh.payload_layout.history_message_count != parent_layout.history_message_count
@@ -2654,13 +2726,22 @@ fn prepare_context_inner(
     let mut selection = ContextSelection::Retained;
     let mut adopted = switched && window.policy_id.is_some();
     let mut trigger_at_entry = None;
+    // A burst of large images can make the fresh input exceed the admitted
+    // context by itself: the policy window replaces history but never the
+    // fresh raw bodies, so when the immutable material alone exhausts the
+    // budget the first recovery reprojects with the oldest fresh images
+    // beyond the remaining room omitted. Every budget quantity is
+    // re-derived from the current projection on each iteration, so store
+    // movement (window adoption, appended inputs) recomputes it.
+    let mut max_fresh_input_tokens = None;
+    let mut immutable_stall = None;
     let (payload, estimated_input_tokens, selected_budget_input_tokens,
         budget_provenance, unfinished_call_ids, source_commit_seq, execution_revision,
         payload_layout) = loop {
         let StableProjection { mut payload, unfinished_call_ids,
             source_commit_seq, execution_revision, mut payload_layout } = project_payload_stable(
             &state.store, scope_id, (&window, registry.ledger()), &history, stable.text.clone(), &input_raw_event_ids,
-            PayloadProjectionOptions { caps: caps.as_ref(), max_tokens, idle_text: recovered.is_empty().then_some(idle_text.as_str()), message_timestamps: true, native_history_reasoning, native_history_tools: true },
+            PayloadProjectionOptions { caps: caps.as_ref(), max_tokens, idle_text: recovered.is_empty().then_some(idle_text.as_str()), message_timestamps: true, native_history_reasoning, native_history_tools: true, max_fresh_input_tokens },
         )?;
         payload.tools.clone_from(&tools);
         payload.messages.push(InferenceMessage::text("user", prompt.text.clone()));
@@ -2709,6 +2790,22 @@ fn prepare_context_inner(
             let preparation_caps = if let Some((caps, limit)) = caps.as_ref().zip(limit) {
                 let (mut tighter, immutable) = preparation_reservation(caps, &payload, &payload_layout, declared)?;
                 if immutable >= limit {
+                    let fresh = payload_layout.fresh_input_tokens.unwrap_or(0);
+                    let stalled = immutable_stall.is_some_and(|previous| immutable >= previous);
+                    if !stalled && fresh > 0 {
+                        // Omit the oldest fresh images beyond the room that
+                        // remains after the non-fresh material, then reproject:
+                        // the next iteration recomputes immutable, the window
+                        // capacity and every budget quantity from the current
+                        // projection instead of refusing before any window is
+                        // adopted. A retry that does not reduce the immutable
+                        // material stalls and keeps the hard-conflict verdict.
+                        max_fresh_input_tokens = Some(
+                            limit.saturating_sub(immutable.saturating_sub(fresh).saturating_add(1)),
+                        );
+                        immutable_stall = Some(immutable);
+                        continue;
+                    }
                     return Err(ShenkoError::conflict(format!("immutable input budget {immutable} exhausts available context {limit}; no dispatch")));
                 }
                 // The first attempt gets the room itself: the mandatory
