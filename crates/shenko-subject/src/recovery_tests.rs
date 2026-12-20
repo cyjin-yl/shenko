@@ -242,6 +242,278 @@ fn legacy_zero_without_a_bound_raw_input_count_is_not_observed() {
         super::observed_input_tokens(&streamed, Some(&binding)),
         Some(35)
     );
+    let mut profile = shenko_broker::local_provider::LocalModelProvider::new(
+        "http://localhost".into(), "fixture".into(),
+    ).profile().clone();
+    assert_eq!(super::observed_input_tokens(&streamed, Some(&profile.binding())), Some(35));
+    profile.usage.input_tokens_path = Some("usage.other".into());
+    assert_eq!(super::observed_input_tokens(&streamed, Some(&profile.binding())), None);
+    // Per-choice nested usage: the broker's stream normalization reads it
+    // from the choice object, so the projection mirrors the same read and
+    // the sealed frames substantiate the normalized count.
+    profile.usage.input_tokens_path = Some("usage.prompt_tokens".into());
+    streamed.raw_response = concat!(
+        r#"{"choices":[{"delta":{"content":"你好"}}]}"#,
+        "\n",
+        r#"{"choices":[{"usage":{"prompt_tokens":35,"completion_tokens":7}}]}"#,
+        "\n[DONE]"
+    )
+    .into();
+    streamed.usage = Some(serde_json::json!({"input_tokens":35,"output_tokens":7}));
+    assert_eq!(
+        super::observed_input_tokens(&streamed, Some(&profile.binding())),
+        Some(35)
+    );
+    // A normalized count the sealed frames cannot substantiate stays unknown.
+    streamed.usage = Some(serde_json::json!({"input_tokens":36,"output_tokens":7}));
+    assert_eq!(
+        super::observed_input_tokens(&streamed, Some(&profile.binding())),
+        None
+    );
+    // An unmapped counter mirrors the broker's standard-field fallback: the
+    // standard prompt_tokens of a present usage object still substantiates
+    // the normalized count, from either the choice object or the frame; a
+    // count the frames cannot substantiate stays unknown.
+    profile.usage.input_tokens_path = None;
+    streamed.usage = Some(serde_json::json!({"input_tokens":35,"output_tokens":7}));
+    assert_eq!(
+        super::observed_input_tokens(&streamed, Some(&profile.binding())),
+        Some(35)
+    );
+    streamed.raw_response = concat!(
+        r#"{"choices":[{"delta":{"content":"你好"}}]}"#,
+        "\n",
+        r#"{"usage":{"prompt_tokens":35,"completion_tokens":7}}"#,
+        "\n[DONE]"
+    )
+    .into();
+    assert_eq!(
+        super::observed_input_tokens(&streamed, Some(&profile.binding())),
+        Some(35)
+    );
+    streamed.usage = Some(serde_json::json!({"input_tokens":36,"output_tokens":7}));
+    assert_eq!(
+        super::observed_input_tokens(&streamed, Some(&profile.binding())),
+        None
+    );
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn anthropic_observed_input_tokens_substantiates_blocking_and_streamed_usage() {
+    use shenko_broker::compat::{AnthropicMessagesCompat, StreamAccumulator};
+    use shenko_broker::provider::AnthropicProvider;
+    use shenko_broker::stream::{BoundedStreamPublisher, SseFrame, StreamIdentity};
+
+    let (dir, store, _) = fixture();
+    let provider = AnthropicProvider::with_endpoint(
+        "offline-anthropic-key".into(),
+        "https://api.anthropic.com".into(),
+        "claude-opus-5-5",
+    );
+    let historical_binding = provider.binding();
+    let profile_provider = AnthropicProvider::with_endpoint(
+        "offline-anthropic-key".into(),
+        "https://api.anthropic.com".into(),
+        "claude-opus-5-5",
+    )
+    .with_compat(AnthropicMessagesCompat::default());
+    let profile_binding = profile_provider.binding();
+    let compat = profile_provider.profile().resolved_compat();
+
+    let make_outcome = |raw: String, usage: Option<serde_json::Value>| {
+        let result_ref = store
+            .cas
+            .seal_object(raw.as_bytes(), "application/json", "test", "raw", 1)
+            .unwrap()
+            .object;
+        SubjectModelOutcome {
+            schema_version: 2,
+            tool_calls: vec![],
+            request_id: EntityId::new(),
+            result_ref,
+            stop_reason: "end_turn".into(),
+            raw_response: raw,
+            usage,
+        }
+    };
+
+    // 1. Non-streaming single JSON response (with and without cache counters).
+    let blocking_plain = make_outcome(
+        r#"{"id":"msg_1","type":"message","usage":{"input_tokens":42,"output_tokens":9}}"#.into(),
+        Some(serde_json::json!({"input_tokens": 42, "output_tokens": 9})),
+    );
+    assert_eq!(
+        super::observed_input_tokens(&blocking_plain, Some(&historical_binding)),
+        Some(42)
+    );
+    assert_eq!(
+        super::observed_input_tokens(&blocking_plain, Some(&profile_binding)),
+        Some(42)
+    );
+
+    let blocking_cached = make_outcome(
+        r#"{"id":"msg_2","type":"message","usage":{"input_tokens":100,"cache_read_input_tokens":400,"cache_creation_input_tokens":50,"output_tokens":12}}"#.into(),
+        Some(serde_json::json!({
+            "input_tokens": 100,
+            "output_tokens": 12,
+            "cache_read_tokens": 400,
+            "cache_write_tokens": 50
+        })),
+    );
+    assert_eq!(
+        super::observed_input_tokens(&blocking_cached, Some(&historical_binding)),
+        Some(550)
+    );
+    assert_eq!(
+        super::observed_input_tokens(&blocking_cached, Some(&profile_binding)),
+        Some(550)
+    );
+
+    // 2. Streamed multi-frame Anthropic response produced via real broker StreamAccumulator:
+    //    `message_start` carries input + cache counters, `message_delta` carries output only.
+    let run_stream = |frames: &[(&str, &str)]| {
+        let mut acc = StreamAccumulator::for_profile(profile_provider.profile(), &compat);
+        let pub_sink = BoundedStreamPublisher::new(
+            EntityId::new(),
+            StreamIdentity::default(),
+            None,
+            None,
+        );
+        for (idx, (event, data)) in frames.iter().enumerate() {
+            let frame = SseFrame {
+                event: Some((*event).to_string()),
+                data: (*data).to_string(),
+            };
+            acc.push_frame(&frame, &pub_sink, idx as i64).unwrap();
+        }
+        let finished = acc.finish(Vec::new());
+        let usage = finished
+            .response
+            .usage
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .unwrap();
+        make_outcome(finished.response.raw_response, usage)
+    };
+
+    let streamed_start_cached = run_stream(&[
+        (
+            "message_start",
+            r#"{"type":"message_start","message":{"id":"msg_s1","usage":{"input_tokens":100,"cache_read_input_tokens":400,"cache_creation_input_tokens":50,"output_tokens":1}}}"#,
+        ),
+        (
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
+        ),
+        (
+            "message_delta",
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}"#,
+        ),
+        ("message_stop", r#"{"type":"message_stop"}"#),
+    ]);
+    assert_eq!(
+        super::observed_input_tokens(&streamed_start_cached, Some(&historical_binding)),
+        Some(550)
+    );
+    assert_eq!(
+        super::observed_input_tokens(&streamed_start_cached, Some(&profile_binding)),
+        Some(550)
+    );
+
+    // 3. Streamed multi-frame where `message_delta` updates `input_tokens` and
+    //    adds `cache_creation_input_tokens` while retaining `cache_read_input_tokens`
+    //    from `message_start`.
+    let streamed_merged = run_stream(&[
+        (
+            "message_start",
+            r#"{"type":"message_start","message":{"id":"msg_s2","usage":{"input_tokens":80,"cache_read_input_tokens":300,"output_tokens":1}}}"#,
+        ),
+        (
+            "message_delta",
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":120,"cache_creation_input_tokens":40,"output_tokens":15}}"#,
+        ),
+        ("message_stop", r#"{"type":"message_stop"}"#),
+    ]);
+    assert_eq!(
+        super::observed_input_tokens(&streamed_merged, Some(&historical_binding)),
+        Some(460)
+    );
+    assert_eq!(
+        super::observed_input_tokens(&streamed_merged, Some(&profile_binding)),
+        Some(460)
+    );
+
+    // Historical `data:`-prefixed SSE frame format is also accepted.
+    let mut sse_prefixed = streamed_merged.clone();
+    sse_prefixed.raw_response = streamed_merged
+        .raw_response
+        .lines()
+        .map(|line| format!("data: {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        super::observed_input_tokens(&sse_prefixed, Some(&historical_binding)),
+        Some(460)
+    );
+
+    // 4. Fail-closed boundaries: mismatched or fabricated counters must stay unknown.
+    let mut bad_input = streamed_merged.clone();
+    bad_input.usage = Some(serde_json::json!({
+        "input_tokens": 80,
+        "output_tokens": 15,
+        "cache_read_tokens": 300,
+        "cache_write_tokens": 40
+    }));
+    assert_eq!(
+        super::observed_input_tokens(&bad_input, Some(&historical_binding)),
+        None
+    );
+
+    let mut bad_cache = streamed_merged.clone();
+    bad_cache.usage = Some(serde_json::json!({
+        "input_tokens": 120,
+        "output_tokens": 15,
+        "cache_read_tokens": 301,
+        "cache_write_tokens": 40
+    }));
+    assert_eq!(
+        super::observed_input_tokens(&bad_cache, Some(&historical_binding)),
+        None
+    );
+
+    let missing_input = make_outcome(
+        concat!(
+            r#"{"type":"message_start","message":{"id":"msg_s3","usage":{"output_tokens":1}}}"#,
+            "\n",
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":15}}"#,
+        )
+        .into(),
+        Some(serde_json::json!({"input_tokens": 0, "output_tokens": 15})),
+    );
+    assert_eq!(
+        super::observed_input_tokens(&missing_input, Some(&historical_binding)),
+        None
+    );
+
+    // Declared profile counter paths govern `ProviderBinding::Profile`:
+    // mismatched or undeclared counters cannot substantiate normalized values.
+    let mut wrong_input_path = profile_provider.profile().clone();
+    wrong_input_path.usage.input_tokens_path = Some("usage.other".into());
+    assert_eq!(
+        super::observed_input_tokens(&streamed_merged, Some(&wrong_input_path.binding())),
+        None
+    );
+
+    let mut undeclared_cache_read = profile_provider.profile().clone();
+    undeclared_cache_read.usage.cache_read_tokens_path = None;
+    assert_eq!(
+        super::observed_input_tokens(&streamed_merged, Some(&undeclared_cache_read.binding())),
+        None
+    );
+
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -9405,6 +9677,10 @@ async fn input_budget_keeps_the_admission_margin() {
     };
     let admitted = crate::context_projection::input_model_caps(&capabilities, 8_192).unwrap();
     assert_eq!(admitted.max_context, 120_265);
+    let largest = shenko_broker::request::ProviderCapabilities {
+        max_context_tokens: Some(u32::MAX), ..capabilities
+    };
+    assert_eq!(crate::context_projection::input_model_caps(&largest, 0).unwrap().max_context, 3_006_477_106);
     drop((dir, agent));
 }
 
@@ -9694,6 +9970,46 @@ async fn seal_production_shape(
             raw_runtime_errors,
         },
     ))
+}
+
+#[tokio::test]
+async fn historical_system_material_is_charged_once_in_the_policy_window() -> anyhow::Result<()> {
+    use crate::context_projection::{prepare_context, wait_for_context_preparer};
+    let (_dir, store, agent) = fixture();
+    let (_offline, handle) = shenko_broker::broker::Broker::offline()?;
+    let caps = shenko_broker::request::ProviderCapabilities {
+        binding: handle.binding().clone(), max_context_tokens: Some(220_000), vision: None,
+    };
+    let mut subject = state(store.clone(), agent)?.with_broker(handle)
+        .with_model_capabilities(Some(caps)).with_max_tokens(None);
+    // Split the synthetic fixed charge between a live contribution and the
+    // historical system row. The latter plus the range pointer costs 53,191.
+    let header = shenko_context_policy::estimate_tokens("[prepared contributions]\n");
+    prepared_contribution_text(&mut subject, &"材".repeat((44_845 - header) as usize));
+    let base = prepare_context(&mut subject, &[])?.unwrap();
+    assert_eq!(base.context.reserved_output_tokens, 8_192);
+    let admitted = 148_265;
+    // Measure the fixture's own immutable material. The old double charge
+    // leaves exactly 46,878 for a window that must itself keep the system row.
+    let fixed = base.context.estimated_input_tokens.unwrap();
+    let prefix = shenko_context_policy::estimate_tokens(&base.payload.system_prompt);
+    let with_separator = shenko_context_policy::estimate_tokens(&format!("{}\n\n", base.payload.system_prompt));
+    let system = "文".repeat((admitted - 46_878 - fixed - (with_separator - prefix)) as usize);
+    store.append_subject_raw_fact(&subject.head, EntityId::new(), "system",
+        &serde_json::json!({"v":1,"text":system}))?;
+    store.append_subject_raw_fact(&subject.head, EntityId::new(), "assistant",
+        &serde_json::json!({"v":1,"text":"旧".repeat(60_000)}))?;
+    let (policy, offered) = OfferedCapacityPolicy::new();
+    subject.context_registry.install(policy).unwrap();
+    assert!(prepare_context(&mut subject, &[])?.is_none());
+    wait_for_context_preparer(&mut subject, &tokio_util::sync::CancellationToken::new()).await;
+    let prepared = prepare_context(&mut subject, &[])?.unwrap();
+    assert_eq!(offered.lock().unwrap()[0], admitted - fixed);
+    assert!(prepared.payload.system_prompt.ends_with(&system));
+    assert!(prepared.context.budget_input_tokens.unwrap() <= admitted);
+    eprintln!("synthetic offered={} window={} charged={}", admitted - fixed,
+        subject.context_registry.ledger().current()?.cost.window_tokens, prepared.context.budget_input_tokens.unwrap());
+    Ok(())
 }
 
 #[tokio::test]
