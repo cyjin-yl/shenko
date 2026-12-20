@@ -67,6 +67,17 @@ pub(super) fn parse_disposition(value: &str, line_no: impl ControlLocation) -> R
     if spec.event_id == EntityId::nil() {
         return Err(invalid(line_no, "dispose requires the durable event id"));
     }
+    // `observed` is read-only history: sealed decisions written before the
+    // disposition language was fixed recorded an unhandled input that way.
+    // A new decision has to say what it did with the event — acknowledged,
+    // deferred, delegated or ignored — so the legacy value is refused here
+    // instead of being newly authored.
+    if spec.disposition == Disposition::Observed {
+        return Err(invalid(
+            line_no,
+            "obsolete disposition observed; name acknowledged, deferred, delegated or ignored",
+        ));
+    }
     if spec.reason.as_deref().unwrap_or("").trim().is_empty()
         && spec.disposition != Disposition::Acknowledged
     {

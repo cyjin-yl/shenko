@@ -109,7 +109,8 @@ impl NodeAuthorityGuard {
         let stored = Node::committed_admission_conn(&self.node.conn, &grant.admission)?
             .context("admission has no committed local control value")?;
         anyhow::ensure!(
-            stored.grant_id == grant.grant_id && stored.admission == grant.admission,
+            stored.grant_id == grant.grant_id && stored.admission == grant.admission
+                && stored.proof == grant.proof,
             "admission grant does not match its actual committed value"
         );
         anyhow::ensure!(

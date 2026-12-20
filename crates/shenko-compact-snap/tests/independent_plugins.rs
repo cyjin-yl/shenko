@@ -75,6 +75,67 @@ async fn without_usable_vision_snapcompact_reports_and_budget_takes_over() {
     host.stop().await.unwrap();
 }
 
+/// One old record carries a few characters outside the BMP (production seq 333:
+/// `@3914024488 👉👈`, 2 of 82 non-whitespace characters). Unifont has no glyph
+/// for U+1F449/U+1F448, but escaping keeps the frame legible, so the strategy
+/// stays usable instead of refusing the whole window forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_few_non_bmp_characters_are_escaped_and_keep_the_strategy_usable() {
+    let (host, registry, _snap) = host_with_both().await;
+    // 2 of 82 non-whitespace characters have no frame glyph, as in seq 333.
+    let emoji_record = format!("@{} {}👉👈{}", "3914024488", "旧".repeat(34), "新".repeat(35));
+    let glyph_less = |text: &str| text
+        .chars()
+        .filter(|c| !c.is_whitespace() && !shenko_compact_snap::render::has_glyph(*c))
+        .count();
+    assert_eq!(emoji_record.chars().filter(|c| !c.is_whitespace()).count(), 82);
+    assert_eq!(glyph_less(&emoji_record), 2);
+    let h = history(|n| if n == 3 { emoji_record.clone() } else {
+        format!("第{n}步：检查 seq {n} 的历史消息")
+    });
+    let items = h.snapshot();
+    let used = items.iter().map(|i| i.tokens).sum();
+
+    let (prepared, attempts) = registry.prepare(&h, &VISION, used).unwrap();
+    assert_eq!(prepared.policy.id, "snapcompact", "attempts: {attempts:?}");
+    assert!(!prepared.derivatives.is_empty(), "the middle history is still archived as frames");
+    // The two glyph-less characters are escaped, not boxed and not dropped.
+    assert_eq!(prepared.cost.unrenderable_chars, 2);
+    // Every frame is introduced by a pointer back to its raw range.
+    let first_image = prepared.entries.iter().position(|e| matches!(e, WindowEntry::Image { .. }));
+    assert!(matches!(prepared.entries[first_image.unwrap() - 1], WindowEntry::Pointer { .. }));
+    // The escape marker is pure ASCII and legible in the frame font itself.
+    let marker = shenko_compact_snap::render::escape('👉');
+    assert_eq!(marker, "[U+1F449]");
+    assert_eq!(shenko_compact_snap::render::render(&marker, 16, 1).unrenderable, 0);
+
+    // A record that is mostly glyph-less is still refused, with the honest count.
+    let unreadable = "🚀🔥✅🎉🙏🤖".repeat(6);
+    let missing = glyph_less(&unreadable);
+    let present = unreadable.chars().filter(|c| !c.is_whitespace()).count();
+    assert!(
+        missing as f32 > present as f32 * 0.5,
+        "the record is mostly glyph-less: {missing} of {present}"
+    );
+    let mostly = history(|n| if n == 3 { unreadable.clone() } else {
+        format!("第{n}步：这条记录可以正常渲染")
+    });
+    let mostly = mostly.snapshot();
+    let policy = SnapCompact::new(SnapConfig::default());
+    let error = policy.prepare(&ContextInput {
+        base: WindowBase {
+            source_window: EntityId::nil(),
+            leaf_seq: mostly.last().unwrap().at.seq,
+            model_generation: 0,
+            policy_epoch: 0,
+        },
+        items: &mostly, caps: &VISION, used_tokens: used, rollover: false,
+    }).unwrap_err();
+    assert!(matches!(error, PolicyError::FrameUnreadable(detail)
+        if detail.starts_with(&format!("{missing} of {present}"))));
+    host.stop().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn snapcompact_renders_frames_and_uninstalls_independently() {
     let (host, registry, snap) = host_with_both().await;

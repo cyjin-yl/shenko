@@ -374,6 +374,9 @@ impl ResourceDomain {
         let capacity = self.admission.admission_limit();
         let external_enforceable = self.external_reserved_units();
         let active = self.admission.active_count();
+        // A quarantined outcome whose guard was never retained still counts
+        // against the budget: `occupied` is `max(active, unknown_charged)`,
+        // so an orphaned debt is neither double-counted nor silently freed.
         let unknown_charged = self.debt.read().len() as u64;
         let occupied = active.max(unknown_charged);
         if occupied.saturating_add(external_enforceable) >= capacity {
@@ -411,8 +414,8 @@ impl ResourceDomain {
     }
 
     /// Recover one armed request whose remote outcome is unknown as a retained
-    /// charge. It may exceed the configured cap and blocks new work until the
-    /// original request is reconciled.
+    /// charge. It may exceed the configured cap and blocks new work until
+    /// the original request is reconciled.
     pub fn recover_unknown(&self) -> AdmissionGuard {
         self.admission.recover_unknown()
     }
@@ -1039,6 +1042,24 @@ mod tests {
         assert_eq!(domain.effective_compute_capacity().value, Some(1));
         assert!(domain.try_admit().is_some());
         drop(guard);
+    }
+
+    /// A quarantined outcome whose guard was never retained is not silently
+    /// freed: `occupied` is `max(active, unknown_charged)`, so the orphaned
+    /// debt holds the domain until it is reconciled.
+    #[test]
+    fn quarantined_debt_without_a_retained_guard_still_holds_the_domain() {
+        let domain = domain("domain-a", "engine-a", Some("inc-1"), 1);
+        let request_id = EntityId::new();
+        domain.quarantine(request_id, 0, "outcome unknown");
+        assert_eq!(domain.compute_budget().unknown_charged, 1);
+        assert!(domain.try_admit().is_none(), "orphaned debt still occupies C");
+        assert_eq!(domain.compute_budget().available, Some(0));
+        // Only reconciliation retires the ledger entry; the caller releases
+        // the charge through the admission guard.
+        assert!(domain.reconcile_debt(request_id));
+        assert_eq!(domain.compute_budget().unknown_charged, 0);
+        domain.try_admit().unwrap().release_never_dispatched();
     }
 
     #[test]

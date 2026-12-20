@@ -10,7 +10,6 @@
 //! | single chat send | `POST /v2/users/{user_openid}/messages` |
 //! | group send | `POST /v2/groups/{group_openid}/messages` |
 //! | channel send | `POST /channels/{channel_id}/messages` |
-//! | edit | `PUT /v2/messages/{message_id}` |
 //! | retract | `DELETE /v2/{users\|groups}/{openid}/messages/{message_id}` |
 //! | typing | `POST /channels/{channel_id}/typing` |
 //! | media upload | `POST /v2/{users\|groups}/{openid}/files` |
@@ -26,6 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use shenko_types::channel::{ChannelAction, ChannelReceipt, UnknownChannelResponse};
 
 use crate::common::{
     CachedToken, PlatformAnswer, PlatformHttp, TokenCache, endpoint_provenance, integer_field,
@@ -36,6 +36,142 @@ use super::config::QqOfficialConfig;
 
 /// Renew the access token this long before it expires.
 pub const TOKEN_RENEW_SKEW: Duration = Duration::from_secs(300);
+
+/// QQ returns business data directly on success. The numeric error field
+/// is optional and cannot stand in for a send's message identity.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MessageVerdict {
+    Accepted { code: Option<i64> },
+    Refused(i64),
+    Unknown(&'static str),
+}
+
+/// QQ's API call guide lists timeouts, deduplication and even successful
+/// submission for audit among the 400xxxxx codes. Only documented denials
+/// before a send qualify. Error text is mutable and never used as evidence.
+fn send_refusal(code: i64, body: &Value) -> bool {
+    matches!(code,
+        // Invalid request, credentials, permission or nonexistent recipient.
+        50006 | 40011000..=40011003 | 40011005 | 40011007 | 40011020..=40011022
+        | 40011026..=40011029 | 40011032 | 40011033 | 40011035..=40011040
+        | 40012001 | 40012002 | 40012004..=40012011 | 40022001
+        // Unsupported payload, expired reply, audience restrictions or quota.
+        | 40034002 | 40034005..=40034013 | 40034024..=40034036
+        | 40034100..=40034103 | 40034105..=40034116 | 40034119
+        | 40034124..=40034128 | 40034130..=40034135 | 40034137..=40034140
+        | 40034142..=40034146 | 40054002..=40054004 | 40054007..=40054011 | 40054013
+        | 40054017 | 40054018
+    ) && body.as_object().is_some_and(|fields| fields.iter().all(|(key, value)| {
+        match key.as_str() {
+            "code" | "err_code" => true,
+            "message" | "msg" | "trace_id" => value.is_string(),
+            // Includes id, timestamp and data.message_audit. Never discard
+            // possible evidence of an accepted or still-pending message.
+            _ => false,
+        }
+    }))
+}
+
+/// Shared by message dispatch and independent OpenAPI acceptance probes.
+/// See the QQ API call guide and the send/DELETE schemas in channel-adapters.md.
+pub fn message_verdict(action: ChannelAction, status: u16, body: &Value) -> MessageVerdict {
+    use MessageVerdict::{Accepted, Refused, Unknown};
+
+    let client_error = action == ChannelAction::Send && matches!(status, 400 | 401 | 403 | 404 | 405 | 429);
+    if !client_error && status != 200 && !(status == 204 && action == ChannelAction::Retract && body.is_null()) {
+        return Unknown("no synchronous success status for this action");
+    }
+    let mut code = None;
+    for key in ["err_code", "code"] {
+        if body.get(key).is_some() {
+            let Some(value) = integer_field(body, key) else {
+                return Unknown("malformed platform code");
+            };
+            if let Some(primary) = code {
+                // Current err_code and legacy code are different namespaces.
+                // QQ reports a missing guild as both a resource error and a
+                // legacy guild authorization check failure in the same 400.
+                if primary != value && !(client_error && status == 400 && (primary, value) == (40022001, 11263)) {
+                    return Unknown("conflicting platform codes");
+                }
+            } else {
+                code = Some(value);
+            }
+        }
+    }
+    let has_id = body["id"].as_str().is_some_and(|id| !id.trim().is_empty());
+    match code {
+        Some(304023 | 304024 | 40034120) => return Unknown("message awaiting audit"),
+        Some(value) if value != 0 && action == ChannelAction::Send && !send_refusal(value, body) => {
+            return Unknown("no conclusive send refusal");
+        }
+        Some(value) if value != 0 => {
+            return if has_id {
+                Unknown("message id accompanied by a refusal")
+            } else {
+                Refused(value)
+            };
+        }
+        _ if client_error => return Unknown("client error without a refusal code"),
+        _ => {}
+    }
+    match action {
+        ChannelAction::Send
+            if has_id
+                && body["timestamp"].as_str().is_some_and(|timestamp| {
+                    chrono::DateTime::parse_from_rfc3339(timestamp).is_ok()
+                }) =>
+        {
+            Accepted { code }
+        }
+        ChannelAction::Retract
+            if body.is_null() || body.as_object().is_some_and(|o| o.is_empty()) =>
+        {
+            Accepted { code }
+        }
+        ChannelAction::Retract | ChannelAction::Typing if code == Some(0) && !has_id => {
+            Accepted { code }
+        }
+        _ => Unknown("missing or inconsistent action receipt"),
+    }
+}
+
+fn message_receipt(
+    action: ChannelAction,
+    answer: PlatformAnswer,
+) -> Result<ChannelReceipt, QqApiError> {
+    let (status, body) = match answer {
+        PlatformAnswer::Answered { status, body }
+        | PlatformAnswer::Rejected { status, body, .. } => (status, body),
+        PlatformAnswer::Unknown { detail } => return Err(QqApiError::Unknown(detail)),
+    };
+    let (accepted, retcode) = match message_verdict(action, status, &body) {
+        // ChannelReceipt requires a normalized return code. Only raw records
+        // whether QQ actually supplied one.
+        MessageVerdict::Accepted { .. } => (true, 0),
+        MessageVerdict::Refused(code) => (false, code),
+        MessageVerdict::Unknown(reason) => {
+            return Err(QqApiError::UncertainResponse {
+                detail: format!("{action:?} HTTP {status}: {reason}"),
+                response: Box::new(UnknownChannelResponse {
+                    http_status: status,
+                    provider_message_id: text_field(&body, "id"),
+                    raw: body,
+                }),
+            });
+        }
+    };
+    Ok(ChannelReceipt {
+        status: status.to_string(),
+        retcode,
+        accepted,
+        provider_message_id: (accepted && action == ChannelAction::Send)
+            .then(|| text_field(&body, "id"))
+            .flatten(),
+        raw: body,
+        observed_at: chrono::Utc::now(),
+    })
+}
 
 /// Why one official QQ call did not produce an accepted result.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -53,6 +189,12 @@ pub enum QqApiError {
     /// The answer was lost; the request may have been executed.
     #[error("qq official outcome unknown: {0}")]
     Unknown(String),
+    /// The answer arrived but cannot settle this message action.
+    #[error("qq official outcome unknown: {detail}")]
+    UncertainResponse {
+        detail: String,
+        response: Box<UnknownChannelResponse>,
+    },
     /// The platform answered, but the answer did not carry what was promised.
     #[error("qq official answer was incomplete: {0}")]
     Incomplete(String),
@@ -125,8 +267,7 @@ impl QqOfficialApi {
             }
             PlatformAnswer::Unknown { detail } => return Err(QqApiError::Unknown(detail)),
         };
-        // The token endpoint answers with `code`; the message endpoints answer
-        // with `err_code`. Both must be zero.
+        // Token acquisition requires a nonempty access_token.
         let code = integer_field(&body, "code").unwrap_or(0);
         if code != 0 {
             return Err(QqApiError::Rejected {
@@ -159,10 +300,11 @@ impl QqOfficialApi {
         if let Some(url) = &self.config.gateway_url {
             return Ok(url.clone());
         }
-        let token = self.access_token().await?;
+        let authorization = self.authorization().await?;
         for path in ["/gateway", "/gateway/bot"] {
             let url = format!("{}{path}", self.config.api_base());
-            let answer = self.http.get(&url, Some(&token)).await;
+            let headers = [("Authorization".to_string(), authorization.clone())];
+            let answer = self.http.get_with_headers(&url, &headers).await;
             if let PlatformAnswer::Answered { body, .. } = answer {
                 if let Some(gateway) = text_field(&body, "url") {
                     return Ok(gateway);
@@ -182,103 +324,41 @@ impl QqOfficialApi {
         }
     }
 
-    /// Send one message to a single chat.
-    pub async fn send_private(
+    /// Finish all asynchronous prerequisites before the plugin checks the
+    /// audience one last time. Only `PreparedMessage::post` can send it.
+    pub(super) async fn prepare_message(
         &self,
-        openid: &str,
-        outbound: &crate::qq_official::outbound::OfficialOutbound,
+        scope: super::outbound::OutboundScope,
+        id: &str,
+        mut body: Value,
         reply_to: Option<&str>,
         msg_seq: u32,
-    ) -> Result<Value, QqApiError> {
-        let url = format!(
-            "{}/v2/users/{openid}/messages",
-            self.config.api_base()
-        );
-        self.send_message(&url, outbound, reply_to, msg_seq, None).await
-    }
-
-    /// Send one message to a group.
-    pub async fn send_group(
-        &self,
-        group_openid: &str,
-        outbound: &crate::qq_official::outbound::OfficialOutbound,
-        reply_to: Option<&str>,
-        msg_seq: u32,
-    ) -> Result<Value, QqApiError> {
-        let url = format!(
-            "{}/v2/groups/{group_openid}/messages",
-            self.config.api_base()
-        );
-        self.send_message(&url, outbound, reply_to, msg_seq, None).await
-    }
-
-    /// Send one message to a guild channel.
-    pub async fn send_channel(
-        &self,
-        channel_id: &str,
-        outbound: &crate::qq_official::outbound::OfficialOutbound,
-        reply_to: Option<&str>,
-    ) -> Result<Value, QqApiError> {
-        let url = format!(
-            "{}/channels/{channel_id}/messages",
-            self.config.api_base()
-        );
-        self.send_message(&url, outbound, reply_to, 1, None).await
-    }
-
-    /// Send one media message; the platform needs the `file_info` of an
-    /// uploaded file.
-    pub async fn send_media(
-        &self,
-        scope: &MediaScope,
-        file_info: &str,
-        reply_to: Option<&str>,
-        msg_seq: u32,
-    ) -> Result<Value, QqApiError> {
-        let url = scope.messages_url(self.config.api_base());
-        let mut body = json!({
-            "msg_type": 7,
-            "media": { "file_info": file_info },
-        });
+    ) -> Result<PreparedMessage<'_>, QqApiError> {
+        use super::outbound::OutboundScope;
+        let base = self.config.api_base();
+        let url = match scope {
+            OutboundScope::Private => format!("{base}/v2/users/{id}/messages"),
+            OutboundScope::Group => format!("{base}/v2/groups/{id}/messages"),
+            OutboundScope::Channel => format!("{base}/channels/{id}/messages"),
+        };
         if let Some(reply) = reply_to {
             body["msg_id"] = Value::String(reply.to_string());
             body["msg_seq"] = json!(msg_seq);
         }
-        self.post_authorized(&url, &body).await
+        Ok(PreparedMessage {
+            http: &self.http,
+            authorization: self.authorization().await?,
+            url,
+            body,
+        })
     }
-
-    /// The shared body of the three message endpoints.
-    async fn send_message(
-        &self,
-        url: &str,
-        outbound: &crate::qq_official::outbound::OfficialOutbound,
-        reply_to: Option<&str>,
-        msg_seq: u32,
-        extra: Option<Value>,
-    ) -> Result<Value, QqApiError> {
-        // The plugin's own surface syntax already decided the message type,
-        // the content field and the quoted message; the platform refuses a
-        // body that carries both `content` and `markdown`.
-        let mut body = outbound.wire_body();
-        if let Some(extra) = extra {
-            for (key, value) in extra.as_object().cloned().unwrap_or_default() {
-                body[key] = value;
-            }
-        }
-        if let Some(reply) = reply_to {
-            body["msg_id"] = Value::String(reply.to_string());
-            body["msg_seq"] = json!(msg_seq);
-        }
-        self.post_authorized(url, &body).await
-    }
-
 
     /// Retract one message of a single chat.
     pub async fn retract_private(
         &self,
         openid: &str,
         message_id: &str,
-    ) -> Result<Value, QqApiError> {
+    ) -> Result<ChannelReceipt, QqApiError> {
         let url = format!(
             "{}/v2/users/{openid}/messages/{message_id}",
             self.config.api_base()
@@ -291,7 +371,7 @@ impl QqOfficialApi {
         &self,
         group_openid: &str,
         message_id: &str,
-    ) -> Result<Value, QqApiError> {
+    ) -> Result<ChannelReceipt, QqApiError> {
         let url = format!(
             "{}/v2/groups/{group_openid}/messages/{message_id}",
             self.config.api_base()
@@ -303,12 +383,12 @@ impl QqOfficialApi {
     ///
     /// The platform offers this only for channels. A single chat or a group
     /// has no typing endpoint, and this adapter does not pretend otherwise.
-    pub async fn typing(&self, channel_id: &str) -> Result<Value, QqApiError> {
+    pub async fn typing(&self, channel_id: &str) -> Result<ChannelReceipt, QqApiError> {
         let url = format!(
             "{}/channels/{channel_id}/typing",
             self.config.api_base()
         );
-        self.post_authorized(&url, &json!({})).await
+        message_receipt(ChannelAction::Typing, self.post_authorized(&url, &json!({})).await?)
     }
 
     /// Upload media and return the platform's `file_info`.
@@ -343,7 +423,7 @@ impl QqOfficialApi {
             }
         }
         let url = scope.files_url(self.config.api_base());
-        let answer = self.post_authorized(&url, &body).await?;
+        let answer = self.post_upload(&url, &body).await?;
         let file_info = text_field(&answer, "file_info").ok_or_else(|| {
             QqApiError::Incomplete("media upload answer carried no file_info".to_string())
         })?;
@@ -371,7 +451,7 @@ impl QqOfficialApi {
             "sha1": sha1_hex(bytes),
             "md5_10m": md5_hex(&bytes[..bytes.len().min(10_002_432)]),
         });
-        let answer = self.post_authorized(&url, &body).await?;
+        let answer = self.post_upload(&url, &body).await?;
         let upload_id = text_field(&answer, "upload_id").ok_or_else(|| {
             QqApiError::Incomplete("upload_prepare answer carried no upload_id".to_string())
         })?;
@@ -420,21 +500,27 @@ impl QqOfficialApi {
                 "block_size": block_size.to_string(),
                 "md5": md5_hex(chunk),
             });
-            self.post_authorized(&finish_url, &finish_body).await?;
+            self.post_upload(&finish_url, &finish_body).await?;
         }
         Ok(upload_id)
     }
 
     /// `POST` with the bot's authorization header.
-    async fn post_authorized(&self, url: &str, body: &Value) -> Result<Value, QqApiError> {
+    async fn post_authorized(&self, url: &str, body: &Value) -> Result<PlatformAnswer, QqApiError> {
         let authorization = self.authorization().await?;
         let headers = vec![("Authorization".to_string(), authorization)];
-        match self.http.post_json_with_headers(url, &headers, body).await {
-            PlatformAnswer::Answered { body, .. } => {
-                if let Some(code) = integer_field(&body, "err_code") {
+        Ok(self.http.post_json_with_headers(url, &headers, body).await)
+    }
+
+    async fn post_upload(&self, url: &str, body: &Value) -> Result<Value, QqApiError> {
+        match self.post_authorized(url, body).await? {
+            PlatformAnswer::Answered { status, body } => {
+                if let Some(code) =
+                    integer_field(&body, "err_code").or_else(|| integer_field(&body, "code"))
+                {
                     if code != 0 {
                         return Err(QqApiError::Rejected {
-                            status: 200,
+                            status,
                             code: Some(code),
                             message: text_field(&body, "message").unwrap_or_default(),
                         });
@@ -442,32 +528,43 @@ impl QqOfficialApi {
                 }
                 Ok(body)
             }
-            PlatformAnswer::Rejected { status, code, message, .. } => {
-                Err(QqApiError::Rejected {
-                    status,
-                    code,
-                    message,
-                })
-            }
+            PlatformAnswer::Rejected {
+                status,
+                code,
+                message,
+                ..
+            } => Err(QqApiError::Rejected {
+                status,
+                code,
+                message,
+            }),
             PlatformAnswer::Unknown { detail } => Err(QqApiError::Unknown(detail)),
         }
     }
 
     /// `DELETE` with the bot's authorization header.
-    async fn delete_authorized(&self, url: &str) -> Result<Value, QqApiError> {
+    async fn delete_authorized(&self, url: &str) -> Result<ChannelReceipt, QqApiError> {
         let authorization = self.authorization().await?;
         let headers = vec![("Authorization".to_string(), authorization)];
-        match self.http.delete_with_headers(url, &headers).await {
-            PlatformAnswer::Answered { body, .. } => Ok(body),
-            PlatformAnswer::Rejected { status, code, message, .. } => {
-                Err(QqApiError::Rejected {
-                    status,
-                    code,
-                    message,
-                })
-            }
-            PlatformAnswer::Unknown { detail } => Err(QqApiError::Unknown(detail)),
-        }
+        message_receipt(
+            ChannelAction::Retract,
+            self.http.delete_with_headers(url, &headers).await,
+        )
+    }
+}
+
+pub(super) struct PreparedMessage<'a> {
+    http: &'a PlatformHttp,
+    authorization: String,
+    url: String,
+    body: Value,
+}
+
+impl PreparedMessage<'_> {
+    pub(super) async fn post(self) -> Result<ChannelReceipt, QqApiError> {
+        let headers = [("Authorization".to_string(), self.authorization)];
+        let answer = self.http.post_json_with_headers(&self.url, &headers, &self.body).await;
+        message_receipt(ChannelAction::Send, answer)
     }
 }
 
@@ -492,13 +589,6 @@ impl MediaScope {
         match self {
             MediaScope::User(openid) => format!("{base}/v2/users/{openid}/files"),
             MediaScope::Group(openid) => format!("{base}/v2/groups/{openid}/files"),
-        }
-    }
-
-    fn messages_url(&self, base: &str) -> String {
-        match self {
-            MediaScope::User(openid) => format!("{base}/v2/users/{openid}/messages"),
-            MediaScope::Group(openid) => format!("{base}/v2/groups/{openid}/messages"),
         }
     }
 

@@ -42,6 +42,39 @@ struct AdmissionEnvelope {
     action: serde_json::Value,
 }
 
+enum ReplayAction {
+    NativeClaim,
+    NativeArm,
+    NativeDispatch,
+    NativeCompletion,
+    StepCommit,
+}
+
+impl AdmissionEnvelope {
+    fn validate_identity(&self, admission: &CommitAdmission) -> Result<()> {
+        ensure!(self.schema_version == 1 && self.kind == "store.control_admission"
+            && self.head.agent_id == admission.subject_id
+            && self.head.branch_id == admission.branch_id
+            && self.head.controller_epoch == admission.controller_epoch
+            && self.head.software_generation == admission.software_generation,
+            "chosen control envelope disagrees with its immutable admission");
+        Ok(())
+    }
+
+    // Classify by kind alone. An S1 without a transition may still recover
+    // from its original plan after the full predecessor checks.
+    fn replay_action(&self) -> Option<ReplayAction> {
+        match self.action["kind"].as_str()? {
+            "native.claim" => Some(ReplayAction::NativeClaim),
+            "native.arm" => Some(ReplayAction::NativeArm),
+            "native.dispatch" => Some(ReplayAction::NativeDispatch),
+            "native.complete" | "native.finish" => Some(ReplayAction::NativeCompletion),
+            "subject.step_commit" => Some(ReplayAction::StepCommit),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RequestArmingPredecessor {
@@ -243,7 +276,13 @@ impl Store {
                 original_head: predecessor.head,
             })
         } else {
-            Ok(self.inspect_control_predecessor(&envelope.predecessor_ref, admission)?)
+            // A scoped predecessor proves this action's own read scope, and
+            // the sealed envelope names the typed rows that scope was frozen
+            // from: the same task and creator dependencies the writer used.
+            Ok(self.inspect_control_predecessor_for_recovery(
+                &envelope.predecessor_ref, admission,
+                &envelope.expected_tasks, &envelope.expected_steps,
+            )?)
         }
     }
 
@@ -363,12 +402,7 @@ impl Store {
             self.verify_admission_objects(&grant.admission.payload_ref)?;
             let bytes = self.cas.read_object(&grant.admission.payload_ref.digest)?;
             let read: &AdmissionEnvelope = envelope.insert(serde_json::from_slice(&bytes)?);
-            ensure!(read.schema_version == 1 && read.kind == "store.control_admission"
-                && read.head.agent_id == grant.admission.subject_id
-                && read.head.branch_id == grant.admission.branch_id
-                && read.head.controller_epoch == grant.admission.controller_epoch
-                && read.head.software_generation == grant.admission.software_generation,
-                "chosen control envelope disagrees with its immutable admission");
+            read.validate_identity(&grant.admission)?;
             // A narrowed predecessor (frozen S1, request arming/dispatch) is
             // verified by its own action-specific reader here too: this closure
             // is the first validation after a crash, and the generic reader
@@ -397,65 +431,27 @@ impl Store {
         ensure!(evidence.source_ledger_id == envelope.source_ledger_id
             && serde_json::to_value(&evidence.original_head)? == serde_json::to_value(&envelope.head)?,
             "chosen control predecessor disagrees with its source envelope");
-        if envelope.action["kind"] == "native.claim"
+        let replay = envelope.replay_action();
+        if let Some(action) = &replay
             && let Some(reference) = envelope.action.get("transition_ref")
         {
-            let reference: ObjectRef = serde_json::from_value(reference.clone())?;
-            match self.recover_claim_transition(grant, &reference) {
-                Ok(_) => return Ok(ControlRecoveryOutcome::RecoveredCanonical),
-                Err(ShenkoError::Conflict(_) | ShenkoError::NotFound(_) | ShenkoError::ResnapshotRequired { .. }) => {}
-                Err(error) => return Err(error.into()),
-            }
-            self.retain_control_reconciliation(grant, &envelope, &evidence.fingerprint)?;
-            return Ok(ControlRecoveryOutcome::ReconciliationRequired);
-        }
-        if envelope.action["kind"] == "native.arm"
-            && let Some(reference) = envelope.action.get("transition_ref")
-        {
-            let reference: ObjectRef = serde_json::from_value(reference.clone())?;
-            match self.recover_arm_transition(grant, &reference) {
-                Ok(_) => return Ok(ControlRecoveryOutcome::RecoveredCanonical),
-                Err(ShenkoError::Conflict(_) | ShenkoError::NotFound(_) | ShenkoError::ResnapshotRequired { .. }) => {}
-                Err(error) => return Err(error.into()),
-            }
-            self.retain_control_reconciliation(grant, &envelope, &evidence.fingerprint)?;
-            return Ok(ControlRecoveryOutcome::ReconciliationRequired);
-        }
-        if envelope.action["kind"] == "native.dispatch"
-            && let Some(reference) = envelope.action.get("transition_ref")
-        {
-            let reference: ObjectRef = serde_json::from_value(reference.clone())?;
-            match self.recover_dispatch_transition(grant, &reference) {
-                Ok(_) => return Ok(ControlRecoveryOutcome::RecoveredCanonical),
-                Err(ShenkoError::Conflict(_) | ShenkoError::NotFound(_) | ShenkoError::ResnapshotRequired { .. }) => {}
-                Err(error) => return Err(error.into()),
-            }
-            self.retain_control_reconciliation(grant, &envelope, &evidence.fingerprint)?;
-            return Ok(ControlRecoveryOutcome::ReconciliationRequired);
-        }
-        if matches!(envelope.action["kind"].as_str(), Some("native.complete" | "native.finish"))
-            && let Some(reference) = envelope.action.get("transition_ref")
-        {
-            let reference: ObjectRef = serde_json::from_value(reference.clone())?;
-            match self.recover_native_transition(grant, &reference) {
-                Ok(_) => return Ok(ControlRecoveryOutcome::RecoveredCanonical),
-                Err(ShenkoError::Conflict(_) | ShenkoError::NotFound(_) | ShenkoError::ResnapshotRequired { .. }) => {}
-                Err(error) => return Err(error.into()),
-            }
-            self.retain_control_reconciliation(grant, &envelope, &evidence.fingerprint)?;
-            return Ok(ControlRecoveryOutcome::ReconciliationRequired);
-        }
-        if envelope.action["kind"] == "subject.step_commit"
-            && let Some(reference) = envelope.action.get("transition_ref")
-        {
-            let reference: ObjectRef = serde_json::from_value(reference.clone())?;
-            let step: SubjectStep = serde_json::from_value(envelope.action["step"].clone())?;
-            let expected_head: SubjectBranchHead = serde_json::from_value(envelope.action["expected_head"].clone())?;
-            let next: EntityId = serde_json::from_value(envelope.action["next_step_id"].clone())?;
-            ensure!(serde_json::to_value(&expected_head)? == serde_json::to_value(&envelope.head)?,
-                "canonical S1 head differs from its admitted envelope");
-            match self.recover_step_transition(grant, &reference, &step, &expected_head, next) {
-                Ok(_) => return Ok(ControlRecoveryOutcome::RecoveredCanonical),
+            let reference = ObjectRef::deserialize(reference)?;
+            let outcome = match action {
+                ReplayAction::NativeClaim => self.recover_claim_transition(grant, &reference).map(|_| ()),
+                ReplayAction::NativeArm => self.recover_arm_transition(grant, &reference).map(|_| ()),
+                ReplayAction::NativeDispatch => self.recover_dispatch_transition(grant, &reference).map(|_| ()),
+                ReplayAction::NativeCompletion => self.recover_native_transition(grant, &reference).map(|_| ()),
+                ReplayAction::StepCommit => {
+                    let step = SubjectStep::deserialize(&envelope.action["step"])?;
+                    let expected_head = SubjectBranchHead::deserialize(&envelope.action["expected_head"])?;
+                    let next = EntityId::deserialize(&envelope.action["next_step_id"])?;
+                    ensure!(serde_json::to_value(&expected_head)? == serde_json::to_value(&envelope.head)?,
+                        "canonical S1 head differs from its admitted envelope");
+                    self.recover_step_transition(grant, &reference, &step, &expected_head, next).map(|_| ())
+                }
+            };
+            match outcome {
+                Ok(()) => return Ok(ControlRecoveryOutcome::RecoveredCanonical),
                 Err(ShenkoError::Conflict(_) | ShenkoError::NotFound(_) | ShenkoError::ResnapshotRequired { .. }) => {}
                 Err(error) => return Err(error.into()),
             }
@@ -464,7 +460,7 @@ impl Store {
         }
         let compatible = evidence.original_source && !self.control_admission_applied(&grant.admission)?
             && serde_json::to_value(&current)? == serde_json::to_value(&envelope.head)?;
-        if try_original && compatible && envelope.action["kind"] == "subject.step_commit" {
+        if try_original && compatible && matches!(replay, Some(ReplayAction::StepCommit)) {
             let step: SubjectStep = serde_json::from_value(envelope.action["step"].clone())?;
             let expected_head: SubjectBranchHead = serde_json::from_value(envelope.action["expected_head"].clone())?;
             let next_step_id: EntityId = serde_json::from_value(envelope.action["next_step_id"].clone())?;
@@ -484,6 +480,33 @@ impl Store {
         }
         self.retain_control_reconciliation(grant, &envelope, &evidence.fingerprint)?;
         Ok(ControlRecoveryOutcome::ReconciliationRequired)
+    }
+
+    /// Resolve an unapplied action kind that has no canonical replay path
+    /// from its small admission envelope alone. Reading and verifying a
+    /// legacy whole-snapshot predecessor closure cannot change the outcome:
+    /// the action always becomes retained reconciliation debt. Returning
+    /// `None` leaves recoverable action kinds to the full recovery path.
+    pub fn reconcile_unreplayable_control_admission(
+        &self, grant: &CommitAuthorityGrant,
+    ) -> Result<Option<ControlRecoveryOutcome>> {
+        if let Some(outcome) = self.settled_control_recovery(grant)? {
+            return Ok(Some(outcome));
+        }
+        let bytes = self.cas.read_object(&grant.admission.payload_ref.digest)?;
+        ensure!(bytes.len() as u64 == grant.admission.payload_ref.bytes
+            && Digest::blake3(&bytes) == grant.admission.payload_ref.digest,
+            "chosen control envelope differs from its identity");
+        let envelope: AdmissionEnvelope = serde_json::from_slice(&bytes)?;
+        envelope.validate_identity(&grant.admission)?;
+        if envelope.replay_action().is_some() {
+            return Ok(None);
+        }
+        let historical = self.load_subject(grant.admission.subject_id)?.0.branch_id != grant.admission.branch_id;
+        self.retain_reconciliation_debt(grant, Some(&envelope), None,
+            if historical { "historical admission evidence unverifiable" } else { "selected-plan recovery unavailable" },
+            Some("full predecessor closure not read: action kind has no canonical replay path".into()))?;
+        Ok(Some(ControlRecoveryOutcome::ReconciliationRequired))
     }
 
     fn retain_control_reconciliation(

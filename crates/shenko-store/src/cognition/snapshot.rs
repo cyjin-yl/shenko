@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use rusqlite::{OptionalExtension, TransactionBehavior};
 
 use shenko_types::ids::{EntityId, LedgerSeq};
-use shenko_types::object::{Digest, ObjectRef};
+use shenko_types::object::Digest;
 
 use crate::cognition_archive::{
     CognitionDerivative, CognitionFileDescriptor, CognitionFileOrigin, CognitionGap,
@@ -34,8 +34,6 @@ struct Collected {
     rows: Vec<CognitionRow>,
     derivatives: Vec<CognitionDerivative>,
     objects: Vec<CognitionObjectDescriptor>,
-    declared_roots: Vec<ObjectRef>,
-    external: Vec<Digest>,
     files: Vec<(CognitionFileDescriptor, PathBuf)>,
     file_origins: Vec<CognitionFileOrigin>,
     git_history: Option<CognitionGitDescriptor>,
@@ -203,8 +201,27 @@ impl Store {
     /// exist and must hash to its digest, otherwise the snapshot is
     /// incomplete and cannot be claimed recoverable.
     pub fn export_cognition(&self, options: &CognitionSnapshotOptions) -> Result<CognitionExport> {
-        let publication = Arc::new(crate::timing::measure("snapshot.cas_publication_wait", || self.ledger.acquire_cas_publication())?);
-        self.export_cognition_owned(options, publication, None)
+        self.export_cognition_with_gate(options, None)
+    }
+
+    /// [`Store::export_cognition`] with an optional cancellation/deadline gate
+    /// on the CAS closure traversal. Snapshot order is reserved with the SQL
+    /// view. Cancellation may leave a gap, never an archive or peer receipt.
+    pub fn export_cognition_with_gate(
+        &self,
+        options: &CognitionSnapshotOptions,
+        gate: Option<&crate::roots::ClosureGate<'_>>,
+    ) -> Result<CognitionExport> {
+        if let Some(gate) = gate { gate.check_cancelled()?; }
+        let publication = Arc::new(crate::timing::measure("snapshot.cas_publication_wait", || self.snapshot_lease(gate))?);
+        self.export_cognition_owned(options, publication, None, gate)
+    }
+
+    fn snapshot_lease(&self, gate: Option<&crate::roots::ClosureGate<'_>>) -> Result<crate::roots::CasWriteLease> {
+        match gate {
+            Some(_) => crate::roots::CasWriteLease::acquire_gated(self.cas.base(), gate),
+            None => self.ledger.acquire_cas_publication().map_err(Into::into),
+        }
     }
 
     /// The caller acquires publication before its original physical permit.
@@ -213,32 +230,14 @@ impl Store {
         publication: &StorePublication,
         permit: Option<&shenko_types::installation::InstallationPermit>) -> Result<CognitionExport> {
         let publication = publication.retain_cas(&self.cas)?;
-        self.export_cognition_owned(options, publication, permit)
-    }
-
-    pub(crate) fn export_cognition_for_control(
-        &self,
-        options: &CognitionSnapshotOptions,
-    ) -> Result<(CognitionExport, Vec<ObjectRef>, Vec<Digest>)> {
-        let publication = Arc::new(crate::timing::measure("snapshot.cas_publication_wait", || {
-            self.ledger.acquire_cas_publication()
-        })?);
-        self.export_cognition_owned_with_roots(options, publication, None)
+        self.export_cognition_owned(options, publication, permit, None)
     }
 
     fn export_cognition_owned(&self, options: &CognitionSnapshotOptions,
         publication: Arc<crate::roots::CasWriteLease>,
-        permit: Option<&shenko_types::installation::InstallationPermit>) -> Result<CognitionExport> {
-        Ok(self.export_cognition_owned_with_roots(options, publication, permit)?.0)
-    }
-
-    fn export_cognition_owned_with_roots(
-        &self,
-        options: &CognitionSnapshotOptions,
-        publication: Arc<crate::roots::CasWriteLease>,
         permit: Option<&shenko_types::installation::InstallationPermit>,
-    ) -> Result<(CognitionExport, Vec<ObjectRef>, Vec<Digest>)> {
-        let collected = self.collect_snapshot(options, true, true, permit)?;
+        gate: Option<&crate::roots::ClosureGate<'_>>) -> Result<CognitionExport> {
+        let collected = self.collect_snapshot(options, true, true, permit, gate)?;
         let fingerprint = fingerprint_of(&collected);
         let source_snapshot_seq = collected
             .snapshot_seq
@@ -268,17 +267,14 @@ impl Store {
             gaps: collected.gaps,
         };
         crate::cognition_archive::validate_manifest_schema(&manifest)?;
-        Ok((
-            CognitionExport {
-                manifest,
-                cas: Arc::clone(&self.cas),
-                files: collected.files,
-                git_bundle: collected.git_bundle,
-                _publication: publication,
-            },
-            collected.declared_roots,
-            collected.external,
-        ))
+        if let Some(gate) = gate { gate.check_cancelled()?; }
+        Ok(CognitionExport {
+            manifest,
+            cas: Arc::clone(&self.cas),
+            files: collected.files,
+            git_bundle: collected.git_bundle,
+            _publication: publication,
+        })
     }
 
     /// Write the recovery snapshot as a streamable archive.
@@ -315,18 +311,32 @@ impl Store {
         &self,
         options: &CognitionSnapshotOptions,
     ) -> Result<(Digest, LedgerSeq)> {
-        let _publication = self.ledger.acquire_cas_publication()?;
+        self.cognition_fingerprint_with_gate(options, None)
+    }
+
+    /// [`Store::cognition_fingerprint`] with an optional cancellation/deadline
+    /// gate on the CAS closure traversal. A gated stop returns `Err` and
+    /// leaves the fingerprint memo untouched, so the next call recomputes.
+    pub fn cognition_fingerprint_with_gate(
+        &self,
+        options: &CognitionSnapshotOptions,
+        gate: Option<&crate::roots::ClosureGate<'_>>,
+    ) -> Result<(Digest, LedgerSeq)> {
+        if let Some(gate) = gate { gate.check_cancelled()?; }
+        let _publication = self.snapshot_lease(gate)?;
         // Taken before collecting: a change after this point differs next time.
         let stamp = self.fingerprint_stamp(options)?;
         if let Some(memo) = self.cognition_fingerprint_memo.lock().iter()
             .find(|memo| memo.stamp == stamp && memo.computed_at.elapsed() < FINGERPRINT_MEMO_MAX_AGE)
         {
+            if let Some(gate) = gate { gate.check_cancelled()?; }
             return Ok((memo.fingerprint.clone(), memo.high_water));
         }
         let computed_at = std::time::Instant::now();
-        let collected = self.collect_snapshot(options, false, false, None)?;
+        let collected = self.collect_snapshot(options, false, false, None, gate)?;
         let fingerprint = fingerprint_of(&collected);
         let high_water = collected.high_water;
+        if let Some(gate) = gate { gate.check_cancelled()?; }
         // One entry per option set: the local report and each peer's options
         // are asked every replication pass and must not evict each other.
         let mut memos = self.cognition_fingerprint_memo.lock();
@@ -365,18 +375,19 @@ impl Store {
         allocate_order: bool,
         archive: bool,
         permit: Option<&shenko_types::installation::InstallationPermit>,
+        gate: Option<&crate::roots::ClosureGate<'_>>,
     ) -> Result<Collected> {
         let (rows, derivatives, agent_id, high_water, snapshot_seq) =
-            crate::timing::measure("snapshot.rows", || self.snapshot_rows(allocate_order, options.local_boundary_preserved, permit))?;
+            crate::timing::measure("snapshot.rows", || self.snapshot_rows(allocate_order, options.local_boundary_preserved, permit, gate))?;
         let historical_epoch = options.historical_controller_epoch;
         let historical_commit_seq = options.historical_commit_seq;
-        let (roots, declared_roots, external, missing_external) =
+        let (roots, _declared_roots, _external, missing_external) =
             self.cognition_object_roots_detailed_filtered(&rows, |row| {
                 historical_epoch.is_none_or(|epoch| !historical_control_row(
                     row, epoch, historical_commit_seq,
                 ))
             });
-        let (objects, missing) = crate::timing::measure("snapshot.closure", || self.collect_closure(&roots))?;
+        let (objects, missing) = crate::timing::measure("snapshot.closure", || self.collect_closure_gated(&roots, gate))?;
 
         let mut files: Vec<(CognitionFileDescriptor, PathBuf)> = Vec::new();
         let retired_roots = if options.memory_root.is_some() || !options.workspace_roots.is_empty() {
@@ -474,8 +485,6 @@ impl Store {
             rows,
             derivatives,
             objects,
-            declared_roots,
-            external,
             files,
             file_origins,
             git_history,
@@ -494,13 +503,8 @@ impl Store {
         allocate_order: bool,
         local_boundary_preserved: bool,
         borrowed: Option<&shenko_types::installation::InstallationPermit>,
-    ) -> Result<(
-        Vec<CognitionRow>,
-        Vec<CognitionDerivative>,
-        Option<EntityId>,
-        LedgerSeq,
-        Option<u64>,
-    )> {
+        gate: Option<&crate::roots::ClosureGate<'_>>,
+    ) -> Result<SnapshotRead> {
         let owned = if allocate_order && borrowed.is_none() {
             crate::timing::measure("snapshot.installation_wait", || self.ledger.acquire_installation(false))?
         } else { None };
@@ -516,7 +520,9 @@ impl Store {
             let _begin = crate::timing::Phase::new("sqlite.begin_deferred_reader");
             let tx = reader.transaction_with_behavior(TransactionBehavior::Deferred).map_err(db)?;
             drop(_begin);
+            if let Some(gate) = gate { gate.check_cancelled()?; }
             let read = self.read_snapshot(&tx, false, local_boundary_preserved)?;
+            if let Some(gate) = gate { gate.check_cancelled()?; }
             tx.commit().map_err(db)?;
             return Ok(read);
         }
@@ -529,7 +535,10 @@ impl Store {
         let _begin = crate::timing::Phase::new(if allocate_order { "sqlite.begin_immediate" } else { "sqlite.begin_deferred" });
         let tx = conn.transaction_with_behavior(behavior).map_err(db)?;
         drop(_begin);
+        let _order = gate.filter(|_| allocate_order).and_then(|gate| gate.reserve_order());
+        if let Some(gate) = gate { gate.check_cancelled()?; }
         let read = self.read_snapshot(&tx, allocate_order, local_boundary_preserved)?;
+        if let Some(gate) = gate { gate.check_cancelled()?; }
         crate::timing::measure("sqlite.commit", || tx.commit()).map_err(db)?;
         Ok(read)
     }
@@ -668,7 +677,7 @@ fn fingerprint_of(collected: &Collected) -> Digest {
     )
 }
 
-pub(super) fn fingerprint_of_manifest(manifest: &CognitionManifest) -> Digest {
+pub(crate) fn fingerprint_of_manifest(manifest: &CognitionManifest) -> Digest {
     fingerprint_parts(
         &manifest.rows,
         &manifest.objects,
@@ -774,7 +783,7 @@ mod tests {
         let worker = std::thread::spawn(move || {
             // The stamp briefly reads two counters from the shared
             // connection; only the table read must not wait on it.
-            let fingerprint = reader.collect_snapshot(&CognitionSnapshotOptions::default(), false, false, None)
+            let fingerprint = reader.collect_snapshot(&CognitionSnapshotOptions::default(), false, false, None, None)
                 .map(|collected| collected.high_water);
             done.send(fingerprint.is_ok()).unwrap();
         });

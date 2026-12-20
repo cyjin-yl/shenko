@@ -6,7 +6,9 @@ pub mod store;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 pub mod authority;
-mod timing;
+/// Wall-time observations of Store work and of the subject phases that drive
+/// it. Diagnostics only: bounded, non-durable, and free when disabled.
+pub mod timing;
 mod control_recovery;
 mod control_transition;
 mod dispatch_transition;
@@ -36,6 +38,7 @@ pub mod roots;
 pub mod ledger;
 pub mod memory;
 pub mod memory_git_ack;
+pub mod memory_documents;
 pub mod research;
 pub mod identity;
 pub mod session_events;
@@ -55,6 +58,8 @@ pub mod contacts;
 pub mod recovery_sources;
 pub mod retained_objects;
 pub use retained_objects::{RetainedObjectSnapshot, RetentionLimits};
+mod object_gc;
+pub use object_gc::{ObjectGcPolicy, ObjectGcReport};
 pub mod semantic_wait;
 pub mod seat;
 pub mod runtime_boundary;
@@ -81,6 +86,7 @@ pub use cas::*;
 pub use roots::*;
 pub use ledger::*;
 pub use memory::*;
+pub use memory_documents::*;
 pub use research::*;
 pub use session_events::*;
 pub use context_windows::*;

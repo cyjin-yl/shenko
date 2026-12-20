@@ -10,7 +10,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::{Deserialize, Serialize};
 use shenko_types::{
     authority::{CommitAdmission, CommitAuthorityGrant, CommitAuthorityGuard,
-        CommitAuthorityProvider, CommitAuthorityStamp, authority_fenced},
+        CommitAuthorityProvider, CommitAuthorityStamp, authority_fenced,
+        is_model_evidence_fenced},
     commit::CommitRef,
     error::ShenkoError,
     ids::{ControllerEpoch, EntityId, RuntimeGeneration},
@@ -45,9 +46,23 @@ CREATE INDEX IF NOT EXISTS control_materializations_subject_seq ON control_mater
 #[derive(Default)]
 pub(crate) struct AuthorityRuntime {
     provider: RwLock<Option<Arc<dyn CommitAuthorityProvider>>>,
+    // One serial subject. Only a fresh arm interrupted between order and
+    // reservation can resume here. On process loss Node owns crash recovery.
+    deferred_arm: RwLock<Option<Arc<DeferredArm>>>,
     /// A superseded live process cannot call takeover again and steal back
     /// the new writer's slot. A new Store incarnation explicitly resumes it.
     activated: AtomicBool,
+}
+
+struct DeferredArm {
+    grant: CommitAuthorityGrant,
+    predecessor: ObjectRef,
+    request_id: EntityId,
+}
+
+pub(crate) fn request_position(previous: &SubjectStep) -> String {
+    format!("step/{}/request-after/{}", previous.step_id,
+        previous.active_request_id.unwrap_or_else(EntityId::nil))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +85,7 @@ pub(crate) struct AdmissionPosition {
     pub reads: Vec<String>,
     pub operation_id: Option<EntityId>,
     pub attempt_id: Option<EntityId>,
+    pub arm_request_id: Option<EntityId>,
     pub bind_parent: bool,
     pub expected_tasks: Vec<TaskRecord>,
     /// Rows whose structural authority fields are checked by the boundary
@@ -109,13 +125,14 @@ impl AuthorityRuntime {
         self.activated.load(Ordering::Acquire)
     }
 
-    pub(crate) fn reserve(&self, ledger: &crate::ledger::Ledger) -> Result<AuthorityReservation, ShenkoError> {
+    fn reserve(&self, ledger: &crate::ledger::Ledger, operator: bool) -> Result<AuthorityReservation, ShenkoError> {
         let publication = ledger.acquire_cas_publication()?;
         let provider = self.provider.read().clone();
         let mut permit = ledger.acquire_installation(true)?;
-        let guard = provider.as_ref().map(|provider| match permit.take() {
-            Some(permit) => provider.acquire_installed(None, permit),
-            None => provider.acquire(None),
+        let guard = provider.as_ref().map(|provider| match (operator, permit.take()) {
+            (true, permit) => provider.acquire_operator_reconciliation(permit),
+            (false, Some(permit)) => provider.acquire_installed(None, permit),
+            (false, None) => provider.acquire(None),
         }).transpose()?;
         Ok(AuthorityReservation {
             guard,
@@ -125,28 +142,57 @@ impl AuthorityRuntime {
         })
     }
 
-    pub(crate) fn prepare(&self, ledger: &crate::ledger::Ledger, admission: CommitAdmission,
-        publication: crate::roots::CasWriteLease) -> Result<AuthorityReservation, ShenkoError> {
+    fn prepare(&self, ledger: &crate::ledger::Ledger, admission: CommitAdmission,
+        publication: crate::roots::CasWriteLease, arm: Option<(EntityId, ObjectRef)>,
+        deferred: Option<Arc<DeferredArm>>) -> Result<AuthorityReservation, ShenkoError> {
         let Some(provider) = self.provider.read().clone() else {
             return Ok(AuthorityReservation::unbound(ledger.acquire_installation(true)?, publication));
         };
-        let grant = crate::timing::measure("authority.order", || provider.prepare(&admission))?;
+        // Rebuild the whole descriptor from the live head, frozen input,
+        // quota claim and original predecessor. Exact equality below includes
+        // the sealed action bytes. Never re-propose or turn a replay fresh.
+        let grant = match &deferred {
+            Some(original) => Some(original.grant.clone()),
+            None => crate::timing::measure("authority.order", || provider.prepare(&admission))?,
+        };
         if grant.as_ref().is_some_and(|grant| grant.admission != admission) {
             return Err(authority_fenced("authority returned a grant for another immutable action"));
         }
-        let permit = crate::timing::measure("authority.installation_wait", || ledger.acquire_installation(grant.as_ref().is_none_or(|grant| !grant.replayed)))
-            .inspect_err(|_| {
-                if let Some(grant) = &grant { provider.action_unmaterialized(grant); }
-            })?;
-        let acquired = crate::timing::measure("authority.acquire", || match permit {
-            Some(permit) => provider.acquire_installed(grant.as_ref(), permit),
-            None => provider.acquire(grant.as_ref()),
-        });
-        let guard = acquired.inspect_err(|_| {
-            if let Some(grant) = &grant { provider.action_unmaterialized(grant); }
-        })?;
+        let guard = match acquire_ordered(ledger, provider.as_ref(), grant.as_ref()) {
+            Ok(guard) => guard,
+            Err(error) => {
+                if deferred.is_none() && is_model_evidence_fenced(&error)
+                    && let Some((request_id, predecessor)) = arm
+                    && let Some(grant) = grant.filter(|g| !g.replayed)
+                {
+                    *self.deferred_arm.write() = Some(Arc::new(DeferredArm { grant, predecessor, request_id }));
+                }
+                return Err(error);
+            }
+        };
+        // The reservation now owns the ordinary unmaterialized-action callback.
+        if deferred.is_some() { self.deferred_arm.write().take(); }
         Ok(AuthorityReservation { guard: Some(guard), provider: Some(provider), recorded: AtomicBool::new(false), admission: Some(admission), grant, expected_tasks: Vec::new(), expected_steps: Vec::new(), recovery: false, permit: None, _publication: publication })
     }
+}
+
+/// A failed acquisition never constructs a reservation, so Drop cannot
+/// report the same grant again. Once acquired, even a later expiry cannot
+/// excuse dropping a real chosen action without its applied marker.
+fn acquire_ordered(
+    ledger: &crate::ledger::Ledger, provider: &dyn CommitAuthorityProvider,
+    grant: Option<&CommitAuthorityGrant>,
+) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+    crate::timing::measure("authority.installation_wait", || {
+        ledger.acquire_installation(grant.is_none_or(|grant| !grant.replayed))
+    }).and_then(|permit| crate::timing::measure("authority.acquire", || match permit {
+        Some(permit) => provider.acquire_installed(grant, permit),
+        None => provider.acquire(grant),
+    })).inspect_err(|error| {
+        if let Some(grant) = grant && !is_model_evidence_fenced(error) {
+            provider.action_unmaterialized(grant);
+        }
+    })
 }
 
 impl AuthorityReservation {
@@ -354,6 +400,18 @@ impl Drop for AuthorityReservation {
     }
 }
 
+/// One admission object's payload, verified at the moment it is produced.
+fn read_admission_object(
+    cas: &crate::cas::ContentStore,
+    reference: shenko_types::object::ObjectRef,
+) -> anyhow::Result<shenko_types::authority::CommitAdmissionObject> {
+    let bytes = cas.read_object(&reference.digest)?;
+    anyhow::ensure!(bytes.len() as u64 == reference.bytes
+        && shenko_types::object::Digest::blake3(&bytes) == reference.digest,
+        "admission CAS object does not match its declared identity");
+    Ok(shenko_types::authority::CommitAdmissionObject { reference, bytes })
+}
+
 impl Store {
     /// Attach the real source before starting any decision/dispatch consumers.
     /// The durable marker survives reopen; absent adapters subsequently fail
@@ -398,7 +456,23 @@ impl Store {
     }
 
     pub(crate) fn reserve_authority(&self) -> Result<AuthorityReservation, ShenkoError> {
-        self.ledger.authority.reserve(&self.ledger)
+        self.ledger.authority.reserve(&self.ledger, false)
+    }
+
+    pub(crate) fn reserve_operator_reconciliation(&self) -> Result<AuthorityReservation, ShenkoError> {
+        self.ledger.authority.reserve(&self.ledger, true)
+    }
+
+    /// Identity only, never dispatch permission. The normal arm transaction
+    /// rechecks the exact grant, current writer, step and immutable payload.
+    pub fn deferred_subject_arm(&self, previous: &SubjectStep) -> Option<(EntityId, EntityId)> {
+        let pending = self.ledger.authority.deferred_arm.read();
+        let arm = pending.as_ref()?;
+        let admission = &arm.grant.admission;
+        if admission.branch_id != previous.branch_id || admission.conflict_key != request_position(previous) {
+            return None;
+        }
+        Some((arm.request_id, admission.attempt_id?))
     }
 
     /// Seal the proposal before network consensus. The caller must revalidate
@@ -421,11 +495,14 @@ impl Store {
         let publication = self.ledger.acquire_cas_publication()?;
         position.aliases.sort(); position.aliases.dedup();
         position.reads.sort(); position.reads.dedup();
-        let snapshot_tasks = position.expected_tasks.iter().chain(&position.snapshot_tasks).cloned().collect::<Vec<_>>();
-        let predecessor_ref = match prepared_predecessor {
+        let deferred = position.arm_request_id.and_then(|_| self.ledger.authority.deferred_arm.read().clone());
+        let predecessor_ref = match deferred.as_ref().map(|arm| arm.predecessor.clone()).or(prepared_predecessor) {
             Some(reference) => reference,
+                // A scoped predecessor freezes exactly this action's typed read
+                // dependencies. Rows the boundary itself rechecks stay out of
+                // it: the declared scope is the read set, not the whole Store.
             None => self.prepare_control_predecessor_for_admission(
-                head, &snapshot_tasks, &position.expected_steps)?,
+                    head, &position.expected_tasks, &position.expected_steps)?,
         };
         let payload_ref = self.cas.seal_object(&serde_json::to_vec(&serde_json::json!({
             "schema_version": 1, "kind": "store.control_admission", "head": head,
@@ -443,7 +520,7 @@ impl Store {
             expected_head_revision: position.bind_parent.then_some(head.record_revision),
             controller_epoch: head.controller_epoch, software_generation: head.software_generation.clone(),
             operation_id: position.operation_id, attempt_id: position.attempt_id, payload_ref,
-        }, publication)?;
+        }, publication, position.arm_request_id.map(|id| (id, predecessor_ref)), deferred)?;
         reservation.expected_tasks = position.expected_tasks;
         reservation.expected_steps = position.expected_steps;
         Ok(reservation)
@@ -464,7 +541,7 @@ impl Store {
         // Earlier external sealing must already hold its own publication
         // owner through this transfer; this lease cannot protect a prior seal.
         let publication = self.ledger.acquire_cas_publication()?;
-        let mut reservation = self.ledger.authority.prepare(&self.ledger, admission, publication)?;
+        let mut reservation = self.ledger.authority.prepare(&self.ledger, admission, publication, None, None)?;
         reservation.expected_tasks = expected_tasks;
         reservation.expected_steps = expected_steps;
         Ok(reservation)
@@ -597,14 +674,7 @@ impl Store {
         let publication = self.ledger.acquire_cas_publication()?;
         let provider = self.ledger.authority.provider.read().clone()
             .ok_or_else(|| authority_fenced("original admission recovery requires its actual authority source"))?;
-        let permit = self.ledger.acquire_installation(false)?;
-        let acquired = match permit {
-            Some(permit) => provider.acquire_installed(Some(&grant), permit),
-            None => provider.acquire(Some(&grant)),
-        };
-        let guard = acquired.inspect_err(|_| {
-            provider.action_unmaterialized(&grant);
-        })?;
+        let guard = acquire_ordered(&self.ledger, provider.as_ref(), Some(&grant))?;
         Ok(AuthorityReservation { guard: Some(guard), provider: Some(provider), recorded: AtomicBool::new(false), admission: Some(grant.admission.clone()),
             grant: Some(grant), expected_tasks, expected_steps, recovery: true, permit: None, _publication: publication })
     }
@@ -618,16 +688,50 @@ impl Store {
         self.admission_objects_excluding(root, &std::collections::HashSet::new())
     }
 
-    /// The same verified closure, without the objects whose bytes the
-    /// receiver already holds. A control action's closure includes the whole
-    /// cognition snapshot, so carrying every byte held all of it in memory
-    /// on each action. The whole closure is still read and verified here.
-    pub fn admission_objects_excluding(
-        &self, root: &shenko_types::object::ObjectRef, held: &std::collections::HashSet<shenko_types::object::Digest>,
-    ) -> anyhow::Result<Vec<shenko_types::authority::CommitAdmissionObject>> {
-        let (objects, missing) = self.collect_closure_with_bytes(std::slice::from_ref(root), held)?;
+    /// The objects of one admission closure the receiver does not hold.
+    ///
+    /// A receiver answers "which of these do you already have" with one point
+    /// lookup per object, so no admission scans the receiver's whole object
+    /// table to decide what must travel, and the closure itself spans only
+    /// this action's read scope.
+    pub fn admission_missing_objects(
+        &self, root: &shenko_types::object::ObjectRef,
+    ) -> anyhow::Result<Vec<shenko_types::object::Digest>> {
+        let (references, missing) = self.collect_closure_references(std::slice::from_ref(root))?;
         anyhow::ensure!(missing.is_empty(), "admission CAS closure is incomplete");
-        Ok(objects)
+        Ok(references.into_iter().map(|reference| reference.digest).collect())
+    }
+
+    /// The verified closure, streamed one object at a time.
+    ///
+    /// Every shipped object is read and length/digest verified at the moment
+    /// it is produced, and nothing retains a second copy of the closure in
+    /// memory: an admission's transport cost follows its own read scope, not
+    /// the size of the object library.
+    pub fn stream_admission_objects<'a>(
+        &'a self,
+        root: &'a shenko_types::object::ObjectRef,
+        held: &'a std::collections::HashSet<shenko_types::object::Digest>,
+    ) -> anyhow::Result<
+        impl Iterator<Item = anyhow::Result<shenko_types::authority::CommitAdmissionObject>> + 'a,
+    > {
+        let (references, missing) = self.collect_closure_references(std::slice::from_ref(root))?;
+        anyhow::ensure!(missing.is_empty(), "admission CAS closure is incomplete");
+        Ok(references.into_iter().filter_map(move |reference| {
+            if held.contains(&reference.digest) { return None; }
+            Some(read_admission_object(&self.cas, reference))
+        }))
+    }
+
+    /// The same verified closure, without the objects whose bytes the
+    /// receiver already holds. The closure spans this action's read scope, so
+    /// the unheld bytes are that scope's transport cost; a point-lookup probe
+    /// decides which ones travel.
+    pub fn admission_objects_excluding(
+        &self, root: &shenko_types::object::ObjectRef,
+        held: &std::collections::HashSet<shenko_types::object::Digest>,
+    ) -> anyhow::Result<Vec<shenko_types::authority::CommitAdmissionObject>> {
+        self.stream_admission_objects(root, held)?.collect()
     }
 
     /// Streaming verification of an admission closure when the caller only

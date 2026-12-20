@@ -763,30 +763,6 @@ impl SeatAdapter for OmpRpcSeat {
     }
 }
 
-/// Match an allow/deny decision to an unambiguous single-shot option in a
-/// `select`-based tool approval prompt (never escalating to session/permanent rules).
-fn match_single_shot_permission_option(
-    options: &[SeatOption],
-    allow: bool,
-) -> Option<&SeatOption> {
-    let matches: Vec<&SeatOption> = options
-        .iter()
-        .filter(|option| {
-            let normalized = option.label.trim().to_ascii_lowercase();
-            if allow {
-                matches!(normalized.as_str(), "approve" | "yes" | "allow")
-            } else {
-                matches!(normalized.as_str(), "deny" | "no" | "reject" | "cancel")
-            }
-        })
-        .collect();
-    if matches.len() == 1 {
-        Some(matches[0])
-    } else {
-        None
-    }
-}
-
 /// Build the exact `extension_ui_response` frame for a decision.
 fn build_ui_response(
     native_id: &str,
@@ -823,7 +799,7 @@ fn build_ui_response(
             .unwrap_or_else(|| option.label.clone());
         frame.insert("value".into(), Value::String(value));
     } else if let Some(allow) = answer.allow {
-        let option = match_single_shot_permission_option(&question.options, allow)
+        let option = super::match_single_shot_permission_option(&question.options, allow)
             .context("无法在不升级权限范围的前提下将 allow/deny 映射到唯一选项")?;
         let value = option
             .native_value

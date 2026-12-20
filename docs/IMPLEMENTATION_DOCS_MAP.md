@@ -22,10 +22,9 @@
 3. [docs/specs/architecture.md](specs/architecture.md) — 当前功能边界与各层事实归属
 4. [docs/governance/COMPLETION.md](governance/COMPLETION.md) — 完整交付合同
 5. [docs/governance/AUTONOMY.md](governance/AUTONOMY.md) — 自主决策边界
-6. [docs/requirements/requirements.json](requirements/requirements.json)— 165 项 R 完整分母
-7. [docs/requirements/acceptance-cases.json](requirements/acceptance-cases.json)— 236 条验收 case
-8. [docs/state/coverage.json](state/coverage.json)— 需求级实现与证据状态
-9. [.agents/skills/shenko-dev/SKILL.md](../.agents/skills/shenko-dev/SKILL.md) — 开发原子与约束
+6. [需求、行为、来源和验收索引](requirements/README.md) — 当前总数以各 JSON 索引的 `count` 为准。`5c888ad6` 收录 [177 项需求](requirements/requirements.json)、[75 项行为](requirements/behaviors.json)、[59 条来源](requirements/sources.json)和 [263 条具名验收用例](requirements/acceptance-cases.json)
+7. [docs/state/coverage.json](state/coverage.json) — 需求级实现与证据状态
+8. [.agents/skills/shenko-dev/SKILL.md](../.agents/skills/shenko-dev/SKILL.md) — 开发原子与约束
 
 ## 装配根
 
@@ -148,6 +147,7 @@
 - **记忆（shenko-memory：MemoryStore、intent 链、search）** — 已接线（`MemoryHandler` 与 `MemoryWorkerPlugin` 安装在共享运行库；worker 使用 `GitKnowledgeStore` 消费已提交 intent，接受意图与完成记忆分别记账）
   - [§12](specs/memory.md#spec-12)
   - docs/specs/memory.md
+- **文档化默认记忆与全麻式维护（决定 0014）** — 目标，未实现/未验收；现行 `GitKnowledgeStore::entry_path` 为 `knowledge/{scope}/{kind}/{entry_id}.md`，`sync_entry_locked` 从 entry 单向写 Git。`MemoryBackend`、原始 Store/CAS、受管目录/提交、身份版本及 pause/交接是复用基础，不证明主题文档编辑、迁移、维护排他或只读阅读体验已成立。须按 [DOCMEM-01–08](specs/memory.md#document-first-memory-20261214) 交付；[维护](specs/self-update.md#cognitive-maintenance-20261214)、[界面](specs/web-interface.md#cognitive-files-20261214) 与 [上下文](specs/context-policies.md#document-memory-context-20261214) 独立核验。
 
 - **研究 / PMA** — 部分已接线（`research_handlers` 安装研究 epoch、candidate、bank 与 retention 原生操作；`MemoryInterventionPlugin` 装配模型驱动的记忆干预。完整研究效果与真实模型成效仍看各自证据）
   - [§14](specs/research-memory.md#spec-14)、[§12.4](specs/memory.md#spec-12-4)
@@ -210,7 +210,7 @@
   - [§15.2](specs/contacts.md#spec-15-2)、[§35.6](specs/channels.md#spec-35-6)
   - docs/specs/contacts.md
 
-- **napcat-cli 事件源** — 已接线（`NAPCAT_CLI_URL` 配置 `NapCatCliSource`，作为同一 QQ 渠道的附加 ingress 来源，共用持久去重与主体确认；独立 `shenko-channel-napcat-link` crate 的状态不能代表此生产路径）
+- **napcat-cli 事件源** — 已接线（`NAPCAT_CLI_URL` 配置 `NapCatCliSource`，作为同一 QQ 渠道的附加 ingress 来源，共用持久去重与主体确认）
   - [§16](specs/channel-adapters.md#spec-16)
   - docs/specs/channel-adapters.md
 

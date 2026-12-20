@@ -64,6 +64,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+use crate::cognition_task::{seal_cognition_bytes, seal_cognition_json};
+
 const TRIAL_CONTRACT: &[u8] = b"shenko.cognition.unit.trial/v1: finite sandbox comparison of one frozen authored candidate against a candidate-absent baseline; metered inference, per-slot deadlines, counterbalanced order, conservative coverage-aware verdict, no external effects";
 const MAX_NORMALIZED_BYTES: usize = 480 * 1024;
 /// The default wall-clock budget of one trial.
@@ -361,13 +363,6 @@ fn judge_verdict(text: &str) -> Result<JudgeVerdict> {
             trimmed.chars().take(160).collect::<String>()
         ),
     }
-}
-
-fn seal_trial_object<T: Serialize + ?Sized>(store: &Store, value: &T, schema: &str) -> Result<ObjectRef> {
-    Ok(store.cas.seal_object(&serde_json::to_vec(value)?, "application/json",
-        "native-cognition", schema, 1).inspect_err(|_| {
-            store.close_external_writer();
-        })?.object)
 }
 
 /// The claim one judge call reads: the rubric, the user message and the
@@ -1048,7 +1043,7 @@ pub async fn run_prepared_sandbox<R: SandboxRuntime>(
             .map_err(|_| anyhow!("the sandbox inbox closed"))?;
         subject_task = Some(tokio::spawn(run_subject_loop(state, subject_stopping.clone())));
         dispatcher_task = Some(tokio::spawn(run_committed_dispatcher(Arc::clone(store),
-            Arc::clone(&native), agent, Some(inbox.sender()), subject_stopping.clone(), dispatcher_cancel.clone())));
+            Arc::clone(&native), agent, Some(inbox.sender()), subject_stopping.clone(), dispatcher_cancel.clone(), || true)));
         let mut cursor = (0, None);
         loop {
             for (seq, step, decision) in store.committed_decisions_after(agent, cursor.0, cursor.1, 64)? {
@@ -1369,7 +1364,7 @@ async fn run_trial_sample(
         let observation = committed_output(&label, &root, broker, catalog, &scenario.message, sample_stop).await?;
         sample.output_excerpt = Some(observation.output.text.chars().take(240).collect());
         let installation_ref = sample.installation_ref.as_ref().context("condition receipt is absent")?;
-        let receipt = seal_trial_object(store, &SampleObservation {
+        let receipt = seal_cognition_json(store, &SampleObservation {
             schema_version: 2, configuration_ref: &prepared.configuration_ref,
             installation_ref, scenario: &scenario.name, condition, trial, observation: &observation,
         }, "cognition-trial-sample").context("sample receipt sealing failed")?;
@@ -1422,24 +1417,6 @@ impl CognitionTrialHandler {
             .unwrap_or_else(|error| panic!("fixed cognition-trial plugin UUID: {error}"))
     }
 
-    fn seal_bytes(&self, bytes: &[u8], schema: &str) -> Result<ObjectRef> {
-        match self
-            .store
-            .cas
-            .seal_object(bytes, "application/json", "native-cognition", schema, 1)
-        {
-            Ok(sealed) => Ok(sealed.object),
-            Err(error) => {
-                self.store.close_external_writer();
-                Err(error.into())
-            }
-        }
-    }
-
-    fn seal<T: Serialize + ?Sized>(&self, value: &T, schema: &str) -> Result<ObjectRef> {
-        self.seal_bytes(&serde_json::to_vec(value)?, schema)
-    }
-
     fn freeze(&self, value: serde_json::Value) -> Result<TrialSpec> {
         let spec: TrialSpec = serde_json::from_value(value)?;
         ensure!(
@@ -1489,12 +1466,14 @@ impl CognitionTrialHandler {
             capability_level: "measure_cognition_units".into(),
             extra: serde_json::json!({}),
         };
-        let resource = self.seal(&bindings, "cognition-trial-binding")?;
-        let acceptance = self.seal(
+        let resource = seal_cognition_json(&self.store, &bindings, "cognition-trial-binding")?;
+        let acceptance = seal_cognition_json(
+            &self.store,
             "the measured comparison of the frozen authored candidate against a candidate-absent baseline, or an explicit failure",
             "cognition-trial-acceptance",
         )?;
-        let retry = self.seal(
+        let retry = seal_cognition_json(
+            &self.store,
             "re-observe the recorded trial attempt under the original armed attempt; never run the comparison twice",
             "cognition-trial-retry",
         )?;
@@ -1693,11 +1672,12 @@ impl CognitionTrialHandler {
         outcome: OperationOutcome,
     ) -> Result<OperationRecord> {
         let bytes = serde_json::to_vec(&result)?;
-        let raw = self.seal_bytes(&bytes, "cognition-trial-observation")?;
+        let raw = seal_cognition_bytes(&self.store, &bytes, "cognition-trial-observation")?;
         let normalized = if bytes.len() <= MAX_NORMALIZED_BYTES {
             raw.clone()
         } else {
-            self.seal(
+            seal_cognition_json(
+                &self.store,
                 &serde_json::json!({
                     "schema_version": 1,
                     "status": "failed",
@@ -1743,7 +1723,7 @@ impl CognitionTrialHandler {
             "cognition_trial_task_identity_mismatch"
         );
         let frozen = self.freeze(std::mem::take(&mut invocation.input))?;
-        let input_ref = self.seal(&frozen, "cognition-trial-frozen-input")?;
+        let input_ref = seal_cognition_json(&self.store, &frozen, "cognition-trial-frozen-input")?;
         let (mut operation, mut attempt) = self.operation_parts(&invocation, input_ref)?;
         if let Some(existing) = self.store.arm_external_operation(
             &invocation.task_invocation,

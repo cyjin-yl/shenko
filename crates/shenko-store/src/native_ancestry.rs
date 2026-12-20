@@ -42,11 +42,11 @@ pub(crate) fn validate_native_ancestry(
 
     let mut records = BTreeMap::new();
     for row in tasks.before.rows.values() {
-        let Cell::Text(data) = column(tasks, row, "data")? else {
+        let Cell::Text(data) = column(tasks, row, "data", invalid)? else {
             return Err(invalid("task predecessor is not JSON text"));
         };
         let original: TaskRecord = serde_json::from_str(data).map_err(invalid)?;
-        if column(tasks, row, "task_id")? != &Cell::Text(original.task_id.to_string())
+        if column(tasks, row, "task_id", invalid)? != &Cell::Text(original.task_id.to_string())
             || records.insert(original.task_id, original).is_some()
         {
             return Err(invalid("task physical and JSON identity differ or repeat"));
@@ -54,11 +54,11 @@ pub(crate) fn validate_native_ancestry(
     }
     let mut authoring = BTreeMap::new();
     for row in steps.before.rows.values() {
-        let Cell::Text(data) = column(steps, row, "data")? else {
+        let Cell::Text(data) = column(steps, row, "data", invalid)? else {
             return Err(invalid("authoring predecessor is not JSON text"));
         };
         let step: SubjectStep = serde_json::from_str(data).map_err(invalid)?;
-        if column(steps, row, "step_id")? != &Cell::Text(step.step_id.to_string())
+        if column(steps, row, "step_id", invalid)? != &Cell::Text(step.step_id.to_string())
             || authoring.insert(step.step_id, step).is_some()
         {
             return Err(invalid("authoring physical and JSON identity differ or repeat"));

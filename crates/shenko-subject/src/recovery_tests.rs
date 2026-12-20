@@ -2,6 +2,7 @@
 use super::{SubjectLoopState, execute_step};
 use crate::inbox::Inbox;
 use anyhow::Context as _;
+use shenko_context_policy::HistorySource;
 use shenko_kernel::hooks::{
     HOOK_SCHEMA_VERSION, HookEntry, HookFailurePolicy, HookHandler, HookPayload, HookPointContract,
     HookPointId, HookRegistry, HookResult, HookSpec, STANDARD_HOOK_POINT_MAJOR,
@@ -325,6 +326,13 @@ fn message(content: &str) -> shenko_types::inbox::InboxEvent {
     }
 }
 
+/// 通告一个上下文上限，使放行门按安全系数折算后的输入预算正好是 `budget`。
+/// 启发式估算对工具声明、原生 JSON 和转义系统性低估，测试夹具因此按余量
+/// 反向放大通告值，折算后仍与用例原本假设的输入预算一致。
+fn advertised_for(budget: u32, reserved: u32) -> u32 {
+    reserved + (budget * 10).div_ceil(7)
+}
+
 fn admit_web_event(
     store: &Store,
     agent: EntityId,
@@ -487,6 +495,7 @@ async fn interactive_input_precedes_background_backlog_and_survives_a_blocked_su
         super::run_subject_loop_retaining_inbox(
             subject,
             tokio_util::sync::CancellationToken::new(),
+            || true,
         ),
     )
     .await
@@ -1369,6 +1378,59 @@ async fn deferred_channel_restage_preserves_first_projection() -> anyhow::Result
     Ok(())
 }
 
+/// A decision sealed before the disposition language was fixed recorded an
+/// unhandled, already-presented input as `observed`. The sealed object is
+/// immutable history, so the replay readers must still decode it instead of
+/// failing the whole committed timeline the WebUI WS reads.
+#[tokio::test]
+async fn legacy_observed_disposition_replays_through_committed_outbox() -> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let event = message("已呈现但未显式处理的输入");
+    let raw = format!(
+        "[dispose] {}",
+        serde_json::json!({
+            "event_id": event.event_id, "disposition": "deferred", "reason": "Sealed legacy history"
+        })
+    );
+    let step_id = commit_output(&store, &mut subject, 1, &[event], &raw).await;
+    let committed = store
+        .committed_decisions_after(agent, 0, None, 8)?
+        .into_iter()
+        .find(|(_, step, _)| step.step_id == step_id)
+        .context("the sealed step has a committed decision")?;
+    assert_eq!(committed.2.event_dispositions[0].disposition, Disposition::Deferred);
+
+    // Rewrite the sealed decision the way an older archive wrote it: the same
+    // decision, with the disposition the retired language used.
+    let mut legacy = serde_json::to_value(&committed.2)?;
+    legacy["event_dispositions"][0]["disposition"] = serde_json::json!("observed");
+    let bytes = serde_json::to_vec(&legacy)?;
+    let sealed = store
+        .cas
+        .seal_object(&bytes, "application/json", "subject_step", "step_decision", 1)?
+        .object;
+    rusqlite::Connection::open(dir.join("store.db"))?.execute(
+        "UPDATE subject_steps SET data=json_set(data,'$.decision_ref',json(?2)) WHERE step_id=?1",
+        rusqlite::params![step_id.to_string(), serde_json::to_string(&sealed)?],
+    )?;
+    drop(subject);
+    let reopened = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+
+    let replayed = reopened
+        .committed_decisions_after(agent, 0, None, 8)?
+        .into_iter()
+        .find(|(_, step, _)| step.step_id == step_id)
+        .context("the legacy decision is still a committed decision")?;
+    assert_eq!(replayed.2.event_dispositions[0].disposition, Disposition::Observed);
+    // The outbox projection the WebUI WS consumes replays it too.
+    let messages = crate::outbox::committed_after(&reopened, agent, 0, None, 8)?;
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].step_id, step_id);
+    assert_eq!(messages[0].replay_seq, replayed.0);
+    Ok(())
+}
+
 #[test]
 fn native_result_replay_keeps_first_delivery_metadata() {
     let (_dir, store, agent) = fixture();
@@ -1607,26 +1669,32 @@ async fn late_history_change_rejects_s0_seal_without_advancing_step() {
         late_id
     );
 
-    // An execution-only commit can change a call's outcome without changing
-    // the raw leaf. It must invalidate the projected request just the same.
+    // A log-only commit between projection and admission must not starve S0.
     let step = sealed_preparing_step(&mut subject, &[], false);
     let scope = EntityId(subject.head.branch_id.0);
     let leaf = store.session_leaf_seq(scope).unwrap();
+    let revision = store.context_execution_changes(None).unwrap().0;
+    let source = super::frozen_input(&store, &step).unwrap().context.source;
+    assert_eq!(source.execution_revision, Some(revision));
+    assert_eq!(source.source_commit_seq, store.current_commit_seq().unwrap());
     store
         .commit(shenko_types::store::WriteBatch::new())
         .unwrap();
-    let error = store
+    assert!(store.current_commit_seq().unwrap() > source.source_commit_seq);
+    assert_eq!(store.context_execution_changes(None).unwrap().0, revision);
+    store
         .upsert_step(&step, &subject.head, RecordRevision(0))
-        .unwrap_err();
-    assert!(matches!(error, ShenkoError::ResnapshotRequired { .. }));
+        .unwrap();
     assert_eq!(store.session_leaf_seq(scope).unwrap(), leaf);
     let (_, current) = store.load_subject(agent).unwrap();
-    assert_eq!(current.state, SubjectStepState::Planned);
+    assert_eq!(current.state, SubjectStepState::Preparing);
 
-    // A fresh S0 can now seal the same step with the late fact intact and no
-    // model admission. Reprojection is not replay of an already sent request.
+    // The sealed step now resumes: cancel stops dispatch before any model
+    // admission, and the seal - made after the late fact arrived - carries
+    // it. Reprojection is not replay of an already sent request.
     let cancel = tokio_util::sync::CancellationToken::new();
     cancel.cancel();
+    let mut subject = state(store.clone(), agent).unwrap();
     execute_step(1, &[], &mut subject, &cancel).await.unwrap();
     assert_eq!(subject.step.state, SubjectStepState::Preparing);
     assert_eq!(subject.step.active_request_id, None);
@@ -1711,17 +1779,27 @@ async fn contribution_final_budget_rejects_underreported_body_before_s0() -> any
         vision: None,
     };
     drop(offline);
+    // 放行门只看到按安全系数折算后的输入预算。
+    let admitted = crate::context_projection::input_model_caps(&capabilities, 64).unwrap();
     let mut subject = state(store.clone(), agent)
         .unwrap()
         .with_broker(handle)
-        .with_model_capabilities(Some(capabilities))
+        .with_model_capabilities(Some(capabilities.clone()))
         .with_hooks(Arc::new(HookRegistry::new()));
     subject.max_tokens = Some(64);
     let step_id = subject.step.step_id;
     let (registry, scope, item) = prepared_contribution_text(&mut subject, &"界".repeat(8192));
     let result = super::run_subject_loop(subject, tokio_util::sync::CancellationToken::new()).await;
+    // The declared contribution is immutable material that alone exceeds the
+    // admitted input budget, so no policy window could make the request fit:
+    // the capacity refusal names it instead of reporting a missing policy.
+    let error = result
+        .err()
+        .context("the contribution alone exhausts the context")?;
     assert!(
-        matches!(result, Err(ShenkoError::ContextPoliciesMissing { projected, available: 4032, .. }) if projected > 4032)
+        matches!(&error, ShenkoError::Conflict(message)
+            if message.contains("immutable input budget") && message.contains(&admitted.max_context.to_string())),
+        "{error:?}"
     );
     let (_, step) = store.load_subject(agent).unwrap();
     assert_eq!(step.state, SubjectStepState::Planned);
@@ -2101,7 +2179,10 @@ async fn budget_projection_commits_window_and_keeps_unknown_call_verbatim() -> a
         .estimated_input_tokens
         .unwrap();
     let reserve = prefix / 4;
-    capabilities.max_context_tokens = Some(prefix + reserve + subject.max_tokens.unwrap() as u32);
+    // 放行门只看到按安全系数折算后的输入预算，所以对外通告值按余量放大，
+    // 折算后仍是这里算出的 prefix + reserve + max_tokens。
+    let reserved = subject.max_tokens.unwrap() as u32;
+    capabilities.max_context_tokens = Some(advertised_for(prefix + reserve + reserved, reserved));
     subject = subject.with_model_capabilities(Some(capabilities.clone()));
     // Establish the final binding before the preparer captures its generation.
     crate::context_projection::prepare_context(&mut subject, &[])
@@ -2137,7 +2218,9 @@ async fn budget_projection_commits_window_and_keeps_unknown_call_verbatim() -> a
     // sized from that same tail instead of a fixed text length: 18 units of a
     // third of the tail leave the oldest units outside the window for any
     // prompt length, which is what makes the compaction a real reduction.
-    let context = capabilities.max_context_tokens.unwrap() - subject.max_tokens.unwrap() as u32;
+    // 策略看到的输入预算与放行门一致：按安全系数折算后的那一个。
+    let admitted = crate::context_projection::input_model_caps(&capabilities, 10).unwrap();
+    let context = admitted.max_context;
     let tail = (context as f32 * 0.1) as u32;
     let unit_chars = (tail as usize / 3) * 4;
     let mut raw_ids = Vec::new();
@@ -2257,9 +2340,14 @@ fn retained_calibrated_budget_over_limit_blocks_dispatch() -> anyhow::Result<()>
     let error = crate::context_projection::prepare_context(&mut subject, &[])
         .err()
         .expect("calibrated over-budget retention must be rejected");
+    // The immutable material of this request (the compiled prompt and tool
+    // envelope) already exceeds the admitted input budget, so no policy window
+    // could make the calibrated payload fit: the capacity refusal names the
+    // material and the budget instead of reporting a missing policy.
     assert!(
-        matches!(error, ShenkoError::ContextPoliciesMissing { projected, available: 990, policy_revision }
-        if projected > 990 && Some(policy_revision) == subject.context_registry.revision_if_empty())
+        matches!(&error, ShenkoError::Conflict(message)
+            if message.contains("immutable input budget") && message.contains("693")),
+        "{error:?}"
     );
     assert_eq!(subject.step.state, SubjectStepState::Planned);
     assert_eq!(subject.step.active_request_id, None);
@@ -2273,7 +2361,9 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
     let (offline, handle) = shenko_broker::broker::Broker::offline()?;
     let capabilities = shenko_broker::request::ProviderCapabilities {
         binding: handle.binding().clone(),
-        max_context_tokens: Some(5000),
+        // 放行门只看到按安全系数折算后的输入预算；通告值按余量放大后，
+        // 折算结果仍是这里原本假设的 4990 输入预算。
+        max_context_tokens: Some(advertised_for(4990, 10)),
         vision: None,
     };
     let mut subject = state(store.clone(), agent)
@@ -2316,6 +2406,8 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
             },
         )))
         .expect("install budget compact");
+    // 策略看到的输入预算与放行门一致：按安全系数折算后的那一个。
+    let admitted = crate::context_projection::input_model_caps(&capabilities, 10).unwrap();
     let history = shenko_context_policy::StoreHistory::new(
         store.clone(),
         EntityId(subject.head.branch_id.0),
@@ -2327,8 +2419,7 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
             &history,
             &shenko_context_policy::ModelCaps {
                 model_id: capabilities.binding.model().into(),
-                max_context: capabilities.max_context_tokens.unwrap()
-                    - subject.max_tokens.unwrap() as u32,
+                max_context: admitted.max_context,
                 vision: None,
             },
             initial.context.budget_input_tokens.unwrap(),
@@ -2348,7 +2439,7 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
     ));
     assert!(
         frozen.context.budget_input_tokens.unwrap()
-            <= capabilities.max_context_tokens.unwrap() - 10
+            <= admitted.max_context
     );
     let text = frozen
         .payload
@@ -2453,7 +2544,7 @@ fn execution_commit_during_projection_is_rejected() {
     struct MutatingHistory {
         inner: shenko_context_policy::StoreHistory,
         store: Arc<Store>,
-        fired: std::sync::atomic::AtomicBool,
+        mutation: std::sync::Mutex<Option<shenko_types::store::WriteBatch>>,
     }
     impl shenko_context_policy::HistorySource for MutatingHistory {
         fn read_range(
@@ -2462,10 +2553,8 @@ fn execution_commit_during_projection_is_rejected() {
             to: u64,
         ) -> Result<Vec<shenko_context_policy::HistoryItem>, shenko_context_policy::StorageError>
         {
-            if !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                self.store
-                    .commit(shenko_types::store::WriteBatch::new())
-                    .unwrap();
+            if let Some(batch) = self.mutation.lock().unwrap().take() {
+                self.store.commit(batch).unwrap();
             }
             self.inner.read_range(from, to)
         }
@@ -2491,7 +2580,25 @@ fn execution_commit_during_projection_is_rejected() {
             &serde_json::json!({"v":1,"text":"source"}),
         )
         .unwrap();
+    // The history references this call; it starts unresolved.
+    let call = EntityId::new();
+    store
+        .append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "tool_call",
+            &serde_json::json!({
+                "v":1,"text":"fixture call","call_id":call,
+                "operation_id":call,"tool":"fixture","args_ref":"fixture",
+            }),
+        )
+        .unwrap();
+    let mut batch = shenko_types::store::WriteBatch::new();
+    let mut operation = fixture_operation_record(&store, call, head.committed_at).unwrap();
+    batch.operation_upserts.push(operation.clone());
+    store.commit(batch).unwrap();
     let before = store.current_commit_seq().unwrap();
+    let revision = store.context_execution_changes(None).unwrap().0;
     let history = MutatingHistory {
         inner: shenko_context_policy::StoreHistory::new(
             store.clone(),
@@ -2499,10 +2606,10 @@ fn execution_commit_during_projection_is_rejected() {
             Arc::new(shenko_context_policy::estimate_tokens),
         ),
         store: store.clone(),
-        fired: std::sync::atomic::AtomicBool::new(false),
+        mutation: std::sync::Mutex::new(Some(shenko_types::store::WriteBatch::new())),
     };
     let window = shenko_context_policy::CommittedWindow::genesis();
-    let error = crate::context_projection::project_payload_stable(
+    let project = || crate::context_projection::project_payload_stable(
         &store,
         scope,
         (&window, &shenko_context_policy::WindowLedger::default()),
@@ -2517,11 +2624,248 @@ fn execution_commit_during_projection_is_rejected() {
             native_history_reasoning: false,
             native_history_tools: false,
         },
-    )
-    .err()
-    .expect("a mutation during execution reads must invalidate the projection");
-    assert!(matches!(error, ShenkoError::ResnapshotRequired { .. }));
+    );
+    project().expect("a concurrent log-only commit must not invalidate the projection");
     assert_eq!(store.current_commit_seq().unwrap(), before + 1);
+    assert_eq!(store.context_execution_changes(None).unwrap().0, revision);
+
+    let mut subject = state(store.clone(), agent).unwrap();
+    let step = sealed_preparing_step(&mut subject, &[], false);
+    let input = super::frozen_input(&store, &step).unwrap();
+    assert!(input.context.unfinished_call_ids.contains(&call.to_string()));
+    let before = store.current_commit_seq().unwrap();
+    let mut batch = shenko_types::store::WriteBatch::new();
+    operation.record_revision = RecordRevision(1);
+    operation.state = shenko_types::operation::OperationState::Resolved;
+    operation.outcome = Some(shenko_types::operation::OperationOutcome::Succeeded);
+    operation.effect_status = shenko_types::operation::EffectStatus::Complete;
+    batch.operation_upserts.push(operation);
+    *history.mutation.lock().unwrap() = Some(batch);
+    let error = project().err().expect("the referenced call resolved mid-projection");
+    assert!(matches!(error, ShenkoError::ResnapshotRequired { .. }));
+    // The mutation really landed: both the log and the clock advanced.
+    assert_eq!(store.current_commit_seq().unwrap(), before + 1);
+    let (current, changed) = store.context_execution_changes(Some(revision)).unwrap();
+    assert_eq!(current, revision + 1);
+    assert!(changed.contains(&call.to_string()));
+    // The same write also landed between the earlier projection and its CAS.
+    assert!(matches!(store.upsert_step(&step, &head, RecordRevision(0)),
+        Err(ShenkoError::ResnapshotRequired { reason }) if reason.contains("execution facts")));
+    assert_eq!(store.load_subject(agent).unwrap().1.state, SubjectStepState::Planned);
+}
+
+#[test]
+fn staged_append_reprojects_both_inputs_on_the_same_planned_step() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let (first, second) = (message("first"), message("second"));
+    let stale = sealed_preparing_step(&mut subject, std::slice::from_ref(&first), false);
+    store.stage_subject_inputs(&subject.head, &subject.step, &[shenko_store::SubjectHistoryInput {
+        event_id: second.event_id,
+        event_type: "user".into(),
+        data: serde_json::json!({"v":1, "text":"second", "inbox_event":&second}),
+    }])?;
+    assert!(matches!(store.upsert_step(&stale, &subject.head, RecordRevision(0)),
+        Err(ShenkoError::ResnapshotRequired { .. })));
+    let fresh = sealed_preparing_step(&mut subject, &[], false);
+    store.upsert_step(&fresh, &subject.head, RecordRevision(0))?;
+    let (_, admitted) = store.load_subject(agent)?;
+    assert_eq!(admitted.step_id, stale.step_id);
+    assert_eq!(super::frozen_input(&store, &admitted)?.events, [first, second]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn s0_rejects_settlement_of_the_last_shown_obligation() -> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    commit_output(&store, &mut subject, 1, &[],
+        r#"[obligation] {"description":"check the result","resume_condition":"when ready"}"#).await;
+    let stale = sealed_preparing_step(&mut subject, &[], false);
+    let shown = super::frozen_input(&store, &stale)?.obligations;
+    assert_eq!(shown.len(), 1);
+    // Peer settlement updates the obligation independently of the execution clock.
+    let conn = rusqlite::Connection::open(dir.join("store.db"))?;
+    assert_eq!(conn.execute("UPDATE subject_obligations SET state='completed' WHERE obligation_id=?1",
+        [shown[0].obligation_id.to_string()])?, 1);
+    assert!(matches!(store.upsert_step(&stale, &subject.head, RecordRevision(0)),
+        Err(ShenkoError::ResnapshotRequired { reason }) if reason.contains("obligation frontier")));
+    let fresh = sealed_preparing_step(&mut subject, &[], false);
+    store.upsert_step(&fresh, &subject.head, RecordRevision(0))?;
+    assert!(super::frozen_input(&store, &fresh)?.obligations.is_empty());
+    Ok(())
+}
+
+#[test]
+fn leaf_append_between_projection_and_seal_stays_retryable() {
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent).unwrap();
+    let step = sealed_preparing_step(&mut subject, &[], false);
+    store
+        .append_subject_raw_fact(
+            &subject.head,
+            EntityId::new(),
+            "user",
+            &serde_json::json!({"v":1,"text":"landed between projection and seal"}),
+        )
+        .unwrap();
+    // The leaf-mismatch branch of the admission check must stay retryable:
+    // a plain conflict here reaches loop_runner's break Err and exits the
+    // subject loop instead of letting it reproject.
+    let error = store
+        .upsert_step(&step, &subject.head, RecordRevision(0))
+        .unwrap_err();
+    assert!(matches!(error, ShenkoError::ResnapshotRequired { .. }));
+    // The loop's next pass reprojects instead of exiting: a fresh seal of
+    // the same step is admitted, late facts intact.
+    let fresh = sealed_preparing_step(&mut subject, &[], false);
+    store
+        .upsert_step(&fresh, &subject.head, RecordRevision(0))
+        .unwrap();
+    let (_, current) = store.load_subject(agent).unwrap();
+    assert_eq!(current.state, SubjectStepState::Preparing);
+    let input = super::frozen_input(&store, &current).unwrap();
+    assert!(
+        serde_json::to_string(&input.payload)
+            .unwrap()
+            .contains("landed between projection and seal")
+    );
+}
+
+/// The seal's watermark above the live clock is a rollback (for example the
+/// database was restored from an older copy): the tx read fails closed and
+/// the seal is rejected instead of trusted to describe facts that no longer
+/// exist.
+#[test]
+fn sealed_watermark_above_the_live_clock_fails_closed() {
+    let (dir, store, agent) = fixture();
+    // Move the clock the way an execution write would, then seal at that
+    // revision.
+    let conn = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+    conn.execute(
+        "UPDATE context_execution_clock SET revision=3 WHERE singleton=1",
+        [],
+    )
+    .unwrap();
+    let mut subject = state(store.clone(), agent).unwrap();
+    let step = sealed_preparing_step(&mut subject, &[], false);
+    let sealed = super::frozen_input(&store, &step).unwrap();
+    assert_eq!(sealed.context.source.execution_revision, Some(3));
+    // The database was restored from an older copy: the live clock is below
+    // the sealed watermark.
+    conn.execute(
+        "UPDATE context_execution_clock SET revision=1 WHERE singleton=1",
+        [],
+    )
+    .unwrap();
+    let error = store
+        .upsert_step(&step, &subject.head, RecordRevision(0))
+        .unwrap_err();
+    let ShenkoError::ResnapshotRequired { reason } = error else {
+        panic!("rollback must fail closed: {error:?}");
+    };
+    assert!(reason.contains("rolled back"), "unexpected reason: {reason}");
+    let (_, current) = store.load_subject(agent).unwrap();
+    assert_eq!(current.state, SubjectStepState::Planned);
+}
+
+/// A plan sealed by an older binary carries no watermark: the legacy global
+/// commit-log equation still gates its admission, and a log advance - even
+/// one that touches no execution fact - rejects it.
+#[test]
+fn legacy_plan_without_watermark_keeps_the_global_equation() {
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent).unwrap();
+    let step = sealed_preparing_step(&mut subject, &[], false);
+    // Downgrade the sealed plan to the legacy shape: no execution watermark.
+    let mut legacy = serde_json::to_value(super::frozen_input(&store, &step).unwrap()).unwrap();
+    legacy["context"].as_object_mut().unwrap().remove("obligation_frontier_digest");
+    legacy["context"]["source"]
+        .as_object_mut()
+        .unwrap()
+        .remove("execution_revision");
+    let mut legacy_step = step.clone();
+    legacy_step.input_plan_ref = Some(super::seal_step_object(
+        &store,
+        step.step_no,
+        &serde_json::to_vec(&legacy).unwrap(),
+        "application/json",
+        "input_plans",
+        "subject_step_input",
+        14,
+    )
+    .unwrap());
+    // The log advances without touching any execution fact.
+    store
+        .commit(shenko_types::store::WriteBatch::new())
+        .unwrap();
+    let error = store
+        .upsert_step(&legacy_step, &subject.head, RecordRevision(0))
+        .unwrap_err();
+    let ShenkoError::ResnapshotRequired { reason } = error else {
+        panic!("legacy plan must keep the global equation: {error:?}");
+    };
+    assert!(reason.contains("source commit"), "unexpected reason: {reason}");
+    let (_, current) = store.load_subject(agent).unwrap();
+    assert_eq!(current.state, SubjectStepState::Planned);
+}
+
+/// A fully-formed execution-ledger record for `operation_id`. The operations
+/// table is one of the five the context clock indexes, so committing this is
+/// how a test moves the watermark a real call resolution would.
+fn fixture_operation_record(
+    store: &Store,
+    operation_id: EntityId,
+    prepared_commit: CommitRef,
+) -> anyhow::Result<OperationRecord> {
+    let object = store
+        .cas
+        .seal_object(b"fixture call evidence", "text/plain", "fixture", "text", 1)?
+        .object;
+    let contract = shenko_types::operation::OperationContractRef {
+        plugin_id: EntityId::new(),
+        artifact_digest: object.digest.clone(),
+        contract_digest: object.digest.clone(),
+        receipt_reader_ref: shenko_types::object::VersionRef {
+            artifact: shenko_types::object::ArtifactRef {
+                digest: object.digest.clone(),
+                locator: object.locator.clone(),
+            },
+            symbol: "fixture".into(),
+            schema: object.codec.clone(),
+        },
+    };
+    Ok(OperationRecord {
+        record_schema_version: 1,
+        operation_id,
+        record_revision: RecordRevision(0),
+        task_id: EntityId::new(),
+        logical_key: "fixture-call".into(),
+        operation_name: "fixture".into(),
+        input_schema_version: 1,
+        output_schema_version: 1,
+        input_digest: object.digest.clone(),
+        final_input_ref: object.clone(),
+        contract_ref: contract,
+        resource_bindings_ref: object.clone(),
+        authority_ref: shenko_types::operation::AuthorityRef {
+            delegation_id: EntityId::new(),
+            delegation_revision: RecordRevision(0),
+            decision_ref: EntityId::new(),
+        },
+        acceptance_predicate_ref: object.clone(),
+        retry_contract_ref: object,
+        checkpoint_scope_ref: None,
+        state: shenko_types::operation::OperationState::InFlight,
+        outcome: None,
+        outcome_conflict: false,
+        effect_status: shenko_types::operation::EffectStatus::Unknown,
+        retry_of: None,
+        compensates: None,
+        possible_duplicate_of: Vec::new(),
+        prepared_commit,
+        evidence_through: None,
+    })
 }
 
 #[tokio::test]
@@ -2553,13 +2897,17 @@ async fn oversized_fresh_batch_stays_pending_across_reopen() -> anyhow::Result<(
         source: "batch-fixture".into(), created_at: chrono::Utc::now(),
     }).collect();
     let cancel = tokio_util::sync::CancellationToken::new();
-    // The whole fresh batch must remain verbatim, even after compaction.
-    // Wait for preparation without adding unrelated events to move its source.
+    // The whole fresh batch is immutable material that alone exceeds the
+    // admitted input budget, so the request is refused before any strategy is
+    // asked for a window; the pending inputs stay verbatim either way.
+    let error = execute_step(1, &events, &mut subject, &cancel)
+        .await
+        .err()
+        .context("the immutable fresh batch exhausts the context")?;
     assert!(
-        execute_step(1, &events, &mut subject, &cancel)
-            .await
-            .unwrap()
-            .is_none()
+        matches!(&error, ShenkoError::Conflict(message)
+            if message.contains("immutable input budget")),
+        "{error:?}"
     );
     let error = execute_step(1, &[], &mut subject, &cancel)
         .await
@@ -2910,7 +3258,7 @@ fn gated_context_subject(
     let (offline, handle) = shenko_broker::broker::Broker::offline()?;
     let caps = shenko_broker::request::ProviderCapabilities {
         binding: handle.binding().clone(),
-        max_context_tokens: Some(8192),
+        max_context_tokens: Some(advertised_for(8192 - 64, 64)),
         vision: None,
     };
     drop(offline);
@@ -3036,7 +3384,10 @@ async fn recompaction_reserves_immutable_input_and_seals_after_second_preparatio
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     let observed_caps = context_caps.lock().unwrap();
     assert_eq!(observed_caps.len(), 2);
-    assert_eq!(observed_caps[0], 8192 - 64);
+    assert!(
+        observed_caps[0] < 8192 - 64,
+        "the first attempt already reserves the immutable material: {observed_caps:?}"
+    );
     assert!(
         observed_caps[1] < observed_caps[0],
         "re-compaction must shrink history capacity after immutable reservation: {observed_caps:?}"
@@ -3248,6 +3599,97 @@ fn context_preparer_cancellation_and_owner_drop_prevent_late_publication() -> an
     Ok(())
 }
 
+/// A preparer that never finishes must not become an unbounded wait. The
+/// watchdog ends the wait, reports what it waited for, keeps the worker, and
+/// leaves the durable step exactly as it was, so the outer loop runs the same
+/// Planned step again. An `Expired` outcome also proves nothing cancelled: a
+/// wait that gave up through the subject's cancellation token would return
+/// `Cancelled`, and no recovery or runtime teardown is reachable from here.
+#[tokio::test]
+async fn context_preparer_wait_expires_retries_and_never_seals_the_stalled_step()
+-> anyhow::Result<()> {
+    // `gated_context_subject` builds its own fixture, so the subject's own
+    // store and agent are the only durable truth for this case.
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (mut subject, gate, release) = gated_context_subject(16384, false)?;
+    let store = subject.store.clone();
+    let agent = subject.agent_id;
+    let planned = subject.step.step_id;
+    assert!(crate::context_projection::prepare_context(&mut subject, &[]).unwrap().is_none());
+    // The worker is inside its policy call and will not leave it until released.
+    gate.entered.notified().await;
+    assert!(subject.context_preparer.is_some());
+    subject.context_preparer_watchdog.timeout = std::time::Duration::from_millis(50);
+    subject.context_preparer_watchdog.backoff = std::time::Duration::from_millis(5);
+    let (head, stalled) = store.load_subject(agent).unwrap();
+
+    assert!(matches!(
+        crate::context_projection::wait_for_context_preparer_bounded(&mut subject, &cancel).await,
+        crate::context_projection::PreparerWait::Expired
+    ));
+    let first_backoff = subject.context_preparer_backoff;
+    assert_eq!(first_backoff, std::time::Duration::from_millis(5));
+    assert!(
+        subject.context_preparer.is_some(),
+        "the worker stays owned so a candidate that arrives later is still adoptable"
+    );
+    assert!(matches!(
+        crate::context_projection::wait_for_context_preparer_bounded(&mut subject, &cancel).await,
+        crate::context_projection::PreparerWait::Expired
+    ));
+    assert_eq!(subject.context_preparer_backoff, first_backoff * 2);
+
+    // Waiting has not touched the durable step: no S0 seal, no request, no head
+    // movement, and no revision bump. The gate semantics are unchanged.
+    let (unchanged_head, unchanged_step) = store.load_subject(agent).unwrap();
+    assert_eq!(unchanged_step.step_id, planned);
+    assert_eq!(unchanged_step.state, SubjectStepState::Planned);
+    assert!(unchanged_step.input_plan_ref.is_none());
+    assert!(unchanged_step.active_request_id.is_none());
+    assert_eq!(unchanged_step.record_revision, stalled.record_revision);
+    assert_eq!(unchanged_head.committed_at, head.committed_at);
+    assert_eq!(unchanged_head.next_step_id, planned);
+
+    // The retry is real: once the worker finishes, the same Planned step reaches
+    // S0 and arms its request under the ordinary rules.
+    release.release();
+    assert!(matches!(
+        crate::context_projection::wait_for_context_preparer_bounded(&mut subject, &cancel).await,
+        crate::context_projection::PreparerWait::Settled
+    ));
+    assert_eq!(subject.context_preparer_backoff, std::time::Duration::ZERO);
+    // Only the offline fixture broker refuses, and only after the seal exists.
+    assert!(execute_step(1, &[], &mut subject, &cancel).await.is_err());
+    let (advanced_head, sealed) = store.load_subject(agent).unwrap();
+    assert_eq!(advanced_head.committed_step_no, 0);
+    assert_eq!(sealed.step_id, planned);
+    assert!(sealed.input_plan_ref.is_some());
+    assert!(sealed.active_request_id.is_some());
+    drop(subject);
+    drop(store);
+    Ok(())
+}
+
+/// A cancelled subject still ends the bounded wait and releases the worker,
+/// exactly as the unbounded path always did.
+#[tokio::test]
+async fn bounded_context_preparer_wait_releases_its_worker_on_cancellation()
+-> anyhow::Result<()> {
+    let (mut subject, gate, release) = gated_context_subject(16384, false)?;
+    assert!(crate::context_projection::prepare_context(&mut subject, &[]).unwrap().is_none());
+    gate.entered.notified().await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    assert!(matches!(
+        crate::context_projection::wait_for_context_preparer_bounded(&mut subject, &cancel).await,
+        crate::context_projection::PreparerWait::Cancelled
+    ));
+    assert!(subject.context_preparer.is_none());
+    // Let the blocked worker finish so dropping the runtime joins it.
+    release.release();
+    Ok(())
+}
+
 #[tokio::test]
 async fn cas_seal_failure_returns_error_without_head_advance_or_publication() {
     let (dir, store, agent) = fixture();
@@ -3376,14 +3818,21 @@ fn correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail()
             .context("legacy initial estimate")?
             .checked_add(64 + 8).context("legacy fixture context capacity")?;
         subject = subject.with_model_capabilities(Some(shenko_broker::request::ProviderCapabilities {
-            binding: handle.binding().clone(), max_context_tokens: Some(limit), vision: None,
+            binding: handle.binding().clone(),
+            // 放行门只看到按安全系数折算后的输入预算，通告值按余量放大后，
+            // 折算结果仍是这里算出的 limit。
+            max_context_tokens: Some(advertised_for(limit, 64)),
+            vision: None,
         }));
         // 用旧格式生成这个 Planned step 的第一份 S0。已提交的 seal 不可替换。
         let mut step = sealed_preparing_step(&mut subject, &[], false);
         let parent = super::frozen_input(&store, &step)?;
         let mut legacy_parent = serde_json::to_value(&parent)?;
+        legacy_parent["context"].as_object_mut().unwrap().remove("obligation_frontier_digest");
+        legacy_parent["context"]["source"].as_object_mut().unwrap().remove("execution_revision");
         legacy_parent["context"]["payload_layout"].as_object_mut().unwrap().remove("fresh_input_tokens");
-        legacy_parent["context"]["capabilities"]["max_context_tokens"] = serde_json::json!(legacy_limit);
+        legacy_parent["context"]["capabilities"]["max_context_tokens"] =
+            serde_json::json!(advertised_for(legacy_limit, 64));
         let legacy_bytes = serde_json::to_vec(&legacy_parent)?;
         let legacy_ref = super::seal_step_object(&store, step.step_no,
             &legacy_bytes, "application/json", "input_plans", "subject_step_input", parent.schema_version)?;
@@ -3475,6 +3924,7 @@ fn correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail()
             original.step_id, corrected_step.context_revision.context("corrected revision")?)? == 1);
         let corrected = super::frozen_input(&store, &corrected_step)?;
         let observation = corrected.context.correction_observation.as_ref().context("correction provenance")?;
+        anyhow::ensure!(serde_json::to_value(&observation.parent_source)? == legacy_parent["context"]["source"]);
         let current = observation.new_execution_projection.as_ref().context("new policy observation")?;
         anyhow::ensure!(observation.parent_input_ref == legacy_ref && observation.parent_source == parent.context.source);
         anyhow::ensure!(current.scope_id == parent.context.source.scope_id
@@ -5789,6 +6239,123 @@ impl shenko_kernel::task::NativeTaskHandler for GatedHandler {
 }
 
 #[tokio::test]
+async fn model_gate_settles_only_the_finished_native_claim() -> anyhow::Result<()> {
+    use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
+    use shenko_types::authority::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    struct Gate(CommitAuthorityStamp, AtomicBool);
+    struct Guard(CommitAuthorityStamp);
+    impl CommitAuthorityGuard for Guard {
+        fn stamp(&self) -> Option<&CommitAuthorityStamp> { Some(&self.0) }
+    }
+    impl CommitAuthorityProvider for Gate {
+        fn source_id(&self) -> &str { &self.0.source_id }
+        fn prepare(&self, _: &CommitAdmission) -> Result<Option<CommitAuthorityGrant>, ShenkoError> { Ok(None) }
+        fn acquire(&self, _: Option<&CommitAuthorityGrant>) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+            if self.1.load(Ordering::Acquire) { return Err(model_evidence_fenced("model expired")) }
+            Ok(Box::new(Guard(self.0.clone())))
+        }
+    }
+    struct Counted(GatedHandler, AtomicUsize);
+    #[async_trait::async_trait]
+    impl NativeTaskHandler for Counted {
+        fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> { self.0.descriptor() }
+        async fn execute(&self, invocation: NativeTaskInvocation) -> anyhow::Result<OperationRecord> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.execute(invocation).await
+        }
+        async fn reconcile(&self, task: &TaskRecord, operation: EntityId) -> anyhow::Result<OperationRecord> {
+            self.0.reconcile(task, operation).await
+        }
+    }
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let service = Arc::new(crate::NativeChildService::new(store.clone(), subject.head.software_generation.clone()));
+    let handler = Arc::new(Counted(GatedHandler { store: store.clone(), started: Default::default(),
+        release: Default::default(), hold_reconcile: false }, AtomicUsize::new(0)));
+    service.install(handler.clone())?;
+    let _publication = subject.plugin_context.provide(service.clone()).unwrap();
+    commit_output(&store, &mut subject, 1, &[], concat!(
+        "[delegate:cognition.unit.read:1] {\"hold\":true}\n",
+        "[delegate:cognition.unit.read:1] {\"hold\":true,\"nested\":true}\n委派有限 child。",
+    )).await;
+    let candidates = store.native_task_candidates_after(None, 8)?;
+    let task = candidates[0].1.task_id;
+    let mut child = candidates[1].1.clone();
+    let mut parent = child.clone();
+    parent.task_id = EntityId::new();
+    parent.memos.clear();
+    child.owner = TaskOwner::Task { id: parent.task_id };
+    child.record_revision = child.record_revision.next();
+    let mut batch = shenko_types::store::WriteBatch::new();
+    batch.task_upserts.extend([parent.clone(), child.clone()]);
+    store.ledger.commit(batch)?;
+    let head = store.load_subject(agent)?.0;
+    let gate = Arc::new(Gate(CommitAuthorityStamp { source_id: "native gate".into(), holder_id: EntityId::new(),
+        subject_id: agent, branch_id: head.branch_id.clone(), revision: shenko_types::object::Digest::blake3(b"gate") },
+        AtomicBool::new(false)));
+    store.attach_commit_authority(gate.clone())?;
+    store.activate_runtime_authority(&head)?;
+    store.start_subject_dispatcher()?;
+    // This owner has no native definition. Park it before either claim so
+    // scanning it cannot change the child's frozen ancestry during arm.
+    assert!(store.park_native_task(parent.task_id, parent.record_revision,
+        "definition_unavailable", "parent has no native definition", false)?);
+    // Register the independent worker's waiter first. Notify wakes in FIFO order.
+    let first = store.native_task_candidates_after(None, 8)?.iter()
+        .position(|(_, t)| t.task_id == task).unwrap();
+    service.scan_once(None, None, true, first + 1)?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), handler.0.started.notified()).await?;
+    service.run_once().await?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), handler.0.started.notified()).await?;
+    let nested = store.external_task_operations(child.task_id, "fixture.gated.v1")?[0].operation_id;
+    let operation = store.external_task_operations(task, "fixture.gated.v1")?[0].operation_id;
+    gate.1.store(true, Ordering::Release);
+    handler.0.release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Err(error) = service.run_once().await {
+                assert!(crate::dispatch::deferred_by_model_gate(&error));
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await?;
+    assert!(store.external_task(task)?.is_running());
+    assert!(store.native_task_result(task)?.is_none());
+    let receipt = store.external_operation_evidence(operation)?[0].receipt_id;
+    // A later completion used to pin finished.last() after parent-only cancellation.
+    handler.0.release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while store.external_operation_evidence(nested)?.is_empty() { tokio::task::yield_now().await; }
+        anyhow::Ok(())
+    }).await??;
+    let nested_receipt = store.external_operation_evidence(nested)?[0].receipt_id;
+    gate.1.store(false, Ordering::Release);
+    assert_eq!(service.cancel(parent.task_id, "stop parent only", AbortScope::Task)?.cancelled, [parent.task_id]);
+    let revision = store.external_task(task)?.record_revision;
+    assert!(store.request_native_generation_yield(task, EntityId::new(), "concurrent yield")?);
+    assert!(!store.park_native_task(task, revision, "reconciling", "stale revision", true)?);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            service.run_once().await?;
+            if let Some(result) = store.native_task_result(task)? { break anyhow::Ok(result) }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await??;
+    assert_eq!(handler.1.load(Ordering::SeqCst), 2);
+    let inactive = store.external_task(child.task_id)?;
+    assert!(inactive.is_running() && inactive.abort_request.is_none());
+    assert!(store.native_task_result(child.task_id)?.is_none());
+    assert_eq!(store.external_operation_evidence(nested)?[0].receipt_id, nested_receipt);
+    assert_eq!(store.external_operation_attempts(nested)?.len(), 1);
+    assert_eq!((result.operation_id, result.receipt_id), (operation, receipt));
+    assert_eq!(store.external_operation_attempts(operation)?.len(), 1);
+    assert!(matches!(result.outcome, TaskOutcome::Succeeded));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_slow_child_never_blocks_a_finished_childs_result_projection() {
     let (_dir, store, agent) = fixture();
     store.start_subject_dispatcher().unwrap();
@@ -7050,8 +7617,7 @@ async fn stop_unit_boundaries_leave_recoverable_step_state() {
         &tokio_util::sync::CancellationToken::new(),
     )
     .await
-    .err()
-    .expect("a stopped dispatch must not reach S1 commit");
+    .expect_err("a stopped dispatch must not reach S1 commit");
     assert!(error.to_string().contains("stopped the unit"));
     let (head, step) = store.load_subject(agent).unwrap();
     assert_eq!(head.committed_step_no, 0, "no head advance");
@@ -8784,4 +9350,539 @@ async fn ambiguous_capability_is_disclosed_without_selecting_a_provider() {
     assert!(disclosed.contains(CAP_SUBJECT_FRAME), "{disclosed}");
     assert!(!disclosed.contains("R149-FRAME-A"), "{disclosed}");
     assert!(!disclosed.contains("R149-FRAME-B"), "{disclosed}");
+}
+
+/// One provider response carries its visible content before its tool calls,
+/// so a native turn that calls tools closes the content with the end line
+/// first. The line keeps the control-line whitespace tolerance here too.
+#[tokio::test]
+async fn native_output_end_tolerates_control_line_whitespace() {
+    use shenko_types::output::OutputAction;
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_output_end_required(true);
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let input = message("请写下完整结论");
+    admit_web_event(&store, agent, "native-output-end-space", &input);
+    execute_step(1, &[input], &mut subject, &cancelled)
+        .await
+        .unwrap();
+    let input = super::frozen_input(&store, &subject.step).unwrap();
+    assert!(input.offered_tools.is_some());
+    assert!(
+        input
+            .context
+            .payload_layout
+            .as_ref()
+            .unwrap()
+            .require_output_end
+    );
+    let visible = "结论已经写完。\n";
+    let raw = format!("{visible}  [end] \n");
+    let body = chat_body(
+        &raw,
+        &[("remember", serde_json::json!({"text":"保留这个结论"}))],
+    );
+    record_result_with_response(&store, &mut subject, &raw, &body);
+    let output = recorded_decision_output(&store, &subject);
+    assert_eq!(output.text, visible);
+    assert_eq!(output.controls.len(), 1);
+    assert!(matches!(output.controls[0].action, OutputAction::Remember { .. }));
+}
+
+/// 启发式估算对工具声明、原生 JSON 和转义系统性低估，所以放行门只看到
+/// 广告余量按安全系数折算后的输入预算。
+#[tokio::test]
+async fn input_budget_keeps_the_admission_margin() {
+    let (dir, _store, agent) = fixture();
+    let (_offline, handle) = shenko_broker::broker::Broker::offline().unwrap();
+    let capabilities = shenko_broker::request::ProviderCapabilities {
+        binding: handle.binding().clone(),
+        max_context_tokens: Some(180_000),
+        vision: None,
+    };
+    let admitted = crate::context_projection::input_model_caps(&capabilities, 8_192).unwrap();
+    assert_eq!(admitted.max_context, 120_265);
+    drop((dir, agent));
+}
+
+/// The production shape of item 309: a system event, 15 unfinished call units,
+/// ordinary chat around them, one old message carrying two non-BMP emoji and a
+/// growing `runtime_error` tail, against the admitted input budget of the
+/// refused attempts (16,574 tokens).
+///
+/// Returns the identity and seq of the old emoji message (production seq 333).
+fn production_shape_history(
+    store: &Arc<Store>,
+    subject: &SubjectLoopState,
+    runtime_errors: usize,
+) -> (EntityId, u64) {
+    // 2 of 82 non-whitespace characters have no frame glyph, as in seq 333.
+    let emoji_record = format!("@{} {}👉👈{}", "3914024488", "旧".repeat(34), "新".repeat(35));
+    assert_eq!(emoji_record.chars().filter(|c| !c.is_whitespace()).count(), 82);
+    let mut emoji_identity = None;
+    store
+        .append_subject_raw_fact(
+            &subject.head,
+            EntityId::new(),
+            "system",
+            &serde_json::json!({"v":1,"text":"生产系统事件：主体运行规则与角色定义".repeat(2)}),
+        )
+        .unwrap();
+    for call in 0..15 {
+        store
+            .append_subject_raw_fact(
+                &subject.head,
+                EntityId::new(),
+                "tool_call",
+                &serde_json::json!({"v":1,"call_id":format!("ssh-{call}"),"tool":"ssh",
+                    "args_ref":format!("ledger://call/ssh-{call}"),
+                    "text":"ssh host deploy check ".repeat(70)}),
+            )
+            .unwrap();
+        let stored = store
+            .append_subject_raw_fact(
+                &subject.head,
+                EntityId::new(),
+                "user",
+                &serde_json::json!({"v":1,"text": if call == 5 {
+                    format!("转发自群聊的最新消息 {emoji_record}")
+                } else {
+                    format!("old chat message {call}")
+                }}),
+            )
+            .unwrap();
+        if call == 5 {
+            emoji_identity = Some((stored.event_id, u64::try_from(stored.seq).unwrap()));
+        }
+    }
+    // 714 committed entries carrying 89,515 estimated tokens before the retry
+    // loop appends anything: the production window shape from item 309.
+    for n in 0..341 {
+        store
+            .append_subject_raw_fact(
+                &subject.head,
+                EntityId::new(),
+                "user",
+                &serde_json::json!({"v":1,"text":format!("old message {n} {}", "x".repeat(450))}),
+            )
+            .unwrap();
+        store
+            .append_subject_raw_fact(
+                &subject.head,
+                EntityId::new(),
+                "assistant",
+                &serde_json::json!({"v":1,"text":format!("old answer {n} {}", "y".repeat(450))}),
+            )
+            .unwrap();
+    }
+    let mut source_tokens = shenko_context_policy::estimate_tokens(
+        &"生产系统事件：主体运行规则与角色定义".repeat(2),
+    );
+    for call in 0..15 {
+        source_tokens = source_tokens.saturating_add(shenko_context_policy::estimate_tokens(
+            &"ssh host deploy check ".repeat(70),
+        ));
+        source_tokens = source_tokens.saturating_add(shenko_context_policy::estimate_tokens(
+            &if call == 5 {
+                format!("转发自群聊的最新消息 {emoji_record}")
+            } else {
+                format!("old chat message {call}")
+            },
+        ));
+    }
+    for n in 0..341 {
+        source_tokens = source_tokens.saturating_add(shenko_context_policy::estimate_tokens(
+            &format!("old message {n} {}", "x".repeat(450)),
+        ));
+        source_tokens = source_tokens.saturating_add(shenko_context_policy::estimate_tokens(
+            &format!("old answer {n} {}", "y".repeat(450)),
+        ));
+    }
+    assert!(source_tokens < 89_515, "fixture leaves room for its final entry");
+    store
+        .append_subject_raw_fact(
+            &subject.head,
+            EntityId::new(),
+            "assistant",
+            &serde_json::json!({"v":1,"text":"x".repeat((89_515 - source_tokens) as usize * 4)}),
+        )
+        .unwrap();
+    let history = shenko_context_policy::StoreHistory::new(
+        store.clone(),
+        EntityId(subject.head.branch_id.0),
+        Arc::new(shenko_context_policy::estimate_tokens),
+    );
+    let leaf = history.leaf_seq().unwrap().unwrap();
+    let items = history.read_range(0, leaf).unwrap();
+    assert_eq!(items.len(), 714);
+    assert_eq!(items.iter().map(|item| item.tokens).sum::<u32>(), 89_515);
+    for n in 0..runtime_errors {
+        store
+            .append_subject_raw_fact(
+                &subject.head,
+                EntityId::new(),
+                "runtime_error",
+                &serde_json::json!({"v":1,"kind":"subject_loop","source_module":"recovery_tests",
+                    "message":format!(
+                        "context preparation refused: no installed context policy produced a usable window (attempt {n}) {}",
+                        "z".repeat(700)
+                    ),
+                    "step_no":1,"error_digest":format!("digest-{n}"),"occurred_at":"2026-12-19T00:00:00Z"}),
+            )
+            .unwrap();
+    }
+    emoji_identity.expect("the production shape carries the old emoji message")
+}
+
+/// The subject's own refusal facts, as the production loop wrote them every
+/// ~31 seconds while no context policy produced a usable window.
+fn append_runtime_errors(store: &Store, subject: &SubjectLoopState, from: usize, to: usize) {
+    for n in from..to {
+        store
+            .append_subject_raw_fact(
+                &subject.head,
+                EntityId::new(),
+                "runtime_error",
+                &serde_json::json!({"v":1,"kind":"subject_loop","source_module":"recovery_tests",
+                    "message":format!(
+                        "context preparation refused: no installed context policy produced a usable window (attempt {n}) {}",
+                        "z".repeat(700)
+                    ),
+                    "step_no":1,"error_digest":format!("digest-{n}"),"occurred_at":"2026-12-19T00:00:00Z"}),
+            )
+            .unwrap();
+    }
+}
+
+/// Records the capacity each preparation attempt was offered, then delegates to
+/// the real budget compact: the offered capacity is the subject's decision, the
+/// window is the strategy's.
+struct OfferedCapacityPolicy {
+    inner: shenko_compact_budget::BudgetCompact,
+    offered: Arc<std::sync::Mutex<Vec<u32>>>,
+}
+
+impl OfferedCapacityPolicy {
+    fn new() -> (Arc<Self>, Arc<std::sync::Mutex<Vec<u32>>>) {
+        let offered = Arc::new(std::sync::Mutex::new(Vec::new()));
+        (
+            Arc::new(Self {
+                inner: shenko_compact_budget::BudgetCompact::new(
+                    shenko_compact_budget::BudgetConfig::default(),
+                ),
+                offered: Arc::clone(&offered),
+            }),
+            offered,
+        )
+    }
+}
+
+impl shenko_context_policy::ContextPolicy for OfferedCapacityPolicy {
+    fn manifest(&self) -> shenko_context_policy::PolicyManifest {
+        self.inner.manifest()
+    }
+    fn availability(
+        &self,
+        caps: &shenko_context_policy::ModelCaps,
+    ) -> shenko_context_policy::Availability {
+        self.inner.availability(caps)
+    }
+    fn should_compact(&self, trigger: &shenko_context_policy::TriggerInput<'_>) -> bool {
+        self.inner.should_compact(trigger)
+    }
+    fn prepare(
+        &self,
+        input: &shenko_context_policy::ContextInput<'_>,
+    ) -> Result<shenko_context_policy::PreparedWindow, shenko_context_policy::PolicyError> {
+        self.offered.lock().unwrap().push(input.caps.max_context);
+        self.inner.prepare(input)
+    }
+}
+
+/// A subject whose store already carries `runtime_errors` refusal facts and
+/// whose history is the production shape, with an observing budget policy.
+fn production_shape_subject(
+    store: Arc<Store>,
+    agent: EntityId,
+    runtime_errors: usize,
+    append_history: bool,
+) -> anyhow::Result<(SubjectLoopState, Arc<std::sync::Mutex<Vec<u32>>>)> {
+    let (offline, handle) = shenko_broker::broker::Broker::offline().unwrap();
+    let capabilities = shenko_broker::request::ProviderCapabilities {
+        binding: handle.binding().clone(),
+        max_context_tokens: Some(advertised_for(16_574, 64)),
+        vision: None,
+    };
+    drop(offline);
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle)
+        .with_model_capabilities(Some(capabilities));
+    subject.max_tokens = Some(64);
+    if append_history {
+        production_shape_history(&store, &subject, runtime_errors);
+    }
+    let (policy, offered) = OfferedCapacityPolicy::new();
+    subject.context_registry.install(policy).unwrap();
+    Ok((subject, offered))
+}
+
+async fn seal_prepared_step(
+    subject: &mut SubjectLoopState,
+    events: &[shenko_types::inbox::InboxEvent],
+) -> anyhow::Result<()> {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    // The broker is closed on purpose: the sealed S0 is the proof, and the
+    // dispatch that follows it reports the missing provider.
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while subject.step.input_plan_ref.is_none() {
+            match execute_step(1, events, subject, &cancel).await {
+                Ok(_) => {}
+                Err(_) if subject.step.input_plan_ref.is_some() => break,
+                other => anyhow::bail!("unexpected step outcome: {other:?}"),
+            }
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
+/// What the sealed step proves about one production-shape request.
+struct ProductionSeal {
+    trigger: u32,
+    budget: u32,
+    payload: String,
+    unfinished_calls: usize,
+    raw_runtime_errors: usize,
+}
+
+async fn seal_production_shape(
+    runtime_errors: usize,
+    events: &[shenko_types::inbox::InboxEvent],
+) -> anyhow::Result<(Arc<std::sync::Mutex<Vec<u32>>>, ProductionSeal)> {
+    let (_dir, store, agent) = fixture();
+    let (mut subject, offered) =
+        production_shape_subject(store.clone(), agent, runtime_errors, true)?;
+    seal_prepared_step(&mut subject, events).await?;
+    let sealed = super::frozen_input(&store, &subject.step).unwrap();
+    let raw_runtime_errors = store.recent_runtime_errors(agent, 1_000)?.len();
+    // A usable window was selected at the production shape instead of a
+    // refusal loop: the step sealed with a compacted selection.
+    assert!(
+        matches!(
+            sealed.context.selection,
+            crate::context_projection::ContextSelection::Compacted { .. }
+        ),
+        "the step sealed with a compacted selection instead of refusing"
+    );
+    assert!(
+        sealed.context.budget_input_tokens.unwrap() <= 16_574,
+        "the sealed payload fits the admitted budget: {}",
+        sealed.context.budget_input_tokens.unwrap()
+    );
+    Ok((
+        offered,
+        ProductionSeal {
+            trigger: sealed.context.trigger_budget_input_tokens.unwrap(),
+            budget: sealed.context.budget_input_tokens.unwrap(),
+            payload: serde_json::to_string(&sealed.payload).unwrap(),
+            unfinished_calls: sealed.context.unfinished_call_ids.len(),
+            raw_runtime_errors,
+        },
+    ))
+}
+
+#[tokio::test]
+async fn production_shape_first_attempt_gets_the_room_and_a_usable_window() -> anyhow::Result<()> {
+    let (offered, sealed) = seal_production_shape(12, &[]).await?;
+    assert_eq!(sealed.unfinished_calls, 15, "every unfinished call is carried whole");
+    let payload = &sealed.payload;
+    assert!(
+        payload.contains("no installed context policy produced a usable window (attempt 11)"),
+        "the subject's own runtime_error tail is charged as part of the request"
+    );
+    assert!(
+        payload.contains("is outside this window"),
+        "the replaceable middle, the old emoji message included, is pointed at instead of dropped"
+    );
+    // The first oversized attempt offered the room the immutable material
+    // leaves, not the whole admitted context: offering the whole context is
+    // the production failure, because the sealed payload cannot fit it.
+    let offered = offered.lock().unwrap();
+    assert!(!offered.is_empty(), "at least one strategy attempt was made");
+    assert!(
+        offered[0] < 16_574,
+        "the first attempt reserves the immutable material: offered {} of the admitted 16574: {offered:?}",
+        offered[0]
+    );
+    assert!(
+        offered.windows(2).all(|pair| pair[0] >= pair[1]),
+        "the offered room never grows across rounds: {offered:?}"
+    );
+    Ok(())
+}
+
+/// The subject's own refusal facts are records of its raw session: they are
+/// charged into the very request they describe, and whatever stays outside the
+/// window — fresh input, the live tail after an adopted window — is charged
+/// inside the reservation that hands a strategy its capacity.
+#[tokio::test]
+async fn the_runtime_error_facts_are_charged_into_the_request() -> anyhow::Result<()> {
+    let (quiet_offered, quiet) = seal_production_shape(0, &[]).await?;
+    let (_noisy_offered, noisy) = seal_production_shape(24, &[]).await?;
+    let (with_input_offered, with_input) = seal_production_shape(0, &[
+        message(&format!("本轮新输入 {}", "z".repeat(800))),
+    ])
+    .await?;
+    assert!(quiet.budget <= 16_574, "the quiet request fits the admitted budget");
+    assert!(noisy.budget <= 16_574, "the refusal tail does not break the seal");
+    assert!(with_input.budget <= 16_574, "a large fresh input still seals");
+    assert!(
+        noisy.trigger > quiet.trigger,
+        "the refusal facts are charged into the request before compaction: {} vs {}",
+        quiet.trigger, noisy.trigger
+    );
+    assert!(
+        noisy.payload.contains("no installed context policy produced a usable window (attempt 23)"),
+        "the bounded projection retains the latest refusal fact"
+    );
+    assert!(
+        noisy.payload.contains("24 consecutive runtime_error facts"),
+        "the retry tail is folded instead of copied once per failed attempt"
+    );
+    assert_eq!(noisy.raw_runtime_errors, 24, "the raw failure facts are preserved");
+    assert!(
+        !quiet.payload.contains("no installed context policy produced a usable window"),
+        "the quiet request has no such facts"
+    );
+    let quiet = quiet_offered.lock().unwrap();
+    let with_input = with_input_offered.lock().unwrap();
+    assert!(!quiet.is_empty() && !with_input.is_empty());
+    assert!(
+        with_input[0] < quiet[0],
+        "the fresh input is charged inside the reservation: {quiet:?} vs {with_input:?}"
+    );
+    // Facts inside the compressible history are the strategy's to shrink, so
+    // they do not enter the reservation itself; the facts that arrive after an
+    // adopted window are its live tail and do. The sealed request carries all
+    // of them either way, which is what the budgets above show.
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_runtime_error_growth_cannot_expand_the_live_tail_without_bound() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let (mut subject, offered) = production_shape_subject(store.clone(), agent, 12, true)?;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    assert!(
+        execute_step(1, &[], &mut subject, &cancel).await?.is_none(),
+        "the first oversized attempt starts preparation without sealing"
+    );
+    append_runtime_errors(&store, &subject, 12, 36);
+    seal_prepared_step(&mut subject, &[]).await?;
+    let sealed = super::frozen_input(&store, &subject.step)?;
+    assert!(sealed.context.budget_input_tokens.unwrap() <= 16_574);
+    let payload = serde_json::to_string(&sealed.payload)?;
+    assert!(
+        payload.contains("36 consecutive runtime_error facts"),
+        "the adopted window folds the original and newly appended retry facts: {payload}"
+    );
+    assert_eq!(store.recent_runtime_errors(agent, 1_000)?.len(), 36);
+    let offered = offered.lock().unwrap();
+    assert!(!offered.is_empty());
+    assert!(offered[0] <= 16_574, "retry growth does not grow the offered room: {offered:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_starved_capacity_refuses_exactly_as_production_reported_it() -> anyhow::Result<()> {
+    let registry = shenko_context_policy::PolicyRegistry::new();
+    registry
+        .install(Arc::new(shenko_compact_budget::BudgetCompact::new(
+            shenko_compact_budget::BudgetConfig::default(),
+        )))
+        .unwrap();
+    // The production mandatory window: a system prefix, 15 unfinished call
+    // units and range pointers, about 53k tokens of material no strategy may
+    // compress.
+    let history = shenko_context_policy::MemoryHistory::new();
+    history.append(shenko_context_policy::ItemKind::System, "system prompt", 100);
+    for call in 0..15 {
+        history.append(
+            shenko_context_policy::ItemKind::ToolCall {
+                call_id: format!("ssh-{call}"),
+                tool: "ssh".into(),
+                args_ref: format!("ledger://call/ssh-{call}"),
+                status: shenko_context_policy::CallStatus::Unknown,
+            },
+            "ssh host deploy".repeat(350),
+            3_500,
+        );
+        history.append(
+            shenko_context_policy::ItemKind::User,
+            if call == 5 {
+                "转发自群聊的最新消息 @3914024488 👉👈".to_string()
+            } else {
+                format!("old chat message {call}")
+            },
+            120,
+        );
+    }
+    for n in 0..40 {
+        history.append(shenko_context_policy::ItemKind::User, format!("old message {n}"), 200);
+        history.append(
+            shenko_context_policy::ItemKind::Assistant { cancelled: false },
+            format!("old answer {n}"),
+            200,
+        );
+    }
+    let used: u32 = history.snapshot().iter().map(|item| item.tokens).sum();
+    let starved = shenko_context_policy::ModelCaps {
+        model_id: "text-only".into(),
+        max_context: 16_574,
+        vision: None,
+    };
+    let refused = match registry.prepare(&history, &starved, used) {
+        Ok(_) => anyhow::bail!("the starved mandatory window unexpectedly fit"),
+        Err(error) => error,
+    };
+    let attempts = refused.attempts();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].policy, "budget-compact");
+    let mandated = match &attempts[0].outcome {
+        Err(shenko_context_policy::PolicyError::OverBudget { window, limit }) => {
+            assert_eq!(*limit, 16_574, "the refused attempts were given exactly this capacity");
+            *window
+        }
+        other => panic!("expected the production OverBudget refusal, got {other:?}"),
+    };
+    // The system prefix (100), the 15 unfinished call units (15 x 3,500) and
+    // one pointer per dropped run of units.
+    assert!(mandated >= 100 + 15 * 3_500, "the mandatory keeps: {mandated}");
+    assert!(
+        mandated < 100 + 15 * 3_500 + 1_000,
+        "only range pointers are added to the mandatory keeps: {mandated}"
+    );
+    assert!(mandated > 16_574, "the mandatory keeps exceed the starved capacity: {mandated}");
+
+    // With the room the immutable material leaves, the same history produces a
+    // usable window: the mandatory keeps plus the small tail budget.
+    let room = mandated + 1_000;
+    let caps = shenko_context_policy::ModelCaps {
+        model_id: "text-only".into(),
+        max_context: room,
+        vision: None,
+    };
+    let (prepared, attempts) = registry.prepare(&history, &caps, used).unwrap();
+    assert_eq!(prepared.policy.id, "budget-compact", "attempts: {attempts:?}");
+    assert!(prepared.cost.window_tokens <= room, "the window fits the room it was offered");
+    assert!(prepared.cost.window_tokens >= mandated, "the mandatory keeps are carried");
+    assert_eq!(prepared.carried_calls.len(), 15);
+    let committed = registry.commit(prepared, &history).unwrap();
+    assert_eq!(committed.cost.open_calls, 15);
+    Ok(())
 }

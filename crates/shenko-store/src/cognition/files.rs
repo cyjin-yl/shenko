@@ -465,14 +465,33 @@ impl Store {
                     descriptor.head
                 )
             })?;
-        if !root.join(".git").exists() {
+        let metadata = write_metadata(root)?;
+        if !metadata.join("HEAD").exists() {
             fs::create_dir_all(root)?;
+            if let Some(parent) = metadata.parent() {
+                fs::create_dir_all(parent)?;
+            }
             let initial_branch = format!("--initial-branch={branch}");
             // No template: hook samples would be executable files the
-            // installation never selected.
-            let (ok, _, error) = git(root, &["init", "--quiet", "--template=",
-                                            initial_branch.as_str()])?;
+            // installation never selected. The metadata is created beside the
+            // writable directory and never inside it.
+            let (ok, _, error) = Command::new("git")
+                .args(["init", "--quiet", "--template=", initial_branch.as_str(),
+                       "--separate-git-dir"])
+                .arg(&metadata)
+                .arg(root)
+                .output()
+                .map(|output| (
+                    output.status.success(),
+                    String::from_utf8_lossy(&output.stdout).into_owned(),
+                    String::from_utf8_lossy(&output.stderr).into_owned(),
+                ))
+                .with_context(|| "initialize the restored memory repository")?;
             ensure!(ok, "git init failed: {error}");
+            let pointer = root.join(".git");
+            if pointer.is_file() {
+                let _ = fs::remove_file(&pointer);
+            }
         }
         let label = peer_id.to_string();
         let bundle_path = bundle.to_string_lossy().into_owned();
@@ -792,7 +811,7 @@ pub(super) fn capture_git_refs(root: &Path) -> Result<Option<GitRefs>> {
 }
 
 fn git_head(root: &Path) -> Result<Option<(String, String)>> {
-    if !root.join(".git").exists() {
+    if read_metadata(root).is_none() {
         return Ok(None);
     }
     let (has_head, head_id, _) = git(root, &["rev-parse", "--verify", "HEAD"])?;
@@ -837,9 +856,48 @@ fn git_refs(root: &Path, head: &str, head_id: &str) -> Result<Vec<(String, Strin
     Ok(refs)
 }
 
+/// The metadata directory this repository's history is read from: the
+/// relocated sibling beside the writable memory directory, or the embedded one
+/// of a repository that was created elsewhere. Reading never executes
+/// anything: the commands here resolve refs and write bundles, and an
+/// installation that opens through the memory worker relocates its metadata
+/// before any of it is writable.
+fn read_metadata(root: &Path) -> Option<PathBuf> {
+    let relocated = crate::memory_git_dir(root);
+    if relocated.join("HEAD").exists() {
+        return Some(relocated);
+    }
+    let embedded = root.join(".git");
+    (embedded.join("HEAD").exists() || embedded.is_file()).then_some(embedded)
+}
+
+/// The metadata directory this repository is written to: the sibling, outside
+/// every guest-writable mount. An embedded directory is moved there first, so
+/// no writable path ever holds the configuration a restore reads.
+fn write_metadata(root: &Path) -> Result<PathBuf> {
+    let relocated = crate::memory_git_dir(root);
+    if !relocated.join("HEAD").exists() {
+        let embedded = root.join(".git");
+        if embedded.exists() {
+            if let Some(parent) = relocated.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::rename(&embedded, &relocated)?;
+        }
+    }
+    Ok(relocated)
+}
+
 fn git(root: &Path, args: &[&str]) -> Result<(bool, String, String)> {
+    // The metadata directory is named explicitly: an upgraded installation
+    // keeps its history beside the writable memory directory, and nothing
+    // inside it is ever read as Git configuration.
+    let metadata = read_metadata(root)
+        .ok_or_else(|| anyhow!("{} holds no memory repository yet", root.display()))?;
     let output = Command::new("git")
-        .arg("-C")
+        .arg("--git-dir")
+        .arg(&metadata)
+        .arg("--work-tree")
         .arg(root)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")

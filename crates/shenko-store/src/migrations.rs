@@ -113,6 +113,12 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     ensure_memory_knowledge_columns(conn)?;
     ensure_memory_intent_envelope(conn)?;
     crate::memory_git_ack::ensure_memory_git_ack_schema(conn)?;
+    // Document-first memory surface (decision 0014): the subject's organized
+    // Markdown documents, their durable change intents and receipts, the
+    // rebuildable search index and the one-way legacy migration journal.
+    // Additive: no entry, intent or projection row is rewritten, and a
+    // migrated entry stays readable through its original interfaces.
+    crate::memory_documents::ensure_memory_document_schema(conn)?;
     conn.execute_batch(crate::child::SCHEMA)?;
     conn.execute_batch(crate::runtime_boundary::SCHEMA)?;
     // Semantic waits (R143): additive, own tables only. The wait
@@ -430,6 +436,18 @@ CREATE TABLE IF NOT EXISTS retention_tombstones (
     deleted_at_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS retention_tombstones_target ON retention_tombstones(target_kind, target_id);
+-- A terminal subject step may retire its transient input-plan bytes after the
+-- configured recovery window. The original step row and digest remain
+-- immutable evidence; this additive row records the explicit lifecycle handoff.
+CREATE TABLE IF NOT EXISTS subject_input_retirements (
+    step_id TEXT PRIMARY KEY,
+    branch_id TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    retired_at_seq INTEGER NOT NULL,
+    reason TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_subject_input_retirements_digest
+    ON subject_input_retirements(digest);
 CREATE TABLE IF NOT EXISTS archive_moves (
     archive_id TEXT PRIMARY KEY,
     source_ref TEXT NOT NULL,

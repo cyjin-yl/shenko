@@ -8,19 +8,21 @@
 //! to repeat a send.
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use shenko_types::{
     authority::CommitAdmission,
     error::{ControlPreparationRecord, ShenkoError},
-    ids::EntityId,
+    ids::{EntityId, LedgerSeq},
     object::{Digest, ObjectRef},
     subject::{SubjectBranchHead, SubjectStep},
     task::TaskRecord,
 };
 
-use crate::{CognitionSnapshotOptions, Store};
+use crate::Store;
 use crate::cas::PendingObjectGraph;
+use crate::cognition::rows::{read_table_keys, spec_for};
 use crate::cognition_archive::{CognitionDerivative, CognitionManifest, CognitionRow};
 
 const PAGE_CAPACITY: usize = 32;
@@ -28,6 +30,13 @@ const PAGE_CODEC: &str = "store-control-page";
 pub(crate) const ROOT_CODEC: &str = "store-control-predecessor";
 /// Codec 3 keeps codec 2's frozen membership in hash-partitioned pages.
 pub(crate) const PAGED_INVENTORY_MAJOR: u32 = 3;
+/// Codec 4 carries only the rows and object closure this one action touches,
+/// instead of the whole cognition snapshot and its object closure.
+pub(crate) const DELTA_MAJOR: u32 = 4;
+/// Ordinary children of a direct completion target are part of that action's
+/// read scope. A larger owned range is a real fan-out fact, refused with its
+/// own precise error rather than silently narrowing the child-absence proof.
+const CHILDLESS_TASK_LIMIT: usize = 4096;
 const INVENTORY_KIND: &str = "inventory";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +100,29 @@ struct Predecessor {
     rows: ObjectRef,
     roots: ObjectRef,
     derivatives: ObjectRef,
+    /// Codec 4 declares the exact table/key scope its row tree proves, so a
+    /// reader can check the frozen set is the action's whole read scope
+    /// rather than a silently reduced one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    touched: Option<Vec<TouchedTable>>,
+    /// Codec 4 freezes the optional bare hints its closure traversed, so a
+    /// publication that arrives after the seal cannot grow the read scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    optional: Option<Vec<Digest>>,
+    /// Codec 4 records the direct completion target whose owned range the
+    /// scope also proves. Sealing it with the scope keeps the child-absence
+    /// proof inside the action, so a reader need not be told by its caller
+    /// which actions carry an owned range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct_target: Option<EntityId>,
+}
+
+/// One table of a scoped predecessor's read set, with the exact keys it holds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TouchedTable {
+    table: String,
+    keys: Vec<String>,
 }
 
 /// Retained evidence is not an installed state transition. Ordinary cognition
@@ -106,6 +138,81 @@ pub struct ControlPredecessorEvidence {
 
 fn failure(error: anyhow::Error) -> ShenkoError {
     ShenkoError::conflict(format!("ordered action predecessor: {error:#}"))
+}
+
+/// The one SQLite read snapshot a scoped predecessor freezes: the rows this
+/// action reads, their verified CAS closure, and the raw declarations that
+/// discovered it.
+struct ControlDeltaScope {
+    manifest: CognitionManifest,
+    declared_roots: Vec<ObjectRef>,
+    external: Vec<Digest>,
+    /// `(bytes, expansion)` of every object this scope's closure verified.
+    verified: crate::cognition::VerifiedObjectMap,
+    /// Optional bare hints the sealed closure traversed, frozen with it.
+    optional: std::collections::BTreeSet<Digest>,
+    /// Owned-task keys added for a direct completion's child-absence proof.
+    child_keys: Vec<String>,
+}
+
+/// The frozen row set is exactly the declared read scope: the subject's own
+/// head row, every task and step the caller named, and — for a direct
+/// completion — the tasks its target owns. An unexpected table, a key outside
+/// the declared scope or a declared key with no row is refused, so a scoped
+/// predecessor can neither smuggle in nor silently drop rows.
+fn ensure_scoped_tables(
+    scope: &[TouchedTable], rows: &[CognitionRow],
+    expected_tasks: &[TaskRecord], expected_steps: &[SubjectStep], direct: bool,
+) -> Result<()> {
+    let declared: BTreeMap<&str, &[String]> =
+        scope.iter().map(|table| (table.table.as_str(), table.keys.as_slice())).collect();
+    ensure!(declared.len() == scope.len(), "scoped snapshot repeats a declared table");
+    ensure!(declared.get("subject_branch_heads").is_some_and(|keys| keys.len() == 1),
+        "scoped snapshot does not declare exactly one subject head");
+    let tasks: BTreeSet<&str> = declared.get("tasks").map(|keys| keys.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let steps: BTreeSet<&str> = declared.get("subject_steps").map(|keys| keys.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    for task in expected_tasks {
+        ensure!(tasks.contains(task.task_id.to_string().as_str()),
+            "declared read scope omits an expected task");
+    }
+    for step in expected_steps {
+        ensure!(steps.contains(step.step_id.to_string().as_str()),
+            "declared read scope omits an expected creator");
+    }
+    if !direct {
+        // Without an owned range, the declared scope must be exactly the
+        // caller's dependency set: no more rows, and no fewer.
+        ensure!(tasks.len() == expected_tasks.len() && steps.len() == expected_steps.len(),
+            "declared read scope differs from this action's dependencies");
+    }
+    let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for row in rows {
+        let keys = declared.get(row.table.as_str())
+            .with_context(|| format!("scoped snapshot carries undeclared table {}", row.table))?;
+        ensure!(keys.iter().any(|key| key == &row.key),
+            "scoped snapshot carries a key outside its declared read scope");
+        ensure!(seen.insert((row.table.as_str(), row.key.as_str())),
+            "scoped snapshot repeats a row identity");
+    }
+    Ok(())
+}
+
+/// The scope a codec-4 root declares: the head row, every task the action
+/// depends on and every creator step it reads. A direct completion adds the
+/// tasks its target owns through `childless`, so the child-absence proof is
+/// inside this declared scope rather than a scan of unrelated task history.
+fn scope_tables(
+    head: &SubjectBranchHead, expected_tasks: &[TaskRecord], expected_steps: &[SubjectStep],
+    child_keys: &[String],
+) -> Vec<TouchedTable> {
+    let mut tables: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    tables.entry("subject_branch_heads").or_default().push(head.agent_id.to_string());
+    for task in expected_tasks { tables.entry("tasks").or_default().push(task.task_id.to_string()); }
+    for step in expected_steps { tables.entry("subject_steps").or_default().push(step.step_id.to_string()); }
+    for key in child_keys { tables.entry("tasks").or_default().push(key.clone()); }
+    tables.into_iter().map(|(table, keys)| TouchedTable { table: table.into(), keys }).collect()
 }
 
 // Preserve this one fresh-preparation outcome, never reinterpret an error
@@ -176,25 +283,42 @@ impl Store {
     pub fn prepare_control_predecessor_for_admission(
         &self, head: &SubjectBranchHead, expected_tasks: &[TaskRecord], expected_steps: &[SubjectStep],
     ) -> Result<ObjectRef, ShenkoError> {
-        self.prepare_control_predecessor_inner(head, expected_tasks, expected_steps).map_err(preparation_failure)
+        self.prepare_control_predecessor_scoped(head, expected_tasks, expected_steps, None)
+            .map_err(preparation_failure)
     }
 
-    fn prepare_control_predecessor_inner(
+    /// The same scoped predecessor for a direct native completion, whose
+    /// read scope also contains every task the target owns: the child-absence
+    /// proof is part of the action, not a scan of unrelated task history.
+    pub(crate) fn prepare_control_predecessor_for_direct_native(
         &self, head: &SubjectBranchHead, expected_tasks: &[TaskRecord], expected_steps: &[SubjectStep],
+        target: EntityId,
+    ) -> Result<ObjectRef, ShenkoError> {
+        self.prepare_control_predecessor_scoped(head, expected_tasks, expected_steps, Some(target))
+            .map_err(preparation_failure)
+    }
+
+    /// Freeze exactly the rows and CAS closure this action reads, in one
+    /// SQLite snapshot, and publish them as immutable page trees.
+    ///
+    /// Neither this capture nor its inspection reads, hashes or materializes
+    /// the rest of the object library: the proof this action orders is its own
+    /// read scope, and its size follows the action, not the Store's history.
+    /// The control log's index-prefix hash chain over each committed value
+    /// remains the ordered chain of these roots.
+    fn prepare_control_predecessor_scoped(
+        &self, head: &SubjectBranchHead, expected_tasks: &[TaskRecord], expected_steps: &[SubjectStep],
+        childless: Option<EntityId>,
     ) -> Result<ObjectRef> {
         let _phase = crate::timing::Phase::bound("control.predecessor", crate::timing::Binding {
             subject_id: Some(head.agent_id), ..Default::default()
         });
-        let (export, declared_roots, external) = crate::timing::measure("control.snapshot", || {
-            self.export_cognition_for_control(&CognitionSnapshotOptions {
-                include_git_history: false,
-                historical_controller_epoch: Some(head.controller_epoch.0),
-                historical_commit_seq: Some(head.committed_at.seq.0),
-                ..Default::default()
-            })
+        let scope = crate::timing::measure("control.delta_rows", || {
+            self.control_delta_scope(head, expected_tasks, expected_steps, childless)
         })?;
-        let mut manifest = export.manifest;
-        crate::timing::measure("control.validate", || self.validate_fresh_control_manifest(&manifest))?;
+        let ControlDeltaScope { mut manifest, declared_roots, external, child_keys, verified, optional } = scope;
+        crate::timing::measure("control.validate", ||
+            self.validate_control_delta_manifest(&manifest, &verified, head))?;
         let actual = manifest.rows.iter().find(|row| row.table == "subject_branch_heads"
             && row.key == head.agent_id.to_string()).context("snapshot has no requested subject head")?;
         let actual: SubjectBranchHead = serde_json::from_str(actual.value("data").context("head body missing")?)?;
@@ -264,7 +388,7 @@ impl Store {
         let row_count = manifest.rows.len();
         let object_count = manifest.objects.len();
         let inventory = manifest.objects.iter().map(|object| object.digest.clone()).collect::<BTreeSet<_>>();
-        ensure!(inventory.len() == object_count, "snapshot repeats an object identity");
+        ensure!(inventory.len() == object_count, "scoped snapshot repeats an object identity");
         let derivative_count = manifest.derivatives.len();
         // Page-index direct references, not the expanded object inventory.
         // The frozen digest membership has its own page tree, so a capture
@@ -277,29 +401,126 @@ impl Store {
         }
         let roots = roots.into_values().collect::<Vec<_>>();
         let root_count = roots.len();
-        // The partially moved export retains its publication lease through
-        // this entire call. Pending child references stay inside the graph
-        // builder; the ordinary durable root seal follows the child barrier.
-        Ok(self.cas.seal_graph_root("application/json", "commit-authority", ROOT_CODEC, PAGED_INVENTORY_MAJOR, |graph| {
+        // Pending child references stay inside the graph builder; the
+        // ordinary durable root seal follows the child barrier.
+        Ok(self.cas.seal_graph_root("application/json", "commit-authority", ROOT_CODEC, DELTA_MAJOR, |graph| {
             let rows = std::mem::take(&mut manifest.rows).into_iter().map(|row| {
                 Ok(Entry { key: format!("{}\u{1f}{}", row.table, row.key),
                     value: write_control_value(graph, &row, "store-control-row")? })
             }).collect::<Result<Vec<_>>>()?;
             manifest.objects.clear();
-            let derivatives = std::mem::take(&mut manifest.derivatives).into_iter().map(|frame| {
-                Ok(Entry { key: format!("{}\u{1f}{}", frame.window_id, frame.idx),
-                    value: write_control_value(graph, &frame, "store-control-derivative")? })
-            }).collect::<Result<Vec<_>>>()?;
             let root = Predecessor {
-                schema_version: PAGED_INVENTORY_MAJOR, head: head.clone(), manifest,
-                row_count, object_count, root_count, derivative_count, object_inventory: None,
-                inventory: Some(write_control_tree(graph, INVENTORY_KIND, inventory.into_iter().collect(), 0)?),
+                schema_version: DELTA_MAJOR, head: head.clone(), manifest,
+                row_count, object_count, root_count, derivative_count,
+                object_inventory: None, inventory: None,
+                touched: Some(scope_tables(head, expected_tasks, expected_steps, &child_keys)),
+                optional: Some(optional.into_iter().collect()),
+                direct_target: childless,
                 rows: write_control_tree(graph, "rows", rows, 0)?,
                 roots: write_control_tree(graph, "roots", roots, 0)?,
-                derivatives: write_control_tree(graph, "derivatives", derivatives, 0)?,
+                derivatives: write_control_tree(graph, "derivatives", Vec::<Entry>::new(), 0)?,
             };
             Ok(serde_json::to_vec(&root)?)
         })?.object)
+    }
+
+    /// Read exactly this action's rows in one SQLite snapshot, verify their
+    /// CAS closure once, and name the scope they prove.
+    ///
+    /// Each key is a point query, so the read cost follows the action's own
+    /// dependency set. The only statement that cannot be a point query is the
+    /// owned range of a direct completion target, which is that action's own
+    /// read scope and carries a declared limit.
+    fn control_delta_scope(
+        &self, head: &SubjectBranchHead, expected_tasks: &[TaskRecord], expected_steps: &[SubjectStep],
+        childless: Option<EntityId>,
+    ) -> Result<ControlDeltaScope> {
+        let _begin = crate::timing::Phase::new("sqlite.begin_immediate");
+        let owned = crate::timing::measure("snapshot.installation_wait", || self.ledger.acquire_installation(false))?;
+        drop(_begin);
+        let mut conn = crate::timing::measure("sqlite.mutex_wait", || self.ledger.conn.lock());
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(anyhow::Error::from)?;
+        let paused: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM subject_branch_heads WHERE mode='paused')", [], |row| row.get(0),
+        )?;
+        ensure!(!paused, "control predecessor unavailable while a local subject boundary is paused");
+        // The durable order of this capture, allocated inside the same read
+        // snapshot as the rows it froze.
+        let current: Option<i64> = tx.query_row(
+            "SELECT sequence FROM cognition_export_order WHERE singleton=1", [], |row| row.get(0),
+        ).optional()?;
+        let snapshot_seq = current.unwrap_or(0).checked_add(1)
+            .ok_or_else(|| anyhow!("cognition export order exhausted its durable integer range"))?;
+        tx.execute(
+            "INSERT INTO cognition_export_order(singleton,sequence) VALUES(1,?1)
+             ON CONFLICT(singleton) DO UPDATE SET sequence=excluded.sequence",
+            [snapshot_seq],
+        )?;
+        let snapshot_seq = u64::try_from(snapshot_seq)?;
+        let scoped = |tx: &rusqlite::Transaction<'_>, table: &str, keys: &[String]| -> Result<Vec<CognitionRow>> {
+            let spec = spec_for(table).with_context(|| format!("{table} is not a replicated table"))?;
+            read_table_keys(tx, spec, keys)
+        };
+        let mut rows = scoped(&tx, "subject_branch_heads", &[head.agent_id.to_string()])?;
+        rows.extend(scoped(&tx, "tasks",
+            &expected_tasks.iter().map(|task| task.task_id.to_string()).collect::<Vec<_>>())?);
+        let child_keys = match childless {
+            Some(target) => {
+                let mut keys: Vec<String> = tx.prepare_cached(
+                    "SELECT task_id FROM tasks
+                     WHERE json_extract(data,'$.owner.kind')='task'
+                       AND json_extract(data,'$.owner.id')=?1 LIMIT ?2",
+                )?.query_map(params![target.to_string(), CHILDLESS_TASK_LIMIT], |row| row.get::<_, String>(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                if keys.len() == CHILDLESS_TASK_LIMIT {
+                    anyhow::bail!("direct completion target owns more than {CHILDLESS_TASK_LIMIT} tasks");
+                }
+                keys.sort();
+                keys.dedup();
+                let children = scoped(&tx, "tasks", &keys)?;
+                rows.extend(children);
+                keys
+            }
+            None => Vec::new(),
+        };
+        rows.extend(scoped(&tx, "subject_steps",
+            &expected_steps.iter().map(|step| step.step_id.to_string()).collect::<Vec<_>>())?);
+        let agent_id = crate::store::read_local_subject_id(&tx, self.ledger.ledger_id())?;
+        let high_water: i64 = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM commit_log", [], |row| row.get(0))?;
+        crate::timing::measure("sqlite.commit", || tx.commit())?;
+        drop(conn);
+        drop(owned);
+        let (declared_roots, declared, external, _) =
+            self.cognition_object_roots_detailed_filtered(&rows, |_| true);
+        let verified = crate::timing::measure("snapshot.closure", || self.collect_closure_verified(&declared_roots, None))?;
+        ensure!(verified.missing.is_empty(), "scoped snapshot object closure is incomplete");
+        let mut manifest = CognitionManifest {
+            schema: crate::cognition_archive::ARCHIVE_SCHEMA,
+            fact_classes: crate::cognition::local_fact_classes(false),
+            fingerprint: Digest::blake3(b""),
+            source_ledger_id: self.ledger.ledger_id(),
+            source_incarnation: self.capabilities.incarnation,
+            source_snapshot_seq: snapshot_seq,
+            agent_id,
+            created_at: chrono::Utc::now(),
+            high_water: LedgerSeq(high_water as u64),
+            rows,
+            derivatives: Vec::new(),
+            objects: verified.objects,
+            file_origins: Vec::new(),
+            files: Vec::new(),
+            git_history: None,
+            gaps: Vec::new(),
+        };
+        manifest.fingerprint = crate::cognition::fingerprint_of_manifest(&manifest);
+        Ok(ControlDeltaScope {
+            manifest,
+            declared_roots: declared,
+            external,
+            verified: verified.verified,
+            optional: verified.optional.into_iter().collect(),
+            child_keys,
+        })
     }
 
     /// Verify retained source evidence without changing any live Store rows.
@@ -312,10 +533,21 @@ impl Store {
         self.inspect_control_predecessor_inner(reference, admission, &[], &[], None).map_err(failure)
     }
 
+    /// The evidence for a chosen control action whose own envelope names its
+    /// typed read scope. Recovery keeps the ordered-action error class: a
+    /// refusal here is that action's conflict, not a malformed typed action.
+    pub(crate) fn inspect_control_predecessor_for_recovery(
+        &self, reference: &ObjectRef, admission: &CommitAdmission,
+        expected_tasks: &[TaskRecord], expected_steps: &[SubjectStep],
+    ) -> Result<ControlPredecessorEvidence, ShenkoError> {
+        self.inspect_control_predecessor_inner(reference, admission, expected_tasks, expected_steps, None)
+            .map_err(failure)
+    }
+
     /// A typed action which narrows a shared read range must still prove that
     /// its exact source task/ancestor and creator reads belong to the admitted
     /// predecessor. This reads immutable evidence, never installs those rows.
-    pub(crate) fn inspect_control_predecessor_for_admission(
+    pub fn inspect_control_predecessor_for_admission(
         &self, reference: &ObjectRef, admission: &CommitAdmission,
         expected_tasks: &[TaskRecord], expected_steps: &[SubjectStep],
     ) -> Result<ControlPredecessorEvidence, ShenkoError> {
@@ -340,7 +572,7 @@ impl Store {
             operation_id: admission.operation_id, attempt_id: admission.attempt_id,
             ..Default::default()
         });
-        ensure!(reference.codec.name == ROOT_CODEC && matches!(reference.codec.major, 1..=PAGED_INVENTORY_MAJOR)
+        ensure!(reference.codec.name == ROOT_CODEC && matches!(reference.codec.major, 1..=DELTA_MAJOR)
             && reference.media_type == "application/json", "unsupported snapshot object type");
         let root: Predecessor = serde_json::from_slice(&self.verified_control_bytes(reference)?)?;
         ensure!(root.schema_version == reference.codec.major && admission.schema_version == 1
@@ -366,9 +598,26 @@ impl Store {
                 Some(self.read_control_tree::<Digest>(INVENTORY_KIND, tree, root.object_count)?
                     .into_iter().collect::<BTreeSet<_>>())
             }
+            // A scoped root carries no frozen inventory: its row set is the
+            // read scope, and the closure below is that scope's own closure.
+            (DELTA_MAJOR, None, None) => None,
             _ => anyhow::bail!("snapshot inventory does not match its codec"),
         };
         let mut manifest = root.manifest;
+        // A scoped root freezes the optional bare hints its closure followed,
+        // so a publication that arrives after the seal cannot grow its proof.
+        let optional = root.optional.as_ref().filter(|_| root.schema_version == DELTA_MAJOR)
+            .map(|hints| {
+                ensure!(hints.windows(2).all(|pair| pair[0] < pair[1]),
+                    "scoped snapshot optional hint list is unordered");
+                Ok::<_, anyhow::Error>(hints.iter().cloned().collect::<BTreeSet<_>>())
+            }).transpose()?;
+        // The sealed scope, not the caller, names the owned range this
+        // action's child-absence proof reads; a caller that names a target
+        // must name that same one.
+        let declared_target = root.direct_target;
+        ensure!(childless.is_none_or(|target| declared_target == Some(target)),
+            "direct completion target differs from its sealed read scope");
         ensure!(manifest.rows.is_empty() && manifest.objects.is_empty() && manifest.derivatives.is_empty()
             && manifest.files.is_empty() && manifest.file_origins.is_empty() && manifest.git_history.is_none(),
             "control snapshot has an inline or filesystem payload");
@@ -392,6 +641,13 @@ impl Store {
                     let (objects, missing) = self.collect_closure_in_inventory(&roots, inventory)?;
                     Ok((objects, missing, None))
                 }
+                None if root.schema_version == DELTA_MAJOR => {
+                    // A scoped root declares no inventory: the action's own
+                    // rows are its whole read scope, verified in one pass
+                    // under the optional bare hints it froze.
+                    let verified = self.collect_closure_verified(&roots, optional.as_ref())?;
+                    Ok((verified.objects, verified.missing, Some(verified.verified)))
+                }
                 None => {
                     let (objects, missing) = self.collect_closure(&roots)?;
                     Ok((objects, missing, None))
@@ -410,6 +666,8 @@ impl Store {
             Ok(frame)
         }).collect::<Result<Vec<_>>>()?;
         crate::timing::measure("control.validate", || match &verified_map {
+            Some(verified) if root.schema_version == DELTA_MAJOR
+                => self.validate_control_delta_manifest(&manifest, verified, &root.head),
             Some(verified) => self.validate_control_manifest_with_verified(&manifest, verified, &root.head),
             None => self.validate_control_manifest(&manifest),
         })?;
@@ -429,7 +687,13 @@ impl Store {
             ensure!(serde_json::from_str::<serde_json::Value>(actual)? == serde_json::to_value(step)?,
                 "typed creator differs from the frozen snapshot");
         }
-        if let Some(task_id) = childless {
+        if let Some(scope) = root.touched.as_ref().filter(|_| root.schema_version == DELTA_MAJOR) {
+            ensure!(optional.is_some(), "scoped snapshot omits its frozen optional hints");
+            ensure_scoped_tables(scope, &manifest.rows, expected_tasks, expected_steps, declared_target.is_some())?;
+        } else {
+            ensure!(root.schema_version != DELTA_MAJOR, "scoped snapshot omits its declared read scope");
+        }
+        if let Some(task_id) = declared_target {
             for row in manifest.rows.iter().filter(|row| row.table == "tasks") {
                 let task: TaskRecord = serde_json::from_str(row.value("data").context("task body absent")?)?;
                 ensure!(task.record_schema_version == 1, "unsupported task schema in child absence range");
@@ -545,14 +809,336 @@ mod tests {
         authority::CommitAdmission,
         commit::CommitRef,
         ids::{BranchId, ControllerEpoch, LedgerSeq, RecordRevision, RuntimeGeneration},
-        inbox::{InboxEvent, InboxEventKind},
         subject::{GenesisRef, SubjectMode},
     };
 
+    fn fixture(
+        store: &Store, label: &str,
+    ) -> Result<(EntityId, SubjectBranchHead, TaskRecord, EntityId)> {
+        let agent = EntityId::new();
+        let branch = BranchId::new();
+        let root_task = EntityId::new();
+        let first_step = EntityId::new();
+        let genesis_id = EntityId::new();
+        let genesis_commit = CommitRef::new(store.ledger.ledger_id(), LedgerSeq(0));
+        let dummy_ref = store
+            .cas
+            .seal_object(label.as_bytes(), "text/plain", "genesis", "raw", 1)?
+            .object;
+        let genesis = shenko_types::subject::SubjectGenesis {
+            genesis_id,
+            subject_id: agent,
+            bootstrap_id: EntityId::new(),
+            launch_id: EntityId::new(),
+            seed_manifest_ref: dummy_ref.clone(),
+            initial_profile_ref: dummy_ref.clone(),
+            home_manifest_ref: dummy_ref.clone(),
+            bootstrap_event_ref: dummy_ref.clone(),
+            created_commit: genesis_commit,
+        };
+        let head = SubjectBranchHead {
+            branch_origin: None,
+            agent_id: agent,
+            branch_id: branch.clone(),
+            subject_root_task_id: root_task,
+            controller_epoch: ControllerEpoch(1),
+            software_generation: RuntimeGeneration::default(),
+            genesis_ref: GenesisRef { ledger_id: store.ledger.ledger_id(), genesis_id },
+            committed_step_no: 0,
+            committed_step_id: None,
+            committed_at: genesis_commit,
+            next_step_id: first_step,
+            mode: SubjectMode::Active,
+            mode_reason_ref: None,
+            record_revision: RecordRevision(0),
+        };
+        let step = SubjectStep {
+            step_id: first_step,
+            branch_id: branch.clone(),
+            step_no: 1,
+            expected_parent_commit: genesis_commit,
+            controller_epoch: ControllerEpoch(1),
+            software_generation: RuntimeGeneration::default(),
+            state: shenko_types::subject::SubjectStepState::Planned,
+            input_plan_ref: None,
+            context_revision: None,
+            active_request_id: None,
+            active_attempt_id: None,
+            model_result_ref: None,
+            model_outcome_ref: None,
+            decision_ref: None,
+            commit_ref: None,
+            retry_reason_ref: None,
+            record_revision: RecordRevision(0),
+            created_by_step_id: None,
+        };
+        let root_task_rec = TaskRecord::subject_root(root_task, agent, dummy_ref, genesis_commit);
+        store.initialize_genesis_with(&genesis, &head, &step, &root_task_rec, None)?;
+        let (head, _) = store.load_subject(agent)?;
+        let task = store.get_task(root_task)?.context("subject root task missing")?;
+        Ok((agent, head, task, first_step))
+    }
+
+    fn admission(
+        _store: &Store, head: &SubjectBranchHead, payload_ref: ObjectRef,
+    ) -> Result<CommitAdmission> {
+        Ok(CommitAdmission {
+            schema_version: 1,
+            subject_id: head.agent_id,
+            branch_id: head.branch_id.clone(),
+            conflict_key: "test/predecessor".into(),
+            conflict_aliases: vec![],
+            required_unconsumed: vec![],
+            action_id: EntityId::new(),
+            expected_parent: Some(head.committed_at),
+            expected_head_revision: Some(head.record_revision),
+            controller_epoch: head.controller_epoch,
+            software_generation: head.software_generation.clone(),
+            operation_id: None,
+            attempt_id: None,
+            payload_ref,
+        })
+    }
+
+    /// A codec 1/2/3 root written by an older build is still inspected
+    /// through its own reader, so persisted predecessors stay recoverable
+    /// after this change. The test re-seals a real whole-library manifest in
+    /// each legacy codec exactly as the former writer did: it is the readers,
+    /// not the writers, that must survive.
+    #[test]
+    fn legacy_predecessor_codecs_one_two_and_three_still_read() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("pred.db"), dir.path().join("cas"))?;
+        let (agent, head, task, _) = fixture(&store, "legacy codecs")?;
+        let export = store.export_cognition(&crate::cognition::CognitionSnapshotOptions::default())?;
+        let admission = admission(&store, &head, export_reference(&store, &export)?)?;
+        let frozen = legacy_root(&store, &export, PAGED_INVENTORY_MAJOR, &head)?;
+        let evidence = store.inspect_control_predecessor(&frozen, &admission)?;
+        assert!(evidence.original_source);
+        assert_eq!(evidence.source_ledger_id, store.ledger.ledger_id());
+
+        // Codec 2 freezes the same membership inline; codec 1 discovers it live.
+        let inline = legacy_root(&store, &export, 2, &head)?;
+        assert!(store.inspect_control_predecessor(&inline, &admission)?.original_source);
+        let live = legacy_root(&store, &export, 1, &head)?;
+        assert!(store.inspect_control_predecessor(&live, &admission)?.original_source);
+
+        // A codec-3 root whose paged inventory omits an object is refused:
+        // the frozen membership is part of the legacy proof.
+        let mut reduced = export.manifest.objects.clone();
+        reduced.pop();
+        let reference = store.cas.seal_graph_root(
+            "application/json", "commit-authority", ROOT_CODEC, PAGED_INVENTORY_MAJOR,
+            |graph| {
+                let manifest = &export.manifest;
+                Ok(serde_json::to_vec(&Predecessor {
+                    schema_version: PAGED_INVENTORY_MAJOR,
+                    head: head.clone(),
+                    manifest: CognitionManifest {
+                        rows: Vec::new(),
+                        objects: Vec::new(),
+                        derivatives: Vec::new(),
+                        ..manifest.clone()
+                    },
+                    row_count: manifest.rows.len(),
+                    object_count: reduced.len(),
+                    object_inventory: None,
+                    inventory: Some(write_control_tree(graph, INVENTORY_KIND,
+                        reduced.iter().map(|object| object.digest.clone()).collect::<Vec<Digest>>(), 0)?),
+                    root_count: manifest.rows.len(),
+                    derivative_count: 0,
+                    touched: None,
+                    optional: None,
+                    direct_target: None,
+                    rows: write_control_value(graph, &manifest.rows, "rows")?,
+                    roots: write_control_value(graph, &manifest.rows, "roots")?,
+                    derivatives: write_control_value(graph, &manifest.derivatives, "derivatives")?,
+                })?)
+            },
+        )?.object;
+        assert!(store.inspect_control_predecessor(&reference, &admission).is_err(),
+            "a codec-3 inventory that omits a closure object must be refused");
+        let _ = (agent, task);
+        Ok(())
+    }
+
+    /// A direct completion's scope carries every task its target owns, so the
+    /// child-absence proof is the action's own read scope rather than a scan
+    /// of unrelated task history.
+    #[test]
+    fn direct_native_predecessor_scope_holds_owned_tasks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("direct.db"), dir.path().join("cas"))?;
+        let (_, head, root_task, _first_step) = fixture(&store, "direct scope")?;
+        let creator = store.load_subject(head.agent_id)?.1;
+        // A direct completion target is an ordinary child of the subject
+        // root: that is the ownership the production direct-native path
+        // admits, and its owned range is this action's read scope.
+        let target_id = EntityId::new();
+        let target = admit_native(&store, &head, &root_task, target_id,
+            "direct_target".into(), shenko_types::task::TaskOwner::Task { id: root_task.task_id }, false)?;
+        let owned_id = EntityId::new();
+        let _ = admit_native(&store, &head, &root_task, owned_id,
+            "owned_child".into(), shenko_types::task::TaskOwner::Task { id: target_id }, true)?;
+
+        let predecessor = store.prepare_control_predecessor_for_direct_native(
+            &head, &[target.clone(), root_task.clone()], std::slice::from_ref(&creator), target_id)?;
+        let admission = admission(&store, &head, predecessor.clone())?;
+        let evidence = store.inspect_direct_native_predecessor(
+            &predecessor, &admission, &[target, root_task], &[creator], Some(target_id),
+        )?;
+        assert!(evidence.original_source);
+        let mut root: Predecessor =
+            serde_json::from_slice(&store.cas.read_object(&predecessor.digest)?)?;
+        let touched = root.touched.take().context("a scoped root declares its read scope")?;
+        let owned_keys: Vec<&str> = touched
+            .iter()
+            .find(|table| table.table == "tasks")
+            .context("owned tasks are part of the declared scope")?
+            .keys
+            .iter()
+            .map(String::as_str)
+            .collect();
+        // The child-absence proof reads the target's owned range, and the
+        // target's own row travels as this action's expected task: neither
+        // one may be added twice, or one row identity would be frozen twice.
+        assert!(owned_keys.iter().any(|key| *key == owned_id.to_string()),
+            "the target's owned task must be inside the predecessor's read scope");
+        assert!(owned_keys.iter().any(|key| *key == target_id.to_string()),
+            "the completion target itself belongs to the action's read scope");
+        Ok(())
+    }
+
+    /// Admit one native task through the real task ledger the dispatcher
+    /// scans, returning the committed record the scope then freezes.
+    fn admit_native(
+        store: &Store, head: &SubjectBranchHead, parent: &TaskRecord, task_id: EntityId,
+        kind: String, owner: shenko_types::task::TaskOwner, background: bool,
+    ) -> Result<TaskRecord> {
+        // A frozen input object, native memos and a complete inbox envelope:
+        // this is the record shape the ordinary admission contract accepts.
+        let input_ref = store.cas.seal_object(
+            &serde_json::to_vec(&serde_json::json!({"task_id": task_id}))?,
+            "application/json", "fixture", "native-scope-input", 1,
+        )?.object;
+        let mut task = parent.clone();
+        task.task_id = task_id;
+        task.kind = kind;
+        task.owner = owner;
+        task.background = background;
+        task.input_ref = input_ref;
+        task.memos = serde_json::Map::from_iter([
+            ("intent_id".into(), serde_json::json!(task_id)),
+            (crate::child::NATIVE_INPUT.into(), serde_json::json!("object")),
+        ]);
+        task.created_commit = CommitRef::new(EntityId::nil(), LedgerSeq::ZERO);
+        task.updated_commit = task.created_commit;
+        let event = shenko_types::inbox::InboxEvent {
+            event_id: EntityId::new(),
+            kind: shenko_types::inbox::InboxEventKind::SystemEvent,
+            payload: serde_json::json!({ "task_id": task_id }),
+            created_at: chrono::Utc::now(),
+            source: "native-scope-fixture".into(),
+        };
+        store.admit_native_task(&task, &shenko_types::store::RawInboxEvent {
+            event_id: event.event_id,
+            agent_id: head.agent_id,
+            source: event.source.clone(),
+            kind: "system_event".into(),
+            payload_json: serde_json::to_string(&event)?,
+            received_at_ms: event.created_at.timestamp_millis(),
+        })?;
+        store.get_task(task_id)?.context("admitted native task missing")
+    }
+
+    /// The typed reference a legacy root's own admission payloads name.
+    fn export_reference(store: &Store, export: &crate::cognition::CognitionExport) -> Result<ObjectRef> {
+        let manifest = &export.manifest;
+        let mut roots = BTreeMap::new();
+        let inventory: BTreeSet<Digest> =
+            manifest.objects.iter().map(|object| object.digest.clone()).collect();
+        let (declared_roots, declared, external, _) =
+            store.cognition_object_roots_detailed_filtered(&manifest.rows, |_| true);
+        for mut reference in store.roots_in_inventory(declared_roots, external, &inventory) {
+            reference.locator.clear();
+            let key = Digest::blake3(&serde_json::to_vec(&reference)?).0;
+            roots.insert(key.clone(), Entry { key, value: reference });
+        }
+        let _ = declared;
+        Ok(store.cas.seal_object(
+            &serde_json::to_vec(&serde_json::json!({"roots": roots.len()}))?,
+            "application/json",
+            "commit-authority",
+            "legacy-admission-payload",
+            1,
+        )?.object)
+    }
+
+    /// Seal one legacy scoped-root codec over a real whole-library manifest,
+    /// copying the former writer's layout exactly.
+    fn legacy_root(
+        store: &Store, export: &crate::cognition::CognitionExport, codec: u32, head: &SubjectBranchHead,
+    ) -> Result<ObjectRef> {
+        let manifest = export.manifest.clone();
+        let mut frozen = manifest.clone();
+        frozen.rows.clear();
+        frozen.objects.clear();
+        frozen.derivatives.clear();
+        let inventory: Vec<Digest> =
+            manifest.objects.iter().map(|object| object.digest.clone()).collect();
+        Ok(store.cas.seal_graph_root(
+            "application/json", "commit-authority", ROOT_CODEC, codec,
+            |graph| {
+                let rows = manifest.rows.iter().map(|row| {
+                    Ok(Entry { key: format!("{}\u{1f}{}", row.table, row.key),
+                        value: write_control_value(graph, row, "store-control-row")? })
+                }).collect::<Result<Vec<_>>>()?;
+                let derivatives = manifest.derivatives.iter().map(|frame| {
+                    Ok(Entry { key: format!("{}\u{1f}{}", frame.window_id, frame.idx),
+                        value: write_control_value(graph, frame, "store-control-derivative")? })
+                }).collect::<Result<Vec<_>>>()?;
+                let mut roots = BTreeMap::new();
+                let set: BTreeSet<Digest> = inventory.iter().cloned().collect();
+                let (declared_roots, _declared, external, _) =
+                    store.cognition_object_roots_detailed_filtered(&manifest.rows, |_| true);
+                for mut reference in store.roots_in_inventory(declared_roots, external, &set) {
+                    reference.locator.clear();
+                    let key = Digest::blake3(&serde_json::to_vec(&reference)?).0;
+                    roots.insert(key.clone(), Entry { key, value: reference });
+                }
+                let roots = roots.into_values().collect::<Vec<_>>();
+                let root = Predecessor {
+                    schema_version: codec,
+                    head: head.clone(),
+                    manifest: frozen,
+                    row_count: rows.len(),
+                    object_count: inventory.len(),
+                    object_inventory: if codec == 2 { Some(inventory.clone()) } else { None },
+                    inventory: if codec == PAGED_INVENTORY_MAJOR {
+                        Some(write_control_tree(graph, INVENTORY_KIND, inventory.clone(), 0)?)
+                    } else {
+                        None
+                    },
+                    root_count: roots.len(),
+                    derivative_count: derivatives.len(),
+                    touched: None,
+                    optional: None,
+                    direct_target: None,
+                    rows: write_control_tree(graph, "rows", rows, 0)?,
+                    roots: write_control_tree(graph, "roots", roots, 0)?,
+                    derivatives: write_control_tree(graph, "derivatives", derivatives, 0)?,
+                };
+                Ok(serde_json::to_vec(&root)?)
+            },
+        )?.object)
+    }
+
     /// Single-pass `prepare_control_predecessor`, `inspect_control_predecessor`,
     /// and `admission_objects` must all keep full disk-byte CAS verification
-    /// (catching in-place corruption) and refuse a tampered `Predecessor` that
-    /// omits a root declared by `manifest.rows` or downgrades its schema.
+    /// (catching in-place corruption) and refuse a tampered scoped
+    /// `Predecessor` that omits a root declared by its row scope. A codec-3
+    /// root keeps its own reader: it is still inspected with its paged
+    /// inventory, unchanged, as legacy data.
     #[test]
     fn control_predecessor_and_admission_objects_enforce_single_pass_integrity_and_refuse_omitted_roots() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -611,25 +1197,19 @@ mod tests {
             record_revision: RecordRevision(0),
             created_by_step_id: None,
         };
-        let root_task_rec = TaskRecord::subject_root(root_task, agent, dummy_ref, genesis_commit);
-        store.initialize_genesis_with(&genesis, &head, &step, &root_task_rec, None)?;
-
-        // Seal a JSON object and an opaque artifact referenced from an inbox event.
+        // Seal a JSON object and an opaque artifact the action itself reads,
+        // reached from the root task row that declares them.
         let child_bytes = b"opaque-payload-for-integrity-check";
         let child_ref = store.cas.seal_object(child_bytes, "application/octet-stream", "test", "raw", 1)?.object;
         let parent_json = serde_json::to_vec(&serde_json::json!({"nested_ref": child_ref}))?;
         let parent_ref = store.cas.seal_object(&parent_json, "application/json", "test", "nested", 1)?.object;
-        let event = InboxEvent {
-            event_id: EntityId::new(),
-            kind: InboxEventKind::SystemEvent,
-            source: "test".into(),
-            created_at: chrono::Utc::now(),
-            payload: serde_json::json!({"kind": "check", "ref": parent_ref}),
-        };
-        store.admit_inbox_event(event.event_id, agent, "system_event", "test", &serde_json::to_value(&event)?)?;
+        let mut root_task_rec = TaskRecord::subject_root(root_task, agent, dummy_ref, genesis_commit);
+        root_task_rec.input_ref = parent_ref.clone();
+        store.initialize_genesis_with(&genesis, &head, &step, &root_task_rec, None)?;
 
         let (head, _) = store.load_subject(agent)?;
-        let pred_ref = store.prepare_control_predecessor(&head)?;
+        let root_task_rec = store.get_task(root_task)?.context("subject root task missing")?;
+        let pred_ref = store.prepare_control_predecessor_for_admission(&head, &[root_task_rec], &[])?;
         let admission = CommitAdmission {
             schema_version: 1,
             subject_id: agent,
@@ -648,7 +1228,11 @@ mod tests {
         };
 
         // Clean inspect + single-pass admission_objects must succeed and include child_ref.
-        store.inspect_control_predecessor(&pred_ref, &admission)?;
+        let root_task_rec = store.get_task(root_task)?.context("subject root task missing")?;
+        let evidence = store.inspect_control_predecessor_for_admission(
+            &pred_ref, &admission, &[root_task_rec], &[],
+        )?;
+        assert!(evidence.original_source);
 
         let shipped = store.admission_objects(&pred_ref)?;
         assert!(shipped.iter().any(|obj| obj.reference.digest == child_ref.digest && obj.bytes == child_bytes));
@@ -663,22 +1247,19 @@ mod tests {
 
         // Tampered Predecessor that drops `parent_ref` from `root.roots` (and
         // its inventory) while `manifest.rows` still declares it must be refused!
+        let task_row = store.get_task(root_task)?.context("subject root task missing")?;
         let mut tampered: Predecessor = serde_json::from_slice(&store.cas.read_object(&pred_ref.digest)?)?;
         let kept_roots: Vec<Entry> = store
             .read_control_tree::<Entry>("roots", &tampered.roots, tampered.root_count)?
             .into_iter()
             .filter(|entry| entry.value.digest != parent_ref.digest)
             .collect();
-        let kept_inv: Vec<Digest> = store
-            .read_control_tree::<Digest>(INVENTORY_KIND, tampered.inventory.as_ref().context("paged inventory")?, tampered.object_count)?
-            .into_iter()
-            .filter(|d| *d != parent_ref.digest && *d != child_ref.digest)
-            .collect();
         tampered.root_count = kept_roots.len();
-        tampered.object_count = kept_inv.len();
-        let tampered_ref = store.cas.seal_graph_root("application/json", "commit-authority", ROOT_CODEC, PAGED_INVENTORY_MAJOR, |graph| {
+        // The inventory is absent in a scoped root; omit the declared root and
+        // let the row-scope check refuse the reduction.
+        let tampered_ref = store.cas.seal_graph_root("application/json", "commit-authority", ROOT_CODEC, DELTA_MAJOR, |graph| {
             tampered.roots = write_control_tree(graph, "roots", kept_roots, 0)?;
-            tampered.inventory = Some(write_control_tree(graph, INVENTORY_KIND, kept_inv, 0)?);
+            tampered.derivatives = write_control_tree(graph, "derivatives", Vec::<Entry>::new(), 0)?;
             Ok(serde_json::to_vec(&tampered)?)
         })?.object;
         assert!(
@@ -695,7 +1276,8 @@ mod tests {
         assert!(store.admission_objects(&pred_ref).is_err(), "admission_objects must catch on-disk corruption");
         assert!(store.admission_objects_excluding(&pred_ref, &all).is_err(), "held objects are still verified");
         assert!(store.inspect_control_predecessor(&pred_ref, &admission).is_err(), "inspect must catch on-disk corruption");
-        assert!(store.prepare_control_predecessor(&head).is_err(), "prepare must catch on-disk corruption");
+        assert!(store.prepare_control_predecessor_for_admission(&head, &[task_row], &[]).is_err(),
+            "prepare must catch on-disk corruption");
         Ok(())
     }
 }

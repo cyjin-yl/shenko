@@ -11,6 +11,7 @@ pub(crate) fn spawn(
     agent_id: shenko_types::ids::EntityId,
     consumer_cancel: &tokio_util::sync::CancellationToken,
     cancel: &tokio_util::sync::CancellationToken,
+    gate: &crate::runtime_subject::ModelGate,
 ) {
     // Outbound publications across every registered channel: the
     // model emits an explicit target so we never guess who to
@@ -27,6 +28,8 @@ pub(crate) fn spawn(
     let reply_agent = agent_id;
     let cancel_replies = consumer_cancel.clone();
     let reply_failure = cancel.clone();
+    let health = gate.health.clone();
+    let runtime = gate.runtime;
     tokio::spawn(async move {
         let result: Result<()> = async {
         let mut tick=tokio::time::interval(std::time::Duration::from_millis(250));
@@ -35,7 +38,12 @@ pub(crate) fn spawn(
                 _ = cancel_replies.cancelled() => break,
                 _ = tick.tick() => {}
             }
+            if !health.is_eligible(runtime) {
+                tick.reset_after(std::time::Duration::from_secs(5));
+                continue;
+            }
             // The ready index owns the work.
+            let pass: Result<()> = async {
             for publication in reply_store.ready_publications(32)? {
                 let intent_id = publication.intent_id;
                 let target = &publication.target;
@@ -66,6 +74,13 @@ pub(crate) fn spawn(
                 }
                 let dispatch = match plugin.describe(target, &publication.content) {
                     Ok(dispatch) => dispatch,
+                    Err(error @ shenko_types::channel::ChannelError::ValidationUnavailable { .. }) => {
+                        // Still ready, with no operation. Revalidate on a later
+                        // pass without refusing this intent or arming a send.
+                        tracing::warn!(err=%error, %intent_id, "publication validation deferred");
+                        tick.reset_after(std::time::Duration::from_secs(5));
+                        continue;
+                    }
                     Err(error) => {
                         if let Err(refusal_error) =
                             reply_store.refuse_publication(intent_id, &error.to_string())
@@ -77,7 +92,18 @@ pub(crate) fn spawn(
                 };
                 // T1: claim + arm before the network. None means
                 // another dispatcher owns it — never a second send.
-                let Some(armed) = reply_store.arm_publication(intent_id, &dispatch)? else {
+                // Arming reaches Store admission: Node BEGIN IMMEDIATE busy
+                // waits, the closure walk and voter replication over SSH.
+                // Run it on the blocking pool so it never parks a runtime
+                // worker that other tasks (and the socket readers) need.
+                let armed = {
+                    let store = Arc::clone(&reply_store);
+                    let dispatch = dispatch.clone();
+                    tokio::task::spawn_blocking(move || store.arm_publication(intent_id, &dispatch))
+                        .await
+                        .map_err(|error| anyhow::anyhow!("publication arming task failed: {error}"))??
+                };
+                let Some(armed) = armed else {
                     // Not an error and not a send: either another
                     // writer owns the intent, or T1 committed that this
                     // reply can never be dispatched (cancelled reply,
@@ -108,7 +134,11 @@ pub(crate) fn spawn(
                         // effect is unknown; reconciliation
                         // settles it and never blind-resends.
                         let detail = error.to_string();
-                        reply_store.record_publication_unknown(&armed, &detail)?;
+                        let response = match error {
+                            shenko_types::channel::ChannelError::Unknown { response, .. } => response,
+                            _ => None,
+                        };
+                        reply_store.record_publication_unknown(&armed, &detail, response)?;
                         "unknown"
                     }
                     Err(error) => {
@@ -116,15 +146,7 @@ pub(crate) fn spawn(
                         // (unsupported/unresolved/rejected): the
                         // effect is none and the operation is
                         // resolved failed.
-                        let receipt = shenko_types::channel::ChannelReceipt {
-                            status: "rejected".to_string(),
-                            retcode: -1,
-                            accepted: false,
-                            provider_message_id: None,
-                            raw: serde_json::json!({"error": error.to_string()}),
-                            observed_at: chrono::Utc::now(),
-                        };
-                        reply_store.record_publication_receipt(&armed, &receipt)?;
+                        reply_store.record_publication_refusal(&armed, &error.to_string())?;
                         "refused"
                     }
                 };
@@ -139,6 +161,15 @@ pub(crate) fn spawn(
                         "kind": publication.target.kind,
                     }),
                 })?;
+            }
+            Ok(())
+            }.await;
+            if let Err(error) = pass {
+                if !error.downcast_ref::<shenko_types::error::ShenkoError>()
+                    .is_some_and(shenko_types::authority::is_model_evidence_fenced) {
+                    return Err(error);
+                }
+                tick.reset_after(std::time::Duration::from_secs(5));
             }
         }
         Ok(())

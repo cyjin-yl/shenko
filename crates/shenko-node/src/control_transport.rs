@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const CONTROL_CHUNK_BYTES: usize = 64 * 1024;
 pub const CONTROL_PAGE_BYTES: usize = 512 * 1024;
 pub const MAX_CONTROL_ENTRY_BYTES: usize = 256 * 1024;
+const OBJECT_DIGEST_PAGE_SIZE: usize = 2048;
 pub(crate) const CONTROL_TRANSPORT_SCHEMA: &str = "
 CREATE TABLE node_control_admission_keys(conflict_key TEXT PRIMARY KEY,idx INTEGER NOT NULL);
 CREATE UNIQUE INDEX node_control_admission_index ON node_control_admissions(idx);
@@ -389,14 +390,60 @@ impl Node {
         Ok(())
     }
 
+    /// Which of these named digests the Node CAS already holds. Each stored
+    /// object was verified when it was stored and the Node CAS has no
+    /// delete/update path, so a sender may leave those bytes out of a later
+    /// admission. The probe is one point lookup per digest: an admission
+    /// never scans the Node's whole object table to learn this.
+    pub fn held_object_digests(
+        &self, digests: &[Digest],
+    ) -> Result<std::collections::HashSet<Digest>> {
+        let mut held = std::collections::HashSet::new();
+        if digests.is_empty() { return Ok(held); }
+        let chunk = 400;
+        for page in digests.chunks(chunk) {
+            let placeholders = vec!["?"; page.len()].join(",");
+            let mut statement = self.conn.prepare(&format!(
+                "SELECT digest FROM objects WHERE digest IN ({placeholders})"
+            ))?;
+            let names: Vec<&str> = page.iter().map(|digest| digest.0.as_str()).collect();
+            let params: Vec<&dyn rusqlite::ToSql> =
+                names.iter().map(|name| name as &dyn rusqlite::ToSql).collect();
+            let rows = statement.query_map(params.as_slice(), |row| row.get::<_, String>(0))?;
+            for digest in rows { held.insert(Digest(digest?)); }
+        }
+        Ok(held)
+    }
+
     /// Every digest the Node CAS holds. Each was verified when it was
     /// stored, and the Node CAS has no delete/update path, so a sender may
     /// leave these bytes out of a later admission.
     pub fn object_digests(&self) -> Result<std::collections::HashSet<Digest>> {
-        let mut statement = self.conn.prepare("SELECT digest FROM objects")?;
-        let digests = statement.query_map([], |row| row.get::<_, String>(0))?
-            .map(|digest| Ok(Digest(digest?)))
-            .collect::<Result<_>>()?;
+        let mut digests = std::collections::HashSet::new();
+        let mut cursor = String::new();
+        loop {
+            let mut count = 0;
+            {
+                // One bounded statement per SHARED lock. Resetting it before
+                // the next keyset page lets a waiting heartbeat writer commit
+                // even when the CAS is too large to scan inside its grace.
+                let mut statement = self.conn.prepare(
+                    "SELECT digest FROM objects WHERE digest > ?1 ORDER BY digest LIMIT ?2",
+                )?;
+                let rows = statement.query_map(params![cursor, OBJECT_DIGEST_PAGE_SIZE], |row| {
+                    row.get::<_, String>(0)
+                })?;
+                for digest in rows {
+                    let digest = digest?;
+                    digests.insert(Digest(digest.clone()));
+                    cursor = digest;
+                    count += 1;
+                }
+            }
+            if count < OBJECT_DIGEST_PAGE_SIZE {
+                break;
+            }
+        }
         Ok(digests)
     }
 
@@ -1112,6 +1159,114 @@ impl Node {
 #[cfg(test)]
 mod admission_object_tests {
     use super::*;
+
+    #[test]
+    fn object_digests_releases_node_lock_between_keyset_pages() {
+        use std::sync::{Arc, Mutex};
+
+        let directory = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::DirBuilderExt;
+        let node_directory = directory.path().join("node");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&node_directory)
+            .unwrap();
+        let mut node = Node::open(&node_directory).unwrap();
+        node.conn
+            .execute(
+                "INSERT INTO meta(k,v) VALUES('heartbeat-probe','initial')",
+                [],
+            )
+            .unwrap();
+        let mut expected = std::collections::HashSet::new();
+        {
+            let tx = node.conn.transaction().unwrap();
+            for index in 0..OBJECT_DIGEST_PAGE_SIZE * 2 + 1 {
+                let digest = Digest::blake3(format!("object-{index}").as_bytes());
+                tx.execute(
+                    "INSERT INTO objects(digest,bytes) VALUES(?1,?2)",
+                    params![digest.0, &b""[..]],
+                )
+                .unwrap();
+                expected.insert(digest);
+            }
+            tx.commit().unwrap();
+        }
+
+        let writer = Arc::new(Mutex::new(Some(
+            rusqlite::Connection::open(node_directory.join("node.sqlite3")).unwrap(),
+        )));
+        writer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .busy_timeout(std::time::Duration::from_millis(10))
+            .unwrap();
+        let callback_writer = Arc::clone(&writer);
+        let selects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let callback_selects = Arc::clone(&selects);
+        let stepped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let callback_stepped = Arc::clone(&stepped);
+        node.conn
+            .progress_handler(1024, Some(move || {
+                callback_stepped.store(true, std::sync::atomic::Ordering::Relaxed);
+                false
+            }));
+        let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let callback_commits = Arc::clone(&commits);
+        let authorizer_stepped = Arc::clone(&stepped);
+        node.conn.authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
+            match context.action {
+                rusqlite::hooks::AuthAction::Select => {
+                    callback_selects.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                rusqlite::hooks::AuthAction::Read {
+                    table_name: "objects",
+                    column_name: "digest",
+                } if callback_selects.load(std::sync::atomic::Ordering::Relaxed) == 2
+                    && callback_commits.load(std::sync::atomic::Ordering::Relaxed) == 0 =>
+                {
+                    // SQLITE_SELECT counts prepared statements, while
+                    // SQLITE_READ can fire more than once per statement.
+                    // The second SELECT is prepared only after the first
+                    // page statement was reset and its SHARED lock dropped.
+                    assert!(
+                        authorizer_stepped.load(std::sync::atomic::Ordering::Relaxed),
+                        "the writer ran before the first page was scanned"
+                    );
+                    let writer = callback_writer.lock().unwrap().take().unwrap();
+                    writer
+                        .execute_batch(
+                            "BEGIN IMMEDIATE;
+                             UPDATE meta SET v='committed' WHERE k='heartbeat-probe';
+                             COMMIT;",
+                        )
+                        .unwrap();
+                    callback_commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                _ => {}
+            }
+            rusqlite::hooks::Authorization::Allow
+        }));
+
+        let actual = node.object_digests().unwrap();
+        assert!(
+            selects.load(std::sync::atomic::Ordering::Relaxed) >= 2,
+            "the inventory never exposed a between-page lock boundary"
+        );
+        assert_eq!(commits.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(actual, expected);
+        let committed: String = node
+            .conn
+            .query_row(
+                "SELECT v FROM meta WHERE k='heartbeat-probe'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(committed, "committed");
+    }
 
     fn object_reference(connection: &Connection, bytes: &[u8], media_type: &str) -> ObjectRef {
         let digest = Digest::blake3(bytes);

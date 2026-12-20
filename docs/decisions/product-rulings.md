@@ -34,3 +34,11 @@ D1/D2/D3/D7/D8/D9/D11/D12 已收到用户答案并落实正文；四流 128K 与
 [R152](../requirements/traceability.md) 要求未被主体处置的输入默认进入 `deferred`，在后续 S0 持续可见；迁移保存的[领域正文 §57.3](../specs/subject-runtime.md#spec-57-3)、[B58 原文](../requirements/design-provenance.md)与 [AW13](../specs/verification.md#spec-57-13) 原先规定：未处置输入记为 `ignored` 并附理由，显式 `deferred` 的输入才继续留队。2026-11-12 记录该差异时，`dispositions_for_events()` 曾沿用 `ignored`，并保留该冲突不以索引转述消除。
 
 **现行状态（2026-11-17 起已解决，2026-11-29 同步登记）：** [主体运行时 2026-11-17 修订（Issue #325）](../specs/subject-runtime.md#subject-interactive-ingress-20261117) 与 [Decision 0011 §4](0011-s2-spec-reconciliation-2026-11-29.md#reconcile-canonical-store-and-325) 已明确取代旧的自动 `Ignored` 行为：未被主体处置的输入由系统记为 `Deferred` 并附显式的**系统观察到无主体决定**理由（不标记为主体主动忽略），按上次呈现提交轮转且在 `LIMIT` 前应用复查时间与来源暂停过滤；主体显式写出的 `Ignored` 仍为终态。冻结迁移块中的 R152、B58、§57.3、AW13 原文和历史回执保持原字节不变；现行验收对 AW13 与 §57.14 D 项的读法见 [verification.md#verification-reconciliation-20261129](../specs/verification.md#verification-reconciliation-20261129)。源码修订本身仍不替代真实运行验收证据。
+
+## 2026-12-14：认知文件的组织权与外部维护
+
+[决定 0014](0014-document-first-memory-2026-12-14.md) 登记 owner 原话：
+
+> 所有者只能浏览是对的。顶多让它自己整理，必须要在极端的维护模式类似全麻下才能动这些。
+
+继承 [0008 §3](0008-files-encounters-attachments-2026-11-19.md) 的日常只读；主体自己维护文档与记忆。普通 pause 不是认知编辑权；仅极端、显式、可核对的排他维护例外，恢复后主体知情。原始事实与既有擦除合同不变。工程语义见[记忆](../specs/memory.md#document-first-memory-20261214)、[维护](../specs/self-update.md#cognitive-maintenance-20261214)，目标尚未实现。

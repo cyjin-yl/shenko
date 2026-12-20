@@ -45,6 +45,13 @@ impl RuntimeModelHealth {
         self.eligibility.read().candidate(runtime_id, &self.profile_digest, None).is_some()
     }
 
+    pub(crate) fn refusal(&self, runtime_id: EntityId) -> Option<serde_json::Value> {
+        let eligibility = self.eligibility.read();
+        let now = chrono::Utc::now();
+        eligibility.candidate_at(runtime_id, &self.profile_digest, None, now).is_none()
+            .then(|| eligibility.evidence_facts_at(now))
+    }
+
     pub(crate) async fn wait_for_change(&self) {
         self.changed.notified().await;
     }
@@ -59,7 +66,7 @@ impl RuntimeModelHealth {
         Ok(())
     }
 
-    fn retain<T: serde::Serialize>(&self, outcome: BindingUsability, source: ModelUsabilitySource,
+    pub(crate) fn retain<T: serde::Serialize>(&self, outcome: BindingUsability, source: ModelUsabilitySource,
         observed_at: chrono::DateTime<chrono::Utc>, observation: &T) -> Result<()> {
         // One local observer serializes the evidence chain. The eligibility
         // lock is cloned/released before CAS/SQLite and never crosses Node.

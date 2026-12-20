@@ -670,8 +670,12 @@ impl Bootstrap {
         };
 
         let memory = manifest.memory_dir().to_path_buf();
-        let git_marker = memory.join(".git");
-        if !git_marker.exists() {
+        // The trusted Git directory is the sibling this surface relocates a
+        // guest-written `.git` into. A home whose metadata lives there is
+        // intact, not damaged: only a tree with no repository in either
+        // location has lost its Git.
+        let git_dir = shenko_store::memory_git_dir(&memory);
+        if !memory.join(".git").exists() && !git_dir.exists() {
             if manifest.state == HomeState::Ready || directory_has_entries(&memory)? {
                 return Err(anyhow!(HomeDamage {
                     state: manifest.state,
@@ -1341,9 +1345,21 @@ fn run_git(repository: &Path, args: &[&str]) -> Result<()> {
 }
 
 fn verify_git_repository(repository: &Path) -> Result<()> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repository)
+    // A relocated repository has no `.git` inside the memory tree, so it is
+    // addressed through the same explicit directories the resident surface
+    // uses; the worktree is still this directory and nothing else.
+    let git_dir = shenko_store::memory_git_dir(repository);
+    let mut command = Command::new("git");
+    if git_dir.exists() {
+        command
+            .arg("--git-dir")
+            .arg(&git_dir)
+            .arg("--work-tree")
+            .arg(repository);
+    } else {
+        command.arg("-C").arg(repository);
+    }
+    let output = command
         .args(["rev-parse", "--show-toplevel"])
         .output()
         .with_context(|| "execute host git rev-parse".to_string())?;

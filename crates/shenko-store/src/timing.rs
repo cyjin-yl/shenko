@@ -3,6 +3,10 @@
 //! These events are diagnostics, never authority or execution receipts. A
 //! scope's end means that its stack frame exited, including early error and
 //! unwind paths; it does not assert a successful commit or physical send.
+//!
+//! [`Span`] extends the same channel and gate to work that suspends across an
+//! await, so the subject loop that drives the Store reports its own phases
+//! through the identical bounded queue and log target.
 use std::{
     cell::RefCell,
     marker::PhantomData,
@@ -15,7 +19,7 @@ use serde::Serialize;
 use shenko_types::ids::EntityId;
 
 #[derive(Clone, Copy, Default, Serialize)]
-pub(crate) struct Binding {
+pub struct Binding {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subject_id: Option<EntityId>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -87,7 +91,7 @@ fn sink() -> Option<&'static SyncSender<Message>> {
 /// Cannot cross an await, thread handoff or callback lifetime. Every measured
 /// Store operation is synchronous, so nested phases have one unambiguous parent.
 #[must_use]
-pub(crate) struct Phase {
+pub struct Phase {
     observation: Option<Observation>,
     _synchronous: PhantomData<Rc<()>>,
 }
@@ -116,6 +120,25 @@ struct Event {
 }
 
 impl Observation {
+    /// A scope with no synchronous parent: it may suspend across an await, a
+    /// thread handoff or a callback lifetime, so it never joins the
+    /// thread-local nesting stack.
+    fn root(phase: &'static str, binding: Binding) -> Self {
+        Self {
+            frame: Frame {
+                id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+                binding,
+            },
+            parent_id: None,
+            phase,
+            started: Instant::now(),
+            started_unix_us: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|time| micros(time.as_micros()))
+                .unwrap_or(0),
+        }
+    }
+
     fn emit(&self, event: &'static str, elapsed_us: Option<u64>) {
         // Only fixed phase labels, numeric time and typed identities enter the
         // event. Prompts, SQL, errors, endpoint URLs and credentials do not.
@@ -139,11 +162,11 @@ impl Observation {
 }
 
 impl Phase {
-    pub(crate) fn new(phase: &'static str) -> Self {
+    pub fn new(phase: &'static str) -> Self {
         Self::bound(phase, Binding::default())
     }
 
-    pub(crate) fn bound(phase: &'static str, binding: Binding) -> Self {
+    pub fn bound(phase: &'static str, binding: Binding) -> Self {
         // No clock, allocation, identity generation or thread-local work when
         // this target is disabled (the default info log level).
         let observation = tracing::enabled!(target: "shenko_timing", tracing::Level::DEBUG).then(|| {
@@ -187,6 +210,39 @@ impl Drop for Phase {
 
 fn micros(value: u128) -> u64 {
     value.min(u128::from(u64::MAX)) as u64
+}
+
+/// A wall-time scope whose frame may suspend: an `await` that parks the task,
+/// a thread handoff or a callback that returns later. Unlike [`Phase`] it
+/// reports no parent, so the measured interval is exactly this scope's own.
+///
+/// Scope `end` still means the guard left its stack frame, including early
+/// error and unwind paths; it does not assert a successful outcome.
+#[must_use]
+pub struct Span {
+    observation: Option<Observation>,
+}
+
+impl Span {
+    pub fn new(phase: &'static str) -> Self {
+        Self::bound(phase, Binding::default())
+    }
+
+    pub fn bound(phase: &'static str, binding: Binding) -> Self {
+        // No clock, allocation, identity generation or thread-local work when
+        // this target is disabled (the default info log level).
+        let observation = tracing::enabled!(target: "shenko_timing", tracing::Level::DEBUG)
+            .then(|| Observation::root(phase, binding));
+        Self { observation }
+    }
+}
+
+impl Drop for Span {
+    fn drop(&mut self) {
+        let Some(observation) = &self.observation else { return };
+        let elapsed_us = micros(observation.started.elapsed().as_micros());
+        observation.emit("end", Some(elapsed_us));
+    }
 }
 
 pub(crate) fn measure<T>(phase: &'static str, work: impl FnOnce() -> T) -> T {

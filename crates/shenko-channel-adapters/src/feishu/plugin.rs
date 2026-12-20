@@ -31,7 +31,9 @@ use shenko_types::channel::{
 use shenko_types::object::Digest;
 use shenko_types::output::PublicationTarget;
 
-use crate::common::{ChannelHealth, HealthState, ReplyContextCache, text_field};
+use crate::common::{
+    ChannelHealth, HealthState, PlatformAnswer, ReplyContextCache, staged_message, text_field,
+};
 
 use super::api::{FeishuApi, FeishuError, ReceiveIdType};
 use super::config::FeishuConfig;
@@ -280,39 +282,7 @@ impl ChannelPlugin for FeishuChannel {
     }
 
     fn staged_text(&self, envelope: &ChannelEnvelope) -> String {
-        let who = envelope
-            .actor
-            .display_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .unwrap_or(envelope.actor.platform_id.as_str());
-        let body = envelope.content.text.trim();
-        let attachments = if envelope.attachments.is_empty() {
-            String::new()
-        } else {
-            let kinds = envelope
-                .attachments
-                .iter()
-                .map(|attachment| {
-                    attachment
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| attachment.kind.clone())
-                })
-                .collect::<Vec<_>>()
-                .join("、");
-            format!("（附 {kinds}）")
-        };
-        let text = if body.is_empty() {
-            attachments
-        } else {
-            format!("{body}{attachments}")
-        };
-        match &envelope.reply_target {
-            Some(target) => format!("[{who} · {}] {text}", target.label),
-            None => format!("[{who}] {text}"),
-        }
+        staged_message(envelope, None)
     }
 
     fn resolve_reply(&self, kind: &str, id: &str) -> Option<PublicationTarget> {
@@ -534,7 +504,7 @@ impl ChannelPlugin for FeishuChannel {
                         }
                     }
                     .map_err(|error| map_api_error(&dispatch.channel, error))?;
-                    let receipt = receipt_of(dispatch, answer);
+                    let receipt = receipt_of(answer)?;
                     // The bot's own post id is what a later edit or recall
                     // addresses, so it is remembered with the chat it went to.
                     if let (Some(conversation), Some(message_id)) = (
@@ -562,7 +532,7 @@ impl ChannelPlugin for FeishuChannel {
                         .edit_message(&message_id, &body)
                         .await
                         .map_err(|error| map_api_error(&dispatch.channel, error))?;
-                    Ok(receipt_of(dispatch, answer))
+                    receipt_of(answer)
                 }
                 ChannelAction::Retract => {
                     let message_id = dispatch
@@ -575,7 +545,7 @@ impl ChannelPlugin for FeishuChannel {
                         .recall_message(&message_id)
                         .await
                         .map_err(|error| map_api_error(&dispatch.channel, error))?;
-                    Ok(receipt_of(dispatch, answer))
+                    receipt_of(answer)
                 }
                 ChannelAction::Typing => {
                     let chat_id = dispatch
@@ -588,7 +558,7 @@ impl ChannelPlugin for FeishuChannel {
                         .typing(&chat_id)
                         .await
                         .map_err(|error| map_api_error(&dispatch.channel, error))?;
-                    Ok(receipt_of(dispatch, answer))
+                    receipt_of(answer)
                 }
             }
         })
@@ -697,20 +667,10 @@ async fn upload_attachments(
 ///
 /// The acceptance verdict is the platform's own `code`: only `code == 0`
 /// means the platform accepted the call.
-fn receipt_of(dispatch: ChannelDispatch, answer: Value) -> ChannelReceipt {
-    let retcode = answer.get("code").and_then(Value::as_i64).unwrap_or(0);
-    let accepted = retcode == 0;
-    let provider_message_id = answer
-        .get("data")
-        .and_then(|data| text_field(data, "message_id"));
-    ChannelReceipt {
-        status: if accepted { "ok" } else { "failed" }.to_string(),
-        retcode,
-        accepted,
-        provider_message_id,
-        raw: answer,
-        observed_at: chrono::Utc::now(),
-    }
+fn receipt_of(answer: PlatformAnswer) -> Result<ChannelReceipt, ChannelError> {
+    answer.action_receipt(FEISHU_CHANNEL_ID, "code", |body| {
+        body.get("data").and_then(|data| text_field(data, "message_id"))
+    })
 }
 
 /// Map an API failure onto the channel error vocabulary.
@@ -723,6 +683,7 @@ pub fn map_api_error(channel: &str, error: FeishuError) -> ChannelError {
         FeishuError::Unknown(detail) => ChannelError::Unknown {
             channel: channel.to_string(),
             detail,
+            response: None,
         },
         FeishuError::Incomplete(detail) => ChannelError::Transport {
             channel: channel.to_string(),

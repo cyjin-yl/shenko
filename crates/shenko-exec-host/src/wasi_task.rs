@@ -732,9 +732,20 @@ impl WasiExecHandler {
         });
         let mut cancellation_read_error = None;
         let join_result = {
+            // The guest's completion wakes this loop directly; caller
+            // cancellation and the durable abort_request are checked every
+            // 100 ms, the same cadence as an MCP tool call.
+            tokio::pin!(blocking);
             loop {
-                if blocking.is_finished() {
-                    break blocking.await;
+                if let Ok(joined) = tokio::time::timeout(Duration::from_millis(100), &mut blocking).await {
+                    break joined;
+                }
+                if cancel.is_cancelled() {
+                    continue;
+                }
+                if invocation.cancellation.is_cancelled() {
+                    cancel.cancel();
+                    continue;
                 }
                 // Poll the durable task record: a committed abort_request
                 // reaches the guest through the cancellation token.
@@ -748,15 +759,8 @@ impl WasiExecHandler {
                         // error; the armed operation remains unreplayed.
                         cancellation_read_error = Some(error);
                         cancel.cancel();
-                        break blocking.await;
+                        break (&mut blocking).await;
                     }
-                }
-                tokio::select! {
-                    _ = invocation.cancellation.cancelled() => {
-                        cancel.cancel();
-                        break blocking.await;
-                    }
-                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                 }
             }
         };

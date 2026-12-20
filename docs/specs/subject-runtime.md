@@ -49,6 +49,17 @@ dropping a local future does not prove remote termination or release Unknown.
 
 同一优先级的新交互输入按来源轮流取件，来源内按入队顺序。已在 Planned 步暂存的原件占用该步的事件预算，重新投影与重开都沿用这些席位。
 
+实时交互输入优先于旧积压。未消费、无处置的 `message`/`media_priority` 行，其
+`inbox_events.created_at`（SQLite `datetime('now')` 的 UTC 整秒）不早于选择器
+当前 UTC 时间 `?2` 整秒减 3600 秒（恰好 3600 秒仍属新鲜，含边界）时进入新鲜
+优先道（priority 0）；无法解析的时间戳不进入该道。其余无处置的交互输入与
+attention/model-child 留在下一个优先道（priority 1），推迟输入及其他非交互
+事件保持原有较低优先道（priority 2）。旧的 `napcat`/`qqofficial` 积压不会被
+删除、消费或隔离：它们仍在 priority 1 合格并按来源轮转，在没有新鲜输入时继续
+推进。`consumed` 只是投递检查点而非确认：R0 预览中由 `?3` 恢复投递资格的原批次
+仍视为待投递，按原规则参与新鲜优先道。每个优先道内保持同一 priority 的来源轮转
+（`source_round`）与原有排序。
+
 Model/request failures stop one subject incarnation. Durable input, UI,
 configuration, queries and reconciliation keep their own lifetimes. Status
 reports the blocked reason; recovery reopens the existing step from new durable
@@ -331,7 +342,7 @@ store at S1.
 
 | Control | Durable effect |
 | --- | --- |
-| `[dispose]` | the per-event disposition, its reason, its priority and its review time. Every selected event receives a durable disposition. An omitted event receives system-recorded `Deferred` with an explicit absence-of-decision reason and remains pending, subject to review times and source pauses; explicit `Ignored` remains terminal. See the [current input contract](#subject-interactive-ingress-20261117). |
+| `[dispose]` | the per-event disposition, its reason, its priority and its review time. Every selected event receives a durable disposition. An omitted event receives system-recorded `Deferred` with an explicit absence-of-decision reason and remains pending, subject to review times and source pauses; explicit `Ignored` remains terminal. See the [current input contract](#subject-interactive-ingress-20261117). Sealed decisions written before the disposition language was fixed may store `observed` — presented and read by the subject, neither confirmed, handled nor ignored; those immutable objects are read back for compatibility, while `observed` is never a value a new decision may author and the offered `dispose` schema still names exactly `acknowledged`, `deferred`, `delegated`, `ignored`. |
 | `[obligation]` | a durable commitment retained until a later committed step completes or cancels it; a bounded working frontier is selected for S0, and full bodies remain queryable. Due facts enter through the existing typed self-wake path. |
 | `[dialogue]` | an authored turn to a durable task. |
 | `[dnd]` | the subject's own attention decision. `off` requires the silenced sources and a review time; an unbounded silent switch is refused at S1 admission. |
@@ -380,13 +391,24 @@ image charge. A correction retains the complete rejected assistant text and
 canonical feedback, every earlier correction turn, original selected events,
 system/persona/provider, tools/options and `max_tokens`. The correction tail has
 message positions and a content digest; it is not assigned invented raw-event
-sequence numbers. The policy budget first reserves this immutable material.
+sequence numbers. The policy budget first reserves this immutable material:
+whenever the sealed payload exceeds the admitted context, the capacity handed to
+a strategy is that reservation's remainder from the first attempt on, because
+only the compressible history can leave. An additional round — an adopted
+window that still leaves the payload oversized — tightens proportionally to the
+rendered history and the room left, at most twice; a proportional shrink on the
+first attempt would deny the mandatory keeps a strategy cannot compress.
+The subject's own consecutive `runtime_error` rows remain immutable raw facts,
+but their context projection carries one bounded observation with the raw seq
+range and latest diagnostic. History tools still address every original row, so
+retry growth cannot reproduce the same failure payload once per attempt or
+hide the evidence needed for recovery.
 
 有本轮入选输入时，主体在原始消息、历史和 prepared contributions 之后封存一条运行时消息，标明输入已经呈现完毕。模型自行决定正文和控制行，正式 parser 仍只处理模型的原始输出。该边界计入输入预算，纠错沿用父请求中的原文。旧 seal 的 `fresh_turn_boundary` 缺省为 `false`。空闲续想沿用已有 `cap.idle-perception` 观察。
 
 消息进入新 S0 时从已持久化的原件读取时间。渠道消息优先显示平台发送时间，网页显示服务接受提交的时间，缺少来源时刻则标明接收时间。Inspect 的输入列表采用相同出处。积压、再次呈现和重启均沿用原时刻。时间标注计入消息预算，纠错继承父请求的 `message_timestamps` 设置；旧 seal 缺省为 `false`。
 
-实例启用 `SHENKO_SUBJECT_REQUIRE_OUTPUT_END=1` 后，新的有输入回合在最终输入边界约定：模型写完可见正文与所有控制后，最后独占一行写 `[end]`。S0 记录该约定和预算，补写继承父约定。正式解析器在 Markdown 引用和代码块之外识别这个结束行，将其从正文和动作中排除。已收到 provider `stop` 但缺少约定结束行时，保存完整原件，以 `MODEL_RESULT_INCOMPLETE` 进入有界纠错；只有结束行或控制时按 `MODEL_RESULT_EMPTY` 处理。模型仍负责判断正文内容是否完整。旧 seal 和空闲续想沿用原协议。
+实例启用 `SHENKO_SUBJECT_REQUIRE_OUTPUT_END=1` 后，新的有输入回合在最终输入边界约定：模型写完可见正文后，在正文最后独占一行写 `[end]`，然后再发起本轮的工具调用——同一次 provider 响应的正文总在 tool_calls 之前，所以结束行也写在调用之前。S0 记录该约定和预算，补写继承父约定。稳定系统提示的输出合同与最终边界消息使用同一措辞：结束行是可见正文的最后一行，不是工具调用之后的一行。正式解析器在 Markdown 引用和代码块之外识别这个结束行（容忍最多三个前导空格和行尾空白），将其从正文和动作中排除；结束行之后仍有可见内容按 `CONTROL_PROTOCOL_INVALID` 拒绝。已收到 provider `stop` 但缺少约定结束行时，保存完整原件，以 `MODEL_RESULT_INCOMPLETE` 进入有界纠错；只有结束行或控制时按 `MODEL_RESULT_EMPTY` 处理。模型仍负责判断正文内容是否完整。旧 seal 和空闲续想沿用原协议。提示文本的这次修订改变 context profile digest 并推进模型代：已封存的 S0 与已发布候选仍按原绑定核验，重绑定后才按新提示投影，历史窗口不因此被改写。PinnedCorrection 复制父 seal 的 payload_layout 与 system_prompt 前缀，所以这条更可实现的措辞对已在补写链上的请求仍沿用旧的冻结合同，直到该链达到上限转为 CorrectionLimit 的重新投影，或主体按新绑定封存新的 S0。
 
 对可见正文与原生思考分开记账。交互回合的 provider 终局只有思考时，把原始回执保留在该步，并经已有的有界 correction 让模型补写正文。没有新输入的回合可只思考，思考始终不产生动作。Inspect 按原始回执显示正文。新 Chat 回合及其补写尾部将已核实的纯思考放入独立的 reasoning 字段。选窗策略和模型投影读取同一份思考原文，并按实际回放文本估价。重开已写入回退文本的旧结果时保留原引用，并经 R0 回到正文补写。
 
@@ -492,7 +514,12 @@ Current disclosures:
 
 * **Backlog.** `perception.inbox-backlog` gives, per source, how much input the
   selector still considers waiting and how long the oldest has waited, and
-  states that unselected input is neither dropped nor handled.
+  states that unselected input is neither dropped nor handled. Its `fresh`
+  count includes every undisposed interactive row still waiting regardless of
+  age: the one-hour freshness lane only orders selection, so aged backlog is
+  still counted as waiting interactive input rather than as a returning
+  deferral or non-dialogue event. The model-facing reading therefore labels
+  this count as `交互 N 条`, not as newly arrived input.
 * **Re-presentation.** On `[本轮待处置事件]`, an event deferred earlier on this
   lineage is marked with the step that deferred it and whether the subject or
   the runtime deferred it (with the subject's own reason). The control protocol
@@ -892,3 +919,10 @@ Node 已选定而 Store 尚未物化的 S1 按 action 对应的 typed predecesso
 | --- | --- | --- | --- |
 | S59-01 | 原生调用包含显式 null、`[end]`、重复 call ID、重复 identity 或重复义务终态，并篡改可见正文 | native, failure, recovery | 合法调用按同一类型语义提交；非法组合在 S1 前返回协议纠正，原请求与理由保留，篡改正文被拒绝。 |
 | S59-02 | Node 选定 S1 后 Store 未物化即重启，child 同实现重装，随后替换真实制品并重开丢失派发 | native, failure, recovery | typed 与旧 predecessor 均能恢复；同实现继续执行，制品漂移被拒绝；丢失派发先核对原效果，Unknown 债务不被丢弃。 |
+
+<a id="subject-owned-cognitive-files-20261214"></a>
+## 主体拥有认知文件（2026-12-14）
+
+[决定 0014](../decisions/0014-document-first-memory-2026-12-14.md) 延续 §6：主体自主组织和修订文档记忆，owner 日常只读，可通过对话影响判断而不直接改写。有限 child 可在主体委派范围内协助整理，不成为第二人格。SOUL.md 如在家园文件树呈现，必须来自现有身份/灵魂版本权威；主体通过现有身份更新提交并在真实边界生效，不能以普通文件写入改变 system、工具 schema、角色或能力授权。常规 owner 不直接改写灵魂文件；极端例外仅见 [全麻式维护](self-update.md#cognitive-maintenance-20261214)。文件路径或内容本身不授予权限，Skills/awareness 仍经独立的安装与版本合同。
+
+正常整理不暂停主思考或即时 IM，不为每次自改增设人工审批。明确进入全麻式维护时，运行时如实停止主体与相关写入者；这不是自主语义等待，也不是普通 pause 的同义词。维护结束后先恢复安全写入边界，在主体第一条可执行请求披露真实操作、来源、原因、差异和未知状态；主体可重新审视，不由 runtime 代为认同。沿用原主分支、已提交经历及未决事实，不创建新主体、不伪造维护期间的思考。

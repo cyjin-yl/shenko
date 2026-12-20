@@ -5681,7 +5681,7 @@
       "evidence_level": "native",
       "implementation_refs": [
         "crates/shenko-node/src/units.rs#Node::handle_unit_request",
-        "bin/shenko/src/node_sync.rs#spawn_runtime",
+        "bin/shenko/src/replication_worker.rs#spawn_runtime",
         "crates/shenko-node/src/units.rs#UnitRequest::Evidence",
         "crates/shenko-node/src/units.rs#UnitRequest::Export",
         "crates/shenko-node/src/units.rs#UnitRequest::Import",
@@ -5998,7 +5998,7 @@
         "crates/shenko-node/src/units.rs#Node::handle_unit_request",
         "crates/shenko-node/src/peers.rs#SyncPeer",
         "crates/shenko-store/src/cognition.rs#CognitionSnapshotOptions",
-        "bin/shenko/src/node_sync.rs#spawn_runtime",
+        "bin/shenko/src/replication_worker.rs#spawn_runtime",
         "crates/shenko-node/src/election.rs#AdoptRequest",
         "crates/shenko-node/src/election.rs#AdoptionRecord",
         "crates/shenko-node/src/election.rs#AppendRequest",
@@ -6105,7 +6105,7 @@
         "crates/shenko-store/src/cognition.rs#CognitionSnapshotOptions",
         "crates/shenko-store/src/recovery_sources.rs#RecoverySource",
         "crates/shenko-store/src/intents.rs#CommittedIntent",
-        "bin/shenko/src/node_sync.rs#spawn_runtime",
+        "bin/shenko/src/replication_worker.rs#spawn_runtime",
         "crates/shenko-store/src/cognition/rows.rs#TABLES",
         "crates/shenko-store/src/cognition/reconcile.rs#apply_recovery_fact",
         "bin/shenko/src/cli.rs#UpdateCli::Recover",
@@ -10713,27 +10713,6 @@
       "crates/shenko-channel-adapters/src/qq_official/plugin.rs#capability_tests": [
         "docs/specs/channels.md#spec-57-4"
       ],
-      "crates/shenko-channel-napcat-link/src/lib.rs#ChannelTransport": [
-        "docs/specs/plugins.md#spec-18-1"
-      ],
-      "crates/shenko-channel-napcat-link/src/lib.rs#EventHandler": [
-        "docs/specs/plugins.md#spec-18-1"
-      ],
-      "crates/shenko-channel-napcat-link/src/lib.rs#FEATURE_DISABLED": [
-        "docs/specs/plugins.md#spec-18-1"
-      ],
-      "crates/shenko-channel-napcat-link/src/lib.rs#StubTransport": [
-        "docs/specs/plugins.md#spec-18-1"
-      ],
-      "crates/shenko-channel-napcat-link/src/lib.rs#TransportConfig": [
-        "docs/specs/plugins.md#spec-18-1"
-      ],
-      "crates/shenko-channel-napcat-link/src/lib.rs#napcat_link_impl": [
-        "docs/specs/plugins.md#spec-18-1"
-      ],
-      "crates/shenko-channel-napcat-link/src/lib.rs#open": [
-        "docs/specs/plugins.md#spec-18-1"
-      ],
       "crates/shenko-channel-napcat/examples/napcat_readonly_probe.rs#main": [
         "docs/specs/channel-adapters.md#spec-16",
         "docs/specs/channels.md#spec-35-6",
@@ -10785,7 +10764,8 @@
         "docs/specs/channels.md#spec-35-6",
         "docs/specs/channels.md#spec-41-6",
         "docs/specs/contacts.md#spec-15-2",
-        "docs/specs/contacts.md#spec-15-2-1"
+        "docs/specs/contacts.md#spec-15-2-1",
+        "docs/specs/plugins.md#spec-18-1"
       ],
       "crates/shenko-channel-napcat/src/lib.rs#client": [
         "docs/specs/channel-adapters.md#spec-16",
@@ -41316,18 +41296,10 @@
       },
       "755e24239ff3e54cb989472931d4eac791ffc763eb784c0af1b919634d2880fa": {
         "symbol_refs": [
-          "crates/shenko-channel-napcat-link/src/lib.rs#ChannelTransport",
-          "crates/shenko-channel-napcat-link/src/lib.rs#EventHandler",
-          "crates/shenko-channel-napcat-link/src/lib.rs#FEATURE_DISABLED",
-          "crates/shenko-channel-napcat-link/src/lib.rs#StubTransport",
-          "crates/shenko-channel-napcat-link/src/lib.rs#TransportConfig",
-          "crates/shenko-channel-napcat-link/src/lib.rs#napcat_link_impl",
-          "crates/shenko-channel-napcat-link/src/lib.rs#open"
+          "crates/shenko-channel-napcat/src/lib.rs#channel"
         ],
-        "binding_scope": "compilation_unit_declarations",
-        "citation_locations": {
-          "crates/shenko-channel-napcat-link/src/lib.rs": 1
-        }
+        "binding_scope": "retained_contract_owner",
+        "citation_locations": {}
       },
       "759551c0ff71fbd2a640864606b342548a8d8825fecb55b260852b9acf32cfc7": {
         "symbol_refs": [
@@ -48886,10 +48858,6 @@
       "crates/shenko-channel-adapters/src/qq_official/plugin.rs": {
         "bytes": 40141,
         "sha256": "952d27b90e078007faa9e89bd88a7d32d39550518cb44953698fe2bdcbcc6f63"
-      },
-      "crates/shenko-channel-napcat-link/src/lib.rs": {
-        "bytes": 8866,
-        "sha256": "ef2a8b473caf1f0e8d16df04bfd1782175bbef7b44e1c9cae5501c1b76e294e8"
       },
       "crates/shenko-channel-napcat/examples/napcat_readonly_probe.rs": {
         "bytes": 3733,

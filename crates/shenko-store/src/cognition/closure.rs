@@ -9,7 +9,6 @@ use std::sync::OnceLock;
 
 use anyhow::Result;
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
-use shenko_types::authority::CommitAdmissionObject;
 use shenko_types::object::{Digest, ObjectRef, SchemaRef};
 
 use crate::cognition_archive::{
@@ -23,6 +22,9 @@ pub(crate) struct VerifiedInventoryClosure {
     pub(crate) objects: Vec<CognitionObjectDescriptor>,
     pub(crate) missing: Vec<Digest>,
     pub(crate) verified: VerifiedObjectMap,
+    /// Every optional bare hint the traversal followed, so a caller can
+    /// freeze the set a scope proved.
+    pub(crate) optional: HashSet<Digest>,
 }
 
 impl Store {
@@ -94,43 +96,17 @@ impl Store {
         self.collect_closure_bounded(roots, usize::MAX, u64::MAX)
     }
 
-    /// Single-pass verified CAS closure that also retains each verified
-    /// object's bytes for admission transport, avoiding a second full disk
-    /// read and BLAKE3 pass over the closure. Objects in `held` are verified
-    /// but left out of the result.
-    pub(crate) fn collect_closure_with_bytes(
+    /// The verified CAS closure with an optional cancellation/deadline gate.
+    /// Without a gate the traversal is identical to the unbounded historical
+    /// one; with one it stops between objects and returns an error. This layer
+    /// only reads CAS and assembles descriptors, so a stop leaves nothing
+    /// behind: no partial closure is retained by anyone.
+    pub(crate) fn collect_closure_gated(
         &self,
         roots: &[ObjectRef],
-        held: &HashSet<Digest>,
-    ) -> Result<(Vec<CommitAdmissionObject>, Vec<Digest>)> {
-        let mut objects: BTreeMap<Digest, ((bool, bool), CognitionObjectDescriptor)> = BTreeMap::new();
-        let mut verified_bytes: HashMap<Digest, Vec<u8>> = HashMap::new();
-        let closure = crate::roots::object_closure_with_bytes(
-            &self.cas,
-            roots.to_vec(),
-            &mut verified_bytes,
-            held,
-            |object, required| record_verified_descriptor(&mut objects, object, required),
-        );
-        let mut out = Vec::with_capacity(objects.len());
-        for (_, (_, object)) in objects {
-            if held.contains(&object.digest) { continue; }
-            let Some(bytes) = verified_bytes.remove(&object.digest) else {
-                anyhow::bail!("admission CAS object bytes missing after verification");
-            };
-            out.push(CommitAdmissionObject {
-                reference: ObjectRef {
-                    digest: object.digest,
-                    bytes: object.bytes,
-                    media_type: object.media_type,
-                    store_namespace: object.store_namespace,
-                    locator: String::new(),
-                    codec: object.codec,
-                },
-                bytes,
-            });
-        }
-        Ok((out, closure.missing.into_iter().collect()))
+        gate: Option<&crate::roots::ClosureGate<'_>>,
+    ) -> Result<(Vec<CognitionObjectDescriptor>, Vec<Digest>)> {
+        self.collect_closure_inner(roots, usize::MAX, u64::MAX, None, gate)
     }
 
     /// Apply finite transport budgets to the same schema-aware closure.
@@ -140,13 +116,13 @@ impl Store {
         max_objects: usize,
         max_bytes: u64,
     ) -> Result<(Vec<CognitionObjectDescriptor>, Vec<Digest>)> {
-        self.collect_closure_inner(roots, max_objects, max_bytes, None)
+        self.collect_closure_inner(roots, max_objects, max_bytes, None, None)
     }
 
     pub(crate) fn collect_closure_in_inventory(
         &self, roots: &[ObjectRef], inventory: &BTreeSet<Digest>,
     ) -> Result<(Vec<CognitionObjectDescriptor>, Vec<Digest>)> {
-        self.collect_closure_inner(roots, usize::MAX, u64::MAX, Some(inventory))
+        self.collect_closure_inner(roots, usize::MAX, u64::MAX, Some(inventory), None)
     }
 
     /// Verify closure in `inventory` and return the verified `(bytes, expansion)`
@@ -159,23 +135,72 @@ impl Store {
     ) -> Result<VerifiedInventoryClosure> {
         let mut objects: BTreeMap<Digest, ((bool, bool), CognitionObjectDescriptor)> = BTreeMap::new();
         let mut verified_map: VerifiedObjectMap = HashMap::new();
+        let mut traversed: HashSet<Digest> = HashSet::new();
         let closure = crate::roots::object_closure_with_inventory_verified(
             &self.cas,
             roots.to_vec(),
             inventory,
             &mut verified_map,
+            &mut traversed,
             |object, required| record_verified_descriptor(&mut objects, object, required),
         );
         Ok(VerifiedInventoryClosure {
             objects: objects.into_values().map(|(_, object)| object).collect(),
             missing: closure.missing.into_iter().collect(),
             verified: verified_map,
+            optional: traversed,
         })
+    }
+
+    /// The same single-pass verified closure for a root set that is itself
+    /// the whole read scope: there is no frozen inventory to restrict
+    /// optional bare hints, because the action's declared rows are the scope.
+    pub(crate) fn collect_closure_verified(
+        &self,
+        roots: &[ObjectRef],
+        optional: Option<&BTreeSet<Digest>>,
+    ) -> Result<VerifiedInventoryClosure> {
+        let mut objects: BTreeMap<Digest, ((bool, bool), CognitionObjectDescriptor)> = BTreeMap::new();
+        let mut verified_map: VerifiedObjectMap = HashMap::new();
+        let mut traversed: HashSet<Digest> = HashSet::new();
+        let closure = crate::roots::object_closure_verified(
+            &self.cas,
+            roots.to_vec(),
+            optional,
+            &mut verified_map,
+            &mut traversed,
+            |object, required| record_verified_descriptor(&mut objects, object, required),
+        );
+        Ok(VerifiedInventoryClosure {
+            objects: objects.into_values().map(|(_, object)| object).collect(),
+            missing: closure.missing.into_iter().collect(),
+            verified: verified_map,
+            optional: traversed,
+        })
+    }
+
+    /// Every object the closure of `roots` reaches, in first-visit order,
+    /// with its declared reference but without its payload bytes.
+    ///
+    /// Each object is still read and hashed once by the shared traversal, so
+    /// this is an inventory of verified objects rather than a list of claims;
+    /// it only declines to retain the payload for the caller.
+    pub(crate) fn collect_closure_references(
+        &self,
+        roots: &[ObjectRef],
+    ) -> Result<(Vec<ObjectRef>, Vec<Digest>)> {
+        let mut order: Vec<ObjectRef> = Vec::new();
+        let mut seen: HashSet<Digest> = HashSet::new();
+        let closure = crate::roots::object_closure_with(&self.cas, roots.to_vec(), |object, _| {
+            if seen.insert(object.digest.clone()) { order.push(object.clone()); }
+        });
+        Ok((order, closure.missing.into_iter().collect()))
     }
 
     fn collect_closure_inner(
         &self, roots: &[ObjectRef], max_objects: usize, max_bytes: u64,
         inventory: Option<&BTreeSet<Digest>>,
+        gate: Option<&crate::roots::ClosureGate<'_>>,
     ) -> Result<(Vec<CognitionObjectDescriptor>, Vec<Digest>)> {
         // One schema-aware traversal verifies required bare-digest children
         // as well as complete ObjectRefs. Retain the strongest declaration
@@ -188,7 +213,8 @@ impl Store {
             Some(inventory) => crate::roots::object_closure_with_inventory(
                 &self.cas, roots.to_vec(), inventory, verified),
             None => crate::roots::object_closure_with_limits(
-                &self.cas, roots.to_vec(), max_objects, max_bytes, verified)?,
+                &self.cas, roots.to_vec(), max_objects, max_bytes,
+                gate.copied().unwrap_or_default(), verified)?,
         };
         Ok((objects.into_values().map(|(_, object)| object).collect(),
             closure.missing.into_iter().collect()))
@@ -274,11 +300,56 @@ impl Store {
 
 /// Row schema supplies authority independently of an earlier opaque alias.
 fn declared_object_roots<'a>(rows: impl IntoIterator<Item = &'a CognitionRow>) -> (Vec<ObjectRef>, Vec<Digest>) {
-    declared_text_object_roots(rows.into_iter().flat_map(|row| {
-        row.values.iter().filter_map(move |(name, value)| {
-            value.as_deref().map(|value| (row.table.as_str(), name.as_str(), value))
-        })
-    }))
+    let rows: Vec<&CognitionRow> = rows.into_iter().collect();
+    let retired: HashSet<&str> = rows.iter()
+        .filter(|row| row.table == "subject_input_retirements")
+        .filter_map(|row| row.value("step_id"))
+        .collect();
+    let mut roots = Vec::new();
+    let mut external = Vec::new();
+    for row in rows {
+        if row.table == "subject_input_retirements" {
+            // Lifecycle metadata names the retired object for auditability;
+            // it is explicitly not an object root. Treating this digest as an
+            // external hint would keep the retired input alive forever.
+            continue;
+        }
+        let retired_step = row.value("step_id").is_some_and(|id| retired.contains(id));
+        for (name, value) in &row.values {
+            let Some(value) = value.as_deref() else { continue; };
+            // The immutable row remains in the archive, but its retired input
+            // field is no longer a live CAS root. Keep result/decision refs in
+            // the same row so recovery evidence remains retained.
+            if retired_step && row.table == "subject_request_attempts" && name == "input_plan_ref" {
+                continue;
+            }
+            if retired_step
+                && matches!(row.table.as_str(), "subject_steps" | "subject_request_attempts")
+                && name == "data"
+            {
+                let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(value) else {
+                    continue;
+                };
+                if let Some(object) = parsed.as_object_mut() {
+                    object.remove("input_plan_ref");
+                }
+                if let Ok(filtered) = serde_json::to_string(&parsed) {
+                    let (mut row_roots, mut row_external) = declared_text_object_roots(
+                        [(row.table.as_str(), name.as_str(), filtered.as_str())],
+                    );
+                    roots.append(&mut row_roots);
+                    external.append(&mut row_external);
+                }
+                continue;
+            }
+            let (mut row_roots, mut row_external) = declared_text_object_roots(
+                [(row.table.as_str(), name.as_str(), value)],
+            );
+            roots.append(&mut row_roots);
+            external.append(&mut row_external);
+        }
+    }
+    (roots, external)
 }
 
 pub(crate) fn declared_text_object_roots<'a>(
@@ -333,9 +404,24 @@ pub(crate) fn collect_references_from_json_slice(
     if !has_digest_marker(bytes) {
         return true;
     }
+    scan_references(serde_json::Deserializer::from_slice(bytes), roots, external)
+}
+
+pub(crate) fn collect_references_from_json_stream(
+    reader: impl std::io::BufRead,
+    roots: &mut Vec<ObjectRef>,
+    external: &mut Vec<Digest>,
+) -> bool {
+    scan_references(serde_json::Deserializer::from_reader(reader), roots, external)
+}
+
+fn scan_references<'de>(
+    mut de: serde_json::Deserializer<impl serde_json::de::Read<'de>>,
+    roots: &mut Vec<ObjectRef>,
+    external: &mut Vec<Digest>,
+) -> bool {
     let roots_start = roots.len();
     let ext_start = external.len();
-    let mut de = serde_json::Deserializer::from_slice(bytes);
     let ok = RefScanSeed { roots, external }.deserialize(&mut de).is_ok() && de.end().is_ok();
     if !ok {
         roots.truncate(roots_start);
@@ -352,15 +438,7 @@ pub(crate) fn collect_references_from_json_str(
     if !has_digest_marker(text.as_bytes()) {
         return true;
     }
-    let roots_start = roots.len();
-    let ext_start = external.len();
-    let mut de = serde_json::Deserializer::from_str(text);
-    let ok = RefScanSeed { roots, external }.deserialize(&mut de).is_ok() && de.end().is_ok();
-    if !ok {
-        roots.truncate(roots_start);
-        external.truncate(ext_start);
-    }
-    ok
+    scan_references(serde_json::Deserializer::from_str(text), roots, external)
 }
 
 enum FieldKey {
@@ -831,6 +909,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retirement_digest_is_lifecycle_metadata_not_a_cas_root() {
+        let digest = Digest::blake3(b"retired-input");
+        let row = CognitionRow {
+            table: "subject_input_retirements".into(),
+            key: "step".into(),
+            values: vec![
+                ("step_id".into(), Some("step".into())),
+                ("branch_id".into(), Some("branch".into())),
+                ("digest".into(), Some(digest.0.clone())),
+                ("retired_at_seq".into(), Some("3".into())),
+                ("reason".into(), Some("outside recovery window".into())),
+            ],
+        };
+        let (roots, external) = declared_object_roots([&row]);
+        assert!(roots.is_empty());
+        assert!(external.is_empty());
+    }
+
+    #[test]
     fn streaming_json_reference_scanner_matches_dom_and_handles_edge_cases() {
         let d1 = Digest::blake3(b"obj-1");
         let d2 = Digest::blake3(b"obj-2");
@@ -866,14 +963,20 @@ mod tests {
             let mut dom_ext = Vec::new();
             collect_references(&dom, &mut dom_roots, &mut dom_ext);
 
-            let mut stream_roots = Vec::new();
-            let mut stream_ext = Vec::new();
-            assert!(collect_references_from_json_slice(sample.as_bytes(), &mut stream_roots, &mut stream_ext));
+            let mut slice_roots = Vec::new();
+            let mut slice_ext = Vec::new();
+            assert!(collect_references_from_json_slice(sample.as_bytes(), &mut slice_roots, &mut slice_ext));
 
-            assert_eq!(stream_roots, dom_roots, "roots mismatch for {sample}");
+            assert_eq!(slice_roots, dom_roots, "roots mismatch for {sample}");
             let dom_ext_set: BTreeSet<_> = dom_ext.into_iter().collect();
-            let stream_ext_set: BTreeSet<_> = stream_ext.into_iter().collect();
-            assert_eq!(stream_ext_set, dom_ext_set, "external mismatch for {sample}");
+            let slice_ext_set: BTreeSet<_> = slice_ext.into_iter().collect();
+            assert_eq!(slice_ext_set, dom_ext_set, "external mismatch for {sample}");
+            let mut streamed = Vec::new();
+            let mut external = Vec::new();
+            let reader = std::io::BufReader::with_capacity(7, sample.as_bytes());
+            assert!(collect_references_from_json_stream(reader, &mut streamed, &mut external));
+            assert_eq!(streamed, dom_roots, "stream roots mismatch for {sample}");
+            assert_eq!(external.into_iter().collect::<BTreeSet<_>>(), dom_ext_set);
         }
 
         // Malformed JSON containing a valid digest earlier must roll back completely.
@@ -881,6 +984,8 @@ mod tests {
         let mut roots = Vec::new();
         let mut ext = Vec::new();
         assert!(!collect_references_from_json_slice(malformed.as_bytes(), &mut roots, &mut ext));
+        assert!(roots.is_empty() && ext.is_empty());
+        assert!(!collect_references_from_json_stream(malformed.as_bytes(), &mut roots, &mut ext));
         assert!(roots.is_empty() && ext.is_empty());
     }
 }

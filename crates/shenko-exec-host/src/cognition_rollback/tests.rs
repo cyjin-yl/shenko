@@ -7,6 +7,7 @@
 //! which durable records exist after a self-modification.
 
 use super::*;
+use crate::cognition_task::seal_cognition_json;
 use crate::{CognitionJudgeHandler, CognitionWriteHandler};
 use parking_lot::Mutex;
 use shenko_awareness_core::CognitionUnit;
@@ -143,20 +144,6 @@ impl Fixture {
         }
     }
 
-    fn input_ref(&self, value: &serde_json::Value) -> ObjectRef {
-        self.store
-            .cas
-            .seal_object(
-                &serde_json::to_vec(value).expect("input json"),
-                "application/json",
-                "native-cognition",
-                "fixture-input",
-                1,
-            )
-            .expect("sealed input")
-            .object
-    }
-
     fn result_of(&self, operation_id: EntityId) -> serde_json::Value {
         let evidence = self
             .store
@@ -173,7 +160,7 @@ impl Fixture {
         &self,
         input: serde_json::Value,
     ) -> Result<(serde_json::Value, EntityId)> {
-        let input_ref = self.input_ref(&input);
+        let input_ref = seal_cognition_json(&self.store, &input, "fixture-input")?;
         let descriptor = self.write.descriptor()?;
         let (task, invocation) = self.task(&descriptor, &input_ref);
         let agent_id = task.agent_id;
@@ -190,7 +177,7 @@ impl Fixture {
         &self,
         input: serde_json::Value,
     ) -> Result<(serde_json::Value, EntityId)> {
-        let input_ref = self.input_ref(&input);
+        let input_ref = seal_cognition_json(&self.store, &input, "fixture-input")?;
         let descriptor = self.judge.descriptor()?;
         let (task, invocation) = self.task(&descriptor, &input_ref);
         let agent_id = task.agent_id;
