@@ -219,12 +219,18 @@ pub enum Command {
         gc_objects: bool,
         /// Deterministically re-evaluate historical `Reconciling / Unknown`
         /// `qq-official` publication receipts under current refusal rules.
-        #[arg(long)]
+        #[arg(
+            long,
+            conflicts_with_all = ["retained_objects", "gc_objects", "archive_unwired_inbox"]
+        )]
         reconcile_qq_unknown: bool,
         /// Archive pending inbox backlog from unwired external channel adapters
         /// without deleting originals or fabricating replies. Requires
         /// `--channels-config` and/or `--wired-source` to name active channels.
-        #[arg(long)]
+        #[arg(
+            long,
+            conflicts_with_all = ["retained_objects", "gc_objects", "reconcile_qq_unknown"]
+        )]
         archive_unwired_inbox: bool,
         /// Channel adapter config file naming wired external channels for
         /// `--archive-unwired-inbox`. Ignored by other `check` modes so having

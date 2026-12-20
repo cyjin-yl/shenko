@@ -1054,6 +1054,19 @@ mod qq_unknown_reconcile_tests {
                     ..
                 }
             ));
+            // Combining mutually exclusive maintenance flags must be rejected by Clap
+            // rather than silently skipping one of the requested actions.
+            assert!(
+                crate::cli::Cli::try_parse_from([
+                    "shenko",
+                    "check",
+                    "--reconcile-qq-unknown",
+                    "--archive-unwired-inbox",
+                    "--wired-source",
+                    "qqofficial",
+                ])
+                .is_err()
+            );
         }
 
         // While a live runtime holds `RuntimeOwner`, BOTH offline maintenance
