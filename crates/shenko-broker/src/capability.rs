@@ -1087,6 +1087,22 @@ fn format_unloaded_model_evidence(
     format!("{models_path}: model={original_model:?} not loaded; active_models=[{listed}]")
 }
 
+fn normalize_idle_models_document(
+    protocol: crate::ApiProtocol,
+    value: serde_json::Value,
+) -> Option<serde_json::Value> {
+    if protocol == crate::ApiProtocol::GoogleGenerativeAi {
+        if let Some(token) = value.get("nextPageToken")
+            && token.as_str() != Some("")
+        {
+            return None;
+        }
+        crate::model_catalog::normalized_google_list(&value).ok()
+    } else {
+        Some(value)
+    }
+}
+
 async fn fetch_models_document(
     client: &reqwest::Client,
     profile: &ProviderProfile,
@@ -1107,11 +1123,7 @@ async fn fetch_models_document(
         return None;
     }
     let value = crate::model_catalog::directory_json(response, 4 * 1024 * 1024).await.ok()?;
-    let normalized = if protocol == crate::ApiProtocol::GoogleGenerativeAi {
-        crate::model_catalog::normalized_google_list(&value).ok()?
-    } else {
-        value
-    };
+    let normalized = normalize_idle_models_document(protocol, value)?;
     Some((models_path, normalized))
 }
 
@@ -1768,6 +1780,28 @@ mod tests {
             &serde_json::json!({"object": "list", "data": [{"id": ""}]}),
             "model-a",
         ).is_none());
+
+        // Google pagination tokens: absent or empty string is complete; non-empty or malformed fails closed.
+        let google_ok = normalize_idle_models_document(
+            crate::ApiProtocol::GoogleGenerativeAi,
+            serde_json::json!({"models": [{"name": "models/model-b"}], "nextPageToken": ""}),
+        )
+        .expect("empty Google nextPageToken should normalize");
+        assert_eq!(
+            model_absent_from_models_list(&google_ok, "model-a"),
+            Some(vec!["model-b".to_owned()])
+        );
+        for bad_token in [
+            serde_json::json!("page-2"),
+            serde_json::Value::Null,
+            serde_json::json!(123),
+            serde_json::json!({"cursor": "x"}),
+        ] {
+            assert!(normalize_idle_models_document(
+                crate::ApiProtocol::GoogleGenerativeAi,
+                serde_json::json!({"models": [{"name": "models/model-b"}], "nextPageToken": bad_token}),
+            ).is_none());
+        }
 
         // 1Cat metrics work when vllm:* is absent, but busy vllm:* takes strict precedence.
         let onecat_only = document(&[

@@ -1379,9 +1379,7 @@ impl Broker {
                         async move {
                             let mut combined = Vec::new();
                             for runtime in runtimes {
-                                let Some(samples) = runtime.idle_compute_evidence(&model).await else {
-                                    return None;
-                                };
+                                let samples = runtime.idle_compute_evidence(&model).await?;
                                 combined.extend(samples);
                             }
                             (!combined.is_empty()).then_some(combined)
