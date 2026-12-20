@@ -1177,8 +1177,7 @@ impl Store {
         let mut aliases = vec![format!("step/{}/revision/{}", step.step_id, previous.record_revision.0)];
         aliases.extend(expected_tasks.iter().map(crate::authority::task_revision_position));
         let position = crate::authority::AdmissionPosition {
-            key: format!("branch/{}/successor/{}:{}", expected_head.branch_id.0,
-                expected_head.committed_at.ledger_id, expected_head.committed_at.seq.0),
+            key: step_successor_position_key(expected_head),
             aliases, expected_tasks, expected_steps: vec![previous],
             bind_parent: true, ..Default::default()
         };
@@ -1188,8 +1187,25 @@ impl Store {
             match self.prepare_step_transition(step, expected_head, next_step_id, position.clone()) {
                 Ok(prepared) => {
                     let authority = self.reserve_sealed_admission(prepared.admission.clone(), tasks, steps)?;
-                    return self.apply_step_transition(&prepared.transition_ref,
+                    let applied = self.apply_step_transition(&prepared.transition_ref,
                         step, expected_head, next_step_id, &authority, false);
+                    if matches!(&applied, Err(ShenkoError::Conflict(_)))
+                        && authority.grant().is_none()
+                        && let Err(cleanup_err) = self.discard_ungranted_prepared_step_transition(
+                            &prepared.admission,
+                            step,
+                            expected_head,
+                            next_step_id,
+                            &authority,
+                        )
+                    {
+                        tracing::warn!(
+                            action_id = %prepared.admission.action_id,
+                            err = %cleanup_err,
+                            "failed to discard ungranted prepared step transition after conflict"
+                        );
+                    }
+                    return applied;
                 }
                 Err(error) if crate::control_transition::capture_budget_refusal(&error) => {
                     // Only exact capacity refusal before durable preparation
@@ -1209,6 +1225,25 @@ impl Store {
             || self.try_commit_step_and_advance_head(step, expected_head, next_step_id, &authority),
             |e| matches!(e, ShenkoError::Storage(_)),
         )
+    }
+
+    /// Whether an unmaterialized prepared step transition currently reserves
+    /// the successor action position for `expected_head`.
+    pub fn has_prepared_step_transition(
+        &self,
+        expected_head: &SubjectBranchHead,
+    ) -> Result<bool, ShenkoError> {
+        let key = step_successor_position_key(expected_head);
+        let action_id = EntityId::derived("commit-admission-action-v1", key.as_bytes());
+        let conn = self.ledger.conn.lock();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM control_prepared_transitions WHERE action_id=?1)",
+                [action_id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)?;
+        Ok(exists)
     }
 
     /// Record that the canonical S1 path could not freeze this transition.
@@ -2241,6 +2276,13 @@ pub fn configure_sqlite(conn: &Connection) -> Result<()> {
 /// semantics and continue only through their original provider binding.
 pub(crate) fn admitted_input_plan_schema(version: Option<u64>) -> bool {
     matches!(version, Some(12..=18))
+}
+
+fn step_successor_position_key(head: &SubjectBranchHead) -> String {
+    format!(
+        "branch/{}/successor/{}:{}",
+        head.branch_id.0, head.committed_at.ledger_id, head.committed_at.seq.0
+    )
 }
 
 pub(crate) fn storage_error(error: impl std::fmt::Display) -> ShenkoError {

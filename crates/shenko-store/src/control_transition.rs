@@ -1878,6 +1878,50 @@ impl Store {
         )
     }
 
+    /// Discard a local ungranted `control_prepared_transitions` row after
+    /// `apply_step_transition` fails with a precondition conflict while no
+    /// consensus grant exists (`authority.grant().is_none()`).
+    ///
+    /// A quorum-chosen grant (`authority.grant().is_some()`) is immutable at
+    /// its `conflict_key` and must remain durable for recovery. When no grant
+    /// was ordered (such as on a local availability branch) and materialization
+    /// rolled back on a concurrent E1 change, clearing the exact unmaterialized
+    /// `(action_id, input_digest)` row prevents a bounded retry from
+    /// deadlocking on `"another transition already reserved this action position"`.
+    pub(crate) fn discard_ungranted_prepared_step_transition(
+        &self,
+        admission: &CommitAdmission,
+        step: &SubjectStep,
+        head: &SubjectBranchHead,
+        next: EntityId,
+        authority: &AuthorityReservation,
+    ) -> Result<(), ShenkoError> {
+        if authority.grant().is_some() {
+            return Ok(());
+        }
+        let expected_digest = input_digest(step, head, next)?;
+        authority.with_mutation(
+            &self.ledger,
+            || {
+                let mut conn =
+                    crate::timing::measure("sqlite.mutex_wait", || self.ledger.conn.lock());
+                let tx = crate::timing::immediate(&mut conn).map_err(storage_error)?;
+                authority.check(&tx, self.capabilities.incarnation, Some(head.agent_id))?;
+                if admission_materialized(&tx, admission)? {
+                    return Ok(());
+                }
+                tx.execute(
+                    "DELETE FROM control_prepared_transitions WHERE action_id=?1 AND input_digest=?2",
+                    params![admission.action_id.to_string(), expected_digest.0],
+                )
+                .map_err(storage_error)?;
+                crate::timing::measure("sqlite.commit", || tx.commit()).map_err(commit_error)?;
+                Ok(())
+            },
+            |error| matches!(error, ShenkoError::Storage(_)),
+        )
+    }
+
     pub(crate) fn recover_step_transition(
         &self,
         grant: &CommitAuthorityGrant,

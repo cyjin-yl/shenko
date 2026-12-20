@@ -3852,9 +3852,13 @@ async fn execute_step_with_hooks(
     };
     // Close the TOCTOU window between the pre-S1 case read and the SQLite
     // transaction with a single bounded retry if a reconciliation case settled
-    // concurrently before S1 acquired the write lock.
+    // concurrently before S1 acquired the write lock, provided no quorum-chosen
+    // prepared transition already reserved this branch successor position.
     let committed = match committed {
-        Err(ShenkoError::Conflict(err)) if !decision.unknown_acknowledgements.is_empty() => {
+        Err(ShenkoError::Conflict(err))
+            if !decision.unknown_acknowledgements.is_empty()
+                && !store.has_prepared_step_transition(&state.head)? =>
+        {
             let mut remaining = Vec::with_capacity(decision.unknown_acknowledgements.len());
             let mut newly_superseded = false;
             for ack in &decision.unknown_acknowledgements {

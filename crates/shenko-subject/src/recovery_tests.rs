@@ -10669,3 +10669,290 @@ async fn duplicate_reconcile_control_for_one_case_is_rejected_even_if_resolved()
         "rejected step must not emit superseded acknowledgement journal"
     );
 }
+
+#[tokio::test]
+async fn authority_ungranted_toctou_between_prepare_and_apply_retries_cleanly() {
+    use shenko_types::{
+        authority::{CommitAdmission, CommitAuthorityGrant, CommitAuthorityGuard, CommitAuthorityProvider, CommitAuthorityStamp},
+        evidence::ReconciliationState,
+        object::Digest,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct LocalGuard(CommitAuthorityStamp);
+    impl CommitAuthorityGuard for LocalGuard {
+        fn stamp(&self) -> Option<&CommitAuthorityStamp> {
+            Some(&self.0)
+        }
+    }
+
+    struct ResolveInPrepareAuthority {
+        stamp: CommitAuthorityStamp,
+        store: Arc<Store>,
+        armed: shenko_store::channel::ArmedPublication,
+        inject_ready: AtomicBool,
+        triggered: AtomicBool,
+        prepares: AtomicUsize,
+    }
+
+    impl CommitAuthorityProvider for ResolveInPrepareAuthority {
+        fn source_id(&self) -> &str {
+            &self.stamp.source_id
+        }
+        fn prepare(
+            &self,
+            admission: &CommitAdmission,
+        ) -> Result<Option<CommitAuthorityGrant>, shenko_types::error::ShenkoError> {
+            if self.inject_ready.load(Ordering::Acquire)
+                && admission.conflict_key.contains("/successor/")
+            {
+                self.prepares.fetch_add(1, Ordering::AcqRel);
+                if !self.triggered.swap(true, Ordering::AcqRel) {
+                    // Inject E1 resolution right between `prepare_step_transition`
+                    // and `apply_step_transition` while returning `Ok(None)` (local
+                    // availability branch, no consensus grant).
+                    resolve_publication_with_e1(&self.store, &self.armed, "msg-e1-toctou-local");
+                }
+            }
+            Ok(None)
+        }
+        fn acquire(
+            &self,
+            _grant: Option<&CommitAuthorityGrant>,
+        ) -> Result<Box<dyn CommitAuthorityGuard>, shenko_types::error::ShenkoError> {
+            Ok(Box::new(LocalGuard(self.stamp.clone())))
+        }
+    }
+
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher().unwrap();
+    let mut subject = state(store.clone(), agent).unwrap();
+    let (armed_a, case_a) =
+        open_publication_reconciliation_case(&store, &mut subject, "toctou-local").await;
+
+    let stamp = CommitAuthorityStamp {
+        source_id: "fixture.toctou.local".into(),
+        holder_id: EntityId::new(),
+        subject_id: agent,
+        branch_id: subject.head.branch_id.clone(),
+        revision: Digest::blake3(b"fixture.toctou.local"),
+    };
+    let authority = Arc::new(ResolveInPrepareAuthority {
+        stamp,
+        store: store.clone(),
+        armed: armed_a,
+        inject_ready: AtomicBool::new(false),
+        triggered: AtomicBool::new(false),
+        prepares: AtomicUsize::new(0),
+    });
+    store.attach_commit_authority(authority.clone()).unwrap();
+    store.activate_runtime_authority(&subject.head).unwrap();
+    let (head, step) = store.load_subject(agent).unwrap();
+    subject.head = head;
+    subject.step = step;
+
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let target_seq = subject.step.step_no;
+    execute_step(target_seq, &[], &mut subject, &cancelled).await.unwrap();
+
+    let body = chat_body(
+        "Acknowledging case A under local authority.",
+        &[(
+            "reconcile",
+            serde_json::json!({
+                "case_id": case_a.case_id,
+                "reason_refs": case_a.evidence_refs,
+                "remaining_impact": "still open at S0 and pre-S1 check",
+            }),
+        )],
+    );
+    record_result_with_response(
+        &store,
+        &mut subject,
+        "Acknowledging case A under local authority.",
+        &body,
+    );
+
+    authority.inject_ready.store(true, Ordering::Release);
+    let open = tokio_util::sync::CancellationToken::new();
+    let committed = execute_step(target_seq, &[], &mut subject, &open)
+        .await
+        .expect("ungranted prepared transition conflict must clean up and commit via bounded retry");
+    assert!(committed.is_some());
+    assert_eq!(subject.step.step_no, target_seq + 1);
+    assert_eq!(authority.prepares.load(Ordering::Acquire), 2);
+    assert_eq!(
+        store.reconciliation_case(case_a.case_id).unwrap().unwrap().state,
+        ReconciliationState::Resolved
+    );
+
+    let session_id = EntityId(subject.head.branch_id.0);
+    let reconcile_result = store
+        .session_events_range(session_id, 0, i64::MAX)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.event_type == "tool_result")
+        .filter_map(|event| serde_json::from_str::<serde_json::Value>(&event.data).ok())
+        .find(|row| row["tool"].as_str() == Some("reconcile"))
+        .expect("reconcile tool_result must exist");
+    assert_eq!(reconcile_result["is_error"], serde_json::json!(false));
+    assert_eq!(
+        reconcile_result["evidence"]["status"].as_str(),
+        Some("already_decided")
+    );
+    assert_eq!(
+        reconcile_result["evidence"]["current_state"].as_str(),
+        Some("resolved")
+    );
+    assert!(
+        store
+            .recent_runtime_errors(agent, 20)
+            .unwrap()
+            .iter()
+            .any(|err| err.kind.as_deref() == Some("reconciliation_acknowledgement_superseded")),
+        "superseded acknowledgement journal must be recorded after bounded retry"
+    );
+}
+
+#[tokio::test]
+async fn authority_quorum_grant_toctou_preserves_prepared_transition_without_masking_conflict() {
+    use shenko_types::{
+        authority::{CommitAdmission, CommitAuthorityGrant, CommitAuthorityGuard, CommitAuthorityProvider, CommitAuthorityStamp},
+        error::ShenkoError,
+        evidence::ReconciliationState,
+        object::Digest,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct QuorumGuard(CommitAuthorityStamp);
+    impl CommitAuthorityGuard for QuorumGuard {
+        fn stamp(&self) -> Option<&CommitAuthorityStamp> {
+            Some(&self.0)
+        }
+    }
+
+    struct QuorumResolveAuthority {
+        stamp: CommitAuthorityStamp,
+        store: Arc<Store>,
+        armed: shenko_store::channel::ArmedPublication,
+        inject_ready: AtomicBool,
+        triggered: AtomicBool,
+        prepares: AtomicUsize,
+        unmaterialized: AtomicUsize,
+    }
+
+    impl CommitAuthorityProvider for QuorumResolveAuthority {
+        fn source_id(&self) -> &str {
+            &self.stamp.source_id
+        }
+        fn prepare(
+            &self,
+            admission: &CommitAdmission,
+        ) -> Result<Option<CommitAuthorityGrant>, ShenkoError> {
+            if self.inject_ready.load(Ordering::Acquire)
+                && admission.conflict_key.contains("/successor/")
+            {
+                self.prepares.fetch_add(1, Ordering::AcqRel);
+                if !self.triggered.swap(true, Ordering::AcqRel) {
+                    resolve_publication_with_e1(&self.store, &self.armed, "msg-e1-toctou-quorum");
+                }
+            }
+            Ok(Some(CommitAuthorityGrant {
+                admission: admission.clone(),
+                grant_id: format!("chosen:{}", admission.action_id),
+                proof: serde_json::json!({"test": "quorum-chosen"}),
+                replayed: false,
+            }))
+        }
+        fn acquire(
+            &self,
+            _grant: Option<&CommitAuthorityGrant>,
+        ) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+            Ok(Box::new(QuorumGuard(self.stamp.clone())))
+        }
+        fn action_unmaterialized(&self, _grant: &CommitAuthorityGrant) {
+            self.unmaterialized.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher().unwrap();
+    let mut subject = state(store.clone(), agent).unwrap();
+    let (armed_a, case_a) =
+        open_publication_reconciliation_case(&store, &mut subject, "toctou-quorum").await;
+
+    let stamp = CommitAuthorityStamp {
+        source_id: "fixture.toctou.quorum".into(),
+        holder_id: EntityId::new(),
+        subject_id: agent,
+        branch_id: subject.head.branch_id.clone(),
+        revision: Digest::blake3(b"fixture.toctou.quorum"),
+    };
+    let authority = Arc::new(QuorumResolveAuthority {
+        stamp,
+        store: store.clone(),
+        armed: armed_a,
+        inject_ready: AtomicBool::new(false),
+        triggered: AtomicBool::new(false),
+        prepares: AtomicUsize::new(0),
+        unmaterialized: AtomicUsize::new(0),
+    });
+    store.attach_commit_authority(authority.clone()).unwrap();
+    store.activate_runtime_authority(&subject.head).unwrap();
+    let (head, step) = store.load_subject(agent).unwrap();
+    subject.head = head;
+    subject.step = step;
+
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let target_seq = subject.step.step_no;
+    execute_step(target_seq, &[], &mut subject, &cancelled).await.unwrap();
+
+    let body = chat_body(
+        "Acknowledging case A under quorum authority.",
+        &[(
+            "reconcile",
+            serde_json::json!({
+                "case_id": case_a.case_id,
+                "reason_refs": case_a.evidence_refs,
+                "remaining_impact": "still open at S0 and pre-S1 check",
+            }),
+        )],
+    );
+    record_result_with_response(
+        &store,
+        &mut subject,
+        "Acknowledging case A under quorum authority.",
+        &body,
+    );
+
+    let head_before = subject.head.clone();
+    authority.inject_ready.store(true, Ordering::Release);
+    let open = tokio_util::sync::CancellationToken::new();
+    let err = execute_step(target_seq, &[], &mut subject, &open)
+        .await
+        .expect_err("quorum-chosen prepared transition conflict must surface without conflicting retry");
+    assert!(
+        matches!(&err, ShenkoError::Conflict(msg) if msg.contains("predecessor/schema differs for reconciliation_cases")),
+        "must preserve the original apply_rows conflict instead of masking with reserved-position error: {err:?}"
+    );
+    assert_eq!(
+        authority.prepares.load(Ordering::Acquire),
+        1,
+        "must not submit a second conflicting proposal for an already-chosen quorum position"
+    );
+    assert_eq!(
+        authority.unmaterialized.load(Ordering::Acquire),
+        1,
+        "unmaterialized quorum grant must notify the authority provider for recovery"
+    );
+    assert!(
+        store.has_prepared_step_transition(&head_before).unwrap(),
+        "quorum-chosen prepared transition row must stay durable for recovery"
+    );
+    assert_eq!(
+        store.reconciliation_case(case_a.case_id).unwrap().unwrap().state,
+        ReconciliationState::Resolved
+    );
+}
