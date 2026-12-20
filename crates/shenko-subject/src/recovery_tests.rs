@@ -9707,13 +9707,19 @@ fn production_shape_history(
             &serde_json::json!({"v":1,"text":"生产系统事件：主体运行规则与角色定义".repeat(2)}),
         )
         .unwrap();
+    let mut pending_ops = shenko_types::store::WriteBatch::new();
     for call in 0..15 {
+        let op_id = EntityId::new();
+        pending_ops.operation_upserts.push(
+            fixture_operation_record(store, op_id, subject.head.committed_at).unwrap(),
+        );
         store
             .append_subject_raw_fact(
                 &subject.head,
                 EntityId::new(),
                 "tool_call",
                 &serde_json::json!({"v":1,"call_id":format!("ssh-{call}"),"tool":"ssh",
+                    "operation_id":op_id,
                     "args_ref":format!("ledger://call/ssh-{call}"),
                     "text":"ssh host deploy check ".repeat(70)}),
             )
@@ -9734,6 +9740,7 @@ fn production_shape_history(
             emoji_identity = Some((stored.event_id, u64::try_from(stored.seq).unwrap()));
         }
     }
+    store.commit(pending_ops).unwrap();
     // 714 committed entries carrying 89,515 estimated tokens before the retry
     // loop appends anything: the production window shape from item 309.
     for n in 0..341 {
@@ -10122,9 +10129,9 @@ async fn a_starved_capacity_refuses_exactly_as_production_reported_it() -> anyho
             shenko_compact_budget::BudgetConfig::default(),
         )))
         .unwrap();
-    // The production mandatory window: a system prefix, 15 unfinished call
-    // units and range pointers, about 53k tokens of material no strategy may
-    // compress.
+    // The production mandatory window: a system prefix, 15 actively pending
+    // call units and range pointers, about 53k tokens of material no strategy
+    // may compress.
     let history = shenko_context_policy::MemoryHistory::new();
     history.append(shenko_context_policy::ItemKind::System, "system prompt", 100);
     for call in 0..15 {
@@ -10133,7 +10140,7 @@ async fn a_starved_capacity_refuses_exactly_as_production_reported_it() -> anyho
                 call_id: format!("ssh-{call}"),
                 tool: "ssh".into(),
                 args_ref: format!("ledger://call/ssh-{call}"),
-                status: shenko_context_policy::CallStatus::Unknown,
+                status: shenko_context_policy::CallStatus::Pending,
             },
             "ssh host deploy".repeat(350),
             3_500,

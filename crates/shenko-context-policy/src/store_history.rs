@@ -77,11 +77,10 @@ struct ProjectionIndex {
     by_binding: HashMap<String, Vec<u64>>,
     /// Every call/result seq per call identity, ascending.
     by_call: HashMap<String, Vec<u64>>,
-    first_call: HashMap<String, u64>,
     /// Disjoint seq components (start -> end) of the multi-event call units
-    /// through `leaf`: a call and its last result plus everything between,
-    /// merged with every overlapping unit, exactly as `units` partitions.
+    /// through `leaf`, matching `history::units` exactly.
     spans: BTreeMap<u64, u64>,
+    spans_dirty: bool,
     /// Identities whose status was refreshed since the last restore check.
     touched: HashSet<String>,
     restore: Option<RestoreState>,
@@ -101,42 +100,39 @@ struct RestoreState {
 }
 
 impl ProjectionIndex {
-    /// Record one call/result occurrence. Occurrences arrive in seq order,
-    /// so a result always extends its identity's unit to the latest result.
+    /// Record one call/result occurrence.
     fn index_occurrence(&mut self, item: &HistoryItem) {
         let seq = item.at.seq;
         match &item.kind {
-            ItemKind::ToolCall { call_id, .. } => {
-                self.first_call.entry(call_id.clone()).or_insert(seq);
+            ItemKind::ToolCall { call_id, .. } | ItemKind::ToolResult { call_id, .. } => {
                 self.by_call.entry(call_id.clone()).or_default().push(seq);
-            }
-            ItemKind::ToolResult { call_id, .. } => {
-                if let Some(first) = self.first_call.get(call_id).copied().filter(|first| *first < seq) {
-                    self.insert_span(first, seq);
-                }
-                self.by_call.entry(call_id.clone()).or_default().push(seq);
+                self.spans_dirty = true;
             }
             _ => {}
         }
     }
 
-    fn insert_span(&mut self, from: u64, to: u64) {
-        let (mut start, mut end) = (from, to);
-        let overlapping: Vec<u64> = self.spans.range(..=to).rev()
-            .take_while(|(_, span_end)| **span_end >= from).map(|(span_start, _)| *span_start).collect();
-        for key in overlapping {
-            if let Some(span_end) = self.spans.remove(&key) {
-                start = start.min(key);
-                end = end.max(span_end);
+    fn ensure_spans(&mut self) {
+        if !self.spans_dirty && self.touched.is_empty() {
+            return;
+        }
+        self.spans.clear();
+        let items: Vec<HistoryItem> = self.calls.values().map(|call| call.item.clone()).collect();
+        for unit in crate::history::units(&items) {
+            let first = items[unit.start].at.seq;
+            let last = items[unit.end - 1].at.seq;
+            if first < last {
+                self.spans.insert(first, last);
             }
         }
-        self.spans.insert(start, end);
+        self.spans_dirty = false;
     }
 
     /// Restore spans through `index.leaf`, reusing the previous comparison
     /// against the same committed window: only refreshed identities and
     /// occurrences after the previous boundary are compared again.
     fn restore_spans(&mut self, through: u64, baseline: CallBaseline<'_>) -> Vec<(u64, u64)> {
+        self.ensure_spans();
         let states = baseline.states();
         let key = (baseline.window(), baseline.generation(), states.len());
         let changed = match self.restore.take() {
@@ -163,16 +159,22 @@ impl ProjectionIndex {
         let mut spans = BTreeSet::new();
         for id in &changed {
             for seq in self.by_call.get(id).into_iter().flatten().take_while(|seq| **seq <= through) {
-                spans.insert(self.span_of(*seq));
+                spans.insert(self.span_of_current(*seq));
             }
         }
         self.restore = Some(RestoreState { window: key, through, changed });
         spans.into_iter().collect()
     }
 
-    fn span_of(&self, seq: u64) -> (u64, u64) {
+    fn span_of_current(&self, seq: u64) -> (u64, u64) {
         self.spans.range(..=seq).next_back().filter(|(_, end)| **end >= seq)
             .map_or((seq, seq), |(start, end)| (*start, *end))
+    }
+
+    #[cfg(test)]
+    fn span_of(&mut self, seq: u64) -> (u64, u64) {
+        self.ensure_spans();
+        self.span_of_current(seq)
     }
 
     fn requires_restore(&mut self, call_id: &str, through: u64, baseline: &crate::history::CallStates) -> bool {
@@ -252,12 +254,14 @@ impl StoreHistory {
             let sequences = index.by_binding.get(&binding).cloned().unwrap_or_default();
             for seq in sequences {
                 if let Some(call) = index.calls.get_mut(&seq) {
-                    let current = self.call_status(call.scope, &call.payload)?;
+                    let (current, op_id) = self.call_status(call.scope, &call.payload)?;
+                    call.item.operation_id = op_id;
                     match &mut call.item.kind {
                         ItemKind::ToolCall { call_id, status, .. } | ItemKind::ToolResult { call_id, status } => {
                             *status = current;
                             let call_id = call_id.clone();
                             index.touched.insert(call_id);
+                            index.spans_dirty = true;
                         }
                         _ => {}
                     }
@@ -304,7 +308,14 @@ impl StoreHistory {
     }
 
 
-    fn call_status(&self, scope: EntityId, payload: &Payload) -> Result<CallStatus, StorageError> {
+    fn call_status(&self, scope: EntityId, payload: &Payload) -> Result<(CallStatus, Option<String>), StorageError> {
+        let op_id_of = |facts: &shenko_store::intents::SubjectCallEvidence| {
+            facts
+                .operation
+                .as_ref()
+                .map(|op| op.operation_id.to_string())
+                .or_else(|| payload.operation_id.clone())
+        };
         if let Some(exchange) = &payload.native_exchange {
             // S1 同事务生成的决定回执有独立身份。分支视图在 fork 处截断。
             let id = EntityId::derived("shenko.native-decision-result.v1", exchange.action_id.0.as_bytes());
@@ -313,23 +324,38 @@ impl StoreHistory {
                 if receipt.session_id == scope && receipt.event_type == "tool_result" && result.native_exchange.as_ref() == Some(exchange)
                     && result.call_id == payload.call_id && result.tool == payload.tool && result.intent_id == payload.intent_id
                     && let (Some(evidence), Some(failed)) = (result.evidence, result.is_error) {
-                    if matches!(evidence["status"].as_str(), Some("unknown" | "blocked")) { return Ok(CallStatus::Unknown); }
-                    return Ok(CallStatus::Executed { ok: !failed });
+                    if matches!(evidence["status"].as_str(), Some("blocked" | "undelivered")) {
+                        return Ok((CallStatus::Executed { ok: false }, None));
+                    }
+                    if evidence["status"].as_str() == Some("unknown") {
+                        if let Some(id) = payload.intent_id.as_deref().and_then(|s| s.parse::<EntityId>().ok())
+                            && let Some(facts) = self.store.subject_call_evidence(self.session_id, id).map_err(storage)?
+                        {
+                            return Ok((subject_status(id, &facts), op_id_of(&facts)));
+                        }
+                        return Ok((CallStatus::Unknown, payload.operation_id.clone()));
+                    }
+                    return Ok((CallStatus::Executed { ok: !failed }, None));
                 }
             }
         }
         Ok(match payload.intent_id.as_deref() {
             Some(id) => match id.parse::<EntityId>() {
-                Ok(id) => self.store.subject_call_evidence(scope, id).map_err(storage)?
-                    .map_or(CallStatus::Unknown, |facts| subject_status(id, &facts)),
-                Err(_) => CallStatus::Unknown,
+                Ok(id) => self.store.subject_call_evidence(self.session_id, id).map_err(storage)?
+                    .map_or_else(
+                        || (CallStatus::Unknown, payload.operation_id.clone()),
+                        |facts| (subject_status(id, &facts), op_id_of(&facts)),
+                    ),
+                Err(_) => (CallStatus::Unknown, payload.operation_id.clone()),
             },
             None => match payload.operation_id.as_deref() {
-                None => CallStatus::Unknown,
+                None => (CallStatus::Unknown, None),
                 Some(id) => match id.parse::<EntityId>().ok().map(|id| self.store.get_operation(id)) {
-                    Some(Ok(Some(op))) => CallStatus::from_operation(op.state, op.outcome,
-                        op.outcome_conflict, op.effect_status),
-                    _ => CallStatus::Unknown,
+                    Some(Ok(Some(op))) => (
+                        CallStatus::from_operation(op.state, op.outcome, op.outcome_conflict, op.effect_status),
+                        Some(op.operation_id.to_string()),
+                    ),
+                    _ => (CallStatus::Unknown, Some(id.to_owned())),
                 },
             },
         })
@@ -344,6 +370,7 @@ impl StoreHistory {
             return Ok(HistoryItem {
                 native_tool: None,
                 assistant_request: None,
+                operation_id: None,
                 at: ItemRef { seq, event_id: event.event_id },
                 kind: ItemKind::Other { event_type: event.event_type, role: event.role },
                 text,
@@ -356,14 +383,14 @@ impl StoreHistory {
         // raw data verbatim under a versioned Other kind.
         if let Some(v) = payload.v.filter(|v| *v > PAYLOAD_VERSION) {
             return Ok(HistoryItem {
-                native_tool: None, assistant_request: None,
+                native_tool: None, assistant_request: None, operation_id: None,
                 at: ItemRef { seq, event_id: event.event_id },
                 kind: ItemKind::Other { event_type: format!("{}@v{v}", event.event_type), role: event.role },
                 tokens: (self.count)(&event.data),
                 text: event.data,
             });
         }
-        let call_status = self.call_status(event.session_id, &payload)?;
+        let (call_status, operation_id) = self.call_status(event.session_id, &payload)?;
         let native_tool = if let Some(exchange) = payload.native_exchange {
             let id = payload.call_id.as_deref().ok_or_else(|| storage("native call lacks provider id"))?;
             let name = payload.tool.as_deref().ok_or_else(|| storage("native call lacks tool name"))?;
@@ -393,6 +420,9 @@ impl StoreHistory {
             ("tool_result", Some(call_id)) => ItemKind::ToolResult { call_id, status: call_status },
             (other, _) => ItemKind::Other { event_type: other.to_owned(), role: event.role },
         };
+        let operation_id = matches!(kind, ItemKind::ToolCall { .. } | ItemKind::ToolResult { .. })
+            .then_some(operation_id)
+            .flatten();
         let text = match (&kind, &native_tool, payload.evidence) {
             (ItemKind::Other { .. }, _, _) => event.data,
             (ItemKind::ToolResult { .. }, Some(_), Some(receipt)) => receipt.to_string(),
@@ -409,7 +439,7 @@ impl StoreHistory {
         };
         let tokens = (self.count)(&text);
         Ok(HistoryItem {
-            native_tool, assistant_request,
+            native_tool, assistant_request, operation_id,
             at: ItemRef { seq, event_id: event.event_id },
             kind,
             text,
@@ -455,17 +485,99 @@ fn subject_status(id: EntityId, facts: &shenko_store::intents::SubjectCallEviden
     if facts.kind == "publication" && facts.dispatch_state == "blocked" {
         return CallStatus::Executed { ok: false };
     }
-    if matches!(facts.dispatch_state.as_str(), "unknown" | "blocked") {
-        return CallStatus::Unknown;
+    // An ancestor branch's `ready` publication that never armed will never be
+    // armed after a fork (`ready_publications` and `publication_admission`
+    // intentionally exclude non-active branches).
+    if facts.kind == "publication"
+        && !facts.in_active_branch
+        && facts.dispatch_state == "ready"
+        && facts.operation.is_none()
+        && !facts.has_any_operation
+    {
+        return CallStatus::Executed { ok: false };
     }
+    // Isolated/failed or unbound local memory intents have no external effect
+    // uncertainty: deterministic failure rather than Unknown.
     if facts.kind == "memory" {
+        if facts.dispatch_state == "blocked" || facts.memory_state.as_deref() == Some("failed") {
+            return CallStatus::Executed { ok: false };
+        }
         return match (facts.dispatch_state.as_str(), facts.memory_state.as_deref()) {
             ("settled", Some("committed")) => CallStatus::Executed { ok: true },
             (_, Some("accepted")) => CallStatus::Pending,
             _ => CallStatus::Unknown,
         };
     }
+    // Deterministic local non-delivery (`DialogueOutcome::Late`) and unbound
+    // capability refusals (`blocked` policy/dialogue) carry no external
+    // side-effect uncertainty; historical pre-dispatch-ledger rows stay Unknown.
+    if facts.operation.is_none() && !facts.has_any_operation {
+        let is_historical = facts.result_ref.as_deref().is_some_and(|r| {
+            r.starts_with("pre-dispatch-ledger:") || r.starts_with("imported:")
+        });
+        if !is_historical {
+            if facts.kind == "policy" && facts.dispatch_state == "blocked" {
+                return CallStatus::Executed { ok: false };
+            }
+            if facts.kind == "dialogue"
+                && (matches!(facts.dispatch_state.as_str(), "blocked" | "undelivered")
+                    || (facts.dispatch_state == "unknown"
+                        && facts.contract == shenko_store::child::CHILD_DIALOGUE_CONTRACT))
+            {
+                return CallStatus::Executed { ok: false };
+            }
+        }
+    }
+    // X11: an explicitly acknowledged unknown external effect exits mandatory
+    // retention as `AcknowledgedUnknown` without rewriting `OperationRecord`.
+    // If definite E1 evidence later resolves the operation, fall through so
+    // the window ledger observes the transition and rehydrates.
+    if facts.dispatch_state == "acknowledged" {
+        if let Some(operation) = &facts.operation
+            && operation.task_id == id
+        {
+            let op_status = CallStatus::from_operation(
+                operation.state,
+                operation.outcome,
+                operation.outcome_conflict,
+                operation.effect_status,
+            );
+            if op_status == CallStatus::Unknown
+                && facts.latest_reconciliation_state.as_deref() == Some("acknowledged_unknown")
+            {
+                return CallStatus::AcknowledgedUnknown;
+            }
+        } else {
+            return CallStatus::Unknown;
+        }
+    }
+    // Ancestor-branch publications stay immutable after a fork; when their
+    // armed operation already reached a resolved E1 outcome, project that
+    // terminal status directly instead of leaving them Pending or Unknown.
+    if facts.kind == "publication"
+        && !facts.in_active_branch
+        && let Some(operation) = &facts.operation
+        && operation.task_id == id
+    {
+        let op_status = CallStatus::from_operation(
+            operation.state,
+            operation.outcome,
+            operation.outcome_conflict,
+            operation.effect_status,
+        );
+        if op_status.is_resolved() {
+            return op_status;
+        }
+    }
+    if matches!(facts.dispatch_state.as_str(), "unknown" | "blocked") {
+        return CallStatus::Unknown;
+    }
     let Some(operation) = &facts.operation else {
+        // Cancelled before arming: `abort_request` is committed and no
+        // operation was ever armed, so the task is deterministically cancelled.
+        if facts.task_aborted && !facts.has_any_operation {
+            return CallStatus::Cancelled;
+        }
         return if facts.task_state.is_some() { CallStatus::Pending } else { CallStatus::Unknown };
     };
     if operation.task_id != id {
@@ -1587,7 +1699,8 @@ mod projection_index_tests {
         // calls, duplicate identities, interleaved units, late results and
         // status refreshes of earlier occurrences, compared at every step.
         let statuses = [CallStatus::Pending, CallStatus::Executed { ok: true },
-            CallStatus::Executed { ok: false }, CallStatus::Cancelled, CallStatus::Unknown];
+            CallStatus::Executed { ok: false }, CallStatus::Cancelled, CallStatus::Unknown,
+            CallStatus::AcknowledgedUnknown];
         let mut seed = 0x2545_f491_u64;
         let mut next = |bound: u64| {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
@@ -1600,25 +1713,26 @@ mod projection_index_tests {
             // Mostly settled facts, so a missed refresh or a missed later
             // occurrence changes the answer instead of hiding in an
             // unresolved unit.
-            let status = if next(10) == 0 { statuses[next(5) as usize] } else { CallStatus::Executed { ok: true } };
+            let status = if next(10) == 0 { statuses[next(6) as usize] } else { CallStatus::Executed { ok: true } };
             let call_id = format!("call-{}", next(60));
             let kind = if next(2) == 0 {
                 ItemKind::ToolCall { call_id, tool: "fixture".into(), args_ref: "args".into(), status }
             } else {
                 ItemKind::ToolResult { call_id, status }
             };
-            let item = HistoryItem { native_tool: None, assistant_request: None,
+            let item = HistoryItem { native_tool: None, assistant_request: None, operation_id: None,
                 at: ItemRef { seq, event_id: EntityId::new() }, kind, text: String::new(), tokens: 0 };
             index.index_occurrence(&item);
             index.calls.insert(seq, IndexedCall { scope: window, payload: Payload::default(), item: item.clone() });
             index.leaf = Some(seq);
             items.push(item);
             if next(4) == 0 {
-                let (target, refreshed) = (next(seq + 1), statuses[next(5) as usize]);
+                let (target, refreshed) = (next(seq + 1), statuses[next(6) as usize]);
                 for kind in [&mut index.calls.get_mut(&target).unwrap().item.kind, &mut items[target as usize].kind] {
                     if let ItemKind::ToolCall { call_id, status, .. } | ItemKind::ToolResult { call_id, status } = kind {
                         *status = refreshed;
                         index.touched.insert(call_id.clone());
+                        index.spans_dirty = true;
                     }
                 }
             }

@@ -9,9 +9,10 @@ use std::sync::Arc;
 
 use cordis_core::{Context, InjectSpec, Plugin, PreparedChange, Service};
 use shenko_context_policy::{
-    Availability, CONTRACT_VERSION, ContextInput, ContextPolicy, CostReport, ItemKind, ModelCaps,
-    PolicyError, PolicyManifest, PolicyRegistry, PreparedWindow, TriggerInput, WindowEntry,
-    estimate_tokens, install_on, unit_is_unfinished, units, unresolved_calls,
+    Availability, CONTRACT_VERSION, ContextInput, ContextPolicy, CostReport, HistoryItem,
+    ItemKind, ModelCaps, PolicyError, PolicyManifest, PolicyRegistry, PreparedWindow, TriggerInput,
+    WindowEntry, estimate_tokens, install_on, unit_is_unfinished, units,
+    unknown_call_pointer_suffix, unresolved_calls,
 };
 
 pub const POLICY_ID: &str = "budget-compact";
@@ -77,10 +78,17 @@ impl BudgetCompact {
     }
 }
 
-fn pointer(from: u64, to: u64) -> WindowEntry {
-    let note = format!(
-        "[history seq {from}..={to} is outside this window; raw events stay readable by seq or event id through the history tools]"
-    );
+fn pointer(slice: &[HistoryItem]) -> WindowEntry {
+    let from = slice.first().map_or(0, |item| item.at.seq);
+    let to = slice.last().map_or(from, |item| item.at.seq);
+    let note = match unknown_call_pointer_suffix(slice) {
+        Some(suffix) => format!(
+            "[history seq {from}..={to} is outside this window{suffix}; raw events stay readable by seq or event id through the history tools]"
+        ),
+        None => format!(
+            "[history seq {from}..={to} is outside this window; raw events stay readable by seq or event id through the history tools]"
+        ),
+    };
     let tokens = estimate_tokens(&note);
     WindowEntry::Pointer { from, to, note, tokens }
 }
@@ -128,10 +136,10 @@ impl ContextPolicy for BudgetCompact {
                 }
                 at += 1;
             } else {
-                let first = items[units[at].start].at.seq;
+                let start = units[at].start;
                 while at < units.len() && !mandatory[at] { at += 1; }
-                let last = items[units[at - 1].end - 1].at.seq;
-                mandatory_cost = mandatory_cost.saturating_add(pointer(first, last).tokens());
+                let end = units[at - 1].end;
+                mandatory_cost = mandatory_cost.saturating_add(pointer(&items[start..end]).tokens());
             }
         }
         let tail_budget = ((input.caps.max_context as f32 * self.config.recent_ratio) as u32)
@@ -154,21 +162,20 @@ impl ContextPolicy for BudgetCompact {
             );
         };
         let mut entries = Vec::new();
-        let mut dropped: Option<(u64, u64)> = None;
+        let mut dropped: Option<(usize, usize)> = None;
         for (index, unit) in units.iter().enumerate() {
             let keep = mandatory[index] || index >= tail_start;
             if keep {
-                if let Some((from, to)) = dropped.take() {
-                    entries.push(pointer(from, to));
+                if let Some((start, end)) = dropped.take() {
+                    entries.push(pointer(&items[start..end]));
                 }
                 verbatim(&mut entries, unit.clone());
             } else {
-                let (first, last) = (items[unit.start].at.seq, items[unit.end - 1].at.seq);
-                dropped = Some(dropped.map_or((first, last), |(from, _)| (from, last)));
+                dropped = Some(dropped.map_or((unit.start, unit.end), |(start, _)| (start, unit.end)));
             }
         }
-        if let Some((from, to)) = dropped {
-            entries.push(pointer(from, to));
+        if let Some((start, end)) = dropped {
+            entries.push(pointer(&items[start..end]));
         }
         if !entries.iter().any(|e| matches!(e, WindowEntry::Pointer { .. })) {
             return Err(PolicyError::NoReduction);

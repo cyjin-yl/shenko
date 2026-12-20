@@ -1385,7 +1385,7 @@ fn project_payload(
                 }
                 match &item.kind {
                     ItemKind::ToolCall { call_id, status, .. } | ItemKind::ToolResult { call_id, status }
-                        if !status.is_resolved() => { unfinished.insert(call_id.clone()); }
+                        if status.is_unfinished() => { unfinished.insert(call_id.clone()); }
                     _ => {}
                 }
                 if let Some(batch) = native_messages.take(index) {

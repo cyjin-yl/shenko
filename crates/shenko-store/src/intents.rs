@@ -157,9 +157,15 @@ pub struct CommittedIntent {
 #[derive(Debug)]
 pub struct SubjectCallEvidence {
     pub kind: String,
+    pub contract: String,
     pub dispatch_state: String,
+    pub result_ref: Option<String>,
     pub task_state: Option<String>,
     pub task_revision: Option<u64>,
+    pub task_aborted: bool,
+    pub has_any_operation: bool,
+    pub in_active_branch: bool,
+    pub latest_reconciliation_state: Option<String>,
     pub memory_state: Option<String>,
     pub operation: Option<shenko_types::operation::OperationRecord>,
     pub task_result: Option<TaskResult>,
@@ -173,29 +179,87 @@ impl Store {
     ) -> Result<Option<SubjectCallEvidence>, shenko_types::error::ShenkoError> {
         let conn = self.ledger.conn.lock();
         let row = conn.query_row(
-            "SELECT i.kind, i.state, json_extract(t.data,'$.state.status'),
-                    json_extract(t.data,'$.task_revision'), m.state, o.data, r.data
+            "SELECT i.kind, i.contract, i.state, i.result_ref,
+                    s.branch_id, s.step_no,
+                    (h.branch_id = s.branch_id),
+                    json_extract(t.data,'$.state.status'),
+                    json_extract(t.data,'$.task_revision'),
+                    (json_extract(t.data,'$.abort_request') IS NOT NULL),
+                    EXISTS(
+                        SELECT 1 FROM operations o2
+                        WHERE o2.operation_id = i.intent_id
+                           OR json_extract(o2.data,'$.task_id') = i.intent_id
+                    ),
+                    (SELECT rc.state FROM reconciliation_cases rc
+                     WHERE rc.operation_id = o.operation_id
+                     ORDER BY rc.created_commit_seq DESC, rc.rowid DESC LIMIT 1),
+                    m.state, o.data, r.data
              FROM subject_intents i
              JOIN subject_steps s ON s.step_id=i.step_id
+             LEFT JOIN subject_branch_heads h ON h.agent_id=i.agent_id
              LEFT JOIN tasks t ON t.task_id=i.intent_id
              LEFT JOIN memory_intents m ON m.intent_id=i.intent_id
              LEFT JOIN operations o ON o.operation_id=CASE WHEN i.kind='publication'
                  THEN i.intent_id ELSE json_extract(t.data,'$.memos.native_operation_id') END
              LEFT JOIN task_results r ON r.task_id=i.intent_id AND r.kind='native_child'
-             WHERE i.intent_id=?1 AND s.branch_id=?2",
-            params![call_id.to_string(), scope_id.to_string()],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?, row.get::<_, Option<u64>>(3)?,
-                row.get::<_, Option<String>>(4)?, row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<String>>(6)?)),
+             WHERE i.intent_id=?1",
+            params![call_id.to_string()],
+            |row| Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, Option<bool>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<u64>>(8)?,
+                row.get::<_, Option<bool>>(9)?,
+                row.get::<_, bool>(10)?,
+                row.get::<_, Option<String>>(11)?,
+                row.get::<_, Option<String>>(12)?,
+                row.get::<_, Option<String>>(13)?,
+                row.get::<_, Option<String>>(14)?,
+            )),
         ).optional().map_err(crate::store::storage_error)?;
-        row.map(|(kind, dispatch_state, task_state, task_revision, memory_state, operation, result)| {
-            Ok(SubjectCallEvidence {
-                kind, dispatch_state, task_state, task_revision, memory_state,
-                operation: operation.map(|data| serde_json::from_str(&data)).transpose()?,
-                task_result: result.map(|data| serde_json::from_str(&data)).transpose()?,
-            })
-        }).transpose()
+        let Some((
+            kind, contract, dispatch_state, result_ref,
+            step_branch_id, step_no, in_active_branch,
+            task_state, task_revision, task_aborted, has_any_operation,
+            latest_reconciliation_state, memory_state, operation, result,
+        )) = row else {
+            return Ok(None);
+        };
+        let step_branch_id: EntityId = step_branch_id.parse().map_err(crate::store::storage_error)?;
+        let step_no = u64::try_from(step_no).map_err(crate::store::storage_error)?;
+        let visible = if step_branch_id == scope_id {
+            true
+        } else {
+            crate::subject_branches::branch_lineage(&conn, scope_id)?
+                .into_iter()
+                .any(|segment| {
+                    segment.branch_id == step_branch_id
+                        && segment.max_step_no.is_none_or(|max| step_no <= max)
+                })
+        };
+        if !visible {
+            return Ok(None);
+        }
+        Ok(Some(SubjectCallEvidence {
+            kind,
+            contract,
+            dispatch_state,
+            result_ref,
+            task_state,
+            task_revision,
+            task_aborted: task_aborted.unwrap_or(false),
+            has_any_operation,
+            in_active_branch: in_active_branch.unwrap_or(true),
+            latest_reconciliation_state,
+            memory_state,
+            operation: operation.map(|data| serde_json::from_str(&data)).transpose()?,
+            task_result: result.map(|data| serde_json::from_str(&data)).transpose()?,
+        }))
     }
 
     /// Same SQL transaction as decision, dispositions, head and successor.
@@ -365,10 +429,11 @@ impl Store {
                     }
                     DialogueOutcome::Late(reason) => {
                         // The endpoint is gone or was cancelled. The message
-                        // stays a durable fact with an honest outcome; it is
-                        // never delivered to a newer authority.
+                        // stays a durable fact with an honest deterministic
+                        // non-delivery outcome; it is never delivered to a
+                        // newer authority and has no external effect uncertainty.
                         tx.execute(
-                            "UPDATE subject_intents SET state='unknown',result_ref=?2 \
+                            "UPDATE subject_intents SET state='undelivered',result_ref=?2 \
                              WHERE intent_id=?1",
                             params![intent.intent_id.to_string(), reason],
                         )
@@ -504,11 +569,10 @@ impl Store {
         }
         if !historical {
             // An intent whose capability is not installed is not SILENTLY
-            // refused: the state keeps its established meaning (nothing was
-            // dispatched, so the effect is unknown and the context policy
-            // surfaces it), while the reason now says plainly that the
-            // capability is missing and that the subject may install it or
-            // carry the intent forward (G57).
+            // refused: nothing was dispatched (deterministic non-execution,
+            // zero external side-effect uncertainty), while `state='blocked'`
+            // keeps it listed in `unbound_subject_intents` so the subject sees
+            // what is missing and may install it or carry the intent forward (G57).
             tx.execute("UPDATE subject_intents SET state='blocked',result_ref='capability not installed: this installation has no dispatcher for the frozen contract; the subject may install it or carry the intent forward' WHERE step_id=?1 AND ((kind IN ('dialogue','policy') AND contract NOT IN (?2,?3,?4,?5,?6)) OR (kind='memory' AND json_extract(payload,'$.kind')!='save'))",params![step.step_id.to_string(),crate::semantic_wait::SEMANTIC_WAIT_CONTRACT,crate::child::CHILD_DIALOGUE_CONTRACT,crate::subject_state::OBLIGATION_TERMINAL_CONTRACT,crate::channel::PARTICIPATION_CONTRACT,RESOURCE_SHARE_CONTRACT]).map_err(|e|ShenkoError::storage(e.to_string()))?;
         }
         // The subject's explicit acceptance of an unknown external effect is
