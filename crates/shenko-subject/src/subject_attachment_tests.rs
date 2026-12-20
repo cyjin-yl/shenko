@@ -309,6 +309,61 @@ fn subject_attachment_unknown_nonvision_unvalidated_and_other_ingress_stay_text(
     );
 }
 
+#[tokio::test]
+async fn remote_profile_does_not_inherit_local_limits_or_receive_originals() -> anyhow::Result<()> {
+    use shenko_broker::{ProbeScope, compat::OpenAiCompletionsCompat, local_provider::LocalModelProvider};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    if std::env::var_os("SHENKO_TEST_PROFILE_ISOLATED").is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("SHENKO_TEST_PROFILE_ISOLATED", "1")
+            .env("SHENKO_LOCAL_MODEL_URL", "http://127.0.0.1:1")
+            .env("SHENKO_LOCAL_MODEL", "shared-name")
+            .env("SHENKO_LOCAL_MODEL_MAX_CONTEXT_TOKENS", "220000")
+            .env("SHENKO_LOCAL_MODEL_VISION_PATCH_PX", "14")
+            .env("SHENKO_LOCAL_MODEL_VISION_MAX_IMAGE_CONTEXT", "65536")
+            .status()?;
+        anyhow::ensure!(status.success(), "isolated profile test failed");
+        return Ok(());
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let provider = LocalModelProvider::new(format!("http://{}", listener.local_addr()?), "shared-name".into())
+        .with_compat(OpenAiCompletionsCompat::vllm());
+    let (broker, handle) = Broker::with_local_provider(provider, 1)?;
+    let server = tokio::spawn(async move {
+        let (mut probe, _) = listener.accept().await?;
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") { headers.push(probe.read_u8().await?); }
+        assert!(headers.starts_with(b"GET /v1/models "));
+        let body = r#"{"data":[{"id":"shared-name","max_model_len":262144}]}"#;
+        probe.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await?;
+        let (mut request, _) = listener.accept().await?;
+        let wire = super::request_recovery_tests::read_wire(&mut request).await;
+        let body = super::chat_body("ok", &[]);
+        request.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await?;
+        anyhow::Ok(wire)
+    });
+    let caps = handle.probe_binding(ProbeScope::ModelMetadata).await?.capabilities.unwrap();
+    assert!(matches!(caps.binding, ProviderBinding::Profile { .. }));
+    assert_eq!(caps.max_context_tokens, Some(262_144));
+    assert_eq!(caps.vision, None);
+    let worker = tokio::spawn(broker.run());
+    let (_dir, store, agent) = fixture();
+    let original = png_bytes();
+    let attachment = store.seal_web_attachment(&original, "local.png", "image/png")?;
+    let mut event = message("attachment description");
+    event.payload["attachment_refs"] = serde_json::json!([attachment]);
+    admit_web_event(&store, agent, "remote-profile", &event);
+    let mut subject = state(store, agent)?.with_broker(handle).with_model_capabilities(Some(caps));
+    super::execute_step(1, &[event], &mut subject, &tokio_util::sync::CancellationToken::new()).await?;
+    let wire = server.await??.to_string();
+    assert!(wire.contains("attachment description") && wire.contains("local.png"));
+    assert!(!wire.contains("image_url") && !wire.contains(&base64::engine::general_purpose::STANDARD.encode(original)));
+    worker.abort();
+    Ok(())
+}
+
 #[test]
 fn subject_attachment_image_budget_and_exact_provider_binding_reject_before_seal() {
     let (_dir, store, agent) = fixture();
