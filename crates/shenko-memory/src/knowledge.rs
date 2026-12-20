@@ -815,10 +815,18 @@ mod tests {
             let outside = root.join("outside-target");
             std::fs::create_dir_all(&outside)?;
             std::os::unix::fs::symlink(&outside, git.root.join("objects"))?;
+            let digest = shenko_types::object::Digest::blake3(b"attachment");
             let object = shenko_types::object::ObjectRef {
-                digest: shenko_types::object::Digest::blake3(b"attachment"),
+                digest: digest.clone(),
                 bytes: 10,
+                media_type: "application/octet-stream".to_string(),
                 store_namespace: "cas".to_string(),
+                locator: String::new(),
+                codec: shenko_types::object::SchemaRef {
+                    name: "raw".to_string(),
+                    major: 1,
+                    digest,
+                },
             };
             assert!(
                 git.record_pointer(&object, None).is_err(),
