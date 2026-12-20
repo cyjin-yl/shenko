@@ -33,6 +33,17 @@ impl RuntimeConsumers {
         agent: shenko_types::ids::EntityId, live: &shenko_ui::ws::LiveStatus,
         gate: &mut ModelGate, cancel: &CancellationToken,
     ) -> Result<()> {
+        // Deterministic E1 re-evaluation of historical QQ Official HTTP 400
+        // unknown receipts requires no model inference or model-health gate.
+        // Run it before waiting on `gate` so degraded/no-model startups still
+        // settle historical E1 receipts and reconciliation cases immediately.
+        {
+            let store = Arc::clone(store);
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::runtime_publications::reconcile_qq_official_unknown_receipts(&store)
+            })
+            .await??;
+        }
         loop {
             gate.wait_until_eligible(store, agent, live, cancel).await?;
             if cancel.is_cancelled() { return Ok(()); }
@@ -41,7 +52,7 @@ impl RuntimeConsumers {
             let result = tokio::task::spawn_blocking(move || -> Result<()> {
                 store.start_subject_dispatcher()?;
                 store.settle_subject_memory()?;
-                store.reconcile_subject_publications()?;
+                crate::runtime_publications::settle_reconciled_publications(&store)?;
                 native.recover()?;
                 Ok(())
             }).await?;

@@ -492,6 +492,9 @@ impl Store {
                      LEFT JOIN message_filter_events f ON f.event_id=i.event_id AND f.agent_id=i.agent_id
                      WHERE i.agent_id=?1 AND i.kind IN ('message','media_priority') AND i.consumed=0
                        AND (f.event_id IS NULL OR f.reevaluate=1)
+                       AND NOT EXISTS (SELECT 1 FROM inbox_unwired_channel_archives u
+                                       WHERE u.agent_id=i.agent_id AND u.event_id=i.event_id
+                                         AND u.state='archived')
                        AND NOT EXISTS (SELECT 1 FROM web_input_withdrawals w
                                        WHERE w.agent_id=i.agent_id AND w.event_id=i.event_id
                                          AND w.result='\"withdrawn_before_presentation\"')
