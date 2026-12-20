@@ -74,7 +74,7 @@ pub mod cognitive_root;
 pub mod reconcile;
 /// Cognitive atoms: content registration, attitudes, reason pointers.
 pub use reconcile::{ReconciliationDocketEntry, REASON_EFFECT_UNKNOWN};pub use subject_request::{
-    SubjectRequestAttempt, SubjectRequestState, SubjectRequestTerminal,
+    RejectedInputConstraint, SubjectRequestAttempt, SubjectRequestState, SubjectRequestTerminal,
 };
 pub mod output_parts;
 pub mod config;
