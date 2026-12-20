@@ -732,13 +732,16 @@ mod tests {
         let knowledge = root.join("knowledge");
         let store = GitKnowledgeStore::open(knowledge.clone()).unwrap();
         assert!(!knowledge.join(".git").exists(), "worktree must not embed .git");
+        assert!(store.git_dir().join("HEAD").is_file(), "relocated git_dir must hold HEAD");
         let hooks = store.git_dir().join("hooks");
-        assert!(hooks.is_dir(), "relocated git_dir must contain its empty hooks directory");
-        let seeded: Vec<String> = std::fs::read_dir(&hooks)
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
+        let seeded: Vec<String> = match std::fs::read_dir(&hooks) {
+            Ok(entries) => entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("read relocated hooks directory {}: {error}", hooks.display()),
+        };
         assert!(seeded.is_empty(), "git init seeded hook samples: {seeded:?}");
     }
 

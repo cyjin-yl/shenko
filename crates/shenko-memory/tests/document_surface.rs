@@ -565,7 +565,7 @@ fn move_split_retire_and_refused_destinations_keep_one_identity() -> Result<()> 
     let head_before_noop = fixture.head()?;
     let commits_before_noop = fixture.commit_count()?;
     let unchanged_text = std::str::from_utf8(&part_one.body)?.to_string();
-    fixture.publish_change("update", vec![Fixture::content("archive/a-part-1.md", &unchanged_text)])?;
+    fixture.publish_change("revise", vec![Fixture::content("archive/a-part-1.md", &unchanged_text)])?;
     assert_eq!(fixture.head()?, head_before_noop, "no-op publish must keep HEAD");
     assert_eq!(fixture.commit_count()?, commits_before_noop, "no-op publish must not add a commit");
     assert_eq!(fixture.documents.revisions(part_one.record.document_id)?.len(), 1);
