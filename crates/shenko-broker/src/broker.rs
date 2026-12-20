@@ -1277,22 +1277,32 @@ impl Broker {
         original: &ProviderBinding,
         domain_id: &str,
     ) -> Vec<Arc<dyn ProviderRuntime>> {
+        let same_domain = |runtime: &Arc<dyn ProviderRuntime>| {
+            self.domains
+                .resolve(runtime.profile())
+                .is_ok_and(|resolved| resolved.identity().domain_id == domain_id)
+        };
         let mut by_origin: std::collections::BTreeMap<String, Arc<dyn ProviderRuntime>> =
             std::collections::BTreeMap::new();
-        if let Some(direct) = self.registry.runtime_for(original).or_else(|| {
-            self.registry
-                .installed_bindings()
-                .into_iter()
-                .find(|b| same_compute_endpoint(b, original))
-                .and_then(|b| self.registry.runtime_for(&b))
-        }) {
+        if let Some(direct) = self
+            .registry
+            .runtime_for(original)
+            .filter(same_domain)
+            .or_else(|| {
+                self.registry
+                    .installed_bindings()
+                    .into_iter()
+                    .filter(|b| same_compute_endpoint(b, original))
+                    .filter_map(|b| self.registry.runtime_for(&b))
+                    .find(same_domain)
+            })
+        {
             let origin = normalize_legacy_endpoint(&direct.profile().endpoint_origin).to_owned();
             by_origin.insert(origin, direct);
         }
         for binding in self.registry.installed_bindings() {
             let Some(runtime) = self.registry.runtime_for(&binding) else { continue };
-            let Ok(resolved) = self.domains.resolve(runtime.profile()) else { continue };
-            if resolved.identity().domain_id != domain_id {
+            if !same_domain(&runtime) {
                 continue;
             }
             let origin = normalize_legacy_endpoint(&runtime.profile().endpoint_origin).to_owned();
