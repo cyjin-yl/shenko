@@ -1319,10 +1319,10 @@ impl Broker {
                 let _flight = flight;
                 let observed = tokio::select! {
                     _ = stop.cancelled() => None,
-                    outcome = tokio::time::timeout(
+                    _outcome = tokio::time::timeout(
                         std::time::Duration::from_secs(3),
                         runtime.idle_compute_evidence(&model),
-                    ) => outcome.ok().flatten(),
+                    ) => _outcome.ok().flatten(),
                 };
                 if let Some(samples) = observed {
                     for (request_id, source) in debts {

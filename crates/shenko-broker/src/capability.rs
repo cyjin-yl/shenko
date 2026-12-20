@@ -1122,7 +1122,9 @@ fn unquoted_closing_brace(text: &str) -> Option<usize> {
     None
 }
 
-fn metric_sample(line: &str) -> Option<(&str, Vec<(&str, &str)>, &str)> {
+type MetricSample<'a> = (&'a str, Vec<(&'a str, &'a str)>, &'a str);
+
+fn metric_sample(line: &str) -> Option<MetricSample<'_>> {
     let (name, labels, tail) = match line.find('{') {
         Some(index) => {
             let name = &line[..index];
