@@ -94,7 +94,7 @@ pub async fn health_handler() -> Json<serde_json::Value> {
 }
 
 pub async fn capacity_handler(
-    Extension(state): Extension<std::sync::Arc<crate::ws::WsState>>,
+    Extension(state): Extension<crate::ws::WsState>,
 ) -> Json<serde_json::Value> {
     let available = state.capacity.is_some();
     let domains = state.capacity.as_ref()
@@ -157,7 +157,7 @@ mod resident_health_tests {
 
     #[tokio::test]
     async fn capacity_without_a_live_broker_is_unavailable_not_zero() {
-        let state = std::sync::Arc::new(crate::ws::WsState::new());
+        let state = crate::ws::WsState::new();
         let Json(value) = capacity_handler(Extension(state)).await;
         assert_eq!(value["status"], json!("unavailable"));
         assert_eq!(value["domains"], json!([]));

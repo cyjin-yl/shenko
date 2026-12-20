@@ -184,6 +184,19 @@ impl crate::registry::ProviderRuntime for NativeBackendProvider {
         self.probe_scope(crate::ProbeScope::Full).await
     }
 
+    async fn idle_compute_evidence(&self, model: &str) -> Option<Vec<String>> {
+        let client = self.client().ok()?;
+        let base_url = self.base_url();
+        crate::capability::idle_compute_evidence(
+            &client,
+            &self.profile,
+            &base_url,
+            self.api_key.as_deref(),
+            model,
+        )
+        .await
+    }
+
     async fn probe_scope(&self, scope: crate::ProbeScope) -> Result<BackendCapabilitySnapshot> {
         let client = self.client()?;
         let base_url = self.base_url();

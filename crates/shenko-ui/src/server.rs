@@ -271,7 +271,7 @@ impl UiServer {
         Ok(playground)
     }
 
-    pub async fn run(self) -> Result<()> {
+    pub(crate) fn build_router(self) -> Result<Router> {
         // Artifact changes reach the same durable inbox and live dispatcher
         // whether composition supplied the Playground or the server opened it.
         let playground_state = self.configured_playground()?;
@@ -391,8 +391,15 @@ impl UiServer {
             .merge(crate::files::router(self.file_mounts.clone()))
             .merge(media::router(media_state))
             .layer(Extension(state));
-        info!(addr=%self.bind, playground=%self.playground_root.display(), "UI server starting");
-        let listener = tokio::net::TcpListener::bind(self.bind).await?;
+        Ok(app)
+    }
+
+    pub async fn run(self) -> Result<()> {
+        let bind = self.bind;
+        let playground_root = self.playground_root.clone();
+        let app = self.build_router()?;
+        info!(addr=%bind, playground=%playground_root.display(), "UI server starting");
+        let listener = tokio::net::TcpListener::bind(bind).await?;
         axum::serve(listener, app).await?;
         Ok(())
     }
@@ -409,4 +416,40 @@ fn default_playground_root() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("shenko"))
         .join("playground")
+}
+
+#[cfg(test)]
+mod capacity_route_tests {
+    use super::*;
+    use axum::{body::Body, http::{Request, StatusCode}};
+    use tower::ServiceExt as _;
+
+    #[tokio::test]
+    async fn capacity_route_returns_200_json_with_and_without_broker() -> Result<()> {
+        let app_without_broker = UiServer::new(0).build_router()?;
+        let resp = app_without_broker
+            .oneshot(Request::builder().uri("/api/capacity").body(Body::empty())?)
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await?;
+        let payload: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(payload["schema_version"], serde_json::json!(1));
+        assert_eq!(payload["status"], serde_json::json!("unavailable"));
+        assert_eq!(payload["domains"], serde_json::json!([]));
+
+        let (_broker, handle) = shenko_broker::Broker::offline()?;
+        let app_with_broker = UiServer::new(0).with_capacity(handle).build_router()?;
+        let resp = app_with_broker
+            .oneshot(Request::builder().uri("/api/capacity").body(Body::empty())?)
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await?;
+        let payload: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(payload["schema_version"], serde_json::json!(1));
+        assert_eq!(payload["status"], serde_json::json!("ok"));
+        let domains = payload["domains"].as_array().expect("domains array");
+        assert!(!domains.is_empty(), "attached broker should report at least one domain");
+        assert!(domains[0]["identity"]["domain_id"].as_str().is_some());
+        Ok(())
+    }
 }
