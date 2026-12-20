@@ -174,6 +174,11 @@ pub(super) struct FrozenPayloadLayout {
     pub vision_tokens: u32,
     #[serde(default)]
     pub fresh_input_tokens: Option<u32>,
+    /// 封存时施加的 fresh 输入预算（省略超出剩余空间的最早 fresh 图片）。
+    /// 纠错重投影必须沿用同一预算，才能复现父 seal 的省略集合；旧 seal
+    /// 没有该字段，读作 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fresh_input_tokens: Option<u32>,
 }
 
 impl FrozenPayloadLayout {
@@ -1549,6 +1554,7 @@ fn project_payload(
             contribution_message_count: 0, fresh_turn_boundary: false, require_output_end: false, message_timestamps, native_history_reasoning, native_history_tools,
             vision_tokens,
             fresh_input_tokens: Some(fresh_text_tokens.saturating_add(fresh_vision_tokens)),
+            max_fresh_input_tokens,
         },
     })
 }
@@ -2146,7 +2152,7 @@ fn project_correction(
             message_timestamps: parent_layout.message_timestamps,
             native_history_reasoning: parent_layout.native_history_reasoning,
             native_history_tools: parent_layout.native_history_tools,
-            max_fresh_input_tokens: None,
+            max_fresh_input_tokens: parent_layout.max_fresh_input_tokens,
         },
     )?;
     if payload.system_prompt != parent_payload.system_prompt {

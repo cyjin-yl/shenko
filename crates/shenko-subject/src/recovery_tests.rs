@@ -8,7 +8,7 @@ use shenko_kernel::hooks::{
     HookPointId, HookRegistry, HookResult, HookSpec, STANDARD_HOOK_POINT_MAJOR,
 };
 use shenko_store::store::Store;
-use shenko_types::error::ShenkoError;
+use shenko_types::error::{ErrorScope, ProtocolError, RetryStrategy, ShenkoError};
 use shenko_types::{commit::CommitRef, ids::*, subject::*};
 use shenko_types::{operation::OperationRecord, task::*};
 use std::{path::PathBuf, sync::Arc};
@@ -3406,6 +3406,152 @@ async fn image_budget_recomputes_when_new_inputs_change_the_store() -> anyhow::R
                 .is_none()
         );
     }
+    drop(offline);
+    Ok(())
+}
+
+/// 「correction + window reproject」：父 S0 以 fresh-image 预算封存（省略最早
+/// fresh 图片）后，若窗口变化触发纠错重投影，project_correction 必须沿用父预算、
+/// 复现同一省略集合；否则会把已省略的旧图重新装回，改变父 seal 的
+/// vision_tokens/fresh_input_tokens，可能再次超出 image_request_context 或使纠错
+/// 以 no dispatch/original result retained 失败。
+#[tokio::test]
+async fn correction_window_reproject_reuses_parent_fresh_image_omission() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let (offline, handle) = shenko_broker::broker::Broker::offline()?;
+    let max_context_tokens = 20_480_u32;
+    let max_tokens = 64_u64;
+    let capabilities = shenko_broker::request::ProviderCapabilities {
+        binding: handle.binding().clone(),
+        max_context_tokens: Some(max_context_tokens),
+        vision: Some(shenko_broker::request::ProviderVisionCaps {
+            max_image_context: max_context_tokens,
+            patch_px: 14,
+            max_images_per_request: Some(5),
+        }),
+    };
+    let mut subject = state(store.clone(), agent)
+        .unwrap()
+        .with_broker(handle)
+        .with_model_capabilities(Some(capabilities));
+    subject.max_tokens = Some(max_tokens);
+    // 六张 840x840 图像（patch_px 14，各 3600 tokens）的 fresh 视觉材料单独超出准入
+    // 预算，prepare_context 必须省略最早图片恢复。
+    let mut events = Vec::new();
+    for index in 0..6_u8 {
+        let attachment = store
+            .seal_web_attachment(&image_png(840, 840, index), &format!("p{index}.png"), "image/png")
+            .unwrap();
+        let mut event = message(&format!("图片事件 {index}"));
+        event.payload["attachment_refs"] = serde_json::json!([attachment]);
+        admit_web_event(&store, agent, &format!("img-corr-{index}"), &event);
+        events.push(event);
+    }
+    let prepared = crate::context_projection::prepare_context(&mut subject, &events)
+        .expect("oversized fresh images must recover by omission")
+        .expect("the reduced fresh material must fit");
+    let parent_payload = prepared.payload;
+    let mut parent_context = prepared.context;
+    let parent_layout = parent_context
+        .payload_layout
+        .as_ref()
+        .expect("seal records layout");
+    assert!(
+        parent_layout.max_fresh_input_tokens.is_some(),
+        "the parent seal must record the fresh-image budget it applied"
+    );
+    let parent_vision = parent_layout.vision_tokens;
+    let parent_image_count = parent_payload
+        .messages
+        .iter()
+        .flat_map(|message| &message.parts)
+        .filter(|part| part.is_image())
+        .count();
+    assert!(
+        (1..6).contains(&parent_image_count),
+        "the parent must have omitted some but not all fresh images: {parent_image_count}"
+    );
+
+    // 模拟窗口变化：父记录的窗口与当前已提交窗口不同，纠错必须重投影。（生产中这
+    // 发生在父 seal 之后又提交了新的策略窗口。）
+    parent_context.source.window_id = EntityId::new();
+    // execute_step 在密封 S0 时写入；仅 prepare_context 不会。
+    subject.step.context_revision = Some(0);
+
+    let raw_ref = store
+        .cas
+        .seal_object(b"{}", "application/json", "test", "raw", 1)
+        .unwrap()
+        .object;
+    let outcome = SubjectModelOutcome {
+        schema_version: 2,
+        tool_calls: vec![],
+        request_id: EntityId::new(),
+        result_ref: raw_ref.clone(),
+        stop_reason: "stop".into(),
+        raw_response: "{}".into(),
+        usage: None,
+    };
+    let rejection = ControlOutputRejection {
+        schema_version: 3,
+        supersedes_step_id: EntityId::new(),
+        replacement_step_id: EntityId::new(),
+        request_id: EntityId::new(),
+        input_plan_ref: raw_ref.clone(),
+        model_result_ref: raw_ref.clone(),
+        model_outcome_ref: raw_ref.clone(),
+        error: ProtocolError {
+            code: "CONTROL_PROTOCOL_INVALID".into(),
+            scope: ErrorScope::Call,
+            retry: RetryStrategy::SameKey,
+            operation_id: None,
+            commit_ref: None,
+            details: serde_json::json!({}),
+        },
+        correction: None,
+    };
+    let prepared_correction = crate::context_projection::prepare_corrected_context(
+        &mut subject,
+        crate::context_projection::CorrectionInput {
+            parent_step_id: EntityId::new(),
+            parent_ref: &raw_ref,
+            parent_payload: &parent_payload,
+            parent_context: &parent_context,
+            contribution_tokens: 0,
+            observed_input_tokens: None,
+            raw_output: "修正输出",
+            outcome: &outcome,
+            rejection: &rejection,
+        },
+    )
+    .expect("a correction whose window changed must reproject, not deadlock");
+    let (corrected_payload, corrected_context) =
+        prepared_correction.expect("the reprojection must fit the admitted context");
+
+    // 重投影必须复现父 seal 的省略：fresh 视觉计费不变，已省略的旧图不被装回。
+    let corrected_layout = corrected_context
+        .payload_layout
+        .as_ref()
+        .expect("correction records layout");
+    assert_eq!(
+        corrected_layout.max_fresh_input_tokens,
+        parent_layout.max_fresh_input_tokens,
+        "reproject must reuse the parent's fresh-image budget"
+    );
+    assert_eq!(
+        corrected_layout.vision_tokens, parent_vision,
+        "reproject must reproduce the parent's fresh-image charge, not reload omitted images"
+    );
+    let corrected_image_count = corrected_payload
+        .messages
+        .iter()
+        .flat_map(|message| &message.parts)
+        .filter(|part| part.is_image())
+        .count();
+    assert_eq!(
+        corrected_image_count, parent_image_count,
+        "reproject must not reload the images the parent seal omitted"
+    );
     drop(offline);
     Ok(())
 }
