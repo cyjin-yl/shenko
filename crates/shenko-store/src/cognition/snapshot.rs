@@ -53,6 +53,8 @@ pub(crate) struct FingerprintStamp {
     workspace_roots: Vec<PathBuf>,
     include_git_history: bool,
     local_boundary_preserved: bool,
+    historical_controller_epoch: Option<u64>,
+    historical_commit_seq: Option<u64>,
     /// Commits by any other connection to this database.
     data_version: i64,
     /// Rows changed through this Store's own connection.
@@ -72,15 +74,17 @@ impl FingerprintStamp {
             && self.workspace_roots == other.workspace_roots
             && self.include_git_history == other.include_git_history
             && self.local_boundary_preserved == other.local_boundary_preserved
+            && self.historical_controller_epoch == other.historical_controller_epoch
+            && self.historical_commit_seq == other.historical_commit_seq
     }
 }
 
 /// Distinct option sets remembered at once (the report plus a few peers).
 const FINGERPRINT_MEMO_SLOTS: usize = 8;
 
-/// Rows, derivatives, local subject, commit high water and allocated export
-/// order of one snapshot read.
-type SnapshotRead = (Vec<CognitionRow>, Vec<CognitionDerivative>, Option<EntityId>, LedgerSeq, Option<u64>);
+/// Rows, derivatives, retired roots, local subject, commit high water and
+/// allocated export order of one snapshot read.
+type SnapshotRead = (Vec<CognitionRow>, Vec<CognitionDerivative>, BTreeSet<PathBuf>, Option<EntityId>, LedgerSeq, Option<u64>);
 
 pub(crate) struct FingerprintMemo {
     stamp: FingerprintStamp,
@@ -349,7 +353,14 @@ impl Store {
     }
 
     fn fingerprint_stamp(&self, options: &CognitionSnapshotOptions) -> Result<FingerprintStamp> {
-        let (data_version, total_changes) = {
+        // Every commit on `ledger.conn` or another handle is an external commit
+        // to the read-only WAL reader and advances its `PRAGMA data_version`,
+        // so stamp checks never wait on the shared writer mutex.
+        let (data_version, total_changes) = if let Some(mut reader) = self.snapshot_reader()? {
+            let conn = reader.as_mut().context("snapshot reader opened")?;
+            let data_version: i64 = conn.query_row("PRAGMA data_version", [], |row| row.get(0)).map_err(db)?;
+            (data_version, 0)
+        } else {
             let conn = self.ledger.conn.lock();
             let data_version: i64 = conn.query_row("PRAGMA data_version", [], |row| row.get(0)).map_err(db)?;
             (data_version, conn.total_changes())
@@ -363,6 +374,8 @@ impl Store {
             workspace_roots: options.workspace_roots.clone(),
             include_git_history: options.include_git_history,
             local_boundary_preserved: options.local_boundary_preserved,
+            historical_controller_epoch: options.historical_controller_epoch,
+            historical_commit_seq: options.historical_commit_seq,
             data_version,
             total_changes,
             files: files.finalize(),
@@ -377,8 +390,11 @@ impl Store {
         permit: Option<&shenko_types::installation::InstallationPermit>,
         gate: Option<&crate::roots::ClosureGate<'_>>,
     ) -> Result<Collected> {
-        let (rows, derivatives, agent_id, high_water, snapshot_seq) =
-            crate::timing::measure("snapshot.rows", || self.snapshot_rows(allocate_order, options.local_boundary_preserved, permit, gate))?;
+        let need_retirements = options.memory_root.is_some() || !options.workspace_roots.is_empty();
+        let (rows, derivatives, retired_roots, agent_id, high_water, snapshot_seq) =
+            crate::timing::measure("snapshot.rows", || {
+                self.snapshot_rows(allocate_order, options.local_boundary_preserved, need_retirements, permit, gate)
+            })?;
         let historical_epoch = options.historical_controller_epoch;
         let historical_commit_seq = options.historical_commit_seq;
         let (roots, _declared_roots, _external, missing_external) =
@@ -390,16 +406,6 @@ impl Store {
         let (objects, missing) = crate::timing::measure("snapshot.closure", || self.collect_closure_gated(&roots, gate))?;
 
         let mut files: Vec<(CognitionFileDescriptor, PathBuf)> = Vec::new();
-        let retired_roots = if options.memory_root.is_some() || !options.workspace_roots.is_empty() {
-            let conn = self.ledger.conn.lock();
-            let mut stmt = conn.prepare_cached("SELECT path FROM cognition_retirements")?;
-            let rows = stmt
-                .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            rows.into_iter().map(PathBuf::from).collect::<BTreeSet<_>>()
-        } else {
-            BTreeSet::new()
-        };
         let mut file_origins = Vec::new();
         let _validation = crate::timing::Phase::new("snapshot.validate_facts");
         let mut gaps = memory_intent_binding_gaps(&rows);
@@ -502,6 +508,7 @@ impl Store {
         &self,
         allocate_order: bool,
         local_boundary_preserved: bool,
+        need_retirements: bool,
         borrowed: Option<&shenko_types::installation::InstallationPermit>,
         gate: Option<&crate::roots::ClosureGate<'_>>,
     ) -> Result<SnapshotRead> {
@@ -521,7 +528,7 @@ impl Store {
             let tx = reader.transaction_with_behavior(TransactionBehavior::Deferred).map_err(db)?;
             drop(_begin);
             if let Some(gate) = gate { gate.check_cancelled()?; }
-            let read = self.read_snapshot(&tx, false, local_boundary_preserved)?;
+            let read = self.read_snapshot(&tx, false, local_boundary_preserved, need_retirements, gate)?;
             if let Some(gate) = gate { gate.check_cancelled()?; }
             tx.commit().map_err(db)?;
             return Ok(read);
@@ -537,7 +544,7 @@ impl Store {
         drop(_begin);
         let _order = gate.filter(|_| allocate_order).and_then(|gate| gate.reserve_order());
         if let Some(gate) = gate { gate.check_cancelled()?; }
-        let read = self.read_snapshot(&tx, allocate_order, local_boundary_preserved)?;
+        let read = self.read_snapshot(&tx, allocate_order, local_boundary_preserved, need_retirements, gate)?;
         if let Some(gate) = gate { gate.check_cancelled()?; }
         crate::timing::measure("sqlite.commit", || tx.commit()).map_err(db)?;
         Ok(read)
@@ -567,6 +574,8 @@ impl Store {
         tx: &rusqlite::Transaction<'_>,
         allocate_order: bool,
         local_boundary_preserved: bool,
+        need_retirements: bool,
+        gate: Option<&crate::roots::ClosureGate<'_>>,
     ) -> Result<SnapshotRead> {
         // The subject boundary request is local controller state, not part of
         // this archive schema. A paused head without its request would strand
@@ -607,9 +616,21 @@ impl Store {
             if !local_boundary_preserved && is_local_control_class(spec.name) {
                 continue;
             }
+            if let Some(gate) = gate { gate.check_cancelled()?; }
             rows.extend(read_table(tx, spec)?);
         }
         let derivatives = read_derivatives(tx)?;
+        let retired_roots = if need_retirements {
+            let mut stmt = tx.prepare_cached("SELECT path FROM cognition_retirements").map_err(db)?;
+            let paths = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(db)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(db)?;
+            paths.into_iter().map(PathBuf::from).collect::<BTreeSet<_>>()
+        } else {
+            BTreeSet::new()
+        };
         // Replicated genesis rows stay history; the export is labeled by the
         // subject this installation actually owns, never an arbitrary row.
         let agent_id: Option<EntityId> =
@@ -622,6 +643,7 @@ impl Store {
         Ok((
             rows,
             derivatives,
+            retired_roots,
             agent_id,
             LedgerSeq(high_water as u64),
             snapshot_seq,
@@ -771,25 +793,39 @@ fn fingerprint_parts<'a>(
 mod tests {
     use super::*;
 
-    /// The fingerprint's full-table read runs on the WAL snapshot reader, so
-    /// it completes while a writer holds the shared connection.
+    /// The full cognition fingerprint (stamp, table read and retirements) runs
+    /// on the WAL snapshot reader without waiting on `ledger.conn`, and sees
+    /// subsequent commits on `ledger.conn` through `PRAGMA data_version`.
     #[test]
     fn fingerprint_reads_without_the_shared_connection() {
         let dir = tempfile::tempdir().unwrap();
+        let memory_root = dir.path().join("memory");
+        std::fs::create_dir_all(&memory_root).unwrap();
         let store = Arc::new(Store::open(dir.path().join("shenko.db"), dir.path().join("cas")).unwrap());
+        let options = CognitionSnapshotOptions {
+            memory_root: Some(memory_root),
+            ..Default::default()
+        };
         let held = store.ledger.conn.lock();
         let (done, finished) = std::sync::mpsc::channel();
         let reader = Arc::clone(&store);
+        let worker_options = options.clone();
         let worker = std::thread::spawn(move || {
-            // The stamp briefly reads two counters from the shared
-            // connection; only the table read must not wait on it.
-            let fingerprint = reader.collect_snapshot(&CognitionSnapshotOptions::default(), false, false, None, None)
-                .map(|collected| collected.high_water);
-            done.send(fingerprint.is_ok()).unwrap();
+            let initial = reader.cognition_fingerprint(&worker_options);
+            done.send(initial.map(|(fp, _)| fp)).unwrap();
         });
-        let completed = finished.recv_timeout(std::time::Duration::from_secs(20));
+        let first = finished
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("cognition_fingerprint waited on the shared connection")
+            .unwrap();
+        held.execute(
+            "INSERT INTO recovery_sources(source_id,kind,data) VALUES('src-1','peer','{}')",
+            [],
+        )
+        .unwrap();
         drop(held);
         worker.join().unwrap();
-        assert_eq!(completed, Ok(true), "snapshot read waited on the shared connection");
+        let (second, _) = store.cognition_fingerprint(&options).unwrap();
+        assert_ne!(first, second, "WAL reader stamp missed a commit on ledger.conn");
     }
 }
