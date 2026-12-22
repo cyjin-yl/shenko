@@ -647,43 +647,43 @@ impl ContentStore {
     }
 
     /// Visit every published object file, shard by shard, in enumeration
-    /// order. Staging files (`.object-*`, `.stream-*`), malformed names and
-    /// names that are not their own digest's shard path are in-progress or
-    /// non-object state and are never yielded.
+    /// order. Every directory level is visited in sorted-name order, so the
+    /// walk is deterministic regardless of the filesystem's readdir order:
+    /// [`Self::structural_stamp`] hashes this order and must not change when
+    /// the CAS state does not. Staging files (`.object-*`, `.stream-*`),
+    /// malformed names and names that are not their own digest's shard path
+    /// are in-progress or non-object state and are never yielded.
     fn for_each_object_file(
         &self,
         mut visit: impl FnMut(&str, &fs::DirEntry) -> Result<(), ShenkoError>,
     ) -> Result<(), ShenkoError> {
-        let entries = fs::read_dir(&self.base)
-            .map_err(|error| ShenkoError::storage(format!("CAS enumeration: {error}")))?;
-        for shard in entries {
-            let shard = shard.map_err(|error| ShenkoError::storage(format!("CAS enumeration: {error}")))?;
+        let shards = match Self::sorted_dir(&self.base) {
+            Ok(shards) => shards,
+            Err(error) => return Err(ShenkoError::storage(format!("CAS enumeration: {error}"))),
+        };
+        for shard in shards {
             let prefix = shard.file_name();
             let prefix = prefix.to_str().unwrap_or_default();
             if prefix.len() != 2 || !prefix.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()) {
                 continue;
             }
-            let object_entries = match fs::read_dir(shard.path()) {
+            let object_entries = match Self::sorted_dir(&shard.path()) {
                 Ok(object_entries) => object_entries,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(ShenkoError::storage(format!("CAS enumeration: {error}"))),
             };
             for object_entry in object_entries {
-                let object_entry = object_entry
-                    .map_err(|error| ShenkoError::storage(format!("CAS enumeration: {error}")))?;
                 let second = object_entry.file_name();
                 let second = second.to_str().unwrap_or_default();
                 if second.len() != 2 || !second.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()) {
                     continue;
                 }
-                let objects = match fs::read_dir(object_entry.path()) {
+                let objects = match Self::sorted_dir(&object_entry.path()) {
                     Ok(objects) => objects,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                     Err(error) => return Err(ShenkoError::storage(format!("CAS enumeration: {error}"))),
                 };
                 for object in objects {
-                    let object = object
-                        .map_err(|error| ShenkoError::storage(format!("CAS enumeration: {error}")))?;
                     let name = object.file_name();
                     let Some(name) = name.to_str() else { continue };
                     if name.len() != 64
@@ -708,6 +708,15 @@ impl ContentStore {
             }
         }
         Ok(())
+    }
+
+    /// One directory level in sorted-name order, so a walk over the CAS is
+    /// deterministic regardless of the filesystem's readdir order.
+    fn sorted_dir(path: &Path) -> std::io::Result<Vec<fs::DirEntry>> {
+        let entries = fs::read_dir(path)?;
+        let mut entries: Vec<fs::DirEntry> = entries.collect::<std::result::Result<_, _>>()?;
+        entries.sort_unstable_by_key(|entry| entry.file_name());
+        Ok(entries)
     }
 
     /// Remove one published object and make the removal durable. Returns

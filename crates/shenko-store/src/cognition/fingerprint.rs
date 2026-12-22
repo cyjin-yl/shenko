@@ -412,14 +412,13 @@ mod tests {
 
     /// Diagnostic producer for the item 158 memory report: builds a
     /// synthetic store, then measures what one cold fingerprint pass
-    /// retains and what reused passes read. Run with
-    /// `cargo test -p shenko-store --lib observe_fingerprint_pass_memory -- --ignored --nocapture`;
-    /// SHENKO_OBSERVE_OBJECTS / SHENKO_OBSERVE_PADDING_BYTES scale the store.
+    /// retains and what reused passes read. Run with `--nocapture` for the
+    /// report; SHENKO_OBSERVE_OBJECTS / SHENKO_OBSERVE_PADDING_BYTES scale
+    /// the store (the default keeps the committed run small).
     #[test]
-    #[ignore]
     fn observe_fingerprint_pass_memory() -> Result<()> {
         let objects: usize = std::env::var("SHENKO_OBSERVE_OBJECTS")
-            .ok().and_then(|value| value.parse().ok()).unwrap_or(64);
+            .ok().and_then(|value| value.parse().ok()).unwrap_or(16);
         let padding: usize = std::env::var("SHENKO_OBSERVE_PADDING_BYTES")
             .ok().and_then(|value| value.parse().ok()).unwrap_or(1024 * 1024);
         let (store, db, cas) = fingerprint_store("observe")?;
