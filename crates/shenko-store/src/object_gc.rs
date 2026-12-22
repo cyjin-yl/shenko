@@ -237,22 +237,9 @@ fn directly_referenced(conn: &Connection, candidates: &[InputCandidate]) -> Resu
         steps_by_digest.entry(&candidate.digest).or_default().push(&candidate.step_id);
     }
     let wanted = DigestSearch::new(steps_by_digest.keys().copied());
+    let candidate_plans: HashMap<&str, &Digest> = candidates.iter()
+        .map(|candidate| (candidate.step_id.as_str(), &candidate.digest)).collect();
     let mut found = HashSet::new();
-    // A step's own rows name its plan by definition; only their other fields count.
-    for candidate in candidates {
-        for table in STEP_TABLES {
-            let sql = format!("SELECT data FROM {} WHERE step_id=?1", quoted(table));
-            let mut statement = conn.prepare_cached(&sql)?;
-            let mut rows = statement.query([candidate.step_id.as_str()])?;
-            while let Some(row) = rows.next()? {
-                let mut value: serde_json::Value = serde_json::from_str(&row.get::<_, String>(0)?).unwrap_or_default();
-                if let Some(object) = value.as_object_mut() { object.remove("input_plan_ref"); }
-                found.clear();
-                wanted.find(&serde_json::to_vec(&value)?, &mut found);
-                if found.contains(&candidate.digest) { referenced.insert(candidate.step_id.clone()); }
-            }
-        }
-    }
     let mut tables = conn.prepare(
         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
     )?;
@@ -275,6 +262,15 @@ fn directly_referenced(conn: &Connection, candidates: &[InputCandidate]) -> Resu
             let own: Option<String> = step_column.map(|column| row.get(column)).transpose()?;
             for step in found.iter().flat_map(|digest| &steps_by_digest[digest]) {
                 if own.as_deref() != Some(*step) { referenced.insert((*step).to_owned()); }
+            }
+            // A step's own rows name its plan by definition; there only the
+            // other fields of its record count.
+            if let Some(own) = own && let Some(plan) = candidate_plans.get(own.as_str()) && found.contains(*plan) {
+                let mut value: serde_json::Value = serde_json::from_str(&row.get::<_, String>("data")?).unwrap_or_default();
+                if let Some(object) = value.as_object_mut() { object.remove("input_plan_ref"); }
+                found.clear();
+                wanted.find(&serde_json::to_vec(&value)?, &mut found);
+                if found.contains(*plan) { referenced.insert(own); }
             }
         }
     }
@@ -323,6 +319,40 @@ mod tests {
             params!["live", serde_json::to_string(&serde_json::json!({"ref": digest}))?],
         )?;
         assert_eq!(directly_referenced(&conn, &candidates)?, HashSet::from(["retired".to_owned()]));
+        Ok(())
+    }
+
+    /// The work is one pass over the rows, whatever the number of candidates.
+    #[test]
+    fn many_candidates_read_every_table_once() -> Result<()> {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE subject_steps(step_id TEXT, data TEXT);
+             CREATE TABLE subject_request_attempts(step_id TEXT, data TEXT);",
+        )?;
+        let candidates: Vec<InputCandidate> = (0..64).map(|n| InputCandidate {
+            step_id: format!("step-{n}"), branch_id: "branch".into(),
+            digest: Digest::blake3(format!("plan {n}").as_bytes()),
+        }).collect();
+        for candidate in &candidates {
+            let own = serde_json::json!({"input_plan_ref": {"digest": candidate.digest.0}}).to_string();
+            conn.execute("INSERT INTO subject_steps VALUES(?1,?2)", params![candidate.step_id, own])?;
+            for _ in 0..20 {
+                conn.execute("INSERT INTO subject_request_attempts VALUES(?1,?2)", params![candidate.step_id, own])?;
+            }
+        }
+        // One step's own attempt also names its plan outside the retired field.
+        conn.execute("INSERT INTO subject_request_attempts VALUES('step-7',?1)",
+            [serde_json::json!({"input_plan_ref": null, "receipt": candidates[7].digest.0}).to_string()])?;
+        // Every SQLite instruction counts, so any further read would show.
+        let steps = Arc::new(AtomicUsize::new(0));
+        let counter = steps.clone();
+        conn.progress_handler(1, Some(move || { counter.fetch_add(1, Ordering::Relaxed); false }));
+        assert!(directly_referenced(&conn, &candidates[..1])?.is_empty());
+        let one = steps.swap(0, Ordering::Relaxed);
+        assert_eq!(directly_referenced(&conn, &candidates)?, HashSet::from(["step-7".to_owned()]));
+        assert_eq!(steps.load(Ordering::Relaxed), one, "64 candidates read more than one candidate");
         Ok(())
     }
 
