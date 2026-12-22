@@ -49,6 +49,10 @@ const INSPECT_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 
 const SCHEMA: u32 = 1; // Record/wire schema; storage migrations are separate.
 const STORAGE_SCHEMA: u32 = 10;
+/// Page size of a new node database. Copy-on-write filesystems and VM volumes
+/// commonly rewrite 16 KiB at a time; a smaller page makes them read and
+/// rewrite a whole block for a part of it.
+const NODE_PAGE_BYTES: u32 = 16 * 1024;
 const APPLICATION_ID: u32 = 0x53484e4b; // SHNK, not a filename-based adoption rule.
 const NODE_TABLES: &str = "
 CREATE TABLE meta(k TEXT PRIMARY KEY,v TEXT NOT NULL);
@@ -500,6 +504,11 @@ impl Node {
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
         if existing {
             validate_installation(&conn)?;
+        }
+        if !existing {
+            // Fixed when the first page is written, so it precedes everything
+            // else. An existing database keeps the size it was created with.
+            conn.pragma_update(None, "page_size", NODE_PAGE_BYTES)?;
         }
         // Only our new file or a validated installation may reach persistent PRAGMAs.
         conn.execute_batch(

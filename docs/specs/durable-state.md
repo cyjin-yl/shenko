@@ -685,6 +685,8 @@ B 升级产生的新 receipt 格式，由版本化 reader、转换器或保留�
 
 打包的 SQLite 版本必须包含官方 WAL-reset 修复（官方列出 3.51.3 及以后，或相应已修复的回移版本）；build manifest 记录实际版本与 compile options。是否支持 FTS5 在启动能力探测中明确记录。WAL 不用于多个主机共享的网络文件系统。以上 SQLite 特性与限制依据 [synchronous 文档](https://www.sqlite.org/pragma.html#pragma_synchronous)、[WAL 文档](https://www.sqlite.org/wal.html)；这是 Shenko 的首版配置选择，不等于 Pi 默认配置。
 
+Node 数据库新建时使用 16 KiB 页。部署时应让所在存储的分配单元与页大小一致：ZFS 数据集设 `recordsize=16K`，虚拟机卷设 `volblocksize=16K`。分配单元明显大于页时，每次随机读写都会放大到整个单元。`recordsize` 只对之后新写入的文件生效。已有数据库保持原页大小；要转换，先停止服务，再用 `PRAGMA page_size=16384` 与 `VACUUM INTO` 写出新文件，核对后替换。
+
 每个 `CommitReceipt` 返回 `commit_ref`、`durability_profile`、`store_incarnation` 和本次写入的实体 revision。默认 profile 为 `power_loss_local`，含义是在目标 OS、VFS、设备正确兑现同步语义的条件下，确认后应经受本机进程崩溃和掉电；它不包括磁盘物理损坏、失去整机、未同步远端副本或外部系统操作。某个平台只能证实 `process_crash` 时必须返回该等级，不能沿用名称继续宣称掉电持久。Agent 可自主选择调整 profile，但调整形成版本化配置事实，不回写已发出的 receipt。
 
 <!-- /migrated-contract: SPEC:41.2.1 -->
