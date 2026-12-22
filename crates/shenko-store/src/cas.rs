@@ -830,6 +830,12 @@ impl ContentStore {
         fs::metadata(&path).ok().map(|m| m.len()).or_else(|| compact_len(&path).ok().flatten())
     }
 
+    /// When this store last wrote the object's file, in whichever form.
+    pub fn object_modified(&self, digest: &Digest) -> Option<std::time::SystemTime> {
+        let path = self.object_path(digest).ok()?;
+        fs::metadata(&path).or_else(|_| fs::metadata(compact_path(&path))).ok()?.modified().ok()
+    }
+
     /// The admitted object directory. Callers that reason about the whole
     /// store (root-aware reclamation) need the root and the names of the
     /// in-progress staging entries, not only single-digest lookups.
