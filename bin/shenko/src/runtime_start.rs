@@ -766,7 +766,7 @@ mod file_peer_tests {
 
 /// Convert objects left by older versions once the subject is running. The
 /// task stops with the runtime and resumes at the next start.
-fn spawn_object_upkeep(store: &Arc<Store>, cancel: &tokio_util::sync::CancellationToken) {
+fn spawn_object_upkeep(store: &Arc<shenko_store::store::Store>, cancel: &tokio_util::sync::CancellationToken) {
     let store = Arc::clone(store);
     let cancel = cancel.clone();
     tokio::spawn(async move {
