@@ -331,6 +331,7 @@ pub struct Node {
     conn: Connection,
     failed: bool,
     installation: Option<shenko_types::installation::InstallationDomain>,
+    seen: std::sync::Arc<ControlObjectMemory>,
 }
 
 /// An independent, read-only projection of the same physical installation.
@@ -422,6 +423,7 @@ impl Node {
             conn,
             failed: false,
             installation: shenko_types::installation::InstallationDomain::for_node(dir)?,
+            seen: Default::default(),
         }))
     }
 
@@ -519,6 +521,7 @@ impl Node {
                 conn,
                 failed: false,
                 installation,
+                seen: Default::default(),
             });
         }
         {
@@ -539,6 +542,7 @@ impl Node {
                         conn,
                         failed: false,
                         installation,
+                        seen: Default::default(),
                     });
                 }
                 locked
@@ -599,6 +603,7 @@ impl Node {
             conn,
             failed: false,
             installation,
+            seen: Default::default(),
         })
     }
     pub fn handle(&mut self, request: Request) -> Result<Value> {

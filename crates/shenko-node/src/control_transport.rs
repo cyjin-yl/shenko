@@ -90,7 +90,57 @@ impl NativeEvidenceDeltaBudget {
     }
 }
 
+/// Digests seen in the Node CAS and closures seen verified there, both read
+/// from committed state. The Node CAS has no delete/update path, so neither
+/// fact expires. Consecutive admissions mostly name the same objects; without
+/// this each one looks them all up again in an index spread over the disk.
+#[derive(Debug, Default)]
+pub struct ControlObjectMemory(std::sync::Mutex<SeenObjects>);
+
+#[derive(Debug, Default)]
+struct SeenObjects {
+    held: std::collections::HashSet<Digest>,
+    closures: std::collections::HashMap<(Digest, String), u64>,
+}
+
+/// Reaching the limit forgets everything, and one batch keeps at most this
+/// many; whatever is not remembered is read again.
+const MAX_SEEN_OBJECTS: usize = 65_536;
+
+impl ControlObjectMemory {
+    fn seen(&self) -> std::sync::MutexGuard<'_, SeenObjects> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn closure_seen(&self, reference: &ObjectRef) -> Result<bool> {
+        let key = (reference.digest.clone(), reference.media_type.clone());
+        let Some(bytes) = self.seen().closures.get(&key).copied() else { return Ok(false); };
+        ensure!(bytes == reference.bytes, "verified control closure byte length changed");
+        Ok(true)
+    }
+
+    fn remember_held(&self, digests: impl ExactSizeIterator<Item = Digest>) {
+        let mut seen = self.seen();
+        if seen.held.len() + digests.len() > MAX_SEEN_OBJECTS { seen.held.clear(); }
+        seen.held.extend(digests.take(MAX_SEEN_OBJECTS));
+    }
+
+    /// Only for references whose verified closure is already committed.
+    pub(crate) fn remember_closures(&self, references: Vec<ObjectRef>) {
+        self.remember_held(references.iter().map(|reference| reference.digest.clone()));
+        let mut seen = self.seen();
+        if seen.closures.len() + references.len() > MAX_SEEN_OBJECTS { seen.closures.clear(); }
+        seen.closures.extend(references.into_iter().take(MAX_SEEN_OBJECTS)
+            .map(|reference| ((reference.digest, reference.media_type), reference.bytes)));
+    }
+}
+
 impl Node {
+    /// Share what earlier connections to this same database already saw.
+    pub fn share_object_memory(&mut self, seen: std::sync::Arc<ControlObjectMemory>) {
+        self.seen = seen;
+    }
+
     pub(crate) fn remember_control_entry(tx: &Transaction<'_>, entry: &ControlEntry) -> Result<()> {
         let previous = if entry.index == 1 {
             Digest::blake3(b"shenko-control-prefix-v2")
@@ -398,10 +448,13 @@ impl Node {
     pub fn held_object_digests(
         &self, digests: &[Digest],
     ) -> Result<std::collections::HashSet<Digest>> {
-        let mut held = std::collections::HashSet::new();
-        if digests.is_empty() { return Ok(held); }
-        let chunk = 400;
-        for page in digests.chunks(chunk) {
+        let (mut held, unseen): (std::collections::HashSet<_>, std::collections::HashSet<_>) = {
+            let seen = self.seen.seen();
+            digests.iter().cloned().partition(|digest| seen.held.contains(digest))
+        };
+        let unseen: Vec<_> = unseen.into_iter().collect();
+        let mut found = Vec::new();
+        for page in unseen.chunks(400) {
             let placeholders = vec!["?"; page.len()].join(",");
             let mut statement = self.conn.prepare(&format!(
                 "SELECT digest FROM objects WHERE digest IN ({placeholders})"
@@ -410,8 +463,10 @@ impl Node {
             let params: Vec<&dyn rusqlite::ToSql> =
                 names.iter().map(|name| name as &dyn rusqlite::ToSql).collect();
             let rows = statement.query_map(params.as_slice(), |row| row.get::<_, String>(0))?;
-            for digest in rows { held.insert(Digest(digest?)); }
+            for digest in rows { found.push(Digest(digest?)); }
         }
+        self.seen.remember_held(found.iter().cloned());
+        held.extend(found);
         Ok(held)
     }
 
@@ -475,6 +530,17 @@ impl Node {
         tx: &Transaction<'_>,
         root: &ObjectRef,
     ) -> Result<()> {
+        Self::verify_unseen_closure_tx(tx, root, &ControlObjectMemory::default()).map(drop)
+    }
+
+    /// Returns every closure found verified. The caller may remember them
+    /// only after this transaction commits.
+    pub(crate) fn verify_unseen_closure_tx(
+        tx: &Transaction<'_>,
+        root: &ObjectRef,
+        seen: &ControlObjectMemory,
+    ) -> Result<Vec<ObjectRef>> {
+        let mut verified = Vec::new();
         let mut pending = vec![(root.clone(), false)];
         let mut visiting = BTreeSet::new();
         while let Some((reference, finish)) = pending.pop() {
@@ -483,9 +549,14 @@ impl Node {
                 tx.execute("INSERT OR IGNORE INTO node_control_object_closures(digest,media_type,bytes) VALUES(?1,?2,?3)",
                     params![reference.digest.0,reference.media_type,i64::try_from(reference.bytes)?])?;
                 visiting.remove(&key);
+                verified.push(reference);
+                continue;
+            }
+            if seen.closure_seen(&reference)? {
                 continue;
             }
             if Self::control_closure_present_conn(tx, &reference)? {
+                verified.push(reference);
                 continue;
             }
             ensure!(
@@ -513,7 +584,7 @@ impl Node {
             pending.push((reference, true));
             pending.extend(children.into_iter().map(|reference| (reference, false)));
         }
-        Ok(())
+        Ok(verified)
     }
 
     pub fn control_object_progress(
@@ -1287,6 +1358,49 @@ mod admission_object_tests {
                 major: 1,
                 digest: Digest::blake3(b"test"),
             },
+        }
+    }
+
+    #[test]
+    fn seen_objects_are_not_looked_up_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().join("node");
+        let mut node = Node::open(&dir).unwrap();
+        let leaf = object_reference(&node.conn, b"leaf", "text/plain");
+        let parent = |node: &Node, name: &str| {
+            let body = serde_json::to_vec(&serde_json::json!({"name": name, "leaf": leaf})).unwrap();
+            object_reference(&node.conn, &body, "application/json")
+        };
+        let first = parent(&node, "first");
+        let tx = node.conn.transaction().unwrap();
+        let verified = Node::verify_unseen_closure_tx(&tx, &first, &node.seen).unwrap();
+        tx.commit().unwrap();
+        assert!(!node.seen.closure_seen(&leaf).unwrap(), "nothing is remembered before the commit");
+        node.seen.remember_closures(verified);
+
+        // Without its rows, only the memory can still vouch for the leaf.
+        node.conn.execute("DELETE FROM node_control_object_closures WHERE digest=?1", [&leaf.digest.0]).unwrap();
+        node.conn.execute("DELETE FROM objects WHERE digest=?1", [&leaf.digest.0]).unwrap();
+        let second = parent(&node, "second");
+        let seen = node.seen.clone();
+        let mut node = Node::open(&dir).unwrap();
+        let digest = std::slice::from_ref(&leaf.digest);
+        assert!(node.held_object_digests(digest).unwrap().is_empty());
+        node.share_object_memory(seen);
+        assert!(node.held_object_digests(digest).unwrap().contains(&leaf.digest));
+        let tx = node.conn.transaction().unwrap();
+        assert!(Node::verify_admission_closure_tx(&tx, &second).is_err());
+        Node::verify_unseen_closure_tx(&tx, &second, &node.seen).unwrap();
+        let changed = ObjectRef { bytes: leaf.bytes + 1, ..leaf.clone() };
+        assert!(Node::verify_unseen_closure_tx(&tx, &changed, &node.seen).is_err());
+
+        let batch = |start: usize, count: usize| -> Vec<ObjectRef> {
+            (start..start + count).map(|n| ObjectRef { digest: Digest(n.to_string()), ..leaf.clone() }).collect()
+        };
+        for references in [batch(0, MAX_SEEN_OBJECTS + 1), batch(MAX_SEEN_OBJECTS + 1, 2)] {
+            node.seen.remember_closures(references);
+            let seen = node.seen.seen();
+            assert!(seen.held.len() <= MAX_SEEN_OBJECTS && seen.closures.len() <= MAX_SEEN_OBJECTS);
         }
     }
 

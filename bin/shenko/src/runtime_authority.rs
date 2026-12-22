@@ -35,6 +35,7 @@ pub struct RuntimeAuthority {
     active: AtomicBool,
     recovery: Mutex<Option<String>>,
     model_health: Mutex<Option<(Arc<crate::runtime_model_health::RuntimeModelHealth>, EntityId)>>,
+    seen_objects: Arc<shenko_node::ControlObjectMemory>,
 }
 
 #[derive(Debug)]
@@ -97,6 +98,7 @@ impl RuntimeAuthority {
             active: AtomicBool::new(false),
             recovery: Mutex::new(None),
             model_health: Mutex::new(None),
+            seen_objects: Default::default(),
         });
         store.attach_commit_authority(provider.clone())?;
         Ok(provider)
@@ -440,7 +442,10 @@ impl CommitAuthorityProvider for RuntimeAuthority {
             .admission_missing_objects(&admission.payload_ref)
             .map_err(|error| self.failure(error, term))?;
         let held = Node::open(&self.data_dir.join("node"))
-            .and_then(|node| node.held_object_digests(&missing))
+            .and_then(|mut node| {
+                node.share_object_memory(self.seen_objects.clone());
+                node.held_object_digests(&missing)
+            })
             .map_err(|error| self.failure(error, term))?;
         let objects = store
             .stream_admission_objects(&admission.payload_ref, &held)
@@ -450,6 +455,7 @@ impl CommitAuthorityProvider for RuntimeAuthority {
             &store,
             admission,
             objects,
+            self.seen_objects.clone(),
             &self.cancel,
         )
         .map_err(|error| self.failure(error, term))?;
