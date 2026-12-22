@@ -183,7 +183,7 @@ async fn terminal_refusals_reopen_with_live_policy_instead_of_model_text_adoptio
         (
             InferenceStatus::Rejected { http_status: 401 },
             TerminationKind::TransportRejected,
-            false,
+            true,
             "PROVIDER_REJECTED",
         ),
         (
@@ -202,6 +202,7 @@ async fn terminal_refusals_reopen_with_live_policy_instead_of_model_text_adoptio
         ),
     ];
     for (status, kind, retry, expected_error) in cases {
+        let refused = match &status { InferenceStatus::Rejected { http_status } => Some(*http_status), _ => None };
         let (dir, store, agent) = fixture();
         let (_old_broker, handle) = broker();
         let mut subject = state(store.clone(), agent).unwrap().with_broker(handle);
@@ -249,7 +250,7 @@ async fn terminal_refusals_reopen_with_live_policy_instead_of_model_text_adoptio
             assert_eq!(proof.request_id, attempt.request_id);
             assert!(matches!(
                 proof.fact,
-                InferenceRetryFact::ProviderRejected { http_status: 429 }
+                InferenceRetryFact::ProviderRejected { http_status } if Some(http_status) == refused
             ));
         }
         let retained = store
@@ -580,7 +581,7 @@ async fn operator_reconciliation_unblocks_dispatch_lost_and_keeps_original_unkno
     )
     .unwrap();
     let mut subject = state(store.clone(), agent).unwrap().with_broker(h2);
-    let decision = super::super::retry_continuation(&mut subject, None).unwrap();
+    let decision = super::super::retry_continuation(&mut subject, None, false).unwrap();
     assert!(matches!(decision, super::super::RetryDecision::Stopped(_)));
     assert_eq!(
         store
@@ -2132,11 +2133,11 @@ async fn cancelling_an_inflight_retry_records_uncommitted_without_a_successor() 
     );
 }
 
-/// A refusal without retry evidence stops the subject for reconciliation: it is
-/// never silently re-dispatched and it does not advance the head. The retry
-/// continuation must not turn an unknown or refused outcome into a loop.
+/// A refused credential stops the running loop: it is not re-dispatched at once
+/// and does not advance the head. The recorded fact lets the supervisor try the
+/// same step again after a repair or its backoff.
 #[tokio::test]
-async fn a_refusal_without_retry_evidence_stops_the_subject_instead_of_replaying() {
+async fn a_refused_credential_stops_the_loop_and_leaves_evidence_for_a_later_retry() {
     let (_dir, store, agent) = fixture();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -2174,17 +2175,16 @@ async fn a_refusal_without_retry_evidence_stops_the_subject_instead_of_replaying
 
     let (head, step) = store.load_subject(agent).unwrap();
     assert_eq!(head.committed_step_no, 0);
-    assert_eq!(step.state, SubjectStepState::AwaitingModel);
-    assert!(
-        step.retry_reason_ref.is_none(),
-        "a refusal records no retry evidence"
-    );
+    assert_eq!(step.state, SubjectStepState::RetryPending);
+    let evidence: SubjectRetryEvidence = serde_json::from_slice(
+        &store.cas.read_object(&step.retry_reason_ref.as_ref().unwrap().digest).unwrap()).unwrap();
+    assert!(evidence.awaits_repair() && evidence.permits_retry(step.active_request_id));
     wires_rx
         .try_recv()
         .expect("the refusal reached the provider");
     assert!(
         wires_rx.try_recv().is_err(),
-        "a non-retryable refusal is not replayed"
+        "a refused credential is not tried again at once"
     );
 }
 
@@ -3578,6 +3578,45 @@ async fn provider_input_rejections_fail_closed_without_input_reselection() {
     }
 }
 
+/// The refusal receipt must not answer every later start once the credential
+/// or the route works again.
+#[tokio::test]
+async fn a_repaired_credential_or_route_answers_the_refused_step_after_reopen() -> anyhow::Result<()> {
+    for refusal in ["401 Unauthorized", "404 Not Found"] {
+        let (dir, store, agent) = fixture();
+        let event = message("hello");
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let (tx, mut wires) = tokio::sync::mpsc::unbounded_channel();
+        let disposition = [("dispose", serde_json::json!({"event_id":event.event_id, "disposition":"acknowledged"}))];
+        let server = tokio::spawn(serve(listener, "repaired", vec![
+            (refusal, r#"{"error":{"message":"refused"}}"#.into()),
+            ("200 OK", chat_body("done\n[end]", &disposition)),
+        ], tx));
+        let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint, "repaired".into()), 1)?;
+        let worker = tokio::spawn(broker.run());
+        let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+        admit_web_event(&store, agent, "first", &event);
+        let cancel = CancellationToken::new();
+        execute_step(1, std::slice::from_ref(&event), &mut subject, &cancel).await.unwrap_err();
+        let first = wires.recv().await.unwrap();
+        let refused = subject.step.step_id;
+        drop((subject, store));
+
+        let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+        let mut subject = state(store.clone(), agent)?.with_broker(handle);
+        let commit = tokio::time::timeout(Duration::from_secs(10),
+            execute_step(1, &[], &mut subject, &cancel)).await??;
+        assert!(commit.is_some(), "{refusal}: the step was not answered");
+        assert_eq!(wires.try_recv()?, first, "{refusal}: the same sealed input is sent again");
+        assert_eq!(store.load_subject(agent)?.0.committed_step_no, 1);
+        assert_eq!(store.subject_request_attempts_for_step(agent, refused)?.len(), 2);
+        server.abort();
+        worker.abort();
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn rejected_correction_reopens_with_smaller_input_and_commits_once() -> anyhow::Result<()> {
     run_rejected_correction(false).await
@@ -3866,7 +3905,7 @@ async fn http_400_rejection_records_reconcilable_dispatch_lost_and_reseals_under
     let mut unchanged = state(store.clone(), agent)
         .unwrap()
         .with_broker(same_handle);
-    let check = super::super::retry_continuation(&mut unchanged, None).unwrap();
+    let check = super::super::retry_continuation(&mut unchanged, None, false).unwrap();
     assert!(matches!(check, super::super::RetryDecision::Stopped(_)));
     assert_eq!(
         store
