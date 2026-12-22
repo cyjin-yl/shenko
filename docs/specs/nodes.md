@@ -173,6 +173,14 @@ CLI (`bin/shenko/src/node_sync.rs`):
 - `sync reconcile --peer <id>` imports verified events and receipts as parallel
   facts. Deduplication preserves original identities; conflicts are not LWW.
   Imported receipt provenance does not confer settlement or dispatch authority.
+- The replication loop inside `shenko start` works for peers enrolled with
+  `sync enroll`: each tick publishes this installation's cognition report and
+  pushes what a peer has not confirmed. Without an enrolled peer a tick does
+  neither. The report's fingerprint covers the whole object closure, so every
+  tick would re-read and re-hash each retained object for a report nobody
+  reads. `sync status`, `sync push`, `sync reconcile` and rejoin observe the
+  Store on demand; a node that only answers other nodes' status requests can
+  therefore show an older report with its own watermark, or none.
 
 Assignment fences and `observe_runtime_roles` remain consumers of an exact
 usable token. A `Primary` observation without one is refused. Capability
