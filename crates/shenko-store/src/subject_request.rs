@@ -498,7 +498,8 @@ impl Store {
             }
             let terminal = active.and_then(SubjectRequestAttempt::latest_terminal);
             let rejected = terminal.is_some_and(|t| t.outcome.pointer("/status/rejected/http_status")
-                .and_then(|v| v.as_u64()) == Some(400));
+                .and_then(|v| v.as_u64()).and_then(|status| u16::try_from(status).ok())
+                .is_some_and(shenko_types::subject::refusal_is_about_input));
             let (reason, codec, limit) = match cause {
                 InferenceReselection::Interrupted(reason) if !rejected => (reason, "SubjectInferenceReselection", None),
                 InferenceReselection::RejectedCorrection if rejected && current.state == SubjectStepState::RetryPending

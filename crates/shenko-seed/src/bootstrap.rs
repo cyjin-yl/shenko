@@ -826,7 +826,7 @@ impl Bootstrap {
                 // has no byte-level recovery at all, and claiming otherwise
                 // would be false.
                 Err(error) if !initial => {
-                    tracing::warn!(error=%error, "home checkpoint closure not refreshed");
+                    tracing::warn!(error=%format!("{error:#}"), "home checkpoint closure not refreshed");
                     Ok(())
                 }
                 Err(error) => Err(error).context("publish the initial home checkpoint closure"),
