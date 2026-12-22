@@ -35,6 +35,9 @@ impl SyncedLink {
     }
 }
 
+/// Retained program files. They are large, so they are never held in memory.
+pub(crate) const EXECUTABLE_FAMILY: &str = "native-implementation/native-executable";
+
 pub struct ContentStore {
     base: PathBuf,
     /// Payload bytes this handle's closure/fingerprint read paths have read
@@ -423,9 +426,7 @@ impl ContentStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let compact = compact_path(&path);
                 if !compact.exists() { return Ok(false); }
-                // Loading verifies the digest; the length is the caller's claim.
-                return self.load_compact(digest, 0)
-                    .and_then(|data| if data.len() as u64 == bytes { Ok(()) } else { Err(mismatch()) })
+                return self.verify_compact(digest, bytes)
                     .and_then(|()| self.sync_object_directories(&compact))
                     .map(|()| true)
                     .map_err(|error| ShenkoError::storage(format!("CAS object re-admission: {error}")));
@@ -539,6 +540,13 @@ impl ContentStore {
                 Ok(ObjectReader { bytes: metadata.len(), regular: metadata.is_file(), source: ObjectSource::Plain(file) })
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if let Ok(mut file) = fs::File::open(compact_path(&self.object_path(digest).map_err(io::Error::other)?)) {
+                    let header = cas_delta::read_header(&mut file)?;
+                    if cas_delta::needs_stream(&header) {
+                        return Ok(ObjectReader { bytes: header.bytes, regular: true,
+                            source: ObjectSource::Stream(Box::new(cas_delta::decode_stream(file, &header)?)) });
+                    }
+                }
                 let data = self.load_compact(digest, 0)?;
                 Ok(ObjectReader { bytes: data.len() as u64, regular: true,
                     source: ObjectSource::Compact(io::Cursor::new(data)) })
@@ -617,12 +625,89 @@ impl ContentStore {
         let path = self.object_path(&object.digest)?;
         match fs::File::open(&path) {
             Ok(mut file) => verify_file(&mut file, &object.digest, object.bytes).map(|_| ()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => self.load_compact(&object.digest, 0)
-                .and_then(|data| if data.len() as u64 == object.bytes { Ok(()) } else { Err(mismatch()) }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => self.verify_compact(&object.digest, object.bytes),
             Err(error) => Err(error),
         }.map_err(|error| ShenkoError::storage(format!("CAS object verification: {error}")))?;
         self.payload_read_bytes.fetch_add(object.bytes, Ordering::Relaxed);
         Ok(())
+    }
+
+    fn verify_compact(&self, digest: &Digest, bytes: u64) -> io::Result<()> {
+        let mut reader = self.open_retained_object(digest)?;
+        let mut hash = blake3::Hasher::new();
+        let read = io::copy(&mut reader, &mut hash)?;
+        if read == bytes && digest.0.strip_prefix("blake3:") == Some(hash.finalize().to_hex().as_str()) {
+            Ok(())
+        } else {
+            Err(mismatch())
+        }
+    }
+
+    /// Give an object that is stored plainly its compact form, and return the
+    /// new size. `None` means it stays plain: compact already, gone, or not
+    /// worth it. The caller holds this store's publication lease.
+    pub(crate) fn compact_stored(&self, digest: &Digest, family: &str) -> io::Result<Option<u64>> {
+        let path = self.object_path(digest).map_err(io::Error::other)?;
+        let compact = compact_path(&path);
+        let mut file = match fs::File::open(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            opened => opened?,
+        };
+        let bytes = file.metadata()?.len();
+        if family == EXECUTABLE_FAMILY {
+            verify_file(&mut file, digest, bytes)?;
+            file.seek(SeekFrom::Start(0))?;
+            let temporary = self.base.join(format!(".object-{}", shenko_types::ids::EntityId::new()));
+            let result = (|| {
+                let output = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+                cas_delta::encode_stream(&mut file, bytes, &output)?;
+                output.sync_all()?;
+                fs::rename(&temporary, &compact)?;
+                self.sync_object_directories(&compact)
+            })();
+            if result.is_err() { let _ = fs::remove_file(&temporary); }
+            result?;
+            // Readers prefer the plain file while it exists; check the other.
+            let mut stored = fs::File::open(&compact)?;
+            let header = cas_delta::read_header(&mut stored)?;
+            let mut hash = blake3::Hasher::new();
+            let read = io::copy(&mut cas_delta::decode_stream(stored, &header)?, &mut hash)?;
+            if read != bytes || digest.0.strip_prefix("blake3:") != Some(hash.finalize().to_hex().as_str()) {
+                fs::remove_file(&compact)?;
+                return Err(mismatch());
+            }
+        } else {
+            if !cas_delta::eligible("application/json", usize::try_from(bytes).unwrap_or(usize::MAX)) { return Ok(None); }
+            let mut data = Vec::with_capacity(bytes as usize);
+            file.read_to_end(&mut data)?;
+            if Digest::blake3(&data) != *digest { return Err(mismatch()); }
+            if self.admit_compact(&data, digest, &path, Some(family))?.is_none() { return Ok(None); }
+        }
+        fs::remove_file(&path)?;
+        Ok(Some(fs::metadata(&compact)?.len()))
+    }
+
+    /// Keep the program file just retained in compact form.
+    pub fn compact_executable(&self, digest: &Digest) -> Result<(), ShenkoError> {
+        self.compact_stored(digest, EXECUTABLE_FAMILY).map(|_| ())
+            .map_err(|error| ShenkoError::storage(format!("CAS executable compaction: {error}")))
+    }
+
+    /// Visit published objects stored as plain files. The visitor returns
+    /// whether to go on; the result tells whether the walk finished.
+    pub(crate) fn for_each_plain_object(
+        &self, mut visit: impl FnMut(Digest, &Path, &fs::Metadata) -> io::Result<bool>,
+    ) -> Result<bool, ShenkoError> {
+        let mut going = true;
+        self.for_each_object_file(|name, entry| {
+            if !going || entry.file_name().len() != name.len() { return Ok(()); }
+            going = entry.metadata().and_then(|metadata|
+                visit(Digest(format!("blake3:{name}")), &entry.path(), &metadata))
+                .or_else(|error| if error.kind() == io::ErrorKind::NotFound { Ok(true) } else { Err(error) })
+                .map_err(|error| ShenkoError::storage(format!("CAS upkeep: {error}")))?;
+            Ok(())
+        })?;
+        Ok(going)
     }
 
     /// The original bytes of a compact object, verified against its digest.
@@ -1005,6 +1090,7 @@ pub(crate) struct ObjectReader {
 enum ObjectSource {
     Plain(fs::File),
     Compact(io::Cursor<Vec<u8>>),
+    Stream(Box<cas_delta::StreamDecoder>),
 }
 
 impl Read for ObjectReader {
@@ -1012,6 +1098,7 @@ impl Read for ObjectReader {
         match &mut self.source {
             ObjectSource::Plain(file) => file.read(buf),
             ObjectSource::Compact(data) => data.read(buf),
+            ObjectSource::Stream(decoder) => decoder.read(buf),
         }
     }
 }

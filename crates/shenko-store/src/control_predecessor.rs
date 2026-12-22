@@ -136,6 +136,16 @@ pub struct ControlPredecessorEvidence {
     pub original_head: SubjectBranchHead,
 }
 
+/// The paged inventory of a codec-3 root. It lists what the store held when
+/// an action was sealed and is read only while that action is unfinished, so
+/// a retained root does not keep its pages alive.
+pub(crate) fn unretained_inventory(object: &ObjectRef, bytes: &[u8]) -> Option<Digest> {
+    if object.codec.name != ROOT_CODEC || object.codec.major != PAGED_INVENTORY_MAJOR { return None; }
+    #[derive(Deserialize)]
+    struct Root { inventory: Option<ObjectRef> }
+    serde_json::from_slice::<Root>(bytes).ok()?.inventory.map(|inventory| inventory.digest)
+}
+
 fn failure(error: anyhow::Error) -> ShenkoError {
     ShenkoError::conflict(format!("ordered action predecessor: {error:#}"))
 }
@@ -1052,7 +1062,45 @@ mod tests {
     }
 
     /// The typed reference a legacy root's own admission payloads name.
-    fn export_reference(store: &Store, export: &crate::cognition::CognitionExport) -> Result<ObjectRef> {
+/// A settled installation loses the pages and keeps everything else readable.
+    #[test]
+    fn the_backlog_pass_drops_inventories_and_compacts_large_records() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("pred.db"), dir.path().join("cas"))?;
+        let (_, head, _, _) = fixture(&store, "backlog")?;
+        let export = store.export_cognition(&crate::cognition::CognitionSnapshotOptions::default())?;
+        let root = legacy_root(&store, &export, PAGED_INVENTORY_MAJOR, &head)?;
+        let sealed: Predecessor = serde_json::from_slice(&store.cas.read_object(&root.digest)?)?;
+        let inventory = sealed.inventory.context("codec 3 has an inventory")?;
+        let closure = crate::roots::object_closure(&store.cas, vec![root.clone()]);
+        assert!(closure.missing.is_empty() && !closure.digests.contains(&inventory.digest));
+
+        // What an older version left: whole plans and a program file.
+        let plan = |n: usize| serde_json::to_vec(&serde_json::json!({
+            "schema_version": 17, "step": n, "text": Digest::blake3(b"plan").0.repeat(2000)}));
+        let mut elf = b"\x7fELF".to_vec();
+        elf.resize(40 * 1024 * 1024, 7);
+        let mut plain = vec![(Digest::blake3(&elf), elf)];
+        for n in 0..5 { let bytes = plan(n)?; plain.push((Digest::blake3(&bytes), bytes)); }
+        for (_, bytes) in &plain {
+            store.cas.seal_object(bytes, "application/octet-stream", "older", "plain", 1)?;
+        }
+
+        assert_eq!(store.convert_stored_objects(&|| true)?.context("stopped pass")?.complete, false);
+        let report = store.convert_stored_objects(&|| false)?.context("first pass")?;
+        assert!(report.complete && report.released_pages > 0 && report.converted >= 6, "{report:?}");
+        assert!(report.bytes_after * 50 < report.bytes_before, "{report:?}");
+        assert!(!store.cas.object_exists(&inventory.digest));
+        assert!(crate::roots::object_closure(&store.cas, vec![root]).missing.is_empty());
+        for (digest, bytes) in &plain {
+            assert!(store.cas.readmit_existing(digest, bytes.len() as u64)?);
+            assert_eq!(&store.cas.read_object(digest)?, bytes);
+        }
+        assert_eq!(store.convert_stored_objects(&|| false)?, None, "the pass runs once");
+        Ok(())
+    }
+
+        fn export_reference(store: &Store, export: &crate::cognition::CognitionExport) -> Result<ObjectRef> {
         let manifest = &export.manifest;
         let mut roots = BTreeMap::new();
         let inventory: BTreeSet<Digest> =
