@@ -34,7 +34,7 @@ pub(crate) const HEADER_BYTES: usize = 8 + 8 + 32;
 /// Below this a file already costs little more than its directory entry.
 const MIN_BYTES: usize = 64 * 1024;
 /// Encoding and decoding hold the object and its base in memory.
-const MAX_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = 32 * 1024 * 1024;
 const CHAIN_LENGTH: u32 = 64;
 /// More frames than any chain this module writes can need.
 pub(crate) const MAX_DEPTH: usize = 16;
