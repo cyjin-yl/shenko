@@ -7,9 +7,11 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::Result;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use shenko_types::object::{Digest, ObjectRef, SchemaRef, SealedObjectRef};
 use shenko_types::error::ShenkoError;
+
+use crate::cas_delta::{self, COMPACT_SUFFIX, Chains, DEPENDENTS_SUFFIX};
 
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +43,8 @@ pub struct ContentStore {
     /// skipped the CAS; GC scans and prefix reads are deliberately not
     /// counted here.
     payload_read_bytes: AtomicU64,
+    /// Where the next compact object of each family finds its base.
+    chains: Mutex<Chains>,
     /// Directory links whose ancestor directories THIS `ContentStore` already
     /// durably synced (`sync_directory`). Keyed by exact `(dev, ino, ctime)`
     /// so any unlink, replacement, or in-place mutation invalidates the entry;
@@ -87,7 +91,7 @@ impl PendingObjectGraph<'_> {
         let directories = &mut self.directories;
         #[cfg(unix)]
         let pending_synced = &mut self.pending_synced;
-        cas.write_object_bytes(data, &digest, &path, |path, _synced_link| {
+        cas.write_object_bytes(data, &digest, &path, None, |path, _synced_link| {
             let parent = path.parent().ok_or_else(||
                 io::Error::new(io::ErrorKind::InvalidInput, "CAS object has no parent"))?;
             for directory in parent.ancestors() {
@@ -131,6 +135,7 @@ impl ContentStore {
         Ok(Self {
             base,
             payload_read_bytes: AtomicU64::new(0),
+            chains: Mutex::new(Chains::new()),
             #[cfg(unix)]
             synced_links: RwLock::new(HashMap::new()),
         })
@@ -148,6 +153,7 @@ impl ContentStore {
         Ok(Self {
             base,
             payload_read_bytes: AtomicU64::new(0),
+            chains: Mutex::new(Chains::new()),
             #[cfg(unix)]
             synced_links: RwLock::new(HashMap::new()),
         })
@@ -194,7 +200,9 @@ impl ContentStore {
     ) -> Result<SealedObjectRef, ShenkoError> {
         let digest = Digest::blake3(data);
         let path = self.object_path(&digest)?;
-        self.write_object_bytes(data, &digest, &path, |path, _link| {
+        let family = cas_delta::eligible(media_type, data.len())
+            .then(|| format!("{namespace}/{codec_name}"));
+        self.write_object_bytes(data, &digest, &path, family.as_deref(), |path, _link| {
             self.sync_object_directories(path)?;
             #[cfg(unix)]
             if let Some(link) = _link {
@@ -234,7 +242,7 @@ impl ContentStore {
     }
 
     fn write_object_bytes(
-        &self, data: &[u8], digest: &Digest, path: &Path,
+        &self, data: &[u8], digest: &Digest, path: &Path, family: Option<&str>,
         #[cfg(unix)] directories: impl FnOnce(&Path, Option<SyncedLink>) -> io::Result<()>,
         #[cfg(not(unix))] directories: impl FnOnce(&Path, Option<()>) -> io::Result<()>,
     ) -> Result<(), ShenkoError> {
@@ -257,6 +265,20 @@ impl ContentStore {
                         let _ = meta;
                         directories(path, None)
                     }
+                })
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+                && let Some(compact) = self.admit_compact(data, digest, path, family).transpose() =>
+            {
+                compact.and_then(|compact| {
+                    #[cfg(unix)]
+                    {
+                        let link = SyncedLink::from_metadata(&fs::metadata(&compact)?);
+                        if self.is_link_synced(digest, link) { return Ok(()); }
+                        directories(&compact, Some(link))
+                    }
+                    #[cfg(not(unix))]
+                    directories(&compact, None)
                 })
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -398,7 +420,16 @@ impl ContentStore {
         let path = self.object_path(digest)?;
         let mut existing = match fs::File::open(&path) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let compact = compact_path(&path);
+                if !compact.exists() { return Ok(false); }
+                // Loading verifies the digest; the length is the caller's claim.
+                return self.load_compact(digest, 0)
+                    .and_then(|data| if data.len() as u64 == bytes { Ok(()) } else { Err(mismatch()) })
+                    .and_then(|()| self.sync_object_directories(&compact))
+                    .map(|()| true)
+                    .map_err(|error| ShenkoError::storage(format!("CAS object re-admission: {error}")));
+            }
             Err(error) => return Err(ShenkoError::storage(format!("CAS object open: {error}"))),
         };
         let result = verify_file(&mut existing, digest, bytes).and_then(|_meta| {
@@ -424,15 +455,17 @@ impl ContentStore {
         match fs::metadata(&path) {
             Ok(meta) if meta.is_file() => Ok(Some(meta.len())),
             Ok(_) => Ok(None),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => compact_len(&path)
+                .map_err(|error| ShenkoError::storage(format!("cas stat {digest}: {error}"))),
             Err(error) => Err(ShenkoError::storage(format!("cas stat {digest}: {error}"))),
         }
     }
 
     /// The first `limit` bytes of an object, without reading the rest.
     pub fn read_prefix(&self, digest: &Digest, limit: usize) -> Result<Vec<u8>, ShenkoError> {
-        let path = self.object_path(digest)?;
-        let file = fs::File::open(&path).map_err(|e| ShenkoError::not_found(format!("cas read {digest}: {e}")))?;
+        self.object_path(digest)?;
+        let file = self.open_retained_object(digest)
+            .map_err(|e| ShenkoError::not_found(format!("cas read {digest}: {e}")))?;
         let mut prefix = Vec::with_capacity(limit.min(1 << 20));
         file.take(limit as u64)
             .read_to_end(&mut prefix)
@@ -442,7 +475,10 @@ impl ContentStore {
 
     pub fn read_object(&self, digest: &Digest) -> Result<Vec<u8>, ShenkoError> {
         let path = self.object_path(digest)?;
-        let bytes = fs::read(&path).map_err(|e| ShenkoError::not_found(format!("cas read {digest}: {e}")))?;
+        let bytes = match fs::read(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => self.load_compact(digest, 0),
+            read => read,
+        }.map_err(|e| ShenkoError::not_found(format!("cas read {digest}: {e}")))?;
         self.payload_read_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         Ok(bytes)
     }
@@ -456,8 +492,8 @@ impl ContentStore {
         needles: &[Digest],
     ) -> Result<Vec<usize>, ShenkoError> {
         if needles.is_empty() { return Ok(Vec::new()); }
-        let path = self.object_path(object)?;
-        let file = fs::File::open(path)
+        self.object_path(object)?;
+        let file = self.open_retained_object(object)
             .map_err(|error| ShenkoError::storage(format!("CAS object scan: {error}")))?;
         let needles: Vec<&[u8]> = needles.iter().map(|digest| digest.0.as_bytes()).collect();
         let width = needles.iter().map(|needle| needle.len()).max().unwrap_or(0);
@@ -488,7 +524,7 @@ impl ContentStore {
 
     /// Audit a digest in this CAS with bounded streaming reads. The caller
     /// verifies the complete length/hash; no historical locator is followed.
-    pub(crate) fn open_retained_object(&self, digest: &Digest) -> io::Result<fs::File> {
+    pub(crate) fn open_retained_object(&self, digest: &Digest) -> io::Result<ObjectReader> {
         let path = self.object_path(digest).map_err(io::Error::other)?;
         let mut options = fs::OpenOptions::new();
         options.read(true);
@@ -497,7 +533,18 @@ impl ContentStore {
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        options.open(path)
+        match options.open(path) {
+            Ok(file) => {
+                let metadata = file.metadata()?;
+                Ok(ObjectReader { bytes: metadata.len(), regular: metadata.is_file(), source: ObjectSource::Plain(file) })
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let data = self.load_compact(digest, 0)?;
+                Ok(ObjectReader { bytes: data.len() as u64, regular: true,
+                    source: ObjectSource::Compact(io::Cursor::new(data)) })
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Read at most 1 MiB authenticated by a separately trusted index. This
@@ -523,7 +570,16 @@ impl ContentStore {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
             }
-            let mut file = options.open(path)?;
+            let mut file = match options.open(path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let data = self.load_compact(object, 0)?;
+                    if data.len() as u64 != object_bytes { return Err(mismatch()); }
+                    let range = data[offset as usize..][..bytes].to_vec();
+                    if Digest::blake3(&range) != *range_digest { return Err(mismatch()); }
+                    return Ok(range);
+                }
+                opened => opened?,
+            };
             let metadata = file.metadata()?;
             if !metadata.is_file() || metadata.len() != object_bytes {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "CAS indexed object size/type mismatch"));
@@ -542,13 +598,195 @@ impl ContentStore {
     /// Resolve immutable content in THIS store, never a historical locator.
     pub fn verified_object_path(&self, object: &ObjectRef) -> Result<PathBuf, ShenkoError> {
         let path = self.object_path(&object.digest)?;
-        let mut file = fs::File::open(&path)
-            .map_err(|error| ShenkoError::storage(format!("CAS object open: {error}")))?;
+        let mut file = match fs::File::open(&path) {
+            // The caller needs a real file with these bytes.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => self.expand_compact(&object.digest, &path)
+                .and_then(|()| fs::File::open(&path)),
+            opened => opened,
+        }.map_err(|error| ShenkoError::storage(format!("CAS object open: {error}")))?;
         verify_file(&mut file, &object.digest, object.bytes)
             .map_err(|error| ShenkoError::storage(format!("CAS object verification: {error}")))?;
         // `verify_file` proves it read exactly `object.bytes`; count them.
         self.payload_read_bytes.fetch_add(object.bytes, Ordering::Relaxed);
         Ok(path)
+    }
+
+    /// Prove this store holds exactly the referenced bytes, for callers that
+    /// need no file. A compact object stays compact.
+    pub fn verify_object(&self, object: &ObjectRef) -> Result<(), ShenkoError> {
+        let path = self.object_path(&object.digest)?;
+        match fs::File::open(&path) {
+            Ok(mut file) => verify_file(&mut file, &object.digest, object.bytes).map(|_| ()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => self.load_compact(&object.digest, 0)
+                .and_then(|data| if data.len() as u64 == object.bytes { Ok(()) } else { Err(mismatch()) }),
+            Err(error) => Err(error),
+        }.map_err(|error| ShenkoError::storage(format!("CAS object verification: {error}")))?;
+        self.payload_read_bytes.fetch_add(object.bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// The original bytes of a compact object, verified against its digest.
+    fn load_compact(&self, digest: &Digest, depth: usize) -> io::Result<Vec<u8>> {
+        let path = self.object_path(digest).map_err(io::Error::other)?;
+        let mut file = match fs::File::open(compact_path(&path)) {
+            // A concurrent expansion replaces the compact file with a plain one.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let data = fs::read(&path)?;
+                return if Digest::blake3(&data) == *digest { Ok(data) } else { Err(mismatch()) };
+            }
+            opened => opened?,
+        };
+        let header = cas_delta::read_header(&mut file)?;
+        let base = match &header.base {
+            Some(_) if depth >= cas_delta::MAX_DEPTH =>
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "compact CAS chain is too deep")),
+            // Its base being gone is damage, never an absent object.
+            Some(base) => self.load_base(base, depth + 1).map_err(|error|
+                io::Error::new(io::ErrorKind::InvalidData, format!("compact CAS base {base}: {error}")))?,
+            None => Vec::new(),
+        };
+        let mut frame = Vec::new();
+        file.read_to_end(&mut frame)?;
+        let data = cas_delta::decode(&frame, &header, &base)?;
+        if Digest::blake3(&data) == *digest { Ok(data) } else { Err(mismatch()) }
+    }
+
+    fn load_base(&self, digest: &Digest, depth: usize) -> io::Result<Vec<u8>> {
+        match fs::read(self.object_path(digest).map_err(io::Error::other)?) {
+            Ok(data) if Digest::blake3(&data) == *digest => Ok(data),
+            Ok(_) => Err(mismatch()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => self.load_compact(digest, depth),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Hold `data` in compact form. Returns its path when this store already
+    /// held it that way or just stored it, and `None` when it stays plain.
+    fn admit_compact(&self, data: &[u8], digest: &Digest, path: &Path, family: Option<&str>) -> io::Result<Option<PathBuf>> {
+        let compact = compact_path(path);
+        if compact.exists() {
+            return if self.load_compact(digest, 0)? == data { Ok(Some(compact)) } else { Err(mismatch()) };
+        }
+        let Some(family) = family else { return Ok(None) };
+        let (position, base) = {
+            let mut chains = self.chains.lock();
+            let chain = chains.entry(family.to_owned()).or_insert_with(|| self.read_chain(family));
+            (chain.position(), chain.base().cloned())
+        };
+        // A base that cannot be read only costs a new start of the chain.
+        let base = base.filter(|base| base != digest)
+            .and_then(|base| Some((self.load_base(&base, 0).ok()?, base)));
+        let mut encoded = cas_delta::encode(data, base.as_ref().map(|(bytes, base)| (base, bytes.as_slice())))?;
+        let mut base = base.map(|(_, base)| base);
+        // The text changed so much that following objects should not look
+        // back past this one.
+        if base.is_some() && encoded.as_ref().is_none_or(|encoded| encoded.len() > data.len() / 8) {
+            let alone = cas_delta::encode(data, None)?;
+            let delta = encoded.as_ref().map_or(usize::MAX, Vec::len);
+            if alone.as_ref().is_some_and(|alone| alone.len() <= delta.saturating_add(delta / 4)) {
+                encoded = alone;
+                base = None;
+            }
+        }
+        let Some(encoded) = encoded else { return Ok(None) };
+        self.publish_compact(digest, &compact, &encoded, base.as_ref())?;
+        let chain = {
+            let mut chains = self.chains.lock();
+            let chain = chains.entry(family.to_owned()).or_default();
+            chain.push(position, base.as_ref(), digest);
+            chain.clone()
+        };
+        self.write_chain(family, &chain);
+        Ok(Some(compact))
+    }
+
+    /// Make one compact file durable. Its dependency is recorded first, so a
+    /// removal of the base can always find it.
+    fn publish_compact(&self, digest: &Digest, compact: &Path, encoded: &[u8], base: Option<&Digest>) -> io::Result<()> {
+        if let Some(base) = base {
+            let dependents = suffixed(&self.object_path(base).map_err(io::Error::other)?, DEPENDENTS_SUFFIX);
+            let created = !dependents.exists();
+            let mut file = fs::OpenOptions::new().create(true).append(true).open(&dependents)?;
+            file.write_all(format!("{}\n", digest.0).as_bytes())?;
+            file.sync_data()?;
+            if created { sync_directory(dependents.parent().expect("CAS object has a parent"))?; }
+        }
+        self.publish_file(compact, encoded)?;
+        #[cfg(unix)]
+        self.record_synced_link(digest, SyncedLink::from_metadata(&fs::metadata(compact)?));
+        Ok(())
+    }
+
+    fn publish_file(&self, destination: &Path, data: &[u8]) -> io::Result<()> {
+        let temporary = self.base.join(format!(".object-{}", shenko_types::ids::EntityId::new()));
+        let mut output = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        let result = (|| {
+            output.write_all(data)?;
+            output.sync_all()?;
+            fs::create_dir_all(destination.parent().expect("CAS object has a parent"))?;
+            fs::rename(&temporary, destination)?;
+            self.sync_object_directories(destination)
+        })();
+        if result.is_err() { let _ = fs::remove_file(&temporary); }
+        result
+    }
+
+    /// Give a compact object its plain file back. Dependents keep working:
+    /// a base is read from either form.
+    fn expand_compact(&self, digest: &Digest, path: &Path) -> io::Result<()> {
+        let data = self.load_compact(digest, 0)?;
+        self.publish_file(path, &data)?;
+        match fs::remove_file(compact_path(path)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    /// Before an object goes, objects encoded against it get their own frame.
+    fn release_dependents(&self, digest: &Digest, path: &Path) -> io::Result<()> {
+        let list = suffixed(path, DEPENDENTS_SUFFIX);
+        let text = match fs::read_to_string(&list) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            read => read?,
+        };
+        for dependent in text.lines().map(|line| Digest(line.to_owned())) {
+            let Ok(target) = self.object_path(&dependent) else { continue };
+            let compact = compact_path(&target);
+            let header = match fs::File::open(&compact) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                opened => cas_delta::read_header(&mut opened?)?,
+            };
+            if header.base.as_ref() != Some(digest) { continue; }
+            let data = self.load_compact(&dependent, 0)?;
+            match cas_delta::encode(&data, None)? {
+                Some(encoded) => self.publish_compact(&dependent, &compact, &encoded, None)?,
+                None => self.expand_compact(&dependent, &target)?,
+            }
+        }
+        fs::remove_file(&list)
+    }
+
+    fn chain_path(&self, family: &str) -> PathBuf {
+        self.base.join(format!(".chain-{}", &blake3::hash(family.as_bytes()).to_hex()[..16]))
+    }
+
+    /// The chain position survives restarts as a hint. Losing it, or finding
+    /// an unusable one, only starts a new chain.
+    fn read_chain(&self, family: &str) -> cas_delta::Chain {
+        fs::read(self.chain_path(family)).ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    }
+
+    fn write_chain(&self, family: &str, chain: &cas_delta::Chain) {
+        let path = self.chain_path(family);
+        let temporary = self.base.join(format!(".chain-{}.next", shenko_types::ids::EntityId::new()));
+        let written = serde_json::to_vec(chain).map_err(io::Error::other)
+            .and_then(|bytes| fs::write(&temporary, bytes))
+            .and_then(|()| fs::rename(&temporary, &path));
+        if let Err(error) = written {
+            let _ = fs::remove_file(&temporary);
+            tracing::debug!(%error, "compact object chain hint not saved");
+        }
     }
 
     fn publish_temporary(&self, temporary: &Path, destination: &Path, digest: &Digest, bytes: u64) -> io::Result<()> {
@@ -584,11 +822,12 @@ impl ContentStore {
     }
 
     pub fn object_exists(&self, digest: &Digest) -> bool {
-        self.object_path(digest).is_ok_and(|path| path.exists())
+        self.object_path(digest).is_ok_and(|path| path.exists() || compact_path(&path).exists())
     }
 
     pub fn object_size(&self, digest: &Digest) -> Option<u64> {
-        fs::metadata(self.object_path(digest).ok()?).ok().map(|m| m.len())
+        let path = self.object_path(digest).ok()?;
+        fs::metadata(&path).ok().map(|m| m.len()).or_else(|| compact_len(&path).ok().flatten())
     }
 
     /// The admitted object directory. Callers that reason about the whole
@@ -686,6 +925,7 @@ impl ContentStore {
                 for object in objects {
                     let name = object.file_name();
                     let Some(name) = name.to_str() else { continue };
+                    let name = name.strip_suffix(COMPACT_SUFFIX).unwrap_or(name);
                     if name.len() != 64
                         || !name.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
                     {
@@ -726,13 +966,19 @@ impl ContentStore {
         let path = self.object_path(digest)?;
         #[cfg(unix)]
         self.synced_links.write().remove(digest);
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => {
-                return Err(ShenkoError::storage(format!("CAS object removal: {error}")));
+        self.release_dependents(digest, &path)
+            .map_err(|error| ShenkoError::storage(format!("CAS object removal: {error}")))?;
+        let mut removed = false;
+        for form in [&path, &compact_path(&path)] {
+            match fs::remove_file(form) {
+                Ok(()) => removed = true,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(ShenkoError::storage(format!("CAS object removal: {error}")));
+                }
             }
         }
+        if !removed { return Ok(false); }
         let shard = path.parent().expect("CAS object has a parent");
         for directory in [shard, shard.parent().expect("CAS shard has a parent")] {
             sync_directory(directory).map_err(|error| {
@@ -741,6 +987,48 @@ impl ContentStore {
         }
         Ok(true)
     }
+}
+
+/// One object's original bytes, whatever form they are stored in.
+pub(crate) struct ObjectReader {
+    pub(crate) bytes: u64,
+    pub(crate) regular: bool,
+    source: ObjectSource,
+}
+
+enum ObjectSource {
+    Plain(fs::File),
+    Compact(io::Cursor<Vec<u8>>),
+}
+
+impl Read for ObjectReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match &mut self.source {
+            ObjectSource::Plain(file) => file.read(buf),
+            ObjectSource::Compact(data) => data.read(buf),
+        }
+    }
+}
+
+fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn compact_path(path: &Path) -> PathBuf { suffixed(path, COMPACT_SUFFIX) }
+
+/// The logical length a compact file declares, or `None` without one.
+fn compact_len(path: &Path) -> io::Result<Option<u64>> {
+    match fs::File::open(compact_path(path)) {
+        Ok(mut file) => Ok(Some(cas_delta::read_header(&mut file)?.bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn mismatch() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "CAS object digest/size mismatch")
 }
 
 /// Make a directory entry change durable. Filesystem journaling alone is not
@@ -837,6 +1125,97 @@ mod tests {
         };
         assert!(format!("{refused:#}").contains("digest/size mismatch"));
         assert_eq!(fs::read(&path)?, damaged);
+        Ok(())
+    }
+
+    /// A plan-shaped object: a long shared history plus what step `n` added.
+    fn plan(n: usize) -> Vec<u8> {
+        let messages: Vec<String> = (0..400 + n).map(|i|
+            format!("message {i} {}", Digest::blake3(&i.to_le_bytes()).0.repeat(6))).collect();
+        serde_json::to_vec(&serde_json::json!({"step_no": n, "messages": messages})).unwrap()
+    }
+
+    fn seal_plan(cas: &ContentStore, n: usize) -> Result<ObjectRef> {
+        Ok(cas.seal_object(&plan(n), "application/json", "input_plans", "subject_step_input", 18)?.object)
+    }
+
+    #[test]
+    fn successive_plans_store_only_what_changed_and_read_back_whole() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let base = directory.path().join("cas");
+        let mut cas = ContentStore::new(base.clone())?;
+        let mut sealed = Vec::new();
+        for n in 0..70 {
+            // The chain continues in a later process.
+            if n == 20 { cas = ContentStore::new(base.clone())?; }
+            sealed.push(seal_plan(&cas, n)?);
+        }
+        let (mut stored, mut logical, mut plain) = (0, 0, 0);
+        for (n, object) in sealed.iter().enumerate() {
+            let bytes = plan(n);
+            let path = cas.object_path(&object.digest)?;
+            plain += usize::from(path.exists());
+            stored += fs::metadata(compact_path(&path))?.len();
+            logical += bytes.len() as u64;
+            assert_eq!(cas.read_object(&object.digest)?, bytes);
+            assert_eq!(cas.object_len(&object.digest)?, Some(bytes.len() as u64));
+            assert_eq!(cas.object_size(&object.digest), Some(bytes.len() as u64));
+            assert_eq!(cas.read_prefix(&object.digest, 32)?, bytes[..32]);
+            cas.verify_object(object)?;
+        }
+        assert_eq!(plain, 0);
+        assert!(stored * 20 < logical, "stored {stored} of {logical} bytes");
+        let mut digests: Vec<Digest> = sealed.iter().map(|object| object.digest.clone()).collect();
+        digests.sort();
+        assert_eq!(cas.object_digests()?, digests);
+        // Sealing the same bytes again finds the compact object.
+        let stamp = cas.structural_stamp()?;
+        assert_eq!(seal_plan(&cas, 33)?.digest, sealed[33].digest);
+        assert_eq!(cas.structural_stamp()?, stamp);
+        Ok(())
+    }
+
+    #[test]
+    fn removing_or_expanding_a_base_keeps_the_objects_built_on_it() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let cas = ContentStore::new(directory.path().join("cas"))?;
+        let sealed: Vec<ObjectRef> = (0..12).map(|n| seal_plan(&cas, n)).collect::<Result<_>>()?;
+        // A caller that needs a file gets one; the chain above it still reads.
+        let path = cas.verified_object_path(&sealed[8])?;
+        assert_eq!(fs::read(&path)?, plan(8));
+        assert!(!compact_path(&path).exists());
+        assert_eq!(cas.read_object(&sealed[11].digest)?, plan(11));
+        for removed in [0, 8] {
+            assert!(cas.remove_object(&sealed[removed].digest)?);
+            assert!(!cas.object_exists(&sealed[removed].digest));
+            assert!(!cas.remove_object(&sealed[removed].digest)?);
+        }
+        for n in (0..12).filter(|n| ![0, 8].contains(n)) {
+            assert_eq!(cas.read_object(&sealed[n].digest)?, plan(n), "plan {n}");
+        }
+        // The chain hint may still name a removed base; sealing goes on.
+        let next = seal_plan(&cas, 12)?;
+        assert_eq!(cas.read_object(&next.digest)?, plan(12));
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_base_is_reported_and_never_decoded_into_other_bytes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let cas = ContentStore::new(directory.path().join("cas"))?;
+        let first = seal_plan(&cas, 0)?;
+        let second = seal_plan(&cas, 1)?;
+        let base = compact_path(&cas.object_path(&first.digest)?);
+        let mut bytes = fs::read(&base)?;
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0xff;
+        fs::write(&base, bytes)?;
+        for object in [&first, &second] {
+            assert!(cas.read_object(&object.digest).is_err());
+            assert!(cas.verify_object(object).is_err());
+        }
+        assert!(seal_plan(&cas, 0).is_err(), "a damaged object is not silently replaced");
+        assert_eq!(cas.read_object(&seal_plan(&cas, 2)?.digest)?, plan(2), "later objects start over");
         Ok(())
     }
 
