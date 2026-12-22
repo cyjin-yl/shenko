@@ -785,6 +785,13 @@ fn legacy_entries_migrate_once_with_their_retirement() -> Result<()> {
     let documents = failure.documents.list(failure.agent, false)?;
     assert!(documents.is_empty(), "a failed migration must create no document");
 
+    // The resident worker waits before it tries the entry again: every
+    // attempt leaves a durable intent.
+    let now = chrono::Utc::now().timestamp_millis();
+    let page = |due| failure.store.pending_memory_document_migration_page(failure.agent, Some(due), 64);
+    assert!(page(now)?.is_empty());
+    assert_eq!(page(now + 11_000)?.len(), 1);
+
     // Once the obstruction is gone, the retry completes.
     std::fs::remove_file(failure.repo().join("UNMANAGED.md"))?;
     let retried = failure.documents.migrate_legacy_entries(failure.agent, failure.branch, 64)?;

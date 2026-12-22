@@ -1639,9 +1639,14 @@ impl Store {
     /// migration keeps failing moves to the back of the queue on every
     /// attempt, so one permanently broken entry cannot hold the whole page
     /// and starve every entry behind it, while still staying retryable.
+    ///
+    /// With `due_at_ms`, a failed entry waits after each attempt: 10 seconds,
+    /// doubled per attempt, at most one hour. Every attempt leaves a durable
+    /// intent, so a resident loop must not repeat them at its own rate.
     pub fn pending_memory_document_migration_page(
         &self,
         agent_id: EntityId,
+        due_at_ms: Option<i64>,
         limit: usize,
     ) -> Result<Vec<MemoryEntry>, ShenkoError> {
         let ids = {
@@ -1651,7 +1656,8 @@ impl Store {
                     "SELECT m.entry_id FROM memory_entries m
                       LEFT JOIN memory_document_migrations j ON j.entry_id = m.entry_id
                       WHERE m.agent_id=?1
-                        AND (j.entry_id IS NULL OR j.state='failed')
+                        AND (j.entry_id IS NULL OR (j.state='failed' AND (?3 IS NULL
+                          OR j.updated_at_ms + MIN(3600000, 5000 << MIN(j.attempts, 10)) <= ?3)))
                       ORDER BY (j.entry_id IS NOT NULL),
                         COALESCE(j.updated_at_ms, 0), m.entry_id
                       LIMIT ?2",
@@ -1661,6 +1667,7 @@ impl Store {
                 params![
                     agent_id.to_string(),
                     limit.clamp(1, 4096) as i64,
+                    due_at_ms,
                 ],
                 |row| row.get::<_, String>(0),
             )
@@ -1675,6 +1682,20 @@ impl Store {
                     .ok_or_else(|| ShenkoError::not_found("memory entry"))
             })
             .collect()
+    }
+
+    /// How many legacy entries of one subject still have no document.
+    pub fn unmigrated_memory_entry_count(&self, agent_id: EntityId) -> Result<usize, ShenkoError> {
+        let conn = self.ledger.conn.lock();
+        conn.query_row(
+            "SELECT COUNT(*) FROM memory_entries m
+              LEFT JOIN memory_document_migrations j ON j.entry_id = m.entry_id
+              WHERE m.agent_id=?1 AND (j.entry_id IS NULL OR j.state='failed')",
+            [agent_id.to_string()],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|count| count as usize)
+        .map_err(db)
     }
 
     /// How many entries of one subject already migrated. Migration progress

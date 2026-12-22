@@ -87,7 +87,7 @@ impl MemoryWorker {
             .unwrap_or_else(EntityId::nil);
         documents.ensure_default_entry(self.agent_id, branch)?;
         let published = documents.publish_pending(self.agent_id)?;
-        let migrated = documents.migrate_legacy_entries(self.agent_id, branch, 64)?;
+        let migrated = documents.migrate_due_legacy_entries(self.agent_id, branch, 64)?;
         // Observe this subject's managed memory directory, then admit the
         // observation as the subject's own change under the reconciliation's
         // durable operation provenance, and publish it through the same

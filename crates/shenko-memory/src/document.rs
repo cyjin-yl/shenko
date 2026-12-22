@@ -1319,9 +1319,30 @@ impl MemoryDocumentStore {
         branch_id: EntityId,
         limit: usize,
     ) -> Result<MemoryDocumentMigrationOutcome> {
+        self.migrate_entries(agent_id, branch_id, None, limit)
+    }
+
+    /// The same page for the resident worker: an entry which failed waits
+    /// for its delay before the next attempt.
+    pub(crate) fn migrate_due_legacy_entries(
+        &self,
+        agent_id: EntityId,
+        branch_id: EntityId,
+        limit: usize,
+    ) -> Result<MemoryDocumentMigrationOutcome> {
+        self.migrate_entries(agent_id, branch_id, Some(chrono::Utc::now().timestamp_millis()), limit)
+    }
+
+    fn migrate_entries(
+        &self,
+        agent_id: EntityId,
+        branch_id: EntityId,
+        due_at_ms: Option<i64>,
+        limit: usize,
+    ) -> Result<MemoryDocumentMigrationOutcome> {
         let pending = self
             .store
-            .pending_memory_document_migration_page(agent_id, limit)?;
+            .pending_memory_document_migration_page(agent_id, due_at_ms, limit)?;
         let mut outcome = MemoryDocumentMigrationOutcome::default();
         for entry in pending {
             let path = format!("legacy/entries/{}.md", entry.entry_id);
@@ -1415,10 +1436,7 @@ impl MemoryDocumentStore {
                 }
             }
         }
-        outcome.remaining = self
-            .store
-            .pending_memory_document_migration_page(agent_id, usize::MAX)?
-            .len();
+        outcome.remaining = self.store.unmigrated_memory_entry_count(agent_id)?;
         Ok(outcome)
     }
 
