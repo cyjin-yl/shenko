@@ -483,6 +483,7 @@ pub(crate) async fn start(
         task
     });
     let started = subject_task.is_some();
+    if started { spawn_object_upkeep(&store, &cancel); }
     let observation = if started {
         info!("subject loop started");
         node_sync::observe(&data_dir, &store, runtime_instance, primary_fence.as_ref())
@@ -705,6 +706,25 @@ fn file_peers(data_dir: &std::path::Path) -> Result<Vec<shenko_ui::files::FilePe
             failure: state.failure.map(|failure| failure.reason),
         })
         .collect())
+}
+
+/// Convert objects left by older versions once the subject is running. The
+/// task stops with the runtime and resumes at the next start.
+fn spawn_object_upkeep(store: &Arc<shenko_store::store::Store>, cancel: &tokio_util::sync::CancellationToken) {
+    let store = Arc::clone(store);
+    let cancel = cancel.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            () = tokio::time::sleep(std::time::Duration::from_secs(120)) => {}
+        }
+        match tokio::task::spawn_blocking(move || store.convert_stored_objects(&|| cancel.is_cancelled())).await {
+            Ok(Ok(None)) => {}
+            Ok(Ok(Some(report))) => info!(?report, "stored objects converted"),
+            Ok(Err(error)) => tracing::warn!(%error, "stored object conversion stopped; it resumes at the next start"),
+            Err(error) => tracing::warn!(%error, "stored object conversion task failed"),
+        }
+    });
 }
 
 #[cfg(test)]
