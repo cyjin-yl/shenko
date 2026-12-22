@@ -905,9 +905,11 @@ pub fn commit_admission(
     store: &Store,
     admission: &shenko_types::authority::CommitAdmission,
     objects: impl Iterator<Item = Result<shenko_types::authority::CommitAdmissionObject>>,
+    seen: std::sync::Arc<shenko_node::ControlObjectMemory>,
     cancel: &CancellationToken,
 ) -> Result<shenko_types::authority::CommitAuthorityGrant> {
     let mut node = open_node(data_dir, store)?;
+    node.share_object_memory(seen);
     let proposed = node.propose_admission_stream(admission, objects)?;
     if let Some(grant) = proposed.grant {
         return Ok(grant);

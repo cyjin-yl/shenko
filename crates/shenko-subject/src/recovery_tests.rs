@@ -7275,8 +7275,8 @@ async fn an_unresolved_reconciliation_wave_cannot_starve_a_later_ready_child() {
 
 /// C04: registry revision is a local installation epoch, not implementation
 /// identity. A generic frozen task remains executable after the same plugin and
-/// artifact are uninstalled and registered again, while a real artifact change
-/// is still refused by Store admission.
+/// artifact are uninstalled and registered again, while another plugin's
+/// implementation is refused by Store admission.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frozen_generic_task_survives_same_implementation_reregistration() {
     let (_dir, store, agent) = fixture();
@@ -7343,7 +7343,7 @@ async fn frozen_generic_task_survives_same_implementation_reregistration() {
     assert!(offered.same_implementation(&frozen.implementation_ref));
 
     let mut changed = frozen.implementation_ref.clone();
-    changed.artifact_digest = shenko_types::object::Digest::blake3(b"fixture.gated/different");
+    changed.plugin_id = EntityId::new();
     let error = store
         .claim_native_task(frozen.task_id, changed, false)
         .unwrap_err();
@@ -7372,8 +7372,34 @@ async fn frozen_generic_task_survives_same_implementation_reregistration() {
     supervisor.stop().await.unwrap();
 }
 
-/// C04 restart: a fresh Store/runtime registry starts its own epoch counter. The
-/// persisted task still names the same immutable plugin/artifact and must run.
+/// The same plugin after an update of the installation.
+struct UpdatedHandler(GatedHandler);
+
+#[async_trait::async_trait]
+impl shenko_kernel::task::NativeTaskHandler for UpdatedHandler {
+    fn joins_execution_on_cancel(&self) -> bool { true }
+
+    fn descriptor(&self) -> anyhow::Result<shenko_kernel::task::NativeTaskDescriptor> {
+        let mut descriptor = self.0.descriptor()?;
+        descriptor.implementation_ref.artifact_digest =
+            shenko_types::object::Digest::blake3(b"fixture.gated/updated");
+        Ok(descriptor)
+    }
+
+    async fn execute(
+        &self, invocation: shenko_kernel::task::NativeTaskInvocation,
+    ) -> anyhow::Result<OperationRecord> {
+        self.0.execute(invocation).await
+    }
+
+    async fn reconcile(&self, task: &TaskRecord, operation_id: EntityId) -> anyhow::Result<OperationRecord> {
+        self.0.reconcile(task, operation_id).await
+    }
+}
+
+/// C04 restart: a fresh Store/runtime registry starts its own epoch counter. A
+/// task offered by the previous artifact and never claimed is parked while the
+/// plugin is absent, then started by the artifact an update installed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frozen_generic_task_survives_store_and_registry_restart() {
     let (dir, store, agent) = fixture();
@@ -7431,18 +7457,22 @@ async fn frozen_generic_task_survives_store_and_registry_restart() {
         .await
         .unwrap();
     let handler = || {
-        Arc::new(GatedHandler {
+        Arc::new(UpdatedHandler(GatedHandler {
             store: store.clone(),
             started: Arc::new(tokio::sync::Notify::new()),
             release: Arc::new(tokio::sync::Notify::new()),
             hold_reconcile: false,
-        }) as Arc<dyn shenko_kernel::task::NativeTaskHandler>
+        })) as Arc<dyn shenko_kernel::task::NativeTaskHandler>
     };
     let transient = restarted
         .spawn(crate::NativeTaskHandlerPlugin, handler())
         .await
         .unwrap();
     restarted.uninstall(&transient).await.unwrap();
+    let dispatcher = restarted.context().try_service::<crate::NativeChildService>().unwrap();
+    dispatcher.run_once().await.unwrap();
+    assert_eq!(shenko_store::child::park_reason(&store.external_task(frozen.task_id).unwrap()),
+        Some("handler_unavailable"));
     let _installed = restarted
         .spawn(crate::NativeTaskHandlerPlugin, handler())
         .await
@@ -7464,7 +7494,7 @@ async fn frozen_generic_task_survives_store_and_registry_restart() {
         offered.registry_revision,
         frozen.implementation_ref.registry_revision
     );
-    assert!(offered.same_implementation(&frozen.implementation_ref));
+    assert!(!offered.same_implementation(&frozen.implementation_ref));
 
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while store.native_task_result(frozen.task_id).unwrap().is_none() {
@@ -7473,7 +7503,7 @@ async fn frozen_generic_task_survives_store_and_registry_restart() {
         }
     })
     .await
-    .expect("same implementation must dispatch after Store and registry restart");
+    .expect("an unclaimed task must dispatch after the update");
     assert!(matches!(
         store
             .native_task_result(frozen.task_id)
@@ -7482,6 +7512,7 @@ async fn frozen_generic_task_survives_store_and_registry_restart() {
             .outcome,
         TaskOutcome::Succeeded
     ));
+    assert!(store.external_task(frozen.task_id).unwrap().implementation_ref.same_implementation(&offered));
     restarted.stop().await.unwrap();
 }
 
