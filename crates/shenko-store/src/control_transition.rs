@@ -545,6 +545,8 @@ pub(crate) fn local_table(name: &str) -> bool {
             | "native_evidence_deliveries"
             | "local_installation_provisioning"
             | "local_model_health"
+            | "cognition_stamp_counter"
+            | "cognition_fingerprint_memos"
     )
 }
 
@@ -1437,7 +1439,19 @@ impl Store {
             let mut after = BTreeMap::new();
             let mut range_after = BTreeMap::new();
             for name in accesses.reads.union(&accesses.writes) {
-                if local_table(name) { return Err(conflict(format!("transition depended on node-local table {name}"))); }
+                if local_table(name) {
+                    // `cognition_stamp_counter` is maintained by the row
+                    // triggers on every admitted write: its read+write
+                    // authorizations are trigger-internal and re-derived
+                    // locally on every store. Any other node-local table the
+                    // transition itself touched is a portability dependency
+                    // (a direct write is refused earlier by the physical
+                    // observer).
+                    if name == "cognition_stamp_counter" {
+                        continue;
+                    }
+                    return Err(conflict(format!("transition depended on node-local table {name}")));
+                }
                 let Some(table) = tables.get(name) else {
                     if projections.contains(name) { continue; }
                     return Err(conflict(format!("transition touched unknown table {name}")));

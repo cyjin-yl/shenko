@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::Result;
 use parking_lot::RwLock;
 use shenko_types::object::{Digest, ObjectRef, SchemaRef, SealedObjectRef};
@@ -34,6 +35,12 @@ impl SyncedLink {
 
 pub struct ContentStore {
     base: PathBuf,
+    /// Payload bytes this handle's closure/fingerprint read paths have read
+    /// (`read_object`, `verified_object_path` and the streaming traversal).
+    /// Diagnostics and tests use it to prove a reused fingerprint really
+    /// skipped the CAS; GC scans and prefix reads are deliberately not
+    /// counted here.
+    payload_read_bytes: AtomicU64,
     /// Directory links whose ancestor directories THIS `ContentStore` already
     /// durably synced (`sync_directory`). Keyed by exact `(dev, ino, ctime)`
     /// so any unlink, replacement, or in-place mutation invalidates the entry;
@@ -123,6 +130,7 @@ impl ContentStore {
         }
         Ok(Self {
             base,
+            payload_read_bytes: AtomicU64::new(0),
             #[cfg(unix)]
             synced_links: RwLock::new(HashMap::new()),
         })
@@ -139,9 +147,21 @@ impl ContentStore {
         }
         Ok(Self {
             base,
+            payload_read_bytes: AtomicU64::new(0),
             #[cfg(unix)]
             synced_links: RwLock::new(HashMap::new()),
         })
+    }
+
+    /// Payload bytes this handle read through its closure/fingerprint paths.
+    pub fn payload_read_bytes(&self) -> u64 {
+        self.payload_read_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Count payload bytes a shared closure traversal read through a raw
+    /// handle (the streaming reader bypasses [`Self::read_object`]).
+    pub(crate) fn record_payload_bytes(&self, bytes: u64) {
+        self.payload_read_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
     fn object_path(&self, digest: &Digest) -> Result<PathBuf, ShenkoError> {
@@ -422,7 +442,9 @@ impl ContentStore {
 
     pub fn read_object(&self, digest: &Digest) -> Result<Vec<u8>, ShenkoError> {
         let path = self.object_path(digest)?;
-        fs::read(&path).map_err(|e| ShenkoError::not_found(format!("cas read {digest}: {e}")))
+        let bytes = fs::read(&path).map_err(|e| ShenkoError::not_found(format!("cas read {digest}: {e}")))?;
+        self.payload_read_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        Ok(bytes)
     }
 
     /// Find canonical digest strings in one object's bytes without
@@ -524,6 +546,8 @@ impl ContentStore {
             .map_err(|error| ShenkoError::storage(format!("CAS object open: {error}")))?;
         verify_file(&mut file, &object.digest, object.bytes)
             .map_err(|error| ShenkoError::storage(format!("CAS object verification: {error}")))?;
+        // `verify_file` proves it read exactly `object.bytes`; count them.
+        self.payload_read_bytes.fetch_add(object.bytes, Ordering::Relaxed);
         Ok(path)
     }
 
@@ -579,9 +603,59 @@ impl ContentStore {
     /// never returned: a caller that must refuse while a publication is in
     /// flight has to inspect them explicitly.
     pub fn object_digests(&self) -> Result<Vec<Digest>, ShenkoError> {
+        let mut digests = Vec::new();
+        self.for_each_object_file(|name, _entry| {
+            digests.push(Digest(format!("blake3:{name}")));
+            Ok(())
+        })?;
+        digests.sort();
+        digests.dedup();
+        Ok(digests)
+    }
+
+    /// Structural fingerprint of this store for cheap change detection: the
+    /// physical root identity plus every published object's name, length,
+    /// timestamps and inode, hashed in streaming order. Payload bytes are
+    /// never read or retained — one entry is hashed at a time — so an
+    /// unchanged store costs directory metadata, not closure content.
+    /// Publication, re-admission, removal or replacement of any object, or a
+    /// different CAS root, changes the stamp; staging entries of in-progress
+    /// writers are skipped exactly like [`Self::object_digests`] skips them.
+    pub fn structural_stamp(&self) -> Result<blake3::Hash, ShenkoError> {
+        use std::os::unix::fs::MetadataExt;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"shenko-cas-structural-stamp/1\n");
+        hasher.update(self.base.as_os_str().as_encoded_bytes());
+        hasher.update(b"\0");
+        let root = fs::metadata(&self.base)
+            .map_err(|error| ShenkoError::storage(format!("CAS structural stamp root: {error}")))?;
+        hasher.update(&root.dev().to_le_bytes());
+        hasher.update(&root.ino().to_le_bytes());
+        self.for_each_object_file(|name, entry| {
+            let metadata = entry.metadata()
+                .map_err(|error| ShenkoError::storage(format!("CAS structural stamp: {error}")))?;
+            hasher.update(name.as_bytes());
+            hasher.update(b"\t");
+            for value in [metadata.len() as i64, metadata.mtime(), metadata.mtime_nsec(),
+                metadata.ctime(), metadata.ctime_nsec(), metadata.ino() as i64] {
+                hasher.update(&value.to_le_bytes());
+            }
+            hasher.update(b"\n");
+            Ok(())
+        })?;
+        Ok(hasher.finalize())
+    }
+
+    /// Visit every published object file, shard by shard, in enumeration
+    /// order. Staging files (`.object-*`, `.stream-*`), malformed names and
+    /// names that are not their own digest's shard path are in-progress or
+    /// non-object state and are never yielded.
+    fn for_each_object_file(
+        &self,
+        mut visit: impl FnMut(&str, &fs::DirEntry) -> Result<(), ShenkoError>,
+    ) -> Result<(), ShenkoError> {
         let entries = fs::read_dir(&self.base)
             .map_err(|error| ShenkoError::storage(format!("CAS enumeration: {error}")))?;
-        let mut digests = Vec::new();
         for shard in entries {
             let shard = shard.map_err(|error| ShenkoError::storage(format!("CAS enumeration: {error}")))?;
             let prefix = shard.file_name();
@@ -629,13 +703,11 @@ impl ContentStore {
                     if !metadata.is_file() {
                         continue;
                     }
-                    digests.push(Digest(format!("blake3:{name}")));
+                    visit(name, &object)?;
                 }
             }
         }
-        digests.sort();
-        digests.dedup();
-        Ok(digests)
+        Ok(())
     }
 
     /// Remove one published object and make the removal durable. Returns

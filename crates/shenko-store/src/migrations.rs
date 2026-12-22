@@ -250,6 +250,11 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     //     that belongs to a ledger commit (the first v2 acquisition
     //     displaces it), and a migration must not fabricate one.
     migrate_seat_v2(conn)?;
+    // Durable fingerprint memo: the trigger-maintained row counter and the
+    // per-option verified-fingerprint rows let an unchanged rebuild reuse
+    // its closure fingerprint without re-reading the CAS. Additive own
+    // tables and triggers; no existing row is rewritten.
+    crate::cognition::fingerprint::install_stamp_schema(conn)?;
     Ok(())
 }
 
