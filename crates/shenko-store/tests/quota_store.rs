@@ -967,14 +967,16 @@ fn each_fixed_period_counts_only_its_own_attempts() {
 /// durable provider-terminal evidence of their own send: the subject's
 /// request terminal that names the send, at its commit time. A send the
 /// terminal does not name, and a send whose outcome stayed unknown, keep
-/// charging every later period.
+/// charging every later period. A request that ended before the provider was
+/// reached releases exactly its own send.
 #[test]
 fn legacy_attempts_end_only_from_durable_provider_terminal_evidence() {
     use chrono::{SubsecRound, Utc};
     use shenko_store::subject_request::{SubjectRequestAttempt, SubjectRequestState, SubjectRequestTerminal};
     use shenko_types::commit::CommitRef;
     use shenko_types::ids::LedgerSeq;
-    for (kind, status) in [("provider_terminal", "success"), ("unknown", "failed")] {
+    for (kind, status) in [("provider_terminal", "success"), ("unknown", "failed"), ("never_dispatched", "unavailable")] {
+        let unsent = kind == "never_dispatched";
         let (dir, store, agent_id) = initialized_subject();
         let policy = subscription_policy();
         // Real clock: the evidence commit time is the store's own.
@@ -1019,7 +1021,7 @@ fn legacy_attempts_end_only_from_durable_provider_terminal_evidence() {
         store
             .upsert_step_arming_request(&awaiting, &head, preparing.record_revision, Some(sends[0]), &attempt)
             .unwrap();
-        store.mark_subject_request_dispatched(request_id).unwrap();
+        if !unsent { store.mark_subject_request_dispatched(request_id).unwrap(); }
         let before = Utc::now().trunc_subsecs(0);
         store
             .record_subject_request_terminal(request_id, &SubjectRequestTerminal {
@@ -1028,6 +1030,9 @@ fn legacy_attempts_end_only_from_durable_provider_terminal_evidence() {
                 recorded_commit: CommitRef::new(EntityId::nil(), LedgerSeq::ZERO),
             })
             .unwrap();
+        assert!(store.release_unsent_quota_send(request_id, sends[1]).is_err(), "{kind}");
+        let released = store.release_unsent_quota_send(request_id, sends[0]);
+        assert_eq!(released.is_ok_and(|released| released), unsent, "{kind}");
         // A ledger from before attempt ends: every row here predates them.
         drop(store);
         rusqlite::Connection::open(dir.join("head.db"))
@@ -1048,7 +1053,7 @@ fn legacy_attempts_end_only_from_durable_provider_terminal_evidence() {
             .map(|attempt| attempt.request_id)
             .collect();
         let ended = kind == "provider_terminal";
-        assert_eq!(charged, if ended { vec![sends[1]] } else { sends.to_vec() }, "{kind}");
+        assert_eq!(charged, if ended || unsent { vec![sends[1]] } else { sends.to_vec() }, "{kind}");
         for attempt in store.quota_attempts("anthropic", "sub").unwrap() {
             assert_eq!(attempt.billing, shenko_quota::AttemptBilling::Unknown, "no cost is measured");
             match attempt.ended {

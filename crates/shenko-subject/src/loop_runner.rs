@@ -10,7 +10,7 @@ use crate::context_projection::{ContextPreparer, CorrectionInput, FrozenContextI
 use crate::context_projection::wait_for_context_preparer_bounded;
 use crate::context_projection::PreparerWait;
 use crate::outbox::OutboxMessage;
-use crate::quota_gate::{FrozenQuotaSelection, QuotaGate, QuotaRoute, QuotaRouteOwner, select_quota_route, subject_quota_dispatch_gate, observe_quota_response, settle_quota_terminal};
+use crate::quota_gate::{FrozenQuotaSelection, QuotaGate, QuotaRoute, QuotaRouteOwner, select_quota_route, subject_quota_dispatch_gate, observe_quota_response, release_unsent_quota, settle_quota_terminal};
 use futures::future::{Either, select};
 use shenko_identity::IdentityService;
 use shenko_kernel::hooks::{HookPayload, HookPointId, HookRegistry, HookSnapshot};
@@ -2864,7 +2864,7 @@ async fn execute_step_with_hooks(
             let sealed_digest = sealed.get("graph_digest").and_then(|value| value.as_str()).unwrap_or_default();
             let pinned = hooks_ref.map(|graph| graph.graph_digest().0.clone()).unwrap_or_default();
             if sealed_digest != pinned {
-                reselect_inference(state, InferenceReselection::Interrupted("the hook graph changed before the send"))?;
+                reselect_inference(state, InferenceReselection::HookGraphChanged)?;
                 return Ok(None);
             }
         }
@@ -4280,6 +4280,7 @@ fn admit_model_result(
     // later quota admission for the same sealed step.
     if let Some(send_id) = send_id {
         observe_quota_response(&state.store, binding, result, result.request_id, send_id);
+        release_unsent_quota(&state.store, result, send_id);
     }
     match result.status {
         InferenceStatus::QueuedCapacityWait => {
@@ -4538,6 +4539,7 @@ fn recover_awaiting_model(
         if result.status == shenko_broker::request::InferenceStatus::Cancelled
             && result.termination.kind == shenko_broker::request::TerminationKind::NeverDispatched
         {
+            if let Some(send_id) = attempt.send_id { release_unsent_quota(&store, &result, send_id); }
             record_retry(state, InferenceRetryFact::NeverDispatched)?;
             return Ok(AwaitingRecovery::RetryRecorded);
         }

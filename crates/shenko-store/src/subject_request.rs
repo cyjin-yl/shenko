@@ -44,6 +44,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_subject_rejected_correction
 pub enum InferenceReselection {
     Interrupted(&'static str),
     RejectedCorrection,
+    /// The sealed input can no longer be sent under the installed hooks.
+    HookGraphChanged,
 }
 
 /// Durable rejected-input constraint sealed by `SubjectContextReselection` for
@@ -500,7 +502,17 @@ impl Store {
             let rejected = terminal.is_some_and(|t| t.outcome.pointer("/status/rejected/http_status")
                 .and_then(|v| v.as_u64()).and_then(|status| u16::try_from(status).ok())
                 .is_some_and(shenko_types::subject::refusal_is_about_input));
+            // A refused input is planned again only after its refusal was
+            // reconciled with a changed route or capability.
+            let reconciled = |step: &shenko_types::subject::SubjectStep| -> Result<bool, ShenkoError> {
+                let Some(reference) = step.retry_reason_ref.as_ref() else { return Ok(false) };
+                let evidence: shenko_types::subject::SubjectRetryEvidence =
+                    serde_json::from_slice(&self.obligation_object_bytes(reference).map_err(storage_error)?)?;
+                Ok(evidence.reconciled(step.active_request_id))
+            };
             let (reason, codec, limit) = match cause {
+                InferenceReselection::HookGraphChanged if !rejected || reconciled(&current)? =>
+                    ("the hook graph changed before the send", "SubjectInferenceReselection", None),
                 InferenceReselection::Interrupted(reason) if !rejected => (reason, "SubjectInferenceReselection", None),
                 InferenceReselection::RejectedCorrection if rejected && current.state == SubjectStepState::RetryPending
                     && active.is_some_and(|a| a.state == SubjectRequestState::Terminal)

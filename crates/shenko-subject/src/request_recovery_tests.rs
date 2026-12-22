@@ -291,6 +291,16 @@ async fn a_changed_hook_graph_plans_the_unsent_step_again() {
     assert_ne!(subject.step.step_id, sealed);
     execute_step(1, &[], &mut subject, &cancel).await.unwrap();
     assert_eq!(subject.step.state, SubjectStepState::Preparing, "the new step is sealed under the current graph");
+    // An input the provider refused is planned again only when its refusal
+    // was reconciled with a changed route.
+    let attempt = arm(&mut subject).await;
+    receipt(&subject, &attempt, InferenceStatus::Rejected { http_status: 400 }, TerminationKind::TransportRejected);
+    let replan = |subject: &SubjectLoopState| subject.store.reselect_inference_input(
+        &subject.head, &subject.step, shenko_store::subject_request::InferenceReselection::HookGraphChanged);
+    super::super::record_retry(&mut subject, InferenceRetryFact::DispatchLost { reason: "refused".into() }).unwrap();
+    assert!(replan(&subject).is_err());
+    super::super::record_retry(&mut subject, InferenceRetryFact::OperatorReconciled { reason: "new route".into() }).unwrap();
+    replan(&subject).unwrap();
 }
 
 #[tokio::test]

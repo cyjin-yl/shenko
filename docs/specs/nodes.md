@@ -816,7 +816,10 @@ sealed input is sent again once the binding is eligible, or after the
 supervisor's backoff, and at once only for `429`, `502`, `503` and `504`. A
 request that ended in any other way without a usable result, and a step whose
 hook graph changed before the send, are planned again from the same inputs.
-The original receipt and its quota debt stay as they were.
+The original receipt and its quota debt stay as they were, except that a
+request whose sealed result says it never reached the provider releases its
+charge. An input the provider refused is planned again after a hook change
+only when that refusal was reconciled with a changed route or capability.
 
 The installation retains its exact profile/provider/credential-fingerprint
 binding, observation references, eligibility projection and predecessor in a
