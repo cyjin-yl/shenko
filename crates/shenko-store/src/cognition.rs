@@ -66,6 +66,7 @@ use crate::cognition_archive::{CognitionFileDescriptor, CognitionGap, CognitionM
 pub(crate) mod admission;
 mod closure;
 mod files;
+pub(crate) mod fingerprint;
 mod import;
 pub use import::PreparedCognitionImport;
 mod memory;

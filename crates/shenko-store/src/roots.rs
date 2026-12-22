@@ -949,6 +949,10 @@ fn stream_object(
     let complete = !reader.failed && reader.stopped.is_none()
         && io::copy(&mut reader, &mut io::sink()).is_ok();
     budget.stopped = reader.stopped;
+    if complete {
+        // A complete read proves custody of exactly these payload bytes.
+        cas.record_payload_bytes(reader.bytes);
+    }
     complete && reader.bytes == object.bytes
         && object.digest.0.strip_prefix("blake3:") == Some(reader.hash.finalize().to_hex().as_str())
 }

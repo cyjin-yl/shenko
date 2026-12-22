@@ -336,20 +336,36 @@ impl Store {
             if let Some(gate) = gate { gate.check_cancelled()?; }
             return Ok((memo.fingerprint.clone(), memo.high_water));
         }
-        let computed_at = std::time::Instant::now();
+        // Durable layer: a new Store over an unchanged database and CAS must
+        // reuse the verified fingerprint instead of re-reading the whole
+        // closure. The durable state uses only connection-independent
+        // counters, so it survives every incarnation.
+        let (durable_state, hit) = super::fingerprint::check(self, options, &stamp.files)?;
+        if let Some(hit) = hit {
+            self.remember_fingerprint(stamp, hit.0.clone(), hit.1);
+            if let Some(gate) = gate { gate.check_cancelled()?; }
+            return Ok(hit);
+        }
         let collected = self.collect_snapshot(options, false, false, None, gate)?;
         let fingerprint = fingerprint_of(&collected);
         let high_water = collected.high_water;
         if let Some(gate) = gate { gate.check_cancelled()?; }
-        // One entry per option set: the local report and each peer's options
-        // are asked every replication pass and must not evict each other.
+        self.remember_fingerprint(stamp, fingerprint.clone(), high_water);
+        // Best effort: a failed durable record only makes the next pass cold.
+        super::fingerprint::record(self, &durable_state, &fingerprint, high_water);
+        Ok((fingerprint, high_water))
+    }
+
+    /// Remember one fingerprint for the in-process memo. One entry per
+    /// option set: the local report and each peer's options are asked every
+    /// replication pass and must not evict each other.
+    fn remember_fingerprint(&self, stamp: FingerprintStamp, fingerprint: Digest, high_water: LedgerSeq) {
         let mut memos = self.cognition_fingerprint_memo.lock();
         memos.retain(|memo| !memo.stamp.same_options(&stamp));
         if memos.len() >= FINGERPRINT_MEMO_SLOTS {
             memos.remove(0);
         }
-        memos.push(FingerprintMemo { stamp, computed_at, fingerprint: fingerprint.clone(), high_water });
-        Ok((fingerprint, high_water))
+        memos.push(FingerprintMemo { stamp, computed_at: std::time::Instant::now(), fingerprint, high_water });
     }
 
     fn fingerprint_stamp(&self, options: &CognitionSnapshotOptions) -> Result<FingerprintStamp> {
@@ -552,7 +568,7 @@ impl Store {
 
     /// The snapshot reader, or `None` when this database has no file a
     /// second connection could share (an in-memory store).
-    fn snapshot_reader(&self) -> Result<Option<parking_lot::MutexGuard<'_, Option<rusqlite::Connection>>>> {
+    pub(crate) fn snapshot_reader(&self) -> Result<Option<parking_lot::MutexGuard<'_, Option<rusqlite::Connection>>>> {
         let path = self.db_path.as_os_str();
         if path.is_empty() || path == ":memory:" || !self.capabilities.wal_mode {
             return Ok(None);

@@ -100,6 +100,25 @@ impl Writes {
                 return Err(conflict("direct physical write to a local execution projection"));
             }
         }
+        // Node-local bookkeeping (change counters, durable fingerprint memos)
+        // is maintained by the store's own row triggers on every admitted
+        // write, so a trigger-deep write is re-derived locally and is not a
+        // fact of this transition. A direct write is still a portability
+        // dependency and is refused.
+        if local_table(name) {
+            let depth = match case {
+                PreUpdateCase::Delete(access) => access.get_query_depth(),
+                PreUpdateCase::Insert(access) => access.get_query_depth(),
+                PreUpdateCase::Update { old_value_accessor, .. } => old_value_accessor.get_query_depth(),
+                PreUpdateCase::Unknown => 0,
+            };
+            if depth <= 0 {
+                return Err(conflict(format!(
+                    "direct physical write to node-local table {name}"
+                )));
+            }
+            return Ok(());
+        }
         self.tables.insert(name.to_owned());
         if !retain_rows {
             return Ok(());
