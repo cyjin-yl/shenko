@@ -101,6 +101,15 @@ database does not correct that. Copy to a new location with the mode kept
 (`cp -p`), check content, owner and mode, and only then switch to it. If any
 check fails, keep using the original.
 
+Stopping the service can leave `node.sqlite3-journal`. Then the database file
+alone is not consistent: back up both files and keep the journal beside the
+copy under the same name, so that SQLite rolls the unfinished write back.
+
+A file keeps the block size it started with. When a new dataset cannot be
+mounted where the database lives, `copy_file_range` a 64 KiB file from a
+`recordsize=16K` dataset of the same pool, then write the database over it in
+place. `stat -c %o` must report 16384. Later copies of the file lose this.
+
 Queries on tables that grow with every action must find their rows by an index.
 A scan costs one disk seek per page once the table is spread over a large file,
 and it gets slower with every action.
