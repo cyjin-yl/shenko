@@ -68,7 +68,7 @@ pub async fn asset_handler(Path(name): Path<String>, request: HeaderMap) -> Resp
     });
     if known { *reply.status_mut() = StatusCode::NOT_MODIFIED; }
     let headers = reply.headers_mut();
-    headers.insert(header::ETAG, HeaderValue::from_str(&tag).expect("hexadecimal validator"));
+    if let Ok(tag) = HeaderValue::try_from(tag) { headers.insert(header::ETAG, tag); }
     headers.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
     if gzip && !known {
         headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));

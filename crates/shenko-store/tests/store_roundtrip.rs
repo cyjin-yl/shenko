@@ -5869,7 +5869,7 @@ fn live_replay_skips_previous_step_parts_until_the_current_step_has_output() -> 
     use shenko_store::output_parts::{OutputPart, OutputPartKind};
     use shenko_types::ids::EntityId;
 
-    let (_dir, store, agent) = initialized_subject();
+    let (dir, store, agent) = initialized_subject();
     let (head, _step) = store.load_subject(agent)?;
     let request = EntityId::new();
     let attempt = EntityId::new();
@@ -5901,6 +5901,20 @@ fn live_replay_skips_previous_step_parts_until_the_current_step_has_output() -> 
     assert_eq!(parts[0].part.message_id, head.next_step_id);
     assert_eq!(parts[0].part.content, "current step");
     assert!(store.output_parts_after(agent, Some(&(&parts[0]).into()), 10)?.is_empty());
+
+    // An imported row may spell its id with any mix of letter cases.
+    append(EntityId::new(), "later output", 1)?;
+    let id = head.next_step_id.to_string();
+    let mixed = |first: usize| -> String {
+        id.chars().enumerate().map(|(i, c)| if i % 2 == first { c.to_ascii_uppercase() } else { c }).collect()
+    };
+    let conn = rusqlite::Connection::open(dir.join("head.db"))?;
+    assert_eq!(conn.execute("UPDATE subject_output_parts SET message_id=?1 WHERE message_id=?2", [mixed(0), id.clone()])?, 1);
+    assert_eq!(conn.execute("UPDATE subject_branch_heads SET next_step_id=?1 WHERE next_step_id=?2", [mixed(1), id.clone()])?, 1);
+    let again = store.live_output_replay_start(agent)?.expect("replay cursor");
+    let contents: Vec<_> = store.output_parts_after(agent, Some(&again), 10)?
+        .into_iter().map(|part| part.part.content).collect();
+    assert_eq!(contents, ["current step", "later output"]);
     Ok(())
 }
 

@@ -48,6 +48,9 @@ CREATE INDEX IF NOT EXISTS idx_subject_output_parts_origin
     ON subject_output_parts(agent_id, message_id, request_id, attempt_id, stream_id);
 CREATE INDEX IF NOT EXISTS idx_subject_output_parts_replay
     ON subject_output_parts(agent_id, commit_seq, stream_id, message_id, part_id, chunk_seq);
+-- Only imported rows spell an id with capitals, so this index is normally empty.
+CREATE INDEX IF NOT EXISTS idx_subject_output_parts_capitals
+    ON subject_output_parts(agent_id, lower(message_id), commit_seq) WHERE message_id<>lower(message_id);
 DROP INDEX IF EXISTS idx_subject_output_parts_cursor;
 CREATE TABLE IF NOT EXISTS inspect_reasoning_parts (
     agent_id TEXT NOT NULL, message_id TEXT NOT NULL, request_id TEXT NOT NULL,
@@ -273,12 +276,16 @@ impl Store {
             "SELECT next_step_id FROM subject_branch_heads WHERE agent_id=?1",
             [agent_id.to_string()], |row| row.get(0),
         ).optional().map_err(storage_error)? else { return Ok(None); };
-        // Imported rows may hold the id in the other letter case. The planner
-        // answers MIN(commit_seq) from the replay index by reading every
-        // retained fragment, so the seek on the message is named.
+        // Ids match in any letter case. The planner answers MIN(commit_seq)
+        // from the replay index by reading every retained fragment, so both
+        // seeks on the message are named.
         let current: Option<i64> = conn.query_row(
-            "SELECT MIN(commit_seq) FROM subject_output_parts INDEXED BY idx_subject_output_parts_origin
-              WHERE agent_id=?1 AND message_id IN (?2, lower(?2), upper(?2))",
+            "SELECT MIN(first) FROM (
+                SELECT MIN(commit_seq) AS first FROM subject_output_parts INDEXED BY idx_subject_output_parts_origin
+                 WHERE agent_id=?1 AND message_id=lower(?2)
+                UNION ALL
+                SELECT MIN(commit_seq) FROM subject_output_parts INDEXED BY idx_subject_output_parts_capitals
+                 WHERE agent_id=?1 AND lower(message_id)=lower(?2) AND message_id<>lower(message_id))",
             [agent_id.to_string(), step], |row| row.get(0),
         ).map_err(storage_error)?;
         let seq = match current {
