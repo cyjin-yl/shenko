@@ -970,14 +970,22 @@ impl Store {
     /// ancestor branch can neither run nor answer any more. Those which never
     /// armed an operation are cancelled in the ordinary form, which the subject
     /// and the UI read as a definite answer. A task with an operation keeps its
-    /// record: what that operation did is a separate, possibly unknown fact.
+    /// record: what that operation did is a separate, possibly unknown fact. So
+    /// does a task whose revision an unreconciled control action already decided.
     pub fn cancel_abandoned_native_tasks(&self) -> Result<usize> {
         const BATCH: usize = 64;
+        let subjects: Vec<String> = {
+            let conn = self.ledger.conn.lock();
+            conn.prepare("SELECT agent_id FROM subject_branch_heads")?
+                .query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        let mut held = HashSet::new();
+        for subject in subjects { held.extend(self.reconciling_positions(subject.parse()?)?); }
         let mut changed = 0;
         loop {
             let (head, abandoned) = {
                 let conn = self.ledger.conn.lock();
-                abandoned_tasks(&conn, BATCH)?
+                abandoned_tasks(&conn, &held, BATCH)?
             };
             let Some(head) = head else { return Ok(changed); };
             let positions = abandoned.iter().map(|task| (head.clone(), crate::authority::AdmissionPosition {
@@ -2611,8 +2619,9 @@ fn task_has_operation(conn: &rusqlite::Connection, id: EntityId) -> Result<bool>
 }
 
 /// One subject's unfinished delegated tasks outside its current branch which
-/// never armed an operation, with that subject's head.
-fn abandoned_tasks(conn: &rusqlite::Connection, limit: usize)
+/// never armed an operation, with that subject's head. `held` names decision
+/// positions which belong to an unreconciled action.
+fn abandoned_tasks(conn: &rusqlite::Connection, held: &HashSet<String>, limit: usize)
     -> Result<(Option<SubjectBranchHead>, Vec<TaskRecord>)>
 {
     let mut query = conn.prepare(
@@ -2630,7 +2639,8 @@ fn abandoned_tasks(conn: &rusqlite::Connection, limit: usize)
     let mut found = Vec::new();
     while let Some(row) = rows.next()? {
         let task: TaskRecord = serde_json::from_str(&row.get::<_, String>(0)?)?;
-        if subject.as_ref().is_some_and(|head| head.agent_id != task.agent_id) { continue; }
+        if subject.as_ref().is_some_and(|head| head.agent_id != task.agent_id)
+            || held.contains(&crate::authority::task_revision_position(&task)) { continue; }
         let head = read_head(conn, task.agent_id)?;
         if task_in_current_branch(conn, &task, &head)? || task_has_operation(conn, task.task_id)? { continue; }
         subject = Some(head);

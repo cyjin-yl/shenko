@@ -380,9 +380,13 @@ async fn continuation(unknown: bool, defer_first: bool, provider_rejected: bool)
         let (head, step) = store.load_subject(agent)?;
         ensure!(head.committed_step_no == 0 && effects(&root)?.is_empty(),
             "a rejected model request committed an answer or dispatched the operation");
-        ensure!(root.join("provider-rejection-1.json").is_file()
-            && !root.join("provider-rejection-2.json").exists(),
+        // The refused input is selected once more, together with the refusal.
+        // After that nothing is sent: the route is the same and no new input came.
+        let rejected = |number: u8| root.join(format!("provider-rejection-{number}.json"));
+        let second = std::fs::read_to_string(rejected(2))?;
+        ensure!(second != std::fs::read_to_string(rejected(1))? && second.contains("PROVIDER_REJECTED"),
             "the failed sandbox replayed its original request");
+        ensure!(!rejected(3).exists(), "the failed sandbox sent a third request");
         std::fs::write(root.join("receipt.json"), serde_json::to_vec_pretty(&json!({
             "execution_error":format!("{error:#}"),"head":head,"step":step,
             "broker_shutdown":shutdown,"owned_provider_and_broker_joined":true,
