@@ -3875,15 +3875,15 @@ async fn a_refused_image_input_is_selected_again_for_another_provider() -> anyho
                 vision: Some(ProviderVisionCaps { max_image_context: 262_000, patch_px: 14, max_images_per_request: None }),
             }));
         let task = tokio::spawn(super::super::run_subject_loop(subject, cancel.clone()));
-        if original.is_none() {
-            tokio::time::timeout(Duration::from_secs(15), task).await??.unwrap_err();
-            original = Some(store.load_subject(agent)?.1.step_id);
-        } else {
+        if let Some(original) = original {
             let wire = tokio::time::timeout(Duration::from_secs(15), wires.recv()).await?.unwrap();
             assert!(wire.to_string().contains("image_url"));
-            assert_ne!(store.load_subject(agent)?.1.step_id, original.unwrap());
+            assert_ne!(store.load_subject(agent)?.1.step_id, original);
             cancel.cancel();
             let _ = tokio::time::timeout(Duration::from_secs(10), task).await??;
+        } else {
+            tokio::time::timeout(Duration::from_secs(15), task).await??.unwrap_err();
+            original = Some(store.load_subject(agent)?.1.step_id);
         }
         server.abort();
         worker.abort();
