@@ -1,7 +1,7 @@
 use axum::{
     body::Body,
     extract::{Extension, Path},
-    http::{Response, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Response, StatusCode, header},
     response::Json,
 };
 use serde_json::json;
@@ -34,59 +34,61 @@ pub async fn index_handler(axum::Extension(state): axum::Extension<crate::ws::Ws
     response("text/html; charset=utf-8", INDEX_HTML.replace("__TIMELINE_SCOPE__", &scope))
 }
 
-pub async fn theme_bootstrap_handler() -> Response<Body> {
-    response("text/javascript; charset=utf-8", THEME_BOOTSTRAP)
+/// One file of the browser build, embedded as built and once compressed.
+struct Asset {
+    name: &'static str,
+    sha256: &'static str,
+    body: &'static [u8],
+    gzip: &'static [u8],
 }
 
-pub async fn app_js_handler() -> Response<Body> {
-    response("text/javascript; charset=utf-8", APP_JS)
-}
-
-pub async fn browser_module_handler(Path(filename): Path<String>) -> Response<Body> {
-    match BROWSER_MODULES.iter().find(|(name, _)| *name == filename) {
-        Some((_, source)) => response("text/javascript; charset=utf-8", *source),
-        None => {
-            let mut missing = response("text/plain; charset=utf-8", "Module not found");
-            *missing.status_mut() = StatusCode::NOT_FOUND;
-            missing
-        }
+/// A page load used to transfer every asset again in full. Each encoding has
+/// its own validator, so a revisit costs one empty `304` per file.
+pub async fn asset_handler(Path(name): Path<String>, request: HeaderMap) -> Response<Body> {
+    let Some(asset) = ASSETS.iter().find(|asset| asset.name == name) else {
+        let mut missing = response("text/plain; charset=utf-8", "Asset not found");
+        *missing.status_mut() = StatusCode::NOT_FOUND;
+        return missing;
+    };
+    let content_type = match name.rsplit('.').next() {
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        _ => "text/plain; charset=utf-8",
+    };
+    let gzip = accepts_gzip(&request);
+    let tag = format!("\"{}{}\"", asset.sha256, if gzip { "-gzip" } else { "" });
+    let known = request.get_all(header::IF_NONE_MATCH).iter().filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(',')).map(|value| value.trim().trim_start_matches("W/"))
+        .any(|value| value == tag || value == "*");
+    let mut reply = response(content_type, match (known, gzip) {
+        (true, _) => Body::empty(),
+        (false, true) => Body::from(asset.gzip),
+        (false, false) => Body::from(asset.body),
+    });
+    if known { *reply.status_mut() = StatusCode::NOT_MODIFIED; }
+    let headers = reply.headers_mut();
+    headers.insert(header::ETAG, HeaderValue::from_str(&tag).expect("hexadecimal validator"));
+    headers.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    if gzip && !known {
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
     }
+    if name.starts_with("chunks/") {
+        // The build puts a content hash into every chunk name.
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=31536000, immutable"));
+    }
+    reply
 }
 
-pub async fn app_css_handler() -> Response<Body> {
-    response("text/css; charset=utf-8", APP_CSS)
-}
-
-pub async fn proto_style_handler() -> Response<Body> {
-    response("text/css; charset=utf-8", PROTO_STYLE)
-}
-
-pub async fn proto_tokens_handler() -> Response<Body> {
-    response("text/css; charset=utf-8", PROTO_TOKENS)
-}
-
-pub async fn shadcn_theme_handler() -> Response<Body> {
-    response("text/css; charset=utf-8", SHADCN_THEME)
-}
-
-pub async fn build_manifest_handler() -> Response<Body> {
-    response("application/json; charset=utf-8", BUILD_MANIFEST)
-}
-
-pub async fn proto_license_handler() -> Response<Body> {
-    response("text/plain; charset=utf-8", PROTO_LICENSE)
-}
-
-pub async fn shadcn_notices_handler() -> Response<Body> {
-    response("text/plain; charset=utf-8", SHADCN_NOTICES)
-}
-
-pub async fn react_license_handler() -> Response<Body> {
-    response("text/plain; charset=utf-8", REACT_LICENSE)
-}
-
-pub async fn react_dom_license_handler() -> Response<Body> {
-    response("text/plain; charset=utf-8", REACT_DOM_LICENSE)
+fn accepts_gzip(request: &HeaderMap) -> bool {
+    request.get_all(header::ACCEPT_ENCODING).iter().filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|coding| {
+            let mut parts = coding.split(';').map(str::trim);
+            parts.next().is_some_and(|name| name.eq_ignore_ascii_case("gzip"))
+                && !parts.any(|parameter| parameter.strip_prefix("q=")
+                    .is_some_and(|quality| quality.parse::<f32>().is_ok_and(|quality| quality == 0.0)))
+        })
 }
 
 pub async fn health_handler() -> Json<serde_json::Value> {
@@ -123,23 +125,40 @@ fn health_response(resident_bytes: Option<u64>) -> Json<serde_json::Value> {
 /// The one served UI. Rust embeds only actual artifacts built from the pinned
 /// Proto-UI source; no Node server or runtime package download is required.
 const INDEX_HTML: &str = include_str!("index.html");
-const THEME_BOOTSTRAP: &str = include_str!("static/theme-bootstrap.js");
-const APP_JS: &str = include_str!("static/app.js");
-const APP_CSS: &str = include_str!("static/app.css");
-const PROTO_STYLE: &str = include_str!("static/proto-ui-style.css");
-const PROTO_TOKENS: &str = include_str!("static/proto-ui-tokens.generated.css");
-const SHADCN_THEME: &str = include_str!("static/shadcn-theme.css");
-const BUILD_MANIFEST: &str = include_str!("static/build-manifest.json");
-const PROTO_LICENSE: &str = include_str!("static/licenses/PROTO-UI-LICENSE");
-const SHADCN_NOTICES: &str = include_str!("static/licenses/SHADCN-NOTICES.md");
-const REACT_LICENSE: &str = include_str!("static/licenses/REACT-LICENSE");
-const REACT_DOM_LICENSE: &str = include_str!("static/licenses/REACT-DOM-LICENSE");
 
-include!(concat!(env!("OUT_DIR"), "/browser_modules.rs"));
+include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 
 #[cfg(test)]
-mod resident_health_tests {
+mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn assets_are_compressed_and_revalidated_per_encoding() {
+        let get = |headers: &[(header::HeaderName, &str)]| {
+            let headers = headers.iter()
+                .map(|(name, value)| (name.clone(), HeaderValue::from_str(value).unwrap())).collect();
+            asset_handler(Path("app.js".into()), headers)
+        };
+        let size = async |reply: Response<Body>| axum::body::to_bytes(reply.into_body(), usize::MAX).await.unwrap().len();
+        let plain = get(&[(header::ACCEPT_ENCODING, "br, gzip;q=0")]).await;
+        assert!(!plain.headers().contains_key(header::CONTENT_ENCODING));
+        let packed = get(&[(header::ACCEPT_ENCODING, "gzip, br")]).await;
+        assert_eq!(packed.headers()[header::CONTENT_ENCODING], "gzip");
+        let tag = packed.headers()[header::ETAG].to_str().unwrap().to_owned();
+        assert_ne!(plain.headers()[header::ETAG], tag.as_str());
+
+        let again = get(&[(header::ACCEPT_ENCODING, "gzip"), (header::IF_NONE_MATCH, &tag)]).await;
+        assert_eq!(again.status(), StatusCode::NOT_MODIFIED);
+        assert!(again.headers().contains_key("content-security-policy"));
+        assert_eq!(size(again).await, 0);
+        let other = get(&[(header::IF_NONE_MATCH, &tag)]).await;
+        assert_eq!(other.status(), StatusCode::OK, "a validator belongs to one encoding");
+        assert!(size(packed).await * 3 < size(plain).await);
+
+        let missing = asset_handler(Path("chunks/none.js".into()), HeaderMap::new()).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(missing.headers()[header::CACHE_CONTROL], "no-cache");
+    }
 
     #[test]
     fn reports_process_bytes_with_source_and_retains_unknown() {
