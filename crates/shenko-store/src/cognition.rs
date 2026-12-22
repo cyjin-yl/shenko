@@ -78,7 +78,7 @@ pub(crate) mod snapshot;
 pub(crate) use snapshot::FingerprintMemo;
 mod tasks;
 
-pub(crate) use closure::{VerifiedObjectMap,
+pub(crate) use closure::{
     collect_object_references, collect_references_from_json_slice,
     collect_references_from_json_stream, declared_text_object_roots, is_json_reference, raw_codec,
 };
