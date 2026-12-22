@@ -342,6 +342,33 @@ async fn obligations_reach_model_and_retire_with_exact_creation_provenance() {
     assert!(reopened.open_subject_obligations(agent).unwrap().is_empty());
 }
 
+/// A step may create or settle an obligation and delegate a native task. The
+/// task's admission freezes that step without the obligation rows, so the
+/// scope must accept it: a refusal here ends the dispatcher on every start.
+#[tokio::test]
+async fn a_step_with_obligation_facts_can_be_the_creator_in_a_scoped_admission() {
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent).unwrap();
+    let raw = format!("[obligation] {}\nI keep this promise.", serde_json::json!({
+        "description":"finish the observation","resume_condition":"after the result arrives"}));
+    let created = commit_output(&store, &mut subject, 1, &[], &raw).await;
+    let promise = store.open_subject_obligations(agent).unwrap().remove(0);
+    let admit_scope = |step: EntityId| {
+        let head = store.load_subject(agent).unwrap().0;
+        let task = store.get_task(head.subject_root_task_id).unwrap().unwrap();
+        let step = store.get_step(&head.branch_id, step).unwrap().unwrap();
+        store.prepare_control_predecessor_for_admission(&head, &[task], &[step])
+    };
+    admit_scope(created).expect("the step that created an obligation");
+
+    seal(&mut subject).await;
+    let raw = format!("{}\nDone.", terminal(promise.obligation_id, "completed"));
+    let settled = record_result(&store, &mut subject, &raw);
+    execute_step(2, &[], &mut subject, &tokio_util::sync::CancellationToken::new())
+        .await.unwrap().unwrap();
+    admit_scope(settled).expect("the step that settled an obligation");
+}
+
 #[tokio::test]
 async fn obligation_s1_rejects_spoofed_unsealed_foreign_and_duplicate_changes() {
     for defect in [
