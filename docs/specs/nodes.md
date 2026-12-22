@@ -60,7 +60,7 @@ No OS, named model or local-LLM requirement is introduced.
 
 ## Durable prepare, acceptance and recovery
 
-The current additive Node storage schema is 10 and election wire schema is 3.
+The current additive Node storage schema is 11 and election wire schema is 3.
 `crates/shenko-node/src/control.rs` owns the following sequence:
 
 1. The proposer names the exact committed prefix and its governing

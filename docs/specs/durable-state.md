@@ -88,6 +88,18 @@ to skip replaying the chosen action. The original coordinates remain intact
 across handoff. Ordinary cognition import preserves the event and cannot supply
 this physical proof.
 
+### Storage under the node database
+
+`node/node.sqlite3` is read and written in scattered 4 KiB pages. Put it on
+storage with a small unit: `recordsize=16K` for a ZFS dataset. With 1 MiB
+records every changed page rewrites a whole record. `recordsize` applies only
+to files written after it is set, so an existing database has to be copied into
+the dataset while the service is stopped.
+
+Queries on tables that grow with every action must find their rows by an index.
+A scan costs one disk seek per page once the table is spread over a large file,
+and it gets slower with every action.
+
 ## Cognition archive ([§5.4](nodes.md#spec-5-4)、[§36](durable-state.md#spec-36))
 
 `ARCHIVE_SCHEMA` is 17. Readers recognize exactly versions 2–7 and 10–17 and apply the
