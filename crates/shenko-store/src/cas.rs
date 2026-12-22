@@ -533,7 +533,7 @@ impl ContentStore {
                 Ok(ObjectReader { bytes: metadata.len(), regular: metadata.is_file(), source: ObjectSource::Plain(file) })
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if let Ok(mut file) = fs::File::open(compact_path(&self.object_path(digest).map_err(io::Error::other)?)) {
+                if let Ok(mut file) = open_regular(&compact_path(&self.object_path(digest).map_err(io::Error::other)?)) {
                     let header = cas_delta::read_header(&mut file)?;
                     if cas_delta::needs_stream(&header) {
                         return Ok(ObjectReader { bytes: header.bytes, regular: true,
@@ -635,7 +635,9 @@ impl ContentStore {
     pub(crate) fn compact_stored(&self, digest: &Digest, family: &str) -> io::Result<Option<u64>> {
         let path = self.object_path(digest).map_err(io::Error::other)?;
         let compact = compact_path(&path);
-        let mut file = match fs::File::open(&path) {
+        // No expansion or removal may come between the new and the old form.
+        let _forms = self.lock_forms()?;
+        let mut file = match open_regular(&path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             opened => opened?,
         };
@@ -654,7 +656,7 @@ impl ContentStore {
             if result.is_err() { let _ = fs::remove_file(&temporary); }
             result?;
             // Readers prefer the plain file while it exists; check the other.
-            let mut stored = fs::File::open(&compact)?;
+            let mut stored = open_regular(&compact)?;
             let header = cas_delta::read_header(&mut stored)?;
             let mut hash = blake3::Hasher::new();
             let read = io::copy(&mut cas_delta::decode_stream(stored, &header)?, &mut hash)?;
@@ -667,7 +669,7 @@ impl ContentStore {
             let mut data = Vec::with_capacity(bytes as usize);
             file.read_to_end(&mut data)?;
             if Digest::blake3(&data) != *digest { return Err(mismatch()); }
-            if self.admit_compact(&data, digest, &path, Some(family))?.is_none() { return Ok(None); }
+            if self.admit_compact_locked(&data, digest, &path, family)?.is_none() { return Ok(None); }
         }
         fs::remove_file(&path)?;
         Ok(Some(fs::metadata(&compact)?.len()))
@@ -766,6 +768,11 @@ impl ContentStore {
         // From choosing the base to publishing the object, no removal may
         // take the base away.
         let _forms = self.lock_forms()?;
+        self.admit_compact_locked(data, digest, path, family)
+    }
+
+    fn admit_compact_locked(&self, data: &[u8], digest: &Digest, path: &Path, family: &str) -> io::Result<Option<PathBuf>> {
+        let compact = compact_path(path);
         if compact.exists() {
             return if self.load_compact(digest, 0)? == data { Ok(Some(compact)) } else { Err(mismatch()) };
         }
