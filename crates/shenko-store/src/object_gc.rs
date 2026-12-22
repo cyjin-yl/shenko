@@ -139,7 +139,7 @@ impl Store {
                 let seq: i64 = tx.query_row(
                     "SELECT COALESCE(MAX(seq),0)+1 FROM commit_log", [], |row| row.get(0),
                 )?;
-                for candidate in &candidates {
+                for candidate in pending {
                     inserted += tx.execute(
                         "INSERT OR IGNORE INTO subject_input_retirements
                             (step_id,branch_id,digest,retired_at_seq,reason)
@@ -172,7 +172,7 @@ impl Store {
         // negatives cannot arise from an omitted known carrier.
         let conn = self.ledger.conn.lock();
         let mut pending = Vec::new();
-        for candidate in &candidates {
+        for candidate in pending {
             if direct_reference_exists(&conn, candidate)? {
                 report.retained_references += 1;
             } else {
@@ -199,7 +199,9 @@ impl Store {
             report.retained_references += pending.len();
             return Ok(report);
         }
-        for candidate in candidates {
+        // Only `pending`: a plan a SQL row still names was counted as retained
+        // above and must survive, or that row's readers fail on every start.
+        for candidate in pending {
             if report.released >= policy.max_objects { break; }
             if cas_referenced.contains(&candidate.digest) {
                 report.retained_references += 1;
@@ -312,5 +314,47 @@ mod tests {
         assert!(direct_reference_exists(&conn, &candidate)?);
         Ok(())
     }
-}
 
+    /// A plan another row still names stays on disk even though no CAS object
+    /// names it; an unnamed old plan is released.
+    #[test]
+    fn a_plan_named_by_a_ledger_row_survives_the_pass_that_retires_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("gc.db"), dir.path().join("cas"))?;
+        let branch = shenko_types::ids::BranchId::new();
+        let mut plans = Vec::new();
+        for step_no in 1..=3u64 {
+            let plan = store.cas.seal_object(format!("plan {step_no}").as_bytes(), "application/json", "gc", "plan", 1)?.object;
+            let step = SubjectStep {
+                step_id: shenko_types::ids::EntityId::new(), branch_id: branch.clone(), step_no,
+                expected_parent_commit: shenko_types::commit::CommitRef::new(
+                    store.ledger.ledger_id(), shenko_types::ids::LedgerSeq(0)),
+                controller_epoch: shenko_types::ids::ControllerEpoch(1),
+                software_generation: Default::default(),
+                state: shenko_types::subject::SubjectStepState::Committed,
+                input_plan_ref: Some(plan.clone()), context_revision: None, active_request_id: None,
+                active_attempt_id: None, model_result_ref: None, model_outcome_ref: None, decision_ref: None,
+                commit_ref: None, retry_reason_ref: None,
+                record_revision: shenko_types::ids::RecordRevision(0), created_by_step_id: None,
+            };
+            store.ledger.conn.lock().execute(
+                "INSERT INTO subject_steps(step_id,branch_id,step_no,state,data,updated_commit_seq)
+                 VALUES(?1,?2,?3,'committed',?4,1)",
+                params![step.step_id.to_string(), branch.0.to_string(), step_no as i64, serde_json::to_string(&step)?],
+            )?;
+            plans.push(plan);
+        }
+        store.ledger.conn.lock().execute(
+            "INSERT INTO memory_entries(entry_id,agent_id,kind,content) VALUES('carrier','a','note',?1)",
+            [serde_json::to_string(&serde_json::json!({"context_ref": plans[0]}))?],
+        )?;
+
+        let report = store.reclaim_retired_objects(&ObjectGcPolicy { retain_recent_steps: 1, ..Default::default() })?;
+
+        assert_eq!((report.candidates, report.retained_references, report.released), (2, 1, 1), "{report:?}");
+        assert!(store.cas.object_exists(&plans[0].digest), "a referenced plan was deleted");
+        assert!(!store.cas.object_exists(&plans[1].digest));
+        assert!(store.cas.object_exists(&plans[2].digest));
+        Ok(())
+    }
+}
