@@ -68,14 +68,16 @@ impl Store {
     /// `(bytes, expansion)` map of the closure it verified in this same call.
     ///
     /// Membership, installation-local control exclusion, fact-class
-    /// declaration, fingerprint, per-row layout and obligation rows apply to
-    /// any row set, and the declared roots of the scoped rows are checked
-    /// against that same verified closure, so a typed reference this action
-    /// read cannot be absent from its proof. The store-wide gates a bounded
-    /// scope cannot establish from its own rows — Root-fact families, branch
-    /// ancestry and its inherited raw prefix, memory-intent/media-recovery
-    /// completeness — remain archive gates and stay enforced where they
-    /// already run: `export_cognition` and archive admission.
+    /// declaration, fingerprint and per-row layout apply to any row set, and
+    /// the declared roots of the scoped rows are checked against that same
+    /// verified closure, so a typed reference this action read cannot be
+    /// absent from its proof. The store-wide gates a bounded scope cannot
+    /// establish from its own rows — Root-fact families, branch ancestry and
+    /// its inherited raw prefix, memory-intent/media-recovery completeness,
+    /// and obligations, whose projections and settlements the scope does not
+    /// carry even when its creator step made them — remain archive gates and
+    /// stay enforced where they already run: `export_cognition`, archive
+    /// admission and dispatcher recovery.
     pub(crate) fn validate_control_delta_manifest(
         &self,
         manifest: &CognitionManifest,
@@ -91,7 +93,6 @@ impl Store {
             || manifest.rows.iter().any(|row| row.table == **class)),
             "control predecessor carries installation-local control");
         validate_cognition_row_layouts(manifest)?;
-        self.validate_obligation_rows(&manifest.rows)?;
         let gaps = self.verify_declared_roots_against_verified(manifest, verified_map, head);
         ensure_no_blocking_gaps(&gaps)?;
         Ok(())
