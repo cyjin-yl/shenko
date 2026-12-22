@@ -578,6 +578,11 @@ fn subject_status(id: EntityId, facts: &shenko_store::intents::SubjectCallEviden
         if facts.task_aborted && !facts.has_any_operation {
             return CallStatus::Cancelled;
         }
+        // The handler refused before arming anything and is not retried: the
+        // call failed without an effect. Its reason is a `runtime_error` fact.
+        if facts.task_park.as_deref() == Some("handler_failed") && !facts.has_any_operation {
+            return CallStatus::Executed { ok: false };
+        }
         return if facts.task_state.is_some() { CallStatus::Pending } else { CallStatus::Unknown };
     };
     if operation.task_id != id {
@@ -1690,6 +1695,25 @@ mod projection_index_tests {
             ItemKind::ToolCall { status: CallStatus::Executed { ok: true }, .. }));
         drop(history);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A delegated call whose task ended before arming an operation is not
+    /// pending: pending calls are retained whole in every later window.
+    #[test]
+    fn a_delegation_which_never_armed_reports_its_end() {
+        let facts = |aborted, park: Option<&str>, operation| shenko_store::intents::SubjectCallEvidence {
+            kind: "delegation".into(), contract: "native".into(), dispatch_state: "ready".into(),
+            result_ref: None, task_state: Some("pending".into()), task_revision: Some(1),
+            task_aborted: aborted, task_park: park.map(str::to_owned), has_any_operation: operation,
+            in_active_branch: true, latest_reconciliation_state: None, memory_state: None,
+            operation: None, task_result: None,
+        };
+        let status = |facts| subject_status(EntityId::new(), &facts);
+        assert_eq!(status(facts(false, None, false)), CallStatus::Pending);
+        assert_eq!(status(facts(true, Some("cancel_requested"), false)), CallStatus::Cancelled);
+        assert_eq!(status(facts(false, Some("handler_failed"), false)), CallStatus::Executed { ok: false });
+        assert_eq!(status(facts(false, Some("handler_failed"), true)), CallStatus::Pending);
+        assert_eq!(status(facts(false, Some("reconciling"), false)), CallStatus::Pending);
     }
 
     #[test]

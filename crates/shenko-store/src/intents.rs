@@ -163,6 +163,8 @@ pub struct SubjectCallEvidence {
     pub task_state: Option<String>,
     pub task_revision: Option<u64>,
     pub task_aborted: bool,
+    /// Why the native dispatcher parked the task, when it is parked.
+    pub task_park: Option<String>,
     pub has_any_operation: bool,
     pub in_active_branch: bool,
     pub latest_reconciliation_state: Option<String>,
@@ -193,7 +195,8 @@ impl Store {
                     (SELECT rc.state FROM reconciliation_cases rc
                      WHERE rc.operation_id = o.operation_id
                      ORDER BY rc.created_commit_seq DESC, rc.rowid DESC LIMIT 1),
-                    m.state, o.data, r.data
+                    m.state, o.data, r.data,
+                    json_extract(t.data,'$.memos.native_park')
              FROM subject_intents i
              JOIN subject_steps s ON s.step_id=i.step_id
              LEFT JOIN subject_branch_heads h ON h.agent_id=i.agent_id
@@ -220,13 +223,14 @@ impl Store {
                 row.get::<_, Option<String>>(12)?,
                 row.get::<_, Option<String>>(13)?,
                 row.get::<_, Option<String>>(14)?,
+                row.get::<_, Option<String>>(15)?,
             )),
         ).optional().map_err(crate::store::storage_error)?;
         let Some((
             kind, contract, dispatch_state, result_ref,
             step_branch_id, step_no, in_active_branch,
             task_state, task_revision, task_aborted, has_any_operation,
-            latest_reconciliation_state, memory_state, operation, result,
+            latest_reconciliation_state, memory_state, operation, result, task_park,
         )) = row else {
             return Ok(None);
         };
@@ -253,6 +257,7 @@ impl Store {
             task_state,
             task_revision,
             task_aborted: task_aborted.unwrap_or(false),
+            task_park,
             has_any_operation,
             in_active_branch: in_active_branch.unwrap_or(true),
             latest_reconciliation_state,
