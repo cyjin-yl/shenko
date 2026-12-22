@@ -405,7 +405,8 @@ pub fn run_owned(command: Command, data_dir: PathBuf) -> Result<()> {
             let retirement_failed = retired.is_err();
             result = runtime_host::with_cleanup(result, retired, "retire runtime");
             if !retirement_failed && !host.stop.is_stopping() && let Some(next) = restart {
-                tracing::warn!("reconstructing runtime from durable authority and branch facts");
+                let cause = result.as_ref().err().map(|error| format!("{error:#}")).unwrap_or_default();
+                tracing::warn!(%cause, "reconstructing runtime from durable authority and branch facts");
                 command = next;
                 continue;
             }
