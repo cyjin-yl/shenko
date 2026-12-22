@@ -31,7 +31,7 @@ use shenko_types::object::{Digest, ObjectRef};
 use shenko_types::output::OutputAction;
 use shenko_types::subject::{
     AttentionPolicy, DelegationIntent, DialogueIntent, Disposition,
-    EventDisposition, InferenceRetryFact, refusal_is_about_input, refusal_needs_repair, MemoryIntent, MemoryIntentKind, PendingObligation,
+    EventDisposition, InferenceRetryFact, refusal_is_about_input, MemoryIntent, MemoryIntentKind, PendingObligation,
     PolicyIntent, PolicyKind, SemanticWait, SemanticWaitReceipt, SemanticWaitOutcome,
     StepDecision, SubjectBranchHead, SubjectRetryEvidence, SubjectStep, SubjectMode,
     SubjectStepState,
@@ -2764,24 +2764,6 @@ async fn execute_step_with_hooks(
     };
     let in_semantic_wait = input.semantic_wait.as_ref().is_some_and(SemanticWait::is_active);
     let input_identity = input.identity.clone();
-    // The graph that dispatches must be the graph the request was sealed
-    // under. A hot swap between S0 and the send is a typed conflict, not a
-    // silent re-run under a new graph.
-    if let Some(sealed_ref) = input.hook_graph_ref.as_ref() {
-        let sealed: serde_json::Value = serde_json::from_slice(&read_sealed(&store, sealed_ref)?)?;
-        let sealed_digest = sealed
-            .get("graph_digest")
-            .and_then(|value| value.as_str())
-            .unwrap_or_default();
-        let pinned = hooks_ref
-            .map(|graph| graph.graph_digest().0.clone())
-            .unwrap_or_default();
-        if sealed_digest != pinned {
-            return Err(ShenkoError::conflict(
-                "the sealed hook graph changed before dispatch; re-seal the step explicitly",
-            ));
-        }
-    }
     // A resumed AwaitingModel step consults its OWN durable receipts before
     // anything else: the terminal evidence decides whether the result
     // already exists, an unknown outcome is reconciled instead of replayed,
@@ -2874,6 +2856,18 @@ async fn execute_step_with_hooks(
         }
         (Some(sealed), outcome.stop_reason)
     } else {
+        // The graph that dispatches must be the graph the request was sealed
+        // under. A swap before the send plans the same inputs again under the
+        // current graph; an existing result was adopted above without it.
+        if let Some(sealed_ref) = input.hook_graph_ref.as_ref() {
+            let sealed: serde_json::Value = serde_json::from_slice(&read_sealed(&store, sealed_ref)?)?;
+            let sealed_digest = sealed.get("graph_digest").and_then(|value| value.as_str()).unwrap_or_default();
+            let pinned = hooks_ref.map(|graph| graph.graph_digest().0.clone()).unwrap_or_default();
+            if sealed_digest != pinned {
+                reselect_inference(state, InferenceReselection::Interrupted("the hook graph changed before the send"))?;
+                return Ok(None);
+            }
+        }
         if step.state == SubjectStepState::Preparing {
             if let Some(reg) = hooks_ref {
                 let dispatch = reg
@@ -4315,21 +4309,24 @@ fn admit_model_result(
         InferenceStatus::Rejected { http_status } => {
             // Without a retry fact this receipt would answer every later
             // resume, even after the credential or the route was repaired.
-            if refusal_needs_repair(http_status) {
-                record_retry(state, InferenceRetryFact::ProviderRejected { http_status })?;
-            }
+            record_retry(state, InferenceRetryFact::ProviderRejected { http_status })?;
             return Err(ShenkoError::Protocol(shenko_types::error::ProtocolError::new(
                 "PROVIDER_REJECTED", shenko_types::error::ErrorScope::Request,
                 shenko_types::error::RetryStrategy::NewRevision,
             ).with_details(serde_json::json!({"http_status":http_status}))));
         }
         InferenceStatus::InvalidRequest { code } => {
+            // The same sealed input would be refused again.
+            reselect_inference(state, InferenceReselection::Interrupted("the frozen request is not valid for its provider"))?;
             return Err(ShenkoError::Protocol(shenko_types::error::ProtocolError::new(
                 code.as_str(), shenko_types::error::ErrorScope::Request,
                 shenko_types::error::RetryStrategy::NewRevision,
             )));
         }
-        InferenceStatus::Unavailable => {
+        InferenceStatus::Unavailable | InferenceStatus::Failed
+            if result.termination.kind == TerminationKind::NeverDispatched =>
+        {
+            record_retry(state, InferenceRetryFact::NeverDispatched)?;
             return Err(ShenkoError::other("MODEL_PROVIDER_UNAVAILABLE: no provider was dispatched"));
         }
         InferenceStatus::Success if result.termination.kind == TerminationKind::ProviderTerminal => {}
@@ -4346,8 +4343,15 @@ fn admit_model_result(
                 "model outcome unknown ({evidence}); this step's output is not applied and its inputs stay pending until the original dispatch is reconciled"
             )));
         }
+        // Recovery reads a cancellation before the send as its own retry fact.
+        InferenceStatus::Cancelled if result.termination.kind == TerminationKind::NeverDispatched => {
+            return Err(ShenkoError::other("the request was cancelled before it was sent"));
+        }
         _ => {
-            return Err(ShenkoError::other("model outcome not conclusive; preserve original awaiting_model for reconciliation"));
+            // The request ended and has no usable result. Its receipt and its
+            // quota debt stay; asking it again would give the same answer.
+            reselect_inference(state, InferenceReselection::Interrupted("the original request ended without a usable result"))?;
+            return Err(ShenkoError::other("the original request ended without a usable result; its inputs are selected again"));
         }
     }
     if let Some(send_id) = send_id {

@@ -8004,13 +8004,46 @@ impl HookHandler for FailingHook {
     }
 }
 
+fn hook_entry(hook_id: EntityId, plugin_id: EntityId, label: &str) -> HookEntry {
+    use shenko_types::object::{ArtifactRef, Digest, SchemaRef, VersionedRef};
+    let digest = Digest::blake3(format!("hook-impl/{label}").as_bytes());
+    HookEntry::new(
+        HookSpec {
+            hook_id,
+            plugin_id,
+            point: HookPointId::RUNTIME_CAPABILITY_CHANGED,
+            name: label.into(),
+            schema_version: HOOK_SCHEMA_VERSION,
+            point_major: STANDARD_HOOK_POINT_MAJOR,
+            implementation: VersionedRef {
+                artifact: ArtifactRef {
+                    digest: digest.clone(),
+                    locator: format!("test:hook/{label}"),
+                },
+                symbol: format!("hook.{label}.handle"),
+                schema: SchemaRef {
+                    name: "hook-payload-v1".into(),
+                    major: HOOK_SCHEMA_VERSION,
+                    digest,
+                },
+            },
+            before: vec![],
+            after: vec![],
+            requires: vec![],
+            possible_model_call: false,
+            deterministic: true,
+        },
+        Arc::new(FailingHook(Arc::new(std::sync::atomic::AtomicBool::new(
+            false,
+        )))),
+    )
+}
+
 /// Force the publication between capture and sealing, without scheduler timing
 /// or a test-only production callback. Use the real lifecycle publication API
 /// and the same Store/CAS helper that seals production S0 hook bindings.
 #[tokio::test]
 async fn hook_graph_seal_keeps_captured_binding_after_registry_upgrade() {
-    use shenko_types::object::{ArtifactRef, Digest, SchemaRef, VersionedRef};
-
     let (_dir, store, _agent) = fixture();
     let registry = HookRegistry::new();
     let plugin_id = EntityId::new();
@@ -8018,39 +8051,7 @@ async fn hook_graph_seal_keeps_captured_binding_after_registry_upgrade() {
     let new_id = EntityId::new();
     // Follow hook_generation_lifecycle's real install/upgrade fixture. The
     // existing handler suffices: dispatch outcomes retain exact handler IDs.
-    let entry = |hook_id, label: &str| {
-        let digest = Digest::blake3(format!("hook-impl/{label}").as_bytes());
-        HookEntry::new(
-            HookSpec {
-                hook_id,
-                plugin_id,
-                point: HookPointId::RUNTIME_CAPABILITY_CHANGED,
-                name: label.into(),
-                schema_version: HOOK_SCHEMA_VERSION,
-                point_major: STANDARD_HOOK_POINT_MAJOR,
-                implementation: VersionedRef {
-                    artifact: ArtifactRef {
-                        digest: digest.clone(),
-                        locator: format!("test:hook/{label}"),
-                    },
-                    symbol: format!("hook.{label}.handle"),
-                    schema: SchemaRef {
-                        name: "hook-payload-v1".into(),
-                        major: HOOK_SCHEMA_VERSION,
-                        digest,
-                    },
-                },
-                before: vec![],
-                after: vec![],
-                requires: vec![],
-                possible_model_call: false,
-                deterministic: true,
-            },
-            Arc::new(FailingHook(Arc::new(std::sync::atomic::AtomicBool::new(
-                false,
-            )))),
-        )
-    };
+    let entry = |hook_id, label: &str| hook_entry(hook_id, plugin_id, label);
     registry
         .install_generation(vec![entry(old_id, "seal-a")])
         .unwrap();
@@ -8179,8 +8180,9 @@ async fn stop_unit_boundaries_leave_recoverable_step_state() {
     assert_eq!(head.committed_step_no, 0);
     assert_eq!(step.state, SubjectStepState::Preparing);
     assert!(step.active_request_id.is_none());
-    // Withdrawing a sealed handler cannot silently turn its failed decision
-    // into permission to dispatch. Keep the original seal for reconciliation.
+    // Withdrawing a sealed handler cannot turn its failed decision into
+    // permission to dispatch the old seal. The inputs are planned again as a
+    // new step, which the hooks of the current graph decide on.
     subject
         .hooks
         .as_ref()
@@ -8188,18 +8190,16 @@ async fn stop_unit_boundaries_leave_recoverable_step_state() {
         .unregister(&registration)
         .unwrap();
     cancel.cancel();
-    assert!(matches!(
-        execute_step(1, &[], &mut subject, &cancel).await,
-        Err(ShenkoError::Conflict(_))
-    ));
-    assert_eq!(subject.step.input_plan_ref, step.input_plan_ref);
+    assert!(execute_step(1, &[], &mut subject, &cancel).await.unwrap().is_none());
+    assert_ne!(subject.step.step_id, step.step_id);
+    assert!(subject.step.input_plan_ref.is_none());
     assert!(
         store
             .subject_request_attempts_for_step(agent, step.step_id)
             .unwrap()
             .is_empty()
     );
-    assert_eq!(subject.step.state, SubjectStepState::Preparing);
+    assert_eq!(subject.step.state, SubjectStepState::Planned);
     drop(subject);
     drop(store);
     std::fs::remove_dir_all(&dir).unwrap();

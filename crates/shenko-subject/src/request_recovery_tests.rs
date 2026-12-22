@@ -177,19 +177,31 @@ async fn terminal_refusals_reopen_with_live_policy_instead_of_model_text_adoptio
         (
             InferenceStatus::Rejected { http_status: 429 },
             TerminationKind::TransportRejected,
-            true,
+            SubjectStepState::RetryPending,
             "provider rejection persisted",
         ),
         (
             InferenceStatus::Rejected { http_status: 401 },
             TerminationKind::TransportRejected,
-            true,
+            SubjectStepState::RetryPending,
             "PROVIDER_REJECTED",
+        ),
+        (
+            InferenceStatus::Rejected { http_status: 500 },
+            TerminationKind::TransportRejected,
+            SubjectStepState::RetryPending,
+            "PROVIDER_REJECTED",
+        ),
+        (
+            InferenceStatus::Failed,
+            TerminationKind::ProviderTerminal,
+            SubjectStepState::Planned,
+            "without a usable result",
         ),
         (
             InferenceStatus::Unavailable,
             TerminationKind::NeverDispatched,
-            false,
+            SubjectStepState::RetryPending,
             "MODEL_PROVIDER_UNAVAILABLE",
         ),
         (
@@ -197,11 +209,11 @@ async fn terminal_refusals_reopen_with_live_policy_instead_of_model_text_adoptio
                 code: WireErrorCode::MessageRuleViolation,
             },
             TerminationKind::NeverDispatched,
-            false,
+            SubjectStepState::Planned,
             "PROVIDER_MESSAGE_RULE_VIOLATION",
         ),
     ];
-    for (status, kind, retry, expected_error) in cases {
+    for (status, kind, next, expected_error) in cases {
         let refused = match &status { InferenceStatus::Rejected { http_status } => Some(*http_status), _ => None };
         let (dir, store, agent) = fixture();
         let (_old_broker, handle) = broker();
@@ -231,15 +243,10 @@ async fn terminal_refusals_reopen_with_live_policy_instead_of_model_text_adoptio
         assert_eq!(handle.active_count(), 0);
         assert!(subject.step.model_result_ref.is_none());
         assert_eq!(subject.head.committed_step_no, 0);
-        assert_eq!(
-            subject.step.state,
-            if retry {
-                SubjectStepState::RetryPending
-            } else {
-                SubjectStepState::AwaitingModel
-            }
-        );
-        if retry {
+        assert_eq!(subject.step.state, next);
+        // A selection with new input is a new step of the same position.
+        assert_eq!(subject.step.step_id == attempt.step_id, next == SubjectStepState::RetryPending);
+        if next == SubjectStepState::RetryPending {
             let proof: SubjectRetryEvidence = serde_json::from_slice(
                 &store
                     .cas
@@ -248,10 +255,11 @@ async fn terminal_refusals_reopen_with_live_policy_instead_of_model_text_adoptio
             )
             .unwrap();
             assert_eq!(proof.request_id, attempt.request_id);
-            assert!(matches!(
-                proof.fact,
-                InferenceRetryFact::ProviderRejected { http_status } if Some(http_status) == refused
-            ));
+            assert!(match proof.fact {
+                InferenceRetryFact::ProviderRejected { http_status } => Some(http_status) == refused,
+                InferenceRetryFact::NeverDispatched => refused.is_none(),
+                _ => false,
+            });
         }
         let retained = store
             .subject_request_attempt(attempt.request_id)
@@ -260,6 +268,29 @@ async fn terminal_refusals_reopen_with_live_policy_instead_of_model_text_adoptio
         assert_eq!(retained.state, SubjectRequestState::Terminal);
         assert_eq!(retained.terminal.unwrap().result_ref, terminal.result_ref);
     }
+}
+
+/// A plugin change between the seal and the send used to return the same
+/// conflict on every resume, until the old graph was installed again.
+#[tokio::test]
+async fn a_changed_hook_graph_plans_the_unsent_step_again() {
+    let (_dir, store, agent) = fixture();
+    let (_broker, handle) = broker();
+    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle);
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    execute_step(1, &[], &mut subject, &cancel).await.unwrap();
+    assert_eq!(subject.step.state, SubjectStepState::Preparing);
+    let sealed = subject.step.step_id;
+
+    let registry = shenko_kernel::hooks::HookRegistry::new();
+    registry.install_generation(vec![super::hook_entry(EntityId::new(), EntityId::new(), "later")]).unwrap();
+    subject = subject.with_hooks(Arc::new(registry));
+    execute_step(1, &[], &mut subject, &cancel).await.unwrap();
+    assert_eq!(subject.step.state, SubjectStepState::Planned);
+    assert_ne!(subject.step.step_id, sealed);
+    execute_step(1, &[], &mut subject, &cancel).await.unwrap();
+    assert_eq!(subject.step.state, SubjectStepState::Preparing, "the new step is sealed under the current graph");
 }
 
 #[tokio::test]
