@@ -307,6 +307,13 @@ impl Reader<'_> {
             self.report.external_or_absent_digests.remove(&reference.digest);
             if let Some(reading) = reading {
                 self.expanded.insert((reference.digest, reading));
+                if reference.object.as_ref().is_some_and(|object|
+                    crate::control_predecessor::unretained_inventory(object, &body).is_some())
+                    && let Ok(mut root) = serde_json::from_slice::<serde_json::Map<String, Value>>(&body)
+                {
+                    root.remove("inventory");
+                    body = serde_json::to_vec(&root)?;
+                }
                 self.json(&body, &origin, true, 0, reference.object.as_ref());
             }
         }

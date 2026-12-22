@@ -59,11 +59,12 @@ pub(crate) fn read_header(reader: &mut impl Read) -> io::Result<Header> {
     for part in [&mut magic[..], &mut bytes[..], &mut base[..]] { reader.read_exact(part)?; }
     if &magic != MAGIC { return Err(invalid("unknown format")); }
     let bytes = u64::from_le_bytes(bytes);
-    if bytes > MAX_BYTES as u64 { return Err(invalid("declared length exceeds the format")); }
-    let base = base.iter().any(|byte| *byte != 0).then(|| {
+    let base: Option<Digest> = base.iter().any(|byte| *byte != 0).then(|| {
         let hash = blake3::Hash::from_bytes(base);
         Digest(format!("blake3:{}", hash.to_hex()))
     });
+    // Only a frame without a base can be read as a stream.
+    if base.is_some() && bytes > MAX_BYTES as u64 { return Err(invalid("declared length exceeds the format")); }
     Ok(Header { bytes, base })
 }
 
@@ -107,7 +108,7 @@ pub(crate) fn encode(data: &[u8], base: Option<(&Digest, &[u8])>) -> io::Result<
 }
 
 pub(crate) fn decode(frame: &[u8], header: &Header, base: &[u8]) -> io::Result<Vec<u8>> {
-    let mut data = Vec::with_capacity(header.bytes as usize);
+    let mut data = Vec::with_capacity(header.bytes.min(MAX_BYTES as u64) as usize);
     decode_to(frame, header, base, &mut data)?;
     Ok(data)
 }
@@ -128,6 +129,29 @@ pub(crate) fn decode_to(frame: impl Read, header: &Header, base: &[u8], output: 
     }
     Ok(())
 }
+
+/// Write a frame without a base from a stream of any length, in fixed memory.
+pub(crate) fn encode_stream(source: &mut impl Read, bytes: u64, out: impl Write) -> io::Result<()> {
+    let mut out = out;
+    out.write_all(MAGIC)?;
+    out.write_all(&bytes.to_le_bytes())?;
+    out.write_all(&[0u8; 32])?;
+    let mut encoder = zstd::stream::write::Encoder::new(out, LEVEL)?;
+    encoder.include_checksum(true)?;
+    if io::copy(&mut source.take(bytes + 1), &mut encoder)? != bytes {
+        return Err(invalid("source length changed"));
+    }
+    encoder.finish()?.flush()
+}
+
+pub(crate) type StreamDecoder = io::Take<zstd::stream::read::Decoder<'static, io::BufReader<std::fs::File>>>;
+
+/// The bytes after a header without a base.
+pub(crate) fn decode_stream(file: std::fs::File, header: &Header) -> io::Result<StreamDecoder> {
+    Ok(zstd::stream::read::Decoder::new(file)?.take(header.bytes + 1))
+}
+
+pub(crate) fn needs_stream(header: &Header) -> bool { header.base.is_none() && header.bytes > MAX_BYTES as u64 }
 
 /// Positions of one family's current chain that later objects may still use.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
