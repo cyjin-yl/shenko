@@ -1273,6 +1273,7 @@ impl Node {
         admission: &shenko_types::authority::CommitAdmission,
         objects: impl IntoIterator<Item = Result<T>>,
     ) -> Result<ControlAdmissionOutcome> {
+        let seen = self.seen.clone();
         let tx = crate::installation::begin_write(&mut self.conn, self.installation.as_ref())?;
         if let Some(grant) = Self::committed_admission_conn(&tx, admission)? {
             tx.commit()?;
@@ -1303,7 +1304,7 @@ impl Node {
         for object in objects {
             Self::store_admission_objects_tx(&tx, std::slice::from_ref(object?.borrow()))?;
         }
-        Self::verify_admission_closure_tx(&tx, &payload.admission.payload_ref)?;
+        let verified = Self::verify_unseen_closure_tx(&tx, &payload.admission.payload_ref, &seen)?;
         let entry = ControlEntry {
             schema: ELECTION_WIRE_SCHEMA,
             index: state_number(&tx, "commit_index")?
@@ -1338,6 +1339,7 @@ impl Node {
             grant.replayed = !freshly_prepared;
         }
         tx.commit()?;
+        seen.remember_closures(verified);
         Ok(ControlAdmissionOutcome {
             grant,
             pending: !outcome.committed,
