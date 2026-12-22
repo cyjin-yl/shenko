@@ -292,32 +292,61 @@ anatomy 以 family/role 声明结构与顺序，context 承载数据；插件界
 
 ## 6. Proto-UI pin
 
-`web/upstream-pin.json` 当前固定到 Proto-UI 主线
+`web/upstream-pin.json` 当前固定到 Proto-UI 提交
+`6cb7add2d82b6499a95ba1aa48d3749498d97ade`（2026-12-22 选定的上游 main 快照），
+上一主线消费版本是 `206da75b4772e676dde10ac4f171ce66b628afcf`（2026-12-02），
+相隔 8,636 个上游提交。
+`@proto.ui/adapter-react`、`@proto.ui/prototypes-shadcn`、`@proto.ui/cli`
+三个公开入口均为 `0.3.0`。上游 `pnpm-lock.yaml` 摘要为
+`cc3fb0e99dff3041252ad037a3becb325b55ad1fde809ca82e8931f7472dd9c5`。
+
+两个 pin 之间：
+- 公开包版本从 `0.3.0-rc.1` 变为 `0.3.0`。
+- 已采用的 16 个 family 中，shadcn 层有 9 个 family 的源码有改动（button、collapsible、
+  dropdown、message-scroller、resizable、tabs、toggle-group、toggle、tree，共 18 个文件），
+  其余 7 个（textarea、scroll-area、drawer、input、separator、card、context-menu）在该层不变；
+  传递依赖的 base 层有 162 个文件改动。
+- 上游 authoring 输入解码（`packages/core/src/authoring-input.ts`）对显式 `null` 输入
+  在字段未声明 `empty` 时抛出 `InputRejection`；props kernel 的 `normalizeRawInput` 会把
+  host props 中的 `undefined` 归一为 `null`。因此 React 侧 `disabled={undefined}` 这类写法
+  在新 pin 下不能依赖字段默认值。
+
+本次在 Shenko 侧的改动（继续遵守
+[决定 0010](../decisions/0010-proto-ui-adapter-and-compiler-source-compatibility-2026-11-25.md)，
+`compiler.status: not_used`，16 个上游 family 与两个自有 Prototype 仍经 `adapter-react` 运行）：
+- `web/src/ui-kit.tsx` 的 `adapt` 在 Shenko 的 React adapter 边界统一省略值为 `undefined`
+  的 host props，让未提供的可选 prop 保持输入缺省语义，显式布尔/字符串值照常传入。
+- `web/scripts/tree-browser.mjs` 的只读 HTTP fixture 补齐 `GET /api/tasks/{id}/trajectory`
+  （返回符合 `TrajectoryResponse` 的 `task`、`input`、`brief`、`children`、`operations`，
+  未知任务返回 404，与 `api.rs` 语义一致），并把任务激活断言改为核对实际 `<dl>` 事实值与
+  `zh-CN` 下本地化角色标签 `委派`，同时要求轨迹请求真实发生且无 `.is-error` 读取错误。
+- 重新生成 `src/static` 并更新 `build-manifest.json` 的 pin、`migrated_from`、lock 与包版本来源。
+
+本次在 Node `24.22.1`、pnpm `10.32.1`、Chrome `158.0.8127.107` 上重新完成：
+- 42 个包的公开依赖闭包构建（不含私有 compiler）；
+- `pnpm run check` 与 86/86 项 Web 测试；
+- 正常静态构建，源码输入前后不变；
+- 独立 `web_assets.py prepare` + `check`（从 GitHub 浅克隆精确 pin、干净安装与 42 包重建后，
+  与提交静态产物逐字节一致，`comparison.json` `errors: []`）；
+- `web_browser.py build` 与 `observe`：files 2/2、im 2/2、inspector 4/4、tree 4/4 共 12 个真实
+  Chrome 旅程通过，`pageErrors` 与 `cleanupErrors` 均为 0，观察前后源码与产物不变；
+- `timeline-browser.mjs` 4/4 通过，`pageErrors` 为 0。
+
+新 compiler 原样编译上述同源文件并与 adapter 行为比对的测量仍未完成，切换编译产物的条件
+仍按决定 0010 执行。见
+[本次升级记录](../evidence/proto-ui-mainline-6cb7add2-20261222.md)。
+
+### 此前 pin：`206da75b`（2026-12-02）
+
+此前 `web/upstream-pin.json` 固定到 Proto-UI 主线
 `206da75b4772e676dde10ac4f171ce66b628afcf`（#2179 合入后的 main，2026-12-02），
 上一主线消费版本是 `710a90df2ea57d9f93d7d09e43ebfb2b7b8e5057`，相隔 926 个上游提交。
 `@proto.ui/adapter-react`、`@proto.ui/prototypes-shadcn`、`@proto.ui/cli`
 三个公开入口均为 `0.3.0-rc.1`。上游 `pnpm-lock.yaml` 摘要为
 `783eb0b2bf6ce16702aa10158825ae663902e8ff6a6d81ca6938a328cb6ef4e1`。
-
-两个 pin 之间：
-- 上游 [#1915](https://github.com/Proto-UI/Proto-UI/pull/1915) 退役了原先编译
-  Shenko 自有 Prototype 的 compiler，换成新的 0.4 compiler。按
-  [决定 0010](../decisions/0010-proto-ui-adapter-and-compiler-source-compatibility-2026-11-25.md)，
-  `transport-badge` 与 `message-bubble` 改经运行时 adapter；Shenko 不再打包或运行任何
-  compiler，`web/compiler.mjs` 已删除，构建清单记 `compiler.status: not_used`。
-- 已采用的 16 个 family 中有 7 个的上游源码有改动：card、context-menu、collapsible、
-  toggle-group、resizable、tabs、dropdown。
-
-本次在 Node `24.22.1`、pnpm `10.32.1` 上重新完成：
-- 42 个包的公开依赖闭包构建；
-- `pnpm check`；
-- 78/78 项 Web 测试；
-- 正常静态构建，源码输入前后不变；
-- 在 demo 数据上用 Chromium 查看桌面与手机布局：气泡与连接状态都按 `data-pui-style` 规则正确着色，没有页面错误。
-
-四个浏览器观察器旅程本次仍**未运行**，提交字节以 CI 的独立重建为准。
-新 compiler 是否能原样编译这些文件，本次没有测量。见
-[本次主线升级记录](../evidence/proto-ui-mainline-206da75-20261202.md)。
+当时按决定 0010 将 `transport-badge` 与 `message-bubble` 改经运行时 adapter；
+78/78 项 Web 测试通过，四个浏览器观察器旅程当时未运行。见
+[206da75 升级记录](../evidence/proto-ui-mainline-206da75-20261202.md)。
 
 ### 此前 pin：`710a90df`（2026-11-25）
 

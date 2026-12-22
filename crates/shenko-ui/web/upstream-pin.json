@@ -1,12 +1,12 @@
 {
   "repository": "https://github.com/Proto-UI/Proto-UI.git",
-  "commit": "206da75b4772e676dde10ac4f171ce66b628afcf",
-  "migrated_from": "710a90df2ea57d9f93d7d09e43ebfb2b7b8e5057",
-  "lock_sha256": "783eb0b2bf6ce16702aa10158825ae663902e8ff6a6d81ca6938a328cb6ef4e1",
+  "commit": "6cb7add2d82b6499a95ba1aa48d3749498d97ade",
+  "migrated_from": "206da75b4772e676dde10ac4f171ce66b628afcf",
+  "lock_sha256": "cc3fb0e99dff3041252ad037a3becb325b55ad1fde809ca82e8931f7472dd9c5",
   "packages": [
-    "@proto.ui/adapter-react@0.3.0-rc.1",
-    "@proto.ui/prototypes-shadcn@0.3.0-rc.1",
-    "@proto.ui/cli@0.3.0-rc.1"
+    "@proto.ui/adapter-react@0.3.0",
+    "@proto.ui/prototypes-shadcn@0.3.0",
+    "@proto.ui/cli@0.3.0"
   ],
   "adopted_families": [
     "button",

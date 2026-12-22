@@ -125,6 +125,22 @@ const server = createServer(async (request, response) => {
       identity: { agent_id: fixture.subject, revision: fixture.identity, display_name: 'Tree fixture ' + fixture.subject } };
     else if (pathname === '/api/conversations') dto = { available: true, messages: [] };
     else if (pathname === '/api/tasks') dto = { available: true, items: fixture.tasks };
+    else if (/^\/api\/tasks\/[^/]+\/trajectory$/.test(pathname)) {
+      const taskId = pathname.slice('/api/tasks/'.length, -'/trajectory'.length);
+      const found = fixture.tasks.find((item) => item.task_id === taskId);
+      if (!found) {
+        response.writeHead(404, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ error: 'task not found' }));
+        return;
+      }
+      dto = {
+        task: found,
+        input: null,
+        brief: found.goal ?? null,
+        children: fixture.tasks.filter((item) => item.parent_task_id === taskId),
+        operations: [],
+      };
+    }
     else if (pathname === '/api/playground') dto = { available: true, artifacts: fixture.artifacts, roots: [] };
     else if (pathname === '/api/memory') dto = { items: [] };
     else if (pathname === '/api/config/namespaces') dto = { namespaces: [] };
@@ -327,7 +343,13 @@ try {
     await page.keyboard.press('Enter');
     await page.locator('.inspector-tree-details').waitFor({ state: 'visible' });
     const details = await page.locator('.inspector-tree-details').textContent();
-    check(details.includes('beta') && details.includes('shared') && details.includes('delegation') && details.includes('model.child'),
+    await page.waitForFunction(() =>
+      !document.querySelector('.inspector-tree-details .is-error') &&
+      document.querySelectorAll('.inspector-tree-details dl.facts dd').length >= 4, undefined, { timeout: 5000 });
+    const factValues = await page.locator('.inspector-tree-details dl.facts dd').allTextContents();
+    check(factValues[0] === 'beta' && factValues[1] === 'shared' && factValues[2] === '委派' && factValues[3] === 'model.child' &&
+      await page.locator('.inspector-tree-details .is-error').count() === 0 &&
+      report.fixtureReads.some((read) => read.case === fixture.name && read.path === '/api/tasks/beta/trajectory'),
       'native activation inspects the actual task record without executing it', details);
     const final = await treeState(page, 'tasks');
     check(final.items.every((item) => item.selected === 'false'), 'controlled-empty App policy does not commit a selected value');

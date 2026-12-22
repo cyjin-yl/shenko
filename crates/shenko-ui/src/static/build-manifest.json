@@ -2,21 +2,21 @@
   "schema_version": 1,
   "upstream": {
     "repository": "https://github.com/Proto-UI/Proto-UI.git",
-    "commit": "206da75b4772e676dde10ac4f171ce66b628afcf",
-    "previous_reviewed_commit": "710a90df2ea57d9f93d7d09e43ebfb2b7b8e5057",
-    "lock_sha256": "783eb0b2bf6ce16702aa10158825ae663902e8ff6a6d81ca6938a328cb6ef4e1",
-    "source_checkout": "/__w/shenko/shenko/.ci/web/proto-ui",
+    "commit": "6cb7add2d82b6499a95ba1aa48d3749498d97ade",
+    "previous_reviewed_commit": "206da75b4772e676dde10ac4f171ce66b628afcf",
+    "lock_sha256": "cc3fb0e99dff3041252ad037a3becb325b55ad1fde809ca82e8931f7472dd9c5",
+    "source_checkout": "/home/ezra/c43-proto-ui-6cb7add2-20261222",
     "build_receipt": {
       "script": "scripts/build/public-packages.mjs",
       "selected_package_count": 42,
-      "receipt_path": "/__w/shenko/shenko/.ci/web/upstream-build.json",
-      "receipt_sha256": "591603a794dca3a7b2b38c43a9d85590c3b3b7f383487a0aa9f708af421e8d3e"
+      "receipt_path": "/tank/shared/projects/life/ops/evidence/proto-ui-2519/c43-shenko-20261222/r3-kimi/proto-ui-live42-build.json",
+      "receipt_sha256": "60cbdd321206ce524f35fa7c58fffc0a105304e370ea51ed7d3d5ae47d798546"
     }
   },
   "packages": [
-    "@proto.ui/adapter-react@0.3.0-rc.1",
-    "@proto.ui/prototypes-shadcn@0.3.0-rc.1",
-    "@proto.ui/cli@0.3.0-rc.1"
+    "@proto.ui/adapter-react@0.3.0",
+    "@proto.ui/prototypes-shadcn@0.3.0",
+    "@proto.ui/cli@0.3.0"
   ],
   "adopted_families": [
     "button",
@@ -157,16 +157,16 @@
     "react": "19.3.1",
     "react_dom": "19.3.1"
   },
-  "web_root": "/__w/shenko/shenko/.ci/web/source/web",
-  "built_at": "2026-12-10T09:43:21.433Z",
+  "web_root": "/home/ezra/c43-shenko-migrate-6cb7add2-r3/crates/shenko-ui/web",
+  "built_at": "2026-12-22T06:06:00.016Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1432129,
-      "sha256": "56021ee00c0b1db50374dc88a8ae020978861a4d7858d810048e329cb71f301b"
+      "bytes": 1489299,
+      "sha256": "6a4740ad378d9b2ba62196edd0c261b82549d4281830a585b65bd1b073e266ed"
     },
     "chunks/chunk-G3LVLLSR.js": {
       "bytes": 87130,
@@ -185,8 +185,8 @@
       "sha256": "446d2249e0672bdee7ddf77de55c7a8f2140adfb60c41d13ec0183d5f7199d88"
     },
     "proto-ui-tokens.generated.css": {
-      "bytes": 186775,
-      "sha256": "f1ad510ec6d375c6714e777a8b690b7d0f675c605bb941e04675702225f6a4d6"
+      "bytes": 189483,
+      "sha256": "03234d396f4f8b073228e5a2ef941a2add300badc78356a9e579a24edee3a1f9"
     },
     "shadcn-theme.css": {
       "bytes": 6473,
@@ -197,8 +197,8 @@
       "sha256": "7b6e3e65736b51f976b8443bca2cc9796e010b1e8a4dfff7316240681e0ebf66"
     },
     "licenses/SHADCN-NOTICES.md": {
-      "bytes": 8903,
-      "sha256": "87af1a39227c8cc4cf1d465b57783e19b4e7e4e8d3a977326b22c6d8c77c606f"
+      "bytes": 1602,
+      "sha256": "73cf44ee64a0e4bfb23adda0b9620542118db78e79c64b1a380e9691282709ff"
     },
     "licenses/REACT-LICENSE": {
       "bytes": 1088,

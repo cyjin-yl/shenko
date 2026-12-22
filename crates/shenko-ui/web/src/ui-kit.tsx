@@ -1,8 +1,8 @@
 import { text as t, preferredLocale } from './messages';
 import * as React from 'react';
 import { createPortal } from 'react-dom';
-import { createReactAdapter, type ReactAdapterHandle } from '@proto.ui/adapter-react';
-import { defineAsHook, definePrototype } from '@proto.ui/core';
+import { createReactAdapter, type ProtoReactComponent, type ReactAdapterHandle } from '@proto.ui/adapter-react';
+import { defineAsHook, definePrototype, type Prototype } from '@proto.ui/core';
 import { asScrollSurface } from '@proto.ui/hooks';
 import { shadcnButton } from '@proto.ui/prototypes-shadcn/button';
 import { shadcnTextareaRoot } from '@proto.ui/prototypes-shadcn/textarea';
@@ -76,7 +76,25 @@ import shenkoMessageBubble from '../prototypes/message-bubble.proto';
 // same adapter (decision 0010): upstream retired the compiler they were built
 // with, and they switch back to compiled output only when the new compiler
 // compiles these same files unchanged.
-const adapt = createReactAdapter({ ...React, createPortal });
+const baseAdapt = createReactAdapter({ ...React, createPortal });
+
+// React callers pass `prop={value}` even when an optional prop is `undefined`.
+// Proto-UI's props kernel normalizes explicit `undefined` to `null` before the
+// authoring input decoder runs, where `null` on a field without `empty` is
+// rejected instead of falling back to its default. Omit `undefined` host props
+// at Shenko's adapter boundary so optional props behave as absent inputs.
+function adapt<TProto extends Prototype<any, any>>(proto: TProto): ProtoReactComponent<TProto> {
+  const Component = baseAdapt(proto) as unknown as React.ComponentType<Record<string, unknown>>;
+  return React.forwardRef<ReactAdapterHandle<TProto>, Record<string, unknown>>(
+    function ShenkoAdapterHostBoundary(props, ref) {
+      const defined: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(props)) {
+        if (value !== undefined) defined[key] = value;
+      }
+      return <Component {...defined} ref={ref} />;
+    },
+  ) as unknown as ProtoReactComponent<TProto>;
+}
 const TransportStatus = adapt(shenkoTransportStatus);
 export const MessageBubble = adapt(shenkoMessageBubble);
 export const ProtoButton = adapt(shadcnButton);
