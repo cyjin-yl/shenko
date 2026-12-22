@@ -91,7 +91,7 @@ impl Plugin for Installations {
                                             step_no: None, task_id: None, extra: serde_json::json!({"unit_id":DOCUMENT_OXR_UNIT}),
                                         });
                                     } else { tracing::error!(%error, "OXR installation unavailable before subject initialization"); }
-                                    rejected = wanted;
+                                    rejected = wanted.clone();
                                 }
                             }
                         }
