@@ -22,6 +22,12 @@ impl ReplicationPass {
         Ok(())
     }
 
+    /// The runtime loop bounds every closure traversal; an on-demand
+    /// `sync push` keeps the unbounded one.
+    pub(super) fn is_runtime_tick(&self) -> bool {
+        self.budget.is_some()
+    }
+
     // Check under the same lock retirement probes *after* cancellation. Either
     // an effect is already in flight and replacement must fail closed, or the
     // reader can finish but can never publish its result or acknowledge a peer.
@@ -194,6 +200,34 @@ mod tests {
         Ok(())
     }
 
+    /// Only a peer reads the report, and producing it re-reads the whole object
+    /// closure. A tick without a peer must leave it alone; the first tick after
+    /// an enrollment observes the Store again, whether or not the peer answers.
+    #[test]
+    fn runtime_tick_observes_the_store_only_for_an_enrolled_peer() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-peerless-{}", EntityId::new()));
+        std::fs::create_dir(&dir)?;
+        let store = Store::open(dir.join("shenko.db"), dir.join("cas"))?;
+        let mut node = node_sync::open_node(&dir, &store)?;
+        let tick = ReplicationPass { budget: Some(Duration::from_secs(60)), ..Default::default() };
+
+        let status = node_sync::push_all(&dir, &store, &tick)?;
+        assert_eq!(status["no_peers_unprotected"], true);
+        assert!(node.cognition_report()?.is_none());
+
+        let peer = EntityId::new();
+        node.register_sync_peer(&shenko_node::SyncPeer {
+            node_id: peer, ssh_target: "127.0.0.1".into(), remote_binary: "/nonexistent/shenko".into(),
+            remote_data_dir: dir.join("peer"), workspaces: Vec::new(), remote_workspace_root: None,
+        })?;
+        let status = node_sync::push_all(&dir, &store, &tick)?;
+        assert_eq!(status["no_peers_unprotected"], false);
+        assert_eq!(status["peers"][0]["outcome"], "unconfirmed");
+        assert!(node.cognition_report()?.is_some());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn late_reader_cannot_publish_or_record_export_after_replacement() -> Result<()> {
         let mut host = RuntimeHost::new(false)?;
@@ -225,8 +259,7 @@ mod tests {
         assert!(worker.stop_within(Duration::ZERO).await.is_err());
         assert!(!host.stop.is_stopping());
         assert!(node.cognition_report()?.is_none());
-        let fresh = ReplicationPass { budget: Some(Duration::from_secs(60)), ..Default::default() };
-        let status = node_sync::push_all(&dir, &store, &fresh)?;
+        let status = node_sync::push_all(&dir, &store, &ReplicationPass::default())?;
         let current = node.cognition_report()?.unwrap();
         assert_eq!(status["cognition_report"], serde_json::to_value(&current)?);
         resume.send(())?;
