@@ -1343,16 +1343,21 @@ impl Node {
                 "running_manifest":running_manifest()?,"roles":self.role_status()?,"observed_at":chrono::Utc::now(),"operation":command,"capabilities":{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"tools":[KIND],"node_roles":"v1","installation_units":"v3","llm":"not_configured_or_probed","smart_node_evidence":false,"service":"one_shot_worker_no_subject"},"storage":{"schema":STORAGE_SCHEMA,"application_id":APPLICATION_ID,"sqlite":sqlite,"journal":"delete","durability":"process_crash","global_quorum":false,"objects":"bounded_inline_same_transaction"}}))
     }
 }
-// Accept only the exact original schema plus real initialized identities for
-// v1 migration. user_version=0 and a filename never confer installation ownership.
-fn validate_installation(conn: &Connection) -> Result<u32> {
-    let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let app: u32 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
-    ensure!(
-        (version == 1 && app == 0)
-            || ((2..=STORAGE_SCHEMA).contains(&version) && app == APPLICATION_ID),
-        "unrecognized node installation/application/schema"
-    );
+type SchemaObjects = Vec<(String, String, String)>;
+
+fn schema_objects(conn: &Connection) -> Result<SchemaObjects> {
+    Ok(conn.prepare("SELECT type,name,sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name")?
+        .query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// The schema this program creates for one storage version. It is constant,
+/// and every ordered admission opens the Node several times.
+fn expected_schema(version: u32) -> Result<&'static SchemaObjects> {
+    static EXPECTED: [std::sync::OnceLock<SchemaObjects>; STORAGE_SCHEMA as usize + 1] =
+        [const { std::sync::OnceLock::new() }; STORAGE_SCHEMA as usize + 1];
+    let known = &EXPECTED[version as usize];
+    if let Some(objects) = known.get() { return Ok(objects); }
     let expected = Connection::open_in_memory()?;
     expected.execute_batch(NODE_TABLES)?;
     if version >= 2 {
@@ -1388,13 +1393,22 @@ fn validate_installation(conn: &Connection) -> Result<u32> {
     if version >= 11 {
         expected.execute_batch(control::CONTROL_ACKNOWLEDGEMENT_INDEX)?;
     }
-    fn schema(conn: &Connection) -> Result<Vec<(String, String, String)>> {
-        Ok(conn.prepare("SELECT type,name,sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name")?
-            .query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
-    }
+    let objects = schema_objects(&expected)?;
+    Ok(known.get_or_init(|| objects))
+}
+
+// Accept only the exact original schema plus real initialized identities for
+// v1 migration. user_version=0 and a filename never confer installation ownership.
+fn validate_installation(conn: &Connection) -> Result<u32> {
+    let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let app: u32 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     ensure!(
-        schema(conn)? == schema(&expected)?,
+        (version == 1 && app == 0)
+            || ((2..=STORAGE_SCHEMA).contains(&version) && app == APPLICATION_ID),
+        "unrecognized node installation/application/schema"
+    );
+    ensure!(
+        schema_objects(conn)? == *expected_schema(version)?,
         "unrecognized installation schema fingerprint"
     );
     // SQLite reserves the sqlite_ prefix, so an attacker-crafted file can hide

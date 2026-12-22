@@ -634,6 +634,9 @@ async fn watch_installed_policy(ctx: Context, watch: PolicyWatch) -> Result<()> 
         let mut resident: Option<(Value, Resident)> = None;
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // The fact reads every retained version of the unit. Read it again
+        // only after the Node file changed.
+        let mut observed_at = None;
         let result: Result<()> = async {
             loop {
                 tokio::select! { biased;
@@ -644,9 +647,12 @@ async fn watch_installed_policy(ctx: Context, watch: PolicyWatch) -> Result<()> 
                 let node = Arc::clone(&watch.hosts.node);
                 let unit_id = watch.unit_id.clone();
                 let observation = tokio::task::spawn_blocking(move || {
-                    node.lock().installed_unit_fact(&unit_id)
+                    let node = node.lock();
+                    let token = node.change_token()?;
+                    if observed_at == Some(token) { return Ok(None); }
+                    Ok(Some((token, node.installed_unit_fact(&unit_id)?)))
                 }).await?;
-                let fact = match observation {
+                let observed = match observation {
                     Err(error) if ready.is_none() && shenko_node::node_contention(&error) => {
                         // A contended read supplies no new installation fact. Keep
                         // the confirmed Fiber and epoch until a read succeeds.
@@ -655,6 +661,7 @@ async fn watch_installed_policy(ctx: Context, watch: PolicyWatch) -> Result<()> 
                     }
                     result => result?,
                 };
+                let Some((token, fact)) = observed else { continue; };
                 let current = fact.filter(|fact| {
                     fact.enabled
                         && fact.revision == watch.manifest.version
@@ -675,6 +682,7 @@ async fn watch_installed_policy(ctx: Context, watch: PolicyWatch) -> Result<()> 
                         }
                     }
                 }
+                observed_at = Some(token);
                 if let Some(ready) = ready.take() {
                     let _ = ready.send(Ok(()));
                 }
