@@ -5,7 +5,8 @@
 //! - pages of codec-3 predecessor inventories are removed. Each action used
 //!   to write a new list of every object in the store. No version writes them
 //!   any more, closures do not follow them, and only an action that was never
-//!   materialized still reads them;
+//!   materialized still reads them. They are found from the roots that this
+//!   store's own actions name, never by what a file looks like;
 //! - large plain JSON records and retained executables become compact files.
 //!
 //! The pass stops between objects, keeps no state but its completion mark,
@@ -16,8 +17,6 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
-use rusqlite::params;
-use shenko_types::authority::CommitAdmission;
 use shenko_types::object::{Digest, ObjectRef};
 
 use crate::control_predecessor::{PAGED_INVENTORY_MAJOR, ROOT_CODEC};
@@ -25,9 +24,6 @@ use crate::roots::CasWriteLease;
 use crate::store::Store;
 
 const COMPLETE_MARK: &str = ".object-upkeep-1";
-const PAGE_PREFIX: &[u8] = br#"{"schema_version":1,"kind":"inventory","entries":["#;
-/// A page holds at most 32 digests or 16 child references.
-const PAGE_BYTES: u64 = 16 * 1024;
 const LARGE_BYTES: u64 = 64 * 1024;
 /// Leave the disk to the running subject between directories and objects.
 const PAUSE: Duration = Duration::from_millis(2);
@@ -68,9 +64,24 @@ impl Store {
     pub fn convert_stored_objects(&self, stopped: &dyn Fn() -> bool) -> Result<Option<ObjectUpkeepReport>> {
         let mark = self.cas.base().join(COMPLETE_MARK);
         if mark.exists() { return Ok(None); }
+        let (roots, inventories_in_use) = self.inventory_roots()?;
         let mut report = ObjectUpkeepReport {
-            inventories_in_use: self.inventory_still_needed()?, ..Default::default()
+            inventories_in_use, ..Default::default()
         };
+        if !inventories_in_use {
+            for root in &roots {
+                let finished = CasWriteLease::acquire(self.cas.base())
+                    .and_then(|_lease| self.release_inventory(root, stopped, &mut report.released_pages));
+                match finished {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(Some(report)),
+                    Err(error) => {
+                        report.failed += 1;
+                        tracing::warn!(digest = %root.digest, %error, "inventory pages left in place");
+                    }
+                }
+            }
+        }
         let mut large = Vec::new();
         let mut directory = PathBuf::new();
         let walked = self.cas.for_each_plain_object(|digest, path, metadata| {
@@ -80,17 +91,10 @@ impl Store {
                 std::thread::sleep(PAUSE);
             }
             let bytes = metadata.len();
-            if (PAGE_BYTES..LARGE_BYTES).contains(&bytes) { return Ok(true); }
+            if bytes < LARGE_BYTES { return Ok(true); }
             let mut head = Vec::with_capacity(256);
             std::fs::File::open(path)?.take(256).read_to_end(&mut head)?;
-            if bytes < PAGE_BYTES {
-                if !report.inventories_in_use && head.starts_with(PAGE_PREFIX) {
-                    // Losing an unlink in a crash only leaves the page for
-                    // the next pass, so no directory sync is needed.
-                    std::fs::remove_file(path)?;
-                    report.released_pages += 1;
-                }
-            } else if let Some(family) = family(&head) {
+            if let Some(family) = family(&head) {
                 large.push(Large { family, modified: metadata.modified()?, digest, bytes });
             }
             Ok(true)
@@ -121,24 +125,33 @@ impl Store {
         Ok(Some(report))
     }
 
-    /// Whether a prepared action that never reached its materialization was
-    /// sealed with a paged inventory. An unreadable one counts as needing it.
-    fn inventory_still_needed(&self) -> Result<bool> {
-        let conn = self.ledger.conn.lock();
-        let mut rows = conn.prepare(
-            "SELECT p.admission FROM control_prepared_transitions p WHERE NOT EXISTS(
-                 SELECT 1 FROM control_materializations m WHERE m.action_id=p.action_id)")?;
-        for admission in rows.query_map(params![], |row| row.get::<_, String>(0))? {
-            let admission: CommitAdmission = serde_json::from_str(&admission?)?;
-            let predecessor = self.cas.read_object(&admission.payload_ref.digest).ok()
+    /// Codec-3 roots named by this store's own actions, and whether one of
+    /// them belongs to an action that was never materialized. An unfinished
+    /// action whose root cannot be read counts as needing its inventory.
+    fn inventory_roots(&self) -> Result<(Vec<ObjectRef>, bool)> {
+        let actions: Vec<(String, bool)> = {
+            let conn = self.ledger.conn.lock();
+            let mut rows = conn.prepare(
+                "SELECT json_extract(p.admission,'$.payload_ref.digest'), EXISTS(
+                     SELECT 1 FROM control_materializations m WHERE m.action_id=p.action_id)
+                 FROM control_prepared_transitions p
+                 UNION SELECT json_extract(data,'$.admission.payload_ref.digest'), 1 FROM control_materializations")?;
+            rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        let (mut roots, mut in_use) = (Vec::new(), false);
+        for (payload, finished) in actions {
+            let predecessor = self.cas.read_object(&Digest(payload)).ok()
                 .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
                 .and_then(|envelope| serde_json::from_value::<ObjectRef>(envelope["predecessor_ref"].clone()).ok());
-            if predecessor.is_none_or(|object|
-                object.codec.name == ROOT_CODEC && object.codec.major == PAGED_INVENTORY_MAJOR)
-            {
-                return Ok(true);
+            match predecessor {
+                Some(root) if root.codec.name == ROOT_CODEC && root.codec.major == PAGED_INVENTORY_MAJOR => {
+                    in_use |= !finished;
+                    roots.push(root);
+                }
+                Some(_) => {}
+                None => in_use |= !finished,
             }
         }
-        Ok(false)
+        Ok((roots, in_use))
     }
 }

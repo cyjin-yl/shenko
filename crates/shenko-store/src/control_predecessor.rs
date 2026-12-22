@@ -139,11 +139,11 @@ pub struct ControlPredecessorEvidence {
 /// The paged inventory of a codec-3 root. It lists what the store held when
 /// an action was sealed and is read only while that action is unfinished, so
 /// a retained root does not keep its pages alive.
-pub(crate) fn unretained_inventory(object: &ObjectRef, bytes: &[u8]) -> Option<Digest> {
+pub(crate) fn unretained_inventory(object: &ObjectRef, bytes: &[u8]) -> Option<ObjectRef> {
     if object.codec.name != ROOT_CODEC || object.codec.major != PAGED_INVENTORY_MAJOR { return None; }
     #[derive(Deserialize)]
     struct Root { inventory: Option<ObjectRef> }
-    serde_json::from_slice::<Root>(bytes).ok()?.inventory.map(|inventory| inventory.digest)
+    serde_json::from_slice::<Root>(bytes).ok()?.inventory
 }
 
 fn failure(error: anyhow::Error) -> ShenkoError {
@@ -760,6 +760,40 @@ impl Store {
     }
 }
 
+impl Store {
+    /// Remove the inventory pages below one codec-3 root, children first, so
+    /// that an interrupted pass finds what is left from the same root. Only
+    /// pages reached through its typed references are touched. Returns whether
+    /// the walk finished; pages other roots already released count as done.
+    pub(crate) fn release_inventory(
+        &self, root: &ObjectRef, stopped: &dyn Fn() -> bool, released: &mut u64,
+    ) -> Result<bool> {
+        if !self.cas.object_exists(&root.digest) { return Ok(true); }
+        let bytes = self.cas.read_object(&root.digest)?;
+        match unretained_inventory(root, &bytes) {
+            Some(inventory) => self.release_inventory_page(&inventory, 0, stopped, released),
+            None => Ok(true),
+        }
+    }
+
+    fn release_inventory_page(
+        &self, reference: &ObjectRef, depth: usize, stopped: &dyn Fn() -> bool, released: &mut u64,
+    ) -> Result<bool> {
+        if stopped() { return Ok(false); }
+        if !self.cas.object_exists(&reference.digest) { return Ok(true); }
+        let page: Page<Digest> = self.read_control_value(reference, PAGE_CODEC)?;
+        ensure!(page.schema_version == 1 && page.kind == INVENTORY_KIND && depth <= 64, "not an inventory page");
+        for edge in &page.children {
+            if !self.release_inventory_page(&edge.child, depth + 1, stopped, released)? { return Ok(false); }
+        }
+        self.cas.unlink_plain(&reference.digest)?;
+        *released += 1;
+        // Leave the disk to the running subject.
+        if released.is_multiple_of(64) { std::thread::sleep(std::time::Duration::from_millis(2)); }
+        Ok(true)
+    }
+}
+
 fn write_control_value(graph: &mut PendingObjectGraph<'_>, value: &impl Serialize, codec: &str) -> Result<ObjectRef> {
     Ok(graph.write_object(&serde_json::to_vec(value)?, "application/json", "commit-authority", codec, 1)?)
 }
@@ -1086,10 +1120,29 @@ mod tests {
             store.cas.seal_object(bytes, "application/octet-stream", "older", "plain", 1)?;
         }
 
+        // An action names the root; a page nobody's root names stays, even
+        // though it reads exactly like one.
+        let payload = store.cas.seal_object(&serde_json::to_vec(&serde_json::json!({"predecessor_ref": root}))?,
+            "application/json", "commit-authority", "commit-admission", 1)?.object;
+        let action = admission(&store, &head, payload)?;
+        let lookalike = store.cas.seal_object(&serde_json::to_vec(&Page::<Digest> { schema_version: 1,
+            kind: INVENTORY_KIND.into(), entries: vec![Digest::blake3(b"captured")], children: vec![] })?,
+            "application/json", "test", "captured", 1)?.object;
+        store.ledger.conn.lock().execute(
+            "INSERT INTO control_prepared_transitions VALUES(?1,'d',?2,'{}','{}')",
+            rusqlite::params![action.action_id.to_string(), serde_json::to_string(&action)?])?;
+        let unfinished = store.convert_stored_objects(&|| false)?.context("unfinished action")?;
+        assert!(unfinished.inventories_in_use && !unfinished.complete && unfinished.released_pages == 0);
+        assert!(store.cas.object_exists(&inventory.digest));
+        store.ledger.conn.lock().execute("INSERT INTO control_materializations VALUES('k',?1,?2,1)",
+            rusqlite::params![action.action_id.to_string(), serde_json::json!({"admission": action}).to_string()])?;
+
         assert!(!store.convert_stored_objects(&|| true)?.context("stopped pass")?.complete);
         let report = store.convert_stored_objects(&|| false)?.context("first pass")?;
-        assert!(report.complete && report.released_pages > 0 && report.converted >= 6, "{report:?}");
-        assert!(report.bytes_after * 50 < report.bytes_before, "{report:?}");
+        assert!(report.complete && report.released_pages > 0, "{report:?}");
+        assert_eq!(unfinished.converted, 6, "{unfinished:?}");
+        assert!(unfinished.bytes_after * 50 < unfinished.bytes_before, "{unfinished:?}");
+        assert!(store.cas.object_exists(&lookalike.digest));
         assert!(!store.cas.object_exists(&inventory.digest));
         assert!(crate::roots::object_closure(&store.cas, vec![root]).missing.is_empty());
         for (digest, bytes) in &plain {

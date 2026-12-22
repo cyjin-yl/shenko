@@ -1066,7 +1066,7 @@ fn object_closure_visit(
                 && let Some(inventory) = cas.read_object(&object.digest).ok()
                     .and_then(|bytes| crate::control_predecessor::unretained_inventory(&object, &bytes))
             {
-                nested.retain(|child| child.digest != inventory);
+                nested.retain(|child| child.digest != inventory.digest);
             }
             // Generic JSON labels permit reference discovery; byte integrity is
             // sufficient when that reading fails. Use the zero-DOM streaming

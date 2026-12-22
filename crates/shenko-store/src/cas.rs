@@ -687,6 +687,16 @@ impl ContentStore {
         Ok(Some(fs::metadata(&compact)?.len()))
     }
 
+    /// Unlink one plain object without a directory sync: a crash can only
+    /// bring back a file that the caller's next pass removes again.
+    pub(crate) fn unlink_plain(&self, digest: &Digest) -> Result<(), ShenkoError> {
+        match fs::remove_file(self.object_path(digest)?) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound =>
+                Err(ShenkoError::storage(format!("CAS unlink: {error}"))),
+            _ => Ok(()),
+        }
+    }
+
     /// Keep the program file just retained in compact form.
     pub fn compact_executable(&self, digest: &Digest) -> Result<(), ShenkoError> {
         self.compact_stored(digest, EXECUTABLE_FAMILY).map(|_| ())
