@@ -11,11 +11,11 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
 use axum::{
     extract::{
-        Extension,
+        Extension, Query,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     response::{IntoResponse, Response},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode, Uri, header},
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -211,6 +211,9 @@ struct TasksChangedMessage {
     schema_version: u32,
     #[serde(rename = "type")]
     kind: &'static str,
+    /// Moves when a work's record moves, so a reader lists works only then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    works_revision: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -401,12 +404,34 @@ pub struct WsState {
     pub stream: Option<Arc<StreamSink>>,
     /// Live physical resource-domain diagnostics; absent means unprobed.
     pub capacity: Option<shenko_broker::BrokerHandle>,
+    /// Identifies this process to its clients. The replay fills the document
+    /// cache that validates actions, so a cursor is valid in one process only.
+    pub replay_epoch: EntityId,
+}
+
+/// The last committed step a reconnecting browser holds, from the `/ws` query.
+#[derive(Debug, Clone, Deserialize)]
+struct ResumeCursor {
+    branch: EntityId,
+    epoch: EntityId,
+    after_seq: u64,
+    after_step: EntityId,
 }
 
 impl WsState {
     pub(crate) fn timeline_head(&self) -> Option<(EntityId, EntityId)> {
         let (head, _) = self.store.as_ref()?.load_subject(self.subject_id?).ok()?;
         Some((EntityId(head.branch_id.0), head.next_step_id))
+    }
+
+    /// Where the committed lane starts: at the client's cursor when this
+    /// process issued it for the current branch, otherwise at the beginning.
+    fn replay_start(&self, resume: Option<ResumeCursor>, branch: Option<EntityId>) -> (u64, Option<EntityId>) {
+        match resume {
+            Some(resume) if Some(resume.branch) == branch && resume.epoch == self.replay_epoch =>
+                (resume.after_seq, Some(resume.after_step)),
+            _ => (0, None),
+        }
     }
 
     pub fn new() -> Self {
@@ -421,6 +446,7 @@ impl WsState {
             presentation: None,
             stream: None,
             capacity: None,
+            replay_epoch: EntityId::new(),
         }
     }
 
@@ -464,11 +490,13 @@ pub async fn ws_handler(
     ws: WebSocketUpgrade,
     Extension(state): Extension<WsState>,
     headers: HeaderMap,
+    uri: Uri,
 ) -> Response {
     if !browser_origin_matches_host(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    let resume = Query::<ResumeCursor>::try_from_uri(&uri).ok().map(|Query(resume)| resume);
+    ws.on_upgrade(move |socket| handle_socket(socket, state, resume))
 }
 
 fn browser_origin_matches_host(headers: &HeaderMap) -> bool {
@@ -520,7 +548,7 @@ struct InspectSubscription {
     enabled: bool,
 }
 
-async fn handle_socket(mut socket: WebSocket, state: WsState) {
+async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<ResumeCursor>) {
     info!("ws client connected");
     let _connection = state.live.connection_added();
     let mut rx = state.subject_tx.subscribe();
@@ -547,6 +575,7 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
         "subject_id": state.subject_id,
         "branch_id": head.map(|(branch, _)| branch),
         "active_step_id": head.map(|(_, step)| step),
+        "replay_epoch": state.replay_epoch,
         "server_version": env!("CARGO_PKG_VERSION"),
         "capabilities": {
             "append": state.input.is_some(),
@@ -567,7 +596,7 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
 
     let mut identity_revision: Option<u64> = None;
     let mut committed = CommittedLane {
-        cursor: (0, None),
+        cursor: state.replay_start(resume, head.map(|(branch, _)| branch)),
         history: std::collections::VecDeque::new(),
         caught_up: false,
         poll_at: tokio::time::Instant::now(),
@@ -765,6 +794,7 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
                         let notice = TasksChangedMessage {
                             schema_version: 2,
                             kind: "tasks_changed",
+                            works_revision: store.artifact_records_revision().ok(),
                         };
                         if !send_json(&mut socket, &notice).await { break; }
                     }
@@ -1655,6 +1685,17 @@ mod tests {
         assert_eq!(committed.len(), 1);
         assert_eq!(committed[0].step, 1);
         assert_eq!(committed[0].text, "第一轮已提交");
+        // A cursor continues only in the process and on the branch it came from.
+        let state = server.ws_state();
+        let uri: Uri = format!("/ws?branch={}&epoch={}&after_seq={}&after_step={step1_id}",
+            branch.0, state.replay_epoch, committed[0].commit_ref.seq.0).parse()?;
+        let Query(resume) = Query::<ResumeCursor>::try_from_uri(&uri)?;
+        let current = state.timeline_head().map(|(branch, _)| branch);
+        let (seq, step) = state.replay_start(Some(resume.clone()), current);
+        assert_eq!((seq, step), (50, Some(step1_id)));
+        assert!(shenko_subject::outbox::committed_after(&reopened, agent, seq, step, 10)?.is_empty());
+        assert_eq!(state.replay_start(Some(resume.clone()), Some(EntityId::new())), (0, None));
+        assert_eq!(state.replay_start(Some(ResumeCursor { epoch: EntityId::new(), ..resume }), current), (0, None));
         assert!(reopened.trajectory_revision(agent).is_ok());
         std::fs::remove_dir_all(&dir).ok();
         Ok(())

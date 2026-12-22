@@ -34,8 +34,10 @@ function entryTime(entry: UiNode, stepsInspect?: Record<string, StepInspectDto>)
   return null;
 }
 
-export function TimelineEntries({ entries, emit, name, onOpenWork, stepsInspect, liveSource = false }: {
+export function TimelineEntries({ entries, start = 0, emit, name, onOpenWork, stepsInspect, liveSource = false }: {
   entries: UiNode[];
+  /** The first entry to mount. Day headings and grouping still follow the whole list. */
+  start?: number;
   emit: Emit;
   name?: string;
   onOpenWork: (artifactId: string) => void;
@@ -44,11 +46,12 @@ export function TimelineEntries({ entries, emit, name, onOpenWork, stepsInspect,
 }) {
   let lastDay = '';
   let previous: { kind: string; at: number } | undefined;
-  return <div className="entries">{entries.map((entry) => {
+  return <div className="entries">{entries.map((entry, index) => {
     // A document (or its failure) rides the day of the committed step that
     // carried it; it never opens a t('time.unknown') group of its own.
     if (entry.kind === 'semantic_document' || entry.kind === 'document_error' || entry.kind === 'work') {
       previous = undefined;
+      if (index < start) return null;
       return <EntryView node={entry} emit={emit} key={entry.node_id} name={name} continued={false} onOpenWork={onOpenWork} stepsInspect={stepsInspect} liveSource={liveSource} />;
     }
     const value = entryTime(entry, stepsInspect);
@@ -66,6 +69,7 @@ export function TimelineEntries({ entries, emit, name, onOpenWork, stepsInspect,
       && Number.isFinite(at)
       && at - previous.at < 6 * 60_000;
     previous = { kind: entry.kind, at };
+    if (index < start) return null;
     return <React.Fragment key={entry.node_id}>
       {separator}
       <EntryView node={entry} emit={emit} name={name} continued={continued} onOpenWork={onOpenWork} stepsInspect={stepsInspect} liveSource={liveSource} />
@@ -86,9 +90,16 @@ function EntryView({ node, emit, name, continued, onOpenWork, stepsInspect, live
   }
 }
 
-function SubjectPart({ node, emit, name, continued, stepInfo, liveSource }: {
+interface SubjectPartProps {
   node: UiNode; emit: Emit; name?: string; continued: boolean; stepInfo?: StepInspectDto; liveSource?: boolean;
-}) {
+}
+
+/** The node is new in every projection, but it holds only facts of its part. */
+const SubjectPart = React.memo(SubjectPartView, (previous, next) => previous.node.props.part === next.node.props.part
+  && previous.continued === next.continued && previous.name === next.name && previous.liveSource === next.liveSource
+  && previous.stepInfo === next.stepInfo && previous.emit === next.emit);
+
+function SubjectPartView({ node, emit, name, continued, stepInfo, liveSource }: SubjectPartProps) {
   const part = node.props.part as TimelinePart;
   const state = partState(part);
   const live = state.streaming && !part.terminal;

@@ -28,7 +28,7 @@ Playground 让它长期保留兴趣和交流产生的作品。作品可以有前
 
 | type | 语义 |
 |---|---|
-| `hello` (v2) | `subject_id`（当前连接真实绑定的主体，未绑定时为 null）+ `server_version` + `capabilities`（append/steer/withdraw/actions/documents/attachments/durable_input_receipts/committed_replay/streaming）+ `surface`（基线能力事实，revision 0） |
+| `hello` (v2) | `subject_id`（当前连接真实绑定的主体，未绑定时为 null）+ `server_version` + `capabilities`（append/steer/withdraw/actions/documents/attachments/durable_input_receipts/committed_replay/streaming）+ `surface`（基线能力事实，revision 0）+ `branch_id` + `replay_epoch`（本服务进程的标识，用于续接，见 1.3） |
 | `capabilities` (v2) | `client_hello` 的应答：`surface` 重算（revision 递增，含 `valid_until`） |
 | `timeline_part` (v2) | 已提交 part：全量正文，`chunk_seq=0`，`terminal=true`，`committed_only=true`；`stream/request/attempt` 缺省（当前 OutboxMessage 无此绑定，不推断）。流式前缀与正式正文不一致时，发出修正 part（`part_id="text/0@<commit>"`），客户端按替换处理 |
 | `stream_part` (v2) | 流式 public-text chunk（仅当真实生产者接入；`streaming:false` 时永不发送）。`step` 可为 0（尚无已提交步；客户端不得虚构）；其余 identity 与 `timeline_part` 同构 |
@@ -58,6 +58,17 @@ Inspect 打开时用握手中的主体绑定和能力启用输入，按原提交
 | `query_submission` (v2) | 重连对账：`submission_id`+`subject_id`+`send_epoch?`（客户端计数，仅回显） |
 | `withdraw` (v2) | `submission_id`+`subject_id`+`cancel_id`；持久控制记录，不删除已接纳事实 |
 | `action` (v2) | `document_id`/`action_id`/`revision`/`nonce`/`payload`（取自 DocumentOption 的 canonical payload）；服务端重算 blake3，不信任客户端摘要 |
+
+### 1.3 重连续接
+
+同一页面重连时，在 URL 中带上已收到的提交位置：
+`/ws?branch=<branch_id>&epoch=<replay_epoch>&after_seq=<commit_seq>&after_step=<step_id>`。
+文档在所属步骤之后到达，因此客户端用倒数第二个已收到的步骤作位置，最新一步重发一次并按身份去重。
+`branch` 等于当前分支且 `epoch` 等于当前进程时，已提交回放从该位置之后开始；否则从头回放。
+进程重启后从头回放，因为校验动作的文档缓存由回放填充。刷新页面不带位置，因为标签页只保留最近的部分历史。
+
+`tasks_changed` 带有 `works_revision`（作品记录最近一次变更的账本位置）。客户端只在它变化时重读
+`/api/playground`。同一视图的读取同时最多一个，期间的多次刷新合并为其后的一次。
 
 <a id="web-durable-input"></a>
 ## 2. 持久输入与撤回（[§41.18](web-interface.md#spec-41-18)）
@@ -841,6 +852,10 @@ Alma 发布归档主线固定为 [e22723b7c6ca8bb74c3bd1ed32e76df790c9d5ba](http
 稳定 message/part 锚点、选区、持久阅读模式与主体身份仍由 Shenko 拥有；
 组合关闭通用 anchor compensation，避免两个恢复者同时改变位置。重开时原始
 持久 key 保留到真实 reader 输入接管，不能被早到的 HTTP/replay fallback 覆盖。
+Inspect 只挂载最新 100 条（只有新条目到来时才卸载旧条目，每来一条最多卸两条，打字和空闲时不卸载），全部条目仍在页面状态中，
+「显示更早」每次向上多挂载 100 条；保存的锚点或选区指向更早条目时先扩大窗口再恢复，
+浏览器页内查找只覆盖已挂载的条目。滚动只记录锚点，停下约 200 ms 后写入存储并通知一次。
+socket 帧与读取结果合并绘制（至少间隔 50 ms，慢绘制时更长），读者自己的操作与草稿立即绘制。
 主体切换会退休旧阅读 owner；订阅、observer、timer 与 frame 只可作用于当前
 epoch。恢复按钮在保持键盘焦点时继续存在，随后失焦才按 follow 状态隐藏。
 消息正文中的控件接收焦点时（包括 Tab / Shift+Tab 导航）暂停共享 follow 并记录阅读锚点；输入区保留正常跟随，恢复按钮独立执行显式恢复。
