@@ -94,7 +94,12 @@ this physical proof.
 storage with a small unit: `recordsize=16K` for a ZFS dataset. With 1 MiB
 records every changed page rewrites a whole record. `recordsize` applies only
 to files written after it is set, so an existing database has to be copied into
-the dataset while the service is stopped.
+the dataset while the service is stopped. The copy must stay private: its
+directory `0700`, the file `0600`, both with the original owner. A plain copy or
+`VACUUM INTO` can leave the file readable by other users, and opening the
+database does not correct that. Copy to a new location with the mode kept
+(`cp -p`), check content, owner and mode, and only then switch to it. If any
+check fails, keep using the original.
 
 Queries on tables that grow with every action must find their rows by an index.
 A scan costs one disk seek per page once the table is spread over a large file,
