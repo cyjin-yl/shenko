@@ -27,6 +27,7 @@ bytes = { workspace = true }
 cap-std = "=3.4.6"
 tempfile = "3"
 libc = "0.2"
+zstd = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 shenko-context-policy = { path = "../shenko-context-policy", features = ["store"] }
