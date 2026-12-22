@@ -139,7 +139,7 @@ impl Store {
                 let seq: i64 = tx.query_row(
                     "SELECT COALESCE(MAX(seq),0)+1 FROM commit_log", [], |row| row.get(0),
                 )?;
-                for candidate in pending {
+                for candidate in &candidates {
                     inserted += tx.execute(
                         "INSERT OR IGNORE INTO subject_input_retirements
                             (step_id,branch_id,digest,retired_at_seq,reason)
@@ -172,7 +172,7 @@ impl Store {
         // negatives cannot arise from an omitted known carrier.
         let conn = self.ledger.conn.lock();
         let mut pending = Vec::new();
-        for candidate in pending {
+        for candidate in &candidates {
             if direct_reference_exists(&conn, candidate)? {
                 report.retained_references += 1;
             } else {
