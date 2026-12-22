@@ -621,15 +621,15 @@ async fn resume_durably_admits_the_first_gap_event_once_and_replies_to_the_right
 
 #[tokio::test]
 async fn a_close_that_forbids_resume_starts_a_new_session() {
-    timeout(Duration::from_secs(10), async {
+    timeout(Duration::from_secs(20), async {
         let http = listener().await;
         let gateway = listener().await;
         let adapters = installed(&http, &gateway).await;
         let dir = adapters.ingress()[0].path().unwrap().parent().unwrap().to_owned();
         let cancel = CancellationToken::new();
         let monitor = adapters.run_ingress(cancel.clone()).await.pop().unwrap();
-        // 4009 keeps the session, 4006 ends it.
-        for (expected, code) in [(2, 4009_u16), (6, 4006), (2, 1000)] {
+        // 4009 keeps the session, 4013 ends it, 4914 forbids a connection.
+        for (expected, code) in [(2, 4009_u16), (6, 4013), (2, 4914)] {
             let mut socket = connect(&gateway).await;
             assert_eq!(receive(&mut socket).await["op"], expected);
             frame(&mut socket, json!({"op":0,"t":"READY","s":1,"d":{"session_id":"session"}})).await;
@@ -641,9 +641,17 @@ async fn a_close_that_forbids_resume_starts_a_new_session() {
                 .await
                 .unwrap();
         }
+        // The next attempt would come after four seconds.
+        assert!(timeout(Duration::from_secs(6), gateway.accept()).await.is_err());
         cancel.cancel();
         monitor.await.unwrap().unwrap();
-        drop(adapters);
+        // A restart right after a reply does not use its number again.
+        let ledger = adapters.ingress()[0].clone();
+        assert_eq!((ledger.next_reply_number("m").unwrap(), ledger.next_reply_number("m").unwrap()), (1, 2));
+        drop((ledger, adapters));
+        let ledger = open_ledger(&dir, QQ_OFFICIAL_CHANNEL_ID, "qq:fixture").unwrap();
+        assert_eq!(ledger.next_reply_number("m").unwrap(), 3);
+        drop(ledger);
         std::fs::remove_dir_all(dir).unwrap();
     }).await.unwrap();
 }

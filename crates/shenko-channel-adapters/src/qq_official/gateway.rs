@@ -51,9 +51,24 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 type GatewaySocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-/// Whether the platform's close code says the session cannot be resumed.
-fn needs_identify(code: u16) -> bool {
-    matches!(code, 4006 | 4007 | 4900..=4913)
+/// What the platform's close code asks of the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterClose {
+    Resume,
+    Identify,
+    /// The bot was taken down or banned; no connection is allowed.
+    Stop,
+}
+
+/// The platform's rule: rate limit and expiry keep the session, a bot that is
+/// down or banned must not connect, every other platform code identifies again.
+fn after_close(code: u16) -> AfterClose {
+    match code {
+        4914 | 4915 => AfterClose::Stop,
+        4008 | 4009 => AfterClose::Resume,
+        4000..=4999 => AfterClose::Identify,
+        _ => AfterClose::Resume,
+    }
 }
 
 /// The durable cursor of one gateway session.
@@ -110,6 +125,9 @@ pub enum GatewayError {
     /// The platform closed the session.
     #[error("qq official gateway closed: {0}")]
     Closed(String),
+    /// The platform does not allow this bot to connect.
+    #[error("qq official gateway refuses this bot: {0}")]
+    Refused(String),
     /// The event could not be made durable, so the cursor must not move.
     #[error("qq official ingress refused the event: {0}")]
     Ingress(String),
@@ -182,6 +200,13 @@ impl QqGatewaySession {
                     self.health
                         .transition("degraded", Some(error.to_string()))
                         .await;
+                    // Only the owner can lift this, so another attempt is noise.
+                    if matches!(error, GatewayError::Refused(_)) {
+                        tracing::error!(err=%error, "qq official gateway stops connecting");
+                        cancel.cancelled().await;
+                        self.health.transition("stopped", None).await;
+                        return Ok(());
+                    }
                 }
             }
             // A connection that lasted is not part of a failure streak.
@@ -231,12 +256,10 @@ impl QqGatewaySession {
         cancel: &CancellationToken,
         cursor: &mut GatewayCursor,
     ) -> Result<(), GatewayError> {
-        let (mut socket, heartbeat_interval) = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Ok(()),
-            opened = tokio::time::timeout(OPEN_TIMEOUT, self.open(cursor)) => opened
-                .map_err(|_| GatewayError::Transport("gateway handshake timed out".into()))??,
-        };
+        let opening = tokio::time::timeout(OPEN_TIMEOUT, self.open(cursor));
+        let Some(opened) = cancel.run_until_cancelled(opening).await else { return Ok(()) };
+        let (mut socket, heartbeat_interval) = opened
+            .map_err(|_| GatewayError::Transport("gateway handshake timed out".into()))??;
         // The platform answers every heartbeat. A silent interval after one
         // means the connection is dead even if the socket never closes.
         let mut unanswered = false;
@@ -273,11 +296,16 @@ impl QqGatewaySession {
                         Message::Text(text) => text,
                         Message::Close(Some(close)) => {
                             let code = u16::from(close.code);
-                            if needs_identify(code) {
+                            let next = after_close(code);
+                            if next != AfterClose::Resume {
                                 *cursor = GatewayCursor::default();
                                 store_cursor(&self.cursor_path, cursor).await.map_err(GatewayError::Ingress)?;
                             }
-                            return Err(GatewayError::Closed(format!("code {code}: {}", close.reason)));
+                            let detail = format!("code {code}: {}", close.reason);
+                            return Err(match next {
+                                AfterClose::Stop => GatewayError::Refused(detail),
+                                _ => GatewayError::Closed(detail),
+                            });
                         }
                         _ => continue,
                     };

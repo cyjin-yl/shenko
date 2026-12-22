@@ -267,6 +267,11 @@ impl AdapterIngress {
              );
              CREATE INDEX IF NOT EXISTS adapter_ingress_unacked
                  ON adapter_ingress(disposition_ref, seq);
+             CREATE TABLE IF NOT EXISTS adapter_replies (
+                 message_id TEXT PRIMARY KEY,
+                 last_reply INTEGER NOT NULL,
+                 replied_at INTEGER NOT NULL
+             ) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS adapter_ingress_owner (
                  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                  channel TEXT NOT NULL,
@@ -367,6 +372,27 @@ impl AdapterIngress {
             backend.failed = true;
         }
         output
+    }
+
+    /// The number of one new reply to an inbound message, starting at 1.
+    ///
+    /// It is committed before the reply is sent, so no restart gives the same
+    /// number twice. Numbers of messages last answered over a week ago go.
+    pub fn next_reply_number(&self, message_id: &str) -> Result<u32, String> {
+        const KEPT_SECONDS: i64 = 7 * 24 * 60 * 60;
+        let now = Utc::now().timestamp();
+        self.mutate(|tx| {
+            tx.execute("DELETE FROM adapter_replies WHERE replied_at<?1", [now - KEPT_SECONDS])
+                .map_err(sql)?;
+            tx.query_row(
+                "INSERT INTO adapter_replies(message_id,last_reply,replied_at) VALUES(?1,1,?2)
+                 ON CONFLICT(message_id) DO UPDATE SET last_reply=last_reply+1,replied_at=?2
+                 RETURNING last_reply",
+                params![message_id, now],
+                |row| row.get(0),
+            )
+            .map_err(sql)
+        })
     }
 
     /// Durably record one classified event.

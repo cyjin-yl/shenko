@@ -65,8 +65,8 @@ napcat（QQ 私有协议，OneBot）由 ArchChannels 负责，不在本切片。
 - **官方 QQ**：游标是网关 `s` 序号 + `session_id`，逐帧持久化，断线按
   opcode 7/9 决定 resume 还是重新 identify。[恢复连接](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/event-emit/websocket.html)时先补发消息再收到 RESUMED。消息先入账再推进游标，按账号、消息 ID 和平台提供的 `msg_seq` 去重，网关序号不参与消息身份。
   重投只补缺失的被动回复上下文，沿用账本原消息时间（缺失时用原接收时间），不续期。迟到的旧消息仍入账，不覆盖更新的回复目标。升级时从同会话原帧核对 `msg_seq`，保留旧 `s` 身份与确认记录。两侧都无业务序号时按消息 ID 去重，只有一侧有序号时不能证明相同，分别留存。
-  关闭码 4006、4007、4900–4913 表示会话不能恢复，清空游标后重新 identify；其他断线先 resume。发出心跳后整个间隔没有任何帧时，连接视为已断开。
-  被动回复的出站 `msg_seq` 对同一 `msg_id` 逐条递增，重启后也不重复。
+  关闭码 4008、4009 和普通断线先 resume；4914（已下架）、4915（已封禁）停止连接，等主人处理后重启；其余 4xxx 清空游标后重新 identify。发出心跳后整个间隔没有任何帧时，连接视为已断开。
+  被动回复的出站 `msg_seq` 对同一 `msg_id` 逐条递增，发送前先写入该账号的入账账本，重启后也不重复。
   空消息 ID 的原帧先在本账号入站账本中隔离保存，再推进游标。同一会话的完全相同异常帧只保留一次，不生成可回复的消息。任何写入失败都不能越过该帧。
   接入目标群需要机器人已加入群、可用的 WebSocket 订阅与 `GROUP_AND_C2C_EVENT`（`1 << 25`）。从[群 @ 事件](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_at_message_create.html)取得本应用的 `group_openid` 和被动回复所需的 `d.id`。[全量群消息](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_message_create.html)须另行开启。
 - **iLink**：游标是 provider 的 `get_updates_buf`，每次轮询后原样持久化；

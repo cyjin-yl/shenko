@@ -87,9 +87,8 @@ impl NapCatCliSource {
                 _ = cancel.cancelled() => return Ok(()),
                 _ = tokio::time::sleep(wait) => {}
             }
-            let page = tokio::select! {
-                _ = cancel.cancelled() => return Ok(()),
-                page = self.page(&client, after) => page,
+            let Some(page) = cancel.run_until_cancelled(self.page(&client, after)).await else {
+                return Ok(());
             };
             let page = match page {
                 Ok(page) => page,
