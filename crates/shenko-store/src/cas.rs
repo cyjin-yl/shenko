@@ -603,8 +603,9 @@ impl ContentStore {
         let path = self.object_path(&object.digest)?;
         match fs::File::open(&path) {
             Ok(mut file) => verify_file(&mut file, &object.digest, object.bytes).map(|_| ()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => self.load_compact(&object.digest, 0)
-                .and_then(|data| if data.len() as u64 == object.bytes { Ok(()) } else { Err(mismatch()) }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound =>
+                self.decode_compact(&object.digest, 0, &mut io::sink())
+                    .and_then(|bytes| if bytes == object.bytes { Ok(()) } else { Err(mismatch()) }),
             Err(error) => Err(error),
         }.map_err(|error| ShenkoError::storage(format!("CAS object verification: {error}")))?;
         self.payload_read_bytes.fetch_add(object.bytes, Ordering::Relaxed);
@@ -613,13 +614,23 @@ impl ContentStore {
 
     /// The original bytes of a compact object, verified against its digest.
     fn load_compact(&self, digest: &Digest, depth: usize) -> io::Result<Vec<u8>> {
+        let mut data = Vec::new();
+        self.decode_compact(digest, depth, &mut data)?;
+        Ok(data)
+    }
+
+    /// Write a compact object's original bytes to `output` and return their
+    /// number. An error means that what was written must not be used. Only the
+    /// base is held in memory: its own base is gone before decoding starts, so
+    /// the need does not grow with the length of the chain.
+    fn decode_compact(&self, digest: &Digest, depth: usize, output: &mut dyn Write) -> io::Result<u64> {
         let path = self.object_path(digest).map_err(io::Error::other)?;
+        let mut output = HashingWriter { output, hasher: blake3::Hasher::new() };
         let mut file = match open_regular(&compact_path(&path)) {
             // A concurrent expansion replaces the compact file with a plain one.
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let mut data = Vec::new();
-                open_regular(&path)?.read_to_end(&mut data)?;
-                return if Digest::blake3(&data) == *digest { Ok(data) } else { Err(mismatch()) };
+                let bytes = io::copy(&mut open_regular(&path)?, &mut output)?;
+                return if output.digest() == *digest { Ok(bytes) } else { Err(mismatch()) };
             }
             opened => opened?,
         };
@@ -632,18 +643,16 @@ impl ContentStore {
                 Ok(data) => data,
                 // Removing a base first gives this object a frame of its own.
                 Err(_) if open_regular(&compact_path(&path)).and_then(|mut file| cas_delta::read_header(&mut file))
-                    .map_or(true, |current| current.base != header.base) => return self.load_compact(digest, depth + 1),
+                    .map_or(true, |current| current.base != header.base) => return self.decode_compact(digest, depth + 1, output.output),
                 Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData,
                     format!("compact CAS base {base}: {error}"))),
             },
             None => Vec::new(),
         };
         // A frame is only kept when it is smaller than its object.
-        let mut frame = Vec::new();
-        file.take(header.bytes + 1).read_to_end(&mut frame)?;
-        if frame.len() as u64 > header.bytes { return Err(mismatch()); }
-        let data = cas_delta::decode(&frame, &header, &base)?;
-        if Digest::blake3(&data) == *digest { Ok(data) } else { Err(mismatch()) }
+        if file.metadata()?.len() > header.bytes.saturating_add(cas_delta::HEADER_BYTES as u64) { return Err(mismatch()); }
+        cas_delta::decode_to(file, &header, &base, &mut output)?;
+        if output.digest() == *digest { Ok(header.bytes) } else { Err(mismatch()) }
     }
 
     fn load_base(&self, digest: &Digest, depth: usize) -> io::Result<Vec<u8>> {
@@ -721,7 +730,8 @@ impl ContentStore {
         if let Some(base) = base {
             let dependents = suffixed(&self.object_path(base).map_err(io::Error::other)?, DEPENDENTS_SUFFIX);
             let created = !dependents.exists();
-            let mut file = fs::OpenOptions::new().create(true).append(true).open(&dependents)?;
+            let mut file = no_follow(fs::OpenOptions::new().create(true).append(true)).open(&dependents)?;
+            if !file.metadata()?.is_file() { return Err(mismatch()); }
             // A crash can leave half a line; never continue it.
             file.write_all(format!("\n{}\n", digest.0).as_bytes())?;
             file.sync_data()?;
@@ -1051,14 +1061,34 @@ fn shard_of(path: &Path) -> io::Result<&Path> {
 
 /// Never follow a link out of the store or wait for a pipe's writer.
 fn open_no_follow(path: &Path) -> io::Result<fs::File> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
+    no_follow(fs::OpenOptions::new().read(true)).open(path)
+}
+
+fn no_follow(options: &mut fs::OpenOptions) -> &mut fs::OpenOptions {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    options.open(path)
+    options
+}
+
+struct HashingWriter<'a> {
+    output: &'a mut dyn Write,
+    hasher: blake3::Hasher,
+}
+
+impl HashingWriter<'_> {
+    fn digest(&self) -> Digest { Digest(format!("blake3:{}", self.hasher.finalize().to_hex())) }
+}
+
+impl Write for HashingWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.output.write_all(bytes)?;
+        self.hasher.update(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> { self.output.flush() }
 }
 
 fn open_regular(path: &Path) -> io::Result<fs::File> {
@@ -1300,6 +1330,15 @@ mod tests {
         fs::remove_file(&compact)?;
 
         fs::write(&compact, original)?;
+        let list = suffixed(&path, DEPENDENTS_SUFFIX);
+        let recorded = fs::read(&list)?;
+        fs::remove_file(&list)?;
+        std::os::unix::fs::symlink(&outside, &list)?;
+        let before = fs::read(&outside)?;
+        assert!(seal_plan(&cas, 2).is_err(), "a dependency list linking out of the store");
+        assert_eq!(fs::read(&outside)?, before);
+        fs::remove_file(&list)?;
+        fs::write(&list, recorded)?;
         assert!(cas.remove_object(&object.digest)?);
         assert_eq!(cas.read_object(&dependent.digest)?, plan(1));
         Ok(())
