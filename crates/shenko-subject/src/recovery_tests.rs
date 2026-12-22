@@ -10804,6 +10804,80 @@ async fn resolved_reconciliation_case_before_s1_commits_cleanly_without_downgrad
     );
 }
 
+/// Object GC may retire a terminal step's input plan once it falls outside
+/// the recovery window; `read_step` then hides the (possibly reclaimed) plan
+/// seal while the step stays fully readable. The native-reasoning history
+/// projection must keep projecting that step's recorded result: the sealed
+/// outcome is self-describing and the history fact binds by exact request/
+/// result reference to the step, so a retired plan seal cannot turn the
+/// subject's own history into a permanent read conflict.
+#[tokio::test]
+async fn retired_input_plan_history_still_projects_recorded_result() {
+    use shenko_context_policy::{HistorySource, ItemKind, StoreHistory, estimate_tokens};
+    use shenko_store::ObjectGcPolicy;
+
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent).unwrap();
+    let input = message("请写下完整结论");
+    admit_web_event(&store, agent, "retired-plan-projection", &input);
+    let target_seq = subject.step.step_no;
+
+    // Seal S0 under the native tool plan.
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    execute_step(target_seq, std::slice::from_ref(&input), &mut subject, &cancelled)
+        .await
+        .unwrap();
+    let sealed = super::frozen_input(&store, &subject.step).unwrap();
+    assert!(sealed.offered_tools.is_some());
+
+    // Record the result: the AwaitingModel -> ResultRecorded transition joins
+    // an assistant history fact bound to this step's exact request/result/
+    // outcome references and seals a schema-3 outcome under the native plan.
+    let visible = "结论已经写完。";
+    let body = chat_body(visible, &[]);
+    let recorded_step_id = record_result_with_response(&store, &mut subject, visible, &body);
+
+    // Commit S1; the successor planned row extends the branch.
+    let open = tokio_util::sync::CancellationToken::new();
+    let committed = execute_step(target_seq, std::slice::from_ref(&input), &mut subject, &open)
+        .await
+        .expect("S1 must commit cleanly");
+    assert!(committed.is_some());
+
+    // One GC pass with a single-step recovery window retires the committed
+    // step's input plan.
+    let report = store
+        .reclaim_retired_objects(&ObjectGcPolicy {
+            retain_recent_steps: 1,
+            ..ObjectGcPolicy::default()
+        })
+        .unwrap();
+    assert!(report.retired >= 1, "the committed plan must retire: {report:?}");
+
+    // The step stays readable with only its plan seal hidden.
+    let step = store
+        .get_step(&subject.head.branch_id, recorded_step_id)
+        .unwrap()
+        .expect("the committed step remains readable after GC");
+    assert!(step.input_plan_ref.is_none());
+    assert!(step.model_outcome_ref.is_some());
+
+    // The production context projection reads exactly this history: a
+    // preparer with native reasoning enabled must not fail on a retired plan
+    // and must keep the recorded result projected.
+    let session_id = EntityId(subject.head.branch_id.0);
+    let history = StoreHistory::new(store.clone(), session_id, Arc::new(estimate_tokens))
+        .with_native_reasoning(true);
+    let items = history.read_range(0, u64::MAX).unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|item| matches!(item.kind, ItemKind::Assistant { .. })),
+        "the recorded result must stay projected after its plan retired"
+    );
+}
+
 #[tokio::test]
 async fn mixed_reconciliation_docket_skips_resolved_and_acknowledges_open() {
     use shenko_context_policy::{CallStatus, HistorySource, ItemKind, StoreHistory, estimate_tokens};
