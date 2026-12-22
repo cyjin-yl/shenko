@@ -1923,8 +1923,19 @@ impl Store {
             return Err(ShenkoError::ObjectClosureIncomplete { missing_count: 1 });
         }
         let outcome: shenko_types::subject::SubjectModelOutcome = serde_json::from_slice(&bytes)?;
+        // The plan-codec equivalence only has something to compare against
+        // while the plan seal exists. Object GC retires input plans outside
+        // the recovery window and `read_step` then hides the (possibly
+        // reclaimed) reference, so a historical reader sees
+        // `input_plan_ref: None` on an otherwise exactly bound step: the
+        // sealed outcome stays self-describing and its request/result
+        // bindings below still carry the identity.
+        let plan_is_native = step.input_plan_ref.as_ref().is_some_and(|plan| {
+            plan.codec.name == "subject_step_input" && plan.codec.major >= 17
+        });
         if !matches!(outcome.schema_version, 2 | 3)
-            || (outcome.schema_version == 3) != step.input_plan_ref.as_ref().is_some_and(|plan| plan.codec.name == "subject_step_input" && plan.codec.major >= 17)
+            || (step.input_plan_ref.is_some()
+                && (outcome.schema_version == 3) != plan_is_native)
             || (outcome.schema_version == 2 && !outcome.tool_calls.is_empty())
             || Some(outcome.request_id) != step.active_request_id
             || Some(&outcome.result_ref) != step.model_result_ref.as_ref()
