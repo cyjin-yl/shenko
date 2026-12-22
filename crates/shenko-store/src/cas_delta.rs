@@ -55,13 +55,12 @@ fn invalid(message: &str) -> io::Error {
 }
 
 pub(crate) fn read_header(reader: &mut impl Read) -> io::Result<Header> {
-    let mut raw = [0u8; HEADER_BYTES];
-    reader.read_exact(&mut raw)?;
-    if &raw[..8] != MAGIC { return Err(invalid("unknown format")); }
-    let bytes = u64::from_le_bytes(raw[8..16].try_into().expect("eight bytes"));
-    let base = &raw[16..48];
+    let (mut magic, mut bytes, mut base) = ([0u8; 8], [0u8; 8], [0u8; 32]);
+    for part in [&mut magic[..], &mut bytes[..], &mut base[..]] { reader.read_exact(part)?; }
+    if &magic != MAGIC { return Err(invalid("unknown format")); }
+    let bytes = u64::from_le_bytes(bytes);
     let base: Option<Digest> = base.iter().any(|byte| *byte != 0).then(|| {
-        let hash = blake3::Hash::from_bytes(base.try_into().expect("thirty-two bytes"));
+        let hash = blake3::Hash::from_bytes(base);
         Digest(format!("blake3:{}", hash.to_hex()))
     });
     // Only a frame without a base can be read as a stream.

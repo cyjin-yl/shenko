@@ -794,7 +794,7 @@ impl ContentStore {
             let mut file = fs::OpenOptions::new().create(true).append(true).open(&dependents)?;
             file.write_all(format!("{}\n", digest.0).as_bytes())?;
             file.sync_data()?;
-            if created { sync_directory(dependents.parent().expect("CAS object has a parent"))?; }
+            if created { sync_directory(shard_of(&dependents)?)?; }
         }
         self.publish_file(compact, encoded)?;
         #[cfg(unix)]
@@ -808,7 +808,7 @@ impl ContentStore {
         let result = (|| {
             output.write_all(data)?;
             output.sync_all()?;
-            fs::create_dir_all(destination.parent().expect("CAS object has a parent"))?;
+            fs::create_dir_all(shard_of(destination)?)?;
             fs::rename(&temporary, destination)?;
             self.sync_object_directories(destination)
         })();
@@ -1107,6 +1107,10 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
+}
+
+fn shard_of(path: &Path) -> io::Result<&Path> {
+    path.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "CAS object has no directory"))
 }
 
 fn compact_path(path: &Path) -> PathBuf { suffixed(path, COMPACT_SUFFIX) }

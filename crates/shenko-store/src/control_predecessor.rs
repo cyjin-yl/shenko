@@ -1086,7 +1086,7 @@ mod tests {
             store.cas.seal_object(bytes, "application/octet-stream", "older", "plain", 1)?;
         }
 
-        assert_eq!(store.convert_stored_objects(&|| true)?.context("stopped pass")?.complete, false);
+        assert!(!store.convert_stored_objects(&|| true)?.context("stopped pass")?.complete);
         let report = store.convert_stored_objects(&|| false)?.context("first pass")?;
         assert!(report.complete && report.released_pages > 0 && report.converted >= 6, "{report:?}");
         assert!(report.bytes_after * 50 < report.bytes_before, "{report:?}");
