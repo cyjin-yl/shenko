@@ -103,7 +103,8 @@ struct SeenObjects {
     closures: std::collections::HashMap<(Digest, String), u64>,
 }
 
-/// Reaching the limit forgets everything; the next admission reads again.
+/// Reaching the limit forgets everything, and one batch keeps at most this
+/// many; whatever is not remembered is read again.
 const MAX_SEEN_OBJECTS: usize = 65_536;
 
 impl ControlObjectMemory {
@@ -121,7 +122,7 @@ impl ControlObjectMemory {
     fn remember_held(&self, digests: impl ExactSizeIterator<Item = Digest>) {
         let mut seen = self.seen();
         if seen.held.len() + digests.len() > MAX_SEEN_OBJECTS { seen.held.clear(); }
-        seen.held.extend(digests);
+        seen.held.extend(digests.take(MAX_SEEN_OBJECTS));
     }
 
     /// Only for references whose verified closure is already committed.
@@ -129,7 +130,7 @@ impl ControlObjectMemory {
         self.remember_held(references.iter().map(|reference| reference.digest.clone()));
         let mut seen = self.seen();
         if seen.closures.len() + references.len() > MAX_SEEN_OBJECTS { seen.closures.clear(); }
-        seen.closures.extend(references.into_iter()
+        seen.closures.extend(references.into_iter().take(MAX_SEEN_OBJECTS)
             .map(|reference| ((reference.digest, reference.media_type), reference.bytes)));
     }
 }
@@ -1392,6 +1393,15 @@ mod admission_object_tests {
         Node::verify_unseen_closure_tx(&tx, &second, &node.seen).unwrap();
         let changed = ObjectRef { bytes: leaf.bytes + 1, ..leaf.clone() };
         assert!(Node::verify_unseen_closure_tx(&tx, &changed, &node.seen).is_err());
+
+        let batch = |start: usize, count: usize| -> Vec<ObjectRef> {
+            (start..start + count).map(|n| ObjectRef { digest: Digest(n.to_string()), ..leaf.clone() }).collect()
+        };
+        for references in [batch(0, MAX_SEEN_OBJECTS + 1), batch(MAX_SEEN_OBJECTS + 1, 2)] {
+            node.seen.remember_closures(references);
+            let seen = node.seen.seen();
+            assert!(seen.held.len() <= MAX_SEEN_OBJECTS && seen.closures.len() <= MAX_SEEN_OBJECTS);
+        }
     }
 
     #[test]

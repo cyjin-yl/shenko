@@ -105,10 +105,22 @@ Stopping the service can leave `node.sqlite3-journal`. Then the database file
 alone is not consistent: back up both files and keep the journal beside the
 copy under the same name, so that SQLite rolls the unfinished write back.
 
-A file keeps the block size it started with. When a new dataset cannot be
-mounted where the database lives, `copy_file_range` a 64 KiB file from a
-`recordsize=16K` dataset of the same pool, then write the database over it in
-place. `stat -c %o` must report 16384. Later copies of the file lose this.
+The block size belongs to the file and is fixed once the file has more than one
+block. When a new dataset cannot be mounted where the database lives, a file
+with 16 KiB blocks can still be made there (tested on OpenZFS 2.4.4):
+
+1. In a `recordsize=16K` dataset of the same pool, write a 64 KiB file of random
+   bytes and sync the pool.
+2. `copy_file_range` it into a new, empty file in the target directory. If ZFS
+   can clone the blocks, the new file takes over their size. If it cannot, the
+   kernel makes an ordinary copy without reporting an error.
+3. `stat -c %o` on the new file must print 16384. On ZFS this is the block size
+   of that file (`dn_datablksz`), not the `recordsize` of its dataset. Any other
+   value means step 2 made an ordinary copy: stop.
+4. Write the database over the file in place, compare it with the original and
+   check `stat -c %o` again before switching.
+
+Later copies of the file get the block size of their own dataset again.
 
 Queries on tables that grow with every action must find their rows by an index.
 A scan costs one disk seek per page once the table is spread over a large file,
