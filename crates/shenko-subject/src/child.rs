@@ -527,8 +527,12 @@ impl NativeChildService {
     }
 
     fn frozen_handler(&self, task: &TaskRecord) -> Option<RegisteredHandler> {
-        if !memo_flag(task, NATIVE_CHILD) && task.implementation_ref.plugin_id == EntityId::nil() {
-            return self.handler(&task.kind, task.definition_version);
+        // An update replaces the artifact. A task nobody claimed yet has no
+        // attempt to replay and is started by what is installed now; waiting
+        // for the offered executable would leave it unanswered forever.
+        if !memo_flag(task, NATIVE_CHILD) {
+            return self.handler(&task.kind, task.definition_version).filter(|registered|
+                task.implementation_ref.may_start_with(&registered.descriptor.implementation_ref));
         }
         self.registry.read().handlers.get(&(task.kind.clone(), task.definition_version,
             task.implementation_ref.artifact_digest.clone())).filter(|registered|

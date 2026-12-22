@@ -1138,8 +1138,8 @@ impl Store {
                     || (matches!(task.dispatch_eligibility, DispatchEligibility::Parked { .. })
                         && matches!(park_reason(&task), Some("handler_unavailable" | "reconciling"))))
             { return Ok(None); }
-            if !memo_flag(&task, NATIVE_CHILD) && task.implementation_ref.plugin_id != EntityId::nil() {
-                ensure!(task.implementation_ref.same_implementation(&implementation), "native_implementation_changed_since_offer");
+            if !memo_flag(&task, NATIVE_CHILD) {
+                ensure!(task.implementation_ref.may_start_with(&implementation), "native_implementation_changed_since_offer");
             }
             if memo_flag(&task, NATIVE_CHILD) {
                 ensure!(task.implementation_ref.same_implementation(&implementation),
@@ -1198,8 +1198,8 @@ impl Store {
         {
             return Ok(None);
         }
-        if !memo_flag(&task, NATIVE_CHILD) && task.implementation_ref.plugin_id != EntityId::nil() {
-            ensure!(task.implementation_ref.same_implementation(implementation), "native_implementation_changed_since_offer");
+        if !memo_flag(&task, NATIVE_CHILD) {
+            ensure!(task.implementation_ref.may_start_with(implementation), "native_implementation_changed_since_offer");
         }
         if memo_flag(&task, NATIVE_CHILD) {
             ensure!(
