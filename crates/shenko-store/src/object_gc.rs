@@ -8,15 +8,16 @@
 //! are deliberately left alone: retaining an unreachable child is safe, while
 //! deleting one without a complete graph mark pass could break another root.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params, types::ValueRef};
 use serde::Serialize;
 
 use shenko_types::object::Digest;
 use shenko_types::subject::SubjectStep;
 
+use crate::cas::DigestSearch;
 use crate::roots::CasWriteFence;
 use crate::store::Store;
 
@@ -166,32 +167,28 @@ impl Store {
         };
         report.candidates = candidates.len();
 
-        // A retirement row is only a candidate.  Keep the object if any other
-        // durable carrier still contains its digest.  The SQL check is a
-        // conservative byte search: false positives retain data; false
-        // negatives cannot arise from an omitted known carrier.
-        let conn = self.ledger.conn.lock();
-        let mut pending = Vec::new();
-        for candidate in &candidates {
-            if direct_reference_exists(&conn, candidate)? {
-                report.retained_references += 1;
-            } else {
-                pending.push(candidate);
-            }
-        }
+        // A retirement row is only a candidate. Keep the object if any other
+        // durable carrier still contains its digest. This is a conservative
+        // byte search: false positives retain data; false negatives cannot
+        // arise from an omitted known carrier.
+        let referenced = {
+            let conn = self.ledger.conn.lock();
+            directly_referenced(&conn, &candidates)?
+        };
+        let pending: Vec<&InputCandidate> = candidates.iter()
+            .filter(|candidate| !referenced.contains(&candidate.step_id)).collect();
+        report.retained_references = candidates.len() - pending.len();
         // A durable decision/receipt can point to the candidate through one
-        // or more CAS objects, so SQL text alone is insufficient. Scan every
-        // object once with a fixed buffer and preserve any object containing a
-        // candidate digest. This is O(CAS bytes) I/O but O(1) payload memory;
-        // it never builds the closure or reads all objects into a Vec.
-        let needles: Vec<Digest> = pending.iter().map(|candidate| candidate.digest.clone()).collect();
-        let mut cas_referenced = std::collections::HashSet::<Digest>::new();
-        if !needles.is_empty() {
+        // or more CAS objects, so SQL text alone is insufficient. Read every
+        // object once with a fixed buffer and preserve any candidate it names.
+        // This never builds the closure or reads all objects into memory.
+        let mut cas_referenced = HashSet::<Digest>::new();
+        let own: HashSet<&Digest> = pending.iter().map(|candidate| &candidate.digest).collect();
+        if !own.is_empty() {
+            let wanted = DigestSearch::new(own.iter().copied());
             for object in self.cas.object_digests()? {
-                if pending.iter().any(|candidate| candidate.digest == object) { continue; }
-                for index in self.cas.digest_matches(&object, &needles)? {
-                    cas_referenced.insert(pending[index].digest.clone());
-                }
+                if own.contains(&object) { continue; }
+                self.cas.digest_matches(&object, &wanted, &mut cas_referenced)?;
             }
         }
         let pinned = crate::roots::pinned_objects(&self.cas)?;
@@ -225,24 +222,24 @@ impl Store {
     }
 }
 
+const STEP_TABLES: [&str; 2] = ["subject_steps", "subject_request_attempts"];
+
 fn quoted(identifier: &str) -> String { format!("\"{}\"", identifier.replace('"', "\"\"")) }
 
-fn direct_reference_exists(conn: &Connection, candidate: &InputCandidate) -> Result<bool> {
-    for table in ["subject_steps", "subject_request_attempts"] {
-        let sql = format!("SELECT data FROM {} WHERE step_id=?1", quoted(table));
-        let data: Option<String> = conn
-            .query_row(&sql, [candidate.step_id.as_str()], |row| row.get(0))
-            .optional()?;
-        if let Some(data) = data {
-            let mut value: serde_json::Value = serde_json::from_str(&data).unwrap_or_default();
-            if let Some(object) = value.as_object_mut() { object.remove("input_plan_ref"); }
-            if serde_json::to_vec(&value)?.windows(candidate.digest.0.len())
-                .any(|window| window == candidate.digest.0.as_bytes())
-            {
-                return Ok(true);
-            }
-        }
+/// The step ids of the candidates whose plan some ledger row still names,
+/// apart from the retired field itself. Every table is read once, whatever
+/// the number of candidates.
+fn directly_referenced(conn: &Connection, candidates: &[InputCandidate]) -> Result<HashSet<String>> {
+    let mut referenced = HashSet::new();
+    if candidates.is_empty() { return Ok(referenced); }
+    let mut steps_by_digest = HashMap::<&Digest, Vec<&str>>::new();
+    for candidate in candidates {
+        steps_by_digest.entry(&candidate.digest).or_default().push(&candidate.step_id);
     }
+    let wanted = DigestSearch::new(steps_by_digest.keys().copied());
+    let candidate_plans: HashMap<&str, &Digest> = candidates.iter()
+        .map(|candidate| (candidate.step_id.as_str(), &candidate.digest)).collect();
+    let mut found = HashSet::new();
     let mut tables = conn.prepare(
         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
     )?;
@@ -250,25 +247,34 @@ fn direct_reference_exists(conn: &Connection, candidate: &InputCandidate) -> Res
     for table in names {
         let table = table?;
         if table == "subject_input_retirements" { continue; }
-        let mut columns = conn.prepare(&format!("PRAGMA table_info({})", quoted(&table)))?;
-        let columns = columns.query_map([], |row| row.get::<_, String>(1))?;
-        for column in columns {
-            let column = column?;
-            let predicate = format!("instr(CAST({} AS TEXT), ?1) > 0", quoted(&column));
-            let sql = if table == "subject_steps" || table == "subject_request_attempts" {
-                format!("SELECT EXISTS(SELECT 1 FROM {} WHERE step_id<>?2 AND {})", quoted(&table), predicate)
-            } else {
-                format!("SELECT EXISTS(SELECT 1 FROM {} WHERE {})", quoted(&table), predicate)
-            };
-            let found: bool = if table == "subject_steps" || table == "subject_request_attempts" {
-                conn.query_row(&sql, params![candidate.digest.0, candidate.step_id], |row| row.get(0))?
-            } else {
-                conn.query_row(&sql, [candidate.digest.0.as_str()], |row| row.get(0))?
-            };
-            if found { return Ok(true); }
+        let mut statement = conn.prepare(&format!("SELECT * FROM {}", quoted(&table)))?;
+        let columns = statement.column_count();
+        let step_column = if STEP_TABLES.contains(&table.as_str()) { Some(statement.column_index("step_id")?) } else { None };
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            found.clear();
+            for column in 0..columns {
+                if let ValueRef::Text(bytes) | ValueRef::Blob(bytes) = row.get_ref(column)? {
+                    wanted.find(bytes, &mut found);
+                }
+            }
+            if found.is_empty() { continue; }
+            let own: Option<String> = step_column.map(|column| row.get(column)).transpose()?;
+            for step in found.iter().flat_map(|digest| &steps_by_digest[digest]) {
+                if own.as_deref() != Some(*step) { referenced.insert((*step).to_owned()); }
+            }
+            // A step's own rows name its plan by definition; there only the
+            // other fields of its record count.
+            if let Some(own) = own && let Some(plan) = candidate_plans.get(own.as_str()) && found.contains(*plan) {
+                let mut value: serde_json::Value = serde_json::from_str(&row.get::<_, String>("data")?).unwrap_or_default();
+                if let Some(object) = value.as_object_mut() { object.remove("input_plan_ref"); }
+                found.clear();
+                wanted.find(&serde_json::to_vec(&value)?, &mut found);
+                if found.contains(*plan) { referenced.insert(own); }
+            }
         }
     }
-    Ok(false)
+    Ok(referenced)
 }
 
 #[cfg(test)]
@@ -306,12 +312,47 @@ mod tests {
             branch_id: "branch".into(),
             digest: digest.clone(),
         };
-        assert!(!direct_reference_exists(&conn, &candidate)?);
+        let candidates = [candidate];
+        assert!(directly_referenced(&conn, &candidates)?.is_empty());
         conn.execute(
             "INSERT INTO subject_steps(step_id,data) VALUES(?1,?2)",
             params!["live", serde_json::to_string(&serde_json::json!({"ref": digest}))?],
         )?;
-        assert!(direct_reference_exists(&conn, &candidate)?);
+        assert_eq!(directly_referenced(&conn, &candidates)?, HashSet::from(["retired".to_owned()]));
+        Ok(())
+    }
+
+    /// The work is one pass over the rows, whatever the number of candidates.
+    #[test]
+    fn many_candidates_read_every_table_once() -> Result<()> {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE subject_steps(step_id TEXT, data TEXT);
+             CREATE TABLE subject_request_attempts(step_id TEXT, data TEXT);",
+        )?;
+        let candidates: Vec<InputCandidate> = (0..64).map(|n| InputCandidate {
+            step_id: format!("step-{n}"), branch_id: "branch".into(),
+            digest: Digest::blake3(format!("plan {n}").as_bytes()),
+        }).collect();
+        for candidate in &candidates {
+            let own = serde_json::json!({"input_plan_ref": {"digest": candidate.digest.0}}).to_string();
+            conn.execute("INSERT INTO subject_steps VALUES(?1,?2)", params![candidate.step_id, own])?;
+            for _ in 0..20 {
+                conn.execute("INSERT INTO subject_request_attempts VALUES(?1,?2)", params![candidate.step_id, own])?;
+            }
+        }
+        // One step's own attempt also names its plan outside the retired field.
+        conn.execute("INSERT INTO subject_request_attempts VALUES('step-7',?1)",
+            [serde_json::json!({"input_plan_ref": null, "receipt": candidates[7].digest.0}).to_string()])?;
+        // Every SQLite instruction counts, so any further read would show.
+        let steps = Arc::new(AtomicUsize::new(0));
+        let counter = steps.clone();
+        conn.progress_handler(1, Some(move || { counter.fetch_add(1, Ordering::Relaxed); false }));
+        assert!(directly_referenced(&conn, &candidates[..1])?.is_empty());
+        let one = steps.swap(0, Ordering::Relaxed);
+        assert_eq!(directly_referenced(&conn, &candidates)?, HashSet::from(["step-7".to_owned()]));
+        assert_eq!(steps.load(Ordering::Relaxed), one, "64 candidates read more than one candidate");
         Ok(())
     }
 
