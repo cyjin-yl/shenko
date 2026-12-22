@@ -109,6 +109,14 @@ pub(crate) fn encode(data: &[u8], base: Option<(&Digest, &[u8])>) -> io::Result<
 
 pub(crate) fn decode(frame: &[u8], header: &Header, base: &[u8]) -> io::Result<Vec<u8>> {
     let mut data = Vec::with_capacity(header.bytes.min(MAX_BYTES as u64) as usize);
+    decode_to(frame, header, base, &mut data)?;
+    Ok(data)
+}
+
+/// Decode without holding the frame or the result. The base has to be in
+/// memory as a whole, and the decoder keeps a window over what it produced.
+pub(crate) fn decode_to(frame: impl Read, header: &Header, base: &[u8], output: &mut impl Write) -> io::Result<()> {
+    let frame = io::BufReader::new(frame);
     let mut decoder = if base.is_empty() {
         zstd::stream::read::Decoder::with_buffer(frame)?
     } else {
@@ -116,9 +124,10 @@ pub(crate) fn decode(frame: &[u8], header: &Header, base: &[u8]) -> io::Result<V
     };
     decoder.window_log_max(27)?;
     // One byte past the declaration is enough to refuse a longer frame.
-    decoder.take(header.bytes + 1).read_to_end(&mut data)?;
-    if data.len() as u64 != header.bytes { return Err(invalid("length differs from its declaration")); }
-    Ok(data)
+    if io::copy(&mut decoder.take(header.bytes + 1), output)? != header.bytes {
+        return Err(invalid("length differs from its declaration"));
+    }
+    Ok(())
 }
 
 /// Write a frame without a base from a stream of any length, in fixed memory.
