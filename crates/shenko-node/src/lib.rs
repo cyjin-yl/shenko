@@ -48,7 +48,7 @@ pub const MAX_NODE_REQUEST: usize = 16 * 1024 * 1024;
 const INSPECT_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 const SCHEMA: u32 = 1; // Record/wire schema; storage migrations are separate.
-const STORAGE_SCHEMA: u32 = 10;
+const STORAGE_SCHEMA: u32 = 11;
 const APPLICATION_ID: u32 = 0x53484e4b; // SHNK, not a filename-based adoption rule.
 const NODE_TABLES: &str = "
 CREATE TABLE meta(k TEXT PRIMARY KEY,v TEXT NOT NULL);
@@ -587,6 +587,9 @@ impl Node {
             if locked <= 9 {
                 tx.execute_batch(control_transport::CONTROL_TRANSPORT_SCHEMA)?;
                 Self::migrate_control_frontiers(&tx, locked != 0)?;
+            }
+            if locked <= 10 {
+                tx.execute_batch(control::CONTROL_ACKNOWLEDGEMENT_INDEX)?;
             }
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
             tx.pragma_update(None, "user_version", STORAGE_SCHEMA)?;
@@ -1376,6 +1379,9 @@ fn validate_installation(conn: &Connection) -> Result<u32> {
     }
     if version >= 10 {
         expected.execute_batch(control_transport::CONTROL_TRANSPORT_SCHEMA)?;
+    }
+    if version >= 11 {
+        expected.execute_batch(control::CONTROL_ACKNOWLEDGEMENT_INDEX)?;
     }
     fn schema(conn: &Connection) -> Result<Vec<(String, String, String)>> {
         Ok(conn.prepare("SELECT type,name,sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name")?

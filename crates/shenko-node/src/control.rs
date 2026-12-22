@@ -22,6 +22,10 @@ CREATE TABLE node_control_acceptances(idx INTEGER NOT NULL,term INTEGER NOT NULL
 CREATE TABLE node_control_rounds(idx INTEGER NOT NULL,term INTEGER NOT NULL,proposer TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(idx,term,proposer));
 CREATE TABLE node_control_admissions(conflict_key TEXT PRIMARY KEY,action_id TEXT UNIQUE NOT NULL,idx INTEGER NOT NULL,data TEXT NOT NULL);
 CREATE TABLE node_control_acknowledgements(receipt TEXT PRIMARY KEY,idx INTEGER NOT NULL,term INTEGER NOT NULL,proposer TEXT NOT NULL,voter TEXT NOT NULL,data TEXT NOT NULL);";
+/// Every commit reads the acknowledgements of its own slot. Without this index
+/// that read visits every acknowledgement this Node has ever stored.
+pub(crate) const CONTROL_ACKNOWLEDGEMENT_INDEX: &str =
+    "CREATE INDEX node_control_acknowledgement_slot ON node_control_acknowledgements(idx,term,proposer);";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
