@@ -16,6 +16,7 @@
 //! never a hit: an uncertain state recomputes.
 
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
@@ -204,19 +205,29 @@ pub(crate) fn record(
     }
 }
 
+/// How long a contended memo write waits for the writer connection. Every
+/// commit frees the connection between transactions, so the budget only
+/// expires behind a writer stuck for half a minute — the case every other
+/// commit already fails closed on.
+const RECORD_WRITER_WAIT: Duration = Duration::from_secs(30);
+
 fn try_record(
     store: &Store,
     state: &DurableState,
     fingerprint: &Digest,
     high_water: LedgerSeq,
 ) -> Result<()> {
-    // The fingerprint path never waits on the shared writer connection: a
-    // contended record simply defers to the next pass (the in-process memo
-    // still covers this one).
-    let Some(conn) = store.ledger.conn.try_lock() else {
-        tracing::debug!("durable fingerprint memo write deferred: writer connection busy");
-        return Ok(());
-    };
+    // The shared writer connection is the single mutation line: every step,
+    // probe and ack commit queues on it, and one non-blocking attempt almost
+    // never won that queue under production load — the durable memo table
+    // stayed empty across production runs. Park on its wait queue for a
+    // bounded budget instead: the record only pays for the next pass if it
+    // lands, and the queue frees between every commit.
+    let conn = store
+        .ledger
+        .conn
+        .try_lock_for(RECORD_WRITER_WAIT)
+        .context("durable fingerprint memo: writer connection stayed busy")?;
     conn.execute(
         "INSERT INTO cognition_fingerprint_memos
             (option_key, row_counter, high_water, cas_stamp, files_stamp, fingerprint, computed_at)
@@ -357,6 +368,61 @@ mod tests {
         let (third, _) = fresh.cognition_fingerprint(&options)?;
         assert_eq!(first, third, "the unreferenced object stays outside the closure");
         assert!(fresh.cas.payload_read_bytes() > 0, "the structural CAS change forced a recompute");
+        Ok(())
+    }
+
+    /// Production keeps the shared writer connection busy almost constantly:
+    /// every step, ingress, probe and ack commit queues on it. The pre-fix
+    /// record made one non-blocking attempt and almost never won that queue —
+    /// the memo table stayed empty across production runs. This test holds
+    /// the real writer connection across the whole cold pass (which reads
+    /// through the WAL snapshot reader and never needs it), frees it only
+    /// after the single attempt has certainly missed, and asserts the memo
+    /// still lands and the next incarnation reuses it without reading any
+    /// CAS payload.
+    #[test]
+    fn durable_record_lands_while_the_writer_connection_is_busy() -> Result<()> {
+        let (store, db, cas) = fingerprint_store("contention")?;
+        seed_referenced_objects(&store, 2, 64)?;
+        let options = CognitionSnapshotOptions::default();
+
+        let conn = std::sync::Arc::clone(&store.ledger.conn);
+        let (holding_tx, holding_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (freed_tx, freed_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let guard = conn.lock();
+            holding_tx.send(()).expect("holding signal");
+            release_rx.recv().expect("release signal");
+            drop(guard);
+            freed_tx.send(()).expect("freed signal");
+        });
+        holding_rx.recv()?;
+
+        let outcome = std::thread::scope(|scope| {
+            let pass = scope.spawn(|| store.cognition_fingerprint(&options));
+            // The cold pass needs no writer mutex; wait until the pre-fix
+            // record has certainly missed the held connection, then free it.
+            std::thread::sleep(Duration::from_millis(500));
+            release_tx.send(()).expect("release signal");
+            freed_rx.recv().expect("freed signal");
+            pass.join()
+        });
+        let (fingerprint, high_water) = outcome.expect("fingerprint pass panicked")?;
+        holder.join().expect("holder thread");
+
+        let memos: i64 = {
+            let conn = store.ledger.conn.lock();
+            conn.query_row("SELECT COUNT(*) FROM cognition_fingerprint_memos", [], |row| row.get(0))?
+        };
+        assert_eq!(memos, 1, "the memo landed despite the held writer connection");
+
+        drop(store);
+        let reopened = Store::open(db, cas)?;
+        let (second, second_high_water) = reopened.cognition_fingerprint(&options)?;
+        assert_eq!(second, fingerprint, "the next incarnation reuses the landed memo");
+        assert_eq!(second_high_water, high_water);
+        assert_eq!(reopened.cas.payload_read_bytes(), 0, "a durable hit reads no CAS payload");
         Ok(())
     }
 
