@@ -1034,6 +1034,7 @@ CREATE INDEX IF NOT EXISTS idx_ops_task ON operations(operation_id);
 -- scanned and JSON-parsed tables that only grow with the daemon's history.
 CREATE INDEX IF NOT EXISTS idx_operations_task_key ON operations(
     json_extract(data,'$.task_id'), json_extract(data,'$.logical_key'));
+CREATE INDEX IF NOT EXISTS idx_attempts_operation ON attempts(operation_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_agent_revision ON tasks(
     json_extract(data,'$.agent_id'), updated_commit_seq);
 CREATE INDEX IF NOT EXISTS idx_raw_sessions_agent ON raw_sessions(agent_id, session_id);
