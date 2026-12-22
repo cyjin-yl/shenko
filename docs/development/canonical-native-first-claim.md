@@ -1,5 +1,13 @@
 # Canonical first claim of an S1 native delegation
 
+Current reader update (2026-12-22): new claims use codec 4 / row schema 6. They
+add the head selector that direct T1 and T2 already use, so ordinary S1 progress
+of the same subject while the claim is being ordered no longer refuses it. The
+creator, target, root and operation absence remain exact. Codecs 1–3 keep their
+exact-head requirement. A head that changed before the claim was prepared is
+reported as `ControlPreparationChanged`; the dispatcher then re-reads its work.
+A build without codec 4 cannot read these claims.
+
 Current reader update (2026-11-22): new claims use codec 3 / row schema 4 with the
 [creator-key, current-successor and original-operation PK witness](canonical-capture-budget.md#direct-native-operation-predicates-2026-11-22-candidate).
 The version-1 design and its original verification record below remain valid

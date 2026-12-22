@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use shenko_types::{
     authority::{CommitAdmission, CommitAuthorityGrant},
     commit::{CommitRef, UpdatedEntity},
-    error::ShenkoError,
+    error::{ControlPreparationRecord, ShenkoError},
     ids::{EntityId, RecordRevision},
     object::{Digest, ObjectRef},
     subject::{StepDecision, SubjectBranchHead, SubjectMode, SubjectStep, SubjectStepState},
@@ -34,7 +34,7 @@ use crate::{
         NATIVE_RESULT_ID, native_claim_ids,
     },
     control_transition::{
-        Cell, MAX_IMAGE_BYTES, NATIVE_OPERATION_READ_SCHEMA, NATIVE_SUBJECT_READ_SCHEMA,
+        Cell, MAX_IMAGE_BYTES, NATIVE_DIRECT_COMPLETION_READ_SCHEMA, NATIVE_OPERATION_READ_SCHEMA, NATIVE_SUBJECT_READ_SCHEMA,
         NativeReadSelector, PreparedTransition, RowTransition, RowTransitionInput,
         SCOPED_READ_RANGE_SCHEMA, TableTransition,
     },
@@ -43,6 +43,13 @@ use crate::{
 };
 
 const CODEC: &str = "store-native-claim-transition";
+
+/// Codec 4 may follow ordinary S1 progress of the same subject. A claim waits
+/// for its order while the subject keeps stepping, and no step can change the
+/// Pending task it takes. Retained codecs keep their exact-head requirement.
+pub(crate) fn allows_head_progress(reference: &ObjectRef) -> bool {
+    reference.codec.name == CODEC && reference.codec.major == 4
+}
 
 pub(crate) struct NativeClaimFacts {
     pub claim: NativeTaskClaim,
@@ -141,6 +148,11 @@ fn first_delegation(task: &TaskRecord) -> bool {
 }
 
 impl ClaimPlan {
+    fn read_selectors(&self, head: &SubjectBranchHead) -> [NativeReadSelector; 2] {
+        [NativeReadSelector::OriginalOperation { operation_id: native_claim_ids(&self.task).0 },
+            NativeReadSelector::DirectCompletionHead { agent_id: head.agent_id }]
+    }
+
     fn position(&self) -> String {
         format!(
             "task/{}/claim/{}",
@@ -271,8 +283,10 @@ fn unique_table<'a>(
 }
 
 impl ClaimTransition {
-    fn read_selectors(&self) -> [NativeReadSelector; 1] {
-        [NativeReadSelector::OriginalOperation { operation_id: native_claim_ids(&self.plan.task).0 }]
+    fn read_selectors(&self) -> Vec<NativeReadSelector> {
+        let mut selectors = self.plan.read_selectors(&self.rows.original_head).to_vec();
+        if self.rows.schema_version != NATIVE_DIRECT_COMPLETION_READ_SCHEMA { selectors.pop(); }
+        selectors
     }
 
     fn original(
@@ -283,7 +297,7 @@ impl ClaimTransition {
         expected: &impl Serialize,
     ) -> Result<(), ShenkoError> {
         let table = unique_table(&self.rows, name)?;
-        if !table.complete_read {
+        if !table.complete_read && table.read_selector.is_none() {
             return Err(invalid(format!("incomplete {name} dependency")));
         }
         let mut rows = table.before.rows.values().filter(|row| {
@@ -308,7 +322,8 @@ impl ClaimTransition {
         plan.validate(head)?;
         rows.validate_native_read_selectors(&self.read_selectors())?;
         let position = plan.position();
-        if !matches!(rows.schema_version, 1 | NATIVE_SUBJECT_READ_SCHEMA | NATIVE_OPERATION_READ_SCHEMA)
+        if !matches!(rows.schema_version, 1 | NATIVE_SUBJECT_READ_SCHEMA | NATIVE_OPERATION_READ_SCHEMA
+            | NATIVE_DIRECT_COMPLETION_READ_SCHEMA)
             || admission.schema_version != 1
             || rows.action_id != admission.action_id
             || rows.action_id
@@ -331,13 +346,13 @@ impl ClaimTransition {
             return Err(invalid("claim admission or invocation identity differs"));
         }
         self.original("subject_branch_heads", "agent_id", head.agent_id, head)?;
-        if matches!(rows.schema_version, NATIVE_SUBJECT_READ_SCHEMA | NATIVE_OPERATION_READ_SCHEMA) {
+        if rows.schema_version != 1 {
             crate::native_facts::validate_subject_read(rows, &plan.creator)?;
         } else {
             self.original("subject_steps", "step_id", plan.creator.step_id, &plan.creator)?;
         }
         let operations = unique_table(rows, "operations")?;
-        if rows.schema_version == NATIVE_OPERATION_READ_SCHEMA {
+        if matches!(rows.schema_version, NATIVE_OPERATION_READ_SCHEMA | NATIVE_DIRECT_COMPLETION_READ_SCHEMA) {
             if operations.complete_read || !operations.before.rows.is_empty() {
                 return Err(invalid("first claim original operation predicate is not absent"));
             }
@@ -826,7 +841,7 @@ impl Store {
             let (mut rows, ()) = self.capture_direct_native_transition(&tx, RowTransitionInput {
                 action_id, input_digest: input_digest.clone(), head,
             }, &plan.task, &plan.creator,
-                &[NativeReadSelector::OriginalOperation { operation_id: native_claim_ids(&plan.task).0 }],
+                &plan.read_selectors(head),
                 |commit, created_at| self.evaluate_claim(&tx, head, &plan, commit, created_at))?;
             // Only this independently validated direct-root action may reduce
             // its task read range. Generic RowTransition behavior is unchanged.
@@ -840,7 +855,7 @@ impl Store {
             let result_commit = transition.rows.result_commit;
             let bytes = serde_json::to_vec(&transition)?;
             if bytes.len() > MAX_IMAGE_BYTES { return Err(conflict("claim exceeds the 64 MiB admission budget")); }
-            let transition_ref = self.cas.seal_object(&bytes, "application/json", "commit-authority", CODEC, 3)?.object;
+            let transition_ref = self.cas.seal_object(&bytes, "application/json", "commit-authority", CODEC, 4)?.object;
             let payload_ref = self.cas.seal_object(&serde_json::to_vec(&serde_json::json!({
                 "schema_version":1,"kind":"store.control_admission","head":head,
                 "source_ledger_id":self.ledger.ledger_id(),"predecessor_ref":predecessor_ref,
@@ -869,8 +884,13 @@ impl Store {
         commit: CommitRef,
         created_at: DateTime<Utc>,
     ) -> Result<(Vec<UpdatedEntity>, ()), ShenkoError> {
-        if !same(&crate::store::read_subject(tx, head.agent_id)?.0, head)? {
-            return Err(conflict("subject changed before claim"));
+        let live = crate::store::read_subject(tx, head.agent_id)?.0;
+        if !same(&live, head)? {
+            // Nothing is reserved yet: the dispatcher reads its work again.
+            return Err(ShenkoError::ControlPreparationChanged {
+                subject_id: head.agent_id, record: ControlPreparationRecord::SubjectHead, record_id: head.agent_id,
+                expected_revision: head.record_revision.0, actual_revision: live.record_revision.0,
+            });
         }
         let task = crate::child::read_task(tx, plan.task.task_id)
             .map_err(|error| source_error(error, NativeErrorDomain::Claim))?
@@ -915,7 +935,7 @@ impl Store {
 
     fn read_claim_transition(&self, reference: &ObjectRef) -> Result<ClaimTransition, ShenkoError> {
         if reference.codec.name != CODEC
-            || !matches!(reference.codec.major, 1..=3)
+            || !matches!(reference.codec.major, 1..=4)
             || reference.codec.digest != Digest::blake3(CODEC.as_bytes())
             || reference.store_namespace != "commit-authority"
             || reference.media_type != "application/json"
@@ -929,6 +949,7 @@ impl Store {
         }
         let transition: ClaimTransition = serde_json::from_slice(&bytes).map_err(invalid)?;
         if transition.rows.schema_version != match reference.codec.major {
+            4 => NATIVE_DIRECT_COMPLETION_READ_SCHEMA,
             3 => NATIVE_OPERATION_READ_SCHEMA,
             2 => NATIVE_SUBJECT_READ_SCHEMA,
             _ => 1,
