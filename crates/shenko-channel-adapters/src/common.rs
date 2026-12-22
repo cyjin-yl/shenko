@@ -582,10 +582,16 @@ pub struct ReplyContext {
     pub at: DateTime<Utc>,
 }
 
+/// One inbound context and the number of its latest reply.
+struct ReplySlot {
+    context: ReplyContext,
+    last_reply: u32,
+}
+
 /// A bounded cache of the last inbound context per conversation.
 #[derive(Clone)]
 pub struct ReplyContextCache {
-    inner: Arc<parking_lot::Mutex<HashMap<String, ReplyContext>>>,
+    inner: Arc<parking_lot::Mutex<HashMap<String, ReplySlot>>>,
     capacity: usize,
     window: Duration,
 }
@@ -617,9 +623,9 @@ impl ReplyContextCache {
         }
         let mut guard = self.inner.lock();
         if guard.get(conversation).is_some_and(|current| {
-            current.at > context.at
+            current.context.at > context.at
                 || (replay
-                    && !(now - current.at)
+                    && !(now - current.context.at)
                         .to_std()
                         .is_ok_and(|age| age > self.window))
         }) {
@@ -630,18 +636,18 @@ impl ReplyContextCache {
 
     fn insert_locked(
         &self,
-        guard: &mut HashMap<String, ReplyContext>,
+        guard: &mut HashMap<String, ReplySlot>,
         conversation: &str,
         context: ReplyContext,
     ) {
         if conversation.is_empty() {
             return;
         }
-        guard.insert(conversation.to_string(), context);
+        guard.insert(conversation.to_string(), ReplySlot { context, last_reply: 0 });
         while guard.len() > self.capacity {
             let oldest = guard
                 .iter()
-                .min_by_key(|(_, context)| context.at)
+                .min_by_key(|(_, slot)| slot.context.at)
                 .map(|(key, _)| key.clone());
             match oldest {
                 Some(key) => {
@@ -655,12 +661,26 @@ impl ReplyContextCache {
     /// The remembered context of one conversation, if it is still fresh.
     pub fn get(&self, conversation: &str) -> Option<ReplyContext> {
         let mut guard = self.inner.lock();
-        let context = guard.get(conversation)?;
+        let context = &guard.get(conversation)?.context;
         if (Utc::now() - context.at).to_std().is_ok_and(|age| age > self.window) {
             guard.remove(conversation);
             return None;
         }
         Some(context.clone())
+    }
+
+    /// The fresh context of one conversation with a number for one new reply.
+    ///
+    /// The number is unique among the replies to one inbound message. It
+    /// follows the age of that message in seconds, so it also grows past the
+    /// numbers a process used before a restart.
+    pub(crate) fn next_reply(&self, conversation: &str) -> Option<(ReplyContext, u32)> {
+        let context = self.get(conversation)?;
+        let mut guard = self.inner.lock();
+        let slot = guard.get_mut(conversation)?;
+        let age = u32::try_from((Utc::now() - context.at).num_seconds()).unwrap_or(0);
+        slot.last_reply = (slot.last_reply + 1).max(age + 1);
+        Some((slot.context.clone(), slot.last_reply))
     }
 
     /// Forget every remembered context.

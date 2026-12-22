@@ -18,7 +18,6 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::client::OneBotEvent;
 use crate::spool::IngressSpool;
 
 /// Errors of the napcat-cli event source.
@@ -45,99 +44,131 @@ struct SeqEvent {
     event: serde_json::Value,
 }
 
+/// The wait between two polls of a healthy daemon.
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// The longest wait before an unreachable daemon is asked again.
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
 /// Polls a napcat-cli daemon and feeds the shared ingress spool.
 pub struct NapCatCliSource {
     base_url: String,
-    account: u64,
-    poll_interval: Duration,
 }
 
 impl NapCatCliSource {
-    /// A poller for the daemon at `base_url` serving `account`.
-    pub fn new(base_url: impl Into<String>, account: u64) -> Self {
-        Self {
-            base_url: base_url.into().trim_end_matches('/').to_string(),
-            account,
-            poll_interval: Duration::from_millis(500),
-        }
+    /// A poller for the daemon at `base_url`.
+    pub fn new(base_url: impl Into<String>) -> Self {
+        Self { base_url: base_url.into().trim_end_matches('/').to_string() }
     }
 
-    /// Run until `cancel` fires. Every event is spooled before it is forwarded,
-    /// so a crash between spool and forward loses nothing: the next pass
-    /// re-reads the same event and the spool dedup makes the repeat harmless.
+    /// Run until `cancel` fires. Events only enter the spool here; the spool's
+    /// delivery loop hands them to the subject, so an event that was stored
+    /// before a crash is still delivered. An unreachable daemon is asked again
+    /// until it answers, and `outage` hears of each outage once. The daemon may
+    /// have restarted its numbering, so the feed is then read from the start.
     pub async fn run(
         self,
         spool: Arc<IngressSpool>,
-        events: tokio::sync::mpsc::Sender<OneBotEvent>,
+        outage: impl Fn(&str),
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<(), CliSourceError> {
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|error| CliSourceError::Http(error.to_string()))?;
         // The cursor is process-local; the durable dedup lives in the spool.
         // A restart may re-ingest an already-spooled event, which the spool
         // collapses to the same row.
         let mut after: Option<i64> = None;
+        let mut wait = POLL_INTERVAL;
+        let mut unreachable = false;
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),
-                _ = tokio::time::sleep(self.poll_interval) => {}
+                _ = tokio::time::sleep(wait) => {}
             }
-            let mut url = format!("{}/events?limit=256", self.base_url);
-            if let Some(after) = after {
-                url.push_str(&format!("&after={after}"));
-            }
-            let response = client
-                .get(&url)
-                .send()
-                .await
-                .map_err(|error| CliSourceError::Http(error.to_string()))?;
-            if !response.status().is_success() {
-                return Err(CliSourceError::Http(format!(
-                    "napcat-cli answered {}",
-                    response.status()
-                )));
-            }
-            let page: EventPage = response
-                .json()
-                .await
-                .map_err(|error| CliSourceError::Shape(error.to_string()))?;
-            for item in page.events {
-                after = Some(item.seq);
-                let raw = item.event;
-                // Only OneBot message events enter the subject inbox; the
-                // spool keeps everything else as raw evidence either way.
-                let spooled = spool
-                    .ingest(raw.clone())
-                    .map_err(|error| CliSourceError::Spool(error.to_string()))?
-                    .event();
-                let Some(spooled) = spooled else {
-                    // Duplicate of an event the WS path already spooled, or a
-                    // connectivity frame that is not a subject message at all.
+            let page = tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                page = self.page(&client, after) => page,
+            };
+            let page = match page {
+                Ok(page) => page,
+                Err(CliSourceError::Http(error)) => {
+                    wait = (wait * 2).min(MAX_BACKOFF);
+                    after = None;
+                    if !std::mem::replace(&mut unreachable, true) {
+                        outage(&error);
+                    }
+                    tracing::warn!(err=%error, retry_in=?wait, "napcat-cli unreachable");
                     continue;
-                };
-                let event = OneBotEvent {
-                    ingress_id: Some(spooled.spool_id),
-                    post_type: raw
-                        .get("post_type")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or("message")
-                        .to_string(),
-                    time: raw
-                        .get("time")
-                        .and_then(|value| value.as_i64())
-                        .or_else(|| {
-                            raw.get("time")
-                                .and_then(|value| value.as_u64())
-                                .and_then(|seconds| i64::try_from(seconds).ok())
-                        }),
-                    self_id: Some(self.account),
-                    data: raw,
-                };
-                if events.send(event).await.is_err() {
-                    // The admission loop is gone; spooled events stay pending
-                    // and are re-driven by the acknowledgement mirror.
-                    return Ok(());
                 }
+                Err(error) => return Err(error),
+            };
+            wait = POLL_INTERVAL;
+            if std::mem::take(&mut unreachable) {
+                tracing::info!("napcat-cli answers again");
+            }
+            for item in page.events {
+                spool
+                    .ingest(item.event)
+                    .map_err(|error| CliSourceError::Spool(error.to_string()))?;
+                after = Some(item.seq);
             }
         }
+    }
+
+    async fn page(
+        &self,
+        client: &reqwest::Client,
+        after: Option<i64>,
+    ) -> Result<EventPage, CliSourceError> {
+        let mut url = format!("{}/events?limit=256", self.base_url);
+        if let Some(after) = after {
+            url.push_str(&format!("&after={after}"));
+        }
+        let http = |error: reqwest::Error| CliSourceError::Http(error.without_url().to_string());
+        let response = client.get(&url).send().await.map_err(http)?;
+        if !response.status().is_success() {
+            return Err(CliSourceError::Http(format!("napcat-cli answered {}", response.status())));
+        }
+        let body = response.bytes().await.map_err(http)?;
+        serde_json::from_slice(&body).map_err(|error| CliSourceError::Shape(error.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn an_unavailable_daemon_is_asked_again_and_its_event_is_stored() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let spool = Arc::new(IngressSpool::new(9));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let outages = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let heard = Arc::clone(&outages);
+        let source = tokio::spawn(NapCatCliSource::new(url).run(
+            Arc::clone(&spool),
+            move |_| { heard.fetch_add(1, std::sync::atomic::Ordering::SeqCst); },
+            cancel.clone(),
+        ));
+        let page = r#"{"events":[{"seq":5,"event":{"post_type":"message","message_type":"private","user_id":8,"message_id":1,"raw_message":"hi"}}]}"#;
+        for (status, body, after) in [(503, "", false), (503, "", false), (200, page, false), (200, r#"{"events":[]}"#, true)] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let read = socket.read(&mut request).await.unwrap();
+            assert_eq!(String::from_utf8_lossy(&request[..read]).contains("after=5"), after);
+            let answer = format!(
+                "HTTP/1.1 {status} Mock\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(answer.as_bytes()).await.unwrap();
+        }
+        assert_eq!(spool.pending_after(0, 8).unwrap().len(), 1);
+        assert_eq!(outages.load(std::sync::atomic::Ordering::SeqCst), 1);
+        cancel.cancel();
+        source.await.unwrap().unwrap();
     }
 }

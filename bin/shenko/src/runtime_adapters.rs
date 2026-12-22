@@ -166,8 +166,8 @@ pub(super) async fn install(
 /// Deliver one plugin-owned durable ingress ledger into the subject.
 ///
 /// The loop admits what the ledger holds and acknowledges a row only after
-/// the subject's disposition commit. If it stops, the failure is journaled
-/// and the events stay pending in the ledger for the next runtime.
+/// the subject's disposition commit. After a failure it starts again from the
+/// first pending row; a new failure is journaled once.
 pub(super) fn spawn_ledger_delivery(
     ledger: shenko_channel_adapters::SharedAdapterIngress,
     registry: shenko_types::channel::ChannelRegistry,
@@ -179,18 +179,36 @@ pub(super) fn spawn_ledger_delivery(
     let delivery_store = Arc::clone(store);
     let failure_store = Arc::clone(store);
     tokio::spawn(async move {
-        if let Err(error) =
-            run_adapter_ingress(ledger, registry, delivery_store, agent_id, inbox_tx, cancel).await
-        {
-            journal_channel_error(
-                &failure_store,
-                agent_id,
-                "channel_ingress_admission_failed",
-                "shenko::channel_admission",
-                error.to_string(),
-                serde_json::json!({}),
-            );
-            tracing::error!(err=%error, "adapter ingress delivery stopped; events stay pending");
+        const MAX_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+        let mut retry = std::time::Duration::from_secs(1);
+        let mut journaled = None;
+        loop {
+            let started = std::time::Instant::now();
+            let Err(error) = run_adapter_ingress(
+                Arc::clone(&ledger), registry.clone(), Arc::clone(&delivery_store),
+                agent_id, inbox_tx.clone(), cancel.clone(),
+            ).await else { return };
+            if started.elapsed() > MAX_RETRY {
+                retry = std::time::Duration::from_secs(1);
+            }
+            let error = error.to_string();
+            tracing::error!(err=%error, retry_in=?retry, "adapter ingress delivery failed; events stay pending");
+            if journaled.as_ref() != Some(&error) {
+                journal_channel_error(
+                    &failure_store,
+                    agent_id,
+                    "channel_ingress_admission_failed",
+                    "shenko::channel_admission",
+                    error.clone(),
+                    serde_json::json!({}),
+                );
+                journaled = Some(error);
+            }
+            tokio::select! { biased;
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(retry) => {}
+            }
+            retry = (retry * 2).min(MAX_RETRY);
         }
     });
 }

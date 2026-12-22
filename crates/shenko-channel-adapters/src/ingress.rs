@@ -107,7 +107,6 @@ pub struct AdapterIngress {
     backend: Mutex<Backend>,
     channel: String,
     account: String,
-    persistent: bool,
     path: Option<std::path::PathBuf>,
 }
 
@@ -116,7 +115,7 @@ impl std::fmt::Debug for AdapterIngress {
         f.debug_struct("AdapterIngress")
             .field("channel", &self.channel)
             .field("account", &self.account)
-            .field("persistent", &self.persistent)
+            .field("persistent", &self.is_persistent())
             .field("path", &self.path)
             .finish()
     }
@@ -136,20 +135,63 @@ impl AdapterIngress {
         if path.as_os_str().is_empty() || path == Path::new(":memory:") {
             return Err("adapter ingress ledger needs a local file path".to_string());
         }
-        let connection = Connection::open_with_flags(
+        let connection = Self::connect(
             &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
-        )
-        .map_err(|error| format!("open adapter ingress ledger failed: {error}"))?;
-        let mut ledger = Self::initialize(connection, channel, account, true)?;
-        ledger.path = Some(path);
-        Ok(ledger)
+        )?;
+        Ok(Self::with_connection(
+            Self::initialize(connection, channel, account, true)?,
+            channel,
+            account,
+            Some(path),
+        ))
     }
 
     /// A ledger that lives only in memory. Reception is then not durable, so
     /// only tests and throwaway embedders may use it.
     pub fn in_memory(channel: &str, account: &str) -> Result<Self, String> {
-        Self::initialize(Connection::open_in_memory().map_err(sql)?, channel, account, false)
+        let connection = Connection::open_in_memory().map_err(sql)?;
+        Ok(Self::with_connection(
+            Self::initialize(connection, channel, account, false)?,
+            channel,
+            account,
+            None,
+        ))
+    }
+
+    fn connect(path: &Path, flags: OpenFlags) -> Result<Connection, String> {
+        Connection::open_with_flags(path, flags)
+            .map_err(|error| format!("open adapter ingress ledger failed: {error}"))
+    }
+
+    fn with_connection(
+        connection: Connection,
+        channel: &str,
+        account: &str,
+        path: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            backend: Mutex::new(Backend { connection, failed: false }),
+            channel: channel.to_string(),
+            account: account.to_string(),
+            path,
+        }
+    }
+
+    /// The usable connection. After an ambiguous write the file is opened
+    /// again, so the caller reads what was really committed.
+    fn backend(&self) -> Result<parking_lot::MutexGuard<'_, Backend>, String> {
+        let mut backend = self.backend.lock();
+        if backend.failed {
+            let path = self
+                .path
+                .as_deref()
+                .ok_or("in-memory adapter ingress ledger failed and cannot be reopened")?;
+            let connection = Self::connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            backend.connection = Self::initialize(connection, &self.channel, &self.account, true)?;
+            backend.failed = false;
+        }
+        Ok(backend)
     }
 
     fn initialize(
@@ -157,7 +199,7 @@ impl AdapterIngress {
         channel: &str,
         account: &str,
         persistent: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<Connection, String> {
         if channel.is_empty() || account.is_empty() {
             return Err("adapter ingress ledger needs a channel and an account".to_string());
         }
@@ -261,16 +303,7 @@ impl AdapterIngress {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(sql)?;
         tx.commit().map_err(sql)?;
-        Ok(Self {
-            backend: Mutex::new(Backend {
-                connection,
-                failed: false,
-            }),
-            channel: channel.to_string(),
-            account: account.to_string(),
-            persistent,
-            path: None,
-        })
+        Ok(connection)
     }
 
     /// The channel id this ledger belongs to.
@@ -285,7 +318,7 @@ impl AdapterIngress {
 
     /// Whether the ledger is a real file (durable) rather than in memory.
     pub fn is_persistent(&self) -> bool {
-        self.persistent
+        self.path.is_some()
     }
 
     /// The file this ledger was opened from, when it is persistent.
@@ -294,24 +327,17 @@ impl AdapterIngress {
     }
 
     /// Run one write in an immediate transaction. After an ambiguous SQLite
-    /// failure the handle is closed: only a reopen may read back the outcome.
+    /// failure the next call reopens the file and reads back the outcome.
     fn mutate<T>(
         &self,
         operation: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
-        let mut backend = self.backend.lock();
-        if backend.failed {
-            return Err(
-                "adapter ingress ledger handle is invalid; reopen to read back the outcome"
-                    .to_string(),
-            );
-        }
+        let mut backend = self.backend()?;
         // Only an AMBIGUOUS write outcome closes the handle: a transaction
         // that could not be opened, or a commit whose outcome is unknown.
         // A refusal is a fact about the caller's request (an unknown id, a
         // duplicate) — the transaction rolls back, nothing was written, and
-        // the ledger stays usable. Closing the handle on a refusal would
-        // turn one bad id into a dead installation.
+        // the ledger stays usable.
         let mut ambiguous = false;
         let output = (|| {
             let tx = match backend
@@ -425,13 +451,7 @@ impl AdapterIngress {
     /// `after` is a scan watermark owned by the caller, not an
     /// acknowledgement; resetting it to zero simply re-reads the same page.
     pub fn unacked(&self, after: u64, max: usize) -> Result<Vec<StoredAdapterEvent>, String> {
-        let connection = self.backend.lock();
-        if connection.failed {
-            return Err(
-                "adapter ingress ledger handle is invalid; reopen to read back the outcome"
-                    .to_string(),
-            );
-        }
+        let connection = self.backend()?;
         let mut statement = connection
             .connection
             .prepare(
@@ -573,10 +593,7 @@ impl AdapterIngress {
     pub(crate) fn conflicting_reply_kind(
         &self, id: &str, kind: &str, requires_room: bool,
     ) -> Result<Option<String>, String> {
-        let backend = self.backend.lock();
-        if backend.failed {
-            return Err("adapter ingress ledger unavailable for audience validation".into());
-        }
+        let backend = self.backend()?;
         // Two index seeks avoid scanning the entire history of a busy group
         // on every successful send (a single <> would scan all its messages).
         backend.connection.prepare_cached(
@@ -606,12 +623,7 @@ impl AdapterIngress {
         message_id: &str,
         matches: impl Fn(&StoredAdapterEvent) -> bool,
     ) -> Result<Option<ChannelEnvelope>, String> {
-        let backend = self.backend.lock();
-        if backend.failed {
-            return Err(
-                "adapter ingress ledger handle is invalid; reopen to read back the outcome".into(),
-            );
-        }
+        let backend = self.backend()?;
         let mut statement = backend
             .connection
             .prepare_cached(
@@ -637,13 +649,7 @@ impl AdapterIngress {
 
     /// One event, by identity.
     pub fn event(&self, event_id: EntityId) -> Result<Option<StoredAdapterEvent>, String> {
-        let connection = self.backend.lock();
-        if connection.failed {
-            return Err(
-                "adapter ingress ledger handle is invalid; reopen to read back the outcome"
-                    .to_string(),
-            );
-        }
+        let connection = self.backend()?;
         // The delivery and the disposition live in their own columns, so a
         // read has to merge them back into the stored body — the same merge
         // `unacked` does. Reading the body alone would report a delivered
@@ -672,13 +678,7 @@ impl AdapterIngress {
 
     /// How many events are still waiting for a disposition commit.
     pub fn pending_count(&self) -> Result<u64, String> {
-        let connection = self.backend.lock();
-        if connection.failed {
-            return Err(
-                "adapter ingress ledger handle is invalid; reopen to read back the outcome"
-                    .to_string(),
-            );
-        }
+        let connection = self.backend()?;
         let count: i64 = connection
             .connection
             .query_row(
@@ -694,13 +694,7 @@ impl AdapterIngress {
 
     /// The highest ledger sequence, or zero when empty.
     pub fn last_seq(&self) -> Result<u64, String> {
-        let connection = self.backend.lock();
-        if connection.failed {
-            return Err(
-                "adapter ingress ledger handle is invalid; reopen to read back the outcome"
-                    .to_string(),
-            );
-        }
+        let connection = self.backend()?;
         let seq: Option<i64> = connection
             .connection
             .query_row("SELECT max(seq) FROM adapter_ingress", [], |row| row.get(0))
@@ -835,6 +829,25 @@ mod tests {
         let stored = ledger.event(recorded.event_id()).unwrap().unwrap();
         assert!(stored.delivered_at.is_some());
         assert_eq!(stored.disposition_ref.as_deref(), Some("disposition"));
+    }
+
+    /// An unknown commit outcome does not end reception: the next call reopens
+    /// the file, and a replay of the same event finds the stored row.
+    #[test]
+    fn an_ambiguous_write_reopens_the_ledger_and_keeps_one_event() {
+        let dir = scratch();
+        let ledger =
+            AdapterIngress::open(dir.join("ingress.sqlite"), "feishu", "feishu:app").unwrap();
+        let envelope = envelope("feishu", "feishu:app", "om_1");
+        let first = ledger.record("feishu", &envelope, &json!({})).unwrap();
+        ledger.backend.lock().failed = true;
+        let replay = ledger.record("feishu", &envelope, &json!({})).unwrap();
+        assert!(!replay.is_new());
+        assert_eq!(replay.seq(), first.seq());
+        ledger.backend.lock().failed = true;
+        assert_eq!(ledger.unacked(0, 16).unwrap().len(), 1);
+        drop(ledger);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// An event with no platform message id has no replay-stable identity, so
