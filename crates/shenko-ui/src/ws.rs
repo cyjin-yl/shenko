@@ -566,9 +566,13 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
     }
 
     let mut identity_revision: Option<u64> = None;
-    let mut committed_cursor = (0u64, None);
-    let mut committed_history = std::collections::VecDeque::new();
-    let mut committed_caught_up = false;
+    let mut committed = CommittedLane {
+        cursor: (0, None),
+        history: std::collections::VecDeque::new(),
+        caught_up: false,
+        poll_at: tokio::time::Instant::now(),
+        page: None,
+    };
     // Newest committed output observed by this connection. A later
     // `client_hello` re-degrades its documents for the renegotiated surface,
     // so a richer client is not left holding the baseline fallback.
@@ -591,7 +595,6 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
     // The receivers below are rebuilt on every loop wakeup. Their idle poll
     // deadlines live here, so a wakeup from another branch does not re-run
     // the ledger reads before the poll interval has passed.
-    let mut committed_poll_at = tokio::time::Instant::now();
     let mut stream_poll_at = tokio::time::Instant::now();
     loop {
         tokio::select! {
@@ -611,7 +614,7 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
                     Err(_) => break,
                 }
             }
-            out = recv_committed(&state, &mut committed_cursor, &mut committed_history, &mut committed_caught_up, &mut committed_poll_at, &mut outbox_rx) => {
+            out = recv_committed(&state, &mut committed, &mut outbox_rx) => {
                 match out {
                     Some((out, replayed)) => {
                         active_stream_messages.retain(|origin| origin.message != out.step_id);
@@ -931,12 +934,21 @@ async fn recv_outbox(rx: &mut Option<broadcast::Receiver<OutboxMessage>>) -> Opt
     }
 }
 
+/// One connection's position in the committed timeline.
+struct CommittedLane {
+    cursor: (u64, Option<EntityId>),
+    history: std::collections::VecDeque<OutboxMessage>,
+    caught_up: bool,
+    poll_at: tokio::time::Instant,
+    /// The receiver future is dropped whenever another branch of the socket
+    /// loop is ready. The running read is kept, so frequent stream chunks
+    /// can neither starve it nor start it again.
+    page: Option<tokio::task::JoinHandle<anyhow::Result<Vec<OutboxMessage>>>>,
+}
+
 async fn recv_committed(
     state: &WsState,
-    cursor: &mut (u64, Option<EntityId>),
-    history: &mut std::collections::VecDeque<OutboxMessage>,
-    caught_up: &mut bool,
-    poll_at: &mut tokio::time::Instant,
+    lane: &mut CommittedLane,
     wake: &mut Option<broadcast::Receiver<OutboxMessage>>,
 ) -> Option<(OutboxMessage, bool)> {
     let Some(store) = &state.store else {
@@ -947,21 +959,35 @@ async fn recv_committed(
         return std::future::pending().await;
     };
     loop {
-        if let Some(out) = history.pop_front() {
-            *cursor = (out.replay_seq, Some(out.step_id));
-            return Some((out, !*caught_up));
+        if let Some(out) = lane.history.pop_front() {
+            lane.cursor = (out.replay_seq, Some(out.step_id));
+            return Some((out, !lane.caught_up));
         }
-        tokio::time::sleep_until(*poll_at).await;
-        match shenko_subject::outbox::committed_after(store, subject_id, cursor.0, cursor.1, 64) {
-            Ok(messages) => history.extend(messages),
+        // The outbox only shortens the wait: a step imported from another Node
+        // is committed without one, so the ledger is also read at the deadline.
+        if lane.page.is_none() && tokio::time::Instant::now() < lane.poll_at {
+            tokio::select! {
+                _ = recv_wake(wake) => {}
+                _ = tokio::time::sleep_until(lane.poll_at) => {}
+            }
+        }
+        let page = lane.page.get_or_insert_with(|| {
+            let (reader, (seq, step)) = (std::sync::Arc::clone(store), lane.cursor);
+            tokio::task::spawn_blocking(move ||
+                shenko_subject::outbox::committed_after(&reader, subject_id, seq, step, 64))
+        });
+        let read = page.await.map_err(anyhow::Error::from).and_then(|page| page);
+        lane.page = None;
+        match read {
+            Ok(messages) => lane.history.extend(messages),
             Err(e) => {
                 tracing::error!(err=%e,"committed timeline read failed; no guessed replay");
                 return None;
             }
         }
-        if history.is_empty() {
-            *caught_up = true;
-            *poll_at = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
+        if lane.history.is_empty() {
+            lane.caught_up = true;
+            lane.poll_at = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         }
     }
 }
@@ -1008,14 +1034,13 @@ async fn recv_stream(
 }
 
 /// One broadcast wake. `None` = channel closed; `Some(())` = message or lag,
-/// in both cases the durable cursor re-read is the source of truth.
-async fn recv_wake(rx: &mut Option<broadcast::Receiver<crate::stream::StreamChunkDto>>) -> Option<()> {
-    match rx {
-        Some(rx) => match rx.recv().await {
-            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => Some(()),
-            Err(broadcast::error::RecvError::Closed) => None,
-        },
-        None => std::future::pending().await,
+/// in both cases the durable cursor re-read is the source of truth. A closed
+/// channel is dropped, so later waits last until their own deadline.
+async fn recv_wake<T: Clone>(rx: &mut Option<broadcast::Receiver<T>>) -> Option<()> {
+    let Some(receiver) = rx else { return std::future::pending().await };
+    match receiver.recv().await {
+        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => Some(()),
+        Err(broadcast::error::RecvError::Closed) => { *rx = None; None }
     }
 }
 

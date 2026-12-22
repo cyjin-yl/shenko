@@ -816,11 +816,12 @@ impl Store {
                          AND cl.ledger_id=json_extract(s.data,'$.commit_ref.ledger_id') LIMIT 1), \
                         s.updated_commit_seq, s.step_id \
                      FROM subject_steps s \
-                     WHERE s.branch_id=?1 \
-                     ORDER BY s.updated_commit_seq DESC, s.step_no DESC, s.step_id DESC",
+                     WHERE s.branch_id=?1 AND (s.state<>'committed' OR s.step_no<=?2) \
+                     ORDER BY s.updated_commit_seq DESC, s.step_no DESC, s.step_id DESC LIMIT ?3",
                 )?;
+                let bound = segment.max_step_no.map_or(Ok(i64::MAX), i64::try_from)?;
                 let step_rows = stmt
-                    .query_map([segment.branch_id.to_string()], |r| {
+                    .query_map(rusqlite::params![segment.branch_id.to_string(), bound, i64::try_from(limit)?], |r| {
                         Ok((
                             (
                                 r.get::<_, String>(0)?,
@@ -833,18 +834,11 @@ impl Store {
                             r.get::<_, i64>(6)?,
                             r.get::<_, String>(7)?,
                             segment.cumulative_step_offset,
-                            segment.max_step_no,
                         ))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                for (row, commit_seq, step_id, offset, max_step) in step_rows {
+                for (row, commit_seq, step_id, offset) in step_rows {
                     let step_no = u64::try_from(row.1.max(0)).unwrap_or(0);
-                    if let Some(bound) = max_step
-                        && row.2 == "committed"
-                        && step_no > bound
-                    {
-                        continue;
-                    }
                     collected.push(RecentStepRow { commit_seq, number: offset.saturating_add(step_no), id: step_id, data: row, offset });
                 }
             }
