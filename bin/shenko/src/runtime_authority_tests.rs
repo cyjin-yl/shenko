@@ -967,7 +967,13 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
         let mut gate = crate::runtime_subject::ModelGate::new(health.clone(), runtime_id);
         let mut state = crate::runtime_lifecycle::RuntimeState::default();
         let replica_stop = CancellationToken::new();
-        let observer = crate::node_sync::open_node(&fixture.0, &successor)?;
+        let mut observer = crate::node_sync::open_node(&fixture.0, &successor)?;
+        // The loop observes the Store for a peer. This one never answers, which
+        // is irrelevant here: the report is published before the exchange.
+        observer.register_sync_peer(&shenko_node::SyncPeer {
+            node_id: EntityId::new(), ssh_target: "127.0.0.1".into(), remote_binary: "/nonexistent/shenko".into(),
+            remote_data_dir: fixture.0.join("peer"), workspaces: Vec::new(), remote_workspace_root: None,
+        })?;
         let generation = observer.cognition_report()?.map_or(0, |report| report.generation);
         crate::runtime_consumers::RuntimeConsumers::start_replication(&mut state,
             &successor, &fixture.0, &global.cancel,

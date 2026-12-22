@@ -1689,6 +1689,18 @@ fn push_all(
 ) -> Result<Value> {
     let cancel = &pass.cancel;
     let mut node = pass.effect(|| open_node(data_dir, store))?;
+    let peers = node.sync_peers()?;
+    // The report's fingerprint covers the whole object closure, so producing it
+    // re-reads and re-hashes every retained object. Only a peer reads it, and a
+    // runtime tick without one would repeat that work forever for nobody: a
+    // live installation with no peer and ~2 million objects had one pass open
+    // for 22 minutes until the OOM killer ended the process. The stored report stays
+    // what it is, an older observation with its own watermark. `sync status`,
+    // `sync push`, reconcile and rejoin still observe the Store on demand, and
+    // the first tick after `sync enroll` does too.
+    if peers.is_empty() && pass.is_runtime_tick() {
+        return Ok(json!({"no_peers_unprotected":true,"peers":[],"global_strong_consistency":false,"zero_loss":false}));
+    }
     // The runtime replication path bounds every closure traversal: the stop
     // cancellation makes a pass interruptible at object boundaries and the
     // wall-clock budget caps a runaway one. The gate is created per pass but
@@ -1700,9 +1712,10 @@ fn push_all(
             .with_order_fence(&pass.effect)
     });
     let gate = owned_gate.as_ref();
-    // The runtime producer: this loop is what `shenko start` runs every tick
-    // and what `shenko sync push` runs on demand, so the report a peer reads is
-    // always one this installation actually computed from its Store.
+    // The runtime producer: this is what `shenko start` runs every tick once a
+    // peer is enrolled and what `shenko sync push` runs on demand, so the report
+    // a peer reads is always one this installation actually computed from its
+    // Store.
     // A publication failure is reported, never silently replaced by an older
     // report: a peer then keeps reading the last real observation it has. An
     // unchanged snapshot publishes nothing new (dedup), so a steady tick
@@ -1713,7 +1726,6 @@ fn push_all(
     if let Err(error) = &cognition {
         tracing::warn!(error=%error, "cognition report not published; peers keep the last real report");
     }
-    let peers = node.sync_peers()?;
     if peers.is_empty() {
         let mut status = json!({"no_peers_unprotected":true,"peers":[],"global_strong_consistency":false,"zero_loss":false});
         report_cognition_publication(&mut status, &cognition);
