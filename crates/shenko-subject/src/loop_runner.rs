@@ -31,7 +31,7 @@ use shenko_types::object::{Digest, ObjectRef};
 use shenko_types::output::OutputAction;
 use shenko_types::subject::{
     AttentionPolicy, DelegationIntent, DialogueIntent, Disposition,
-    EventDisposition, InferenceRetryFact, MemoryIntent, MemoryIntentKind, PendingObligation,
+    EventDisposition, InferenceRetryFact, refusal_is_about_input, refusal_needs_repair, MemoryIntent, MemoryIntentKind, PendingObligation,
     PolicyIntent, PolicyKind, SemanticWait, SemanticWaitReceipt, SemanticWaitOutcome,
     StepDecision, SubjectBranchHead, SubjectRetryEvidence, SubjectStep, SubjectMode,
     SubjectStepState,
@@ -877,6 +877,7 @@ enum RetryDecision {
 fn retry_continuation(
     state: &mut SubjectLoopState,
     seal_at_entry: Option<&ObjectRef>,
+    just_executed: bool,
 ) -> Result<RetryDecision, ShenkoError> {
     let (head, step) = state.store.load_subject(state.agent_id)?;
     if step.state != SubjectStepState::RetryPending
@@ -896,6 +897,11 @@ fn retry_continuation(
     if step.active_attempt_id.is_some() || !evidence.valid_for_pending(step.active_request_id) {
         return Ok(RetryDecision::Stopped(ShenkoError::conflict("retry evidence differs from the active request")));
     }
+    // The supervisor waits for the binding to change or for its own backoff;
+    // this loop would only repeat the refusal.
+    if just_executed && evidence.awaits_repair() {
+        return Ok(RetryDecision::Stopped(ShenkoError::conflict("provider refused the credential or the route; waiting for a repair")));
+    }
     let mut step = step;
     let lost = matches!(evidence.fact, InferenceRetryFact::DispatchLost { .. });
     if lost || evidence.reconciled(step.active_request_id) {
@@ -908,13 +914,15 @@ fn retry_continuation(
             .map_err(|error| ShenkoError::storage(format!("{error:#}")))?;
         // A confirmed rejection is verified against the active sealed receipt
         // before any re-dispatch, on the lost and the reconciled path alike:
-        // a 400 receipt can land during the reconciliation transaction, after
+        // an input refusal can land during the reconciliation transaction, after
         // the first read missed it, and a stale dispatch of the same payload
         // would re-enter the rejected endpoint.
         if attempt.latest_terminal().is_some_and(|terminal|
-            terminal.outcome.pointer("/status/rejected/http_status").and_then(|v| v.as_u64()) == Some(400))
+            terminal.outcome.pointer("/status/rejected/http_status").and_then(|v| v.as_u64())
+                            .and_then(|status| u16::try_from(status).ok())
+                            .is_some_and(shenko_types::subject::refusal_is_about_input))
             && !receipt.as_ref().is_some_and(|result|
-                matches!(result.status, shenko_broker::request::InferenceStatus::Rejected { http_status: 400 })
+                matches!(result.status, shenko_broker::request::InferenceStatus::Rejected { http_status } if refusal_is_about_input(http_status))
                     && result.termination.kind == shenko_broker::request::TerminationKind::TransportRejected)
         {
             return Ok(RetryDecision::Stopped(ShenkoError::conflict("rejection lacks a matching sealed terminal receipt")));
@@ -929,7 +937,7 @@ fn retry_continuation(
                 state.head = head;
                 return Ok(RetryDecision::Continue(Some((std::time::Duration::ZERO, 1))));
             }
-            if matches!(result.status, shenko_broker::request::InferenceStatus::Rejected { http_status: 400 }) {
+            if matches!(result.status, shenko_broker::request::InferenceStatus::Rejected { http_status } if refusal_is_about_input(http_status)) {
                 let binding = input.provider_binding.as_ref().ok_or_else(|| ShenkoError::conflict("missing rejected binding"))?;
                 if result.termination.kind != shenko_broker::request::TerminationKind::TransportRejected
                     || !result.effective.matches_seal(binding, &input.payload)
@@ -1645,7 +1653,7 @@ async fn run_subject_loop_owned(
         };
         // 活动步骤可以在恢复时读回原终局，或自行核对后开启新推理。
         if state.step.state == SubjectStepState::RetryPending {
-            match retry_continuation(&mut state, None) {
+            match retry_continuation(&mut state, None, false) {
                 // Selection was closed when this iteration drained the inbox.
                 // Start it again so interactive arrivals join the reopened page.
                 Ok(RetryDecision::Continue(_)) if state.step.state == SubjectStepState::Planned => continue,
@@ -1668,7 +1676,7 @@ async fn run_subject_loop_owned(
         // unique successor/head stay untouched. Any other failure (unknown
         // outcome, refused provider, unreadable state) still stops the loop
         // for reconciliation, and no new successor is invented here.
-        let retry = match retry_continuation(&mut state, retry_seal_at_entry.as_ref()) {
+        let retry = match retry_continuation(&mut state, retry_seal_at_entry.as_ref(), true) {
             Ok(retry) => retry,
             Err(unreadable) => {
                 journal_retry_settlement(
@@ -4292,19 +4300,24 @@ fn admit_model_result(
                 "provider rejection persisted; same frozen request may resume",
             ));
         }
-        InferenceStatus::Rejected { http_status: 400 } => {
+        InferenceStatus::Rejected { http_status } if refusal_is_about_input(http_status) => {
             record_retry(
                 state,
                 InferenceRetryFact::DispatchLost {
-                    reason: "provider rejected request with HTTP 400; reconcile after fixing provider/context limits".into(),
+                    reason: format!("provider rejected request with HTTP {http_status}; reconcile after fixing provider/context limits"),
                 },
             )?;
             return Err(ShenkoError::Protocol(shenko_types::error::ProtocolError::new(
                 "PROVIDER_REJECTED", shenko_types::error::ErrorScope::Request,
                 shenko_types::error::RetryStrategy::NewRevision,
-            ).with_details(serde_json::json!({"http_status": 400}))));
+            ).with_details(serde_json::json!({"http_status": http_status}))));
         }
         InferenceStatus::Rejected { http_status } => {
+            // Without a retry fact this receipt would answer every later
+            // resume, even after the credential or the route was repaired.
+            if refusal_needs_repair(http_status) {
+                record_retry(state, InferenceRetryFact::ProviderRejected { http_status })?;
+            }
             return Err(ShenkoError::Protocol(shenko_types::error::ProtocolError::new(
                 "PROVIDER_REJECTED", shenko_types::error::ErrorScope::Request,
                 shenko_types::error::RetryStrategy::NewRevision,
