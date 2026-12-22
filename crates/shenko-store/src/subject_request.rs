@@ -44,6 +44,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_subject_rejected_correction
 pub enum InferenceReselection {
     Interrupted(&'static str),
     RejectedCorrection,
+    /// The provider refused this input on a route that did not change.
+    RejectedInput,
     /// The sealed input can no longer be sent under the installed hooks.
     HookGraphChanged,
 }
@@ -56,6 +58,9 @@ pub struct RejectedInputConstraint {
     pub input_limit: u32,
     #[serde(default)]
     pub input_plan_ref: Option<ObjectRef>,
+    /// The limit is a target: an input that cannot get smaller is still sent.
+    #[serde(default)]
+    pub best_effort: bool,
 }
 
 pub(crate) fn step_has_effects(tx: &rusqlite::Transaction<'_>, step_id: EntityId) -> Result<bool, ShenkoError> {
@@ -514,13 +519,24 @@ impl Store {
                 InferenceReselection::HookGraphChanged if !rejected || reconciled(&current)? =>
                     ("the hook graph changed before the send", "SubjectInferenceReselection", None),
                 InferenceReselection::Interrupted(reason) if !rejected => (reason, "SubjectInferenceReselection", None),
-                InferenceReselection::RejectedCorrection if rejected && current.state == SubjectStepState::RetryPending
+                InferenceReselection::RejectedCorrection | InferenceReselection::RejectedInput if rejected && current.state == SubjectStepState::RetryPending
                     && active.is_some_and(|a| a.state == SubjectRequestState::Terminal)
                     && terminal.is_some_and(|t| t.result_ref.is_some() && t.outcome["termination"]["kind"] == "transport_rejected") => {
                     if step_has_effects(&tx, current.step_id)? {
                         return Err(ShenkoError::conflict("rejected step already has effects"));
                     }
-                    ("provider rejected pinned correction", "SubjectContextReselection", Some(self.rejected_correction_limit(&current)?))
+                    // A position keeps its first limit; a later selection adds none.
+                    let limited: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM subject_steps
+                        WHERE branch_id=?1 AND step_no=?2 AND state='retired'
+                        AND json_extract(data,'$.retry_reason_ref.codec.name')='SubjectContextReselection')",
+                        params![current.branch_id.0.to_string(), current.step_no], |row| row.get(0)).map_err(storage_error)?;
+                    match cause {
+                        InferenceReselection::RejectedInput if limited =>
+                            ("new input joined a refused one", "SubjectInferenceReselection", None),
+                        InferenceReselection::RejectedInput =>
+                            ("provider rejected the input", "SubjectContextReselection", Some(self.rejected_input_target(&current)?)),
+                        _ => ("provider rejected pinned correction", "SubjectContextReselection", Some(self.rejected_correction_limit(&current)?)),
+                    }
                 }
                 _ => return Err(ShenkoError::conflict("inference reselection differs from terminal evidence")),
             };
@@ -541,6 +557,9 @@ impl Store {
                 "prior_retry_reason_ref":current.retry_reason_ref,
                 "requests":attempts.iter().map(|a| (a.request_id,a.attempt_id,&a.terminal,&a.resolved_terminal)).collect::<Vec<_>>()});
             if let Some(limit) = limit { evidence["input_limit"] = limit.into(); }
+            if limit.is_some() && matches!(cause, InferenceReselection::RejectedInput) { evidence["best_effort"] = true.into(); }
+            evidence["inbox_mark"] = tx.query_row("SELECT COALESCE(MAX(rowid),0) FROM inbox_events", [],
+                |row| row.get::<_, i64>(0)).map_err(storage_error)?.into();
             retired.retry_reason_ref = Some(self.cas.seal_object(&serde_json::to_vec(&evidence)?,
                 "application/json", "inference_recovery", codec, 1)?.object);
             self.requeue_rejected_inputs(&tx, &head, &current)?;

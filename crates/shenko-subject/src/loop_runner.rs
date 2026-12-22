@@ -352,6 +352,13 @@ pub(crate) fn scoped_rejected_input_limit(
     }
 }
 
+/// A re-bound seal keeps its content, so only a firm limit can refuse it.
+fn rebind_input_limit(store: &shenko_store::store::Store, step: &SubjectStep,
+    binding: &shenko_broker::request::ProviderBinding) -> Result<Option<u32>, ShenkoError> {
+    if store.rejected_input_constraint(step)?.is_some_and(|constraint| constraint.best_effort) { return Ok(None); }
+    scoped_rejected_input_limit(store, step, Some(binding))
+}
+
 fn reconciled_needs_capability_reseal(
     input: &FrozenStepInput,
     binding: &shenko_broker::request::ProviderBinding,
@@ -946,13 +953,11 @@ fn retry_continuation(
                 {
                     return Err(ShenkoError::conflict("rejection does not match the active sealed request"));
                 }
-                // Enforce the once-per-(branch, step) automatic reselection cap
-                // unconditionally, even after switching to another model endpoint.
-                if state.store.rejected_input_constraint(&step)?.is_some() {
-                    return Ok(RetryDecision::Stopped(ShenkoError::conflict("provider rejected the replanned input; no further automatic reselection")));
-                }
-                if input.context.correction_observation.is_some() {
-                    reselect_inference(state, InferenceReselection::RejectedCorrection)?;
+                // One automatic reselection per (branch, step), on any route.
+                // Each later one needs newly arrived interactive input.
+                let limited = state.store.rejected_input_constraint(&step)?.is_some();
+                if limited && state.store.refused_input_has_news(state.agent_id, &step)? {
+                    reselect_inference(state, InferenceReselection::RejectedInput)?;
                     return Ok(RetryDecision::Continue(Some((std::time::Duration::ZERO, 1))));
                 }
                 // A plain 400 is routed by the binding the rejected request
@@ -969,7 +974,16 @@ fn retry_continuation(
                         Some(binding) => broker.for_binding(binding).is_err(),
                         None => false,
                     });
-                if !changed { return Ok(RetryDecision::Stopped(ShenkoError::conflict("provider rejected the sealed input; checking for updated capabilities"))); }
+                let correction = input.context.correction_observation.is_some();
+                if limited && !changed {
+                    return Ok(RetryDecision::Stopped(ShenkoError::conflict("provider rejected the replanned input; no further automatic reselection")));
+                }
+                // A plain input can be sealed again for the changed route.
+                if correction || !changed {
+                    reselect_inference(state, if correction && !limited { InferenceReselection::RejectedCorrection }
+                        else { InferenceReselection::RejectedInput })?;
+                    return Ok(RetryDecision::Continue(Some((std::time::Duration::ZERO, 1))));
+                }
             }
         }
         if lost {
@@ -2924,13 +2938,16 @@ async fn execute_step_with_hooks(
                     state.model_capabilities.as_deref(),
                 )
             {
-                rebind_reconciled_input(
+                if let Err(error) = rebind_reconciled_input(
                     &mut input,
                     configured_broker.binding(),
                     state.max_tokens,
                     state.model_capabilities.as_deref(),
-                    scoped_rejected_input_limit(&store, &step, Some(configured_broker.binding()))?,
-                )?;
+                    rebind_input_limit(&store, &step, configured_broker.binding())?,
+                ) {
+                    reselect_unbindable(state, &step, error)?;
+                    return Ok(None);
+                }
                 let rebound_ref = seal_step_object(
                     &store,
                     step.step_no,
@@ -2955,13 +2972,16 @@ async fn execute_step_with_hooks(
                 }
                 Err(error) => {
                     if step_retry_is_reconciled(&store, &step)? {
-                        rebind_reconciled_input(
+                        if let Err(error) = rebind_reconciled_input(
                             &mut input,
                             configured_broker.binding(),
                             state.max_tokens,
                             state.model_capabilities.as_deref(),
-                            scoped_rejected_input_limit(&store, &step, Some(configured_broker.binding()))?,
-                        )?;
+                            rebind_input_limit(&store, &step, configured_broker.binding())?,
+                        ) {
+                            reselect_unbindable(state, &step, error)?;
+                            return Ok(None);
+                        }
                         let rebound_ref = seal_step_object(
                             &store,
                             step.step_no,
@@ -4210,6 +4230,16 @@ fn reselect_inference(state: &mut SubjectLoopState, cause: InferenceReselection)
     (state.head, state.step) = state.store.load_subject(state.agent_id)?;
     state.context_preparer.take();
     Ok(())
+}
+
+/// A refused input that the changed route cannot take as sealed is selected again.
+fn reselect_unbindable(state: &mut SubjectLoopState, step: &SubjectStep, error: ShenkoError) -> Result<(), ShenkoError> {
+    let attempt = step.active_request_id.map(|request| state.store.subject_request_attempt(request)).transpose()?.flatten();
+    let refused = attempt.as_ref().and_then(|attempt| attempt.latest_terminal())
+        .and_then(|terminal| terminal.outcome.pointer("/status/rejected/http_status")?.as_u64())
+        .and_then(|status| u16::try_from(status).ok()).is_some_and(refusal_is_about_input);
+    if !refused || !matches!(error, ShenkoError::Conflict(_)) { return Err(error); }
+    reselect_inference(state, InferenceReselection::RejectedInput)
 }
 
 fn record_retry(state: &mut SubjectLoopState, fact: InferenceRetryFact) -> Result<(), ShenkoError> {
