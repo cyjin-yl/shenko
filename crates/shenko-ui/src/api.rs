@@ -647,16 +647,12 @@ async fn playground_surface_handler(State(state): State<ApiState>) -> Json<Value
     let artifacts = versions.into_iter().map(|version| -> anyhow::Result<Value> {
         let durable = playground.durable_record(version.artifact_id)?;
         // the default projection of a revision chain is a fact
-        // pair — how many committed versions exist and when the newest was
-        // written. How many *older* versions the default view shows is the
+        // pair — the newest revision and when it was written. How many *older* versions the default view shows is the
         // installed taste macro's decision, so this surface does not derive
         // it: the projection is reported as omitted until a taste disclosure
         // (`Disclosure::project_json`) is supplied by its owner. The bytes of
         // every version stay behind the explicit `/playground/{id}/versions`
         // read.
-        let committed_version_count = playground
-            .revisions(version.artifact_id)
-            .map(|revisions| revisions.len())?;
         Ok(json!({
             "artifact_id": version.artifact_id,
             "title": version.title,
@@ -665,7 +661,6 @@ async fn playground_surface_handler(State(state): State<ApiState>) -> Json<Value
             "parent_revision": version.parent_revision,
             "updated_at": version.updated_at,
             "latest_committed_at": version.updated_at,
-            "committed_version_count": committed_version_count,
             "revision_projection": {
                 "state": "omitted",
                 "reason": "no installed taste disclosure projection was applied to this surface",
@@ -768,8 +763,10 @@ async fn tasks_handler(
         .limit
         .unwrap_or_else(|| crate::config_namespaces::page_limit(state.config.as_ref()))
         .clamp(1, crate::config_namespaces::MAX_PAGE_LIMIT);
-    match state.store.as_ref() {
-        Some(store) => match local_subject_id(store).and_then(|agent| store.list_task_summaries(agent, limit)) {
+    match state.store.clone() {
+        Some(store) => match tokio::task::spawn_blocking(move || {
+            local_subject_id(&store).and_then(|agent| store.list_task_summaries(agent, limit))
+        }).await.unwrap_or_else(|error| Err(anyhow::anyhow!("task read did not complete: {error}"))) {
             Ok(items) => Json(json!({ "available": true, "items": items })),
             Err(e) => Json(json!({
                 "available": false,

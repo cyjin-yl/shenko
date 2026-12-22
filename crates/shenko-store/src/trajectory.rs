@@ -554,12 +554,13 @@ impl Store {
                 "SELECT t.task_id, t.data, t.created_at, json_extract(h.data,'$.subject_root_task_id'), \
                         i.kind, t.title, i.payload, i.state, i.result_ref, tr.data, \
                         (SELECT COUNT(*) FROM operations o WHERE json_extract(o.data,'$.task_id')=+t.task_id) \
-                 FROM tasks t \
+                 FROM (SELECT task_id FROM tasks WHERE json_extract(data,'$.agent_id')=?1 \
+                       ORDER BY created_at DESC, task_id DESC LIMIT ?2) page \
+                 JOIN tasks t ON t.task_id=page.task_id \
                  LEFT JOIN subject_branch_heads h ON h.agent_id=json_extract(t.data,'$.agent_id') \
                  LEFT JOIN subject_intents i ON i.intent_id=t.task_id AND i.agent_id=json_extract(t.data,'$.agent_id') \
                  LEFT JOIN task_results tr ON tr.task_id=t.task_id \
-                 WHERE json_extract(t.data,'$.agent_id')=?1 \
-                 ORDER BY t.created_at DESC, t.task_id DESC LIMIT ?2",
+                 ORDER BY t.created_at DESC, t.task_id DESC",
             )?;
             let mapped = stmt.query_map(rusqlite::params![agent_id.to_string(), limit.clamp(1, 500) as i64], |r| {
                 Ok((

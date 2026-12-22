@@ -1042,6 +1042,8 @@ CREATE INDEX IF NOT EXISTS idx_operations_task_key ON operations(
 CREATE INDEX IF NOT EXISTS idx_attempts_operation ON attempts(operation_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_agent_revision ON tasks(
     json_extract(data,'$.agent_id'), updated_commit_seq);
+CREATE INDEX IF NOT EXISTS idx_tasks_agent_created ON tasks(
+    json_extract(data,'$.agent_id'), created_at, task_id);
 CREATE INDEX IF NOT EXISTS idx_raw_sessions_agent ON raw_sessions(agent_id, session_id);
 CREATE INDEX IF NOT EXISTS idx_session_events_user ON session_events(session_id)
     WHERE event_type='user';
