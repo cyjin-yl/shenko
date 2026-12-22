@@ -4793,6 +4793,7 @@ dependencies = [
  "cap-std",
  "chrono",
  "libc",
+ "memchr",
  "parking_lot",
  "rusqlite",
  "rusqlite_migration",
