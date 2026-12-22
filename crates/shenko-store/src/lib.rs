@@ -33,6 +33,8 @@ pub use local_installation::{
 };
 pub mod cas;
 mod cas_delta;
+mod object_upkeep;
+pub use object_upkeep::ObjectUpkeepReport;
 pub mod sealed_json;
 /// Shared-CAS roots, publication leases and retained owner exclusions.
 pub mod roots;

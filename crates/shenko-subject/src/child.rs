@@ -261,6 +261,8 @@ impl NativeChildService {
             )?.object))?;
             ensure!(retained.digest == digest,
                 "running native artifact changed while freezing its recovery object");
+            // Every installed version leaves one of these behind.
+            self.store.cas.compact_executable(&digest)?;
         }
         self.registry.write().retained_artifacts.insert(digest);
         Ok(())
