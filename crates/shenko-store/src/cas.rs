@@ -1,7 +1,7 @@
 //! Content-addressed object store.
 //! Objects are immutable; locators may change.
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -447,42 +447,28 @@ impl ContentStore {
         Ok(bytes)
     }
 
-    /// Find canonical digest strings in one object's bytes without
-    /// materializing the object. Reclamation uses this to preserve CAS graph
-    /// edges while keeping memory bounded by a fixed read buffer.
-    pub fn digest_matches(
+    /// Which of the wanted digests this object names, in one streaming read
+    /// however many are wanted.
+    pub(crate) fn digest_matches(
         &self,
         object: &Digest,
-        needles: &[Digest],
-    ) -> Result<Vec<usize>, ShenkoError> {
-        if needles.is_empty() { return Ok(Vec::new()); }
+        wanted: &DigestSearch,
+        found: &mut HashSet<Digest>,
+    ) -> Result<(), ShenkoError> {
         let path = self.object_path(object)?;
-        let file = fs::File::open(path)
+        let mut file = fs::File::open(path)
             .map_err(|error| ShenkoError::storage(format!("CAS object scan: {error}")))?;
-        let needles: Vec<&[u8]> = needles.iter().map(|digest| digest.0.as_bytes()).collect();
-        let width = needles.iter().map(|needle| needle.len()).max().unwrap_or(0);
-        let mut reader = io::BufReader::new(file);
-        let mut bytes = [0u8; 64 * 1024];
-        let mut carry = Vec::with_capacity(width.saturating_sub(1));
-        let mut matches = Vec::new();
+        let mut buffer = vec![0u8; 64 * 1024 + DIGEST_TEXT_BYTES - 1];
+        // The tail of the previous part, in case a digest crosses into this one.
+        let mut kept = 0;
         loop {
-            let read = reader.read(&mut bytes)
+            let read = file.read(&mut buffer[kept..])
                 .map_err(|error| ShenkoError::storage(format!("CAS object scan: {error}")))?;
-            if read == 0 { return Ok(matches); }
-            carry.extend_from_slice(&bytes[..read]);
-            for (index, needle) in needles.iter().enumerate() {
-                if !matches.contains(&index)
-                    && carry.windows(needle.len()).any(|window| window == *needle)
-                {
-                    matches.push(index);
-                }
-            }
-            if matches.len() == needles.len() { return Ok(matches); }
-            let keep = width.saturating_sub(1);
-            if carry.len() > keep {
-                let split = carry.len() - keep;
-                carry.drain(..split);
-            }
+            if read == 0 { return Ok(()); }
+            let filled = kept + read;
+            wanted.find(&buffer[..filled], found);
+            kept = filled.min(DIGEST_TEXT_BYTES - 1);
+            buffer.copy_within(filled - kept..filled, 0);
         }
     }
 
@@ -796,6 +782,35 @@ fn verify_file(file: &mut fs::File, digest: &Digest, expected_bytes: u64) -> io:
     Ok(metadata)
 }
 
+const DIGEST_PREFIX: &[u8] = b"blake3:";
+const DIGEST_TEXT_BYTES: usize = DIGEST_PREFIX.len() + 64;
+
+/// Finds many digests in one pass over some bytes: every digest starts with
+/// the same prefix, so each occurrence needs a single lookup.
+pub(crate) struct DigestSearch {
+    prefix: memchr::memmem::Finder<'static>,
+    wanted: HashMap<Vec<u8>, Digest>,
+}
+
+impl DigestSearch {
+    pub(crate) fn new<'a>(wanted: impl IntoIterator<Item = &'a Digest>) -> Self {
+        Self {
+            prefix: memchr::memmem::Finder::new(DIGEST_PREFIX),
+            wanted: wanted.into_iter().map(|digest| (digest.0.as_bytes().to_vec(), digest.clone())).collect(),
+        }
+    }
+
+    pub(crate) fn find(&self, bytes: &[u8], found: &mut HashSet<Digest>) {
+        for start in self.prefix.find_iter(bytes) {
+            if let Some(digest) = bytes.get(start..start + DIGEST_TEXT_BYTES)
+                .and_then(|text| self.wanted.get(text))
+            {
+                found.insert(digest.clone());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -849,7 +864,9 @@ mod tests {
         let mut payload = prefix;
         payload.extend_from_slice(serde_json::to_string(&child)?.as_bytes());
         let parent = cas.seal_object(&payload, "application/json", "test", "raw", 1)?.object;
-        assert_eq!(cas.digest_matches(&parent.digest, std::slice::from_ref(&child.digest))?, vec![0]);
+        let mut found = HashSet::new();
+        cas.digest_matches(&parent.digest, &DigestSearch::new([&child.digest, &parent.digest]), &mut found)?;
+        assert_eq!(found, HashSet::from([child.digest]));
         Ok(())
     }
 

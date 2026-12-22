@@ -222,7 +222,8 @@ newest 64 steps per branch by default, records at most 256 retirement rows and
 unlinks at most 512 MiB. It holds the shared-CAS exclusive fence while checking
 durable carriers and unlinking objects; a concurrent publication therefore
 cannot race deletion. The pass never builds a full CAS closure or loads all
-object bytes. It releases only an unreferenced retired input-plan root; child
+object bytes, and it reads the database and every object once, however many
+plans it examines. It releases only an unreferenced retired input-plan root; child
 objects remain until a later proven root-specific reclamation, so retention is
 conservative. Repeating the command is the migration procedure for an existing
 large object store and has bounded memory and disk staging requirements.
