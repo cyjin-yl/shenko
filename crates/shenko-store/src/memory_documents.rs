@@ -448,6 +448,9 @@ CREATE TABLE IF NOT EXISTS memory_document_intents (
 CREATE INDEX IF NOT EXISTS idx_memory_document_intents_pending
     ON memory_document_intents(agent_id, created_at_ms, operation_id)
     WHERE state = 'accepted';
+CREATE INDEX IF NOT EXISTS idx_memory_document_intents_candidate
+    ON memory_document_intents(agent_id, operation_id)
+    WHERE state = 'candidate';
 
 CREATE TABLE IF NOT EXISTS memory_document_tree (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
@@ -1197,46 +1200,37 @@ impl Store {
             .collect()
     }
 
-    /// Retained candidates of one subject, oldest first. They are durable and
-    /// observable, and no publication ever picks them up by itself. `after`
-    /// pages past an identity, so a caller looking for the first observation
-    /// whose admission does not exist yet can walk the whole retained set
-    /// instead of only its first page.
-    pub fn pending_memory_document_candidates(
+    /// Identities of one subject's retained candidates, in identity order. They
+    /// are durable and observable, and no publication ever picks them up by
+    /// itself. `after` seeks past an identity, so a caller can walk the whole
+    /// retained set in pages.
+    pub fn memory_document_candidate_ids(
         &self,
         agent_id: EntityId,
         after: Option<EntityId>,
         limit: usize,
-    ) -> Result<Vec<MemoryDocumentIntentRecord>, ShenkoError> {
-        let ids = {
-            let conn = self.ledger.conn.lock();
-            let mut stmt = conn
-                .prepare(
-                    "SELECT operation_id FROM memory_document_intents
-                      WHERE agent_id=?1 AND state='candidate'
-                        AND (?2 IS NULL OR operation_id>?2)
-                      ORDER BY operation_id LIMIT ?3",
-                )
-                .map_err(db)?;
-            stmt.query_map(
+    ) -> Result<Vec<EntityId>, ShenkoError> {
+        let conn = self.ledger.conn.lock();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT operation_id FROM memory_document_intents
+                  WHERE agent_id=?1 AND state='candidate' AND operation_id>?2
+                  ORDER BY operation_id LIMIT ?3",
+            )
+            .map_err(db)?;
+        let ids = stmt
+            .query_map(
                 params![
                     agent_id.to_string(),
-                    after.map(|id| id.to_string()),
+                    after.map_or_else(String::new, |id| id.to_string()),
                     limit.clamp(1, 4096) as i64
                 ],
                 |row| row.get::<_, String>(0),
             )
             .map_err(db)?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(db)?
-        };
-        ids.into_iter()
-            .map(|id| {
-                let id = parse_id(&id, "operation")?;
-                self.memory_document_intent(id)?
-                    .ok_or_else(|| ShenkoError::not_found("memory document candidate"))
-            })
-            .collect()
+            .map_err(db)?;
+        ids.iter().map(|id| parse_id(id, "operation")).collect()
     }
 
     /// One current document row, including a retired one.

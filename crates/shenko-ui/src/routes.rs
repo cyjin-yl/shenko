@@ -58,9 +58,7 @@ pub async fn asset_handler(Path(name): Path<String>, request: HeaderMap) -> Resp
     };
     let gzip = accepts_gzip(&request);
     let tag = format!("\"{}{}\"", asset.sha256, if gzip { "-gzip" } else { "" });
-    let known = request.get_all(header::IF_NONE_MATCH).iter().filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(',')).map(|value| value.trim().trim_start_matches("W/"))
-        .any(|value| value == tag || value == "*");
+    let known = holds_validator(&request, &tag);
     let mut reply = response(content_type, match (known, gzip) {
         (true, _) => Body::empty(),
         (false, true) => Body::from(asset.gzip),
@@ -78,6 +76,13 @@ pub async fn asset_handler(Path(name): Path<String>, request: HeaderMap) -> Resp
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=31536000, immutable"));
     }
     reply
+}
+
+/// Whether the reader already holds the representation with this quoted tag.
+pub(crate) fn holds_validator(request: &HeaderMap, tag: &str) -> bool {
+    request.get_all(header::IF_NONE_MATCH).iter().filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(',')).map(|value| value.trim().trim_start_matches("W/"))
+        .any(|value| value == tag || value == "*")
 }
 
 fn accepts_gzip(request: &HeaderMap) -> bool {

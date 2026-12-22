@@ -546,6 +546,20 @@ impl Store {
         )?)
     }
 
+    /// The validator of [`Self::channel_conversation_messages`]. Read it before
+    /// the messages. An imported row keeps the sequence of its source, so a
+    /// maximum sequence can stand still while rows change; the execution clock
+    /// moves with every write of an intent or a task. The incarnation covers a
+    /// changed reader.
+    pub fn conversation_validator(&self, agent_id: EntityId) -> Result<String> {
+        let trajectory = self.trajectory_revision(agent_id)?.map(|part| part.to_string()).join(".");
+        let inbox = self.conversation_inbox_revision(agent_id)?;
+        let clock: i64 = self.ledger.conn.lock().query_row(
+            "SELECT revision FROM context_execution_clock WHERE singleton=1", [], |row| row.get(0),
+        )?;
+        Ok(format!("{}-{agent_id}-{trajectory}-{inbox}-{clock}", self.capabilities.incarnation))
+    }
+
     /// Recent tasks with their parent and creating step, newest first.
     pub fn list_task_summaries(&self, agent_id: EntityId, limit: usize) -> Result<Vec<TaskSummary>> {
         let rows = {
@@ -1302,7 +1316,38 @@ fn extract_step_s0_facts(frozen: InspectInput<'_>) -> Result<(Vec<StepPerturbati
 pub enum ConversationPart {
     Text { text: String },
     Attachment { id: String, file: crate::web_attachment::WebAttachment },
-    Unavailable { id: String, name: String },
+    Unavailable {
+        id: String,
+        name: String,
+        /// The object is recorded but its bytes are absent. They can return
+        /// without a ledger change.
+        #[serde(skip)]
+        bytes_absent: bool,
+    },
+}
+
+/// Accepted provider message ids by receipt digest. A receipt never changes,
+/// so one read is enough. Bounded: when full it starts over.
+static RECEIPT_MESSAGE_IDS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<Digest, Option<String>>>,
+> = std::sync::LazyLock::new(Default::default);
+const RECEIPT_MESSAGE_IDS_CAPACITY: usize = 4096;
+
+/// An uncertain receipt can carry an id for reconciliation. It cannot prove
+/// that a matching inbound message is our echo, so only an accepted one counts.
+fn accepted_message_id(store: &Store, receipt: &Digest) -> Result<Option<String>> {
+    if let Some(known) = RECEIPT_MESSAGE_IDS.lock().get(receipt) {
+        return Ok(known.clone());
+    }
+    let bytes = store.cas.read_object(receipt)?;
+    let answer = serde_json::from_slice::<shenko_types::channel::ChannelReceipt>(&bytes)?;
+    let message_id = answer.accepted.then_some(answer.provider_message_id).flatten();
+    let mut known = RECEIPT_MESSAGE_IDS.lock();
+    if known.len() >= RECEIPT_MESSAGE_IDS_CAPACITY {
+        known.clear();
+    }
+    known.insert(receipt.clone(), message_id.clone());
+    Ok(message_id)
 }
 
 fn conversation_parts(store: &Store, envelope: &shenko_types::channel::ChannelEnvelope) -> Vec<ConversationPart> {
@@ -1321,14 +1366,14 @@ fn conversation_parts(store: &Store, envelope: &shenko_types::channel::ChannelEn
                             media_type = crate::web_attachment::raster_media_type(&bytes).map(str::to_owned)
                                 .unwrap_or_else(|| crate::web_attachment::normalise_media_type(attachment.and_then(|a| a.mime.as_deref())));
                         }
-                        Err(_) => return ConversationPart::Unavailable { id: id.to_owned(), name },
+                        Err(_) => return ConversationPart::Unavailable { id: id.to_owned(), name, bytes_absent: true },
                     }
                 }
                 ConversationPart::Attachment { id: id.to_owned(), file: crate::web_attachment::WebAttachment {
                     digest: object.digest.clone(), bytes: object.bytes, name, media_type,
                 } }
             }
-            None => ConversationPart::Unavailable { id: id.to_owned(), name },
+            None => ConversationPart::Unavailable { id: id.to_owned(), name, bytes_absent: false },
         }
     };
     let mut parts = Vec::new();
@@ -1415,7 +1460,7 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<ConversationMessage>> {
         use chrono::SecondsFormat;
-        use shenko_types::channel::{ChannelEnvelope, ChannelReceipt};
+        use shenko_types::channel::ChannelEnvelope;
         use shenko_types::evidence::EvidenceReceipt;
         let limit = limit.clamp(1, 2000);
         let agent_key = agent_id.to_string();
@@ -1462,13 +1507,7 @@ impl Store {
             let provider_id = match evidence.as_ref().filter(|evidence| {
                 evidence.producer_schema_version.as_deref() == Some("channel_receipt")
             }) {
-                Some(evidence) => {
-                    let bytes = self.cas.read_object(&evidence.raw_ref.digest)?;
-                    // An uncertain receipt can carry an id for reconciliation.
-                    // It cannot prove a matching inbound message is our echo.
-                    let receipt = serde_json::from_slice::<ChannelReceipt>(&bytes)?;
-                    receipt.accepted.then_some(receipt.provider_message_id).flatten()
-                }
+                Some(evidence) => accepted_message_id(self, &evidence.raw_ref.digest)?,
                 None => None,
             };
             let at = match evidence.and_then(|evidence| evidence.observed_at) {
