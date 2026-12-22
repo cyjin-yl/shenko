@@ -263,14 +263,11 @@ impl Reader<'_> {
                     continue;
                 }
             };
-            let metadata = match file.metadata() {
-                Ok(metadata) if metadata.is_file() => metadata,
-                _ => {
-                    self.gap("referenced_object_not_regular", reference.origin, Some(reference.digest));
-                    continue;
-                }
-            };
-            let bytes = metadata.len();
+            if !file.regular {
+                self.gap("referenced_object_not_regular", reference.origin, Some(reference.digest));
+                continue;
+            }
+            let bytes = file.bytes;
             if expected.is_some_and(|expected| expected != bytes) {
                 self.gap("object_length_disagrees", reference.origin, Some(reference.digest));
                 continue;

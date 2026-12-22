@@ -1961,7 +1961,7 @@ impl Store {
         .flatten()
         {
             if object.locator.is_empty() { return Err(ShenkoError::ObjectClosureIncomplete { missing_count: 1 }); }
-            self.cas.verified_object_path(object)?;
+            self.cas.verify_object(object)?;
         }
         Ok(())
     }

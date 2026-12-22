@@ -1693,7 +1693,9 @@ impl Store {
                 let follows_head = (kind == Some("native.complete")
                     && crate::native_transition::is_direct_completion(&reference))
                     || (kind == Some("native.arm")
-                        && crate::arming_transition::allows_head_progress(&reference));
+                        && crate::arming_transition::allows_head_progress(&reference))
+                    || (kind == Some("native.claim")
+                        && crate::claim_transition::allows_head_progress(&reference));
                 if follows_head {
                     follows_direct_completion_head(&conn, &head, &live)?
                 } else {

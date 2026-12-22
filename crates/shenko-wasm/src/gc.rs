@@ -717,17 +717,7 @@ impl<'a> CasGc<'a> {
 
     /// Last-modification time of one object file, if it exists.
     fn object_modified_ms(&self, digest: &Digest) -> Option<u64> {
-        let hex = digest.canonical_blake3_hex()?;
-        let path = self
-            .cas
-            .base()
-            .join(&hex[..2])
-            .join(&hex[2..4])
-            .join(hex);
-        let metadata = fs::metadata(path).ok()?;
-        metadata
-            .modified()
-            .ok()?
+        self.cas.object_modified(digest)?
             .duration_since(std::time::UNIX_EPOCH)
             .ok()
             .map(|duration| duration.as_millis() as u64)

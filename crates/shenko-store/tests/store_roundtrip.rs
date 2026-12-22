@@ -4187,6 +4187,56 @@ fn native_t2_evidence(store: &Store, claim: &shenko_store::NativeTaskClaim)
     Ok((operation, store.external_evidence(receipt_id)?))
 }
 
+/// The subject commits a whole step while a new delegation's first claim is
+/// being ordered. The claim must still install: refusing it here ended the
+/// dispatcher, and with it the running subject.
+#[test]
+fn a_first_claim_installs_after_the_subject_moved_on() -> Result<()> {
+    use shenko_types::{authority::CommitAuthorityStamp, ids::EntityId, object::Digest,
+        subject::{DelegationIntent, StepDecision}, task::{ImplementationRef, NativeTaskDefinition, TaskState}};
+    let (_dir, source, agent) = initialized_subject();
+    let state = Arc::new(parking_lot::Mutex::new(NativeT2AuthorityState::default()));
+    let head = source.load_subject(agent)?.0;
+    source.attach_commit_authority(Arc::new(NativeT2Authority {
+        source: "native-claim-source", stamp: Some(CommitAuthorityStamp { source_id: "native-claim-source".into(),
+            holder_id: EntityId::new(), subject_id: agent, branch_id: head.branch_id.clone(),
+            revision: Digest::blake3(b"moving subject authority") }), state: Arc::clone(&state),
+    }))?;
+    source.activate_runtime_authority(&head)?;
+    let (head, first) = source.load_subject(agent)?;
+    let result = recorded_result(&source, &head, first)?;
+    let next = EntityId::new();
+    let mut step = committed_candidate(&source, result, next);
+    let mut decision: StepDecision = serde_json::from_slice(&source.cas.read_object(
+        &step.decision_ref.as_ref().context("original decision")?.digest)?)?;
+    let task_id = EntityId::new();
+    decision.delegated_task_intents.push(DelegationIntent { intent_id: task_id,
+        goal: "Observe while the subject continues".into(), system_prompt: String::new(), model: None,
+        capabilities: vec![], budget_hint: None, reply_grant: None,
+        definition: Some(NativeTaskDefinition { kind: "fixture.native.observe".into(), definition_version: 7,
+            input: serde_json::json!({"task": task_id}) }) });
+    step.decision_ref = Some(source.cas.seal_object(&serde_json::to_vec(&decision)?,
+        "application/json", "test", "StepDecision", 8)?.object);
+    source.commit_step_and_advance_head(&step, &head, next)?;
+
+    let progressing = Arc::clone(&source);
+    state.lock().before_materialize = Some(Box::new(move || {
+        let (head, successor) = progressing.load_subject(agent)?;
+        let result = recorded_result(&progressing, &head, successor)?;
+        let next = EntityId::new();
+        progressing.commit_step_and_advance_head(&committed_candidate(&progressing, result, next), &head, next)?;
+        Ok(())
+    }));
+    let implementation = ImplementationRef { plugin_id: EntityId::new(),
+        artifact_digest: Digest::blake3(b"moving subject implementation"), registry_revision: 1 };
+    let claim = source.claim_native_task(task_id, implementation, false)?.context("claim permit")?;
+    assert!(state.lock().before_materialize.is_none());
+    assert_eq!(source.load_subject(agent)?.0.committed_step_no, head.committed_step_no + 2);
+    assert!(matches!(source.external_task(task_id)?.state, TaskState::Running { .. }));
+    assert_eq!(claim.task.task_id, task_id);
+    Ok(())
+}
+
 #[test]
 fn canonical_first_claim_preserves_s1_birth_and_never_reissues_a_recovered_worker() -> Result<()> {
     use shenko_store::{ControlRecoveryOutcome, child::{NATIVE_ASSIGNMENT, NATIVE_RECOVERY}, cognition::CognitionImportOptions};
@@ -4279,8 +4329,8 @@ fn canonical_first_claim_preserves_s1_birth_and_never_reissues_a_recovered_worke
     assert_eq!(envelope["action"]["kind"], "native.claim");
     let reference: ObjectRef = serde_json::from_value(envelope["action"]["transition_ref"].clone())?;
     let transition: serde_json::Value = serde_json::from_slice(&source.cas.read_object(&reference.digest)?)?;
-    assert_eq!(reference.codec.major, 3);
-    assert_eq!(transition["rows"]["schema_version"], 4);
+    assert_eq!(reference.codec.major, 4);
+    assert_eq!(transition["rows"]["schema_version"], 6);
     assert_eq!(transition["plan"]["task"], serde_json::to_value(&pending)?);
     assert_eq!(transition["plan"]["birth"]["admission"], serde_json::to_value(&birth.admission)?);
     assert_eq!(transition["plan"]["invocation"], serde_json::to_value(&fresh.invocation)?);
@@ -4359,8 +4409,8 @@ fn canonical_first_claim_preserves_s1_birth_and_never_reissues_a_recovered_worke
     assert!(!chosen()?.replayed);
     assert!(matches!(source.external_task(retry_id)?.state, TaskState::Running { .. }));
 
-    // Even a retained grant cannot omit the typed absence dependency. Claim 3
-    // rejects the missing row-4 selector before checking the dependency image,
+    // Even a retained grant cannot omit the typed absence dependency. Claim 4
+    // rejects the missing row-6 selector before checking the dependency image,
     // with no Running write or materialization marker.
     let before_lost = source.external_task(lost_id)?;
     state.lock().lose_reply = true;
@@ -4371,8 +4421,8 @@ fn canonical_first_claim_preserves_s1_birth_and_never_reissues_a_recovered_worke
     let mut envelope: serde_json::Value = serde_json::from_slice(&source.cas.read_object(&lost.admission.payload_ref.digest)?)?;
     let reference: ObjectRef = serde_json::from_value(envelope["action"]["transition_ref"].clone())?;
     let mut transition: serde_json::Value = serde_json::from_slice(&source.cas.read_object(&reference.digest)?)?;
-    assert_eq!(reference.codec.major, 3);
-    assert_eq!(transition["rows"]["schema_version"], 4);
+    assert_eq!(reference.codec.major, 4);
+    assert_eq!(transition["rows"]["schema_version"], 6);
     let tables = transition["rows"]["tables"].as_array_mut().context("lost claim tables")?;
     let operations = tables.iter().find(|table| table["before"]["table"]["name"] == "operations")
         .context("original operation absence dependency")?;
@@ -4529,8 +4579,7 @@ fn canonical_direct_native_chain_retains_original_e1_and_only_one_effect() -> Re
         assert!(frozen["rows"]["tables"].as_array().context("native transition tables")?.iter()
             .all(|table| table["before"]["table"]["name"] != "native_capacity_history"));
         let row_schema = match phase {
-            "native.claim" => 4,
-            "native.arm_and_dispatch" | "native.complete.recovered" => 6,
+            "native.claim" | "native.arm_and_dispatch" | "native.complete.recovered" => 6,
             _ => anyhow::bail!("unexpected native capacity phase {phase}"),
         };
         assert_eq!(frozen["rows"]["schema_version"], row_schema);
@@ -6327,6 +6376,12 @@ fn history_lookups_by_agent_and_task_use_indexes() {
             &["idx_operations_task_key"][..]),
         ("SELECT (SELECT COUNT(*) FROM operations o WHERE json_extract(o.data,'$.task_id')=+t.task_id) FROM tasks t WHERE json_extract(t.data,'$.agent_id')='a'",
             &["idx_operations_task_key (<expr>=?)"][..]),
+        ("SELECT EXISTS(SELECT 1 FROM operations o WHERE o.operation_id=i.intent_id OR json_extract(o.data,'$.task_id')=+i.intent_id) FROM subject_intents i WHERE i.intent_id='i'",
+            &["idx_operations_task_key (<expr>=?)"][..]),
+        ("SELECT 1 FROM attempts WHERE attempt_id='a' OR operation_id='o'",
+            &["idx_attempts_operation"][..]),
+        ("SELECT data FROM attempts WHERE operation_id='o' ORDER BY rowid LIMIT 1",
+            &["idx_attempts_operation"][..]),
         ("SELECT COALESCE(MAX(updated_commit_seq),0) FROM tasks WHERE json_extract(data,'$.agent_id')='a'",
             &["idx_tasks_agent_revision"][..]),
         ("SELECT COALESCE(MAX(updated_seq),0) FROM subject_intents WHERE agent_id='a'",

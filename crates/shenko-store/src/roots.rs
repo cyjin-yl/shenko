@@ -59,7 +59,7 @@ impl CasReadPin {
         let objects: Vec<_> = objects.into_iter().collect();
         ensure!(!objects.is_empty(), "a reader pin needs an object");
         for object in &objects {
-            cas.verified_object_path(object)?;
+            cas.verify_object(object)?;
         }
         let directory = cas.base().join(READ_PINS_DIR);
         fs::create_dir_all(&directory)?;
@@ -905,7 +905,7 @@ impl<'g> ClosureGate<'g> {
 // Hash below the parser's buffer. Serde asks for single bytes and may stop
 // at the first syntax error. Only a complete, successful read proves custody.
 struct ClosureReader<'g> {
-    file: fs::File,
+    file: crate::cas::ObjectReader,
     hash: blake3::Hasher,
     bytes: u64,
     gate: ClosureGate<'g>,
@@ -1028,7 +1028,7 @@ fn object_closure_visit(
             // Opaque artifacts may be large: verify through the existing
             // streaming reader instead of allocating their full contents.
             let valid = if budget.gate.cancel.is_none() && budget.gate.budget.is_none() {
-                cas.verified_object_path(&object).is_ok()
+                cas.verify_object(&object).is_ok()
             } else {
                 stream_object(cas, &object, budget, started, None)
             };

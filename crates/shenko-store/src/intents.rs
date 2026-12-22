@@ -188,7 +188,7 @@ impl Store {
                     EXISTS(
                         SELECT 1 FROM operations o2
                         WHERE o2.operation_id = i.intent_id
-                           OR json_extract(o2.data,'$.task_id') = i.intent_id
+                           OR json_extract(o2.data,'$.task_id') = +i.intent_id
                     ),
                     (SELECT rc.state FROM reconciliation_cases rc
                      WHERE rc.operation_id = o.operation_id
