@@ -810,6 +810,10 @@ clears generation failure counts nor extends the earlier generation proof after
 a failure. Unknown observations remain unknown and keep the prior original expiry.
 Only a new successful generation or a genuinely changed configured binding can
 clear a generation refusal; no synthetic second failure is recorded.
+A subject step refused with `401`, `403`, `404`, `405` or `406` records that
+refusal as retry evidence: the same sealed input is sent again once the binding
+is eligible, or after the supervisor's backoff, never at once. `400`, `413`,
+`415` and `422` concern the input and are never resent unchanged.
 
 The installation retains its exact profile/provider/credential-fingerprint
 binding, observation references, eligibility projection and predecessor in a

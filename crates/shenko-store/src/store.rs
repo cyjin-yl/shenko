@@ -853,7 +853,9 @@ impl Store {
                     (crate::subject_request::SubjectRequestState::Armed | crate::subject_request::SubjectRequestState::Dispatched, None) => true,
                     (crate::subject_request::SubjectRequestState::Terminal, Some(terminal)) =>
                         terminal.outcome.pointer("/termination/kind").and_then(|v| v.as_str()) == Some("unknown")
-                        || terminal.outcome.pointer("/status/rejected/http_status").and_then(|v| v.as_u64()) == Some(400),
+                        || terminal.outcome.pointer("/status/rejected/http_status").and_then(|v| v.as_u64())
+                            .and_then(|status| u16::try_from(status).ok())
+                            .is_some_and(shenko_types::subject::refusal_is_about_input),
                     _ => false,
                 };
                 let materialized = crate::subject_request::step_has_effects(&tx, step.step_id)?;

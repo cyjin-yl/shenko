@@ -136,7 +136,8 @@ fn original_ready(store: &Store, agent: EntityId) -> Result<bool, ShenkoError> {
         )?;
         // Match the live loop's resource-wait classification. DispatchLost
         // retains uncertain debt; reopening it is not original-result recovery.
-        return Ok(evidence.permits_retry(step.active_request_id) && store.open_subject_quiesce(agent)?.is_none());
+        // A refusal that awaits a repair takes the ordinary backoff.
+        return Ok(!evidence.awaits_repair() && evidence.permits_retry(step.active_request_id) && store.open_subject_quiesce(agent)?.is_none());
     }
     let Some(request) = step.active_request_id else { return Ok(false); };
     let Some(attempt) = store.subject_request_attempt(request)? else { return Ok(false); };
