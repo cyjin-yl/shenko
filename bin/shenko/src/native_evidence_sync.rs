@@ -1,5 +1,5 @@
 //! Authenticated bounded E1 delivery, separate from chosen control and archives.
-use std::{collections::HashSet, sync::LazyLock};
+use std::{collections::HashMap, sync::LazyLock};
 
 use anyhow::{Context as _, Result, ensure};
 use parking_lot::Mutex;
@@ -201,10 +201,13 @@ fn validate_page(
     Ok(())
 }
 
-/// Deliveries that this process verified in full, by receiving ledger. Applied
-/// evidence is verified again once after each process start, which finds
-/// evidence lost or changed on disk.
-static VERIFIED: LazyLock<Mutex<HashSet<(EntityId, EntityId)>>> = LazyLock::new(Default::default);
+/// How far this process verified each source's evidence in full: by receiving
+/// ledger, serving Node and serving ledger. Every transfer walks a source from
+/// its start in this order, so all evidence applied up to there was verified.
+/// Applied evidence is verified again once after each process start, which
+/// finds evidence lost or changed on disk.
+type VerifiedSource = (EntityId, EntityId, EntityId);
+static VERIFIED: LazyLock<Mutex<HashMap<VerifiedSource, NativeEvidencePosition>>> = LazyLock::new(Default::default);
 
 /// The caller obtains the peer from this installation's registered SSH routes.
 /// Losing a reply can only repeat factual intake, never arm a new operation.
@@ -292,6 +295,7 @@ pub(super) fn pull(
             }
         };
         validate_page(&page, peer, &local, cursor.as_ref(), report.source.as_ref())?;
+        let verified = (store.ledger.ledger_id(), page.source.node_id, page.source.ledger_id);
         for item in &page.items {
             ensure!(
                 !cancel.is_cancelled(),
@@ -302,8 +306,8 @@ pub(super) fn pull(
                 item: item.clone(),
             };
             let retained = store.queue_native_evidence_delivery(&delivery)?;
-            let verified = (store.ledger.ledger_id(), retained.delivery_id);
-            if retained.state == NativeEvidenceDeliveryState::Applied && VERIFIED.lock().contains(&verified) {
+            if retained.state == NativeEvidenceDeliveryState::Applied
+                && VERIFIED.lock().get(&verified).is_some_and(|through| item.position <= *through) {
                 report.already_applied += 1;
                 continue;
             }
@@ -336,7 +340,9 @@ pub(super) fn pull(
                     continue;
                 }
             }
-            VERIFIED.lock().insert(verified);
+            VERIFIED.lock().entry(verified)
+                .and_modify(|through| *through = (*through).max(item.position))
+                .or_insert(item.position);
         }
         report.pages += 1;
         report.source = Some(page.source);

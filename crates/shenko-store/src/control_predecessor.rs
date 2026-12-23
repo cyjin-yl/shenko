@@ -1381,4 +1381,70 @@ mod tests {
             "prepare must catch on-disk corruption");
         Ok(())
     }
+
+    /// Realistic confirmation through the actual capture path: N ordered-action
+    /// predecessors that freeze an unchanged read scope differ only in transfer
+    /// bookkeeping (source snapshot order, wall clock, high water) and must
+    /// merge into one canonical root, keeping the CAS bounded instead of
+    /// growing one root plus its tree per capture. An unrelated committed task
+    /// lands between captures so the ledger watermark genuinely advances, the
+    /// shape of the production writer rather than a frozen one.
+    #[test]
+    fn eager_dedup_bounds_cas_growth_for_repeated_unchanged_captures() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cas_dir = dir.path().join("cas");
+        let store = Store::open(dir.path().join("dedup.db"), cas_dir.clone())?;
+        let (_agent, head, root_task, _first_step) = fixture(&store, "dedup-growth")?;
+        const CAPTURES: usize = 30;
+        let mut digests = Vec::with_capacity(CAPTURES);
+        for i in 0..CAPTURES {
+            if i > 0 {
+                // Advance the ledger watermark with one unrelated committed
+                // task between captures, exactly as an unrelated ingress or
+                // heartbeat commit would: the frozen read scope is unchanged,
+                // but MAX(seq) - and so the capture's high_water - moves.
+                admit_native(&store, &head, &root_task, EntityId::new(),
+                    "unrelated_ledger_write".into(),
+                    shenko_types::task::TaskOwner::Conversation { id: EntityId::new() },
+                    false)?;
+            }
+            let reference = store.prepare_control_predecessor_for_admission(
+                &head, std::slice::from_ref(&root_task), &[])?;
+            digests.push(reference.digest);
+        }
+        assert!(digests.windows(2).all(|pair| pair[0] == pair[1]),
+            "repeated unchanged-scope captures must merge into one canonical digest");
+        let (files, _bytes) = cas_directory_stats(&cas_dir)?;
+        // Each unrelated task admission seals exactly one distinct input
+        // object; those are the meaningless events that legitimately
+        // accumulate. The captures themselves must merge into one bounded
+        // predecessor closure instead of adding a root and its tree per
+        // iteration.
+        let unrelated_task_inputs = CAPTURES - 1;
+        let predecessor_files = files.saturating_sub(unrelated_task_inputs);
+        assert!(predecessor_files < CAPTURES,
+            "CAS must stay bounded under repeated captures: {predecessor_files} \
+             predecessor files beyond {unrelated_task_inputs} unrelated task inputs");
+        Ok(())
+    }
+
+    fn cas_directory_stats(dir: &std::path::Path) -> Result<(usize, u64)> {
+        let mut files = 0;
+        let mut bytes = 0;
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(path) = stack.pop() {
+            for entry in std::fs::read_dir(path)? {
+                let entry = entry?;
+                let path = entry.path();
+                let metadata = std::fs::metadata(&path)?;
+                if metadata.is_dir() {
+                    stack.push(path);
+                } else {
+                    files += 1;
+                    bytes += metadata.len();
+                }
+            }
+        }
+        Ok((files, bytes))
+    }
 }
