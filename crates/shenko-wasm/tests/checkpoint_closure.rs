@@ -183,6 +183,7 @@ fn capture_restore_round_trips_bytes_modes_links_and_removals() -> Result<()> {
     // An unchanged view must not grow the journal.
     let again = store.capture("test baseline again")?;
     ensure!(!again.published, "an unchanged view was republished");
+    ensure!(again.objects_sealed == 0, "an unchanged view sealed its files again");
     ensure!(store.journal()?.len() == 1, "journal grew without a change");
 
     // Mutate the tree: overwrite, delete, add a file and an unrelated subtree.
